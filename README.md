@@ -123,6 +123,8 @@ mvn -pl auth-service "-Dspring-boot.run.profiles=distributed" spring-boot:run
 
 #### RAG 轻量开发
 
+**日常 RAG 开发使用 [r01 Docker 开发工作台](docs/r01-rag-workbench.md)**：源码随工作区同步，Java、Maven、单测和 ES 只读检索都在接入 `bk-rag-dev-r01_bk` 的容器执行，不依赖 IDEA 或 Windows 原生 JVM。下面的首次引导针对尚未建立的轻量基础栈；已有 r01 不必重建。
+
 在独立工作树中单独使用 [docker-compose.rag-dev.yml](docker-compose.rag-dev.yml)，要求 Compose 支持 `!reset` 和 `!override`。默认项目名为 `bk-rag-dev`。新卷重建后以根 `.env` 的 `COMPOSE_PROJECT_NAME` 为准，不要用旧项目名操作新卷。账号、配置项、服务间签名和 33 个空间的对应关系见[开发凭据与空间清单](docs/rag-dev-credential-map.md)。Docker 网络需空出 `172.24.0.0/24`，该地址段在 RAG 的 Elasticsearch 访问白名单内。所有宿主端口只绑定回环地址，退出 Docker 后不会自动启动。
 
 首次在仓库根目录执行。Windows 使用 Git Bash，Java 17 和 Maven 在宿主机运行。

@@ -26,35 +26,59 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
-/** 仅供 host-es.ps1 在核对执行位置和目标后启动；不加载应用、凭据或模型。 */
+/** 只运行对应入口核对过的只读 ES 验证，不启动应用或模型。 */
 public final class HostEsProbe {
+    private static final String WORKBENCH = "WorkbenchDev";
+    private static final String WORKBENCH_TEMPLATE = "/workspace/nacos/rag-service.yaml";
+    private static final String WORKBENCH_MARKER = "bkworkbenchesr01syntheticnomatchv1";
+
+    private static Binder template(String path) throws java.io.IOException {
+        var sources = new YamlPropertySourceLoader().load("template", new FileSystemResource(path));
+        return new Binder(ConfigurationPropertySources.from(sources));
+    }
+
     public static void main(String[] args) {
         String scope = "UNKNOWN";
         String stage = "INPUT";
         try {
-            if (args.length != 5) throw new IllegalArgumentException();
+            boolean workbench = args.length == 1 && WORKBENCH.equals(args[0]);
+            if (!workbench && args.length != 5) throw new IllegalArgumentException();
             boolean negative = "WindowsLoopback".equals(args[0]);
             boolean windows = System.getProperty("os.name").startsWith("Windows");
             boolean control = "ContainerControl".equals(args[0]);
-            if ((!negative && !control && !"WindowsLive".equals(args[0])) || windows == control) {
-                throw new IllegalArgumentException();
+            HttpHost host;
+            RagHttpPolicyConfiguration config;
+            Binder workbenchTemplate = null;
+            if (workbench) {
+                if (!"Linux".equals(System.getProperty("os.name"))) throw new IllegalArgumentException();
+                scope = WORKBENCH;
+                stage = "TEMPLATE";
+                // 只从本地受管模板绑定；不加入宿主环境覆盖，不用解析到的 IP 构造放行规则。
+                workbenchTemplate = template(WORKBENCH_TEMPLATE);
+                config = workbenchTemplate.bind("rag.http", RagHttpPolicyConfiguration.class).get();
+                if (!"MANAGED_INTERNAL".equals(config.mode())) throw new IllegalStateException();
+                host = new HttpHost("elasticsearch", 9200, "http");
+            } else {
+                if ((!negative && !control && !"WindowsLive".equals(args[0])) || windows == control) {
+                    throw new IllegalArgumentException();
+                }
+                scope = args[0];
+                String ip = args[1];
+                int port = Integer.parseInt(args[2]);
+                String scheme = args[3];
+                if (port < 1 || port > 65535 || !(scheme.equals("http") || scheme.equals("https"))
+                        || !ip.matches("(?:0|[1-9][0-9]{0,2})(?:\\.(?:0|[1-9][0-9]{0,2})){3}")) {
+                    throw new IllegalArgumentException();
+                }
+                if (negative ? !ip.equals("127.0.0.1") : !java.net.InetAddress.getByName(ip).isSiteLocalAddress()) {
+                    throw new IllegalArgumentException();
+                }
+                // 原有宿主与容器对照入口仅授权它们已核对的单地址；环回负例不配置 CIDR。
+                config = new RagHttpPolicyConfiguration("MANAGED_INTERNAL", List.of(ip),
+                        negative ? Map.of() : Map.of(ip, List.of(ip + "/32")));
+                host = new HttpHost(ip, port, scheme);
             }
-            scope = args[0];
-            String ip = args[1];
-            int port = Integer.parseInt(args[2]);
-            String scheme = args[3];
-            if (port < 1 || port > 65535 || !(scheme.equals("http") || scheme.equals("https"))
-                    || !ip.matches("(?:0|[1-9][0-9]{0,2})(?:\\.(?:0|[1-9][0-9]{0,2})){3}")) {
-                throw new IllegalArgumentException();
-            }
-            if (negative ? !ip.equals("127.0.0.1") : !java.net.InetAddress.getByName(ip).isSiteLocalAddress()) {
-                throw new IllegalArgumentException();
-            }
-            // 正例仅授权本次核对的一个私网地址；负例不配置任何非法 CIDR，以免拒绝发生在配置解析阶段。
-            var config = new RagHttpPolicyConfiguration("MANAGED_INTERNAL", List.of(ip),
-                    negative ? Map.of() : Map.of(ip, List.of(ip + "/32")));
             var policy = RagEndpointPolicy.configured(() -> config);
-            var host = new HttpHost(ip, port, scheme);
             stage = "POLICY";
             if (negative) {
                 try {
@@ -88,9 +112,8 @@ public final class HostEsProbe {
                             System.out.println("scope=" + scope + " stage=HC4 result=PASS http=200 product=Elasticsearch");
                             stage = "TEMPLATE";
                             // 只绑定版本化空间定义，不启动 Spring 应用或访问 Nacos。
-                            var sources = new YamlPropertySourceLoader().load("template", new FileSystemResource(args[4]));
-                            var space = new Binder(ConfigurationPropertySources.from(sources))
-                                    .bind("rag", RagProperties.class).get().spaces().get("listing.knowledge");
+                            var binder = workbench ? workbenchTemplate : template(args[4]);
+                            var space = binder.bind("rag", RagProperties.class).get().spaces().get("listing.knowledge");
                             if (space == null || !"rag_listing_knowledge_v1".equals(space.elasticsearchIndex())) {
                                 throw new IllegalStateException("unexpected index");
                             }
@@ -98,9 +121,10 @@ public final class HostEsProbe {
                             var store = new ElasticsearchProjectionStore(null, null, new ObjectMapper(), reader);
                             stage = "SCHEMA";
                             store.inspectSchema(space);
-                            System.out.println("scope=" + scope + " stage=SCHEMA result=PASS");
+                            System.out.println("scope=" + scope + " stage=SCHEMA result=PASS"
+                                    + (workbench ? " space=listing.knowledge checks=index-head,mapping" : ""));
                             stage = "SEARCH";
-                            String marker = "host-es-" + UUID.randomUUID();
+                            String marker = workbench ? WORKBENCH_MARKER : "host-es-" + UUID.randomUUID();
                             var filter = new RagFilter("listingId", RagFilterOperator.EQ, RagValue.string(marker));
                             if (!store.search(space, marker, List.of(filter), 1, Duration.ofSeconds(5)).isEmpty()) {
                                 throw new IllegalStateException("unexpected match");

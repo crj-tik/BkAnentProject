@@ -1,0 +1,68 @@
+# 在仓库根目录执行，显式 -p 不受根 .env 的 COMPOSE_PROJECT_NAME 影响：
+# docker compose --env-file docker/dev-infra/rag-workbench.env -p bk-rag-workbench-r01 -f docker/dev-infra/rag-workbench.yml up -d rag-workbench
+# docker exec bk-rag-workbench-r01-rag-workbench-1 sh build-rag.sh
+name: bk-rag-workbench-r01
+
+# 与根 Dockerfile 的构建镜像一致，不使用宿主 Maven 安装、settings 或缓存。
+x-maven-image: &maven-image maven:3.9.9-eclipse-temurin-17@sha256:f58d59b6273e785ac0a4477f6e9b5ba1d7731c75b906c0f7b34076f1851318cc
+
+services:
+  volume-init:
+    image: *maven-image
+    # 仅初始化三个专属卷的顶层所有权；不接网、不挂源码，也不递归改文件。
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN]
+    security_opt: [no-new-privileges:true]
+    entrypoint: [chown, '1000:1000', /cache, /common-target, /rag-target]
+    volumes:
+      - maven-cache:/cache
+      - common-target:/common-target
+      - rag-target:/rag-target
+
+  rag-workbench:
+    image: *maven-image
+    depends_on:
+      volume-init:
+        condition: service_completed_successfully
+    user: '1000:1000'
+    working_dir: /workspace
+    init: true
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    entrypoint: [sleep, infinity]
+    environment:
+      HOME: /home/ubuntu
+      MAVEN_CONFIG: /home/ubuntu/.m2
+      MAVEN_ARGS: -B -ntp -gs /workspace/.mvn-settings.xml -s /workspace/.mvn-settings.xml -Dmaven.repo.local=/home/ubuntu/.m2/repository
+    tmpfs:
+      - /tmp:exec,nosuid,nodev,size=512m,mode=1777
+    volumes:
+      - maven-cache:/home/ubuntu/.m2
+      - common-target:/workspace/common/target
+      - rag-target:/workspace/rag-service/target
+      # 源码允许就地编辑；POM、开发 settings 与构建入口只读。缺失输入应报错而非创建目录。
+      - {type: bind, source: ../../common/src, target: /workspace/common/src, bind: {create_host_path: false}}
+      - {type: bind, source: ../../rag-service/src, target: /workspace/rag-service/src, bind: {create_host_path: false}}
+      - {type: bind, source: ../../pom.xml, target: /workspace/pom.xml, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: ../../common/pom.xml, target: /workspace/common/pom.xml, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: ../../rag-service/pom.xml, target: /workspace/rag-service/pom.xml, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: ../../.mvn-settings.xml, target: /workspace/.mvn-settings.xml, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: ./rag-workbench-build.sh, target: /workspace/build-rag.sh, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: ../../nacos/rag-service.yaml, target: /workspace/nacos/rag-service.yaml, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: ../../scripts/verification/host-es/HostEsProbe.java, target: /workspace/scripts/verification/host-es/HostEsProbe.java, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: ../../scripts/verification/rag-workbench-es.sh, target: /workspace/scripts/verification/rag-workbench-es.sh, read_only: true, bind: {create_host_path: false}}
+    networks: [bk]
+
+networks:
+  bk:
+    external: true
+    name: bk-rag-dev-r01_bk
+
+volumes:
+  maven-cache:
+  common-target:
+  rag-target:
