@@ -40,6 +40,8 @@ python -I scripts/deploy/r01-nacos-sync.py apply --base-ref "$PREVIOUS_PUBLISHED
 python -I scripts/deploy/r01-nacos-sync.py check
 ```
 
+只获准更新 Media 时，在上面的 `check` 和 `apply` 命令都加 `--only media-worker-service.yaml`，保留 `--base-ref`，写入仍须受限备份。工具会只读核对其余 11 项；最后不带 `--only` 的 `check` 用于全量回读。RAG 开发不依赖 Media：模板默认型号为 `doubao-seedream-5.0-pro-gen`，保持 `media.integration.mode=local`，本操作不会验证真实图片生成或消息消费。
+
 带可信基线的检查返回 2 表示有可应用的差异；返回 1 则按输出审查阻断/错误项。同步按 Data ID 独立写入，不是十二项事务，失败后先回读，不删除配置或强行覆盖新版本。不要填写 `public`，也不要用 `envsubst` 展开凭据。
 
 **尚未启动的 JVM：**另有 [r01 环境覆盖](../docker/dev-infra/service-env.r01.yml)，与主 `docker-compose.yml` 合并可检查指定业务的私网地址、TLS 公证书挂载和按服务注入的变量。当前 `DEV_APP_MYSQL_USER/PASSWORD` 只属于 **Agent 宿主开发**，不能交给其他业务 JVM。其他通用业务域不继承它、不回退宿主 root；RAG、平台经营和运行中的附属 Auth 继续使用各自的接线。Agent、平台的业务 Redis 各用自己的一对凭据。不要用这套组合启动整套 `full` 或重复启动 Auth；已有 Auth、RAG 的日常命令如下。

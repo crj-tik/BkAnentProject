@@ -102,7 +102,7 @@ media:
     # Seedream rejects the size parameter, resolution is model-decided, measured 2048x2048).
     # Production real mode: switch mode to real; credentials via SYSTEM_IMAGE_API_KEY env.
     image-gateway-base-url: ${SYSTEM_IMAGE_BASE_URL:https://open-chatgpt.ke.com/v1}
-    image-model: ${SYSTEM_IMAGE_MODEL:doubao-seedream-4.5-gen}
+    image-model: ${SYSTEM_IMAGE_MODEL:doubao-seedream-5.0-pro-gen}
   rocketmq:
     generate-topic: ${MEDIA_GENERATE_TOPIC:media_generate_task}
     consumer-group: ${MEDIA_ROCKETMQ_CONSUMER_GROUP:media-worker-consumer-group}

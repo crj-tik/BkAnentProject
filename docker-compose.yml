@@ -736,7 +736,7 @@ services:
       MINIO_PUBLIC_BASE_URL: ${MINIO_PUBLIC_BASE_URL:-http://127.0.0.1:19000}
       SYSTEM_IMAGE_API_KEY: ${SYSTEM_IMAGE_API_KEY:-${SYSTEM_MODEL_API_KEY:-}}
       SYSTEM_IMAGE_BASE_URL: ${SYSTEM_IMAGE_BASE_URL:-https://open-chatgpt.ke.com/v1}
-      SYSTEM_IMAGE_MODEL: ${SYSTEM_IMAGE_MODEL:-doubao-seedream-4.5-gen}
+      SYSTEM_IMAGE_MODEL: ${SYSTEM_IMAGE_MODEL:-doubao-seedream-5.0-pro-gen}
       ROCKETMQ_NAME_SERVER: ${CONTAINER_ROCKETMQ_NAME_SERVER:-rocketmq-namesrv:9876}
       # 只向实际访问对象的服务注入桶级身份，其他业务 JVM 不取得对象存储口令。
       MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-}

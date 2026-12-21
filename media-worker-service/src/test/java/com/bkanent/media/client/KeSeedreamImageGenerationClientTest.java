@@ -37,7 +37,7 @@ class KeSeedreamImageGenerationClientTest {
 
     private KeSeedreamImageGenerationClient client() {
         return new KeSeedreamImageGenerationClient(properties, server.url("/v1").toString(),
-                "doubao-seedream-4.5-gen", "test-key");
+                "doubao-seedream-5.0-pro-gen", "test-key");
     }
 
     @Test
@@ -55,7 +55,7 @@ class KeSeedreamImageGenerationClientTest {
         assertThat(gen.getPath()).isEqualTo("/v1/images/generations");
         assertThat(gen.getHeader("Authorization")).isEqualTo("Bearer test-key");
         String body = gen.getBody().readUtf8();
-        assertThat(body).contains("\"model\":\"doubao-seedream-4.5-gen\"");
+        assertThat(body).contains("\"model\":\"doubao-seedream-5.0-pro-gen\"");
         assertThat(body).contains("\"n\":1");
         assertThat(body).doesNotContain("size");
         assertThat(body).contains("现代简约客厅，客厅视角");

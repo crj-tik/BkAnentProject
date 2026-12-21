@@ -19,7 +19,7 @@ public class MediaConfiguration {
 
     public MediaConfiguration(MediaIntegrationProperties integrationProperties,
                               MediaAuthorizationProperties authorizationProperties,
-                              @Value("${media.integration.image-model:doubao-seedream-4.5-gen}") String imageModel) {
+                              @Value("${media.integration.image-model:doubao-seedream-5.0-pro-gen}") String imageModel) {
         this.integrationProperties = integrationProperties;
         this.authorizationProperties = authorizationProperties;
         this.imageModel = imageModel;

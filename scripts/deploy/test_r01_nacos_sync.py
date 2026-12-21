@@ -11,12 +11,13 @@ import secrets
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 spec = importlib.util.spec_from_file_location("sync_r01", Path(__file__).with_name("r01-nacos-sync.py"))
 r01 = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(r01)
 IDS = sorted(r01.pub.ALLOWED)
+MEDIA = "media-worker-service.yaml"
 PIPE = "npipe:////./pipe/dockerDesktopLinuxEngine"
 BEFORE = "cfe4ec41ba933106ca56ab15d6696c6b8b323416"
 
@@ -108,6 +109,18 @@ class GatesTest(unittest.TestCase):
             r01.command(["docker", "version"])
             self.assertFalse(set(run.call_args.kwargs["env"]) & {"NACOS_ADMIN_PASSWORD", "DOCKER_HOST", "COMPOSE_PROJECT_NAME"})
 
+    def test_only_rejects_unknown_multiple_or_unbased_selection_before_access(self):
+        cases = [(["--only", "../" + MEDIA], SystemExit), (["--only", "*"], SystemExit),
+                 (["--only", MEDIA + ",gateway.yaml"], SystemExit),
+                 (["--only", MEDIA, "--only", "gateway.yaml"], r01.Refused),
+                 (["--only", MEDIA, "--only", MEDIA], r01.Refused), ([], r01.Refused)]
+        with patch.object(r01, "command") as run, contextlib.redirect_stderr(io.StringIO()):
+            for options, error in cases:
+                args = ["check", "--base-ref", BEFORE, *options] if options else ["check", "--only", MEDIA]
+                with self.subTest(args=args), self.assertRaises(error):
+                    r01.main(args)
+            run.assert_not_called()
+
     def test_absent_namespace_stops_before_any_config_read_even_with_client_auth_off(self):
         api = Mock()
         api.require_namespace.side_effect = ValueError("not present")
@@ -147,9 +160,90 @@ class FlowTest(unittest.TestCase):
             self.remote[name] = desired
         self.api.publish.side_effect = publish
 
-    def sync(self, action, ids, old=None):
+    def sync(self, action, ids, old=None, *, only=None):
         with contextlib.redirect_stdout(self.output), patch.object(r01, "baseline", return_value=old):
-            return r01.sync(self.api, action, ids, BEFORE if old else None, self.folder, self.vault, self.guard)
+            return r01.sync(self.api, action, ids, BEFORE if old else None, self.folder, self.vault, self.guard,
+                            only=only)
+
+    def test_only_cli_full_preflight_then_one_backup_and_raw_cas(self):
+        raw = self.old.replace(b"\n", b"\r\n")
+        self.remote.update(dict.fromkeys(IDS, self.desired))
+        self.remote.update({MEDIA: raw, "gateway.yaml": self.old})
+        env = {"NACOS_AUTH_ENABLE": "true", "NACOS_ADMIN_USERNAME": "admin", "NACOS_ADMIN_PASSWORD": "fixture"}
+        options = ["--only", MEDIA, "--base-ref", BEFORE]
+        with patch.object(r01, "docker_pipe", return_value=PIPE), patch.object(r01, "target") as target, \
+                patch.object(r01, "settings", return_value=(env, IDS)) as settings, \
+                patch.object(r01, "base_commit", return_value=BEFORE), patch.object(r01, "baseline", return_value=self.old), \
+                patch.object(r01.pub, "Nacos", return_value=self.api), patch.object(r01.pub, "template", return_value=self.desired), \
+                contextlib.redirect_stdout(self.output):
+            self.assertEqual(2, r01.main(["check", *options]))
+            self.assertCountEqual(IDS, [c.args[0] for c in self.api.read.call_args_list])
+            self.api.publish.assert_not_called()
+            self.assertEqual([], list(self.vault.iterdir()))
+            target.reset_mock()
+            self.api.reset_mock()
+            self.assertEqual(0, r01.main(["apply", *options, "--backup-dir", str(self.vault)]))
+            self.assertEqual([call(PIPE)] * 2, settings.call_args_list)
+            self.assertEqual([call(PIPE)] * 3, target.call_args_list)
+            self.assertEqual([call(self.api.login.return_value)] * 2, self.api.require_namespace.call_args_list)
+            self.assertEqual(self.api.login.return_value, self.api.config_token)
+            self.assertCountEqual(IDS, [c.args[0] for c in self.api.read.call_args_list[:-1]])
+            self.assertEqual(call(MEDIA), self.api.read.call_args_list[-1])
+            self.api.publish.assert_called_once_with(MEDIA, self.desired, cas=hashlib.md5(raw).hexdigest())
+            self.assertEqual([self.vault / MEDIA], list(self.vault.iterdir()))
+            self.assertEqual(raw, (self.vault / MEDIA).read_bytes())
+            self.assertEqual(self.old, self.remote["gateway.yaml"])
+            self.api.publish.reset_mock()
+            self.assertEqual(0, r01.main(["check", *options]))
+            self.assertEqual(0, r01.main(["apply", *options, "--backup-dir", str(self.vault)]))
+            self.api.publish.assert_not_called()
+            self.assertEqual(raw, (self.vault / MEDIA).read_bytes())
+
+    def test_only_rejects_incomplete_preflight_or_unauthorized_target(self):
+        for ids, only in [([MEDIA], MEDIA), (IDS + [MEDIA], MEDIA), (IDS, "mysql-common.yaml")]:
+            with self.subTest(ids=ids, only=only), self.assertRaises(r01.Refused):
+                self.sync("apply", ids, self.old, only=only)
+        self.api.read.assert_not_called()
+        self.api.publish.assert_not_called()
+
+    def test_only_blocks_drift_missing_or_read_error_anywhere_before_backup_or_write(self):
+        for name in (MEDIA, IDS[-1]):
+            for invalid in (b"unknown", None, ValueError("sensitive-response")):
+                def read(item):
+                    if item != name:
+                        return self.old
+                    if isinstance(invalid, ValueError):
+                        raise invalid
+                    return invalid
+
+                self.api.read.side_effect = read
+                for action in ("check", "apply"):
+                    with self.subTest(name=name, invalid=invalid, action=action):
+                        self.assertEqual(1, self.sync(action, IDS, self.old, only=MEDIA))
+        self.api.publish.assert_not_called()
+        self.assertEqual([], list(self.vault.iterdir()))
+        self.assertNotIn("sensitive-response", self.output.getvalue())
+
+    def test_only_rejects_item_absent_from_git_baseline_even_if_already_same(self):
+        self.remote.update(dict.fromkeys(IDS, self.desired))
+        for missing in (MEDIA, IDS[-1]):
+            with self.subTest(missing=missing), contextlib.redirect_stdout(self.output), patch.object(
+                    r01, "baseline", side_effect=lambda _, name: None if name == missing else self.old):
+                self.assertEqual(1, r01.sync(self.api, "apply", IDS, BEFORE, self.folder, self.vault, self.guard,
+                                             only=MEDIA))
+        self.api.publish.assert_not_called()
+        self.assertEqual([], list(self.vault.iterdir()))
+
+    def test_only_never_rebases_on_a_second_read_or_retries_a_conflict(self):
+        for latest in (None, self.old.replace(b"\n", b"\r\n"), self.old):
+            with self.subTest(latest=latest):
+                self.api.reset_mock()
+                self.api.read.side_effect = [self.desired] * 11 + [self.old, latest]
+                self.api.publish.side_effect = ValueError("CAS rejected")
+                self.assertEqual(1, self.sync("apply", IDS, self.old, only=MEDIA))
+                self.assertEqual([call(MEDIA)] * 2, self.api.read.call_args_list[-2:])
+                self.assertEqual(int(latest == self.old), self.api.publish.call_count)
+                self.assertEqual(self.old, (self.vault / MEDIA).read_bytes())
 
     def test_check_does_not_backup_or_publish_and_drift_does_not_block_independent_apply(self):
         drift, create, update, same = IDS[:4]

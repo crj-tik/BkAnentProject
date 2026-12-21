@@ -6,6 +6,8 @@
 确认逐项结果后，将 check 改为 apply，并增加 --backup-dir <本轮已限制权限的目录>。
 本轮可复用 .secrets/nacos-r01-sync-01/before；前像不是可信基线，绝不覆盖旧备份。
 --base-ref 只接受已人工确认的本地历史提交 SHA，可缩写；不指定时只允许创建或跳过。
+单项：check/apply 增加 --only media-worker-service.yaml，且必须指定 --base-ref。仍核验完整十二项；
+每项须在基线和线上均存在，且线上内容匹配基线或当前模板。其它项只读，目标相同则不发布。
 以后重复执行，相同内容不写；新一轮变更应选上次确认发布的 Git 提交、新建受限目录。
 无可信提交匹配或出现并发修改时，保留线上内容，人工审查并独立变更；不要用线上快照充当基线。
 写入使用 Nacos 3.1.0 casMd5。该接口是条件 upsert：更新前一刻若被删除，服务端仍可能重建；
@@ -256,15 +258,29 @@ def state(remote, desired, old):
     return "drift/blocked"
 
 
-def sync(api, action, ids, commit, directory, folder, guard):
+def sync(api, action, ids, commit, directory, folder, guard, *, only=None):
+    if only is not None:
+        need(commit, "--only requires a reviewed --base-ref")
+        need(only in pub.ALLOWED and set(ids) == pub.ALLOWED and len(ids) == 12,
+             "Scoped preflight requires the full twelve IDs and one authorized target")
+        # 其它项须先全部只读核验通过；唯一有写权限的目标放在最后，沿用同一份前像备份和 CAS。
+        ids = [name for name in ids if name != only] + [only]
     dirty = failed = False
     for name in ids:
         try:
             desired = pub.template(directory, name)
             inspect_template(desired)
             remote = api.read(name)
-            old = baseline(commit, name) if remote is not None and pub.normalize(remote) != pub.normalize(desired) else None
+            old = None
+            if only is not None or (remote is not None and pub.normalize(remote) != pub.normalize(desired)):
+                old = baseline(commit, name)
             outcome = state(remote, desired, old)
+            if only is not None:
+                need(old is not None and remote is not None, "Scoped update requires existing baseline and remote item")
+                need(outcome != "drift/blocked", "Remote matches neither reviewed baseline nor desired template")
+                if name != only:
+                    print(name, "read-only/baseline" if outcome == "baseline/update" else "read-only/same")
+                    continue
             if action == "apply" and remote is not None:
                 backup(folder, name, remote, outcome == "baseline/update")
             if outcome == "drift/blocked":
@@ -285,10 +301,12 @@ def sync(api, action, ids, commit, directory, folder, guard):
                     outcome = "created/verified" if remote is None else "updated/verified"
             print(name, outcome)
         except FAILURES as exc:
-            # 异常（含 HTTPError 的 URL、YAML 片段、子进程输出）不进入日志；各项互不阻塞。
+            # 异常中的线上正文不进入日志。单项预检失败即停止，默认批量模式仍逐项处理。
             failed = True
             reason = str(exc) if isinstance(exc, Refused) else type(exc).__name__
             print(name, "blocked/error", reason)
+            if only is not None:
+                return 1
     return 1 if failed else 2 if dirty and action == "check" else 0
 
 
@@ -297,7 +315,13 @@ def main(argv=None):
     parser.add_argument("action", choices=["check", "apply"])
     parser.add_argument("--base-ref", metavar="SHA", help="已确认的变更前 Git 提交（无自动基线）")
     parser.add_argument("--backup-dir", type=Path, help="apply 必填：现存的本机受限目录")
+    parser.add_argument("--only", action="append", choices=sorted(pub.ALLOWED), metavar="DATA_ID",
+                        help="只允许更新一个既有服务；仍核验十二项，必须提供 --base-ref")
     args = parser.parse_args(argv)
+    only = None
+    if args.only is not None:
+        need(len(args.only) == 1 and args.base_ref, "Specify --only exactly once with a reviewed --base-ref")
+        only = args.only[0]
     need((args.action == "apply") == bool(args.backup_dir), "Only apply requires --backup-dir")
     if args.backup_dir:
         private(args.backup_dir, directory=True)
@@ -318,7 +342,7 @@ def main(argv=None):
         api.require_namespace(admin)
 
     guard()
-    return sync(api, args.action, ids, commit, ROOT / "nacos", args.backup_dir, guard)
+    return sync(api, args.action, ids, commit, ROOT / "nacos", args.backup_dir, guard, only=only)
 
 
 if __name__ == "__main__":
