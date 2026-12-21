@@ -4684,7 +4684,7 @@
 
 **根因**　签名、私有候选许可和调用者的补取都依赖原请求。修改请求再签、分支各领全额或跨对象拼接会改变原授权、数量含义或事实归属。领域会再次复核及重组正文，RAG 候选覆盖不代表最终回答完整。
 
-**评测和收尾边界（规划）**　实施方在测试前独立造数并封存开发、首验、备用三组。先按 T06 验收数据，再由 T05 跑旧版基线，最后才开始功能开发。正式验收到试点结束仅共用一次范围内修正和独立复验机会，避免以检索结果反标答案或按失败题反复调参。未达标维持关闭，新增能力另案。详见方案 D7 和实施排程。
+**评测和收尾边界（规划）**　实施方在测试前独立造数并封存开发、首验、备用三组。先按 T06 验收数据，再由 T05 跑旧版基线，最后才开始功能开发。正式验收到试点结束仅共用一次范围内修正和独立复验机会，避免以检索结果反标答案或按失败题反复调参。未达标维持关闭，新增能力另案。T26 通过只说明房源试点达标：试点制品不一定等于最终合并结果，专项回放也不能证明全仓没有回归。阶段证据汇入一份总表，按[唯一交付判据](../openspec/changes/upgrade-isolated-rag-retrieval/specs/rag-retrieval-evaluation/spec.md#requirement-专项只在全验后一次交付)在全仓回归和实际主线复核完成后判定。
 
 **位置与关联**　[独立升级方案](../openspec/changes/upgrade-isolated-rag-retrieval/design.md) D1–D7，拟改 rag-service 的 RagRetrievalService、RagIndexService 与 JdbcRagIndexRepository。现行调用边界见 ListingRagFacade 和 MemoryRagSearchFacade。关联 LR-31、LR-32、LR-38、LR-43、LR-84、LR-144、KI-412。[数据准备与准入](../openspec/changes/upgrade-isolated-rag-retrieval/baseline.md)已落地，检索增强尚未实施或切换。
 
