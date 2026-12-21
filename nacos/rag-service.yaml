@@ -1,4 +1,6 @@
-# Deployment template only. No publish/provision/backfill or capability probe is implied.
+# RAG 开发配置：轻量栈只发布到 BK-AGENT / DEFAULT_GROUP / rag-service.yaml。
+# 模型地址和模型名在此维护；凭据由容器从根目录 .env 注入，不在 Nacos 填写。
+# 发布此配置不会创建索引、回填数据或探测模型。
 spring:
   datasource:
     driver-class-name: com.mysql.cj.jdbc.Driver
