@@ -3349,3 +3349,8 @@ Auth、Gateway Docker readiness 均为健康；运行容器实际装载的 Auth/
 
 - **真实观察**：隔离四服务已启动，MySQL 8.4.11 接收组织目录新增任职的查询绑定时，JVM `-08:00` 的 `9999-12-31 23:59:59` 哨兵转换为 UTC `10000-01-01 07:59:59`。MySQL 拒绝 DATETIME；无实际业务延期、无挂牌短票或新登记落库。这不是 H2 可复现的原生转换行为。
 - **处理**：`OrganizationManagementService#addMembership` 对无实质结束日期查询不设置结束上界；有限期保持原左闭右开相交检查，仍拒重叠。由隔离真实组织登记和北京日挂牌回归覆盖，不改变权限、历史日期或部署设置。关联 LR-477/478/479。
+
+## KI-416 [OPEN·开发初始化] RAG 新卷配置回读成功不代表 Nacos 命名空间实体已创建
+
+- **复现**：2026-12-21 在独立新卷完成轻量栈 `config-init`，A2A 账号和角色已登记，`BK-AGENT / DEFAULT_GROUP / rag-service.yaml` 能回读，但 Nacos 3.1 的 `/nacos/v3/admin/core/namespace/list` 不含 `BK-AGENT`。发布接口中的 tenant 与命名空间元数据不是同一项验证。
+- **当前处置**：本次仅在确认为新栈的实例以管理员创建 `namespaceId=BK-AGENT`，重新列举命名空间并逐字回读配置。受管首启尚未自动保证实体存在；后续新卷需独立核实，不应重置已有实例的命名空间或账号。关联 LR-545。

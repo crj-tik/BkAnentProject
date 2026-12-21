@@ -123,7 +123,7 @@ mvn -pl auth-service "-Dspring-boot.run.profiles=distributed" spring-boot:run
 
 #### RAG 轻量开发
 
-在独立工作树中单独使用 [docker-compose.rag-dev.yml](docker-compose.rag-dev.yml)，要求 Compose 支持 `!reset` 和 `!override`。项目名为 `bk-rag-dev`，独立保留数据卷。Docker 网络需空出 `172.24.0.0/24`，该地址段在 RAG 的 Elasticsearch 访问白名单内。所有宿主端口只绑定回环地址，退出 Docker 后不会自动启动。
+在独立工作树中单独使用 [docker-compose.rag-dev.yml](docker-compose.rag-dev.yml)，要求 Compose 支持 `!reset` 和 `!override`。默认项目名为 `bk-rag-dev`。新卷重建后以根 `.env` 的 `COMPOSE_PROJECT_NAME` 为准，不要用旧项目名操作新卷。账号、配置项、服务间签名和 33 个空间的对应关系见[开发凭据与空间清单](docs/rag-dev-credential-map.md)。Docker 网络需空出 `172.24.0.0/24`，该地址段在 RAG 的 Elasticsearch 访问白名单内。所有宿主端口只绑定回环地址，退出 Docker 后不会自动启动。
 
 首次在仓库根目录执行。Windows 使用 Git Bash，Java 17 和 Maven 在宿主机运行。
 
@@ -146,7 +146,7 @@ docker compose -f docker-compose.rag-dev.yml --profile rag stop
 - 新卷使用受管清单。仅此编排传入 `RAG_DEV_MYSQL_PASSWORD`，取自 `.env` 自动生成的 `RAG_MYSQL_PASSWORD`（48～64 位十六进制）。`rag_runtime` 仅有两张控制表的查询、插入和更新权限。保留原密码，修改 `.env` 不会轮换已有卷的数据库账号。
 - **唯一手填项：**在本工作树根目录的 `.env` 搜索「这里填充」，在 `SILICONFLOW_API_KEY=` 后粘贴硅基流动密钥。向量化 `BAAI/bge-m3` 与重排 `BAAI/bge-reranker-v2-m3` 共用它，不用填聊天模型 Key。如果旧 `.env` 没有这个键，只从 [.env.example](.env.example) 第 7 组复制提示及空键，不覆盖现有文件。不要把密钥写进模板、Compose 或 Nacos。
 - **只改 `.env`：**在仓库根目录执行 `docker compose --env-file .env -f docker-compose.rag-dev.yml --profile rag up -d --no-deps --wait rag-service`，让已有容器重新加载环境变量。不必重发 Nacos 或重启数据库。若终端已导出同名变量，先取消覆盖，否则 Compose 会优先采用终端值。
-- **改了 [Nacos 模板](nacos/rag-service.yaml)：**先确认当前环境是本机 `bk-rag-dev`，控制台没有需要保留的独立改动；再执行以下命令。第一条只更新并回读 `BK-AGENT / DEFAULT_GROUP / rag-service.yaml`，不运行账号初始化；看到 `Verified publication` 且退出码为 0 后，如果改了配置值，用第二条只重建 RAG 以重新加载。只改注释不用重建。
+- **改了 [Nacos 模板](nacos/rag-service.yaml)：**先核对当前项目名、挂载目录与本机目标栈一致，控制台没有需要保留的独立改动；再执行以下命令。第一条只更新并回读 `BK-AGENT / DEFAULT_GROUP / rag-service.yaml`，不运行账号初始化；看到 `Verified publication` 且退出码为 0 后，如果改了配置值，用第二条只重建 RAG 以重新加载。只改注释不用重建。
 
   ```bash
   docker compose --env-file .env -f docker-compose.rag-dev.yml run --rm --no-deps --entrypoint python config-init /scripts/publish-nacos.py
