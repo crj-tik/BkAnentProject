@@ -144,7 +144,9 @@ docker compose -f docker-compose.rag-dev.yml --profile rag stop
 
 - 只需中间件时执行 `docker compose -f docker-compose.rag-dev.yml up -d`。MySQL 3306、Nacos 8848（控制台 18080）、Elasticsearch 9200、Milvus 19530（健康检查 9091）和 Milvus 专用的 etcd、MinIO 共六个常驻容器。`config-init` 只发布并回读 `BK-AGENT / DEFAULT_GROUP / rag-service.yaml`，成功退出码为 0。已运行的 RAG 可单独用 `stop rag-service` 停止。
 - 新卷使用受管清单。仅此编排传入 `RAG_DEV_MYSQL_PASSWORD`，取自 `.env` 自动生成的 `RAG_MYSQL_PASSWORD`（48～64 位十六进制）。`rag_runtime` 仅有两张控制表的查询、插入和更新权限。保留原密码，修改 `.env` 不会轮换已有卷的数据库账号。
-- `--profile rag` 加入 RAG 应用。访问 [就绪检查](http://127.0.0.1:9018/actuator/health/readiness) 核对基础状态。向量化和重排只使用硅基流动。真实调用前在本地 `.env` 配置 `SILICONFLOW_API_KEY` 并重新执行启动命令。此栈不含 Auth、Memory 等业务服务，不自动建索引或执行模型探测，完整联验见 [RAG 部署与迁移](docs/linux-deployment-init.md)。
+- **真实模型只需填一项。** 在当前 RAG 工作树根目录的 `.env` 搜索「这里填充」，把硅基流动 API Key 填在 `SILICONFLOW_API_KEY=` 后面。向量化（`BAAI/bge-m3`）和重排（`BAAI/bge-reranker-v2-m3`）共用这个密钥。不要填在 `.env.example` 或 Nacos；[Nacos 模板](nacos/rag-service.yaml) 只保留变量引用。
+- **已运行的轻量栈**：保存 `.env` 后，在该工作树根目录执行 `docker compose --env-file .env -f docker-compose.rag-dev.yml --profile rag up -d --no-deps --wait rag-service`，让 RAG 重新读取环境变量；无需重启数据库或重新初始化。若终端已导出同名变量，先取消覆盖，Compose 才会采用文件值。
+- [就绪检查](http://127.0.0.1:9018/actuator/health/readiness) 只验证基础状态，不证明密钥有效或两个模型都有额度。此栈不含 Auth、Memory 等业务服务，不自动建索引或执行模型探测，完整联验见 [RAG 部署与迁移](docs/linux-deployment-init.md)。
 
 #### 通用开发环境
 

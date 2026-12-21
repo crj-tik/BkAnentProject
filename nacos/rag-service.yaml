@@ -19,6 +19,7 @@ spring:
     vectorstore:
       type: none
     openai:
+      # BAAI/bge-m3 使用硅基流动 /v1/embeddings；密钥由 rag-service 从运行环境读取，不在 Nacos 填写。
       api-key: ${SILICONFLOW_API_KEY:}
       base-url: https://api.siliconflow.cn
       embedding:
@@ -71,6 +72,7 @@ rag:
     connect-timeout-ms: 5000
     rpc-deadline-ms: 5000
   rerank:
+    # BAAI/bge-reranker-v2-m3 使用硅基流动 /v1/rerank，与向量化共用 .env 中的 SILICONFLOW_API_KEY。
     endpoint: https://api.siliconflow.cn/v1/rerank
     api-key: ${SILICONFLOW_API_KEY:}
     model: BAAI/bge-reranker-v2-m3
