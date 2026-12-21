@@ -152,7 +152,15 @@ def main() -> None:
                     "business_review_platform_operations_review"):
         if retired in rag:
             raise SystemExit(f"RAG config retains a pre-consolidation platform memory namespace: {retired}")
-    require(agent, '"[a2a:platform-operations-agent]": agent.chat.use', "Agent platform entry permission")
+    # LR-190：入口按显式登记的基础能力签名，不得重新配成角色权限。
+    require(compose, "AGENT_AUTHORIZATION_BASELINE_CAPABILITIES: ${AGENT_AUTHORIZATION_BASELINE_CAPABILITIES:-}",
+            "Compose baseline capability opt-in")
+    require(agent, "baseline-capabilities: ${AGENT_AUTHORIZATION_BASELINE_CAPABILITIES:}",
+            "Agent baseline capability binding")
+    policy = read("agent-service/src/main/java/com/bkanent/agent/config/AgentAuthorizationProperties.java")
+    require(policy, 'case "a2a:platform-operations-agent" -> "agent.chat.use"', "Agent platform signed operation")
+    if '"[a2a:platform-operations-agent]"' in agent:
+        raise SystemExit("Agent platform entry must not be mapped to a role permission")
     require(agent, "service-id: platform-operations-service", "Agent platform endpoint identity")
     require(gateway, "- Path=/platform-operations/**", "Gateway platform route")
     require(gateway, "platform-operations-service: platform-operations-service", "Gateway trusted audience")

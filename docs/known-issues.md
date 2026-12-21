@@ -3197,6 +3197,10 @@ Auth、Gateway Docker readiness 均为健康；运行容器实际装载的 Auth/
 
 **处理**　保持 T06 封存内容与摘要不变。新增 `RagMemoryReplayTest` 分列旧约束对照及已注册的偏好历史私有空间。前者必须零许可回调，后者须检查回调、重排入参和返回结果。真实许可链路仍待 T05 隔离联验。详见 LR-543 和[回放说明](../openspec/changes/upgrade-isolated-rag-retrieval/baseline.md)。
 
+## KI-414 [FIXED·本提交·部署检查] 平台经营入口检查仍要求旧角色权限
+
+**发现与修复**　2026-12-21 核对开发编排时，`test_platform_operations_config.py` 仍在 Nacos 模板中查找平台经营入口的角色授权。按 LR-190 和 KI-266，检查改为核对 Compose 与 Nacos 的显式基础能力登记、Java 签名操作映射，并防止恢复旧配置。未改运行时权限或启用任何能力。
+
 ## KI-384 [FIXED·内部只读·P1] H2 可重复读下跨账源盘点可能混读新版本
 
 - **观察**：交易稿旧版读出后暂停，另一事务一次性换稿、占用在售发布并关闭成交候选所用的账号绑定；H2 可重复读仍看见后两项变化，把旧稿与新 MQ 状态拼到一起。
