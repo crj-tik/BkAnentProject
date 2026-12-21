@@ -130,7 +130,7 @@ java -cp "$cp_eval" com.bkanent.rag.evaluation.RagOfflineScore "$root/data" "$ro
 ```json
 {
   "runId": "RAG-T05-001-r01",
-  "sourceSha": "7c59c30e1a69de948261f68eb0af6e5e74b81394",
+  "sourceSha": "b2b838bb7adfc2950cf6f6fca618a9c596b05bc8",
   "dataset": "56160bc5ce5edfed6eca5cd975408d8c3288302a089dd03b056287f8dba4d277",
   "conditions": "替换为环境清单摘要",
   "strategy": "A",
@@ -182,7 +182,7 @@ common 8fabf7e6bb7b1dbb5c3b371485253be84be8f3cd2b9df66f764d36b70e9a2fe4
 $source = 'b2b838bb7adfc2950cf6f6fca618a9c596b05bc8'
 git diff --exit-code $source -- common rag-service/src/main rag-service/pom.xml nacos/rag-service.yaml sql/migrations/20261012_rag_control.sql pom.xml
 if ($LASTEXITCODE -ne 0) {throw 'Baseline mismatch'}
-mvn -o -gs .mvn-settings.xml -s .mvn-settings.xml -pl rag-service -am "-Dtest=RagLocalReplayTest" "-Drag.replay.sourceSha=$source" "-Dsurefire.failIfNoSpecifiedTests=false" test
+mvn -o -gs .mvn-settings.xml -s .mvn-settings.xml -pl rag-service -am "-Dtest=RagLocalReplayTest,RagMemoryReplayTest" "-Drag.replay.sourceSha=$source" "-Dsurefire.failIfNoSpecifiedTests=false" test
 if ($LASTEXITCODE -ne 0) {throw 'Replay failed'}
 ```
 
@@ -191,3 +191,17 @@ if ($LASTEXITCODE -ne 0) {throw 'Replay failed'}
 - 另按 dev/compatibility.json 复现 dev-same-11 的 24 个组合（6 模式 × 2 失败策略 × 2 授权配置）。进程内调用原版 RagRetrievalRpcServiceImpl、RagAccessControl 和真实签名校验，身份服务由临时密钥签名的本地应答代替。两种授权策略的结果及账本读取与固定 active 过滤一致。旧版每次成功检索解析身份 2 次，版本授权本地验证证明，不请求身份服务。签名后改正文、过期请求均在查账本前拒绝，旧版检索后复验时账号停用也拒绝返回。组合与拒绝场景由 RagLocalReplayTest 断言，不计入 120 题的调用统计，未经过 Dubbo 网络。
 - 结果位于 `rag-service/target/rag-replay/offline-*/`。两份 round 文件保留独立耗时与阶段统计，三份 offline 文件可直接交给离线评分器。RECALL 取本组未截断的融合后重排输入，RERANK 取重排结果，RETURN 取实际公开结果。未执行领域回查。summary.json 中的覆盖和排序数值只用于检查计分链路。
 - 以上记录不能用于推断真实召回效果、数据库性能、模型成本或剩余时限。正式 T05 仍需就绪环境、测试授权、真实双路和模型、两套授权及记忆许可等兼容场景、实际物理预算与可复现报告。
+
+### T05 数量边界和记忆许可补充回放（OFFLINE_ONLY）
+
+上节命令同时运行两组兼容回放。先生成并审计开发组，再按开发组的兼容案例构造内存样本。只读仓库空间模板，双路使用固定投影，账本使用独立 H2。样本、凭据和计数与每轮 120 题隔离。结果见 Maven 的两份测试报告，不能用房源质量报告代替。
+
+| 入口 | 本地核对项 | 判断依据 |
+| --- | --- | --- |
+| 房源双路 | 每路 1、重排 1、输出 1，以及每路 500、重排 500、输出 200，另测空池 | 两种授权下签名请求可执行，空池不重排。上限只验证请求可接受，不代表已返回 200 条 |
+| 房源非法数量 | 单路和双路分别传入 501，输出 0，或两路各 2 却申请重排 5 | 原版检索服务拒绝，返回 `INVALID_ARGUMENT`，无新增账本读取 |
+| `memory.preference` | 用户 7 读取自己的有效偏好，用户 8 申请读取用户 7 的偏好 | 两种授权下只允许本人有效正文进入重排。跨主体在召回和读取账本前被拒绝 |
+| `memory.constraint` | 确认旧空间不使用候选许可 | 作为对照，许可回调次数必须为 0，不能记录为许可故障通过 |
+| `memory.v2.preference-history.marketing.marketing-agent` | 六条合成记录，排除跨主体、跨领域、跨助手和失效记录后剩余两条。模拟部分许可、全部撤回、许可服务不可用及返回池外编号 | 许可请求须绑定原查询与两条候选的版本和摘要。只让获准正文进入重排和最终结果。许可异常在两种失败策略下均返回 `DEPENDENCY_UNAVAILABLE` |
+
+**真实提测注意事项**　见 KI-413、LR-543。封存的 `auth/grant-down` 指向旧约束空间。保持原文件和校验值不变，真实执行时须分别记录旧空间对照和私有空间故障，核实许可回调实际发生，禁止将未触发回调的结果算作故障通过。模拟许可没有验证真实 Memory 服务、Dubbo 网络或线上权限撤销。

@@ -3191,6 +3191,12 @@ Auth、Gateway Docker readiness 均为健康；运行容器实际装载的 Auth/
 
 **待处理**　见 [upgrade-isolated-rag-retrieval](../openspec/changes/upgrade-isolated-rag-retrieval/tasks.md) 和 LR-539。首期对比合法候选的覆盖与成本。跨空间联合查询、工具条件透传和最终答案完整性需要后续独立验收。
 
+## KI-413 [LIMIT·离线已覆盖] T05 旧约束空间不会触发候选许可故障
+
+**依据**　2026-12-21 核对开发组 `auth/grant-down`，原说明指定 `memory.constraint`，该空间未开启候选授权。实际调用只在启用候选授权且融合池非空时进入 `RagRetrievalService.authorizeCandidates`。在旧空间注入许可服务故障无法证明私有记忆的保护行为。
+
+**处理**　保持 T06 封存内容与摘要不变。新增 `RagMemoryReplayTest` 分列旧约束对照及已注册的偏好历史私有空间。前者必须零许可回调，后者须检查回调、重排入参和返回结果。真实许可链路仍待 T05 隔离联验。详见 LR-543 和[回放说明](../openspec/changes/upgrade-isolated-rag-retrieval/baseline.md)。
+
 ## KI-384 [FIXED·内部只读·P1] H2 可重复读下跨账源盘点可能混读新版本
 
 - **观察**：交易稿旧版读出后暂停，另一事务一次性换稿、占用在售发布并关闭成交候选所用的账号绑定；H2 可重复读仍看见后两项变化，把旧稿与新 MQ 状态拼到一起。

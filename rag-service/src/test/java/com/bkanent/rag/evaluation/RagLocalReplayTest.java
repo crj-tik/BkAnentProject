@@ -7,6 +7,7 @@ import com.bkanent.rag.evaluation.RagOfflineScore.*;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 
 import java.io.IOException;
@@ -188,6 +189,48 @@ class RagLocalReplayTest {
             if (withdraw) assertTrue(fixture.ledgerReads() > before);
             else assertEquals(before, fixture.ledgerReads());
         }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"min,1,1,1", "max,500,500,200", "empty,100,100,5"})
+    void acceptedBoundariesUseSignedSearch(String key, int recall, int pool, int limit) {
+        assertTrue(cases.contains("mode/" + key));
+        var q = request(RagSearchMode.HYBRID_RERANK, RagFailurePolicy.STRICT);
+        boolean empty = "empty".equals(key);
+        var req = new RagSearchRequest(1, "dev-mode-" + key, q.spaceId(), empty ? "开发组无此小区" : q.query(),
+                q.filters(), new RagRecallOptions(true, null, recall, recall), q.fusion(), true, pool, limit,
+                q.failurePolicy()).normalized();
+        for (boolean versioned : List.of(false, true)) {
+            var auth = new RagReplayAuthorization(versioned);
+            var trace = new RagLocalReplay(fixture, Fault.NONE)
+                    .authorized(req, auth, RagReplayAuthorization.Scenario.VALID).trace();
+            assertEquals(1, trace.keywordCalls());
+            assertEquals(1, trace.vectorCalls());
+            assertEquals(empty ? 0 : 1, trace.rerankCalls());
+            assertEquals(empty, trace.ranking().isEmpty());
+            assertTrue(trace.ranking().size() <= limit);
+            assertTrue(trace.failures().isEmpty());
+            assertEquals(versioned ? 0 : 2, auth.resolutions());
+            if (empty) assertEquals(0, trace.ledgerReads());
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"overflow,501,0,100,5", "overflow,0,501,100,5", "overflow,501,100,100,5",
+            "overflow,100,501,100,5", "underflow,100,100,100,0", "pool,2,2,5,5"})
+    void invalidCountsRejectedBeforeLedger(String key, int keywords, int vectors, int pool, int limit) {
+        assertTrue(cases.contains("mode/" + key));
+        var q = request(RagSearchMode.HYBRID_RERANK, RagFailurePolicy.STRICT);
+        // 保留未规范化的越界参数，交给原版服务校验，避免测试在构造请求时就提前返回。
+        boolean hybrid = keywords > 0 && vectors > 0;
+        var routes = new RagRecallOptions(hybrid, hybrid ? null : keywords > 0 ? RagRecallMode.KEYWORD : RagRecallMode.VECTOR,
+                keywords > 0 ? keywords : null, vectors > 0 ? vectors : null);
+        var req = new RagSearchRequest(1, "dev-mode-" + key, q.spaceId(), q.query(), q.filters(),
+                routes, q.fusion(), true, pool, limit, q.failurePolicy());
+        long reads = fixture.ledgerReads();
+        var replay = new RagLocalReplay(fixture, Fault.NONE);
+        assertEquals(RagErrorCode.INVALID_ARGUMENT, assertThrows(RagException.class, () -> replay.mode(req)).code());
+        assertEquals(reads, fixture.ledgerReads());
     }
 
     @Test

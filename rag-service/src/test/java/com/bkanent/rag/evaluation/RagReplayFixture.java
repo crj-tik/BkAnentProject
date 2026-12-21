@@ -32,14 +32,16 @@ final class RagReplayFixture implements AutoCloseable, RagSpaceRegistry {
     private final Connection lifetime;
     private final JdbcTemplate jdbc;
     private final RagSpaceDefinition space;
+    private final Map<String, RagSpaceDefinition> templates;
+    private final Map<String, RagSpaceDefinition> memorySpaces = new HashMap<>();
     private final Map<RagRecallMode, List<RecallHit>> projections = new EnumMap<>(RagRecallMode.class);
     final RagIndexService ledger;
 
     RagReplayFixture(Path root) throws IOException, SQLException {
         new RagDatasetAudit().audit(root, "dev");
         var config = new YamlPropertySourceLoader().load("rag", new FileSystemResource("../nacos/rag-service.yaml"));
-        space = Objects.requireNonNull(new Binder(ConfigurationPropertySources.from(config))
-                .bind("rag", RagProperties.class).get().spaces().get(SPACE));
+        templates = new Binder(ConfigurationPropertySources.from(config)).bind("rag", RagProperties.class).get().spaces();
+        space = Objects.requireNonNull(templates.get(SPACE));
         var execution = RagDataset.JSON.readTree(root.resolve("execution.json").toFile());
         var schema = space.vectorSchema();
         String endpoint = Objects.toString(config.get(0).getProperty("spring.ai.openai.base-url"))
@@ -101,6 +103,28 @@ final class RagReplayFixture implements AutoCloseable, RagSpaceRegistry {
         }
     }
 
+    // 只将显式生成的记忆样本装入本次内存账本，不向房源回放开放其余模板。
+    Map<RagRecallMode, RecallHit> addMemory(String spaceId, String id, RagDocument document) {
+        var definition = Objects.requireNonNull(templates.get(spaceId));
+        if (!"memory-service".equals(definition.ownerDomain())) throw new IllegalArgumentException("仅可装载记忆样本");
+        String hash = RagCanonicalHash.documentHash(RagIndexOperation.UPSERT, document);
+        var event = new RagIndexEvent(1, id, id, spaceId, id, 1, definition.schemaVersion(),
+                RagIndexOperation.UPSERT, hash, document, RagDataset.CLOCK);
+        var metadata = ProjectionCodec.metadata(new IndexDocument(event, ""), definition);
+        jdbc.update("""
+                INSERT INTO rag_document_state (space_id, document_id, latest_revision, latest_hash,
+                    schema_version, tombstone, state, keyword_applied_revision, vector_applied_revision, updated_at)
+                VALUES (?, ?, 1, ?, ?, FALSE, 'APPLIED', 1, 1, CURRENT_TIMESTAMP)
+                """, spaceId, id, hash, definition.schemaVersion());
+        Map<RagRecallMode, RecallHit> hits = new EnumMap<>(RagRecallMode.class);
+        for (var mode : RagRecallMode.values()) {
+            hits.put(mode, ProjectionCodec.hit(ProjectionCodec.physicalId(id), document.content(), metadata,
+                    0.9, mode, definition));
+        }
+        memorySpaces.put(spaceId, definition);
+        return hits;
+    }
+
     private void verifyWatermarks() {
         if (jdbc.queryForObject("SELECT COUNT(*) FROM rag_document_state", Integer.class) != 120) {
             throw new IllegalStateException("开发组装载不全");
@@ -132,8 +156,10 @@ final class RagReplayFixture implements AutoCloseable, RagSpaceRegistry {
     }
 
     @Override public RagSpaceDefinition require(String spaceId) {
-        if (!SPACE.equals(spaceId)) throw new RagException(RagErrorCode.SPACE_NOT_READY);
-        return space;
+        if (SPACE.equals(spaceId)) return space;
+        RagSpaceDefinition memory = memorySpaces.get(spaceId);
+        if (memory == null) throw new RagException(RagErrorCode.SPACE_NOT_READY);
+        return memory;
     }
 
     @Override public RagSpaceDefinition requireReady(String spaceId) { return require(spaceId); }
