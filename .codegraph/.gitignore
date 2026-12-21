@@ -12,5 +12,9 @@ cache/
 # Logs
 *.log
 
+# 本机进程信息与索引锁
+/daemon.pid
+/codegraph.lock
+
 # Hook markers
 .dirty
