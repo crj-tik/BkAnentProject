@@ -20,6 +20,7 @@ def render(*profiles, compose_file="docker-compose.rag-dev.yml"):
         "MYSQL_ROOT_PASSWORD", "PLATFORM_OPERATIONS_DB_PASSWORD", "PLATFORM_OPERATIONS_SOURCE_DB_PASSWORD",
         "RAG_MYSQL_PASSWORD", "MINIO_ROOT_PASSWORD", "MILVUS_MINIO_ROOT_USER", "MILVUS_MINIO_ROOT_PASSWORD",
         "AUTH_TOKEN_SECRET", "INTERVIEW_TICKET_SECRET", "SILICONFLOW_API_KEY",
+        "MINIO_ACCESS_KEY", "MINIO_SECRET_KEY", "MINIO_BUCKET",
     ):
         env[name] = f"test-{name}"
     env.update(HOST_BIND_ADDRESS="0.0.0.0", ELASTICSEARCH_BIND_ADDRESS="0.0.0.0")
@@ -42,6 +43,18 @@ class RagDevComposeTest(unittest.TestCase):
                         clients.append(name)
                 self.assertEqual(["rag-service"], clients)
                 self.assertEqual({"bk"}, set(config["services"]["rag-service"]["networks"]))
+
+    def test_media_uses_the_bucket_identity_not_storage_root(self):
+        services = render("--profile", "*", compose_file="docker-compose.yml")["services"]
+        root = services["minio"]["environment"]["MINIO_ROOT_PASSWORD"]
+        init = services["minio-init"]["environment"]
+        media = services["media-worker-service"]["environment"]
+        for key in ("MINIO_ACCESS_KEY", "MINIO_SECRET_KEY", "MINIO_BUCKET"):
+            self.assertEqual(f"test-{key}", init[key])
+            self.assertEqual(init[key], media[key])
+        self.assertNotIn(root, media.values())
+        clients = {name for name, svc in services.items() if "MINIO_SECRET_KEY" in svc.get("environment", {})}
+        self.assertEqual({"minio-init", "media-worker-service"}, clients)
 
     def test_infrastructure_only(self):
         config = render()

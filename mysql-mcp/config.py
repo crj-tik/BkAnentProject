@@ -13,7 +13,12 @@ def required(name: str) -> str:
 
 
 def allowed_databases() -> tuple[str, ...]:
-    names = tuple(dict.fromkeys(required("MYSQL_MCP_DATABASES").split(",")))
+    ceiling = os.environ.get("MYSQL_MCP_DATABASE_CEILING", "")
+    configured = os.environ.get("MYSQL_MCP_DATABASES") or ceiling or required("MYSQL_MCP_DATABASES")
+    names = tuple(dict.fromkeys(configured.split(",")))
+    # 隔离部署可缩小白名单，但不能借 .env 增加已批准范围以外的库。
+    if ceiling and not set(names).issubset(ceiling.split(",")):
+        raise ValueError("MYSQL_MCP_DATABASES exceeds the deployment allowlist")
     if any(not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]{0,63}", name) for name in names):
         raise ValueError("MYSQL_MCP_DATABASES must contain comma-separated database names")
     if any(name.lower() in {"mysql", "sys", "information_schema", "performance_schema"} for name in names):

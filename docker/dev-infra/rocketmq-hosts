@@ -1,0 +1,3 @@
+# 仅用于宿主 Java 客户端的独立验证，不覆盖系统 hosts。
+127.0.0.1 localhost rocketmq-broker
+::1 localhost

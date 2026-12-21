@@ -1,0 +1,48 @@
+name: bk-rag-infra-r01
+
+services:
+  minio:
+    image: ${MINIO_IMAGE:?Set the pinned MINIO_IMAGE}
+    restart: unless-stopped
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD}
+    ports:
+      - "127.0.0.1:19000:9000"
+      - "127.0.0.1:19001:9001"
+    volumes: [minio-data:/data]
+    networks: [bk]
+    healthcheck:
+      test: ["CMD-SHELL", "curl --fail --silent http://127.0.0.1:9000/minio/health/live >/dev/null"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  minio-init:
+    # 固定服务端镜像自带同版 mc 和 curl，无需额外拉取客户端。
+    image: ${MINIO_IMAGE:?Set the pinned MINIO_IMAGE}
+    profiles: [init]
+    read_only: true
+    tmpfs: [/tmp]
+    environment:
+      MC_CONFIG_DIR: /tmp/mc
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD}
+      MINIO_BUCKET: ${MINIO_BUCKET:-generated-assets}
+      CONFIGURED_APP_USER: ${MINIO_ACCESS_KEY:-}
+      CONFIGURED_APP_SECRET: ${MINIO_SECRET_KEY:-}
+    env_file:
+      - path: ./.secrets/dev-infra-r01-minio/updates.env
+        required: false
+    entrypoint: [/bin/sh, /opt/minio-init.sh]
+    volumes:
+      - ./docker/dev-infra/minio-init.sh:/opt/minio-init.sh:ro
+    networks: [bk]
+
+networks:
+  bk:
+    external: true
+    name: ${DEV_INFRA_NETWORK:-bk-rag-dev-r01_bk}
+volumes:
+  minio-data: {}

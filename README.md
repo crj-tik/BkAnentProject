@@ -155,6 +155,10 @@ docker compose -f docker-compose.rag-dev.yml --profile rag stop
 
 - [就绪检查](http://127.0.0.1:9018/actuator/health/readiness) 只验证基础状态，不证明密钥有效或两个模型都有额度。此栈不含 Auth、Memory 等业务服务，不自动建索引或执行模型探测，完整联验见 [RAG 部署与迁移](docs/linux-deployment-init.md)。
 
+#### r01 开发基础组件
+
+已有 r01 轻量 RAG 时，不要再启动整个 `full` 来补中间件。业务 MinIO、RocketMQ、只读 MySQL MCP 可加入原私网；现有 MySQL、Nacos、ES、Milvus、Auth/Redis 保持原卷和账号。入口、密码键、权限和本机启停方式见 [r01 开发基础组件](docs/r01-dev-infrastructure.md)。建空间时的 `132` 是一次性本地出站预算，**不是硅基流动账户余额**；普通 RAG 不读取历史建空间账本。
+
 #### 通用开发环境
 
 仓库提供了 Docker Compose 开发编排。所有 Java 业务服务共用 `bk-anent-services:${APP_VERSION}` 镜像；`APP_VERSION` 使用当前源码提交 SHA，镜像内包含服务 JAR，并通过 `SERVICE_ARTIFACT` 选择运行模块。应用镜像从宿主机 Maven `target/` 构建，先运行一次 `mvn -gs .mvn-settings.xml -s .mvn-settings.xml -DskipTests package`，再执行 Compose 构建。`minimal` profile 只启动 MySQL、Nacos、配置导入、认证服务和网关；`full` profile 会额外启动 Redis、RocketMQ、MinIO、Elasticsearch、Milvus（含 etcd 和内部 MinIO）及全部当前业务服务，包括平台经营服务。MySQL MCP 使用相同源码版本号的独立镜像。第三方运行镜像以及 Python/Java 运行基础镜像以固定标签和摘要统一在 `.env` 与 `.env.example` 中维护；MinIO 目前使用本机已缓存摘要，跨主机拉取仍见 KI-239。配置发布必须显式设置 `NACOS_CONFIG_DATA_IDS` 为此次授权的空格分隔 YAML data ID 列表；默认空列表拒绝发布，不再全目录上传 public。当前活动模板 ID 为 `auth-service.yaml gateway.yaml agent-service.yaml listing-master-service.yaml customer-service.yaml marketing-content-service.yaml media-worker-service.yaml notification-service.yaml interview-service.yaml memory-service.yaml rag-service.yaml platform-operations-service.yaml`；`mysql-common.yaml` 是参考模板，不发布。`NACOS_NAMESPACE` 使用实际 namespace ID（Compose 默认 `BK-AGENT`），group 固定 `DEFAULT_GROUP`。Nacos Derby 使用 `nacos-data` named volume；普通容器重建保留配置与注册状态，`docker compose down -v` 会删除该开发数据。MinIO bucket 与营销 `marketing_content` 索引保留初始化；房源 RAG 索引仅经受权 provision 创建。独立 `rag` profile 不由 full 隐式启动，使用 `--profile rag` 或 `start.sh --with-rag` 显式选择，基础 readiness 不代表默认双路/重排能力或切流水位通过，完整门禁见 [RAG 部署与迁移](docs/linux-deployment-init.md)。

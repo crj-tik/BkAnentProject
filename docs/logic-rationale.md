@@ -4743,3 +4743,11 @@
 **根因**　`INSPECT` 也会访问模型，`PROVISION` 创建后还会自动复检。远端是否已处理超时请求不可知，按 RPC 成功数、可见空间数或内存计数都不能证明实际请求未超限。已扣份数是出站尝试数的上界，不是供应商成功或计费回执。
 
 **位置与关联**　`RagModelProbeGate`、`RagModelBudget`、`RagHttpTransportConfiguration`、`ManagedRagSpaceRegistry` 和 `scripts/verification/run-rag-runtime-probe.sh`。关联 LR-540、LR-541、LR-545。
+
+## LR-547 开发基础设施按权限复用账号，不以容器启动代替开户
+
+**结论**　普通业务用户可跨获准业务复用；数据库只读工具、对象存储桶级用户及 Redis 授权读写身份按权限分开。r01 只在自己的数据实例建缺失账号，既有账号先验证实际登录与授权，不因凭据不符自动改密。对象存储根凭据只交给存储端及初始化过程，不注入公共 JVM 环境。
+
+**根因**　`.env` 和 Compose 只能给客户端传参，不能证明旧卷上已建同一身份；只验证健康端口会漏掉错密、过权或桶名不匹配。主栈和 Milvus 内部的 MinIO 还是两个不同的权限域。验证时分别做允许和拒绝的真实操作，不能靠全局管理员读写模拟普通用户。
+
+**位置与关联**　`docker/dev-infra/`、`docker-compose.yml`、`mysql-mcp/init_account.py`、`docs/r01-dev-infrastructure.md`。关联 LR-8、LR-545、KI-415。

@@ -9,9 +9,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import sqlglot
 from starlette.testclient import TestClient
 
-from config import Settings
+from config import Settings, allowed_databases
 from database import Database, prepare_query
-from init_account import provision
+from init_account import create_or_verify, provision
 from server import create_app
 
 
@@ -128,7 +128,11 @@ class ProvisioningTest(unittest.TestCase):
             statements = [call.args[0] for call in cursor.execute.call_args_list]
             self.assertIn("REVOKE ALL PRIVILEGES, GRANT OPTION FROM 'mcp_ro'@'%'", statements)
             name = "bk_listing" if partial_revokes else r"bk\_listing"
-            self.assertEqual(statements[-1], f"GRANT SELECT, SHOW VIEW ON `{name}`.* TO 'mcp_ro'@'%'")
+            prepare_sql, params = cursor.execute.call_args_list[-4].args
+            self.assertIn("GRANT SELECT, SHOW VIEW", prepare_sql)
+            self.assertEqual(params, (name,))
+            self.assertEqual(statements[-3:], ["PREPARE mcp_grant_stmt FROM @mcp_grant_sql",
+                                              "EXECUTE mcp_grant_stmt", "DEALLOCATE PREPARE mcp_grant_stmt"])
             self.assertNotIn("password-with-'quote", "\n".join(statements))
 
     def test_missing_schema_does_not_modify_account(self):
@@ -137,6 +141,47 @@ class ProvisioningTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             provision(connection, ("missing_db",), "test-password")
         self.assertEqual(connection.cursor.return_value.execute.call_count, 1)
+
+    def test_r01_allowlist_defaults_can_only_be_narrowed(self):
+        with patch.dict(os.environ, {"MYSQL_MCP_DATABASE_CEILING": "bk_auth,bk_listing"}, clear=True):
+            self.assertEqual(allowed_databases(), ("bk_auth", "bk_listing"))
+            os.environ["MYSQL_MCP_DATABASES"] = "bk_auth"
+            self.assertEqual(allowed_databases(), ("bk_auth",))
+            os.environ["MYSQL_MCP_DATABASES"] = "bk_auth,bk_rag"
+            with self.assertRaises(ValueError):
+                allowed_databases()
+
+    def test_create_or_verify_checks_identity_grants_and_password_without_repair(self):
+        identity = [("%", "N", "N", 10)]
+        grants = [("GRANT USAGE ON *.* TO `mcp_ro`@`%`",),
+                  (r"GRANT SELECT, SHOW VIEW ON `bk\_listing`.* TO `mcp_ro`@`%`",)]
+        for label, accounts, privileges, valid_password in (
+            ("create", [], grants, True), ("reuse", identity, grants, True),
+            ("other host", identity + [("localhost", "N", "N", 10)], grants, True),
+            ("wildcard", identity, [grants[0], (grants[1][0].replace(r"\_", "_"),)], True),
+            ("extra grant", identity, grants + [("GRANT FILE ON *.* TO `mcp_ro`@`%`",)], True),
+            ("missing grant", identity, grants[:1], True), ("wrong password", identity, grants, False),
+        ):
+            with self.subTest(label=label):
+                connection, login = MagicMock(), MagicMock()
+                cursor = connection.cursor.return_value
+                cursor.fetchone.side_effect = [(1,), ("bk_listing",), (0,), ("",)]
+                cursor.fetchall.side_effect = [accounts, privileges]
+                login.return_value.cursor.return_value.fetchone.return_value = ("mcp_ro@%",)
+                if not valid_password:
+                    login.side_effect = ValueError("authentication failed")
+                if label in ("create", "reuse"):
+                    create_or_verify(connection, ("bk_listing",), "test-only", login)
+                    login.assert_called_once()
+                else:
+                    with self.assertRaises(ValueError):
+                        create_or_verify(connection, ("bk_listing",), "test-only", login)
+                sql = [call.args[0] for call in cursor.execute.call_args_list]
+                if label == "create":
+                    self.assertTrue(any(s.startswith("CREATE USER") and "IF NOT EXISTS" not in s for s in sql))
+                    self.assertFalse(any(s.startswith(("ALTER", "REVOKE")) for s in sql))
+                else:
+                    self.assertTrue(all(s.startswith(("SELECT", "SHOW")) for s in sql))
 
     def test_startup_rejects_missing_credentials_root_and_system_databases(self):
         env = {"MYSQL_PASSWORD": "test", "MYSQL_MCP_TOKEN": SETTINGS.token,

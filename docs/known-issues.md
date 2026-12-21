@@ -3354,3 +3354,17 @@ Auth、Gateway Docker readiness 均为健康；运行容器实际装载的 Auth/
 
 - **复现**：2026-12-21 在独立新卷完成轻量栈 `config-init`，A2A 账号和角色已登记，`BK-AGENT / DEFAULT_GROUP / rag-service.yaml` 能回读，但 Nacos 3.1 的 `/nacos/v3/admin/core/namespace/list` 不含 `BK-AGENT`。发布接口中的 tenant 与命名空间元数据不是同一项验证。
 - **当前处置**：本次仅在确认为新栈的实例以管理员创建 `namespaceId=BK-AGENT`，重新列举命名空间并逐字回读配置。受管首启尚未自动保证实体存在；后续新卷需独立核实，不应重置已有实例的命名空间或账号。关联 LR-545。
+
+## KI-417 [FIXED·本提交] 业务 MinIO 独立密钥未接入媒体服务
+
+- **发现**：根模板提供 `MINIO_ACCESS_KEY/SECRET_KEY`，但主 Compose 将管理口令注入公共应用环境，桶名也没有从 `.env` 传给媒体服务。只改根文件既不会服务端开户，也不会让媒体使用独立身份。
+- **修复**：`minio-init` 使用固定镜像内的 `mc` 创建或校验桶、非 root 身份和桶策略，已有身份/策略冲突不自动改密覆盖。只将对应应用密钥与桶名传给媒体；轻量 RAG、Milvus 的 MinIO 仍独立。Compose 回归检查其他 JVM 不获得应用密钥。关联 LR-547。
+
+## KI-418 [OPEN·独立回归] 平台授权静态脚本仍要求旧的单操作文本
+
+- **发现**：2026-12-21 在变更前的 `44b53fd7` 与 r01 环境改动后运行 `scripts/deploy/test_platform_operations_authorization.py`，均因 `Auth Agent trusted caller is missing operations: [BIND_EXECUTION]` 在首段退出。模板实际值为 `[BIND_EXECUTION, REFRESH_AUTHORIZATION]`，不是 `BIND_EXECUTION` 缺失。本次没有修改权限模板或放宽鉴权。需由授权模块核对批准的完整集合，再修正测试，其余尚未执行的断言不算通过。
+
+## KI-419 [已修·r01 本机] Redis 开发 CA 缺少证书签发用途，严格客户端握手失败
+
+- **复现**：2026-12-21，Python 3.14 `ssl.create_default_context(cafile=...)` 校验 r01 Redis 环回地址时返回 OpenSSL 错误 92；旧 CA 有 `CA:TRUE`，但没有 `keyUsage`。叶证书的 SAN、服务端 EKU 和 AKI 正确。普通客户端能连接，不能代替严格验链。
+- **修复与验收**：保留 CA 私钥、subject、SKI 和原有效期，仅补发含 critical `keyCertSign,cRLSign` 的 CA 公证书。未改叶证书或原 Java 信任库；新旧公证书可回退。Python 默认严格模式下实际 SET/GET/TTL 通过。Redis 与 Auth 原位重启后，旧 Java 信任仍可用，重启前有效令牌 `/auth/me` 返回 200，已注销令牌仍返回 401。

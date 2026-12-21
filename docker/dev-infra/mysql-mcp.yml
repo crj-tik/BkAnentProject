@@ -1,0 +1,51 @@
+name: bk-rag-infra-r01
+
+x-image: &image bk-rag-infra-r01-mysql-mcp:${APP_VERSION:?APP_VERSION required}
+x-database: &database
+  # 宿主 .env 的回环地址不适用于容器；使用已核对的 r01 MySQL 容器名，避免共享别名歧义。
+  MYSQL_HOST: bk-rag-dev-r01-mysql-1
+  MYSQL_PORT: "3306"
+  MYSQL_MCP_DATABASE_CEILING: bk_auth,bk_listing,bk_customer,bk_notification,bk_marketing,bk_agent,bk_memory,bk_interview,bk_platform_operations
+  MYSQL_MCP_DATABASES: ${MYSQL_MCP_DATABASES:-}
+
+services:
+  mysql-mcp-init:
+    image: *image
+    pull_policy: never
+    profiles: [init]
+    restart: "no"
+    command: ["python", "init_account.py", "--create-or-verify"]
+    environment:
+      <<: *database
+      MYSQL_PASSWORD: ${MYSQL_ROOT_PASSWORD:?MYSQL_ROOT_PASSWORD required}
+      MYSQL_MCP_PASSWORD: ${MYSQL_MCP_PASSWORD:?MYSQL_MCP_PASSWORD required}
+    networks: [dev]
+
+  mysql-mcp:
+    image: *image
+    pull_policy: never
+    build:
+      context: ./mysql-mcp
+      args:
+        APP_VERSION: ${APP_VERSION:?APP_VERSION required}
+        PYTHON_IMAGE: ${MYSQL_MCP_PYTHON_IMAGE:?pinned MYSQL_MCP_PYTHON_IMAGE required}
+    restart: unless-stopped
+    environment:
+      <<: *database
+      MYSQL_USER: mcp_ro
+      MYSQL_PASSWORD: ${MYSQL_MCP_PASSWORD:?MYSQL_MCP_PASSWORD required}
+      MYSQL_MCP_TOKEN: ${MYSQL_MCP_TOKEN:?MYSQL_MCP_TOKEN required}
+      MYSQL_MCP_MAX_ROWS: ${MYSQL_MCP_MAX_ROWS:-200}
+      MYSQL_MCP_QUERY_TIMEOUT_MS: ${MYSQL_MCP_QUERY_TIMEOUT_MS:-5000}
+    ports: ["127.0.0.1:18081:8000"]
+    healthcheck:
+      test: ["CMD", "python", "healthcheck.py"]
+      interval: 10s
+      timeout: 6s
+      retries: 5
+    networks: [dev]
+
+networks:
+  dev:
+    external: true
+    name: ${DEV_INFRA_NETWORK:-bk-rag-dev-r01_bk}

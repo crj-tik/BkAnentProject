@@ -124,6 +124,10 @@ fill_secret() { # $1=KEY $2=固定值或空；空则生成随机密钥
   generated=$((generated + 1))
 }
 fill_secret MYSQL_ROOT_PASSWORD
+# 仅同步已明确选择的宿主管理连接；自定义运行身份不能借用 root 的口令。
+if [ "$(env_value "$BK_ENV_FILE" MYSQL_USER '')" = root ] && [ -z "$(env_value "$BK_ENV_FILE" MYSQL_PASSWORD '')" ]; then
+  env_set "$BK_ENV_FILE" MYSQL_PASSWORD "$(env_value "$BK_ENV_FILE" MYSQL_ROOT_PASSWORD '')" || die '同步本机 MySQL 管理连接失败'
+fi
 fill_secret AUTH_TOKEN_SECRET
 # Compose 展开主文件时会校验所有服务的必填变量，包括未启用的面试服务。
 fill_secret INTERVIEW_TICKET_SECRET
@@ -134,6 +138,11 @@ fill_secret NACOS_AUTH_IDENTITY_KEY
 fill_secret NACOS_AUTH_IDENTITY_VALUE
 fill_secret MINIO_ROOT_USER "bkagent"
 fill_secret MINIO_ROOT_PASSWORD
+if [ "$PROFILE" = full ]; then
+  # 媒体服务用桶级身份，不回退对象存储管理员；既有应用口令不轮换。
+  fill_secret MINIO_ACCESS_KEY "bk-media-dev"
+  fill_secret MINIO_SECRET_KEY
+fi
 fill_secret MILVUS_MINIO_ROOT_USER "milvus-internal"
 fill_secret MILVUS_MINIO_ROOT_PASSWORD
 fill_secret MYSQL_MCP_PASSWORD
@@ -148,6 +157,13 @@ if [ "$PROFILE" = rag ] || [ "$PROFILE" = full ]; then
   fill_secret AUTH_RAG_RPC_RESPONSE_SECRET
   fill_secret CUSTOMER_LISTING_READ_SECRET
   fill_secret MARKETING_LISTING_READ_SECRET
+fi
+if [ "$PROFILE" = full ]; then
+  # 每个调用方向独立签名，配好密钥不等于启用对应业务功能。
+  fill_secret MEDIA_LISTING_AUTH_SECRET
+  fill_secret LISTING_CUSTOMER_VERIFY_SIGNING_SECRET
+  fill_secret CUSTOMER_LISTING_INQUIRY_VERIFY_SECRET
+  fill_secret CUSTOMER_COMPARISON_VERIFY_SECRET
 fi
 if [ "$PROFILE" = full ] || [ "$PROFILE" = platform-preview ] || [ "$PROFILE" = rag ]; then
   fill_secret PLATFORM_OPERATIONS_DB_PASSWORD

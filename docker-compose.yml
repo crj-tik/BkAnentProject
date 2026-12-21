@@ -24,8 +24,6 @@ x-app-environment: &app-environment
   MINIO_HOST: minio
   MINIO_PORT: "9000"
   MINIO_ENDPOINT: http://minio:9000
-  MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:-}
-  MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:?Explicit MINIO_ROOT_PASSWORD required}
   MINIO_PUBLIC_BASE_URL: ${MINIO_PUBLIC_BASE_URL:-http://127.0.0.1:19000}
   AUTH_TOKEN_SECRET: ${AUTH_TOKEN_SECRET:?Explicit AUTH_TOKEN_SECRET required}
   SERVICE_IDENTITY_PRIVATE_KEY_FILE: /run/secrets/service-identity.pem
@@ -312,20 +310,23 @@ services:
     networks: [bk]
 
   minio-init:
-    image: ${MINIO_MC_IMAGE:?Explicit MINIO_MC_IMAGE required}
+    # 固定服务端镜像已经包含 mc，避免旧开发机缺少单独的客户端镜像。
+    image: ${MINIO_IMAGE:?Explicit MINIO_IMAGE required}
     profiles: [full]
     depends_on:
       minio:
         condition: service_healthy
-    entrypoint: ["/bin/sh", "-ec"]
-    command:
-      - |
-        mc alias set local http://minio:9000 "$${MINIO_ROOT_USER}" "$${MINIO_ROOT_PASSWORD}"
-        mc mb --ignore-existing "local/$${MINIO_BUCKET}"
-        echo "MinIO bucket $${MINIO_BUCKET} is ready"
+    entrypoint: ["/bin/sh", "/opt/minio-init.sh"]
+    read_only: true
+    tmpfs: [/tmp]
+    volumes:
+      - ./docker/dev-infra/minio-init.sh:/opt/minio-init.sh:ro
     environment:
+      MC_CONFIG_DIR: /tmp/mc
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?Explicit MINIO_ROOT_PASSWORD required}
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-}
       MINIO_BUCKET: ${MINIO_BUCKET:-generated-assets}
     networks: [bk]
     restart: "no"
@@ -698,6 +699,10 @@ services:
     environment:
       <<: [*app-environment, *a2a-agent-environment]
       SERVICE_ARTIFACT: media-worker-service-1.0.0-SNAPSHOT.jar
+      # 只向实际访问对象的服务注入桶级身份，其他业务 JVM 不取得对象存储口令。
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-}
+      MINIO_BUCKET: ${MINIO_BUCKET:-generated-assets}
       A2A_PUBLIC_BASE_URL: http://media-worker-service:9007
       MEDIA_MEMORY_V2_COMPRESSION_ENABLED: ${MEDIA_MEMORY_V2_COMPRESSION_ENABLED:-false}
       MEDIA_LISTING_AUTH_SECRET: ${MEDIA_LISTING_AUTH_SECRET:-}

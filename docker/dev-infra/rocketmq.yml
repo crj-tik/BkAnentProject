@@ -1,0 +1,77 @@
+name: bk-rag-infra-r01
+
+x-rocketmq: &rocketmq
+  image: ${ROCKETMQ_IMAGE:?ROCKETMQ_IMAGE must be set in .env}
+  logging:
+    driver: json-file
+    options:
+      max-size: 10m
+      max-file: "2"
+
+services:
+  rocketmq-namesrv:
+    <<: *rocketmq
+    networks: [bk]
+    command: ["sh", "mqnamesrv"]
+    mem_limit: 256m
+    cpus: 1
+    environment:
+      JAVA_OPT_EXT: -Xms64m -Xmx96m -Xmn24m -XX:MaxDirectMemorySize=32m -XX:MaxMetaspaceSize=80m -XX:ActiveProcessorCount=1
+    ports:
+      - "127.0.0.1:${ROCKETMQ_NAMESRV_EXPOSED_PORT:-9876}:9876"
+    healthcheck:
+      test: ["CMD", "bash", "-c", "</dev/tcp/127.0.0.1/9876"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+
+  rocketmq-store-init:
+    <<: *rocketmq
+    network_mode: none
+    user: "0:0"
+    mem_limit: 32m
+    entrypoint: ["sh", "-ec"]
+    # 只初始化新空卷的根目录；非空且属主异常时退出，不递归修改已有数据（KI-90）。
+    command:
+      - |
+        store=/home/rocketmq/store
+        if [ "$$(stat -c %u:%g "$$store")" != '3000:3000' ]; then
+          test -z "$$(ls -A "$$store")"
+          chown 3000:3000 "$$store"
+        fi
+    volumes:
+      - rocketmq-broker-data:/home/rocketmq/store
+
+  rocketmq-broker:
+    <<: *rocketmq
+    networks: [bk]
+    command: ["sh", "mqbroker", "-n", "rocketmq-namesrv:9876", "-c", "/home/rocketmq/r01-rocketmq-broker.conf"]
+    depends_on:
+      rocketmq-namesrv:
+        condition: service_healthy
+      rocketmq-store-init:
+        condition: service_completed_successfully
+    mem_limit: 640m
+    cpus: 2
+    environment:
+      JAVA_OPT_EXT: -Xms160m -Xmx224m -Xmn56m -XX:MaxDirectMemorySize=96m -XX:MaxMetaspaceSize=112m -XX:ActiveProcessorCount=2
+    # 客户端按注册路由直连，宿主映射须与 Broker 公告端口一致。
+    ports:
+      - "127.0.0.1:10911:10911"
+      - "127.0.0.1:10909:10909"
+    volumes:
+      - rocketmq-broker-data:/home/rocketmq/store
+      - ./docker/dev-infra/rocketmq-broker.conf:/home/rocketmq/r01-rocketmq-broker.conf:ro
+    healthcheck:
+      test: ["CMD", "bash", "-c", "</dev/tcp/127.0.0.1/10911"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+
+networks:
+  bk:
+    external: true
+    name: ${DEV_INFRA_NETWORK:-bk-rag-dev-r01_bk}
+
+volumes:
+  rocketmq-broker-data:
