@@ -1,6 +1,8 @@
 package com.bkanent.rag.evaluation;
 
 import com.bkanent.common.rag.*;
+import com.bkanent.common.rpc.RagRetrievalRpcService;
+import com.bkanent.rag.storage.RagSpaceRegistry;
 import com.bkanent.rag.config.RagSecurityProperties;
 import com.bkanent.rag.retrieval.RagRetrievalService;
 import com.bkanent.rag.rpc.MemoryRagRetrievalRpcServiceImpl;
@@ -93,12 +95,17 @@ final class RagReplayAuthorization {
         return RagScopeSigner.sign(scope, bytes(ownerKey));
     }
 
-    private RagAccessControl access(RagReplayFixture fixture) {
+    RagAccessControl access(RagSpaceRegistry fixture) {
         return new RagAccessControl(fixture, security, () -> this::resolve,
                 Clock.fixed(RagDataset.CLOCK, ZoneOffset.UTC));
     }
 
-    RagSearchResponse searchPrivate(RagReplayFixture fixture, RagRetrievalService retrieval, RagSearchRequest request) {
+    void verifyPrivateScope(MemoryRagAuthorizationScope scope, RagSearchRequest request) {
+        MemoryRagScopeSigner.verify(scope, "owner", bytes(ownerKey), request, Long.toString(actor),
+                "marketing", "marketing-agent", RagDataset.CLOCK);
+    }
+
+    RagSearchResponse searchPrivate(RagSpaceRegistry fixture, RagRetrievalService retrieval, RagSearchRequest request) {
         String hash = RagCanonicalHash.requestHash(request);
         var scope = new MemoryRagAuthorizationScope(1, "owner", issuer, Long.toString(actor), "marketing",
                 "marketing-agent", "dev-context", null, MemoryRagRecordType.PREFERENCE_HISTORY, request.spaceId(),
@@ -111,8 +118,11 @@ final class RagReplayAuthorization {
 
     RagSearchResponse search(RagReplayFixture fixture, RagRetrievalService retrieval,
                              RagSearchRequest request, Scenario scenario) {
+        return search(new RagRetrievalRpcServiceImpl(access(fixture), retrieval), request, scenario);
+    }
+
+    RagSearchResponse search(RagRetrievalRpcService rpc, RagSearchRequest request, Scenario scenario) {
         withdraw = scenario == Scenario.WITHDRAW;
-        var rpc = new RagRetrievalRpcServiceImpl(access(fixture), retrieval);
         var token = versioned ? null : credentials;
         long issued = scenario == Scenario.EXPIRED ? NOW - 120 : NOW;
         var envelope = new RagAuthEnvelope(1, "owner", "rag-service", issuer, RagOperation.SEARCH,

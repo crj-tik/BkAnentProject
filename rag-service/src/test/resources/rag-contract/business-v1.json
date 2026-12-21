@@ -1,0 +1,63 @@
+{
+  "schemaVersion": 1,
+  "source": "OFFLINE_CONTRACT",
+  "dataset": "listing-53901-v1",
+  "privateMemory": {
+    "spaceId":"memory.v2.preference-history.marketing.marketing-agent","ownerId":"7","domainId":"marketing","agentId":"marketing-agent","conversationId":"dev-context",
+    "search":{"contractVersion":1,"requestId":"replaced-per-case","spaceId":"memory.v2.preference-history.marketing.marketing-agent","query":"交通","semanticRerank":true,"rerankCandidates":10,"candidateLimit":5},
+    "blocks":[{"id":"a","body":"偏好地铁"},{"id":"b","body":"已撤回的偏好"}]
+  },
+  "cases": {
+    "agent.listing": {
+      "input": {"contractVersion":1,"requestId":"dev-filter-0","query":"澄川云居找两室一厅，面积正好70平方米，总价不超过350万元","layout":"两室一厅","minArea":70,"maxArea":70,"maxTotalPrice":350,"keywordTopK":100,"vectorTopK":100,"topK":5},
+      "expected": {"caller":"agent-service","audience":"listing-master-service","operation":"SEARCH","actorMode":"USER","actorId":"7","directRagError":"AUTHENTICATION_FAILED"}
+    },
+    "agent.memory": {
+      "input": {"search":{"contractVersion":1,"requestId":"agent-preference","spaceId":"memory.preference","query":"我的交通偏好","recall":{"hybrid":true,"keywordCandidates":100,"vectorCandidates":100},"semanticRerank":true,"rerankCandidates":100,"candidateLimit":5,"failurePolicy":"STRICT"},"topK":5},
+      "expected": {"caller":"agent-service","audience":"memory-service","operation":"SEARCH","actorMode":"USER","actorId":"7","directRagError":"AUTHENTICATION_FAILED"}
+    },
+    "listing.request": {
+      "input": {"domainCase":"agent.listing","devQueryId":"dev-filter-0"},
+      "expected": {"contractVersion":1,"requestId":"dev-filter-0","spaceId":"listing.knowledge","query":"澄川云居找两室一厅，面积正好70平方米，总价不超过350万元","filters":[{"field":"layout","op":"EQ","value":{"type":"STRING","scalar":"两室一厅"}},{"field":"area","op":"GTE","value":{"type":"NUMBER","scalar":"70"}},{"field":"area","op":"LTE","value":{"type":"NUMBER","scalar":"70"}},{"field":"totalPrice","op":"LTE","value":{"type":"NUMBER","scalar":"350"}}],"recall":{"hybrid":true,"keywordCandidates":100,"vectorCandidates":100},"semanticRerank":true,"rerankCandidates":200,"candidateLimit":5,"failurePolicy":"STRICT"}
+    },
+    "listing.maxCounts": {"input":{"contractVersion":1,"requestId":"max","query":"数量上界","keywordTopK":500,"vectorTopK":500,"topK":200},"expected":{"error":null,"candidateLimit":200,"rerankCandidates":500}},
+    "listing.routeOverflow": {"input":{"contractVersion":1,"requestId":"overflow","query":"数量上界","keywordTopK":501,"vectorTopK":500,"topK":200},"expected":{"error":"INVALID_ARGUMENT"}},
+    "listing.poolOverflow": {"input":{"contractVersion":1,"requestId":"pool","query":"数量上界","keywordTopK":2,"vectorTopK":2,"topK":5},"expected":{"error":"INVALID_ARGUMENT"}},
+    "listing.outputOverflow": {"input":{"contractVersion":1,"requestId":"output","query":"数量上界","keywordTopK":500,"vectorTopK":500,"topK":201},"expected":{"error":"INVALID_ARGUMENT"}},
+    "listing.readback": {
+      "input": {
+        "request":{"contractVersion":1,"requestId":"dev-single-0","query":"查查澄川云居的在售房源","keywordTopK":100,"vectorTopK":100,"topK":5},
+        "returnIds":["listing:539010002","listing:539010003","listing:539010001","listing:539010000"],
+        "current":[
+          {"revision":1,"listing":{"id":539010000,"title":"澄川云居·1栋","address":"澄川云居路1号","layout":"两室一厅","area":70,"totalPrice":350,"status":"ON_SALE","floorLevel":"中层","decoration":"2018年完成木地板装修","schoolZone":"澄川云居实验小学划片记录","traffic":"步行300米至澄川云居站","verificationStatus":"VERIFIED"}},
+          {"revision":1,"listing":{"id":539010002,"title":"澄川云居·3栋","address":"澄川云居路3号","layout":"一室一厅","area":72,"totalPrice":350.2,"status":"ON_SALE","floorLevel":"中层","decoration":"2020年完成木地板装修","schoolZone":"澄川云居实验小学划片记录","verificationStatus":"VERIFIED"}},
+          {"revision":2,"listing":{"id":539010001,"status":"ON_SALE"}},
+          {"revision":1,"listing":{"id":539010003,"status":"OFFLINE"}}
+        ]
+      },
+      "expected": {"orderedIds":["listing:539010002","listing:539010000"],"titles":["澄川云居·3栋","澄川云居·1栋"]}
+    },
+    "listing.expandOnce": {
+      "input":{"request":{"contractVersion":1,"requestId":"expand-once","query":"在售房源","keywordTopK":20,"vectorTopK":20,"topK":1},"rowsCase":"listing.readback","batches":[["listing:539010003"],["listing:539010002","listing:539010000"]]},
+      "expected":{"keywordBudgets":[20,200],"limits":[1,2],"orderedIds":["listing:539010002"],"titles":["澄川云居·3栋"]}
+    },
+    "listing.noExpansionBudget": {
+      "input":{"request":{"contractVersion":1,"requestId":"exhausted","query":"在售房源","keywordTopK":500,"vectorTopK":500,"topK":1},"rowsCase":"listing.readback","batches":[["listing:539010003"]]},
+      "expected":{"keywordBudgets":[500],"limits":[1],"orderedIds":[],"titles":[]}
+    },
+    "listing.filteredReadback": {
+      "input":{"domainCase":"agent.listing","rowsCase":"listing.readback","returnIds":["listing:539010002","listing:539010000"]},
+      "expected":{"orderedIds":["listing:539010000"],"titles":["澄川云居·1栋"]}
+    },
+    "auth.legacy": {"input":{"devQueryId":"dev-filter-0","versioned":false,"scenario":"VALID"},"expected":{"error":null,"resolutions":2,"bearerForwarded":true,"ids":["listing:539010000"]}},
+    "auth.versioned": {"input":{"devQueryId":"dev-filter-0","versioned":true,"scenario":"VALID"},"expected":{"error":null,"resolutions":0,"bearerForwarded":false,"ids":["listing:539010000"]}},
+    "auth.tampered": {"input":{"devQueryId":"dev-filter-0","versioned":true,"scenario":"TAMPER"},"expected":{"error":"AUTHENTICATION_FAILED","resolutions":0,"bearerForwarded":false,"ids":[]}},
+    "auth.expired": {"input":{"devQueryId":"dev-filter-0","versioned":false,"scenario":"EXPIRED"},"expected":{"error":"AUTHENTICATION_EXPIRED","resolutions":0,"bearerForwarded":true,"ids":[]}},
+    "auth.withdrawn": {"input":{"devQueryId":"dev-filter-0","versioned":false,"scenario":"WITHDRAW"},"expected":{"error":"AUTHENTICATION_FAILED","resolutions":2,"bearerForwarded":true,"ids":[]}},
+    "memory.partial": {"input":{"requestId":"permit-partial","readable":["a"],"fault":"NONE"},"expected":{"error":null,"steps":["permit","rerank"],"rerankSources":["a"],"returnSources":["a"]}},
+    "memory.withdrawn": {"input":{"requestId":"permit-withdrawn","readable":[],"fault":"NONE"},"expected":{"error":null,"steps":["permit"],"rerankSources":[],"returnSources":[]}},
+    "memory.wrongRequest": {"input":{"requestId":"permit-bound","readable":["a"],"fault":"WRONG_REQUEST"},"expected":{"error":"DEPENDENCY_UNAVAILABLE","steps":["permit"],"rerankSources":[],"returnSources":[]}},
+    "memory.outsidePool": {"input":{"requestId":"permit-pool","readable":["a"],"fault":"OUTSIDE_POOL"},"expected":{"error":"DEPENDENCY_UNAVAILABLE","steps":["permit"],"rerankSources":[],"returnSources":[]}},
+    "memory.unavailable": {"input":{"requestId":"permit-down","readable":["a"],"fault":"UNAVAILABLE"},"expected":{"error":"DEPENDENCY_UNAVAILABLE","steps":["permit"],"rerankSources":[],"returnSources":[]}}
+  }
+}

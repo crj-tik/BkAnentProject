@@ -12,6 +12,8 @@
 
 **修订 4 变更。** 不部署本地 Embedding 或 Reranker，不下载权重，不加入旧重排网络。仅 `rag-service` 经 HTTPS 调用硅基流动 `BAAI/bge-m3` 和 `BAAI/bge-reranker-v2-m3`，保留 ES 和 Milvus。R02 中的 Docker、磁盘、构建网络等阻塞需分别复查。本单只确认配置及连通前提，禁止发送推理请求、装载数据或动用其他任务资源。
 
+**适用范围（T05 分段后）**　第 3～4 节的五 JVM、R04 READY 及恢复检查仍是完整环境要求，第 5～6 节关于「T05 通过才开发」的旧表述仅指现在的 T05-DEV 开发准入，不要求先取得 R04 READY。T05-LIVE 仍需完整真实环境，在首次正式对比或验收（包括 T13 真实 A/B）前通过。以现行[任务依赖表](../openspec/changes/upgrade-isolated-rag-retrieval/tasks.md)和[T05 分段执行单](rag-t05-001-handoff.md)区分两者；本环境单的权限和历史回执不变。
+
 ## 1. 认准项目和责任
 
 | 项目 | 约定 |

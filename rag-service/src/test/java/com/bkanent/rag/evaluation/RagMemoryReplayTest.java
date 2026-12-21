@@ -5,6 +5,9 @@ import com.bkanent.rag.rerank.RerankValidator;
 import com.bkanent.rag.retrieval.RagRetrievalService;
 import com.bkanent.rag.retrieval.RecallHit;
 import com.bkanent.rag.storage.ProjectionFilters;
+import com.bkanent.common.rpc.RagCandidateAuthorizationRpcService;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.TestInstance;
@@ -27,7 +30,7 @@ class RagMemoryReplayTest {
     private static final String HISTORY = MemoryRagSpaceIds.spaceId(MemoryRagRecordType.PREFERENCE_HISTORY,
             "marketing", "marketing-agent");
     private static final String ALLOWED = "偏好地铁";
-    private static final String DENIED = "已撤回的偏好";
+    private RagBusinessContract contract;
     private final Map<String, List<Map<RagRecallMode, RecallHit>>> data = new HashMap<>();
     private RagReplayFixture fixture;
 
@@ -51,8 +54,13 @@ class RagMemoryReplayTest {
         preference("7", "old", false, "失效偏好");
         add(CONSTRAINT, RagDocumentIds.constraint("rule"), new RagDocument("system_constraint", "rule",
                 "合成约束", Map.of("constraintKey", RagValue.string("rule"), "active", RagValue.bool(true))));
-        history("a", "7", "marketing", "marketing-agent", true, ALLOWED);
-        history("b", "7", "marketing", "marketing-agent", true, DENIED);
+        contract = RagBusinessContract.load();
+        var memory = contract.privateMemory();
+        assertEquals(HISTORY, memory.required("spaceId").asText());
+        for (var block : memory.required("blocks")) {
+            history(block.required("id").asText(), memory.required("ownerId").asText(), memory.required("domainId").asText(),
+                    memory.required("agentId").asText(), true, block.required("body").asText());
+        }
         history("c", "8", "marketing", "marketing-agent", true, "跨主体");
         history("d", "7", "other", "marketing-agent", true, "跨领域");
         history("e", "7", "marketing", "other-agent", true, "跨助手");
@@ -83,12 +91,11 @@ class RagMemoryReplayTest {
                 "fragmentIndex", RagValue.number(0), "fragmentCount", RagValue.number(1))));
     }
 
-    private enum Grant { PARTIAL, NONE, UNAVAILABLE, UNKNOWN_ID }
-
     private final class Attempt {
         final AtomicInteger recalls = new AtomicInteger();
         final List<String> steps = new ArrayList<>();
         final List<String> reranked = new ArrayList<>();
+        final List<String> rerankSources = new ArrayList<>();
 
         private RagRetrievalService.Recall route(RagRecallMode mode) {
             return (space, query, filters, limit, remaining) -> {
@@ -99,45 +106,57 @@ class RagMemoryReplayTest {
             };
         }
 
-        private Set<String> permit(RagCandidateAuthorizationRequest check, MemoryRagAuthorizationScope scope,
-                                   RagSearchRequest request, Grant grant) {
-            steps.add("permit");
-            assertEquals(request, check.search());
-            assertEquals(RagCanonicalHash.requestHash(request), scope.requestHash());
-            assertEquals("7", scope.ownerId());
-            var expected = data.get(HISTORY).subList(0, 2).stream().map(row -> row.get(RagRecallMode.KEYWORD))
-                    .map(hit -> {
-                        var c = hit.candidate();
-                        return new RagCandidateReference(c.documentId(), c.sourceType(), c.sourceId(),
-                                c.projectionVersion(), c.schemaVersion(), hit.contentHash());
-                    }).toList();
-            assertEquals(2, check.candidates().size());
-            assertEquals(Set.copyOf(expected), Set.copyOf(check.candidates()));
-            return switch (grant) {
-                case PARTIAL -> Set.of(expected.get(0).documentId());
-                case NONE -> Set.of();
-                case UNAVAILABLE -> throw new IllegalStateException("模拟许可服务不可用");
-                case UNKNOWN_ID -> Set.of(expected.get(0).documentId(), "unknown");
+        private RagCandidateAuthorizationRpcService callback(RagSearchRequest request, RagReplayAuthorization auth,
+                                                              JsonNode input, String temporaryKey) {
+            return (check, proof, scope) -> {
+                steps.add("permit");
+                assertNotNull(input, "旧空间不应调用候选许可");
+                RagBusinessContract.verifyCallback(check, proof, temporaryKey);
+                auth.verifyPrivateScope(scope, check.search());
+                assertEquals(request, check.search());
+                var references = data.get(HISTORY).subList(0, 2).stream().map(row -> row.get(RagRecallMode.KEYWORD))
+                        .map(hit -> {
+                            var c = hit.candidate();
+                            return new RagCandidateReference(c.documentId(), c.sourceType(), c.sourceId(),
+                                    c.projectionVersion(), c.schemaVersion(), hit.contentHash());
+                        }).toList();
+                assertEquals(references, check.candidates());
+                assertEquals(contract.privateMemory().required("conversationId").asText(), scope.conversationId());
+                var readable = RagBusinessContract.strings(input.required("readable"));
+                var ids = new ArrayList<>(references.stream().filter(r -> readable.contains(r.sourceId()))
+                        .map(RagCandidateReference::documentId).toList());
+                String id = request.requestId();
+                switch (input.required("fault").asText()) {
+                    case "WRONG_REQUEST" -> id += "-other";
+                    case "OUTSIDE_POOL" -> ids.add("outside-pool");
+                    case "UNAVAILABLE" -> throw new IllegalStateException("模拟许可服务不可用");
+                    case "NONE" -> { }
+                    default -> throw new AssertionError("未知故障");
+                }
+                return new RagCandidateAuthorizationResponse(1, id, ids);
             };
         }
 
-        RagSearchResponse run(String space, boolean versioned, long actor, Grant grant, RagFailurePolicy policy) {
-            var request = new RagSearchRequest(1, "dev-memory-" + grant, space, "交通", List.of(),
-                    null, null, true, 10, 5, policy).normalized();
+        RagSearchResponse run(String space, boolean versioned, long actor, JsonNode input, RagFailurePolicy policy) {
+            boolean privateSpace = HISTORY.equals(space);
+            var auth = RagReplayAuthorization.memory(versioned, actor, privateSpace ? RagOperation.MEMORY_SEARCH : RagOperation.SEARCH);
+            var sample = (ObjectNode) contract.privateMemory().required("search");
+            sample.put("requestId", privateSpace ? input.required("requestId").asText() : "dev-memory-control");
+            sample.put("spaceId", space);
+            sample.put("failurePolicy", policy.name());
+            var request = RagBusinessContract.dto(sample, RagSearchRequest.class).normalized();
+            String temporaryKey = UUID.randomUUID().toString();
+            var adapter = RagBusinessContract.memoryAuthorizer(callback(request, auth, input, temporaryKey), temporaryKey);
             var retrieval = new RagRetrievalService(fixture, route(RagRecallMode.KEYWORD), route(RagRecallMode.VECTOR),
                     (query, candidates, profile) -> {
                         steps.add("rerank");
-                        candidates.forEach(c -> reranked.add(c.content()));
+                        candidates.forEach(c -> { reranked.add(c.content()); rerankSources.add(c.sourceId()); });
                         var scores = IntStream.range(0, candidates.size())
                                 .mapToObj(i -> new RerankValidator.RankedIndex(i, 0.8)).toList();
                         return new RerankValidator().apply(candidates, scores, profile);
-                    }, fixture.ledger::visible, (check, scope) -> permit(check, scope, request, grant), 2);
+                    }, fixture.ledger::visible, adapter, 2);
             try {
-                if (HISTORY.equals(space)) {
-                    var auth = RagReplayAuthorization.memory(versioned, actor, RagOperation.MEMORY_SEARCH);
-                    return auth.searchPrivate(fixture, retrieval, request);
-                }
-                var auth = RagReplayAuthorization.memory(versioned, actor, RagOperation.SEARCH);
+                if (privateSpace) return auth.searchPrivate(fixture, retrieval, request);
                 return auth.search(fixture, retrieval, request, RagReplayAuthorization.Scenario.VALID);
             } finally {
                 retrieval.close();
@@ -162,7 +181,7 @@ class RagMemoryReplayTest {
     @ValueSource(booleans = {false, true})
     void onlyActivePreferenceForSignedUser(boolean versioned) {
         var attempt = new Attempt();
-        var response = attempt.run(PREFERENCE, versioned, 7, Grant.UNAVAILABLE, RagFailurePolicy.STRICT);
+        var response = attempt.run(PREFERENCE, versioned, 7, null, RagFailurePolicy.STRICT);
         assertEquals(List.of("rerank"), attempt.steps);
         assertSingle(attempt, response, ALLOWED);
     }
@@ -173,7 +192,7 @@ class RagMemoryReplayTest {
         var attempt = new Attempt();
         long reads = fixture.ledgerReads();
         var error = assertThrows(RagException.class, () ->
-                attempt.run(PREFERENCE, versioned, 8, Grant.UNAVAILABLE, RagFailurePolicy.STRICT));
+                attempt.run(PREFERENCE, versioned, 8, null, RagFailurePolicy.STRICT));
         assertEquals(RagErrorCode.FORBIDDEN, error.code());
         assertEquals(0, attempt.recalls.get());
         assertEquals(reads, fixture.ledgerReads());
@@ -185,41 +204,33 @@ class RagMemoryReplayTest {
     void constraintDoesNotExerciseCandidateGrant(boolean versioned) {
         assertFalse(fixture.require(CONSTRAINT).candidateAuthorizationRequired());
         var attempt = new Attempt();
-        var response = attempt.run(CONSTRAINT, versioned, 7, Grant.UNAVAILABLE, RagFailurePolicy.STRICT);
+        var response = attempt.run(CONSTRAINT, versioned, 7, null, RagFailurePolicy.STRICT);
         assertEquals(List.of("rerank"), attempt.steps);
         assertSingle(attempt, response, "合成约束");
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void permissionCheckedAfterFusionBeforeAnyRerank(boolean versioned) {
+    @ValueSource(strings = {"memory.partial", "memory.withdrawn", "memory.wrongRequest", "memory.outsidePool", "memory.unavailable"})
+    void verifyPrivateCallbackBeforeAnyBodyLeaves(String id) {
         assertTrue(fixture.require(HISTORY).candidateAuthorizationRequired());
-        var attempt = new Attempt();
-        var response = attempt.run(HISTORY, versioned, 7, Grant.PARTIAL, RagFailurePolicy.STRICT);
-        assertEquals(List.of("permit", "rerank"), attempt.steps);
-        assertSingle(attempt, response, ALLOWED);
-    }
-
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void revokedPoolNeverReachesRerank(boolean versioned) {
-        var attempt = new Attempt();
-        var response = attempt.run(HISTORY, versioned, 7, Grant.NONE, RagFailurePolicy.STRICT);
-        assertEquals(List.of("permit"), attempt.steps);
-        assertTrue(response.candidates().isEmpty());
-        assertTrue(attempt.reranked.isEmpty());
-    }
-
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void brokenGrantCannotDegradeIntoUnfilteredResults(boolean versioned) {
-        for (var grant : List.of(Grant.UNAVAILABLE, Grant.UNKNOWN_ID)) {
+        var expected = contract.expected(id);
+        var bodies = new HashMap<String, String>();
+        for (var block : contract.privateMemory().required("blocks")) bodies.put(block.required("id").asText(), block.required("body").asText());
+        for (boolean versioned : List.of(false, true)) {
             for (var policy : RagFailurePolicy.values()) {
                 var attempt = new Attempt();
-                var error = assertThrows(RagException.class, () -> attempt.run(HISTORY, versioned, 7, grant, policy));
-                assertEquals(RagErrorCode.DEPENDENCY_UNAVAILABLE, error.code());
-                assertEquals(List.of("permit"), attempt.steps);
-                assertTrue(attempt.reranked.isEmpty());
+                RagErrorCode error = null;
+                List<RagCandidate> returned = List.of();
+                try {
+                    var response = attempt.run(HISTORY, versioned, 7, contract.input(id), policy);
+                    assertFalse(response.degraded());
+                    returned = response.candidates();
+                    if (!returned.isEmpty()) assertSingle(attempt, response, bodies.get(returned.get(0).sourceId()));
+                } catch (RagException failure) { error = failure.code(); }
+                RagBusinessContract.assertMemory(expected, error, attempt.steps, attempt.rerankSources,
+                        returned.stream().map(RagCandidate::sourceId).toList());
+                assertEquals(2, attempt.recalls.get());
+                assertEquals(RagBusinessContract.strings(expected.required("rerankSources")).stream().map(bodies::get).toList(), attempt.reranked);
             }
         }
     }

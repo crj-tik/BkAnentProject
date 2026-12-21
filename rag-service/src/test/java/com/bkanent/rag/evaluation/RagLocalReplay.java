@@ -57,7 +57,7 @@ final class RagLocalReplay {
         return fixture.recall(mode, query, filters, limit);
     }
 
-    private RagRetrievalService service() {
+    RagRetrievalService service() {
         return new RagRetrievalService(fixture,
                 (space, q, filters, limit, time) -> recall(RagRecallMode.KEYWORD, q, filters, limit),
                 (space, q, filters, limit, time) -> recall(RagRecallMode.VECTOR, q, filters, limit),
