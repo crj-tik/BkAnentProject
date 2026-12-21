@@ -4751,3 +4751,11 @@
 **根因**　`.env` 和 Compose 只能给客户端传参，不能证明旧卷上已建同一身份；只验证健康端口会漏掉错密、过权或桶名不匹配。主栈和 Milvus 内部的 MinIO 还是两个不同的权限域。验证时分别做允许和拒绝的真实操作，不能靠全局管理员读写模拟普通用户。
 
 **位置与关联**　`docker/dev-infra/`、`docker-compose.yml`、`mysql-mcp/init_account.py`、`docs/r01-dev-infrastructure.md`。关联 LR-8、LR-545、KI-415。
+
+## LR-548 Nacos 发布占位符，配置归属以服务进程和线上前像分别核对
+
+**结论**　r01 只同步活动服务的明确 Data ID，在 `BK-AGENT / DEFAULT_GROUP` 存储 `${...}` 模板。宿主与容器使用各自可达的端点；凭据按实际消费方向注入。对已存在的配置，只有与目标相同或与可信受管基线一致才能继续；未知在线改动不覆盖。
+
+**根因**　发布时替换密码会让它们进入 Nacos 的历史版本；根 `.env` 的回环地址、宿主 CA 路径也不能直接给容器。单纯回读成功既无法证明覆盖前没有人工修改，也不能证明尚未启动的服务已经取得正确身份。发布证据与运行态证据必须分别记录。
+
+**位置与关联**　`nacos/README.md`、`scripts/deploy/r01-nacos-sync.py`、`docker-compose.yml`、`docs/r01-dev-infrastructure.md`。关联 LR-545、LR-547、KI-416。

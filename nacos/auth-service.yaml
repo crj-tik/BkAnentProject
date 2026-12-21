@@ -1,11 +1,15 @@
 spring:
   data:
     redis:
-      host: ${REDIS_HOST:10.117.102.54}
+      host: ${REDIS_HOST:redis}
       port: ${REDIS_PORT:6379}
+      username: ${REDIS_USERNAME:}
       password: ${REDIS_PASSWORD:}
+      # Auth 撤销连接的 SPRING_DATA_REDIS_* 优先；私有 CA 用启动环境的 PEM bundle，无需时不设置 bundle 名。
+      ssl:
+        enabled: ${REDIS_TLS:false}
   datasource:
-    url: jdbc:mysql://${MYSQL_HOST:10.117.102.54}:${MYSQL_PORT:3306}/${MYSQL_DB_AUTH:bk_auth}?useUnicode=true&characterEncoding=UTF-8&serverTimezone=Asia/Shanghai
+    url: jdbc:mysql://${MYSQL_HOST:mysql}:${MYSQL_PORT:3306}/${MYSQL_DB_AUTH:bk_auth}?${MYSQL_PARAMS:useUnicode=true&characterEncoding=UTF-8&serverTimezone=Asia/Shanghai}
     username: ${MYSQL_USER}
     password: ${MYSQL_PASSWORD}
     driver-class-name: com.mysql.cj.jdbc.Driver
@@ -150,7 +154,7 @@ auth:
       protected-writer-configured: ${AUTHZ_REDIS_WRITER_CONFIGURED:false}
       namespace: authz
       channel: authz:versions
-      host: ${AUTHZ_REDIS_HOST:${REDIS_HOST:10.117.102.54}}
+      host: ${AUTHZ_REDIS_HOST:${REDIS_HOST:redis}}
       port: ${AUTHZ_REDIS_PORT:6380}
       username: authz-writer
       password: ${AUTHZ_REDIS_WRITER_PASSWORD:}
@@ -237,9 +241,9 @@ service:
     mode: ${SERVICE_READINESS_MODE:distributed}
     required-dependencies: ${SERVICE_READINESS_REQUIRED_DEPENDENCIES:nacos,database,redis}
     endpoints:
-      nacos: "${NACOS_SERVER:10.117.102.54:8848}"
-      database: "${MYSQL_HOST:10.117.102.54}:${MYSQL_PORT:3306}"
-      redis: "${REDIS_HOST:10.117.102.54}:${REDIS_PORT:6379}"
+      nacos: "${NACOS_SERVER:nacos:8848}"
+      database: "${MYSQL_HOST:mysql}:${MYSQL_PORT:3306}"
+      redis: "${spring.data.redis.host}:${spring.data.redis.port}"
 
 mybatis-plus:
   mapper-locations: classpath:/mapper/*.xml

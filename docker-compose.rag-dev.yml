@@ -101,6 +101,7 @@ services:
     mem_limit: 1024m
     environment:
       JAVA_OPTS: -Xms128m -Xmx448m -XX:ActiveProcessorCount=2
+      RAG_MYSQL_USER: rag_runtime
       MYSQL_USER: rag_runtime
       MYSQL_DB_RAG: bk_rag
       RAG_MAX_CONCURRENCY: "2"

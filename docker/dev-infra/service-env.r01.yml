@@ -1,0 +1,68 @@
+# 与主编排合并，仅用于显式指定的业务 JVM；不要用此组合启动基础设施或重复启动附属 Auth。
+# 输入 --env-file .env --env-file .secrets/rag-auth-r01/redis.env，不能把两个文件作为容器 env_file。
+# r01 根文件的通用 MySQL 是宿主管理身份。待部署 JVM 未获业务账号时不回退 root。
+x-business-db: &business-db
+  MYSQL_USER: ${DEV_APP_MYSQL_USER:-}
+  MYSQL_PASSWORD: ${DEV_APP_MYSQL_PASSWORD:-}
+
+x-redis-tls: &redis-tls
+  REDIS_PORT: "6380"
+  REDIS_TLS: "true"
+  SPRING_DATA_REDIS_PORT: "6380"
+  SPRING_DATA_REDIS_SSL_ENABLED: "true"
+  SPRING_DATA_REDIS_SSL_BUNDLE: businessredis
+  SPRING_SSL_BUNDLE_PEM_BUSINESSREDIS_TRUSTSTORE_CERTIFICATE: file:/run/secrets/business-redis-ca.crt
+
+x-ca: &ca
+  type: bind
+  source: ./.secrets/rag-auth-r01/tls/ca.crt
+  target: /run/secrets/business-redis-ca.crt
+  read_only: true
+  bind: {create_host_path: false}
+
+# 授权专线使用 JVM 信任库，和普通 Spring Redis 的 PEM bundle 分开。
+x-truststore: &truststore
+  type: bind
+  source: ./.secrets/rag-auth-r01/tls/truststore.jks
+  target: /run/secrets/redis-truststore.jks
+  read_only: true
+  bind: {create_host_path: false}
+
+services:
+  auth-service:
+    environment:
+      <<: [*redis-tls, *business-db]
+      REDIS_USERNAME: auth-revocation
+      REDIS_PASSWORD: ${RAG_LOCAL_REDIS_PASSWORD:?Load the r01 Auth redis.env as a second --env-file}
+      SPRING_DATA_REDIS_USERNAME: auth-revocation
+      SPRING_DATA_REDIS_PASSWORD: ${RAG_LOCAL_REDIS_PASSWORD:?Load the r01 Auth redis.env as a second --env-file}
+    volumes: [*ca, *truststore]
+
+  agent-service:
+    # 普通业务须另行开通限流等键权限，不能借用 rag:dev:* 或 authz reader。
+    environment:
+      <<: [*redis-tls, *business-db]
+    volumes: [*ca, *truststore]
+
+  customer-service:
+    environment: *business-db
+  interview-service:
+    environment: *business-db
+  listing-master-service:
+    environment: *business-db
+  marketing-content-service:
+    environment: *business-db
+  memory-service:
+    environment: *business-db
+  notification-service:
+    environment: *business-db
+
+  platform-operations-service:
+    # 排行数据使用其已获准的业务身份，而不是宿主机的测试账号。
+    environment: *redis-tls
+    volumes: [*ca]
+
+networks:
+  bk: !override
+    external: true
+    name: ${DEV_INFRA_NETWORK:-bk-rag-dev-r01_bk}

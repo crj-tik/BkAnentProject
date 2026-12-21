@@ -2,8 +2,17 @@ server:
   max-http-request-header-size: 64KB
 
 spring:
+  data:
+    redis:
+      host: ${REDIS_HOST:redis}
+      port: ${REDIS_PORT:6379}
+      username: ${REDIS_USERNAME:}
+      password: ${REDIS_PASSWORD:}
+      # 私有 CA 由启动环境通过 SPRING_DATA_REDIS_SSL_BUNDLE 和对应的 PEM 证书提供；无需时不设置 bundle 名。
+      ssl:
+        enabled: ${REDIS_TLS:false}
   datasource:
-    url: jdbc:mysql://${MYSQL_HOST:10.117.102.54}:${MYSQL_PORT:3306}/${MYSQL_DB_AGENT:bk_agent}?useUnicode=true&characterEncoding=UTF-8&serverTimezone=Asia/Shanghai
+    url: jdbc:mysql://${MYSQL_HOST:mysql}:${MYSQL_PORT:3306}/${MYSQL_DB_AGENT:bk_agent}?${MYSQL_PARAMS:useUnicode=true&characterEncoding=UTF-8&serverTimezone=Asia/Shanghai}
     username: ${MYSQL_USER}
     password: ${MYSQL_PASSWORD}
     driver-class-name: com.mysql.cj.jdbc.Driver
@@ -24,7 +33,7 @@ spring:
     alibaba:
       a2a:
         nacos:
-          server-addr: ${NACOS_SERVER:10.117.102.54:8848}
+          server-addr: ${NACOS_SERVER:nacos:8848}
           namespace: ${NACOS_NAMESPACE:}
           username: ${NACOS_USERNAME:}
           password: ${NACOS_PASSWORD:}
@@ -84,11 +93,11 @@ service:
     mode: ${SERVICE_READINESS_MODE:distributed}
     required-dependencies: ${SERVICE_READINESS_REQUIRED_DEPENDENCIES:nacos,database,redis,rocketmq,memory}
     endpoints:
-      nacos: "${NACOS_SERVER:10.117.102.54:8848}"
-      database: "${MYSQL_HOST:10.117.102.54}:${MYSQL_PORT:3306}"
-      redis: "${REDIS_HOST:10.117.102.54}:${REDIS_PORT:6379}"
-      rocketmq: "${ROCKETMQ_NAME_SERVER:10.117.102.54:9876}"
-      memory: "${MEMORY_SERVICE_BASE_URL:http://10.117.102.54:9011}"
+      nacos: "${NACOS_SERVER:nacos:8848}"
+      database: "${MYSQL_HOST:mysql}:${MYSQL_PORT:3306}"
+      redis: "${spring.data.redis.host}:${spring.data.redis.port}"
+      rocketmq: "${ROCKETMQ_NAME_SERVER:rocketmq-namesrv:9876}"
+      memory: "${MEMORY_SERVICE_BASE_URL:http://memory-service:9011}"
 
 mybatis-plus:
   mapper-locations: classpath:/mapper/*.xml
@@ -135,7 +144,7 @@ agent:
     redis:
       # This readiness declaration is independent from the Agent authorization switch.
       protected-reader-configured: ${AUTHZ_REDIS_READER_CONFIGURED:false}
-      host: ${AUTHZ_REDIS_HOST:${REDIS_HOST:10.117.102.54}}
+      host: ${AUTHZ_REDIS_HOST:${REDIS_HOST:redis}}
       port: ${AUTHZ_REDIS_PORT:6380}
       username: agent-authz-reader
       password: ${AUTHZ_REDIS_READER_PASSWORD:}
@@ -173,7 +182,7 @@ agent:
     external-dir: ${AGENT_SKILLS_EXTERNAL_DIR:}
     watch-enabled: ${AGENT_SKILLS_WATCH_ENABLED:true}
   memory:
-    base-url: ${MEMORY_SERVICE_BASE_URL:http://10.117.102.54:9011}
+    base-url: ${MEMORY_SERVICE_BASE_URL:http://memory-service:9011}
   chat:
     model: ${AGENT_CHAT_MODEL:gpt-5.6-terra}
     temperature: ${AGENT_CHAT_TEMPERATURE:0.2}
@@ -269,7 +278,7 @@ agent:
         input-modes: [text, application/json]
         output-modes: [text, application/json]
 rocketmq:
-  name-server: ${ROCKETMQ_NAME_SERVER:10.117.102.54:9876}
+  name-server: ${ROCKETMQ_NAME_SERVER:rocketmq-namesrv:9876}
   producer:
     group: ${AGENT_STREAM_ROCKETMQ_PRODUCER_GROUP:agent-service-session-stream-producer}
 

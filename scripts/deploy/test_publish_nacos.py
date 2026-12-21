@@ -21,8 +21,8 @@ class FakeResponse:
     def __init__(self, body):
         self.body = body
 
-    def read(self):
-        return self.body
+    def read(self, size=-1):
+        return self.body if size < 0 else self.body[:size]
 
     def __enter__(self):
         return self
@@ -44,6 +44,7 @@ class FakeOpener:
         url = urllib.parse.urlsplit(request.full_url)
         values = urllib.parse.parse_qs((request.data or url.query.encode()).decode())
         self.calls.append((url.path, request.method, values, timeout))
+        self.headers = request.headers
         if url.path.endswith("/nacos/v3/auth/user/login"):
             return FakeResponse(json.dumps({"data": {"accessToken": FIXTURE_ACCESS_TOKEN}}).encode())
         if request.method == "POST":
@@ -110,9 +111,58 @@ class PublishNacosTest(unittest.TestCase):
         self.assertEqual(["fixture-admin"], login_call[2]["username"])
         config_calls = [call for call in opener.calls if call[0] == "/nacos/v1/cs/configs"]
         self.assertEqual(2, len(config_calls))
-        self.assertTrue(all(values.get("accessToken") == [FIXTURE_ACCESS_TOKEN] for _, _, values, _ in config_calls))
+        self.assertEqual("Bearer " + FIXTURE_ACCESS_TOKEN, opener.headers["Authorization"])
+        self.assertTrue(all("accessToken" not in values for _, _, values, _ in config_calls))
         self.assertNotIn(FIXTURE_ACCESS_TOKEN, output)
         self.assertNotIn("fixture-password", output)
+
+    def test_request_keeps_template_octets_and_cas_in_header_only(self):
+        api = publish_nacos.Nacos(publish_nacos.LOCAL)
+        raw = b"password: ${DB_PASSWORD:}\r\n"
+        with patch.object(api.opener, "open", side_effect=[FakeResponse(b"true"), FakeResponse(raw)]) as send:
+            api.publish("gateway.yaml", raw, cas="a" * 32)
+        request = send.call_args_list[0].args[0]
+        self.assertEqual(raw.decode(), urllib.parse.parse_qs(request.data.decode())["content"][0])
+        self.assertEqual("a" * 32, request.get_header("Casmd5"))
+        self.assertNotIn(b"casMd5", request.data)
+
+    def test_requires_namespace_id_not_display_name_or_tenant_config(self):
+        api = publish_nacos.Nacos(publish_nacos.LOCAL)
+        for rows, exists in [([{"namespaceShowName": "BK-AGENT"}], False), ([{"namespace": "BK-AGENT"}], True)]:
+            with self.subTest(exists=exists), patch.object(api.opener, "open", return_value=FakeResponse(
+                    json.dumps({"code": 0, "data": rows}).encode())) as send:
+                if exists:
+                    api.require_namespace(FIXTURE_ACCESS_TOKEN)
+                else:
+                    with self.assertRaises(ValueError):
+                        api.require_namespace(FIXTURE_ACCESS_TOKEN)
+                req = send.call_args.args[0]
+                self.assertEqual("Bearer " + FIXTURE_ACCESS_TOKEN, req.get_header("Authorization"))
+                self.assertNotIn(FIXTURE_ACCESS_TOKEN, req.full_url)
+
+    def test_only_explicit_missing_is_creatable(self):
+        api = publish_nacos.Nacos(publish_nacos.LOCAL)
+        for status, body, missing in [(404, b"config data not exist\n", True), (404, b"other", False),
+                                      (403, b"config data not exist", False)]:
+            err = urllib.error.HTTPError("test", status, "error", {}, io.BytesIO(body))
+            with self.subTest(status=status, body=body), patch.object(api.opener, "open", side_effect=err):
+                if missing:
+                    self.assertIsNone(api.read("gateway.yaml"))
+                else:
+                    with self.assertRaises(urllib.error.HTTPError):
+                        api.read("gateway.yaml")
+
+    def test_remote_hosts_proxy_and_redirects_are_not_allowed(self):
+        for base in ("http://localhost:8848", "https://example.test", "http://127.0.0.1:8848@other"):
+            with self.assertRaises(ValueError):
+                publish_nacos.Nacos(base)
+        with patch.dict(os.environ, {"http_proxy": "http://proxy.invalid"}), \
+                patch.object(urllib.request, "build_opener") as opener:
+            publish_nacos.Nacos(publish_nacos.LOCAL)
+        proxy, redirects = opener.call_args.args
+        self.assertEqual({}, proxy.proxies)
+        with self.assertRaises(ValueError):
+            redirects.redirect_request(None, None, 302, None, {}, "https://other.invalid")
 
     def test_auth_mode_must_be_explicit(self):
         with self.assertRaisesRegex(ValueError, "Explicit Nacos authentication mode"):

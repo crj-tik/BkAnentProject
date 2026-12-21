@@ -1,14 +1,15 @@
 # RAG 开发配置：轻量栈只发布到 BK-AGENT / DEFAULT_GROUP / rag-service.yaml。
-# 模型地址和模型名在此维护；凭据由容器从根目录 .env 注入，不在 Nacos 填写。
+# 模型地址和模型名在此维护；凭据由启动环境按服务注入，不在 Nacos 填写。
 # 发布此配置不会创建索引、回填数据或探测模型。
 spring:
   datasource:
     driver-class-name: com.mysql.cj.jdbc.Driver
-    url: jdbc:mysql://${MYSQL_HOST:mysql}:${MYSQL_PORT:3306}/${MYSQL_DB_RAG:bk_rag}?useUnicode=true&characterEncoding=UTF-8&serverTimezone=Asia/Shanghai
-    username: ${MYSQL_USER:}
-    password: ${MYSQL_PASSWORD:}
+    url: jdbc:mysql://${MYSQL_HOST:mysql}:${MYSQL_PORT:3306}/${MYSQL_DB_RAG:bk_rag}?${MYSQL_PARAMS:useUnicode=true&characterEncoding=UTF-8&serverTimezone=Asia/Shanghai}
+    # 缺少专用凭据时数据库不可用，绝不借用宿主管理账号。
+    username: ${RAG_MYSQL_USER:}
+    password: ${RAG_MYSQL_PASSWORD:}
   elasticsearch:
-    uris: ${RAG_ELASTICSEARCH_URIS:}
+    uris: ${RAG_ELASTICSEARCH_URIS:http://elasticsearch:9200}
   ai:
     model:
       chat: none
@@ -67,7 +68,7 @@ rag:
       # 172.24.0.0/16 covers the Docker Desktop bridge; 172.18.0.0/16 covers the WSL2 bridge.
       elasticsearch: [172.24.0.0/16, 172.18.0.0/16]
   milvus:
-    host: ${RAG_MILVUS_HOST:}
+    host: ${RAG_MILVUS_HOST:milvus}
     port: ${RAG_MILVUS_PORT:19530}
     token: ${RAG_MILVUS_TOKEN:}
     secure: ${RAG_MILVUS_SECURE:false}

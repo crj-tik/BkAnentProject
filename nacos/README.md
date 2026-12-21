@@ -30,6 +30,12 @@
 
 容器内服务用 Compose 服务名连接基础设施；宿主机 `.env` 的地址供预检和本地非容器运行使用。设置 Nacos 用户密码不等于已获目标 namespace 写入权限；发布失败必须显式处理，不能绕过访问控制。
 
+## r01：服务如何取得 `.env` 中的值
+
+Nacos 服务端**不读取工作树的 `.env` 文件**。上传的是本目录的 YAML 原文（例如 `${MINIO_SECRET_KEY}`），不是插入真实口令后的文件。Spring 在消费对应 Data ID 时，才从自己的进程环境解析变量。改模板要重新同步；只更换某个运行时密钥则要让相关进程重新取得环境，不要把密钥粘贴到控制台。宿主运行时只加载该服务需要的配置；Docker 的 `CONTAINER_*` 是 Compose 插值输入，不能将宿主的 `127.0.0.1` 或 Windows CA 路径照搬进容器。
+
+本机 12 项的操作入口和验证边界见 [r01 开发基础设施](../docs/r01-dev-infrastructure.md#nacos-全量服务模板同步)。Nacos 控制台选择 namespace **ID** `BK-AGENT` 和 `DEFAULT_GROUP`。`mysql-common.yaml` 不是 Data ID 发布目标，Redis、Broker、MinIO 和 Python MySQL MCP 自身也没有 Spring Nacos 配置导入。
+
 ## 发布与退役
 
 - `NACOS_CONFIG_DATA_IDS` 默认留空。只在检查具体变更后显式列出要发布的 Data ID；发布器校验固定白名单、`BK-AGENT` namespace、`DEFAULT_GROUP`，并逐项回读模板摘要。

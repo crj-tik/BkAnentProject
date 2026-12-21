@@ -7,44 +7,29 @@ x-app-build-args: &app-build-args
 x-app-environment: &app-environment
   SPRING_PROFILES_ACTIVE: distributed
   SERVER_MAX_HTTP_REQUEST_HEADER_SIZE: ${SERVER_MAX_HTTP_REQUEST_HEADER_SIZE:-64KB}
-  NACOS_SERVER: nacos:8848
+  NACOS_SERVER: ${CONTAINER_NACOS_SERVER:-nacos:8848}
   NACOS_NAMESPACE: ${NACOS_NAMESPACE:-BK-AGENT}
   SPRING_CLOUD_NACOS_USERNAME: ${NACOS_CLIENT_USERNAME:-}
   SPRING_CLOUD_NACOS_PASSWORD: ${NACOS_CLIENT_PASSWORD:-}
-  MYSQL_HOST: mysql
-  MYSQL_PORT: "3306"
-  MYSQL_USER: root
-  MYSQL_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Explicit MYSQL_ROOT_PASSWORD required}
-  REDIS_HOST: redis
-  REDIS_PORT: "6379"
-  REDIS_PASSWORD: ""
-  ROCKETMQ_NAME_SERVER: rocketmq-namesrv:9876
-  ROCKETMQ_NAMESRV_HOST: rocketmq-namesrv
-  ROCKETMQ_NAMESRV_PORT: "9876"
-  MINIO_HOST: minio
-  MINIO_PORT: "9000"
-  MINIO_ENDPOINT: http://minio:9000
-  MINIO_PUBLIC_BASE_URL: ${MINIO_PUBLIC_BASE_URL:-http://127.0.0.1:19000}
-  AUTH_TOKEN_SECRET: ${AUTH_TOKEN_SECRET:?Explicit AUTH_TOKEN_SECRET required}
   SERVICE_IDENTITY_PRIVATE_KEY_FILE: /run/secrets/service-identity.pem
   AUTH_SERVICE_IDENTITY_KEY_ID: ${AUTH_SERVICE_IDENTITY_KEY_ID:-auth-service-current}
-  # Spring AI validates provider keys during bean creation. The placeholders
-  # only keep local containers bootable; real AI calls still require keys.
-  SYSTEM_MODEL_API_KEY: ${SYSTEM_MODEL_API_KEY:-local-dev-placeholder}
-  SYSTEM_MODEL_BASE_URL: ${SYSTEM_MODEL_BASE_URL:-https://open-chatgpt.ke.com/v1}
-  SYSTEM_IMAGE_API_KEY: ${SYSTEM_IMAGE_API_KEY:-${SYSTEM_MODEL_API_KEY:-}}
-  SYSTEM_OCR_BASE_URL: ${SYSTEM_OCR_BASE_URL:-https://open-chatgpt.ke.com/v1}
-  SYSTEM_OCR_MODEL: ${SYSTEM_OCR_MODEL:-baidu-general}
-  SYSTEM_IMAGE_BASE_URL: ${SYSTEM_IMAGE_BASE_URL:-https://open-chatgpt.ke.com/v1}
-  SYSTEM_IMAGE_MODEL: ${SYSTEM_IMAGE_MODEL:-doubao-seedream-4.5-gen}
-  A2A_PUBLIC_BASE_URL: ${A2A_PUBLIC_BASE_URL:-http://localhost}
   SERVICE_READINESS_MODE: distributed
   # Business modes, token TTLs, stream and search switches are owned by Nacos.
 
 x-a2a-agent-environment: &a2a-agent-environment
-  # Only A2A producers and the registry consumer receive this scoped account.
+  # 当前所有注册/发现 Agent 同时消费聊天模型；非 Agent JVM 不继承这两类凭据。
+  SYSTEM_MODEL_API_KEY: ${SYSTEM_MODEL_API_KEY:-local-dev-placeholder}
+  SYSTEM_MODEL_BASE_URL: ${SYSTEM_MODEL_BASE_URL:-https://open-chatgpt.ke.com/v1}
   NACOS_USERNAME: ${NACOS_USERNAME:-bkagent}
   NACOS_PASSWORD: ${NACOS_PASSWORD:-}
+
+x-mysql-environment: &mysql-environment
+  MYSQL_HOST: &mysql-host ${CONTAINER_MYSQL_HOST:-mysql}
+  MYSQL_PORT: &mysql-port ${CONTAINER_MYSQL_PORT:-3306}
+  MYSQL_PARAMS: &mysql-params ${MYSQL_PARAMS:-useUnicode=true&characterEncoding=UTF-8&serverTimezone=Asia/Shanghai}
+  MYSQL_USER: &mysql-user ${MYSQL_USER:-root}
+  # 旧 root 连接由 init-environment.sh 仅在明确选择 root 时同步口令。
+  MYSQL_PASSWORD: &mysql-password ${MYSQL_PASSWORD:-}
 
 x-app-service: &app-service
   image: bk-anent-services:${APP_VERSION:?Explicit APP_VERSION required}
@@ -103,8 +88,8 @@ services:
     restart: "no"
     command: ["python", "init_account.py"]
     environment:
-      MYSQL_HOST: mysql
-      MYSQL_PORT: "3306"
+      MYSQL_HOST: *mysql-host
+      MYSQL_PORT: *mysql-port
       MYSQL_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Explicit MYSQL_ROOT_PASSWORD required}
       MYSQL_MCP_PASSWORD: ${MYSQL_MCP_PASSWORD:-}
       MYSQL_MCP_DATABASES: ${MYSQL_MCP_DATABASES:-bk_auth,bk_listing,bk_customer,bk_notification,bk_marketing,bk_agent,bk_memory,bk_interview,bk_platform_operations}
@@ -123,8 +108,8 @@ services:
     profiles: [mcp]
     restart: unless-stopped
     environment:
-      MYSQL_HOST: mysql
-      MYSQL_PORT: "3306"
+      MYSQL_HOST: *mysql-host
+      MYSQL_PORT: *mysql-port
       MYSQL_USER: mcp_ro
       MYSQL_PASSWORD: ${MYSQL_MCP_PASSWORD:-}
       MYSQL_MCP_DATABASES: ${MYSQL_MCP_DATABASES:-bk_auth,bk_listing,bk_customer,bk_notification,bk_marketing,bk_agent,bk_memory,bk_interview,bk_platform_operations}
@@ -187,7 +172,7 @@ services:
       nacos:
         condition: service_healthy
     environment:
-      NACOS_SERVER: nacos:8848
+      NACOS_SERVER: ${CONTAINER_NACOS_SERVER:-nacos:8848}
       NACOS_NAMESPACE: ${NACOS_NAMESPACE:-BK-AGENT}
       NACOS_CONFIG_GROUP: DEFAULT_GROUP
       NACOS_CONFIG_DATA_IDS: ${NACOS_CONFIG_DATA_IDS:-}
@@ -359,20 +344,23 @@ services:
     depends_on:
       elasticsearch:
         condition: service_healthy
+    environment:
+      MARKETING_SEARCH_INDEX: ${MARKETING_SEARCH_INDEX:-marketing_content}
     entrypoint: ["/bin/sh", "-ec"]
     command:
       - |
-        # Listing RAG indices are created only by an authorized RAG provision operation.
-        for index_name in marketing_content; do
-          http_code=$$(curl --silent --show-error -o /dev/null -w "%{http_code}" \
-            -X PUT "http://elasticsearch:9200/$${index_name}" \
-            -H "Content-Type: application/json" \
-            -d '{"settings":{"number_of_shards":1,"number_of_replicas":0}}')
-          case "$${http_code}" in
-            200|201|400) echo "Elasticsearch index $${index_name} is ready" ;;
-            *) echo "Failed to initialize Elasticsearch index $${index_name}: HTTP $${http_code}"; exit 1 ;;
-          esac
-        done
+        # 仅管理普通营销索引，不接受路径、通配符或受管 RAG 名称。
+        case "$${MARKETING_SEARCH_INDEX}" in
+          ''|[!a-z0-9]*|*[!a-z0-9._-]*|rag_*) exit 1 ;;
+        esac
+        url="http://elasticsearch:9200/$${MARKETING_SEARCH_INDEX}"
+        status=$$(curl -sS -I -o /dev/null -w '%{http_code}' "$$url")
+        case "$$status" in
+          200) exit 0 ;;
+          404) curl -fsS -X PUT "$$url" -H 'Content-Type: application/json' \
+                 -d '{"settings":{"number_of_shards":1,"number_of_replicas":0}}' ;;
+          *) exit 1 ;;
+        esac
     networks: [bk]
     restart: "no"
 
@@ -469,12 +457,24 @@ services:
         bind:
           create_host_path: false
     environment:
-      <<: *app-environment
+      <<: [*app-environment, *mysql-environment]
       SERVICE_ARTIFACT: auth-service-1.0.0-SNAPSHOT.jar
+      AUTH_TOKEN_SECRET: ${AUTH_TOKEN_SECRET:?Explicit AUTH_TOKEN_SECRET required}
+      REDIS_HOST: ${CONTAINER_REDIS_HOST:-redis}
+      REDIS_PORT: "6379"
+      REDIS_USERNAME: ${AUTH_REDIS_USERNAME:-}
+      REDIS_PASSWORD: ${AUTH_REDIS_PASSWORD:-}
+      REDIS_TLS: "false"
+      SPRING_DATA_REDIS_HOST: ${CONTAINER_REDIS_HOST:-redis}
+      SPRING_DATA_REDIS_PORT: "6379"
+      SPRING_DATA_REDIS_USERNAME: ${AUTH_REDIS_USERNAME:-}
+      SPRING_DATA_REDIS_PASSWORD: ${AUTH_REDIS_PASSWORD:-}
+      SPRING_DATA_REDIS_SSL_ENABLED: "false"
+      MYSQL_DB_AUTH: ${MYSQL_DB_AUTH:-bk_auth}
       AUTH_AUTHORIZATION_ENABLED: ${AUTH_AUTHORIZATION_ENABLED:-false}
       AUTH_AUTHORIZATION_REDIS_ENABLED: ${AUTH_AUTHORIZATION_REDIS_ENABLED:-false}
       AUTHZ_REDIS_WRITER_CONFIGURED: ${AUTHZ_REDIS_WRITER_CONFIGURED:-false}
-      AUTHZ_REDIS_HOST: ${AUTHZ_REDIS_HOST:-redis}
+      AUTHZ_REDIS_HOST: ${CONTAINER_AUTHZ_REDIS_HOST:-${CONTAINER_REDIS_HOST:-redis}}
       AUTHZ_REDIS_PORT: ${AUTHZ_REDIS_PORT:-6380}
       AUTHZ_REDIS_WRITER_PASSWORD: ${AUTHZ_REDIS_WRITER_PASSWORD:-}
       AUTHZ_REDIS_TLS: ${AUTHZ_REDIS_TLS:-true}
@@ -559,18 +559,34 @@ services:
     environment:
       <<: [*app-environment, *a2a-agent-environment]
       SERVICE_ARTIFACT: agent-service-1.0.0-SNAPSHOT.jar
+      PLATFORM_OPERATIONS_SERVICE_BASE_URL: ${CONTAINER_PLATFORM_OPERATIONS_SERVICE_BASE_URL:-http://platform-operations-service:9010}
+      REDIS_HOST: ${CONTAINER_REDIS_HOST:-redis}
+      REDIS_PORT: "6379"
+      REDIS_USERNAME: ${AGENT_REDIS_USERNAME:-}
+      REDIS_PASSWORD: ${AGENT_REDIS_PASSWORD:-}
+      REDIS_TLS: "false"
+      SPRING_DATA_REDIS_HOST: ${CONTAINER_REDIS_HOST:-redis}
+      SPRING_DATA_REDIS_PORT: "6379"
+      SPRING_DATA_REDIS_USERNAME: ${AGENT_REDIS_USERNAME:-}
+      SPRING_DATA_REDIS_PASSWORD: ${AGENT_REDIS_PASSWORD:-}
+      SPRING_DATA_REDIS_SSL_ENABLED: "false"
+      ROCKETMQ_NAME_SERVER: ${CONTAINER_ROCKETMQ_NAME_SERVER:-rocketmq-namesrv:9876}
+      MYSQL_HOST: *mysql-host
+      MYSQL_PORT: *mysql-port
+      MYSQL_PARAMS: *mysql-params
+      MYSQL_USER: *mysql-user
+      MYSQL_PASSWORD: *mysql-password
+      MYSQL_DB_AGENT: ${MYSQL_DB_AGENT:-bk_agent}
       AGENT_AUTHORIZATION_ENABLED: ${AGENT_AUTHORIZATION_ENABLED:-false}
       AGENT_RAG_VERSIONED_AUTHORIZATION_REQUIRED: ${RAG_VERSIONED_AUTHORIZATION_ENABLED:-false}
       AGENT_AUTHORIZATION_BASELINE_CAPABILITIES: ${AGENT_AUTHORIZATION_BASELINE_CAPABILITIES:-}
       AUTHZ_REDIS_READER_CONFIGURED: ${AUTHZ_REDIS_READER_CONFIGURED:-false}
-      AUTHZ_REDIS_HOST: ${AUTHZ_REDIS_HOST:-redis}
+      AUTHZ_REDIS_HOST: ${CONTAINER_AUTHZ_REDIS_HOST:-${CONTAINER_REDIS_HOST:-redis}}
       AUTHZ_REDIS_PORT: ${AUTHZ_REDIS_PORT:-6380}
       AUTHZ_REDIS_READER_PASSWORD: ${AUTHZ_REDIS_READER_PASSWORD:-}
       AUTHZ_REDIS_TLS: ${AUTHZ_REDIS_TLS:-true}
       JAVA_TOOL_OPTIONS: -Djavax.net.ssl.trustStore=/run/secrets/redis-truststore.jks -Djavax.net.ssl.trustStorePassword=changeit -Djavax.net.ssl.trustStoreType=JKS
       A2A_PUBLIC_BASE_URL: http://agent-service:9002
-      SPRING_DATA_REDIS_HOST: redis
-      SPRING_DATA_REDIS_PORT: "6379"
       SERVICE_READINESS_REQUIRED_DEPENDENCIES: nacos,database,redis,rocketmq,memory
       AGENT_MEMORY_V2_COMPRESSION_ENABLED: ${AGENT_MEMORY_V2_COMPRESSION_ENABLED:-false}
       SERVICE_IDENTITY_KEY_ID: agent-service-current
@@ -587,11 +603,12 @@ services:
       AGENT_MEMORY_V2_TOOL_INLINE_CHARS: ${AGENT_MEMORY_V2_TOOL_INLINE_CHARS:-4096}
       AGENT_MEMORY_V2_RECALL_CHARS: ${AGENT_MEMORY_V2_RECALL_CHARS:-8192}
       AGENT_RAG_RPC_SECRET: ${AGENT_RAG_RPC_SECRET:-}
-      MEMORY_SERVICE_BASE_URL: http://memory-service:9011
-      MARKETING_MCP_ENDPOINT: http://marketing-content-service:9008/mcp
-      NOTIFICATION_MCP_ENDPOINT: http://notification-service:9003/mcp
-      MEDIA_MCP_ENDPOINT: http://media-worker-service:9007/mcp
-      INTERVIEW_MCP_ENDPOINT: http://interview-service:9014/mcp
+      MEMORY_SERVICE_BASE_URL: ${CONTAINER_MEMORY_SERVICE_BASE_URL:-http://memory-service:9011}
+      MARKETING_MCP_ENDPOINT: ${CONTAINER_MARKETING_MCP_ENDPOINT:-http://marketing-content-service:9008/mcp}
+      NOTIFICATION_MCP_ENDPOINT: ${CONTAINER_NOTIFICATION_MCP_ENDPOINT:-http://notification-service:9003/mcp}
+      MEDIA_MCP_ENDPOINT: ${CONTAINER_MEDIA_MCP_ENDPOINT:-http://media-worker-service:9007/mcp}
+      INTERVIEW_MCP_ENDPOINT: ${CONTAINER_INTERVIEW_MCP_ENDPOINT:-http://interview-service:9014/mcp}
+      LISTING_MCP_ENDPOINT: ${CONTAINER_LISTING_MCP_ENDPOINT:-http://listing-master-service:9004/mcp}
 
   notification-service:
     <<: *app-service
@@ -613,6 +630,13 @@ services:
     environment:
       <<: [*app-environment, *a2a-agent-environment]
       SERVICE_ARTIFACT: notification-service-1.0.0-SNAPSHOT.jar
+      ROCKETMQ_NAME_SERVER: ${CONTAINER_ROCKETMQ_NAME_SERVER:-rocketmq-namesrv:9876}
+      MYSQL_HOST: *mysql-host
+      MYSQL_PORT: *mysql-port
+      MYSQL_PARAMS: *mysql-params
+      MYSQL_USER: *mysql-user
+      MYSQL_PASSWORD: *mysql-password
+      MYSQL_DB_NOTIFICATION: ${MYSQL_DB_NOTIFICATION:-bk_notification}
       A2A_PUBLIC_BASE_URL: http://notification-service:9003
       NOTIFICATION_AUTHORIZATION_ENABLED: ${NOTIFICATION_AUTHORIZATION_ENABLED:-false}
       NOTIFICATION_MCP_AUTHORIZATION_ENABLED: ${NOTIFICATION_MCP_AUTHORIZATION_ENABLED:-false}
@@ -633,6 +657,13 @@ services:
     environment:
       <<: [*app-environment, *a2a-agent-environment]
       SERVICE_ARTIFACT: listing-master-service-1.0.0-SNAPSHOT.jar
+      MYSQL_HOST: *mysql-host
+      MYSQL_PORT: *mysql-port
+      MYSQL_PARAMS: *mysql-params
+      MYSQL_USER: *mysql-user
+      MYSQL_PASSWORD: *mysql-password
+      MYSQL_DB_LISTING: ${MYSQL_DB_LISTING:-bk_listing}
+      LISTING_SOURCE_MARKETING_CURSOR_KEY: ${LISTING_SOURCE_MARKETING_CURSOR_KEY:-}
       A2A_PUBLIC_BASE_URL: http://listing-master-service:9004
       SERVICE_READINESS_REQUIRED_DEPENDENCIES: nacos,database
       LISTING_RAG_RPC_SECRET: ${LISTING_RAG_RPC_SECRET:-}
@@ -665,8 +696,10 @@ services:
         bind:
           create_host_path: false
     environment:
-      <<: *app-environment
+      <<: [*app-environment, *mysql-environment]
       SERVICE_ARTIFACT: customer-service-1.0.0-SNAPSHOT.jar
+      MYSQL_DB_CUSTOMER: ${MYSQL_DB_CUSTOMER:-bk_customer}
+      CUSTOMER_IDENTITY_LOOKUP_KEY_BASE64: ${CUSTOMER_IDENTITY_LOOKUP_KEY_BASE64:-}
       CUSTOMER_AUTHORIZATION_ENABLED: ${CUSTOMER_AUTHORIZATION_ENABLED:-false}
       CUSTOMER_ENTRUST_REMINDER_ENABLED: ${CUSTOMER_ENTRUST_REMINDER_ENABLED:-false}
       CUSTOMER_ENTRUST_REMINDER_DAYS: ${CUSTOMER_ENTRUST_REMINDER_DAYS:-7}
@@ -699,6 +732,12 @@ services:
     environment:
       <<: [*app-environment, *a2a-agent-environment]
       SERVICE_ARTIFACT: media-worker-service-1.0.0-SNAPSHOT.jar
+      MINIO_ENDPOINT: ${CONTAINER_MINIO_ENDPOINT:-http://minio:9000}
+      MINIO_PUBLIC_BASE_URL: ${MINIO_PUBLIC_BASE_URL:-http://127.0.0.1:19000}
+      SYSTEM_IMAGE_API_KEY: ${SYSTEM_IMAGE_API_KEY:-${SYSTEM_MODEL_API_KEY:-}}
+      SYSTEM_IMAGE_BASE_URL: ${SYSTEM_IMAGE_BASE_URL:-https://open-chatgpt.ke.com/v1}
+      SYSTEM_IMAGE_MODEL: ${SYSTEM_IMAGE_MODEL:-doubao-seedream-4.5-gen}
+      ROCKETMQ_NAME_SERVER: ${CONTAINER_ROCKETMQ_NAME_SERVER:-rocketmq-namesrv:9876}
       # 只向实际访问对象的服务注入桶级身份，其他业务 JVM 不取得对象存储口令。
       MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-}
       MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-}
@@ -706,6 +745,7 @@ services:
       A2A_PUBLIC_BASE_URL: http://media-worker-service:9007
       MEDIA_MEMORY_V2_COMPRESSION_ENABLED: ${MEDIA_MEMORY_V2_COMPRESSION_ENABLED:-false}
       MEDIA_LISTING_AUTH_SECRET: ${MEDIA_LISTING_AUTH_SECRET:-}
+      MEDIA_AUTHORIZATION_SIGNING_SECRET: ${MEDIA_AUTHORIZATION_SIGNING_SECRET:-}
       SERVICE_READINESS_REQUIRED_DEPENDENCIES: nacos,rocketmq,minio
 
   marketing-content-service:
@@ -728,7 +768,15 @@ services:
     environment:
       <<: [*app-environment, *a2a-agent-environment]
       SERVICE_ARTIFACT: marketing-content-service-1.0.0-SNAPSHOT.jar
-      MARKETING_ELASTICSEARCH_URIS: ${MARKETING_ELASTICSEARCH_URIS:-http://elasticsearch:9200}
+      MARKETING_SEARCH_INDEX: ${MARKETING_SEARCH_INDEX:-marketing_content}
+      ROCKETMQ_NAME_SERVER: ${CONTAINER_ROCKETMQ_NAME_SERVER:-rocketmq-namesrv:9876}
+      MYSQL_HOST: *mysql-host
+      MYSQL_PORT: *mysql-port
+      MYSQL_PARAMS: *mysql-params
+      MYSQL_USER: *mysql-user
+      MYSQL_PASSWORD: *mysql-password
+      MYSQL_DB_MARKETING: ${MYSQL_DB_MARKETING:-bk_marketing}
+      MARKETING_ELASTICSEARCH_URIS: ${CONTAINER_MARKETING_ELASTICSEARCH_URIS:-http://elasticsearch:9200}
       A2A_PUBLIC_BASE_URL: http://marketing-content-service:9008
       MARKETING_LISTING_READ_SECRET: ${MARKETING_LISTING_READ_SECRET:-}
       MARKETING_AUTHORIZATION_ENABLED: ${MARKETING_AUTHORIZATION_ENABLED:-false}
@@ -771,12 +819,25 @@ services:
       PLATFORM_OPERATIONS_MCP_ENABLED: ${PLATFORM_OPERATIONS_MCP_ENABLED:-false}
       PLATFORM_OPERATIONS_MEMORY_V2_COMPRESSION_ENABLED: ${PLATFORM_OPERATIONS_MEMORY_V2_COMPRESSION_ENABLED:-false}
       SERVICE_ARTIFACT: platform-operations-service-1.0.0-SNAPSHOT.jar
+      MYSQL_HOST: *mysql-host
+      MYSQL_PORT: *mysql-port
+      MYSQL_PARAMS: *mysql-params
+      REDIS_HOST: ${CONTAINER_REDIS_HOST:-redis}
+      REDIS_PORT: "6379"
+      REDIS_USERNAME: ${PLATFORM_OPERATIONS_REDIS_USERNAME:-}
+      REDIS_PASSWORD: ${PLATFORM_OPERATIONS_REDIS_PASSWORD:-}
+      REDIS_TLS: "false"
+      SPRING_DATA_REDIS_HOST: ${CONTAINER_REDIS_HOST:-redis}
+      SPRING_DATA_REDIS_PORT: "6379"
+      SPRING_DATA_REDIS_USERNAME: ${PLATFORM_OPERATIONS_REDIS_USERNAME:-}
+      SPRING_DATA_REDIS_PASSWORD: ${PLATFORM_OPERATIONS_REDIS_PASSWORD:-}
+      SPRING_DATA_REDIS_SSL_ENABLED: "false"
       SERVICE_IDENTITY_KEY_ID: platform-operations-service-current
       A2A_PUBLIC_BASE_URL: http://platform-operations-service:9010
       PLATFORM_OPERATIONS_SOURCE_MODE: ${PLATFORM_OPERATIONS_SOURCE_MODE:-http}
-      PLATFORM_OPERATIONS_LISTING_BASE_URL: ${PLATFORM_OPERATIONS_LISTING_BASE_URL:-http://listing-master-service:9004}
+      PLATFORM_OPERATIONS_LISTING_BASE_URL: ${CONTAINER_PLATFORM_OPERATIONS_LISTING_BASE_URL:-http://listing-master-service:9004}
       SERVICE_READINESS_REQUIRED_DEPENDENCIES: nacos,database,redis,memory
-      MEMORY_SERVICE_BASE_URL: http://memory-service:9011
+      MEMORY_SERVICE_BASE_URL: ${CONTAINER_MEMORY_SERVICE_BASE_URL:-http://memory-service:9011}
     healthcheck:
       test: ["CMD-SHELL", "curl --fail --silent http://127.0.0.1:9010/actuator/health/readiness | grep -q 'UP'"]
       interval: 10s
@@ -788,11 +849,15 @@ services:
     <<: *app-service
     profiles: [full, platform-preview]
     environment:
-      <<: *app-environment
+      <<: [*app-environment, *mysql-environment]
       SERVICE_ARTIFACT: memory-service-1.0.0-SNAPSHOT.jar
+      # 偏好评估是可选功能，未单独授权时不接收聊天服务的密钥。
+      SYSTEM_MODEL_API_KEY: ${MEMORY_PREFERENCE_MODEL_API_KEY:-}
+      SYSTEM_MODEL_BASE_URL: ${SYSTEM_MODEL_BASE_URL:-https://open-chatgpt.ke.com/v1}
       MEMORY_V2_AUTHORIZATION_CONTEXT_ENABLED: ${MEMORY_V2_AUTHORIZATION_CONTEXT_ENABLED:-false}
       MEMORY_RAG_VERSIONED_AUTHORIZATION_REQUIRED: ${RAG_VERSIONED_AUTHORIZATION_ENABLED:-false}
-      DUBBO_REGISTRY_ADDRESS: "nacos://nacos:8848?namespace=${NACOS_NAMESPACE:-BK-AGENT}&group=DEFAULT_GROUP"
+      DUBBO_REGISTRY_ADDRESS: "nacos://${CONTAINER_NACOS_SERVER:-nacos:8848}?namespace=${NACOS_NAMESPACE:-BK-AGENT}&group=DEFAULT_GROUP"
+      MYSQL_PARAMS: ${MYSQL_PARAMS:-useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai}
       MYSQL_DB_MEMORY: ${MYSQL_DB_MEMORY:-bk_memory}
       MEMORY_V2_SHARING_ENABLED: ${MEMORY_V2_SHARING_ENABLED:-false}
       MEMORY_V2_SHARING_MAX_EXPORT_UTF8_BYTES: ${MEMORY_V2_SHARING_MAX_EXPORT_UTF8_BYTES:-24576}
@@ -847,28 +912,32 @@ services:
         condition: service_healthy
     environment:
       SPRING_PROFILES_ACTIVE: distributed
-      NACOS_SERVER: nacos:8848
-      NACOS_SERVER_ADDR: nacos:8848
+      NACOS_SERVER: ${CONTAINER_NACOS_SERVER:-nacos:8848}
+      NACOS_SERVER_ADDR: ${CONTAINER_NACOS_SERVER:-nacos:8848}
       NACOS_NAMESPACE: ${NACOS_NAMESPACE:-BK-AGENT}
       NACOS_GROUP: DEFAULT_GROUP
-      RAG_DUBBO_REGISTRY_ADDRESS: "nacos://nacos:8848?namespace=${NACOS_NAMESPACE:-BK-AGENT}&group=DEFAULT_GROUP"
+      RAG_DUBBO_REGISTRY_ADDRESS: "nacos://${CONTAINER_NACOS_SERVER:-nacos:8848}?namespace=${NACOS_NAMESPACE:-BK-AGENT}&group=DEFAULT_GROUP"
       SPRING_CLOUD_NACOS_USERNAME: ${NACOS_CLIENT_USERNAME:-}
       SPRING_CLOUD_NACOS_PASSWORD: ${NACOS_CLIENT_PASSWORD:-}
       SERVICE_ARTIFACT: rag-service-1.0.0-SNAPSHOT.jar
       RAG_VERSIONED_AUTHORIZATION_ENABLED: ${RAG_VERSIONED_AUTHORIZATION_ENABLED:-false}
       SERVICE_READINESS_MODE: distributed
       SERVICE_READINESS_REQUIRED_DEPENDENCIES: nacos,database
-      MYSQL_HOST: mysql
-      MYSQL_PORT: "3306"
-      MYSQL_USER: ${RAG_MYSQL_USER:-}
+      MYSQL_HOST: *mysql-host
+      MYSQL_PORT: *mysql-port
+      MYSQL_PARAMS: *mysql-params
+      # 新模板使用专用键；旧模板的通用别名只能指向同一受限账号。
+      RAG_MYSQL_USER: ${RAG_MYSQL_USER:-rag_runtime}
+      RAG_MYSQL_PASSWORD: ${RAG_MYSQL_PASSWORD:-}
+      MYSQL_USER: ${RAG_MYSQL_USER:-rag_runtime}
       MYSQL_PASSWORD: ${RAG_MYSQL_PASSWORD:-}
       MYSQL_DB_RAG: ${MYSQL_DB_RAG:-bk_rag}
       RAG_MAX_CONCURRENCY: ${RAG_MAX_CONCURRENCY:-8}
-      RAG_ELASTICSEARCH_URIS: ${RAG_ELASTICSEARCH_URIS:-http://elasticsearch:9200}
+      RAG_ELASTICSEARCH_URIS: ${CONTAINER_RAG_ELASTICSEARCH_URIS:-http://elasticsearch:9200}
       RAG_HTTP_MODE: MANAGED_INTERNAL
       RAG_HTTP_ALLOWED_HOSTS: ${RAG_HTTP_ALLOWED_HOSTS:-elasticsearch,host.docker.internal,api.siliconflow.cn}
-      RAG_MILVUS_HOST: ${RAG_MILVUS_HOST:-milvus}
-      RAG_MILVUS_PORT: ${RAG_MILVUS_PORT:-19530}
+      RAG_MILVUS_HOST: ${CONTAINER_RAG_MILVUS_HOST:-milvus}
+      RAG_MILVUS_PORT: ${CONTAINER_RAG_MILVUS_PORT:-19530}
       RAG_MILVUS_TOKEN: ${RAG_MILVUS_TOKEN:-}
       RAG_MILVUS_SECURE: ${RAG_MILVUS_SECURE:-false}
       SILICONFLOW_API_KEY: ${SILICONFLOW_API_KEY:-}
@@ -904,14 +973,19 @@ services:
     environment:
       <<: [*app-environment, *a2a-agent-environment]
       SERVICE_ARTIFACT: interview-service-1.0.0-SNAPSHOT.jar
-      DUBBO_REGISTRY_ADDRESS: "nacos://nacos:8848?namespace=${NACOS_NAMESPACE:-BK-AGENT}&group=DEFAULT_GROUP"
+      MYSQL_HOST: *mysql-host
+      MYSQL_PORT: *mysql-port
+      MYSQL_PARAMS: *mysql-params
+      MYSQL_USER: *mysql-user
+      MYSQL_PASSWORD: *mysql-password
+      DUBBO_REGISTRY_ADDRESS: "nacos://${CONTAINER_NACOS_SERVER:-nacos:8848}?namespace=${NACOS_NAMESPACE:-BK-AGENT}&group=DEFAULT_GROUP"
       A2A_PUBLIC_BASE_URL: http://interview-service:9014
       INTERVIEW_TICKET_SECRET: ${INTERVIEW_TICKET_SECRET:?Set INTERVIEW_TICKET_SECRET in .env}
       INTERVIEW_AUTHORIZATION_ENABLED: ${INTERVIEW_AUTHORIZATION_ENABLED:-false}
       INTERVIEW_MEMORY_V2_COMPRESSION_ENABLED: ${INTERVIEW_MEMORY_V2_COMPRESSION_ENABLED:-false}
       LOGGING_LEVEL_COM_BKANENT_COMMON_A2A_A2AAUTHENTICATEDREQUESTGUARD: DEBUG
       SERVICE_READINESS_REQUIRED_DEPENDENCIES: nacos,database
-      MYSQL_DB_INTERVIEW: bk_interview
+      MYSQL_DB_INTERVIEW: ${MYSQL_DB_INTERVIEW:-bk_interview}
       NACOS_A2A_AGENT_REGISTRY_ENABLED: ${NACOS_A2A_AGENT_REGISTRY_ENABLED:-false}
 
 volumes:

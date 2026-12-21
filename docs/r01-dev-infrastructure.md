@@ -18,6 +18,32 @@
 | MySQL MCP | [localhost:18081/mcp](http://127.0.0.1:18081/mcp) / `mysql-mcp:8000/mcp` | 客户端用 `MYSQL_MCP_TOKEN` 作 Bearer；服务端仅以 `mcp_ro`、`MYSQL_MCP_PASSWORD` 读白名单九库（不含 `bk_rag` 或系统库）。无 Token 拒绝，写语句拒绝；不将数据库 root 传给常驻 MCP 服务。 |
 | Auth、RAG | [Auth 就绪](http://127.0.0.1:9101/actuator/health/readiness)、[RAG 就绪](http://127.0.0.1:9018/actuator/health/readiness) | 房源及 Memory 的开发管理员复用本机 `.secrets/rag-auth-r01/account.env` 的业务登录，由 `/auth/login` 发短期 token。RPC 签名不混用，见[六组签名与空间表](rag-dev-credential-map.md)。普通 RAG 使用两种非 Pro 模型共享的 `SILICONFLOW_API_KEY`，不再挂载建空间专用预算；历史的 132 个预扣槽不是供应商余额。 |
 
+## Nacos 全量服务模板同步
+
+在 [Nacos 控制台](http://127.0.0.1:18080) 选择 namespace ID `BK-AGENT`，进入配置列表并筛选 `DEFAULT_GROUP`。12 个 Data ID 与各服务的启动导入一一对应，见[模板表](../nacos/README.md#当前配置)。例如 RAG 的密码在 `.env` 的 `RAG_MYSQL_PASSWORD`，控制台应显示 `${RAG_MYSQL_PASSWORD:}`，**不应显示密码原值**。MySQL MCP、RocketMQ、MinIO 等容器本身用自己的编排，不会向 Nacos 导入服务 YAML。
+
+- **只改密码/连接变量：**更新本机受限配置，只让实际消费该变量的进程重新取得环境。若模板没有变化，不需要重新发布。Auth Redis 撤销用户继续从专用附属栈读取；宿主 `rag:dev:*`、授权 writer/reader 和存储管理员都不能替代它。
+- **改 YAML：**从仓库根用 r01 专用同步工具，只发布根 `.env` 中明确选择的 12 项。先检查差异，来源未知的在线变更不覆盖。轻量栈默认的单项 `config-init` 仍然只处理 RAG；它不是全量同步命令。
+- **验证分两层：**12 项逐字回读相同表示配置中心已同步。运行中的 Auth 和 RAG 另验客户端快照、实际业务认证/数据源与 readiness；未启动的 10 个业务服务只能确认静态配置接线，不能据此认定已通过业务联测。r01 没有向未启动服务预授权 Redis 排名写入、限流或数据库读写的额外权限。
+
+在本工作树根目录用 Windows Python（带 PyYAML）和 Docker Desktop 执行。**日常只读检查**不需要管理员交互，也不打印配置正文：
+
+```bash
+python -I scripts/deploy/r01-nacos-sync.py check
+```
+
+`same/skip` 表示线上与模板相同；退出码 0 表示整组一致。更新已存在的模板时，先确认**上一次发布且复核过的 Git 提交**和一个新建的、Git 忽略且仅本机授权账户可读的备份目录，再执行（Git Bash，下面两个变量由操作者提供）：
+
+```bash
+python -I scripts/deploy/r01-nacos-sync.py check --base-ref "$PREVIOUS_PUBLISHED_SHA"
+python -I scripts/deploy/r01-nacos-sync.py apply --base-ref "$PREVIOUS_PUBLISHED_SHA" --backup-dir "$PRIVATE_BACKUP_DIR"
+python -I scripts/deploy/r01-nacos-sync.py check
+```
+
+带可信基线的检查返回 2 表示有可应用的差异；返回 1 则按输出审查阻断/错误项。同步按 Data ID 独立写入，不是十二项事务，失败后先回读，不删除配置或强行覆盖新版本。不要填写 `public`，也不要用 `envsubst` 展开凭据。
+
+**尚未启动的 JVM：**另有 [r01 环境覆盖](../docker/dev-infra/service-env.r01.yml)，与主 `docker-compose.yml` 合并可检查指定业务的私网地址、TLS 公证书挂载和按服务注入的变量。一般业务数据库使用 `DEV_APP_MYSQL_USER/PASSWORD`（没有对应授权则留空，不能回退根 `.env` 的宿主管理员）。Agent/平台业务 Redis 也是各取已获授权的身份。不要用这套组合启动整套 `full` 或重复启动 Auth；已有 Auth、RAG 的日常命令如下。
+
 ## 日常启停（仓库根目录，Git Bash）
 
 ```bash

@@ -512,6 +512,8 @@
 
 **2026-10-20 进展**：Supervisor 记忆模块部署时，Agent readiness 为 UP，但整体 health 为 DOWN；日志确认 `RedisReactiveHealthIndicator` 连接 `localhost:6379`。提交 `6d66c14` 为既有 `bk-anent-dev` Agent 显式注入 `SPRING_DATA_REDIS_HOST=redis` 和端口，修复开发容器客户端地址，整体 health 与 readiness 均复核为 HTTP 200。默认 memory provider 仍把 Redis 列为必需依赖、以及切换 redis provider 后的真实限流读写验证仍待专项处理，条目保持 OPEN。
 
+**2026-12-21 进展**：服务自己的 Nacos 模板已补普通业务 Redis host、port、username、password 和 TLS，readiness 引用相同 Spring 客户端地址；r01 容器连接单列私网端点和信任材料。没有启用 Redis 限流或修改默认 readiness 决策，不能据此宣称实际限流链已联测，状态仍为 OPEN。关联 LR-548。
+
 **关联**：KI-49（同类 readiness 误配）。
 
 ## KI-49 [FIXED·2026-10-29·P2] compare-engine 无数据库却把 database 列为就绪必需
