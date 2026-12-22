@@ -3398,3 +3398,9 @@ Auth、Gateway Docker readiness 均为健康；运行容器实际装载的 Auth/
 
 - **复现**　2026-12-22 在默认工作台执行 `mvn -o -f rag-service/pom.xml package`，493 项中 `RagVersionedDeploymentConfigurationTest` 报缺少 `/workspace/rag-service/docker-compose.yml`。该单测从 Maven 多模块根目录读取主 Compose，另需 Agent、Listing、Memory 和 RAG 的两层配置。工作台只挂载受限输入，单模块启动的根目录也不同。
 - **复测入口**　在宿主仓库根目录用 `mvn -o -gs .mvn-settings.xml -s .mvn-settings.xml -pl rag-service -am package` 做完整模块回归，保留原断言。工作台继续运行默认契约套件或独立的 T05 评测，不挂载其他业务目录。关联 LR-552、LR-553。
+
+## KI-425 [OPEN·阻塞 T05-DEV] 同条件真实双路回放出现向量和重排顺序差异
+
+- **复现**　2026-12-22 使用原版 A `b2b838bb` 及工具 `4b378b8a`，在 r01 对开发组以旧授权同序执行两轮。每轮 120 题，计分失败、违规均为 0。关键词原分及顺序完全一致，向量换序 59 题，融合输入换序 57 题，重排全池换序 75 题。最终 6 题换序、3 题前五换人。三阶段独立复算均拒绝通过。
+- **已定位边界**　在 43 道非空且重排输入一致的题中仍有 29 题原分变化、22 题换序、4 题影响前五。240 条轨迹的融合、重排排序和截取均能从分数复算。未记录查询向量，不能将向量差异归因到某一后端。未取得供应商内部执行证据。
+- **处置**　保留原版、已装载水位及严格逐题门槛。T05-DEV 未通过，未继续版本化授权实跑和 T07–T12。先确认模型执行可复现，再单独核准后续窗口。[脱敏报告和复核入口](rag-t05-dev-r01-report.md)。关联 LR-544、LR-553、LR-554。

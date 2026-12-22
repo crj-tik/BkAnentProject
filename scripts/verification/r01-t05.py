@@ -90,14 +90,18 @@ def model_key():
     return (key + "\n").encode()
 
 
-def execute(cid, module, cp, approval, sha):
+def execute(cid, module, cp, approval, sha, verify_loaded):
     require(cid == bench["workbench"](), "Workbench changed")
     # 核对同一受限身份。只有完成构建的独立 Java 进程从标准输入接收凭据。
     secret = bench["password"]()
     probe = docker("exec", "-i", cid, "java", "-cp", "/home/ubuntu/.m2/repository/com/mysql/mysql-connector-j/8.4.0/*",
                    "scripts/verification/R01ControlProbe.java", data=secret)
-    require(probe.count(b" rows=0\n") == 2, "Expected an empty r01 ledger")
-    args = ["PREFLIGHT"]
+    if verify_loaded:
+        require(approval is None and b"rag_document_state rows=120\n" in probe
+                and b"rag_index_event rows=140\n" in probe, "Expected the loaded dev ledger")
+    else:
+        require(probe.count(b" rows=0\n") == 2, "Expected an empty r01 ledger")
+    args = ["VERIFY_LOADED" if verify_loaded else "PREFLIGHT"]
     if approval is not None:
         require(git("rev-parse", "HEAD").decode().strip() == sha and not git("status", "--porcelain"),
                 "Tools changed during build")
@@ -114,8 +118,11 @@ def execute(cid, module, cp, approval, sha):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--approval", type=Path, help="仅获准实际写入与双模型回放时指定本次许可记录")
-    path = parser.parse_args().approval
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--approval", type=Path, help="仅获准实际写入与双模型回放时指定本次许可记录")
+    mode.add_argument("--verify-loaded", action="store_true", help="只读复核已装载的开发组，不传模型凭据")
+    args = parser.parse_args()
+    path = args.approval
     approval = sha = None
     if path:
         approval = json.loads(path.read_text(encoding="utf-8"))
@@ -128,7 +135,7 @@ def main():
     require(re.fullmatch(re.escape(TARGET) + r"/t05\.[A-Za-z0-9]{8}", work), "Unexpected build path")
     try:
         module, cp = build(cid, work, sha)
-        execute(cid, module, cp, approval, sha)
+        execute(cid, module, cp, approval, sha, args.verify_loaded)
     finally:
         # 仅清理本次预检创建的容器内独立目录。实际窗口的报告和失败现场留供复核。
         if approval is None and docker("exec", cid, "realpath", work).decode().strip() == work:

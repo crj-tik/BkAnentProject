@@ -70,6 +70,8 @@ docker compose up -d --wait rag-workbench
 
 ## T05-DEV 原版独立回放
 
+已有开发组数据时使用 `python -I -B scripts/verification/r01-t05.py --verify-loaded`，逐个核验账本、ES 和 Milvus。此模式与写入授权互斥，数据库连接只读，模型限额为零。离线差异复算及当前停止条件见[本次诊断](rag-t05-dev-r01-report.md)。
+
 从仓库根目录运行 `python -I -B scripts/verification/r01-t05.py`。默认只做原版离线测试与**空库预检**，要求 r01 房源索引、向量集合和两张控制表为空。它校验工作台和三端卷归属、编译冻结版 A、核实 dev 摘要、模板、原版 ES 和 Milvus schema，逐个签名查状态。模型限额为零。预检目录用完删除。已装载的窗口不要再执行空库预检。完整模块回归入口见 KI-424。
 
 真实执行需要[执行单](rag-t05-001-handoff.md)的逐项授权。先记录空库、原索引 UUID、集合 ID、结构、迁移清单和镜像，确认专用、无其他写入者且没有自动补偿。空库恢复以同版受管清单在独立空卷初始化、经授权建同版空间并重验空水位为准。保留原卷与失败现场，不手改账本或清理他人资源。

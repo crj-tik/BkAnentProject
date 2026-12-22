@@ -139,6 +139,8 @@ class RagDevModelsTest {
     void explicitBoundedApprovalOnly() {
         Instant now = clock.instant();
         assertNull(Window.parse(new String[]{"PREFLIGHT"}, now));
+        assertNull(Window.parse(new String[]{"VERIFY_LOADED"}, now));
+        assertThrows(IllegalStateException.class, () -> Window.parse(new String[]{"VERIFY_LOADED", "other"}, now));
         String[] args = {"RAG-T05-001", "approved", "a".repeat(40), "1300",
                 Long.toString(now.plusSeconds(7200).getEpochSecond()),
                 "r01-exclusive+restore+index+lag+stale+dev-export+free-models"};

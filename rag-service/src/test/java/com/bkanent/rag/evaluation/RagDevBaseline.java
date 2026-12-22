@@ -57,7 +57,7 @@ final class RagDevBaseline {
 
     record Window(String id, String tools, int limit, Instant end) {
         static Window parse(String[] args, Instant now) {
-            if (args.length == 1 && "PREFLIGHT".equals(args[0])) return null;
+            if (args.length == 1 && List.of("PREFLIGHT", "VERIFY_LOADED").contains(args[0])) return null;
             require(args.length == 6 && "RAG-T05-001".equals(args[0])
                     && args[1].matches("[A-Za-z0-9_-]{1,48}") && args[2].matches("[0-9a-f]{40}")
                     && "r01-exclusive+restore+index+lag+stale+dev-export+free-models".equals(args[5]));
@@ -73,6 +73,7 @@ final class RagDevBaseline {
         String stage = "INPUT";
         try {
             Window window = Window.parse(args, Instant.now());
+            boolean loaded = "VERIFY_LOADED".equals(args[0]);
             var input = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
             String password = input.readLine();
             String apiKey = window == null ? null : input.readLine();
@@ -112,8 +113,8 @@ final class RagDevBaseline {
                         && RagBaselineFlow.SCORE.equals(space.rerankProfile().scoringVersion()));
                 stage = "MYSQL";
                 var jdbc = new JdbcTemplate(db);
-                require(jdbc.queryForObject("SELECT COUNT(*) FROM rag_document_state", Long.class) == 0
-                        && jdbc.queryForObject("SELECT COUNT(*) FROM rag_index_event", Long.class) == 0);
+                require(jdbc.queryForObject("SELECT COUNT(*) FROM rag_document_state", Long.class) == (loaded ? 120 : 0)
+                        && jdbc.queryForObject("SELECT COUNT(*) FROM rag_index_event", Long.class) == (loaded ? 140 : 0));
                 stage = "ES_SCHEMA";
                 ctx.getBean(ElasticsearchProjectionStore.class).inspectSchema(space);
                 stage = "MILVUS_SCHEMA";
@@ -123,10 +124,11 @@ final class RagDevBaseline {
                         ctx.getBean("ragActualMilvusClient", MilvusServiceClient.class), data)) {
                     var client = new RagDevCaller().client(registry, ctx.getBean(RagIndexService.class), null, false, 7);
                     var flow = new RagBaselineFlow(data, client, stores);
-                    var before = flow.inspect(RagBaselineFlow.Step.SEED);
+                    // 已装载复核只查账本与物理存储，不触发能力续期、重派或补偿。
+                    var before = flow.inspect(loaded ? RagBaselineFlow.Step.VERIFY : RagBaselineFlow.Step.SEED);
                     require(models.totals().equals(new RagDevModels.Totals(0, 0)));
                     RagDataset.write(Path.of("target/preflight.json"), before);
-                    System.out.println("T05 PREFLIGHT " + before + " probes=0");
+                    System.out.println("T05 " + (loaded ? "VERIFY_LOADED " : "PREFLIGHT ") + before + " probes=0");
                     if (window != null) {
                         stage = "DEV";
                         execute(ctx, window, stores, data, models, jdbc);
