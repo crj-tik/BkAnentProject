@@ -179,7 +179,7 @@ final class RagBaselineFlow {
             String wire = UUID.randomUUID().toString();
             var request = new RagSearchRequest(1, wire, SPACE, q.query(), q.filters(), q.recall(),
                     q.fusion(), q.semanticRerank(), q.rerankCandidates(), q.candidateLimit(), q.failurePolicy());
-            if (capture != null) capture.begin(q.query());
+            if (capture != null) capture.begin(q.query(), wire);
             long start = System.nanoTime();
             RagSearchResponse response;
             try {

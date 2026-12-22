@@ -3,6 +3,8 @@ package com.bkanent.rag.evaluation;
 import com.bkanent.common.rag.RagCandidate;
 import com.bkanent.common.rag.RagErrorCode;
 import com.bkanent.common.rag.RagException;
+import com.bkanent.rag.rerank.BgeRerankService;
+import io.milvus.client.MilvusServiceClient;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -33,6 +35,8 @@ final class RagDevModels implements BeanPostProcessor, ClientHttpRequestIntercep
     private static final String PROBE = "RAG capability diagnostic";
     private final Set<String> queries = new HashSet<>(), documents = new HashSet<>(), visible = new HashSet<>();
     private final Path journal;
+    private final RagDevCallLog calls;
+    private String rpc;
     private final Clock clock;
     private final Instant end;
     private final int limit;
@@ -49,6 +53,7 @@ final class RagDevModels implements BeanPostProcessor, ClientHttpRequestIntercep
 
     RagDevModels(Path data, Path journal, int limit, Clock clock, Instant end) throws IOException {
         this.journal = Files.createFile(journal);
+        this.calls = new RagDevCallLog(journal, clock);
         this.limit = limit;
         this.clock = clock;
         this.end = end;
@@ -66,7 +71,10 @@ final class RagDevModels implements BeanPostProcessor, ClientHttpRequestIntercep
 
     @Override public Object postProcessAfterInitialization(Object bean, String name) {
         if ("ragProtectedRestClientBuilder".equals(name)) ((RestClient.Builder) bean).requestInterceptor(this);
-        if ("ragEmbeddingModel".equals(name) && limit > 0) return observe((EmbeddingModel) bean);
+        if (limit == 0) return bean;
+        if ("ragEmbeddingModel".equals(name)) return observe((EmbeddingModel) bean);
+        if ("ragActualMilvusClient".equals(name)) return RagDevMilvus.observe((MilvusServiceClient) bean, calls);
+        if (bean instanceof BgeRerankService reranker) return calls.reranker(reranker);
         return bean;
     }
 
@@ -74,17 +82,47 @@ final class RagDevModels implements BeanPostProcessor, ClientHttpRequestIntercep
     private EmbeddingModel observe(EmbeddingModel delegate) {
         return new EmbeddingModel() {
             @Override public EmbeddingResponse call(EmbeddingRequest request) {
-                var response = delegate.call(request);
-                recordVector(request, response);
-                return response;
+                try {
+                    var response = delegate.call(request);
+                    recordVector(request, response);
+                    return response;
+                } catch (RuntimeException failure) {
+                    calls.failed();
+                    throw failure;
+                }
             }
 
-            @Override public float[] embed(Document document) { return delegate.embed(document); }
+            @Override public float[] embed(Document document) {
+                try {
+                    var vector = delegate.embed(document);
+                    calls.vector(vector);
+                    return vector;
+                } catch (RuntimeException failure) {
+                    calls.failed();
+                    throw failure;
+                }
+            }
             @Override public int dimensions() { return delegate.dimensions(); }
         };
     }
 
     // 同一时间只放行一题。请求和返回在检索工作线程采集，主线程在 RPC 完成后取快照。
+    synchronized void bindRpc(String wire) {
+        if (limit == 0) return;
+        if (rpc != null || !UUID.fromString(wire).toString().equals(wire)) deny();
+        rpc = wire;
+    }
+
+    synchronized void closeRpc() {
+        if (limit > 0 && (rpc == null || activeQuery != null)) deny();
+        verifyCalls();
+        rpc = null;
+    }
+
+    synchronized void verifyCalls() {
+        if (!calls.complete(embeddings + reranks)) deny();
+    }
+
     synchronized void beginQuery(String query) {
         if (limit == 0) return;
         if (activeQuery != null || !queries.contains(query)) deny();
@@ -101,10 +139,12 @@ final class RagDevModels implements BeanPostProcessor, ClientHttpRequestIntercep
     }
 
     private synchronized void recordVector(EmbeddingRequest request, EmbeddingResponse response) {
+        if (response.getResults().size() != 1) deny();
+        String hash = calls.vector(response.getResult().getOutput());
         if (activeQuery == null || request.getInstructions().equals(List.of(PROBE))) return;
-        if (!request.getInstructions().equals(List.of(activeQuery)) || response.getResults().size() != 1
+        if (!request.getInstructions().equals(List.of(activeQuery))
                 || embeddingRequests.size() != queryVectors.size() + 1) deny();
-        queryVectors.add(vectorDigest(response.getResult().getOutput()));
+        queryVectors.add(hash);
     }
 
     static String vectorDigest(float[] vector) {
@@ -147,7 +187,7 @@ final class RagDevModels implements BeanPostProcessor, ClientHttpRequestIntercep
     }
 
     synchronized void checkWindow() {
-        if (stopped || !clock.instant().isBefore(end)) deny();
+        if (stopped || calls.broken() || !clock.instant().isBefore(end)) deny();
     }
 
     private String validate(String uri, JsonNode body) {
@@ -189,7 +229,8 @@ final class RagDevModels implements BeanPostProcessor, ClientHttpRequestIntercep
             // 先持久登记再发送，异常不退还。凭据和正文不进入计数文件。
             Files.writeString(journal, clock.instant() + " " + purpose + " " + bytes.length + "\n",
                     StandardOpenOption.APPEND, StandardOpenOption.SYNC);
-            var response = execution.execute(request, bytes);
+            var response = calls.exchange(embeddings + reranks, purpose, json.get("model").textValue(),
+                    rpc, request, bytes, execution);
             if (!response.getStatusCode().is2xxSuccessful()) stopped = true;
             return response;
         } catch (IOException | RuntimeException failure) {

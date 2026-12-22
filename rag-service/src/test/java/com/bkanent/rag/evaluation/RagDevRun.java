@@ -146,7 +146,9 @@ final class RagDevRun {
             var request = new RagSearchRequest(1, UUID.randomUUID().toString(), SPACE, q.query(), q.filters(), recall,
                     q.fusion(), ranked, ranked ? 100 : null, 5, RagFailurePolicy.valueOf(key[1])).normalized();
             models.checkWindow();
+            models.bindRpc(request.requestId());
             var response = client.search(request);
+            models.closeRpc();
             check(request.requestId().equals(response.requestId()) && response.requestedMode() == requested
                     && response.effectiveMode() == requested && !response.degraded() && response.failedStages().isEmpty()
                     && !response.candidates().isEmpty() && response.candidates().size() <= 5);

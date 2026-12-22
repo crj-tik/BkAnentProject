@@ -1,5 +1,9 @@
 """T05 的参数和轨迹检查不访问 Docker 或解析运行凭据。"""
 from copy import deepcopy
+from hashlib import sha256
+import io
+import json
+import struct
 from unittest.mock import patch
 from pathlib import Path
 import runpy
@@ -96,6 +100,89 @@ class T05AuditTest(unittest.TestCase):
             modelEvidence=dict(embeddingRequests=["a" * 64], queryVectors=["b" * 64],
                                rerankRequests=["c" * 64]))
         return trace
+
+    def calls(self):
+        events = []
+
+        def add(key, phase, **fields):
+            events.append(dict(callId=key, phase=phase, rpcRequestId="rpc", **fields))
+
+        add(1, "REQUEST", purpose="EMBED_QUERY", model="BAAI/bge-m3", requestBytes=100, requestSha256="a"*64)
+        add(1, "HTTP", httpStatus=200, nanos=2)
+        add(1, "OUTPUT", size=1024, vectorSha256="b"*64, nanos=3)
+        add(1, "MILVUS_REQUEST", vectorSha256="b"*64, database="default", field="embedding", topK=100,
+            collection="rag_listing_knowledge_sf_bge_m3_v1", metric="COSINE", consistency="STRONG",
+            paramsSha256=None, filterSha256="e"*64)
+        add(1, "MILVUS_RESULT", success=True, sdkStatus=0, serverCode=0, errorCode=0, hits=3, numQueries=1,
+            idsSha256="f"*64, scoresSha256="d"*64, nanos=2)
+        add(2, "REQUEST", purpose="RERANK_QUERY", model="BAAI/bge-reranker-v2-m3", requestBytes=300,
+            requestSha256="c"*64)
+        add(2, "HTTP", httpStatus=200, nanos=3)
+        add(2, "OUTPUT", size=2, scoresSha256=sha256(struct.pack(">dd", .6, .8)).hexdigest(), nanos=7)
+        return events
+
+    def parse_calls(self, events):
+        lines = "".join(json.dumps(e) + "\n" for e in events)
+        with patch.object(Path, "read_text", return_value="t EMBED_QUERY 100\nt RERANK_QUERY 300\n"), \
+                patch.object(Path, "open", return_value=io.StringIO(lines)):
+            return audit["call_log"](Path("."), 1300)
+
+    def test_call_chain_is_bound_to_original_model_output_and_sdk_parameters(self):
+        calls, summary = self.parse_calls(self.calls())
+        self.assertEqual(1, summary["EMBED_QUERY"]["attempts"])
+        t = self.with_models()
+        t["observed"]["modelAttempts"] = dict(embeddings=1, reranks=1)
+        entry = audit["bind_calls"](t, calls["rpc"])
+        right, stats = deepcopy(entry), {}
+        right["MILVUS_RESULT"]["idsSha256"] = "9"*64
+        right["MILVUS_REQUEST"]["at"] = "other"
+        audit["compare_milvus"](stats, entry, right)
+        self.assertEqual(1, stats["sameSettingsSameVector"]["orderedIdsChanged"])
+        right["MILVUS_REQUEST"]["vectorSha256"] = "1"*64
+        audit["compare_milvus"](stats, entry, right)
+        self.assertEqual(1, stats["sameSettingsChangedVector"]["questions"])
+        right["MILVUS_REQUEST"]["filterSha256"] = "2"*64
+        audit["compare_milvus"](stats, entry, right)
+        self.assertEqual(1, stats["settingsChanged"]["questions"])
+        t["observed"]["reranked"][0]["rawRerank"] = .81
+        with self.assertRaisesRegex(ValueError, "RERANK_BINDING"):
+            audit["bind_calls"](t, calls["rpc"])
+        t["observed"]["modelEvidence"]["queryVectors"] = ["a"*64]
+        with self.assertRaisesRegex(ValueError, "EMBED_BINDING"):
+            audit["bind_calls"](t, calls["rpc"])
+
+    def test_same_request_is_compared_across_rpc_ids_and_probes_are_separate(self):
+        events = self.calls()
+        other = [row | dict(callId=row["callId"] + 2, rpcRequestId="second") for row in events]
+        other[2]["vectorSha256"] = other[3]["vectorSha256"] = "9"*64
+        other[-1]["scoresSha256"] = "1"*64
+        probe = [row | dict(callId=5, rpcRequestId=None) for row in events[:3]]
+        probe[0]["purpose"] = "EMBED_PROBE"
+        lines = "".join(json.dumps(e) + "\n" for e in events + other + probe)
+        ledger = "t EMBED_QUERY 100\nt RERANK_QUERY 300\n" * 2 + "t EMBED_PROBE 100\n"
+        with patch.object(Path, "read_text", return_value=ledger), \
+                patch.object(Path, "open", return_value=io.StringIO(lines)):
+            by_rpc, summary = audit["call_log"](Path("."), 5)
+        self.assertEqual({"rpc", "second"}, set(by_rpc))
+        for purpose in ("EMBED_QUERY", "RERANK_QUERY"):
+            self.assertEqual(dict(attempts=2, repeatedInputs=1, changedOutputs=1), summary[purpose])
+        self.assertEqual(dict(attempts=1, repeatedInputs=0, changedOutputs=0), summary["EMBED_PROBE"])
+
+    def test_rejects_incomplete_duplicate_cross_rpc_and_invalid_results(self):
+        for change, code in (
+            (lambda e: e.pop(), "INCOMPLETE_CALL"),
+            (lambda e: e.append(e[-1]), "CALL_PHASE"),
+            (lambda e: e[2].update(rpcRequestId="other"), "CALL_RPC"),
+            (lambda e: e[0].update(requestBytes=50), "CALL_BUDGET"),
+            (lambda e: e[3].update(vectorSha256="a"*64), "MILVUS_VECTOR"),
+            (lambda e: e[4].update(serverCode=5), "MILVUS_STATUS"),
+            (lambda e: e[4].update(success=False), "MILVUS_STATUS"),
+            (lambda e: e[6].update(httpStatus=429), "HTTP_FAILURE"),
+        ):
+            events = self.calls()
+            change(events)
+            with self.subTest(code=code), self.assertRaisesRegex(ValueError, code):
+                self.parse_calls(events)
 
     def test_separates_vector_drift_from_route_drift_and_rerank_input_changes(self):
         stats = dict(embedding={}, rerank={})

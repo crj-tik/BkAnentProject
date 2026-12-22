@@ -6,12 +6,14 @@ import json
 import math
 from pathlib import Path
 import re
+import struct
 
 
 BASE = "b2b838bb7adfc2950cf6f6fca618a9c596b05bc8"
 DEV = "56160bc5ce5edfed6eca5cd975408d8c3288302a089dd03b056287f8dba4d277"
 STAGES = ("RECALL", "RERANK", "RETURN")
 MODEL_EVIDENCE = "sha256-f32be-v1"
+CALL_EVIDENCE = "sha256-f32be-milvus-v2"
 SCORES = {"KEYWORD": "keyword", "VECTOR": "vector", "RECALL": "fusion",
           "RERANK": "rawRerank", "RETURN": "rawRerank"}
 
@@ -43,7 +45,7 @@ def model_evidence(obs, schema):
         # 旧轨迹没有逐题请求与向量摘要，不能从候选或分数推断向量一致。
         require("modelEvidence" not in obs, "UNDECLARED_MODEL_EVIDENCE")
         return None
-    require(schema == MODEL_EVIDENCE, "UNKNOWN_MODEL_EVIDENCE")
+    require(schema in (MODEL_EVIDENCE, CALL_EVIDENCE), "UNKNOWN_MODEL_EVIDENCE")
     data = obs.get("modelEvidence")
     ranked = int(bool(obs["input"]))
     expected = dict(embeddingRequests=1, queryVectors=1, rerankRequests=ranked)
@@ -56,6 +58,110 @@ def model_evidence(obs, schema):
     attempts = obs["modelAttempts"]
     require(attempts["embeddings"] >= 1 and attempts["reranks"] >= ranked, "MODEL_ATTEMPTS")
     return data
+
+
+def valid_hash(value):
+    return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value)
+
+
+def validate_call(call, line):
+    req = call["REQUEST"]
+    purpose = req["purpose"]
+    embedding = purpose.startswith("EMBED_")
+    require(purpose in {"EMBED_PROBE", "EMBED_DOCUMENT", "EMBED_QUERY", "RERANK_QUERY", "RERANK_PROBE"}
+            and req["model"] == ("BAAI/bge-m3" if embedding else "BAAI/bge-reranker-v2-m3"), "CALL_MODEL")
+    require(line.split()[1:] == [purpose, str(req["requestBytes"])] and req["requestBytes"] > 0
+            and valid_hash(req["requestSha256"]), "CALL_BUDGET")
+    phases = ["REQUEST", "HTTP", "OUTPUT"]
+    if purpose == "EMBED_QUERY":
+        phases += ["MILVUS_REQUEST", "MILVUS_RESULT"]
+    require(list(call) == phases, "INCOMPLETE_CALL")
+    require(200 <= call["HTTP"]["httpStatus"] < 300 and call["HTTP"]["nanos"] >= 0, "HTTP_FAILURE")
+    out = call["OUTPUT"]
+    require(valid_hash(out.get("vectorSha256" if embedding else "scoresSha256")) and out["nanos"] >= 0
+            and (out["size"] == 1024 if embedding else 1 <= out["size"] <= 200), "CALL_OUTPUT")
+    if purpose.endswith("_QUERY"):
+        require(req["rpcRequestId"], "UNBOUND_CALL")
+    if purpose == "EMBED_QUERY":
+        sdk, result = call["MILVUS_REQUEST"], call["MILVUS_RESULT"]
+        require(sdk["vectorSha256"] == out["vectorSha256"], "MILVUS_VECTOR")
+        require(sdk["database"] == "default" and sdk["collection"] == "rag_listing_knowledge_sf_bge_m3_v1"
+                and sdk["field"] == "embedding" and sdk["metric"] == "COSINE" and sdk["topK"] == 100
+                and sdk["consistency"] and all(sdk[k] is None or valid_hash(sdk[k])
+                                              for k in ("paramsSha256", "filterSha256")), "MILVUS_SETTINGS")
+        require(result["success"] is True and result["sdkStatus"] == 0
+                and (result["serverCode"], result["errorCode"]) in ((0, 0), (None, None))
+                and 0 <= result["hits"] <= sdk["topK"] and result["numQueries"] == 1 and result["nanos"] >= 0
+                and valid_hash(result["idsSha256"]) and valid_hash(result["scoresSha256"]), "MILVUS_STATUS")
+
+
+def call_log(directory, budget):
+    attempts = (directory / "models.log").read_text(encoding="utf-8").splitlines()
+    require(0 < len(attempts) <= budget <= 1300, "CALL_LIMIT")
+    calls, by_rpc = {}, defaultdict(list)
+    with (directory / "models.log.jsonl").open(encoding="utf-8") as stream:
+        for line in stream:
+            event = json.loads(line)
+            key, phase = event["callId"], event["phase"]
+            require(type(key) is int and 1 <= key <= len(attempts), "CALL_ID")
+            if phase == "REQUEST":
+                require(key == len(calls) + 1, "CALL_SEQUENCE")
+                calls[key] = {}
+            require(key in calls and phase not in calls[key], "CALL_PHASE")
+            calls[key][phase] = event
+            require(event["rpcRequestId"] == calls[key]["REQUEST"]["rpcRequestId"], "CALL_RPC")
+    require(len(calls) == len(attempts), "CALL_COUNT")
+    # 同用途、相同实际请求字节分组。只打印聚合数量，平台追踪号留在本机。
+    counts, groups = Counter(), defaultdict(lambda: defaultdict(list))
+    for call, line in zip(calls.values(), attempts):
+        validate_call(call, line)
+        req, out = call["REQUEST"], call["OUTPUT"]
+        purpose = req["purpose"]
+        counts[purpose] += 1
+        groups[purpose][req["requestSha256"]].append(out.get("vectorSha256") or out["scoresSha256"])
+        if req["rpcRequestId"]:
+            by_rpc[req["rpcRequestId"]].append(call)
+    summary = {key: dict(attempts=counts[key], repeatedInputs=sum(len(v) > 1 for v in rows.values()),
+                         changedOutputs=sum(len(set(v)) > 1 for v in rows.values())) for key, rows in groups.items()}
+    return by_rpc, summary
+
+
+def bind_calls(trace, calls):
+    obs = trace["observed"]
+    evidence = model_evidence(obs, CALL_EVIDENCE)
+    counts = Counter(c["REQUEST"]["purpose"] for c in calls)
+    require(counts["EMBED_QUERY"] == 1 and counts["RERANK_QUERY"] == int(bool(obs["input"]))
+            and not counts["EMBED_DOCUMENT"] and obs["modelAttempts"] == dict(
+                embeddings=1 + counts["EMBED_PROBE"], reranks=counts["RERANK_QUERY"] + counts["RERANK_PROBE"]),
+            "CALL_ATTEMPTS")
+    queries = {c["REQUEST"]["purpose"]: c for c in calls}
+    embed = queries["EMBED_QUERY"]
+    require(evidence["embeddingRequests"] == [embed["REQUEST"]["requestSha256"]]
+            and evidence["queryVectors"] == [embed["OUTPUT"]["vectorSha256"]], "EMBED_BINDING")
+    if obs["input"]:
+        rerank = queries["RERANK_QUERY"]
+        scores = dict(zip(ids(obs["reranked"]), (r["rawRerank"] for r in obs["reranked"])))
+        packed = b"".join(struct.pack(">d", scores[key]) for key in ids(obs["fused"]))
+        require(evidence["rerankRequests"] == [rerank["REQUEST"]["requestSha256"]]
+                and rerank["OUTPUT"]["size"] == len(scores)
+                and rerank["OUTPUT"]["scoresSha256"] == sha256(packed).hexdigest(), "RERANK_BINDING")
+    return embed
+
+
+def compare_milvus(stats, left, right):
+    a, b = left["MILVUS_REQUEST"], right["MILVUS_REQUEST"]
+    ignore = {"rpcRequestId", "callId", "phase", "at", "vectorSha256"}
+    options = [{k: v for k, v in row.items() if k not in ignore} for row in (a, b)]
+    if options[0] != options[1]:
+        group = "settingsChanged"
+    else:
+        group = "sameSettingsSameVector" if a["vectorSha256"] == b["vectorSha256"] else "sameSettingsChangedVector"
+    row = stats.setdefault(group, Counter())
+    x, y = left["MILVUS_RESULT"], right["MILVUS_RESULT"]
+    row["questions"] += 1
+    row["orderedIdsChanged"] += int(x["idsSha256"] != y["idsSha256"])
+    row["orderedScoresChanged"] += int(x["scoresSha256"] != y["scoresSha256"])
+    row["hitCountChanged"] += int(x["hits"] != y["hits"])
 
 
 def compare_models(stats, schema, x, y, changes):
@@ -138,6 +244,9 @@ def audit(root, mode):
     require(settings["base"] == BASE, "SOURCE")
     schema = settings.get("modelEvidence")
     models = dict(schema=schema, embedding={}, rerank={}) if schema is not None else None
+    if schema == CALL_EVIDENCE:
+        calls, models["window"] = call_log(root.parent, settings["budget"])
+        models["milvus"] = {}
     condition = sha256(config.read_bytes()).hexdigest() + "-" + mode
     loaded = read(root / "loaded.json")
     require(loaded == dict(documents=120, keywords=110, vectors=110, applied=100,
@@ -187,6 +296,10 @@ def audit(root, mode):
             same_input["questions"] += 1
         changes = {s: compare(left[s], right[s], field) for s, field in SCORES.items()}
         compare_models(models, schema, x, y, changes)
+        if schema == CALL_EVIDENCE:
+            sdk = [bind_calls(t, calls[t["rpcRequestId"]]) for t in (x, y)]
+            compare_milvus(models["milvus"], *sdk)
+            times["milvusSdk"].extend(c["MILVUS_RESULT"]["nanos"] / 1e6 for c in sdk)
         for stage, (kind, delta) in changes.items():
             drift[stage][kind] += 1
             drift[stage]["score"] += int(delta > 0)

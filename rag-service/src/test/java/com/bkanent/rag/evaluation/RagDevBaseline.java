@@ -163,12 +163,14 @@ final class RagDevBaseline {
                 com.bkanent.common.rag.RagStage.VECTOR, com.bkanent.common.rag.RagStage.EMBEDDING,
                 com.bkanent.common.rag.RagStage.RERANK));
         require(models.totals().equals(new RagDevModels.Totals(1, 1)));
+        models.verifyCalls();
         run.load(ctx.getBean(JdbcRagIndexRepository.class), es, milvus);
+        models.verifyCalls();
         require(jdbc.queryForObject("SELECT COUNT(*) FROM rag_document_state", Long.class) == 120
                 && jdbc.queryForObject("SELECT COUNT(*) FROM rag_index_event", Long.class) == 140);
         var file = out.resolve("conditions.json");
         RagDataset.write(file, Map.of("base", RagBaselineFlow.BASE, "tools", window.tools(), "window", window.id(),
-                "modelEvidence", "sha256-f32be-v1",
+                "modelEvidence", "sha256-f32be-milvus-v2",
                 "config", RagDataset.digest(TEMPLATE), "execution", RagBaselineFlow.EXECUTION,
                 "watermark", RagDataset.digest(out.resolve("loaded.json")),
                 "contract", RagDataset.digest(Path.of("src/test/resources/rag-contract/business-v1.json")),
@@ -190,6 +192,7 @@ final class RagDevBaseline {
             }
         }
         models.checkWindow();
+        models.verifyCalls();
         RagDataset.write(out.resolve("models.json"), models.totals());
         System.out.println("T05 DEV recorded " + models.totals());
     }

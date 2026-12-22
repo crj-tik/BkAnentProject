@@ -6,6 +6,14 @@ import com.bkanent.rag.evaluation.RagDataset.Query;
 import com.bkanent.rag.evaluation.RagDevBaseline.Window;
 import com.bkanent.rag.rerank.BgeRerankService;
 import com.bkanent.rag.rerank.RerankEndpoint;
+import io.milvus.client.MilvusServiceClient;
+import io.milvus.common.clientenum.ConsistencyLevelEnum;
+import io.milvus.grpc.SearchResultData;
+import io.milvus.grpc.SearchResults;
+import io.milvus.grpc.Status;
+import io.milvus.param.MetricType;
+import io.milvus.param.R;
+import io.milvus.param.dml.SearchParam;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.ai.document.Document;
@@ -35,6 +43,7 @@ import java.util.*;
 
 import static com.bkanent.rag.evaluation.RagDataset.JSON;
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
 
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class RagDevModelsTest {
@@ -69,6 +78,12 @@ class RagDevModelsTest {
         Path journal = dir.resolve("attempts");
         var guard = new RagDevModels(data, journal, 5, clock, clock.instant().plusSeconds(10));
         var sent = new ArrayList<String>();
+        String trace = UUID.randomUUID().toString();
+        var client = mock(MilvusServiceClient.class);
+        var response = R.success(SearchResults.newBuilder().setStatus(Status.getDefaultInstance()).setResults(
+                SearchResultData.newBuilder().setNumQueries(1).addScores(.75f)).build());
+        when(client.search(any(SearchParam.class))).thenReturn(response);
+        var param = search(0f);
         String key = UUID.randomUUID().toString();
         var env = new MockEnvironment().withProperty("SILICONFLOW_API_KEY", key);
         new YamlPropertySourceLoader().load("rag", new FileSystemResource("../nacos/rag-service.yaml"))
@@ -81,9 +96,11 @@ class RagDevModelsTest {
                         ? Map.of("results", List.of(Map.of("index", 0, "relevance_score", .75)))
                         : Map.of("object", "list", "model", "BAAI/bge-m3", "data", List.of(
                                 Map.of("index", 0, "object", "embedding", "embedding", new float[1024])));
-                var response = new MockClientHttpResponse(JSON.writeValueAsBytes(result), HttpStatus.OK);
-                response.getHeaders().setContentType(MediaType.APPLICATION_JSON);
-                return response;
+                var reply = new MockClientHttpResponse(JSON.writeValueAsBytes(result), HttpStatus.OK);
+                reply.getHeaders().setContentType(MediaType.APPLICATION_JSON);
+                reply.getHeaders().set("x-siliconcloud-trace-id", trace);
+                reply.getHeaders().set("other", key);
+                return reply;
             }
         });
         new ApplicationContextRunner(() -> {
@@ -95,23 +112,32 @@ class RagDevModelsTest {
                         OpenAiEmbeddingAutoConfiguration.class))
                 .withUserConfiguration(TestEmbeddingConfig.class)
                 .withBean("ragProtectedRestClientBuilder", RestClient.Builder.class, () -> builder)
+                .withBean("ragActualMilvusClient", MilvusServiceClient.class, () -> client)
+                .withBean(BgeRerankService.class, () -> new BgeRerankService(builder, new RerankEndpoint(
+                        BgeRerankService.SILICONFLOW_URI, key, "BAAI/bge-reranker-v2-m3", RerankEndpoint.Protocol.SILICONFLOW)))
                 .run(ctx -> {
                     var model = ctx.getBean(EmbeddingModel.class);
+                    var milvus = ctx.getBean(MilvusServiceClient.class);
                     assertEquals(1024, model.embed(new Document(document, Map.of("owner", "private"))).length);
+                    guard.bindRpc(UUID.randomUUID().toString());
                     guard.beginQuery(query);
                     assertEquals(1024, model.embed("RAG capability diagnostic").length);
                     assertEquals(1024, model.embed(query).length);
-                    var rerank = new BgeRerankService(builder, new RerankEndpoint(BgeRerankService.SILICONFLOW_URI,
-                            key, "BAAI/bge-reranker-v2-m3", RerankEndpoint.Protocol.SILICONFLOW));
+                    assertSame(response, milvus.search(param));
+                    var rerank = ctx.getBean(BgeRerankService.class);
                     var c = new RagCandidate("id", "listing", "1", document, 1, "1", List.of(RagRecallMode.VECTOR),
                             null, 1d, 1d, null, null, RagScoreKind.RANK_SINGLE, "rrf-v1", Map.of());
                     guard.expectRerank(query, List.of(c));
                     assertEquals(.75, rerank.rerank(query, List.of(c), BgeRerankService.SILICONFLOW_PROFILE)
                             .get(0).relevanceScore());
                     var evidence = guard.finishQuery(query, true);
+                    guard.closeRpc();
+                    guard.bindRpc(UUID.randomUUID().toString());
                     guard.beginQuery(query);
                     model.embed(query);
+                    assertSame(response, milvus.search(param));
                     var emptyPool = guard.finishQuery(query, false);
+                    guard.closeRpc();
                     assertEquals(List.of(sent.get(2)), evidence.embeddingRequests());
                     assertEquals(List.of(sent.get(3)), evidence.rerankRequests());
                     assertEquals(List.of(RagDataset.digest(new byte[4096])), evidence.queryVectors());
@@ -126,7 +152,88 @@ class RagDevModelsTest {
                 });
         assertEquals(new RagDevModels.Totals(4, 1), guard.totals());
         assertEquals(5, Files.readAllLines(journal).size());
-        for (String sensitive : List.of(key, query, document)) assertFalse(Files.readString(journal).contains(sensitive));
+        verify(client, times(2)).search(param);
+        var entries = Files.readAllLines(dir.resolve("attempts.jsonl"));
+        assertEquals(19, entries.size());
+        assertEquals(4, entries.stream().filter(s -> s.contains("\"phase\":\"OUTPUT\"") && s.contains("vectorSha256")).count());
+        assertEquals(5, entries.stream().filter(s -> s.contains(trace)).count());
+        assertEquals(2, entries.stream().filter(s -> s.contains("MILVUS_RESULT") && s.contains("\"success\":true")).count());
+        var first = JSON.readTree(entries.get(6));
+        assertEquals(3, first.get("callId").asInt());
+        assertEquals(first.get("rpcRequestId"), JSON.readTree(entries.get(10)).get("rpcRequestId"));
+        assertNotEquals(first.get("rpcRequestId"), JSON.readTree(entries.get(18)).get("rpcRequestId"));
+        for (String sensitive : List.of(key, query, document, "private", "filter-sensitive")) {
+            assertFalse(Files.readString(journal).contains(sensitive));
+            assertFalse(entries.toString().contains(sensitive));
+        }
+    }
+
+    private SearchParam search(float value) {
+        return SearchParam.newBuilder().withCollectionName("rag_listing_knowledge_sf_bge_m3_v1")
+                .withDatabaseName("default").withVectorFieldName("embedding").withTopK(100)
+                .withConsistencyLevel(ConsistencyLevelEnum.STRONG).withMetricType(MetricType.COSINE)
+                .withExpr("filter-sensitive")
+                .withFloatVectors(List.of(Collections.nCopies(1024, value))).build();
+    }
+
+    @Test
+    void neverReusesVectorsAndPreservesFailedMilvusAttempts(@TempDir Path dir) throws IOException {
+        var log = new RagDevCallLog(dir.resolve("attempts"), clock);
+        var client = mock(MilvusServiceClient.class);
+        var failure = R.<SearchResults>failed(new IOException("sensitive"));
+        var exception = new IllegalStateException("sensitive");
+        when(client.search(any(SearchParam.class))).thenReturn(failure).thenThrow(exception);
+        var observed = (MilvusServiceClient) RagDevMilvus.observe(client, log);
+        var req = new MockClientHttpRequest(HttpMethod.POST, URI.create("https://api.siliconflow.cn/v1/embeddings"));
+        String rpc = UUID.randomUUID().toString();
+        for (int i = 1; i <= 3; i++) {
+            try (var ignored = log.exchange(i, "EMBED_QUERY", "BAAI/bge-m3", rpc, req, embedding(),
+                    (r, b) -> new MockClientHttpResponse(new byte[0], HttpStatus.OK))) {
+                log.vector(new float[1024]);
+            }
+            if (i == 1) assertSame(failure, observed.search(search(0f)));
+            if (i == 2) assertSame(exception, assertThrows(IllegalStateException.class, () -> observed.search(search(0f))));
+            if (i == 3) assertThrows(IllegalStateException.class, () -> observed.search(search(1f)));
+        }
+        assertThrows(IllegalStateException.class, () -> observed.search(search(0f)));
+        verify(client, times(2)).search(any(SearchParam.class));
+        assertFalse(log.complete(3));
+        var rows = Files.readAllLines(dir.resolve("attempts.jsonl"));
+        assertEquals(15, rows.size());
+        assertTrue(rows.get(4).contains("\"success\":false"));
+        assertTrue(rows.get(9).contains("MILVUS_ERROR"));
+        assertTrue(rows.get(14).contains("MILVUS_MISMATCH"));
+        assertFalse(rows.toString().contains("sensitive"));
+    }
+
+    @Test
+    void responseWithoutUsableScoresOrHttpSuccessNeverCreatesAnOutput(@TempDir Path dir) throws Exception {
+        var guard = new RagDevModels(data, dir.resolve("probe"), 2, clock, clock.instant().plusSeconds(10));
+        var builder = RestClient.builder().requestInterceptor(guard).requestFactory((uri, method) ->
+                new MockClientHttpRequest(method, uri) {
+                    @Override protected MockClientHttpResponse executeInternal() {
+                        var status = guard.totals().reranks() == 1 ? HttpStatus.OK : HttpStatus.TOO_MANY_REQUESTS;
+                        var reply = new MockClientHttpResponse("{}".getBytes(), status);
+                        reply.getHeaders().setContentType(MediaType.APPLICATION_JSON);
+                        reply.getHeaders().set("x-siliconcloud-trace-id", "untrusted-header");
+                        return reply;
+                    }
+                });
+        var original = new BgeRerankService(builder, new RerankEndpoint(BgeRerankService.SILICONFLOW_URI,
+                UUID.randomUUID().toString(), "BAAI/bge-reranker-v2-m3", RerankEndpoint.Protocol.SILICONFLOW));
+        var service = (BgeRerankService) guard.postProcessAfterInitialization(original, "bgeRerankService");
+        String probe = "RAG capability diagnostic";
+        var c = new RagCandidate("id", "listing", "1", probe, 1, "1", List.of(RagRecallMode.VECTOR),
+                null, 1d, 1d, null, null, RagScoreKind.RANK_SINGLE, "rrf-v1", Map.of());
+        for (int i = 0; i < 2; i++) assertThrows(RagException.class,
+                () -> service.rerank(probe, List.of(c), BgeRerankService.SILICONFLOW_PROFILE));
+        var events = Files.readAllLines(dir.resolve("probe.jsonl"));
+        assertEquals(5, events.size());
+        assertTrue(events.get(0).contains("RERANK_PROBE"));
+        assertTrue(events.get(2).contains("OUTPUT_ERROR"));
+        assertTrue(events.get(4).contains("\"httpStatus\":429"));
+        assertFalse(events.toString().contains("untrusted-header"));
+        assertThrows(RagException.class, guard::verifyCalls);
     }
 
     @Test
@@ -211,6 +318,7 @@ class RagDevModelsTest {
         assertThrows(IOException.class, () -> guard.intercept(req, embedding(), (r, b) -> { throw new IOException(); }));
         assertThrows(RagException.class, () -> guard.intercept(req, embedding(), (r, b) -> fail()));
         assertEquals(1, Files.readAllLines(path).size());
+        assertTrue(Files.readAllLines(dir.resolve("attempts.jsonl")).get(1).contains("TRANSPORT_ERROR"));
         assertThrows(FileAlreadyExistsException.class, () -> new RagDevModels(data, path, 3, clock, now.plusSeconds(1)));
         var expired = new RagDevModels(data, dir.resolve("late"), 3, clock, now);
         assertThrows(RagException.class, () -> expired.intercept(req, embedding(), (r, b) -> fail()));

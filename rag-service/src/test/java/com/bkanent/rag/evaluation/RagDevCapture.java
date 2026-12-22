@@ -42,8 +42,9 @@ final class RagDevCapture {
                 StandardOpenOption.APPEND);
     }
 
-    void begin(String query) {
+    void begin(String query, String wire) {
         models.checkWindow();
+        models.bindRpc(wire);
         models.beginQuery(query);
         attempts.clear();
         input = output = List.of();
@@ -102,10 +103,12 @@ final class RagDevCapture {
                 throw new IllegalStateException("重排与返回不符");
             }
         }
+        var evidence = models.finishQuery(query.request().query(), !input.isEmpty());
+        models.closeRpc();
         return new Sample(List.copyOf(attempts), checks, nanos,
                 input.stream().map(c -> RagLocalReplay.evidence(query, c, c)).toList(),
                 input.stream().map(Rank::of).toList(),
                 output.stream().map(c -> RagLocalReplay.evidence(query, c, c)).toList(),
-                output.stream().map(Rank::of).toList(), cost, models.finishQuery(query.request().query(), !input.isEmpty()));
+                output.stream().map(Rank::of).toList(), cost, evidence);
     }
 }
