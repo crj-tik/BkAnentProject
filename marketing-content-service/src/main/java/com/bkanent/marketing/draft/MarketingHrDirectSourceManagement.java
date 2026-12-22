@@ -134,8 +134,8 @@ public final class MarketingHrDirectSourceManagement {
     }
     public record WorkHolder(long user,long version,String sourceRef,java.time.Instant established) { }
 
-    /** 两类许可共用同一已生效当事人；本动作只核管理身份，不继承原作者、浏览或渠道执行权。 */
-    public WorkHolder workGrantHolder(UUID image,long company,long expectedOriginal,boolean issuing,RootDerivativeGrantService lineage) {
+    /** 已验证作品原件的当前管理权；只认完整正式交接，不继承原作者、浏览或渠道执行权。 */
+    public WorkHolder workGrantHandoffHolder(UUID image,long company,long author,UUID publication,String hash,boolean issuing) {
         var auth=AuthzRequestScope.requireCurrent();
         var signed=auth.context();
         var binding=AuthzRequestScope.requireOriginalIngress().binding();
@@ -145,24 +145,8 @@ public final class MarketingHrDirectSourceManagement {
                 ||!"PUT".equals(binding.method())||!binding.originalPath().equals(binding.targetPath())
                 ||!binding.targetPath().matches(java.util.regex.Pattern.quote(prefix)+action)||!binding.query().isEmpty()
                 ||!Long.valueOf(company).equals(signed.companyId()))throw denied();
-        var derivatives=jdbc.query("""
-            SELECT p.publication_id,p.content_hash,d.creator_id,p.published_at
-            FROM marketing_hr_image_origin o JOIN marketing_root_derivative_draft d ON d.image_uuid=o.image_uuid
-                 AND d.creator_id=o.author_user AND d.content_hash=o.base_hash AND d.request_id=o.producer_ref
-            JOIN marketing_root_derivative_publication p ON p.image_uuid=d.image_uuid AND p.content_hash=d.content_hash
-            WHERE d.image_uuid=? AND o.company_id=? AND o.kind='DERIVATIVE'
-            """,(r,n)->new Published(UUID.fromString(r.getString(1)),r.getString(2),r.getLong(3),r.getTimestamp(4).toInstant()),
-            image.toString(),company);
-        if(derivatives.size()>1||(expectedOriginal!=0&&!derivatives.isEmpty()))throw conflict();
-        var derived=derivatives.isEmpty()?null:derivatives.get(0);
-        if(derived==null&&expectedOriginal==0)return null; // 无独立真实来源，不把留档衍生或私图当成可授权作品。
-        long author=derived==null?expectedOriginal:derived.author();
-        UUID publication=derived==null?null:derived.id();String hash=derived==null?null:derived.hash();
-        if(derived!=null) {
-            if(lineage==null)throw denied();
-            lineage.requireHistoricalPublicationForDistinctWorkGrant(image,publication,hash,author,company);
-        }
         var effective=entry(image,publication,hash,author);
+        if(effective!=null&&effective.company()!=company)throw conflict();
         if(effective!=null&&effective.effect()!=null) {
             if(auth.snapshot().businessAdmin()||!Long.valueOf(effective.company()).equals(signed.companyId())
                     ||!Long.valueOf(effective.store()).equals(signed.orgStoreId())
@@ -172,10 +156,15 @@ public final class MarketingHrDirectSourceManagement {
             return new WorkHolder(effective.manager(),Math.addExact(1,effective.version()),
                     effective.ref()+"/"+effective.version(),activationTime(effective));
         }
-        if(issuing)fenceNewWrite(image,publication,hash,author);
-        if(derived==null)return null; // 无正式移交时仍须通过 2800 的原图证明。
-        // 这里授的只是受证本作品；不授祖先素材、任一草稿选用、渠道帐号或实际发布能力。
-        return new WorkHolder(author,1,derived.id().toString(),derived.established());
+        if(effective!=null) {
+            // 已承诺或办结却缺本件效果是矛盾，不能还原旧人。承诺前原作者仍可即时撤回原许可。
+            var phases=jdbc.queryForList("""
+                SELECT phase FROM marketing_hr_case_version WHERE case_ref=? AND version_no=?
+                """,String.class,effective.ref().toString(),effective.version());
+            if(phases.size()!=1||Set.of("APPLYING","COMPLETE").contains(phases.get(0))
+                    ||(issuing&&"APPROVED".equals(phases.get(0))))throw conflict();
+        }
+        return null; // 没有生效记录不生成现管理人，也不改变原著作身份。
     }
     private java.time.Instant activationTime(Entry e) {
         var wire=jdbc.queryForList("""
@@ -189,8 +178,6 @@ public final class MarketingHrDirectSourceManagement {
             return java.time.Instant.ofEpochSecond(Long.parseLong(fields[1]));
         } catch (IllegalArgumentException|java.time.DateTimeException malformed){throw conflict();}
     }
-    private record Published(UUID id,String hash,long author,java.time.Instant established) { }
-
     private void requireComplete(Entry e){
         String receipt=mixed?new com.bkanent.marketing.handoff.MarketingHrMixedReceipt(jdbc)
                 .directAggregate(e.ref(),e.version(),e.target(),e.image(),e.effect()):e.effect();

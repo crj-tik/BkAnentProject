@@ -2513,19 +2513,7 @@ class DraftImageLibraryTest {
 
     @Test
     void signedForwardWorkGrantSurvivesRealSameUuidUpgradeAndRevocationDoesNotChangeHistory() throws Exception {
-        jdbc.execute("ALTER TABLE marketing_draft_image_batch ADD COLUMN draft_revision_no BIGINT");
-        jdbc.execute("ALTER TABLE marketing_draft_image_batch ADD COLUMN draft_content_hash CHAR(64)");
-        jdbc.execute("ALTER TABLE marketing_draft_image_batch ADD COLUMN created_at TIMESTAMP");
-        new ResourceDatabasePopulator(new org.springframework.core.io.ClassPathResource(
-                "campaign/publication-work-grant-fixture.sql")).execute(source);
-        Path path = Path.of("sql/migrations/20261222_marketing_publication_work_grant_authority.sql");
-        if (!Files.isRegularFile(path)) path = Path.of("..").resolve(path);
-        // 测试只投影 MySQL 字符集/存储引擎声明；仍执行实际增量的键、外键和约束。
-        String ddl = Files.readString(path).replace(" CHARACTER SET ascii COLLATE ascii_bin", "")
-                .replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin", "");
-        new ResourceDatabasePopulator(new org.springframework.core.io.ByteArrayResource(
-                ddl.getBytes(StandardCharsets.UTF_8))).execute(source);
-
+        installWorkGrantAuthoritySchema();
         var media = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var manager = new DataSourceTransactionManager(source);
         var attrs = new AnnotationTransactionAttributeSource();
@@ -2632,6 +2620,147 @@ class DraftImageLibraryTest {
         assertThat(jdbc.queryForObject("SELECT revoked_by_user_id FROM marketing_publication_work_grant_proof WHERE grant_id=?",
                 Long.class, evergreen)).isEqualTo(OWNER);
         System.out.println("SIGNED_FORWARD_WORK_GRANT_REAL_V2_REPEAT_USER_CHANNEL_REVOKE_LEGACY_UNCHANGED_OK");
+    }
+
+    private void installWorkGrantAuthoritySchema() throws Exception {
+        jdbc.execute("ALTER TABLE marketing_draft_image_batch ADD COLUMN draft_revision_no BIGINT");
+        jdbc.execute("ALTER TABLE marketing_draft_image_batch ADD COLUMN draft_content_hash CHAR(64)");
+        jdbc.execute("ALTER TABLE marketing_draft_image_batch ADD COLUMN created_at TIMESTAMP");
+        jdbc.execute("ALTER TABLE marketing_draft_image_success ADD COLUMN recorded_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)");
+        new ResourceDatabasePopulator(new org.springframework.core.io.ClassPathResource(
+                "campaign/publication-work-grant-fixture.sql")).execute(source);
+        Path path = Path.of("sql/migrations/20261222_marketing_publication_work_grant_authority.sql");
+        if (!Files.isRegularFile(path)) path = Path.of("..").resolve(path);
+        // 仅转换 H2 不支持的字符集/引擎声明，保留正式表的键与约束。
+        applyWorkGrantFixture(Files.readString(path));
+        String managed = Files.readString(path.resolveSibling("20261222_marketing_hr_case_storage.sql"));
+        for (String table : List.of("marketing_hr_handoff_request","marketing_hr_case_version",
+                "marketing_hr_image_batch_origin","marketing_hr_image_origin","marketing_hr_direct_source_responsibility")) {
+            var ddl = java.util.regex.Pattern.compile("(?s)CREATE TABLE IF NOT EXISTS "+table+" \\(.*?;").matcher(managed);
+            assertThat(ddl.find()).isTrue();
+            applyWorkGrantFixture(ddl.group());
+        }
+    }
+
+    private void applyWorkGrantFixture(String sql) {
+        String ddl = sql.replace(" CHARACTER SET ascii COLLATE ascii_bin","")
+                .replaceAll(" ENGINE=InnoDB(?: DEFAULT CHARSET=utf8mb4(?: COLLATE=utf8mb4_bin)?)?","");
+        new ResourceDatabasePopulator(new org.springframework.core.io.ByteArrayResource(
+                ddl.getBytes(StandardCharsets.UTF_8))).execute(source);
+    }
+
+    @Test
+    void signedHistoricalRootAndDerivativeGrantsUseOnlyExistingOwnershipSources() throws Exception {
+        installWorkGrantAuthoritySchema();
+        var env = new org.springframework.mock.env.MockEnvironment().withProperty("server.address","127.0.0.1")
+                .withProperty("handoff.hr-rehearsal.company-id","11");
+        // 原生成路径只开既有签名来源生产者，不开启 2800 权属回调或伪造 HR 完成。
+        candidateFixture.bindHrMediaOrigin(new MarketingHrMediaOrigin(jdbc,env));
+        var manager = new DataSourceTransactionManager(source);
+        var attrs = new AnnotationTransactionAttributeSource();
+        var workService = new com.bkanent.marketing.campaign.PublicationWorkGrantService(jdbc);
+        workService.bindDerivativeLineage(grantService);
+        var grantProxy = new ProxyFactory(workService);
+        grantProxy.addAdvice(new TransactionInterceptor(manager,attrs));
+        var workGrants = (com.bkanent.marketing.campaign.PublicationWorkGrantService)grantProxy.getProxy();
+        var publications = new ProxyFactory(new RootDerivativePublicationService(jdbc,grantService,derivativeFixture));
+        publications.addAdvice(new TransactionInterceptor(manager,attrs));
+        var filters = new AuthzIngressFilter("/marketing",SERVICE,AuthzContract.MAX_BODY_BYTES,
+                Map.of(KEY,ServiceIdentityCrypto.encodePublicKey(authority.getPublic())));
+        mvc = MockMvcBuilders.standaloneSetup(new DraftImageLibraryController(library),
+                new DraftImageController(candidateFixture,null,null),new RootDerivativeGrantController(grantService),
+                new RootDerivativeDraftController(derivativeFixture),
+                new RootDerivativePublicationController((RootDerivativePublicationService)publications.getProxy()),
+                new com.bkanent.marketing.campaign.PublicationWorkGrantController(workGrants))
+                .setControllerAdvice(new com.bkanent.common.authz.AuthzRestExceptionHandler()).addFilters(filters).build();
+
+        var originalAuth = Map.of("COMPANY",11L,"ORG_STORE",111L,"STORE",311L,"BROKER",71L);
+        var batch = responseText(call("POST","/marketing/draft-images/batches",OWNER,originalAuth,List.of(WRITE),
+                MediaType.APPLICATION_JSON,json.writeValueAsBytes(Map.of("listingId",21))),"/data/batchId");
+        byte[] generated = png(0x458711);
+        var root = new ImageRef(UUID.randomUUID(),1,hash(generated));
+        var fact = new com.bkanent.common.model.MediaImageFact(UUID.randomUUID().toString(),root.imageUuid().toString(),1,root.contentHash());
+        var evidence = new com.bkanent.common.model.MediaImageEvidence(batch,Long.toString(OWNER),21,System.currentTimeMillis(),
+                fact,"hr-media-test",null).sign(workerFixture.getPrivate());
+        call("POST","/marketing/draft-images/evidence",OWNER,originalAuth,List.of(WRITE),MediaType.APPLICATION_JSON,
+                json.writeValueAsBytes(evidence)).andExpect(status().isOk());
+        when(generatedSource.readSource(root)).thenReturn(generated);
+
+        String libraryRoot=BASE+"/"+root.imageUuid();
+        String grantRoot=libraryRoot+"/publication-grants";
+        var issue=json.createObjectNode().put("granteeUserId",Long.toString(MEMBER)).put("channel","XIAOHONGSHU")
+                .put("purposeNote","留存说明，不参与核验").putNull("expiresAt");
+        String request=grantRoot+"/requests/"+UUID.randomUUID();
+        grantRequest(request,OWNER,originalAuth,issue).andExpect(status().isForbidden()); // 真实确权不能让未出版私稿可用。
+        publish(libraryRoot,root,OWNER).andExpect(status().isOk());
+        scope(libraryRoot,"STORE",OWNER,STORE).andExpect(status().isOk());
+        grantRequest(request,OWNER,OTHER_COMPANY,issue).andExpect(status().isForbidden());
+        String issued=responseText(grantRequest(request,OWNER,originalAuth,issue),"/data/grantId");
+        assertThat(responseText(grantRequest(request,OWNER,originalAuth,issue),"/data/grantId")).isEqualTo(issued);
+        String read=grantRoot+"/"+issued+"?channel=XIAOHONGSHU";
+        byte[] upgraded=png(0x458712);
+        var rootV2=new ImageRef(root.imageUuid(),2,hash(upgraded));
+        save(libraryRoot,root,upgraded,OWNER).andExpect(status().isOk());
+        publish(libraryRoot,rootV2,OWNER).andExpect(status().isOk());
+        get(exact(libraryRoot,rootV2),OWNER,STORE).andExpect(content().bytes(upgraded));
+        for(int i=0;i<2;i++)get(read,MEMBER,STORE).andExpect(status().isOk()).andExpect(jsonPath("$.data.workUuid").value(root.imageUuid().toString()));
+        assertThat(jdbc.queryForObject("""
+                SELECT COUNT(*) FROM marketing_draft_image_publication_history
+                WHERE image_uuid=? AND image_revision=1 AND image_hash=? AND owner_user_id=?
+                """,Integer.class,root.imageUuid().toString(),root.contentHash(),OWNER)).isOne();
+
+        // 旧衍生以真正签名原申请建立公司归属，不借 4.7 的衍生登记或借父作品的发布许可。
+        String apps="/marketing/draft-images/derivative-applications", drafts="/marketing/draft-images/derivative-drafts";
+        String use="站内培训"; var application=json.createObjectNode().put("sourceImageUuid",root.imageUuid().toString())
+                .put("expectedSourceVersion",2).put("expectedSourceHash",rootV2.contentHash()).put("requestedUse",use);
+        String app=responseText(derivativePut(apps+"/requests/old-exact-author/exact",MEMBER,STORE,application),"/data/applicationId");
+        String authority=responseText(derivativePut(apps+"/"+app+"/decision",OWNER,STORE,
+                json.createObjectNode().put("decision","APPROVE")),"/data/grant/grantId");
+        byte[] pixels=png(0x458713);
+        String child=responseText(derivativeCreate(drafts,"old-derivative-v1",MEMBER,rootV2,authority,use,pixels),"/data/image/imageUuid");
+        String own=BASE+"/"+child+"/publication-grants";
+        String childReq=own+"/requests/"+UUID.randomUUID();
+        var childIssue=issue.deepCopy().put("granteeUserId",Long.toString(OWNER));
+        grantRequest(childReq,MEMBER,STORE,childIssue).andExpect(status().isForbidden());
+        String released=publishDerivative("/marketing/draft-images/derivative-publications",MEMBER,
+                new ImageRef(UUID.fromString(child),1,hash(pixels)),"旧路径真实另作");
+        assertThat(released).isNotBlank();
+        grantRequest(childReq,OWNER,STORE,childIssue.deepCopy().put("granteeUserId","9")).andExpect(status().isForbidden());
+        grantRequest(childReq,MEMBER,OTHER_COMPANY,childIssue).andExpect(status().isForbidden());
+        String granted=responseText(grantRequest(childReq,MEMBER,STORE,childIssue),"/data/grantId");
+        assertThat(responseText(grantRequest(childReq,MEMBER,STORE,childIssue),"/data/grantId")).isEqualTo(granted);
+        get(own+"/"+granted+"?channel=XIAOHONGSHU",OWNER,STORE).andExpect(status().isOk());
+        get(own+"/"+issued+"?channel=XIAOHONGSHU",MEMBER,STORE).andExpect(status().isForbidden());
+        call("PUT",apps+"/grants/"+authority+"/revocation",OWNER,STORE,List.of(WRITE),MediaType.APPLICATION_JSON,EMPTY)
+                .andExpect(status().isOk());
+        get(own+"/"+granted+"?channel=XIAOHONGSHU",OWNER,STORE).andExpect(status().isOk());
+        revokeWorkGrant(own+"/"+granted+"/revocation",OWNER).andExpect(status().isForbidden());
+        revokeWorkGrant(own+"/"+granted+"/revocation",MEMBER).andExpect(status().isOk());
+        get(own+"/"+granted+"?channel=XIAOHONGSHU",OWNER,STORE).andExpect(status().isForbidden());
+        revokeWorkGrant(grantRoot+"/"+issued+"/revocation",OWNER).andExpect(status().isOk());
+        get(read,MEMBER,STORE).andExpect(status().isForbidden());
+        // 旧链没有签名原申请的公司范围：真实创作与首次出版仍读历史，但不能用它推定新许可。
+        String unproven=BASE+"/"+first.imageUuid();
+        publish(unproven,first,OWNER).andExpect(status().isOk());
+        scope(unproven,"STORE",OWNER,STORE).andExpect(status().isOk());
+        grantRequest(unproven+"/publication-grants/requests/"+UUID.randomUUID(),OWNER,STORE,issue).andExpect(status().isForbidden());
+        String oldOnly=directGrant(apps,"old-without-company-witness",MEMBER,
+                json.createObjectNode().put("sourceImageUuid",first.imageUuid().toString()).put("requestedUse",use),
+                json.createObjectNode().put("decision","APPROVE"));
+        byte[] otherPixels=png(0x458714);
+        String oldChild=responseText(derivativeCreate(drafts,"old-no-exact-author",MEMBER,first,oldOnly,use,otherPixels),"/data/image/imageUuid");
+        publishDerivative("/marketing/draft-images/derivative-publications",MEMBER,
+                new ImageRef(UUID.fromString(oldChild),1,hash(otherPixels)),"历史仍正常保留");
+        grantRequest(BASE+"/"+oldChild+"/publication-grants/requests/"+UUID.randomUUID(),MEMBER,STORE,childIssue)
+                .andExpect(status().isForbidden());
+        assertThat(count("marketing_publication_original_authority")).isZero();
+        assertThat(count("marketing_hr_direct_source_responsibility")).isZero();
+        assertThat(count("marketing_hr_image_origin")).isOne();
+        assertThat(count("marketing_publication_work_grant")).isEqualTo(2);
+        assertThat(jdbc.queryForObject("""
+                SELECT grant_source_ref FROM marketing_publication_work_grant_proof WHERE grant_id=?
+                """,String.class,granted)).isEqualTo(released);
+        System.out.println("SIGNED_LEGACY_ROOT_AND_DERIVATIVE_TRUSTED_ORIGINS_NO_BACKFILL_OR_RIGHT_INHERITANCE_OK");
     }
 
     private ResultActions grantRequest(String path, long actor, Map<String, Long> identities,

@@ -3,6 +3,8 @@ package com.bkanent.marketing.campaign;
 import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzRequestScope;
+import com.bkanent.marketing.draft.MarketingHrDirectSourceManagement;
+import com.bkanent.marketing.draft.RootDerivativeGrantService;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -28,13 +30,16 @@ public class PublicationWorkGrantService {
     private static final String AUDIENCE = "marketing-content-service";
     private final JdbcTemplate jdbc;
     private final PublicationWorkGrantLedger ledger;
-    private com.bkanent.marketing.draft.MarketingHrDirectSourceManagement sharedAuthority;
-    private com.bkanent.marketing.draft.RootDerivativeGrantService derivativeLineage;
+    private MarketingHrDirectSourceManagement sharedAuthority;
+    private RootDerivativeGrantService derivativeLineage;
     @org.springframework.beans.factory.annotation.Autowired(required=false)
-    void shareEffectiveWorkAuthority(com.bkanent.marketing.draft.MarketingHrDirectSourceManagement authority,
-            com.bkanent.marketing.draft.RootDerivativeGrantService lineage) {
-        sharedAuthority=authority;
-        derivativeLineage=lineage;
+    void shareEffectiveWorkAuthority(MarketingHrDirectSourceManagement authority) {
+        sharedAuthority = authority;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public void bindDerivativeLineage(RootDerivativeGrantService lineage) {
+        derivativeLineage = Objects.requireNonNull(lineage);
     }
     private final Clock clock = Clock.tickMillis(ZoneOffset.UTC);
     private final LockedOwnershipSource ownership = new LockedOwnershipSource() {
@@ -134,37 +139,93 @@ public class PublicationWorkGrantService {
 
     private Optional<OwnershipEvidence> lockCurrent(WorkKey work) {
         requireTransaction();
-        // 原作者用于核实首件链路；授撤权只认独立登记里的当前管理人，绝不退回原作者。
         String id = work.workUuid().toString();
-        var row = jdbc.query("""
-                SELECT current_holder_user_id,authority_version,batch_id,item_id,verified_at_ms,original_user_id,original_hash
-                FROM marketing_publication_original_authority WHERE company_id=? AND work_uuid=? FOR UPDATE
-                """, (rs,n) -> new Origin(rs.getLong(1), rs.getLong(2), rs.getString(3), rs.getString(4),
-                rs.getLong(5), rs.getLong(6), rs.getString(7)), work.companyId(), id).stream().findFirst().orElse(null);
-        if(row==null) return adopted(work,0);
-        // 已发布版可在同 UUID 下升级；这里锁定它的原作归属，而不是把当前版固化到许可。
-        var published = jdbc.query("""
-                SELECT owner_user_id FROM marketing_draft_image_publication WHERE image_uuid=? FOR UPDATE
-                """, (rs,n) -> rs.getLong(1), id).stream().findFirst().orElse(null);
-        if (!Objects.equals(published, row.creator()) || jdbc.queryForObject("""
-                SELECT COUNT(*) FROM marketing_draft_image_success
-                WHERE image_uuid=? AND batch_id=? AND item_id=? AND image_revision=1 AND image_hash=?
-                """, Integer.class, id, row.batch(), row.item(), row.hash()) != 1) return Optional.empty();
-        var adopted=adopted(work,row.creator());
-        return adopted.isPresent()?adopted:Optional.of(new OwnershipEvidence(work, row.holder(), row.version(),
-                row.batch()+"/"+row.item(),Instant.ofEpochMilli(row.verifiedAt()),null,Verification.VERIFIED));
+        // 复用与原图变版和交接同一把真实出版锁；权属不固定当前图版。
+        var root = jdbc.query("""
+                SELECT owner_user_id,image_revision,image_hash FROM marketing_draft_image_publication
+                WHERE image_uuid=? FOR UPDATE
+                """, (rs,n) -> new Root(rs.getLong(1),rs.getLong(2),rs.getString(3)), id).stream().findFirst().orElse(null);
+        var original = jdbc.query("""
+                SELECT company_id,current_holder_user_id,authority_version,batch_id,item_id,verified_at_ms,original_user_id,original_hash
+                FROM marketing_publication_original_authority WHERE work_uuid=?
+                """, (rs,n) -> new Origin(rs.getLong(1),rs.getLong(2),rs.getLong(3),rs.getString(4),rs.getString(5),
+                rs.getLong(6),rs.getLong(7),rs.getString(8)),id).stream().findFirst().orElse(null);
+        WorkAuthor author;
+        if (root != null) {
+            if (count("SELECT COUNT(*) FROM marketing_root_derivative_draft WHERE image_uuid=?",id) != 0) throw conflict();
+            author = rootAuthor(work,root,original);
+        } else {
+            // 未出版原图、只有投稿/图库可见或缺少原作者证明，均不能授予本件发布权。
+            if (original != null || derivativeLineage == null
+                    || count("SELECT COUNT(*) FROM marketing_draft_image_success WHERE image_uuid=?",id) != 0)
+                return Optional.empty();
+            var derivative = derivativeLineage.lockDistinctWorkAuthor(work.workUuid(),work.companyId());
+            author = derivative == null ? null : new WorkAuthor(derivative.author(),derivative.publication(),derivative.hash(),
+                    derivative.publication().toString(),derivative.publishedAt());
+        }
+        if (author == null) return Optional.empty();
+
+        // 已有同案责任记录而生效验证端未装配时，不能因关闭开关而把当前管理权退回原作者。
+        if (sharedAuthority == null) {
+            if (count("SELECT COUNT(*) FROM marketing_hr_direct_source_responsibility WHERE image_uuid=?",id) != 0)
+                throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        } else {
+            var binding = AuthzRequestScope.requireOriginalIngress().binding();
+            var holder = sharedAuthority.workGrantHandoffHolder(work.workUuid(),work.companyId(),author.user(),
+                    author.publication(),author.hash(),!binding.targetPath().endsWith("/revocation"));
+            if (holder != null) return Optional.of(new OwnershipEvidence(work,holder.user(),holder.version(),
+                    holder.sourceRef(),holder.established(),null,Verification.VERIFIED));
+        }
+        return Optional.of(new OwnershipEvidence(work,author.user(),1,author.source(),author.established(),null,Verification.VERIFIED));
     }
 
-    private Optional<OwnershipEvidence> adopted(WorkKey work,long creator) {
-        if(sharedAuthority==null)return Optional.empty();
-        var binding=AuthzRequestScope.requireOriginalIngress().binding();
-        var holder=sharedAuthority.workGrantHolder(work.workUuid(),work.companyId(),creator,
-                !binding.targetPath().endsWith("/revocation"),derivativeLineage);
-        return holder==null?Optional.empty():Optional.of(new OwnershipEvidence(work,holder.user(),holder.version(),
-                holder.sourceRef(),holder.established(),null,Verification.VERIFIED));
+    private WorkAuthor rootAuthor(WorkKey work, Root root, Origin original) {
+        String id = work.workUuid().toString();
+        var accepted = jdbc.query("""
+                SELECT b.batch_id,s.item_id,s.image_hash,s.recorded_at,b.draft_content_id
+                FROM marketing_draft_image_success s JOIN marketing_draft_image_batch b ON b.batch_id=s.batch_id
+                WHERE s.image_uuid=? AND s.image_revision=1 AND b.owner_user_id=?
+                """, (rs,n) -> new Accepted(rs.getString(1),rs.getString(2),rs.getString(3),
+                rs.getTimestamp(4).toInstant(),rs.getString(5)),id,root.user()).stream().findFirst().orElse(null);
+        if (root.user() <= 0 || root.revision() < 1 || !hash(root.hash()) || accepted == null || !hash(accepted.hash())
+                || (root.revision() == 1 ? !root.hash().equals(accepted.hash()) : jdbc.queryForObject("""
+                SELECT COUNT(*) FROM marketing_draft_image_publication_history
+                WHERE image_uuid=? AND image_revision=1 AND image_hash=? AND owner_user_id=?
+                """,Integer.class,id,accepted.hash(),root.user()) != 1)) return null;
+        if (original != null && (original.company() != work.companyId() || original.creator() != root.user()
+                || original.holder() != root.user() || original.version() != 1
+                || !accepted.batch().equals(original.batch()) || !accepted.item().equals(original.item())
+                || !accepted.hash().equals(original.hash()) || original.verifiedAt() <= 0)) throw denied();
+
+        // 两张已存在的签名原件必须与受理及实际首版逐项相交；没有 2800 不等于没有原店证。
+        var hr = jdbc.query("""
+                SELECT o.kind,o.company_id,o.original_store,o.author_user,o.author_broker,o.base_hash,o.producer_ref,
+                       o.ingress_digest,o.scope_digest,o.source_digest,x.ingress_digest,x.scope_digest
+                FROM marketing_hr_image_origin o LEFT JOIN marketing_hr_image_batch_origin x ON x.batch_id=o.producer_ref
+                  AND x.company_id=o.company_id AND x.original_store=o.original_store
+                  AND x.author_user=o.author_user AND x.author_broker=o.author_broker
+                WHERE o.image_uuid=?
+                """, (rs,n) -> new RootOrigin(rs.getString(1),rs.getLong(2),rs.getLong(3),rs.getLong(4),rs.getLong(5),
+                rs.getString(6),rs.getString(7),rs.getString(8),rs.getString(9),rs.getString(10),rs.getString(11),rs.getString(12)),
+                id).stream().findFirst().orElse(null);
+        if (hr != null && (!"ORIGINAL".equals(hr.kind()) || hr.company() != work.companyId() || hr.author() != root.user()
+                || hr.store() <= 0 || hr.broker() <= 0 || !accepted.batch().equals(hr.batch()) || !accepted.hash().equals(hr.hash())
+                || !hash(hr.ingress()) || !hash(hr.scope()) || !hash(hr.source()) || !hash(hr.batchIngress()) || !hash(hr.batchScope())))
+            throw denied();
+        if (original == null && (hr == null || accepted.draft() != null)) return null;
+        var established = original == null ? accepted.recorded() : Instant.ofEpochMilli(original.verifiedAt());
+        // 保持 4.7 盘点已使用的原生成批次/条目证形状，不回填原作或旧许可。
+        return new WorkAuthor(root.user(),null,accepted.hash(),accepted.batch()+"/"+accepted.item(),established);
     }
 
-    private record Origin(long holder, long version, String batch, String item, long verifiedAt, long creator, String hash) { }
+    private static boolean hash(String value) { return value != null && value.matches("[a-f0-9]{64}"); }
+
+    private record WorkAuthor(long user,UUID publication,String hash,String source,Instant established) { }
+    private record Root(long user,long revision,String hash) { }
+    private record Accepted(String batch,String item,String hash,Instant recorded,String draft) { }
+    private record RootOrigin(String kind,long company,long store,long author,long broker,String hash,String batch,
+            String ingress,String scope,String source,String batchIngress,String batchScope) { }
+    private record Origin(long company,long holder,long version,String batch,String item,long verifiedAt,long creator,String hash) { }
     private record Scope(long company, long actor) { }
     private record Prior(UUID id, String work, long grantee, String channel, Long expiry, String note) { }
     public record IssueReceipt(UUID grantId) { }

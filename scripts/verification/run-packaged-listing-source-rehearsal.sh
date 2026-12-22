@@ -75,6 +75,7 @@ hr_linked_probe="${BK_HANDOFF_HR_LINKED_SAVE_NATIVE:-0}"
 hr_combined_probe="${BK_HANDOFF_HR_COMBINED_NATIVE:-0}"
 hr_station_rights_probe="${BK_HANDOFF_HR_STATION_SIGNING_RIGHTS_NATIVE:-0}"
 hr_shared_root_probe="${BK_HANDOFF_HR_SHARED_ROOT_NATIVE:-0}"
+hr_legacy_work_grant_probe="${BK_WORK_GRANT_LEGACY_NATIVE:-0}"
 hr_multimember_probe="${BK_HANDOFF_HR_MULTIMEMBER_NATIVE:-0}"
 hr_multi_listings_probe="${BK_HANDOFF_HR_MULTI_LISTINGS_NATIVE:-0}"
 hr_store_continuation_probe="${BK_HANDOFF_HR_STORE_CONTINUATION_NATIVE:-0}"
@@ -91,6 +92,8 @@ hr_internal_case_group_mq_probe="${BK_HANDOFF_HR_INTERNAL_CASE_GROUP_MQ_NATIVE:-
 [[ "$hr_multi_listings_probe" == 0 || ( "$hr_multi_listings_probe" == 1 && "$hr_multimember_probe" == 1 ) ]] || exit 64
 [[ "$hr_multimember_probe" == 0 || ( "$hr_multimember_probe" == 1 && "$hr_shared_root_probe" == 1 && "$mode" == --source-only ) ]] || exit 64
 [[ "$hr_shared_root_probe" == 0 || ( "$hr_shared_root_probe" == 1 && "$hr_combined_probe" == 1 && "$hr_station_rights_probe" == 0 && "$mode" == --source-only ) ]] || exit 64
+[[ "$hr_legacy_work_grant_probe" == 0 || ( "$hr_legacy_work_grant_probe" == 1 && "$hr_shared_root_probe" == 1
+    && "$hr_multimember_probe" == 0 && "$hr_internal_case_mq_probe" == 0 && "$mode" == --source-only ) ]] || exit 64
 hr_dual_pending_probe="${BK_HANDOFF_HR_ORIGINAL_DUAL_PENDING_NATIVE:-0}"
 [[ "$hr_dual_pending_probe" == 0 || ( "$hr_dual_pending_probe" == 1 && "$hr_station_rights_probe" == 1 && "$mode" == --source-only ) ]] || exit 64
 hr_station_precommit_probe="${BK_HANDOFF_HR_STATION_PRECOMMIT_NEGATIVE_NATIVE:-0}"

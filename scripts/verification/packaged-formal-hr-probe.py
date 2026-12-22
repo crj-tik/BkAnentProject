@@ -57,6 +57,11 @@ def png(red=0x45):
     return b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',1,1,8,2,0,0,0))+chunk(b'IDAT',zlib.compress(bytes((0,red,0x13,0x91))))+chunk(b'IEND',b'')
 
 await_gateway()
+if phase.startswith('workgrant-legacy-'):
+    import runpy
+    runpy.run_path(str(Path(__file__).with_name('packaged-formal-hr-legacy-work-grant.py')),init_globals={
+        'w':w,'phase':phase,'login':login,'call':call,'raw':raw,'png':png})
+    sys.exit(0)
 if (w/'hr-full-linked').is_file():
     import runpy
     runpy.run_path(str(Path(__file__).with_name('packaged-formal-hr-linked-save.py')),init_globals={

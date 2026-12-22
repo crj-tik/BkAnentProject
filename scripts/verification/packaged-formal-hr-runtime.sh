@@ -90,6 +90,7 @@ hr_full_prepare_native(){
     local c="$w/hr-full-java"
     [[ "$mode" == --source-only && "$(sale_mysql_root -e 'SELECT @@bind_address')" == 127.0.0.1 && "$(sale_mysql_root -e 'SELECT @@version')" == 8.4.11 ]]
     printf 'DISPOSABLE_FORMAL_HR_V1\n' > "$w/hr-full-isolated"
+    if [[ "${hr_legacy_work_grant_probe:-0}" == 1 ]]; then printf '%s\n' 'ISOLATED_LEGACY_WORK_GRANTS_ONLY' > "$w/hr-legacy-work-grant"; fi
     if [[ "${hr_completed_trade_probe:-0}" == 1 ]]; then printf '%s\n' 'ISOLATED_COMPLETED_TRADE_SOURCE_AND_CONTINUATION' > "$w/hr-completed-trade-continuation"; fi
     if [[ "${hr_internal_case_mq_probe:-0}" == 1 ]]; then printf '%s\n' 'ISOLATED_ORIGINAL_DEPARTMENT_CASE_MQ' > "$w/hr-internal-case-mq"; fi
     if [[ "${hr_internal_case_group_mq_probe:-0}" == 1 ]]; then printf '%s\n' 'ISOLATED_ORIGINAL_DEPARTMENT_GROUP_MQ' > "$w/hr-internal-case-group-mq"; fi
@@ -450,6 +451,102 @@ hr_assert_internal_mq(){
     "${mq_java[@]}" "$p/PackagedHrInternalCaseMqBrokerRead.java" "$namesrv" "$topic" "$w/hr-case-mq-proof.json"
 }
 
+hr_legacy_work_grant_marketing(){
+    local stage="$1" origins="$2" grants="$3" arg master_arg=0 origin_arg=0 grant_arg=0
+    local -a selected=()
+    [[ "$origins" =~ ^(true|false)$ && "$grants" =~ ^(true|false)$ ]]
+    # 只替换本次一次性 Marketing 的两项开关；已登记的正常/冷启参数保持原样。
+    for arg in "${packaged_marketing_argv[@]}"; do
+        case "$arg" in
+            --handoff.hr-rehearsal.enabled=true)
+                # 不带原来源生产者的旧路径阶段不注册四域；不动本次其余 JVM 和正式参数。
+                selected+=("--handoff.hr-rehearsal.enabled=$origins"); master_arg=$((master_arg+1));;
+            --handoff.hr-rehearsal.media-origin-enabled=true)
+                selected+=("--handoff.hr-rehearsal.media-origin-enabled=$origins"); origin_arg=$((origin_arg+1));;
+            --marketing.publication.work-grant.enabled=true)
+                selected+=("--marketing.publication.work-grant.enabled=$grants"); grant_arg=$((grant_arg+1));;
+            *) selected+=("$arg");;
+        esac
+    done
+    [[ "$master_arg:$origin_arg:$grant_arg" == 1:1:1 ]]
+    stop_packaged_apps marketing
+    local -a packaged_marketing_argv=("${selected[@]}")
+    local app_stage="-workgrant-$stage"
+    launch_packaged_app marketing
+    wait_frontend_mq_app_rpc marketing
+}
+
+hr_legacy_work_grant_snapshot(){
+    local root child unrecorded unknown request batch item child_pub child_app unknown_app original finite distinct
+    # 状态只含本轮合成 UUID；插入 SQL 前按标准格式验证全部文本。
+    read -r root child unrecorded unknown request batch item child_pub child_app unknown_app original finite distinct < <(
+        python3 - "$w/legacy-work-grant-state.json" <<'PY'
+import json,sys,uuid
+x=json.load(open(sys.argv[1]))
+ids=[x['root']['id'],x['child']['id'],x['unrecorded']['id'],x['unknown']['id'],x['originalRequest'],
+     x['root']['batch'],x['root']['item'],x['child']['publication'],x['child']['app'],x['unknown']['app'],
+     x['original'],x['finite'],x['distinct']]
+assert all(str(uuid.UUID(i))==i for i in ids) and len(set(ids))==len(ids)
+print(*ids)
+PY
+    )
+    [[ -n "$distinct" ]]
+    [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_publication_original_authority WHERE work_uuid IN ('$root','$child','$unrecorded','$unknown')")" == 0 ]]
+    [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_image_origin WHERE image_uuid IN ('$root','$child','$unrecorded','$unknown')")" == 1 ]]
+    [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_image_origin o
+         JOIN marketing_hr_image_batch_origin b ON b.batch_id=o.producer_ref AND b.company_id=o.company_id AND b.original_store=o.original_store
+             AND b.author_user=o.author_user AND b.author_broker=o.author_broker
+         JOIN marketing_draft_image_success s ON s.image_uuid=o.image_uuid AND s.batch_id=b.batch_id AND s.image_hash=o.base_hash
+         WHERE o.image_uuid='$root' AND b.batch_id='$batch' AND s.item_id='$item' AND s.image_revision=1
+           AND o.kind='ORIGINAL' AND o.company_id=50 AND o.original_store=881 AND o.author_user=216")" == 1 ]]
+    [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_derivative_application_origin
+        WHERE application_id IN ('$child_app','$unknown_app')")" == 1 ]]
+    [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_derivative_application_origin o
+        JOIN marketing_derivative_application a ON a.application_id=o.application_id AND a.requester_id=o.requester_id
+        JOIN marketing_derivative_decision d ON d.application_id=a.application_id AND d.outcome='APPROVE' AND d.decided_by=216
+        JOIN marketing_derivative_root_grant g ON g.decision_id=d.decision_id
+        JOIN marketing_root_derivative_draft n ON n.direct_grant_id=g.grant_id AND n.creator_id=o.requester_id
+          AND n.source_uuid=a.source_uuid AND n.source_revision=a.source_revision AND n.source_hash=a.source_hash
+        JOIN marketing_root_derivative_publication p ON p.image_uuid=n.image_uuid AND p.content_hash=n.content_hash
+        WHERE o.application_id='$child_app' AND o.requester_id=105 AND o.company_id=50 AND o.org_store_id=881
+          AND a.source_uuid='$unrecorded' AND n.image_uuid='$child' AND p.publication_id='$child_pub'")" == 1 ]]
+    [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_draft_image_publication_history p
+         JOIN marketing_draft_image_success s ON s.image_uuid=p.image_uuid AND s.image_revision=p.image_revision AND s.image_hash=p.image_hash
+         WHERE p.image_uuid='$root' AND p.owner_user_id=216 AND p.image_revision=1")" == 1 ]]
+    [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_publication_work_grant WHERE work_uuid IN ('$root','$child','$unrecorded','$unknown')")" == 3 ]]
+    [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_publication_work_grant g
+         JOIN marketing_publication_work_grant_proof p ON p.grant_id=g.grant_id AND p.company_id=g.company_id AND p.granted_by_user_id=g.approver_user_id
+         WHERE g.company_id=50 AND g.channel='XIAOHONGSHU' AND ((g.work_uuid='$root' AND g.approver_user_id=216 AND g.grantee_user_id=105
+           AND CAST(p.grant_source_ref AS BINARY)=CAST('$batch/$item' AS BINARY) AND (
+             g.grant_id='$original' AND p.request_uuid='$request' AND g.expires_at_ms IS NULL AND g.revoked_at_ms=p.revoked_at_ms AND p.revoked_by_user_id=216
+             OR g.grant_id='$finite' AND g.expires_at_ms>g.granted_at_ms AND g.revoked_at_ms IS NULL ))
+           OR (g.work_uuid='$child' AND g.grant_id='$distinct' AND g.approver_user_id=105 AND g.grantee_user_id=216
+             AND CAST(p.grant_source_ref AS BINARY)=CAST('$child_pub' AS BINARY) AND g.revoked_at_ms IS NULL))")" == 3 ]]
+    # 暖冷逐字段比对该批新授权及两件旧作品确切版，不能以总条数替代历史。
+    sale_mysql_root bk_marketing -e "SELECT g.grant_id,g.work_uuid,g.approver_user_id,g.grantee_user_id,g.channel,g.granted_at_ms,
+        g.expires_at_ms,g.revoked_at_ms,p.request_uuid,p.grant_source_ref,p.revoked_by_user_id,p.revoke_source_ref
+        FROM marketing_publication_work_grant g JOIN marketing_publication_work_grant_proof p ON p.grant_id=g.grant_id
+        WHERE g.grant_id IN ('$original','$finite','$distinct') ORDER BY g.grant_id"
+    sale_mysql_root bk_marketing -e "SELECT image_uuid,image_revision,image_hash,owner_user_id,published_at FROM marketing_draft_image_publication
+        WHERE image_uuid IN ('$root','$unrecorded') ORDER BY image_uuid"
+    sale_mysql_root bk_marketing -e "SELECT image_uuid,image_revision,image_hash,owner_user_id,published_at FROM marketing_draft_image_publication_history
+        WHERE image_uuid IN ('$root','$unrecorded') ORDER BY image_uuid,image_revision"
+    sale_mysql_root bk_marketing -e "SELECT p.publication_id,p.image_uuid,p.content_hash,p.published_at,d.creator_id,d.source_uuid,d.source_revision,d.source_hash,d.direct_grant_id
+        FROM marketing_root_derivative_publication p JOIN marketing_root_derivative_draft d ON d.image_uuid=p.image_uuid
+        WHERE p.image_uuid IN ('$child','$unknown') ORDER BY p.image_uuid"
+}
+
+hr_legacy_work_grant_warm(){
+    hr_legacy_work_grant_marketing unrecorded false false
+    python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" workgrant-legacy-unrecorded
+    hr_legacy_work_grant_marketing attested true false
+    python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" workgrant-legacy-attested
+    hr_legacy_work_grant_marketing active true true
+    python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" workgrant-legacy-warm
+    hr_legacy_work_grant_snapshot > "$w/workgrant-legacy.before"
+    echo WORK_GRANT_NATIVE_PHYSICAL_OLD_EVIDENCE_AND_NO_BACKFILL_OK
+}
+
 verify_packaged_formal_linked_hr(){
     python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" seed
     local save_count="$((1+${hr_multimember_probe:-0}))" home_count="$((1+${hr_multi_listings_probe:-0}))"
@@ -497,6 +594,8 @@ verify_packaged_formal_linked_hr(){
         fi
         [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_transfer_completion")" == 1 ]]
     fi
+    if [[ "${hr_legacy_work_grant_probe:-0}" == 1 ]]; then hr_legacy_work_grant_warm; fi
+    [[ -z "${hr_legacy_work_grant_probe:-}" || "$hr_legacy_work_grant_probe" != 1 || -s "$w/workgrant-legacy.before" ]]
     hr_linked_immutable_source > "$w/linked.before"
     hr_full_jvm trigger
     python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" prepare-negative
@@ -646,12 +745,18 @@ SQL
         if [[ "${hr_shared_root_probe:-0}" == 1 ]]; then
             [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_direct_source_responsibility WHERE case_ref='$ref' AND case_version=$version AND source_kind='ORIGINAL' AND source_revision=2 AND author_user=103 AND manager_user=105 AND effect_receipt IS NOT NULL")" == "$((1+${hr_multimember_probe:-0}))" ]]
             [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_publication_work_grant_proof WHERE granted_by_user_id=103 AND revoked_by_user_id=105")" == 1 ]]
-            [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_publication_work_grant")" == 3 ]]
+            [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_publication_work_grant")" == "$((3+3*${hr_legacy_work_grant_probe:-0}))" ]]
             [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_derivative_root_revocation WHERE revoked_by=105")" == 2 ]]
             hr_assert_internal_mq
             [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_v2_publication_application")" == 0 ]]
             diff -q "$w/linked.before" <(hr_linked_immutable_source)
             echo HR_SHARED_BOTH_PERMISSION_PROOFS_ORIGINAL_PRESERVED_FOUR_EFFECTIVE_ZERO_CHANNEL_OK
+        fi
+        if [[ "${hr_legacy_work_grant_probe:-0}" == 1 ]]; then
+            python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" workgrant-legacy-cold
+            hr_legacy_work_grant_snapshot > "$w/workgrant-legacy.after"
+            diff -q "$w/workgrant-legacy.before" "$w/workgrant-legacy.after"
+            echo WORK_GRANT_NATIVE_PHYSICAL_COLD_PARITY_ZERO_APPLICATION_AND_SEND_OK
         fi
         if [[ "${hr_multimember_probe:-0}" == 1 ]]; then echo HR_FORMAL_V2_ALL_JOINT_MEMBERS_AND_FOUR_RECEIPTS_COLD_OK; fi
         if [[ "$home_count" == 2 ]]; then echo HR_FORMAL_TWO_ACTIVE_LISTINGS_DISTINCT_LINKED_STORE_PAIRS_AND_ORIGINALS_COLD_OK; fi

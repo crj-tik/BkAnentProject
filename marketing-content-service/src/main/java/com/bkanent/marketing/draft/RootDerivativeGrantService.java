@@ -505,16 +505,50 @@ public class RootDerivativeGrantService {
         }
     }
 
-    void requireHistoricalPublicationForDistinctWorkGrant(UUID work,UUID publication,String hash,long author,long company) {
+    public record DistinctWorkAuthor(UUID publication,String hash,long author,Instant publishedAt) { }
+    private record ApplicantScope(long user,long company,long store) { }
+    private record DerivativeOrigin(String kind,long company,long store,long author,long broker,String hash,String producer,
+                                    String ingress,String scope,String source,String actualRequest) { }
+
+    /** 只核本件正式首次出版与确切作者，不授使用祖先、图库浏览或渠道执行权。 */
+    public DistinctWorkAuthor lockDistinctWorkAuthor(UUID work,long company) {
         requireTransaction();
         var visible=AuthzRequestScope.requireCurrent().context();
         if(!Long.valueOf(company).equals(visible.companyId()))throw denied();
-        var parent=publishedParent(work,publication);
-        if(parent==null||parent.manager()!=author||!parent.hash().equals(hash))throw denied();
-        lockPublishedSource(parent);
-        // 只复核首次出版和祖先历史出处；祖先站内授权撤回并不等于独立发布许可被撤回。
-        verifyLineage(lineage(parent),false);
+        var parent=publishedParent(work,null);
+        if(parent==null)return null;
+        var path=lineage(parent);
+        // 与真实衍生出版、撤回和正式交接使用同一个原生根版锁。
+        lockRoot(path.rootEdge().parentImage().imageUuid());
+        if(!parent.equals(publishedParent(work,parent.publication())))throw conflict();
+        var actual=grantApplication(parent.grant(),parent.parentImage().imageUuid(),parent.manager());
+        var old=jdbc.query("""
+                SELECT requester_id,company_id,org_store_id FROM marketing_derivative_application_origin WHERE application_id=?
+                """,(rs,n)->new ApplicantScope(rs.getLong(1),rs.getLong(2),rs.getLong(3)),actual.applicationId())
+                .stream().findFirst().orElse(null);
+        var hr=jdbc.query("""
+                SELECT o.kind,o.company_id,o.original_store,o.author_user,o.author_broker,o.base_hash,o.producer_ref,
+                       o.ingress_digest,o.scope_digest,o.source_digest,d.request_id
+                FROM marketing_hr_image_origin o JOIN marketing_root_derivative_draft d ON d.image_uuid=o.image_uuid
+                WHERE o.image_uuid=?
+                """,(rs,n)->new DerivativeOrigin(rs.getString(1),rs.getLong(2),rs.getLong(3),rs.getLong(4),rs.getLong(5),
+                rs.getString(6),rs.getString(7),rs.getString(8),rs.getString(9),rs.getString(10),rs.getString(11)),
+                work.toString()).stream().findFirst().orElse(null);
+        if(old!=null&&(old.user()!=parent.manager()||old.company()!=company||old.store()<1))throw denied();
+        if(hr!=null&&(!"DERIVATIVE".equals(hr.kind())||hr.company()!=company||hr.store()<1||hr.broker()<1
+                ||hr.author()!=parent.manager()||!Objects.equals(hr.producer(),hr.actualRequest())||!parent.hash().equals(hr.hash())
+                ||!validOriginHash(hr.ingress())||!validOriginHash(hr.scope())||!validOriginHash(hr.source())))throw denied();
+        if(old==null&&hr==null)return null;
+        // 祖先站内创作许可撤回不会撤销本件独立发布许可；仅复核先前真实有效的来源链。
+        verifyLineage(path,false);
+        for(var edge:path.edges()) {
+            var revoked=revocation(edge.grant().toString());
+            if(revoked!=null&&revoked.effectiveAt().isBefore(parent.publishedAt()))throw conflict();
+        }
+        return new DistinctWorkAuthor(parent.publication(),parent.hash(),parent.manager(),parent.publishedAt());
     }
+
+    private static boolean validOriginHash(String value) { return value!=null&&value.matches("[a-f0-9]{64}"); }
 
     private void requireParentForNewChild(Parent parent) {
         var path = lineage(parent);
