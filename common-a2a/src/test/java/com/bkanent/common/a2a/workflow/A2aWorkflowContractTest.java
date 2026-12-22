@@ -36,6 +36,31 @@ class A2aWorkflowContractTest {
     private static final WorkflowContractRegistry CONTRACTS = new WorkflowContractRegistry();
 
     @Test
+    void registersRealPublicationVersionWithoutChangingLegacyFingerprintOrEnvelopes() {
+        String action=WorkflowContractRegistry.PUBLICATION_APPLICATION_ACTION;
+        String v2=WorkflowContractRegistry.PUBLICATION_CONTRACT_VERSION;
+        var legacy=example("draftRequest").put("action",action);
+        var input=legacy.putObject("payload").put("requestId","request-here").put("channel","XIAOHONGSHU")
+                .put("targetRef","42a94e6d-6db3-46b6-88a4-6d7c2fc87c29");
+        input.putObject("draft").put("contentId","mwd-1").put("revision",1).put("contentHash","a".repeat(64));
+        CONTRACTS.validateRequest(MARKETING,action,VERSION,legacy);
+        var modern=legacy.deepCopy().put("contractVersion",v2);
+        var modernInput=(ObjectNode)modern.path("payload");
+        modernInput.set("reviewedDraft",modernInput.remove("draft"));
+        CONTRACTS.validateRequest(MARKETING,action,v2,modern);
+        assertThrows(IllegalArgumentException.class,()->CONTRACTS.validateRequest(MARKETING,action,v2,legacy));
+        assertThrows(IllegalArgumentException.class,()->CONTRACTS.validateRequest(MARKETING,action,VERSION,modern));
+        assertThrows(IllegalArgumentException.class,()->CONTRACTS.validateRequest(MARKETING,action,v2,legacy.deepCopy().put("contractVersion",v2)));
+        assertThrows(IllegalArgumentException.class,()->CONTRACTS.validateRequest(MARKETING,action,v2,modern.deepCopy().put("schemaVersion",v2)));
+        var marketing=resource("marketing-actions.schema.json");
+        ((ObjectNode)marketing.at("/$defs/PublicationContract2Request/properties/targetRef")).put("maxLength",37);
+        var changed=registry(resource("listing-actions.schema.json"),marketing);
+        assertEquals(CONTRACTS.fingerprint(MARKETING,action,VERSION),changed.fingerprint(MARKETING,action,VERSION));
+        assertNotEquals(CONTRACTS.fingerprint(MARKETING,action,v2),changed.fingerprint(MARKETING,action,v2));
+        assertNotEquals(CONTRACTS.fingerprint(MARKETING,action,VERSION),CONTRACTS.fingerprint(MARKETING,action,v2));
+    }
+
+    @Test
     void publishedExamplesValidateAsMessagesAndAsCorrelatedReplies() {
         ObjectNode draft = example("draftRequest"), needListing = example("listingWait");
         ObjectNode listing = example("listingRequest"), foundListing = example("listingResult");

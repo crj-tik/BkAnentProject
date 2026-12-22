@@ -47,6 +47,73 @@ class SupervisedDraftCoordinatorTest {
     private final SessionStreamService stream = mock(SessionStreamService.class);
     private final Clock clock = Clock.fixed(Instant.parse("2026-12-03T09:00:00Z"), ZoneOffset.UTC);
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void publicationRecoveryUsesTheOriginalVersionAndKeepsListingOnLegacy(boolean startsOn2) throws Exception {
+        var db = new EmbeddedDatabaseBuilder().generateUniqueName(true).setType(EmbeddedDatabaseType.H2)
+                .addScript("classpath:workflow/supervised-draft-fixture.sql").build();
+        try {
+            var jdbc = new JdbcTemplate(db);
+            var store = new SupervisedDraftStore(jdbc, json, new DataSourceTransactionManager(db));
+            var hashes = new OrchestrationStore(jdbc, json);
+            var draft = draftFixture();
+            seedImageDraft(store, "APPROVED", draft, null);
+            when(transport.configured()).thenReturn(true);
+            String version = startsOn2 ? "2.0" : "1.0";
+            var original = new AtomicReference<JsonNode>();
+            var originalTask = new AtomicReference<String>();
+            when(transport.exchange(anyString(), anyString(), anyString(), eq(SESSION), any())).thenAnswer(call -> {
+                String target=call.getArgument(0);
+                JsonNode outbound=call.getArgument(4);
+                var response=resultFor(outbound).put("contractVersion", outbound.path("contractVersion").textValue());
+                if ("listing-agent".equals(target)) {
+                    assertThat(outbound.path("contractVersion").textValue()).isEqualTo("1.0");
+                    response.put("status","SUCCEEDED").putObject("payload").put("status","UNAVAILABLE");
+                } else if ("REQUEST".equals(outbound.path("kind").textValue())) {
+                    assertThat(outbound.path("contractVersion").textValue()).isEqualTo(version);
+                    String ref=startsOn2?"reviewedDraft":"draft";
+                    assertThat(outbound.path("payload").path(ref)).isEqualTo(draft.path("ref"));
+                    assertThat(outbound.path("payload").has(startsOn2?"draft":"reviewedDraft")).isFalse();
+                    if (original.compareAndSet(null,outbound.deepCopy())) {
+                        originalTask.set(call.getArgument(2));
+                        throw new SupervisedWorkflowTransport.TransportException();
+                    }
+                    assertThat(outbound).isEqualTo(original.get());
+                    assertThat(call.getArgument(2,String.class)).isNotEqualTo(originalTask.get());
+                    listingWait(response,draft.at("/listingSnapshot/listingRef"),"MARKETING_DRAFT_CONFIRM");
+                } else {
+                    assertThat(outbound.path("contractVersion").textValue()).isEqualTo(version);
+                    assertThat(outbound.at("/payload/agentTaskId")).isEqualTo(original.get().path("messageId"));
+                    response.put("status","FAILED").putObject("payload").put("code","DRAFT_LISTING_UNAVAILABLE")
+                            .put("message","Not available").put("recovery","NONE");
+                }
+                return response;
+            });
+            var first=new SupervisedDraftCoordinator(store,hashes,json,transport,stream,clock);
+            org.springframework.test.util.ReflectionTestUtils.setField(first,"publicationApplicationV2",true);
+            org.springframework.test.util.ReflectionTestUtils.setField(first,"publicationContract2",startsOn2);
+            var submit=json.createObjectNode().put("type","APPLY_PUBLICATION").put("channel","XIAOHONGSHU")
+                    .put("targetRef","42a94e6d-6db3-46b6-88a4-6d7c2fc87c29");
+            submit.set("draft",draft.path("ref"));
+            assertThat(command(first,hashes,"same-application",submit).path("status").asText()).isEqualTo("RECOVERY_REQUIRED");
+            var recovery=json.createObjectNode().put("type","RECOVER");
+            if (startsOn2) {
+                var disabled=new SupervisedDraftCoordinator(store,hashes,json,transport,stream,clock);
+                assertThatThrownBy(()->command(disabled,hashes,"same-application",recovery))
+                        .isInstanceOf(IllegalStateException.class).hasMessage("CAPABILITY_VERSION_CHANGED");
+                verify(transport,times(1)).exchange(anyString(),anyString(),anyString(),eq(SESSION),any());
+            }
+            var restarted=new SupervisedDraftCoordinator(store,hashes,json,transport,stream,clock);
+            org.springframework.test.util.ReflectionTestUtils.setField(restarted,"publicationContract2",true);
+            var receipt=command(restarted,hashes,"same-application",recovery);
+            assertThat(receipt.at("/failure/code").asText()).isEqualTo("DRAFT_LISTING_UNAVAILABLE");
+            assertThat(command(restarted,hashes,"same-application",recovery)).isEqualTo(receipt);
+            verify(transport,times(4)).exchange(anyString(),anyString(),anyString(),eq(SESSION),any());
+        } finally {
+            db.shutdown();
+        }
+    }
+
     @Test
     void recoversSameLogicalMessageWithNewPhysicalTaskAndDurableReceipt() throws Exception {
         var db = new EmbeddedDatabaseBuilder().generateUniqueName(true).setType(EmbeddedDatabaseType.H2)
@@ -499,7 +566,9 @@ class SupervisedDraftCoordinatorTest {
                 decision.set("noticedSnapshot", noticed);
             }
             if ("projection".equals(correlation)) ((ObjectNode) snapshot.path("askingPrice")).put("amount", "3300000");
-            var root = json.createObjectNode().put("action", "marketing.draft.submit").put("messageId", "submit-old");
+            // 模拟实际持久的旧信封版本；旧价复核与过期的分支不是缺版本分支。
+            var root = json.createObjectNode().put("action", "marketing.draft.submit").put("messageId", "submit-old")
+                    .put("contractVersion", "1.0");
             var resume = json.readTree("""
                     {"schemaVersion":"1.0","contractVersion":"1.0","kind":"RESUME_DOMAIN","targetAgent":"marketing-agent",
                      "sourceAgent":"supervisor","action":"marketing.draft.submit","workflowId":"draft-run","messageId":"resume-old",

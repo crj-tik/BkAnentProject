@@ -55,6 +55,8 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
     private final TradeMarketingDraftRecoveryService tradeRecovery;
     private final TradeMarketingImageCandidateService imageCandidates;
     private final WorkflowContractRegistry contracts = new WorkflowContractRegistry();
+    @org.springframework.beans.factory.annotation.Value("${marketing.publication.application-contract-2.enabled:false}")
+    private boolean publicationContract2;
 
     public MarketingDraftWorkflowHandler(MarketingDraftWorkflowService workflow, ObjectMapper mapper) {
         this(workflow, mapper, (DepartmentPublicationHandler) null, null, null, null, null);
@@ -399,7 +401,9 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
         boolean submit = SUBMIT.equals(action) || SUBMIT_WITH_IMAGES.equals(action) || SUBMIT_WITH_LICENSED_IMAGES.equals(action);
         boolean refresh = (REFRESH_IMAGES.equals(action) || REPLACE_IMAGES.equals(action)) && "REQUEST".equals(kind);
         boolean application=APPLY_PUBLICATION.equals(action);
-        if ((!SAVE.equals(action) && !submit && !refresh && !application) || !VERSION.equals(request.path("contractVersion").asText())
+        String version=WorkflowContractRegistry.supervisedVersion(AGENT,action,request);
+        if ((!SAVE.equals(action) && !submit && !refresh && !application) || !version.equals(request.path("contractVersion").textValue())
+                || (!VERSION.equals(version) && !publicationContract2)
                 || !("REQUEST".equals(kind) || "RESUME_DOMAIN".equals(kind)
                 || (submit && "RESUME_HUMAN".equals(kind)))) throw invalidRequest();
         String operation = submit && !"REQUEST".equals(kind) ? REVIEW : WRITE;

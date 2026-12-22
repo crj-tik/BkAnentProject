@@ -245,11 +245,17 @@ final class AgentHrDraftBusinessOrigin {
         var check=exactHop(all,"REQUEST","listing.snapshot.read","SUCCEEDED",run);
         var end=exactHop(all,"RESUME_DOMAIN",action,"SUCCEEDED",run);
         if(start==null||check==null||end==null)return null;
+        var version=start.request().path("contractVersion");
+        var v2=com.bkanent.common.a2a.workflow.WorkflowContractRegistry.PUBLICATION_CONTRACT_VERSION.equals(version.textValue());
+        if((!v2&&!"1.0".equals(version.textValue()))||!version.equals(start.result().path("contractVersion"))
+                ||!version.equals(end.request().path("contractVersion"))||!version.equals(end.result().path("contractVersion"))
+                ||!"1.0".equals(check.request().path("contractVersion").textValue())
+                ||!"1.0".equals(check.result().path("contractVersion").textValue()))return null;
         var app=c.view().path("publicationApplication");var accepted=app.path("accepted");var ref=draft.path("ref");
         var id=accepted.path("applicationId").textValue();
         if(id==null||!id.matches("[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")||!actor.equals(accepted.path("applicantUserId").textValue())
                 ||accepted.path("applicationVersion").asLong()!=1||!ref.equals(accepted.path("draft"))
-                ||!ref.equals(start.request().at("/payload/draft"))||!app.equals(end.result().path("payload"))
+                ||!ref.equals(start.request().path("payload").path(v2?"reviewedDraft":"draft"))||!app.equals(end.result().path("payload"))
                 ||!c.request().equals(start.request().path("idempotencyKey").textValue())
                 ||!c.request().equals(start.request().at("/payload/requestId").textValue())
                 ||!start.request().at("/payload/targetRef").equals(accepted.path("targetRef"))

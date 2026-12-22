@@ -433,8 +433,9 @@ class MarketingDraftWorkflowTest {
                 actual->tx.execute(st->handler.handle(context(actual))));
     }
 
-    @Test
-    void signedPublicationApplicationCommitsAllOrReturnsEditableDraftWithoutInventingAuthority() throws Exception {
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+    void signedPublicationApplicationCommitsAllOrReturnsEditableDraftWithoutInventingAuthority(boolean contract2) throws Exception {
         clock.now=Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
         boolean memory=System.getenv("BK_SAVE_LINEAGE_MYSQL_PORT")==null;
         if(memory) new ResourceDatabasePopulator(migration("20261026_a2a_task_authorization.sql"),
@@ -444,6 +445,11 @@ class MarketingDraftWorkflowTest {
                 migration("20261222_marketing_publication_work_grant_authority.sql"),
                 migration("20261222_marketing_application_body_origin.sql")).execute(jdbc.getDataSource());
         var app=new com.bkanent.marketing.campaign.PublicationApplicationV2(jdbc);
+        if (contract2) {
+            org.springframework.test.util.ReflectionTestUtils.setField(handler,"publicationContract2",true);
+            org.springframework.test.util.ReflectionTestUtils.setField(service,"publicationContract2",true);
+            if (memory) jdbc.execute("CREATE TABLE bk_schema_migration(migration_id VARCHAR(128) PRIMARY KEY,file_sha256 CHAR(64),check_sha256 CHAR(64))");
+        }
         service.bindPublicationApplication(app);
         service.bindPublicationBodyOrigin(new MarketingPublicationBodyOrigin(jdbc));
         var signed=new NativeSignedMarketingDispatch();
@@ -476,12 +482,36 @@ class MarketingDraftWorkflowTest {
         assertThat(signedStoreReviewStep(signed,source(submission,verified,actual),"51",REVIEW,881).path("status").textValue())
                 .isEqualTo("SUCCEEDED");
         String action=MarketingDraftWorkflowHandler.APPLY_PUBLICATION;
-        var application=request(action).put("workflowId",run);
+        String contractVersion=contract2?"2.0":"1.0";
+        var application=request(action).put("workflowId",run).put("contractVersion",contractVersion);
         application.putObject("payload").put("requestId",application.path("idempotencyKey").textValue())
-                .put("channel","XIAOHONGSHU").put("targetRef",target).set("draft",exact);
+                .put("channel","XIAOHONGSHU").put("targetRef",target).set(contract2?"reviewedDraft":"draft",exact);
+        if (contract2) {
+            // 真实签名也不能以旧版开启新任务；缺迁移时不写任务或申请。
+            var legacy=application.deepCopy().put("contractVersion","1.0");
+            var legacyInput=(ObjectNode)legacy.path("payload");
+            legacyInput.set("draft",legacyInput.remove("reviewedDraft"));
+            assertThatThrownBy(()->signedStoreReviewStep(signed,legacy,"51",WRITE,881))
+                    .isInstanceOf(com.bkanent.common.rag.RagException.class);
+            if (memory) {
+                assertThatThrownBy(()->signedStoreReviewStep(signed,application,"51",WRITE,881))
+                        .isInstanceOf(com.bkanent.common.rag.RagException.class);
+                assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_workflow_draft_task WHERE task_id=?",
+                        Long.class,application.path("messageId").textValue())).isZero();
+                jdbc.execute("ALTER TABLE marketing_v2_publication_application ADD contract_version VARCHAR(8) CHECK (contract_version IS NULL OR contract_version='2.0')");
+                jdbc.update("INSERT INTO bk_schema_migration VALUES(?,?,?)","marketing-publication-contract-2-20261223-v1","31ca8d62638f0cd94ff68e2a0d84289559e8b1ffbc3d55ecff005f0b56939af3","c0e3a1c51d0adbc01d14353e5b93ca7a0b08bbba67e9baa2e8f5a891ff7cbc4f");
+            }
+        }
         var check=signedStoreReviewStep(signed,application,"51",WRITE,881);
+        assertThat(check.path("contractVersion").textValue()).isEqualTo(contractVersion);
+        assertThat(check.at("/payload/contractVersion").textValue()).isEqualTo("1.0");
         var actualCommand=source(application,check,actual);
+        if (contract2) assertThatThrownBy(()->signedStoreReviewStep(signed,actualCommand.deepCopy().put("contractVersion","1.0"),
+                "51",WRITE,881)).isInstanceOf(com.bkanent.common.rag.RagException.class);
         var accepted=signedStoreReviewStep(signed,actualCommand,"51",WRITE,881);
+        assertThat(accepted.path("contractVersion").textValue()).isEqualTo(contractVersion);
+        if (contract2) assertThat(jdbc.queryForObject("SELECT contract_version FROM marketing_v2_publication_application WHERE application_id=?",
+                String.class,accepted.at("/payload/accepted/applicationId").textValue())).isEqualTo("2.0");
         assertThat(accepted.at("/payload/state").textValue()).isEqualTo("ACCEPTED");
         assertThat(accepted.at("/payload/accepted/authorizations/0/kind").textValue()).isEqualTo("OWN_CREATION");
         assertThat(accepted.at("/payload/accepted/sourceEvidence/version").textValue()).isEqualTo("listing-v1");
@@ -506,9 +536,9 @@ class MarketingDraftWorkflowTest {
            SELECT COUNT(*) FROM marketing_application_body_work WHERE company_id=11 AND body_sha256=? AND author_user_id=54
            """,Long.class,MarketingPublicationBodyOrigin.hash(declared.at("/payload/body").textValue()))).isZero();
 
-        var drift=request(action).put("workflowId",run);
+        var drift=request(action).put("workflowId",run).put("contractVersion",contractVersion);
         drift.putObject("payload").put("requestId",drift.path("idempotencyKey").textValue()).put("channel","XIAOHONGSHU")
-                .put("targetRef",target).set("draft",exact);
+                .put("targetRef",target).set(contract2?"reviewedDraft":"draft",exact);
         var denied=signedStoreReviewStep(signed,source(drift,signedStoreReviewStep(signed,drift,"51",WRITE,881),
                 available("21","listing-v2","110","2BR")),"51",WRITE,881);
         assertThat(denied.at("/payload/state").textValue()).isEqualTo("RETURNED_TO_DRAFT");
@@ -2670,7 +2700,8 @@ class MarketingDraftWorkflowTest {
     }
 
     private ObjectNode resume(JsonNode original, JsonNode wait, String kind) {
-        var envelope = envelope(kind, original.path("action").textValue()).put("inReplyTo", wait.path("messageId").textValue());
+        var envelope = envelope(kind, original.path("action").textValue()).put("inReplyTo", wait.path("messageId").textValue())
+                .put("contractVersion",original.path("contractVersion").textValue());
         envelope.putObject("payload").put("agentTaskId", original.path("messageId").textValue());
         return envelope;
     }

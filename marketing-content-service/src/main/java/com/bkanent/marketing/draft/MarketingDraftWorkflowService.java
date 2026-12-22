@@ -64,6 +64,8 @@ public class MarketingDraftWorkflowService {
     private final ObjectMapper mapper;
     private final Clock clock;
     private final WorkflowContractRegistry contracts = new WorkflowContractRegistry();
+    @org.springframework.beans.factory.annotation.Value("${marketing.publication.application-contract-2.enabled:false}")
+    private boolean publicationContract2;
     private MarketingHrWorkflowSaveOrigin hrStoreSave;
     @Autowired(required=false)
     void bindHrStoreSave(MarketingHrWorkflowSaveOrigin origin){this.hrStoreSave=origin;}
@@ -129,16 +131,33 @@ public class MarketingDraftWorkflowService {
         }
         String taskId = initial ? messageId : request.path("payload").path("agentTaskId").textValue();
         if (taskId == null || messageId == null || workflowId == null) throw invalidCheckpoint();
+        String version=WorkflowContractRegistry.supervisedVersion(AGENT,action,request);
+        if (!version.equals(request.path("contractVersion").textValue())) throw invalidCheckpoint();
+        boolean application=MarketingDraftWorkflowHandler.APPLY_PUBLICATION.equals(action);
+        if (!VERSION.equals(version)) {
+            if (!publicationContract2 || publicationApplication==null)
+                throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+            publicationApplication.requireContract2Migration();
+        }
         // The original, signed REQUEST envelope ID is stable across retries with fresh SDK task IDs.
         String scope = initial ? sha256(mapper.valueToTree(List.of(actor.owner(), actor.run(), actor.session(), workflowId,
                 action, request.path("idempotencyKey").asText())).toString()) : null;
         if (initial) {
-            contracts.validateRequest(AGENT, action, VERSION, request);
-            store.reserve(taskId, scope, actor.owner(), actor.run(), actor.session(), request);
+            contracts.validateRequest(AGENT, action, version, request);
+            if (application && publicationContract2 && VERSION.equals(version)) {
+                // 切换后 1.0 只许读原回执/依原检查点续接；禁止用旧形状开启新受理。
+                var existing = store.lockTask(taskId);
+                if (existing == null || existing.stage()==Stage.INITIAL)
+                    throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+            } else {
+                store.reserve(taskId, scope, actor.owner(), actor.run(), actor.session(), request);
+            }
         }
         var task = store.lockTask(taskId);
         if (task == null || task.owner() != actor.owner() || !task.run().equals(actor.run()) || !task.session().equals(actor.session())
-                || !task.workflow().equals(workflowId) || !task.action().equals(action) || initial && !task.scope().equals(scope)) {
+                || !task.workflow().equals(workflowId) || !task.action().equals(action)
+                || !version.equals(task.initial().path("contractVersion").textValue())
+                || initial && !task.scope().equals(scope)) {
             throw invalidCheckpoint();
         }
         reauthorize.run();
@@ -150,7 +169,7 @@ public class MarketingDraftWorkflowService {
         }
         if (!initial) {
             if (task.stage() == Stage.INITIAL || task.stage() == Stage.DONE) throw invalidCheckpoint();
-            contracts.validateResume(AGENT, action, VERSION, task.checkpoint(), request);
+            contracts.validateResume(AGENT, action, version, task.checkpoint(), request);
         } else if (task.stage() != Stage.INITIAL) {
             throw invalidCheckpoint();
         }
@@ -174,7 +193,7 @@ public class MarketingDraftWorkflowService {
             if (task.stage() == Stage.INITIAL) throw duplicate;
             throw invalidCheckpoint();
         }
-        contracts.validateResponse(AGENT, action, VERSION, request, result);
+        contracts.validateResponse(AGENT, action, version, request, result);
         store.checkpoint(task, next.stage(), next.state(), result);
         store.receipt(task, messageId, hash, result);
         if (initial && (MarketingReturnLineage.ACTION.equals(action) || SUBMIT_WITH_IMAGES.equals(action))
@@ -439,7 +458,7 @@ public class MarketingDraftWorkflowService {
             if (publicationApplication==null || actor.company()==null || actor.company()<=0)
                 throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
             if (!task.initial().path("idempotencyKey").equals(input.path("requestId"))) throw invalidCheckpoint();
-            var approved=exactDraft(input.path("draft"),task.owner());
+            var approved=exactDraft(applicationDraft(task),task.owner());
             if (approved==null||store.confirmedForApplication(approved,task)==null) return draftUnavailable(result);
             // 复用已受管的房源复核阶段；实际分支仍由签名动作决定，不重开旧审核。
             return waitForSource(result,Stage.REVIEW_SOURCE,approved.view().at("/listingSnapshot/listingRef"),
@@ -501,19 +520,25 @@ public class MarketingDraftWorkflowService {
         return fail(result, "DRAFT_IMAGE_COPY_MISREPRESENTED", "AI imagery cannot describe itself as actual property evidence", "NONE");
     }
 
+    private JsonNode applicationDraft(MarketingDraftJdbcStore.Task task) {
+        String version=task.initial().path("contractVersion").textValue();
+        return task.initial().path("payload").path(VERSION.equals(version)?"draft":"reviewedDraft");
+    }
+
     private Transition sourceForApplication(MarketingDraftJdbcStore.Task task, JsonNode request, ObjectNode result,
                                              Instant now, Actor actor, Runnable reauthorize) {
         if (publicationApplication==null || actor.company()==null || actor.company()<=0)
             throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
         var input=task.initial().path("payload");
-        var approved=exactDraft(input.path("draft"),task.owner());
+        var approved=exactDraft(applicationDraft(task),task.owner());
         var confirmed=approved==null?null:store.confirmedForApplication(approved,task);
         if (confirmed==null) return draftUnavailable(result);
         var listingRef=approved.view().at("/listingSnapshot/listingRef");
         var source=listingObservation(task,request,listingRef,CONFIRM_PURPOSE,now);
         reauthorize.run();
         // 审批只认原稿原版的业务资料；新观察不能用相近挂牌、版本或摘要替换。
-        var payload=publicationApplication.apply(actor.company(),task.owner(),input.path("requestId").textValue(),
+        String version=task.initial().path("contractVersion").textValue();
+        var payload=publicationApplication.apply(actor.company(),task.owner(),input.path("requestId").textValue(),version,
                 input.path("channel").textValue(),input.path("targetRef").textValue(),approved.view(),
                 source==null?mapper.createObjectNode():source,source!=null&&sameSource(confirmed,source),()->{
                     var copy=approved.view().deepCopy();
@@ -932,7 +957,7 @@ public class MarketingDraftWorkflowService {
         return mapper.createObjectNode().put("schemaVersion", VERSION).put("kind", "RESULT").put("messageId", UUID.randomUUID().toString())
                 .put("workflowId", request.path("workflowId").textValue()).put("inReplyTo", request.path("messageId").textValue())
                 .put("sourceAgent", AGENT).put("targetAgent", "supervisor").put("action", request.path("action").textValue())
-                .put("contractVersion", VERSION).put("sentAt", now.toString());
+                .put("contractVersion", request.path("contractVersion").textValue()).put("sentAt", now.toString());
     }
 
     private Transition sourceFailure(JsonNode request, ObjectNode result) {

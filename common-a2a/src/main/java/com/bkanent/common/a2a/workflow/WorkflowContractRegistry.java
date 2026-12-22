@@ -19,6 +19,15 @@ public final class WorkflowContractRegistry {
 
     private static final String SUPERVISOR = "supervisor";
     private static final String VERSION = "1.0";
+    public static final String PUBLICATION_CONTRACT_VERSION = "2.0";
+    public static final String PUBLICATION_APPLICATION_ACTION = "marketing.publication.apply-v2";
+
+    /** 仅现有发布申请可走 2.0；未知版本交原 1.0 校验拒绝，不能作为可选版本回退。 */
+    public static String supervisedVersion(String agent, String action, JsonNode wire) {
+        return "marketing-agent".equals(agent) && PUBLICATION_APPLICATION_ACTION.equals(action)
+                && PUBLICATION_CONTRACT_VERSION.equals(wire.path("contractVersion").textValue())
+                ? PUBLICATION_CONTRACT_VERSION : VERSION;
+    }
     // This route is specified by the supervised workflow, not by arbitrary peer-supplied agent IDs.
     private static final Key DRAFT = new Key("marketing-agent", "marketing.draft.create", VERSION);
     private static final Key SAVE_DRAFT = new Key("marketing-agent", "marketing.draft.save", VERSION);
@@ -27,7 +36,8 @@ public final class WorkflowContractRegistry {
     private static final Key SUBMIT_LICENSED_IMAGE_DRAFT =
             new Key("marketing-agent", "marketing.draft.submit-with-licensed-images", VERSION);
     private static final Key SNAPSHOT = new Key("listing-agent", "listing.snapshot.read", VERSION);
-    private static final Key PUBLICATION_APPLICATION = new Key("marketing-agent", "marketing.publication.apply-v2", VERSION);
+    private static final Key PUBLICATION_APPLICATION = new Key("marketing-agent", PUBLICATION_APPLICATION_ACTION, VERSION);
+    private static final Key PUBLICATION_APPLICATION_2 = new Key("marketing-agent", PUBLICATION_APPLICATION_ACTION, PUBLICATION_CONTRACT_VERSION);
     private static final Key TRADE_SOURCE = new Key("listing-agent", "listing.marketing.trade-source.check", VERSION);
     private static final Key CASE_ALTERNATIVES = new Key("listing-agent", "listing.marketing.case-alternatives.read", VERSION);
     private static final Key TRADE_DRAFT_SOURCE = new Key("marketing-agent", "marketing.trade-draft.source.read", VERSION);
@@ -46,7 +56,7 @@ public final class WorkflowContractRegistry {
     private static final Key TRADE_SALE_CONVERSIONS = new Key("marketing-agent", "marketing.trade-draft.sale-conversions.read", VERSION);
     private static final Map<Key, Key> DEPENDENCIES = Map.of(DRAFT, SNAPSHOT, SAVE_DRAFT, SNAPSHOT,
             SUBMIT_DRAFT, SNAPSHOT, SUBMIT_IMAGE_DRAFT, SNAPSHOT, SUBMIT_LICENSED_IMAGE_DRAFT, SNAPSHOT,
-            PUBLICATION_APPLICATION, SNAPSHOT);
+            PUBLICATION_APPLICATION, SNAPSHOT, PUBLICATION_APPLICATION_2, SNAPSHOT);
 
     private final JsonSchema envelope;
     private final Map<Key, Action> actions;
@@ -63,6 +73,13 @@ public final class WorkflowContractRegistry {
         Map<Key, Action> registered = new HashMap<>();
         register(schemas, WorkflowSchemas.LISTING, "listing", registered);
         register(schemas, WorkflowSchemas.MARKETING, "marketing", registered);
+        // 分开登记，绝不改变现有动作注册位置或 1.0 已封存的指纹。
+        String newer = WorkflowSchemas.MARKETING + "#/x-actions-v2/" + PUBLICATION_APPLICATION_ACTION;
+        if (!PUBLICATION_CONTRACT_VERSION.equals(schemas.at(newer).path("contractVersion").textValue())) {
+            throw new IllegalArgumentException("Invalid publication 2.0 registration");
+        }
+        registered.put(PUBLICATION_APPLICATION_2, new Action(schemas.compile(newer + "/request"),
+                schemas.compile(newer + "/result"), Map.of(), List.of(newer)));
         actions = Map.copyOf(registered);
         Map<Key, String> digests = new HashMap<>();
         for (var entry : actions.entrySet()) {

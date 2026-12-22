@@ -323,7 +323,7 @@ public class SupervisedWorkflowTransport {
         boolean publication = department != null;
         Route route = publication ? requirePublicationRoute(action, kind, operation, outbound)
                 : requireRoute(targetAgent, action, kind, operation);
-        contracts.validateOutbound(targetAgent, action, VERSION, outbound);
+        contracts.validateOutbound(targetAgent, action, WorkflowContractRegistry.supervisedVersion(targetAgent, action, outbound), outbound);
         if (!(publication || isDraftImageAdjustment(action) || isTradeReviewRead(action) || isTradeReviewDecision(action) || TRADE_SALE_CONVERSIONS.equals(action) || SALE_SHOWCASE_CREATE.equals(action) || TRADE_CONVERSION_SUBMIT.equals(action) || TRADE_CONVERSION_IMAGE_SUBMIT.equals(action)
                 || TRADE_CONVERSION_GROUP_SUBMIT.equals(action)
                 ? marketingConfigured() : configured())) {
@@ -477,7 +477,7 @@ public class SupervisedWorkflowTransport {
         JsonNode envelope;
         try {
             envelope = mapper.valueToTree(data.getData());
-            contracts.validateResponse(target, action, VERSION, outbound, envelope);
+            contracts.validateResponse(target, action, WorkflowContractRegistry.supervisedVersion(target, action, outbound), outbound, envelope);
         } catch (IllegalArgumentException invalid) {
             throw new ProtocolException();
         }

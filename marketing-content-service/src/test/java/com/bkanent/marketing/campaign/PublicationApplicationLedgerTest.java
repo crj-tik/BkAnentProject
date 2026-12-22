@@ -153,6 +153,27 @@ class PublicationApplicationLedgerTest {
         assertThat(applications.accept(input("rollback"), reviewed, known)).isInstanceOf(PublicationApplicationLedger.Accepted.class);
     }
 
+    @Test
+    void contract2AddsOnlyExplicitNewFactAndSameKeyRejectsEitherDirectionOfDowngrade() {
+        if (h2!=null) jdbc.execute("ALTER TABLE marketing_v2_publication_application ADD contract_version VARCHAR(8)");
+        var same=new Reviewed(SCOPE,DRAFT,List.of(body,first,second),List.of(),new BusinessSource("76","44","c".repeat(64)),
+                new TargetEvidence(892,1,1,50));
+        var old=input("legacy-contract");
+        var fresh=input("explicit-contract-2");
+        var known=Map.of(first.workUuid(),grant(first,null),second.workUuid(),grant(second,null));
+        var originals=(PublicationApplicationLedger.Accepted)applications.accept(old,same,known);
+        assertThatThrownBy(()->applications.acceptVerified(old,same,known,"2.0",()->DRAFT))
+                .isInstanceOf(IllegalArgumentException.class);
+        var modern=(PublicationApplicationLedger.Accepted)applications.acceptVerified(fresh,same,known,"2.0",()->DRAFT);
+        assertThat(applications.acceptVerified(fresh,same,Map.of(),"2.0",()->DRAFT)).isEqualTo(modern);
+        assertThatThrownBy(()->applications.accept(fresh,same,known)).isInstanceOf(IllegalArgumentException.class);
+        assertThat(applications.accept(old,same,Map.of())).isEqualTo(originals);
+        assertThat(jdbc.queryForObject("SELECT contract_version FROM marketing_v2_publication_application WHERE application_id=?",
+                String.class,originals.applicationId().toString())).isNull();
+        assertThat(jdbc.queryForObject("SELECT contract_version FROM marketing_v2_publication_application WHERE application_id=?",
+                String.class,modern.applicationId().toString())).isEqualTo("2.0");
+    }
+
     private Input input(String suffix) {
         return new Input(prefix + "-" + suffix, DRAFT, CHANNEL, SCOPE.targetRef());
     }

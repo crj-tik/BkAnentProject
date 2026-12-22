@@ -60,7 +60,15 @@ public class PublicationApplicationV2 {
     record Work(String id,long author,String hash) { }
     record Prior(UUID id,String work,long recipient,String channel,Long expiry,String note) { }
 
-    public JsonNode apply(long company,long owner,String request,String channel,String target,JsonNode approved,
+    /** 开启新合同前必须存在本版受管迁移，不因客户端或角色声明绕过安装。 */
+    public void requireContract2Migration() {
+        if (!Integer.valueOf(1).equals(jdbc.queryForObject("""
+                SELECT COUNT(*) FROM bk_schema_migration WHERE migration_id=? AND file_sha256=? AND check_sha256=?
+                """,Integer.class,"marketing-publication-contract-2-20261223-v1","31ca8d62638f0cd94ff68e2a0d84289559e8b1ffbc3d55ecff005f0b56939af3","c0e3a1c51d0adbc01d14353e5b93ca7a0b08bbba67e9baa2e8f5a891ff7cbc4f")))
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+    }
+
+    public JsonNode apply(long company,long owner,String request,String contractVersion,String channel,String target,JsonNode approved,
             JsonNode source,boolean sourceAllowed,Supplier<JsonNode> returnToWorking) {
         if(company<=0||owner<=0||!CHANNEL.equals(channel))throw denied();
         String targetId=uuid(target).toString();
@@ -116,7 +124,7 @@ public class PublicationApplicationV2 {
         var review=new Reviewed(scope,draft,materials,missing,sourceEvidence,
                 new TargetEvidence(actualTarget.department(),actualTarget.version(),actualTarget.grant(),actualTarget.confirmedBy()));
         JsonNode[] work={null};
-        var result=ledger.acceptVerified(input,review,supplied,()->{
+        var result=ledger.acceptVerified(input,review,supplied,contractVersion,()->{
             work[0]=returnToWorking.get();
             return ref(work[0].path("ref"));
         });

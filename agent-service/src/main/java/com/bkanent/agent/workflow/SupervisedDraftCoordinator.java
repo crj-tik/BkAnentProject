@@ -44,6 +44,8 @@ public final class SupervisedDraftCoordinator {
     private static final String APPLY_PUBLICATION = "marketing.publication.apply-v2";
     @org.springframework.beans.factory.annotation.Value("${marketing.publication.application-v2.enabled:false}")
     private boolean publicationApplicationV2;
+    @org.springframework.beans.factory.annotation.Value("${marketing.publication.application-contract-2.enabled:false}")
+    private boolean publicationContract2;
     static final String SUBMIT_IMAGES = "marketing.draft.submit-with-images";
     static final String SNAPSHOT = "listing.snapshot.read";
     static final String WRITE = "marketing.draft.write.own";
@@ -387,10 +389,18 @@ public final class SupervisedDraftCoordinator {
         var payload = ((ObjectNode) input).deepCopy();
         // 确切产物输入用于本地签名与幂等，领域仍走原 SAVE 契约并重新从房源取事实。
         payload.remove(java.util.List.of("type", "generatedDraft"));
-        if (application) payload.put("requestId", requestId);
+        String version = application && publicationContract2 ? WorkflowContractRegistry.PUBLICATION_CONTRACT_VERSION : VERSION;
+        if (application) {
+            payload.put("requestId", requestId);
+            if (!VERSION.equals(version)) {
+                // 只对新明确申请选 2.0，已持久化的原请求和重放从不在这里重新选版。
+                dispatch.put("contractVersion", version);
+                payload.set("reviewedDraft", payload.remove("draft"));
+            }
+        }
         dispatch.set("payload", payload);
-        contracts.validateRequest(MARKETING, action, VERSION, dispatch);
-        return running(old.draft(), dispatch, contracts.fingerprint(MARKETING, action, VERSION),
+        contracts.validateRequest(MARKETING, action, version, dispatch);
+        return running(old.draft(), dispatch, contracts.fingerprint(MARKETING, action, version),
                 new Call(dispatch, null, null, refresh ? old : null));
     }
 
@@ -409,7 +419,7 @@ public final class SupervisedDraftCoordinator {
             String sdkTaskId = UUID.randomUUID().toString();
             try {
                 response = transport.exchange(target, exactOperation, sdkTaskId, row.session(), outbound);
-                contracts.validateResponse(target, action, VERSION, outbound, response);
+                contracts.validateResponse(target, action, WorkflowContractRegistry.supervisedVersion(target, action, outbound), outbound, response);
             } catch (IllegalArgumentException | SupervisedWorkflowTransport.ProtocolException invalid) {
                 return uncertain(row, request, token, state, "DRAFT_RESULT_INVALID");
             } catch (SupervisedWorkflowTransport.TransportException unknown) {
@@ -429,13 +439,15 @@ public final class SupervisedDraftCoordinator {
                 if (!Set.of("SUCCEEDED", "FAILED").contains(status) || !matchingListing(outbound, payload, status)) {
                     return uncertain(row, request, token, state, "DRAFT_RESULT_INVALID");
                 }
-                var resume = envelope(row.run(), MARKETING, state.root().path("action").asText(), "RESUME_DOMAIN")
-                        .put("inReplyTo", wait.path("messageId").textValue());
+                String parentAction = state.root().path("action").asText();
+                String parentVersion = WorkflowContractRegistry.supervisedVersion(MARKETING, parentAction, state.root());
+                var resume = envelope(row.run(), MARKETING, parentAction, "RESUME_DOMAIN")
+                        .put("contractVersion", parentVersion).put("inReplyTo", wait.path("messageId").textValue());
                 var resumePayload = resume.putObject("payload").put("agentTaskId", state.root().path("messageId").textValue())
                         .put("dependencyId", wait.path("payload").path("dependencyId").textValue());
                 resumePayload.putObject("outcome").put("status", status)
                         .put("messageId", response.path("messageId").textValue()).set("payload", payload);
-                contracts.validateResume(MARKETING, resume.path("action").asText(), VERSION, wait, resume);
+                contracts.validateResume(MARKETING, parentAction, parentVersion, wait, resume);
                 state = running(state.draft(), state.root(), state.fingerprint(), new Call(resume, null, call.humanDecision()));
                 saveStep(row, request, token, state, accepted);
                 continue;
@@ -759,7 +771,12 @@ public final class SupervisedDraftCoordinator {
     }
 
     private void verifyFingerprint(State state) {
-        if (state.root() == null || !contracts.fingerprint(MARKETING, state.root().path("action").asText(), VERSION).equals(state.fingerprint())) {
+        if (state.root() == null) throw conflict("CAPABILITY_VERSION_CHANGED");
+        String action = state.root().path("action").asText();
+        String version = WorkflowContractRegistry.supervisedVersion(MARKETING, action, state.root());
+        if (!version.equals(state.root().path("contractVersion").textValue())
+                || (!VERSION.equals(version) && !publicationContract2)
+                || !contracts.fingerprint(MARKETING, action, version).equals(state.fingerprint())) {
             throw conflict("CAPABILITY_VERSION_CHANGED");
         }
     }

@@ -4777,3 +4777,12 @@
 **根因与边界**　原成交与审批证明业务出处，不等于材料权利；内部 MQ ACK 只证明入队，不证明已有站内展示。新增展示只认确切去识别后的原终审、原版本及逐项授权，原通知绑定此真实展示及原部门的具名发布人。首次入队占用和首发前均核 Listing 当前原成交，失败即拒；历史只读和原入队回执不被作废重写。原源检查与 Broker 发送不是同一事务，已经开始的原请求或迟到回执仍按原键保留，不能自动补投或当外发。
 
 **位置与关联**　`ListingCompletedTransferVoidLedger`、`ListingTradeCaseStatus`、`CasePublicationQueueWorkflow`、`TradeCaseSiteDisplay`、`TradeCaseVoidNotices`、2930/2940 受管迁移及[6.6 隔离验收](acceptance/marketing-completed-trade-void.md)。独立失权沿原 LR-542 至 LR-545 边界；默认不开新写口，不向生产角色默认授予权限。
+
+
+## LR-551 新发布申请合同与既有任务信封分开登记
+
+**结论**：已登记的发布申请动作 2.0 不升级原 1.0 信封格式或任务。新明确申请绑定活动能力的 2.0 注册和服务端真实审核/权属；已有请求始终按原持久版本，切换后不凭旧形状开始新受理。原唯一键不改，分域摘要避免旧应用重认新申请，受管版本列只给新申请赋值。默认关闭，原有角色、用权、队列及站内业务入口不变。
+
+**根因**：REST 路径或动作名出现 v2 并不等同 A2A 合同发生变更；共用指纹变化会破坏已有待审、原命令恢复或只读回退。版本差异只在业务请求与结果验证、签入 checkpoint 和受管登记表达，不以兼容适配重发或转授。
+
+**位置**：common-a2a 的 `WorkflowContractRegistry`、Agent `SupervisedDraftCoordinator`、Marketing `MarketingDraftWorkflowService` / `PublicationApplicationLedger`、2950 受管迁移。关联 LR-197、KI-390、OpenSpec 6.9。

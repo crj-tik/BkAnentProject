@@ -41,16 +41,18 @@ final class PublicationApplicationLedger {
     }
 
     Result accept(Input input, Reviewed reviewed, Map<UUID, UUID> grantReferences) {
-        return accept(input,reviewed,grantReferences,false,()->null);
+        return accept(input,reviewed,grantReferences,false,"1.0",()->null);
     }
 
-    Result acceptVerified(Input input,Reviewed reviewed,Map<UUID,UUID> bodyReferences,Supplier<Draft> returnToWorking) {
+    Result acceptVerified(Input input,Reviewed reviewed,Map<UUID,UUID> bodyReferences,String version,Supplier<Draft> returnToWorking) {
         if(reviewed.targetEvidence()==null)throw new IllegalArgumentException("缺少受签站内目标");
-        return accept(input,reviewed,bodyReferences,true,returnToWorking);
+        return accept(input,reviewed,bodyReferences,true,version,returnToWorking);
     }
 
     private Result accept(Input input, Reviewed reviewed, Map<UUID, UUID> grantReferences,
-                          boolean resolveImages,Supplier<Draft> returnToWorking) {
+                          boolean resolveImages,String version,Supplier<Draft> returnToWorking) {
+        final boolean contract2="2.0".equals(version);
+        if (!contract2 && !"1.0".equals(version)) throw new IllegalArgumentException("未知申请合同版本");
         Objects.requireNonNull(input);
         Objects.requireNonNull(reviewed);
         var references = Map.copyOf(grantReferences);
@@ -60,23 +62,31 @@ final class PublicationApplicationLedger {
         var scope = reviewed.scope();
         var scopeKey = digest(input.requestId());
         // 绑定确切审核事实而非授权选择；后续撤权或重新选择不改已经返回的结果。
-        var fingerprint = digest(encode(new RequestFacts(input, reviewed)));
+        // 唯一请求范围与旧版相同，摘要分域：回退旧包也不能把 2.0 原件当作 1.0 重新受理。
+        var facts = encode(new RequestFacts(input, reviewed));
+        var fingerprint = digest(contract2 ? "marketing-publication-application:2.0\n"+facts : facts);
         var applicationId = UUID.randomUUID();
         return Objects.requireNonNull(transactions.execute(status -> {
             // 先用唯一请求占位串行化；占位及终态同事务提交，异常时不会留下半张申请。
-            jdbc.update("""
+            if (contract2) jdbc.update("""
+                    INSERT INTO marketing_v2_publication_application
+                        (company_id,applicant_user_id,request_key,request_fingerprint,application_id,state,contract_version)
+                    VALUES (?,?,?,?,?,'PENDING','2.0')
+                    ON DUPLICATE KEY UPDATE application_id=application_id
+                    """,scope.companyId(),scope.applicantUserId(),scopeKey,fingerprint,applicationId.toString());
+            else jdbc.update("""
                     INSERT INTO marketing_v2_publication_application
                         (company_id, applicant_user_id, request_key, request_fingerprint, application_id, state)
                     VALUES (?,?,?,?,?,'PENDING')
                     ON DUPLICATE KEY UPDATE application_id = application_id
                     """, scope.companyId(), scope.applicantUserId(), scopeKey, fingerprint, applicationId.toString());
             var row = jdbc.queryForObject("""
-                    SELECT application_id, request_fingerprint, state, outcome_json
+                    SELECT application_id, request_fingerprint, state, outcome_json,%s
                     FROM marketing_v2_publication_application
                     WHERE company_id=? AND applicant_user_id=? AND request_key=? FOR UPDATE
-                    """, (rs, index) -> new Row(UUID.fromString(rs.getString(1)), rs.getBytes(2), rs.getString(3),
-                    rs.getString(4)), scope.companyId(), scope.applicantUserId(), scopeKey);
-            if (row == null || !MessageDigest.isEqual(fingerprint, row.fingerprint())) {
+                    """.formatted(contract2?"contract_version":"NULL"), (rs, index) -> new Row(UUID.fromString(rs.getString(1)), rs.getBytes(2), rs.getString(3),
+                    rs.getString(4),rs.getString(5)), scope.companyId(), scope.applicantUserId(), scopeKey);
+            if (row == null || !MessageDigest.isEqual(fingerprint, row.fingerprint()) || (contract2 && !"2.0".equals(row.version()))) {
                 throw new IllegalArgumentException("同一申请请求不能换稿、换图、换目标或换渠道");
             }
             if ("ACCEPTED".equals(row.state())) {
@@ -199,7 +209,7 @@ final class PublicationApplicationLedger {
     private record RequestFacts(Input input, Reviewed approved) {
     }
 
-    private record Row(UUID applicationId, byte[] fingerprint, String state, String json) {
+    private record Row(UUID applicationId, byte[] fingerprint, String state, String json,String version) {
     }
 
     sealed interface Result permits Accepted, Returned {
