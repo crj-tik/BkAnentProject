@@ -62,6 +62,12 @@ public final class MarketingOwnedMaterialInventory {
                 owner, owner, owner, after == null ? "" : after, limit));
     }
 
+    public static List<Entry> readExact(JdbcTemplate jdbc,long owner,UUID image) {
+        if(owner<1||image==null)throw new IllegalArgumentException("不合法的确切素材");
+        String id=image.toString();
+        return List.copyOf(jdbc.query(EXACT,ENTRY,owner,id,owner,id,owner,id));
+    }
+
     public static List<Entry> lockPrivateReceiptCandidates(JdbcTemplate jdbc, long owner, Entry frozen) {
         if (owner < 1 || frozen == null || !frozen.privateForReceipt()
                 || !TransactionSynchronizationManager.isActualTransactionActive()

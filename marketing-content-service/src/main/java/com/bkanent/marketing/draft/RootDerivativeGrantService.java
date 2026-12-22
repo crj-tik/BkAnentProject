@@ -35,6 +35,10 @@ public class RootDerivativeGrantService {
     private final JdbcTemplate jdbc;
     private final DraftImageLibraryService library;
     private final Clock clock = Clock.systemUTC();
+    private MarketingHrDirectSourceManagement hrDirectSource;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindHrDirectSourceManagement(MarketingHrDirectSourceManagement candidate){ this.hrDirectSource=Objects.requireNonNull(candidate); }
+
 
     public RootDerivativeGrantService(JdbcTemplate jdbc, DraftImageLibraryService library) {
         this.jdbc = jdbc;
@@ -80,6 +84,7 @@ public class RootDerivativeGrantService {
             if (exact) requireExactSource(replay.sourceRevision(), replay.sourceHash(), expectedVersion, expectedHash);
             return exactReplay(replay, source, purpose, former, publication);
         }
+        hrFence(source,parent,root.manager());
         // 新申请在当前源锁内核对所见版；原键只对照持久原申请，不借新图覆盖。
         if (exact) {
             requireExactSource(root.version(), root.hash(), expectedVersion, expectedHash);
@@ -184,13 +189,15 @@ public class RootDerivativeGrantService {
         var application = application(applicationId.toString());
         var parent = boundParent(application);
         var root = parent == null ? lockRoot(application.sourceImageUuid()) : lockPublishedSource(parent);
-        if (root.manager() != manager || application.requesterUserId() == manager) throw denied();
+        var assigned=hrManager(application.sourceImageUuid(),parent,root.manager(),manager,"PUT",application.applicationId()+"/decision");
+        if (application.requesterUserId() == manager) throw denied();
         var previous = decided(application);
         if (previous != null) {
             if (!previous.decision().answer().decision().equals(action)
                     || !Objects.equals(previous.decision().answer().reason(), reason)) throw conflict();
             return previous;
         }
+        hrFence(application.sourceImageUuid(),parent,root.manager());
         if (root.version() != application.sourceRevision() || !root.hash().equals(application.sourceHash())) throw conflict();
         if (parent != null && "APPROVE".equals(action)) {
             // Free-text uses have no trusted containment rules; only the exact normalized upstream scope is safe.
@@ -203,6 +210,7 @@ public class RootDerivativeGrantService {
                 INSERT INTO marketing_derivative_decision(decision_id,application_id,decided_by,decided_at,outcome,rejection_reason)
                 VALUES (?,?,?,?,?,?)
                 """, id, application.applicationId(), manager, Timestamp.from(clock.instant()), action, reason);
+        if(assigned!=null)hrDirectSource.saveDecision(assigned,id,manager);
         if ("APPROVE".equals(action)) {
             jdbc.update("INSERT INTO marketing_derivative_root_grant(grant_id,decision_id) VALUES (?,?)",
                     UUID.randomUUID().toString(), id);
@@ -223,11 +231,13 @@ public class RootDerivativeGrantService {
                 .stream().findFirst().orElseThrow(RootDerivativeGrantService::denied);
         var application = application(applicationId);
         var parent = boundParent(application);
-        if ((parent == null ? lockRoot(application.sourceImageUuid()) : lockPublishedSource(parent)).manager() != manager)
-            throw denied();
+        var original=parent == null ? lockRoot(application.sourceImageUuid()) : lockPublishedSource(parent);
+        hrManager(application.sourceImageUuid(),parent,original.manager(),manager,"PUT","grants/"+grant+"/revocation");
         AuthzRequestScope.requireOperation(WRITE);
         var existing = revocation(grant);
         if (existing != null) return existing;
+        // 根作品原管理人可立即撤回；持根出版锁与同案 ACTIVATE 串行，不得重开旧许可。
+        if(parent!=null)hrFence(application.sourceImageUuid(),parent,original.manager());
         jdbc.update("INSERT INTO marketing_derivative_root_revocation(revocation_id,grant_id,revoked_by,revoked_at) VALUES (?,?,?,?)",
                 UUID.randomUUID().toString(), grant, manager, Timestamp.from(clock.instant()));
         return revocation(grant);
@@ -257,20 +267,23 @@ public class RootDerivativeGrantService {
             if (reader != application.requesterUserId()) throw unavailable;
             source = null; // A former applicant may read the immutable decision, not use its grant.
         }
-        if (reader != application.requesterUserId() && source.manager() != reader) throw denied();
+        if(reader!=application.requesterUserId())
+            hrManager(application.sourceImageUuid(),parent,source.manager(),reader,"GET",application.applicationId());
         AuthzRequestScope.requireOperation(WRITE);
         var outcome = decided(application);
         var grant = outcome == null ? null : outcome.grant();
         var withdrawn = grant == null ? null : revocation(grant.grantId());
         boolean effective = source != null && grant != null && withdrawn == null
-                && Long.toString(source.manager()).equals(grant.approvedByUserId()) && (parent == null || parentActive(parent));
+                && issuer(application,source.manager(),parent,grant.decisionId(),Long.parseLong(grant.approvedByUserId())) && (parent == null || parentActive(parent));
         return new View(application, outcome, withdrawn, effective);
     }
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public List<Application> pending(UUID source) {
         long manager = actor();
-        if (lockSource(source).manager() != manager) throw denied();
+        var parent=publishedParent(source,null);
+        var original=parent==null?lockRoot(source):lockPublishedSource(parent);
+        hrManager(source,parent,original.manager(),manager,"GET","sources/"+source+"/pending");
         return jdbc.query("SELECT " + COLUMNS + " " + """
                 FROM marketing_derivative_application a WHERE a.source_uuid=? AND NOT EXISTS
                   (SELECT 1 FROM marketing_derivative_decision d WHERE d.application_id=a.application_id)
@@ -369,7 +382,7 @@ public class RootDerivativeGrantService {
         if (!requestedUse.equals(parent.use()) || direct.version() != source.version()
                 || !direct.hash().equals(source.contentHash()) || direct.version() != application.sourceRevision()
                 || !direct.hash().equals(application.sourceHash())) throw denied();
-        requireGrant(grant, application, direct.manager(), requestedUse, true);
+        requireGrant(grant, application, direct.manager(), parent, requestedUse, true);
     }
 
     private Application grantApplication(UUID grant, UUID source, long creator) {
@@ -393,7 +406,7 @@ public class RootDerivativeGrantService {
         var root = readRoot(source.imageUuid(), active);
         var application = grantApplication(grant, source.imageUuid(), creator);
         if (binding(application) != null) throw denied();
-        requireGrant(grant, application, root.manager(), requestedUse, active);
+        requireGrant(grant, application, root.manager(), null, requestedUse, active);
         if (source.version() == root.version() && root.hash().equals(source.contentHash())) return;
         if (!historical || !Boolean.TRUE.equals(jdbc.query("""
                 SELECT 1 FROM marketing_draft_image_publication_history
@@ -402,16 +415,33 @@ public class RootDerivativeGrantService {
                 source.imageUuid().toString(), source.version(), source.contentHash(), root.manager()))) throw conflict();
     }
 
-    private void requireGrant(UUID grant, Application application, long manager, String requestedUse, boolean active) {
-        var use = jdbc.query("""
-                SELECT a.requested_use FROM marketing_derivative_root_grant g
+    private void hrFence(UUID source,Parent parent,long original){
+        if(hrDirectSource!=null)hrDirectSource.fenceNewWrite(source,parent==null?null:parent.publication(),
+                parent==null?null:parent.hash(),original);
+    }
+    private MarketingHrDirectSourceManagement.Entry hrManager(UUID source,Parent parent,long original,long actor,String method,String suffix){
+        var assigned=hrDirectSource==null?null:hrDirectSource.management(source,parent==null?null:parent.publication(),
+                parent==null?null:parent.hash(),original,actor,method,suffix);
+        if(assigned==null){if(original!=actor)throw denied();return null;}
+        hrDirectSource.requireManager(assigned,actor,method,suffix);return assigned;
+    }
+
+    private boolean issuer(Application application,long original,Parent parent,String decision,long issuedBy){
+        return original==issuedBy || (hrDirectSource!=null
+                && hrDirectSource.issued(application.sourceImageUuid(),parent==null?null:parent.publication(),
+                parent==null?null:parent.hash(),original,decision,issuedBy));
+    }
+    private record GrantEvidence(String decision,long issuer,String use) { }
+    private void requireGrant(UUID grant, Application application, long manager,Parent parent,String requestedUse, boolean active) {
+        var evidence = jdbc.query("""
+                SELECT d.decision_id,d.decided_by,a.requested_use FROM marketing_derivative_root_grant g
                 JOIN marketing_derivative_decision d ON d.decision_id=g.decision_id AND d.outcome='APPROVE'
                 JOIN marketing_derivative_application a ON a.application_id=d.application_id
-                WHERE g.grant_id=? AND a.application_id=? AND d.decided_by=?
+                WHERE g.grant_id=? AND a.application_id=?
                 """ + (active ? " AND NOT EXISTS (SELECT 1 FROM marketing_derivative_root_revocation r WHERE r.grant_id=g.grant_id)" : ""),
-                (rs, row) -> rs.getString(1), grant.toString(), application.applicationId(), manager)
+                (rs, row) -> new GrantEvidence(rs.getString(1),rs.getLong(2),rs.getString(3)), grant.toString(), application.applicationId())
                 .stream().findFirst().orElseThrow(RootDerivativeGrantService::denied);
-        if (!requestedUse.equals(use)) throw denied();
+        if (!requestedUse.equals(evidence.use())||!issuer(application,manager,parent,evidence.decision(),evidence.issuer())) throw denied();
     }
 
     private Binding binding(Application application) {
@@ -475,6 +505,17 @@ public class RootDerivativeGrantService {
         }
     }
 
+    void requireHistoricalPublicationForDistinctWorkGrant(UUID work,UUID publication,String hash,long author,long company) {
+        requireTransaction();
+        var visible=AuthzRequestScope.requireCurrent().context();
+        if(!Long.valueOf(company).equals(visible.companyId()))throw denied();
+        var parent=publishedParent(work,publication);
+        if(parent==null||parent.manager()!=author||!parent.hash().equals(hash))throw denied();
+        lockPublishedSource(parent);
+        // 只复核首次出版和祖先历史出处；祖先站内授权撤回并不等于独立发布许可被撤回。
+        verifyLineage(lineage(parent),false);
+    }
+
     private void requireParentForNewChild(Parent parent) {
         var path = lineage(parent);
         if (path.edges().size() >= MAX_DERIVATION_DEPTH) throw denied();
@@ -496,7 +537,7 @@ public class RootDerivativeGrantService {
             if (binding == null || !binding.publication().equals(earlier.publication())
                     || !binding.grant().equals(earlier.grant()) || application.sourceRevision() != edge.parentImage().version()
                     || !application.sourceHash().equals(earlier.hash()) || !edge.use().equals(earlier.use())) throw denied();
-            requireGrant(edge.grant(), application, earlier.manager(), edge.use(), active);
+            requireGrant(edge.grant(), application, earlier.manager(), earlier, edge.use(), active);
         }
     }
 

@@ -18,6 +18,10 @@ import java.util.List;
 @DubboService(serialization = "fastjson2ctor", preferSerialization = "fastjson2ctor")
 public class ListingViewingAppointmentRpcServiceImpl implements ListingViewingAppointmentRpcService {
     private final CustomerRpcIdentity identity;
+    private com.bkanent.customer.service.CustomerHrCaseBusinessFence caseFence;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindHrCaseFence(com.bkanent.customer.service.CustomerHrCaseBusinessFence fence) { this.caseFence=fence; }
+
     private final JdbcTemplate jdbc;
 
     public ListingViewingAppointmentRpcServiceImpl(CustomerRpcIdentity identity, JdbcTemplate jdbc) {
@@ -49,6 +53,10 @@ public class ListingViewingAppointmentRpcServiceImpl implements ListingViewingAp
             throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
         }
         if (buyers.size() != 1 || buyers.get(0) <= 0) throw new RagException(RagErrorCode.FORBIDDEN);
+        if (caseFence!=null) {
+            try { caseFence.profile(buyers.get(0),caller.actorUserId(),caller.brokerId()); caseFence.inquiry(request.inquiryId(),caller.actorUserId(),caller.brokerId()); }
+            catch (com.bkanent.common.authz.AuthzException pending) { throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE); }
+        }
         if (Instant.now().getEpochSecond() >= envelope.expiresAtEpochSecond()) {
             throw new RagException(RagErrorCode.AUTHENTICATION_EXPIRED);
         }
@@ -80,6 +88,8 @@ public class ListingViewingAppointmentRpcServiceImpl implements ListingViewingAp
             throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
         }
         if (!Integer.valueOf(1).equals(matches)) throw new RagException(RagErrorCode.FORBIDDEN);
+        if (caseFence!=null) try { caseFence.inquiry(request.inquiryId(),caller.actorUserId(),caller.brokerId()); }
+            catch (com.bkanent.common.authz.AuthzException pending) { throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE); }
         if (Instant.now().getEpochSecond()>=envelope.expiresAtEpochSecond()) throw new RagException(RagErrorCode.AUTHENTICATION_EXPIRED);
         return new Eligibility(ListingViewingAppointmentEligibilityRequest.VERSION,request.requestId(),hash,envelope.expiresAtEpochSecond());
     }

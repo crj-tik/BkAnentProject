@@ -280,6 +280,102 @@ class MarketingDraftWorkflowTest {
         }
     }
 
+    @Test
+    void signedOriginalStoreReviewOriginsAreAtomicAndCannotBeManufacturedByReplayOrStoreDrift() throws Exception {
+        clock.now=Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+        new ResourceDatabasePopulator(migration("20261026_a2a_task_authorization.sql")).execute(jdbc.getDataSource());
+        for(var name:List.of("marketing-hr-workflow-save-origin.sql","marketing-hr-workflow-review-origin.sql")){
+            var path=Path.of("../scripts/verification/fixtures").resolve(name);
+            if(!Files.isRegularFile(path))path=Path.of("scripts/verification/fixtures").resolve(name);
+            var ddl=Files.readString(path);
+            if(System.getenv("BK_SAVE_LINEAGE_MYSQL_PORT")==null)
+                ddl=ddl.replace("KEY ix_hr_workflow_save_actor(author_user_id,task_id),","")
+                        .replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin","");
+            jdbc.execute(ddl);
+        }
+        var env=new org.springframework.mock.env.MockEnvironment().withProperty("server.address","127.0.0.1")
+                .withProperty("handoff.hr-rehearsal.company-id","11");
+        service.bindHrStoreSave(new MarketingHrWorkflowSaveOrigin(jdbc,env));
+        service.bindHrStoreReview(new MarketingHrWorkflowReviewOrigin(jdbc,env));
+        var signed=new NativeSignedMarketingDispatch();
+        String archive="SELECT step_kind,content_id,revision_no,content_hash,original_actor,company_id,original_store,"
+                +"original_broker,original_deadline,approval_id,decision_approval_id FROM marketing_hr_workflow_review_origin "
+                +"WHERE review_task_id=? ORDER BY step_kind";
+        java.util.function.BiFunction<String,String,JsonNode> savePlain=(actor,run)->{
+            try {
+                var save=saveRequest(null).put("workflowId",run);
+                var wait=signedStoreReviewStep(signed,save,actor,WRITE,881);
+                return signedStoreReviewStep(signed,source(save,wait,available("21","v1","100","2BR")).put("workflowId",run),
+                        actor,WRITE,881).at("/payload/ref");
+            } catch(Exception e) {throw new IllegalStateException(e);}
+        };
+        String run="hr-store-exact-original-review";
+        var ref=savePlain.apply("51",run);
+        var submission=submit(ref).put("workflowId",run);
+        String task=submission.path("messageId").textValue();
+        var waiting=signedStoreReviewStep(signed,submission,"51",WRITE,881);
+        assertThat(waiting.path("status").asText()).isEqualTo("WAITING_HUMAN");
+        var first=jdbc.queryForList(archive,task);
+        assertThat(first).hasSize(1);
+        var capture=jdbc.queryForObject("""
+             SELECT CONCAT(step_kind,':',original_actor,':',company_id,':',original_store,':',original_broker,':',revision_no)
+               FROM marketing_hr_workflow_review_origin WHERE review_task_id=? AND step_kind='OPEN'
+             """,String.class,task);
+        assertThat(capture).isEqualTo("OPEN:51:11:881:451:1");
+        assertThat(jdbc.queryForObject("SELECT original_deadline FROM marketing_hr_workflow_review_origin WHERE review_task_id=?",
+                java.sql.Timestamp.class,task).toInstant()).isEqualTo(Instant.parse(waiting.at("/payload/expiresAt").asText()));
+        assertThat(signedStoreReviewStep(signed,submission,"51",WRITE,882)).isEqualTo(waiting);
+        assertThat(jdbc.queryForList(archive,task)).isEqualTo(first);
+        var decision=human(submission,waiting,"APPROVE",json.createObjectNode()).put("workflowId",run);
+        assertThatThrownBy(()->signedStoreReviewStep(signed,decision,"52",REVIEW,881)).isInstanceOf(com.bkanent.common.rag.RagException.class);
+        assertThat(jdbc.queryForList(archive,task)).isEqualTo(first);
+        var recheck=signedStoreReviewStep(signed,decision,"51",REVIEW,881);
+        assertThat(recheck.path("status").asText()).isEqualTo("WAITING_DOMAIN");
+        var pre=jdbc.queryForList(archive,task);
+        assertThat(pre).hasSize(2);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_workflow_draft_approval WHERE task_id=?",Long.class,task)).isZero();
+        var last=source(submission,recheck,available("21","v1","100","2BR")).put("workflowId",run);
+        jdbc.execute("ALTER TABLE marketing_hr_workflow_review_origin ADD CONSTRAINT hr_review_isolated_fail CHECK (step_kind<>'APPROVED')");
+        try {
+            assertThatThrownBy(()->signedStoreReviewStep(signed,last,"51",REVIEW,881)).isInstanceOf(com.bkanent.common.rag.RagException.class);
+            assertThat(jdbc.queryForList(archive,task)).isEqualTo(pre);
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_workflow_draft_receipt WHERE task_id=? AND request_message_id=?",
+                    Long.class,task,last.path("messageId").asText())).isZero();
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_workflow_draft_approval WHERE task_id=?",Long.class,task)).isZero();
+        } finally {
+            var drop=System.getenv("BK_SAVE_LINEAGE_MYSQL_PORT")==null?"DROP CONSTRAINT ":"DROP CHECK ";
+            jdbc.execute("ALTER TABLE marketing_hr_workflow_review_origin "+drop+"hr_review_isolated_fail");
+        }
+        var approval=signedStoreReviewStep(signed,last,"51",REVIEW,881);
+        assertThat(approval.path("status").asText()).isEqualTo("SUCCEEDED");
+        assertThat(approval.at("/payload/draft/ref")).isEqualTo(ref);
+        assertThat(jdbc.queryForObject("""
+            SELECT e.approval_id FROM marketing_hr_workflow_review_origin e JOIN marketing_workflow_draft_approval a
+             ON a.approval_id=e.approval_id AND a.content_id=e.content_id AND a.revision_no=e.revision_no
+             AND a.owner_user_id=e.original_actor AND a.task_id=e.review_task_id WHERE e.review_task_id=? AND e.step_kind='APPROVED'
+            """,String.class,task)).isEqualTo(approval.at("/payload/approvalId").asText());
+        var completed=jdbc.queryForList(archive,task);
+        assertThat(completed).hasSize(3);
+        assertThat(signedStoreReviewStep(signed,last,"51",REVIEW,881)).isEqualTo(approval);
+        assertThat(jdbc.queryForList(archive,task)).isEqualTo(completed);
+
+        String second="hr-store-other-site-review";
+        var negative=submit(savePlain.apply("53",second)).put("workflowId",second);
+        var moved=signedStoreReviewStep(signed,negative,"53",WRITE,882);
+        assertThat(moved.path("status").asText()).isEqualTo("WAITING_HUMAN");
+        assertThat(signedStoreReviewStep(signed,negative,"53",WRITE,881)).isEqualTo(moved);
+        assertThat(jdbc.queryForList(archive,negative.path("messageId").asText())).isEmpty();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_attempt",Long.class)).isZero();
+        System.out.println("HR_SIGNED_STORE_PLAIN_REVIEW_APPROVAL_ORIGIN_ATOMIC_ROLLBACK_AND_NO_SCOPE_BACKFILL_OK");
+    }
+
+    private JsonNode signedStoreReviewStep(NativeSignedMarketingDispatch signer,JsonNode command,String actor,
+                                            String operation,long store) throws Exception {
+        return signer.routed(command,false,actor,operation,"hr-store-exact-session-"+actor,
+                Map.of(AuthzContract.COMPANY_IDENTITY,11L,AuthzContract.ORG_STORE_IDENTITY,store,"BROKER",400L+Long.parseLong(actor)),
+                actual->tx.execute(st->handler.handle(context(actual))));
+    }
+
     private void preparePendingImageReview(Path dir) throws Exception {
         var signed=new NativeSignedMarketingDispatch();
         var root=saveRequest(null);

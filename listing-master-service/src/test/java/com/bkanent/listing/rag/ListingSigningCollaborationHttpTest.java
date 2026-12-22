@@ -78,6 +78,7 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
     private final ListingSigningIdentityClient identity = mock(ListingSigningIdentityClient.class);
     private final ListingSigningBrokerPairClient pair = mock(ListingSigningBrokerPairClient.class);
     private MockMvc http;
+    private ListingSigningCurrentVersionService versionsForAdoptedBuyer;
     private ListingSigningCollaborationService collaborationForDayStore;
     private ListingSigningCollaborationCorrectionService correctionsForDayStore;
 
@@ -151,6 +152,150 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
         assertEquals(1, value("SELECT COUNT(*) FROM listing_signing_buyer_confirmation WHERE buyer_user_id=456"));
         assertEquals(1, value("SELECT COUNT(*) FROM listing_signing_seller_confirmation WHERE seller_user_id=123"));
         return result;
+    }
+
+    @Test
+    void hrScopeCapturesBothActualConfirmationsWithIndependentOriginalStores() throws Exception {
+        var origin=com.bkanent.listing.service.ListingHrCollaborationOriginFixture.attach(jdbc,collaborationForDayStore);
+        String buyer=confirmationPath(),seller=buyer.replace("buyer-confirmation","seller-confirmation");
+        String id=buyer.substring(PATH.length()+1,buyer.lastIndexOf('/'));
+        var buyerBody=json.writeValueAsBytes(Map.of("buyerProfileId",902,"expectedCollaborationVersion",1,"requestId","hr-buyer-signed"));
+        var sellerBody=json.writeValueAsBytes(Map.of("expectedCollaborationVersion",1,"requestId","hr-seller-signed"));
+        var buyerIds=Map.of("BROKER",42L,"COMPANY",101L,"STORE",9L,"ORG_STORE",882L);
+        var sellerIds=Map.of("BROKER",41L,"COMPANY",101L,"STORE",8L,"ORG_STORE",881L);
+        assertEquals(0,value("SELECT COUNT(*) FROM listing_hr_collaboration_side"));
+        http.perform(signedAs(buyerBody,CONFIRM,buyerIds,buyer,false,"456",HttpMethod.POST)).andExpect(status().isOk());
+        assertNull(origin.observe(id,456,882)); // 单方确认不代表对方的答复或原店。
+        assertEquals(1,value("SELECT COUNT(*) FROM listing_hr_collaboration_side"));
+        http.perform(signedAs(sellerBody,CONFIRM_SELLER,sellerIds,seller,false,"123",HttpMethod.POST)).andExpect(status().isOk());
+        var buyerCut=origin.observe(id,456,882);var sellerCut=origin.observe(id,123,881);
+        assertNotNull(buyerCut);assertNotNull(sellerCut);assertNotEquals(sellerCut,buyerCut);
+        assertNull(origin.observe(id,456,881));assertNull(origin.observe(id,123,882));assertNull(origin.observe(id,457,882));
+        var changedStore=Map.of("BROKER",42L,"COMPANY",101L,"STORE",10L,"ORG_STORE",883L);
+        http.perform(signedAs(buyerBody,CONFIRM,changedStore,buyer,false,"456",HttpMethod.POST)).andExpect(status().isOk());
+        assertEquals(buyerCut,origin.observe(id,456,882));assertEquals(sellerCut,origin.observe(id,123,881));
+        assertNull(origin.observe(id,456,883));
+        assertEquals(List.of(881L,882L),jdbc.queryForList("SELECT original_store FROM listing_hr_collaboration_side ORDER BY original_store",Long.class));
+        assertEquals(456,value("SELECT buyer_user_id FROM listing_signing_buyer_confirmation"));
+        assertEquals(123,value("SELECT seller_user_id FROM listing_signing_seller_confirmation"));
+        assertWriteCounts(0);
+        assertNull(origin.expired(id,456,882));
+        System.out.println("HR_LISTING_BOTH_REAL_SIGNED_CONFIRMED_STORES_INDEPENDENT_NO_PRIMARY_OR_OTHER_PARTY_CHANGE_OK");
+    }
+
+    @Test
+    void effectiveHrBuyerConfirmsOnlyAsHimselfThroughOriginalRouteWithoutExtendingOldDeadline() throws Exception {
+        var fixture=com.bkanent.listing.service.ListingHrCollaborationOriginFixture.attach(jdbc,collaborationForDayStore);
+        String buyer=confirmationPath(),seller=buyer.replace("buyer-confirmation","seller-confirmation");
+        String id=buyer.substring(PATH.length()+1,buyer.lastIndexOf('/'));
+        var buyerBody=json.writeValueAsBytes(Map.of("buyerProfileId",902,"expectedCollaborationVersion",1,"requestId","hr-buy-old"));
+        var sellerBody=json.writeValueAsBytes(Map.of("expectedCollaborationVersion",1,"requestId","hr-sell-old"));
+        var oldBuyer=Map.of("BROKER",42L,"COMPANY",101L,"STORE",9L,"ORG_STORE",882L);
+        var oldSeller=Map.of("BROKER",41L,"COMPANY",101L,"STORE",8L,"ORG_STORE",881L);
+        http.perform(signedAs(buyerBody,CONFIRM,oldBuyer,buyer,false,"456",HttpMethod.POST)).andExpect(status().isOk());
+        http.perform(signedAs(sellerBody,CONFIRM_SELLER,oldSeller,seller,false,"123",HttpMethod.POST)).andExpect(status().isOk());
+        var sellerHistory=jdbc.queryForList("SELECT * FROM listing_signing_seller_confirmation");
+        var buyerHistory=jdbc.queryForList("SELECT * FROM listing_signing_buyer_confirmation");
+        var control=fixture.prepareBuyer(collaborationForDayStore,id,versionsForAdoptedBuyer,correctionsForDayStore);
+        doAnswer(call->{
+            assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
+            var p=call.<SigningBrokerPair.Request>getArgument(0);
+            assertFalse(p.sellerSide());assertEquals(123,p.otherUserId());
+            assertEquals(457,AuthzRequestScope.actorId());
+            return new SigningBrokerPair.Receipt(101L,41L,43L,Instant.now().getEpochSecond()+20,"fixture","fixture-pair-valid");
+        }).when(pair).check(any());
+        doAnswer(call->{
+            assertEquals(457,AuthzRequestScope.actorId());assertEquals(902L,call.<Long>getArgument(5));return buyerProof(17,20);
+        }).when(identity).verifyBuyer(anyString(),anyLong(),anyLong(),any(),anyLong(),anyLong());
+        var next=Map.of("BROKER",43L,"COMPANY",101L,"STORE",9L,"ORG_STORE",882L);
+        var nextBody=json.writeValueAsBytes(Map.of("buyerProfileId",902,"expectedCollaborationVersion",1,"requestId","actual-new-buyer"));
+        http.perform(signedAs(nextBody,CONFIRM,next,buyer,false,"457",HttpMethod.POST)).andExpect(status().isConflict());
+        control.complete().set(true);
+        http.perform(signedAs(buyerBody,CONFIRM,oldBuyer,buyer,false,"456",HttpMethod.POST)).andExpect(status().isForbidden());
+        http.perform(signedAs(nextBody,CONFIRM,Map.of("BROKER",43L,"COMPANY",101L,"ORG_STORE",883L),buyer,false,"457",HttpMethod.POST))
+            .andExpect(status().isForbidden());
+        var done=accepted(http.perform(signedAs(nextBody,CONFIRM,next,buyer,false,"457",HttpMethod.POST)).andExpect(status().isOk()).andReturn());
+        assertEquals("BUYER_CONFIRMED",done.path("status").asText());
+        assertEquals(done,accepted(http.perform(signedAs(nextBody,CONFIRM,next,buyer,false,"457",HttpMethod.POST)).andExpect(status().isOk()).andReturn()));
+        assertEquals(457,value("SELECT actual_actor FROM listing_hr_collaboration_buyer_decision"));
+        assertEquals(1,value("SELECT COUNT(*) FROM listing_hr_collaboration_buyer_decision"));
+        assertEquals(control.deadline(),value("SELECT expires_ms FROM listing_signing_collaboration"));
+        assertEquals(control.deadline(),value("SELECT deadline_ms FROM listing_hr_collaboration_buyer_handler"));
+        var currentStore=new java.util.concurrent.atomic.AtomicBoolean(false);
+        doAnswer(inv->{
+            assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
+            assertEquals(123,AuthzRequestScope.actorId());
+            var request=inv.<SigningRegistrationQualification.Request>getArgument(0);
+            assertEquals(457,request.buyerUserId());assertEquals(882,request.hrBuyerScope().originalStore());
+            assertEquals(17,request.buyer().identityRevision());assertEquals(4,request.seller().identityRevision());
+            assertEquals(1,value("SELECT COUNT(*) FROM listing_hr_collaboration_buyer_decision"));
+            if(!currentStore.get())throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+            var g=qualificationGrant();var r=g.receipt();
+            return new SigningRegistrationQualification.Grant(g.proof(),
+                    new SigningBrokerPair.Receipt(101,41,43,r.expiresAtEpochSecond(),r.keyId(),r.signature()));
+        }).when(pair).checkRegistration(any());
+        doAnswer(inv->{
+            assertEquals(457,inv.<SigningRegistrationQualification.Request>getArgument(0).buyerUserId());
+            assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
+            return Instant.now().getEpochSecond()+15;
+        }).when(identity).verifyRegistrationQualification(any(),any());
+        var path=buyer.replace("buyer-confirmation","registration");
+        http.perform(register(path,123,41,101,"hr-final-registration",true,"310.60",REGISTER)).andExpect(status().isForbidden());
+        assertWriteCounts(0);
+        currentStore.set(true);
+        var formal=accepted(http.perform(register(path,123,41,101,"hr-final-registration",true,"310.60",REGISTER)).andExpect(status().isOk()).andReturn());
+        assertEquals(formal,accepted(http.perform(register(path,123,41,101,"hr-final-registration",true,"310.60",REGISTER)).andExpect(status().isOk()).andReturn()));
+        assertEquals(457,value("SELECT actual_buyer FROM listing_hr_collaboration_registration_buyer"));
+        assertEquals(123,value("SELECT actor_user_id FROM listing_signing_registration"));
+        assertEquals(1,value("SELECT COUNT(*) FROM listing_hr_collaboration_registration_buyer"));
+        var one="/listings/11/signing/registrations/"+formal.path("signingId").asText();
+        http.perform(read(one,457,43,101,List.of(ListingSigningCurrentVersionService.REVIEW_READ),true)).andExpect(status().isForbidden());
+        http.perform(read(one,458,44,101,List.of(ListingSigningCurrentVersionService.REVIEW_READ),false)).andExpect(status().isOk());
+        control.clock().set(Instant.ofEpochMilli(control.deadline()));
+        http.perform(signedAs(nextBody,CONFIRM,next,buyer,false,"457",HttpMethod.POST)).andExpect(status().isUnauthorized());
+        assertEquals(sellerHistory,jdbc.queryForList("SELECT * FROM listing_signing_seller_confirmation"));
+        assertEquals(buyerHistory,jdbc.queryForList("SELECT * FROM listing_signing_buyer_confirmation"));
+        assertWriteCounts(1);
+        System.out.println("HR_LISTING_ACTUAL_BUYER_SUCCESSOR_SIGNED_REGISTRATION_AND_REVIEWER_SEPARATION_ORIGINAL_TWO_RECEIPTS_UNCHANGED_OK");
+    }
+
+    @Test
+    void nativeVacantHrScopeFencesExactBothPartyInvitationWithoutCreatingPrimary() throws Exception {
+        var c=com.bkanent.listing.service.ListingHrVacancyFixture.prepare(jdbc,collaborationForDayStore);
+        var shop=new java.util.concurrent.atomic.AtomicLong(881);
+        doAnswer(call->{
+            var request=call.<SigningBrokerPair.Request>getArgument(0);
+            assertTrue(request.storeForInvite());assertTrue(request.sellerSide());assertEquals(456,request.otherUserId());
+            return new SigningBrokerPair.Receipt(101,41,42,Instant.now().getEpochSecond()+10,"fixture","auth-fixture-pair-store",shop.get());
+        }).when(pair).check(any());
+        var seller=Map.of("BROKER",41L,"COMPANY",101L,"STORE",8L,"ORG_STORE",887L);
+        var bytes=body("same-case-invitation",456,5);
+        http.perform(signedAs(bytes,INVITE,seller,PATH,false,"123",HttpMethod.POST)).andExpect(status().isConflict());
+        assertEquals(0,value("SELECT COUNT(*) FROM listing_signing_collaboration"));
+        assertEquals(0,value("SELECT COUNT(*) FROM listing_hr_scope_admission"));
+        shop.set(882);
+        var written=accepted(http.perform(signedAs(bytes,INVITE,seller,PATH,false,"123",HttpMethod.POST)).andExpect(status().isOk()).andReturn());
+        assertEquals(written,accepted(http.perform(signedAs(bytes,INVITE,seller,PATH,false,"123",HttpMethod.POST)).andExpect(status().isOk()).andReturn()));
+        assertEquals(2,value("SELECT COUNT(*) FROM listing_hr_scope_admission"));
+        assertEquals(882,value("SELECT original_store FROM listing_hr_scope_admission WHERE kind='COLLAB_BUYER'"));
+        assertEquals(887,value("SELECT original_store FROM listing_hr_scope_admission WHERE kind='COLLAB_SELLER'"));
+        assertEquals(c.inquire().nonce(),c.rpc().source(c.inquire()).nonce());
+        var applied=c.rpc().apply(c.effect());
+        var order=c.effect();
+        applied.verify(com.bkanent.common.authz.HrHandoffCompletionEvidence.Domain.LISTING,
+                com.bkanent.common.authz.HrHandoffCompletionEvidence.Effect.EFFECTIVE,order.target(),order.approved(),order.source(),order.nonce(),
+                c.listing(),c.clock().instant());
+        assertEquals(applied.receiptId(),c.rpc().apply(order).receiptId());
+        assertEquals(1,value("SELECT COUNT(*) FROM listing_hr_vacant_receipt WHERE effect_digest IS NOT NULL"));
+        assertWriteCounts(0);
+        c.release().set(true);shop.set(881);
+        var enabled=body("after-central-release",456,5);
+        http.perform(signedAs(enabled,INVITE,seller,PATH,false,"123",HttpMethod.POST)).andExpect(status().isOk());
+        assertEquals(0,value("SELECT COUNT(*) FROM listing_hr_scope_reservation"));
+        assertThrows(AuthzException.class,()->c.rpc().source(c.inquire()));
+        assertEquals(applied.receiptId(),c.rpc().apply(order).receiptId());
+        assertWriteCounts(0);
+        System.out.println("HR_LISTING_SIX_NATIVE_FAMILIES_VACANCY_REAL_SIGNED_INVITE_SCOPED_PREPARE_AND_EFFECT_NO_PRIMARY_OK");
     }
 
     @Test
@@ -1320,6 +1465,7 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
         returnScope.setGrants(List.of(new ListingSigningReturnScopeProperties.ScopeGrant(123,11,123L,null),
                 new ListingSigningReturnScopeProperties.ScopeGrant(456,11,123L,null)));
         var versions = new ListingSigningCurrentVersionService(jdbc, tx.getTransactionManager(), reviewScope, new com.bkanent.listing.config.ListingSigningReturnScopeProperties());
+        versionsForAdoptedBuyer=versions;
         var cancellation = new ListingSigningCancellationService(jdbc, tx.getTransactionManager(),
                 cancelScope, versions);
         var oldRegistration = new ListingSigningRegistrationService(jdbc, tx.getTransactionManager(),

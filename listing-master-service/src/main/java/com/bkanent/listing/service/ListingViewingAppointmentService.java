@@ -36,6 +36,10 @@ public class ListingViewingAppointmentService {
     @org.springframework.beans.factory.annotation.Autowired(required=false)
     public void setDayStore(ListingViewingAppointmentDayStoreProvenance origin) { this.dayStore=origin; }
 
+    private ListingHrScopeAdmission hrIntake;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindHrScopeAdmission(ListingHrScopeAdmission actual){hrIntake=actual;}
+
     public Receipt schedule(long listingId, Input in) {
         long actor = authorize();
         if (listingId <= 0 || in == null || in.inquiryId() == null || in.inquiryId() <= 0
@@ -68,6 +72,8 @@ public class ListingViewingAppointmentService {
             prepared=null;
         }
         return Objects.requireNonNull(transaction.execute(tx -> {
+            var scope=hrIntake==null?null:hrIntake.original(actor);
+            if(scope!=null)hrIntake.locks(actor);
             var rows = jdbc.query("""
                     SELECT version,status,deleted FROM listing_info WHERE id=? FOR UPDATE
                     """, (r, n) -> new ListingRow(r.getObject(1, Long.class), r.getString(2), r.getInt(3)), listingId);
@@ -95,6 +101,7 @@ public class ListingViewingAppointmentService {
             if (!"ON_SALE".equals(listing.status()) || !Objects.equals(listing.version(), in.expectedListingVersion())
                     || approved(listingId)) throw conflict();
             if (origin!=null && prepared==null) throw conflict();
+            if(scope!=null)hrIntake.allowCreation(scope);
             var id = UUID.randomUUID().toString();
             try {
                 jdbc.update("""
@@ -107,6 +114,7 @@ public class ListingViewingAppointmentService {
                 throw conflict();
             }
             if (prepared!=null) origin.recordInAppointment(prepared,target,id,actor,broker);
+            if(scope!=null)hrIntake.record(scope,ListingHrScopeAdmission.Kind.FORMAL,id);
             return new Receipt(id,listingId,in.inquiryId(),in.plannedAt(),Instant.ofEpochMilli(now),"SCHEDULED");
         }));
     }

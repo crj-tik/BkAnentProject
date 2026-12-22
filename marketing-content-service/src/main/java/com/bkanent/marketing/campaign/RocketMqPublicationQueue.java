@@ -143,6 +143,51 @@ final class RocketMqPublicationQueue implements VerifiedPublicationPort.Queue {
         return send(request, "CASE_GROUP_PUBLICATION_REQUESTED", attempt.attemptId(), deadline);
     }
 
+    VerifiedPublicationPort.DeliveryStatus enqueueInternalCase(DepartmentPublicationDeliveryLedger.Attempt attempt,
+            MarketingHrInternalCaseMq.Admission target,Instant deadline){
+        var f=attempt.facts();var c=target.consent();var s=target.subject();var d=target.decision();
+        if(!LEDGER_PLATFORM.equals(f.platform())||attempt.status()!=DepartmentPublicationDeliveryLedger.Status.CLAIMED
+                ||f.actorUserId()!=c.operator()||f.departmentId()!=c.department()||f.accountId()!=c.department()||f.bindingVersion()!=1
+                ||!f.planId().equals(d.id())||!f.contentId().equals(c.draft())||f.contentRevision()!=c.revision()
+                ||!f.contentHash().equals(s.frozenHash())||f.uses().size()!=1||!f.uses().get(0).rightId().equals(d.image()))
+            return VerifiedPublicationPort.DeliveryStatus.FAILED;
+        // 专用站内事件；不把部门路由映射为外部账号，不传正文、原图、私人会话、地址和过户隐私。
+        var message=json.createObjectNode().put("schemaVersion",1).put("type","INTERNAL_CASE_MQ_REQUESTED")
+            .put("companyId",Long.toString(c.company())).put("departmentId",Long.toString(c.department()))
+            .put("messageKey",attempt.attemptId()).put("receiptId",attempt.receiptId()).put("approvalId",d.id())
+            .put("snapshotHash",f.snapshotHash());
+        message.putObject("caseRef").put("draftId",c.draft()).put("revision",c.revision())
+            .put("frozenHash",c.frozen()).put("packetId",c.packet()).put("previewSha256",c.preview());
+        message.putObject("image").put("assetId",s.imageUuid()).put("version",s.imageVersion()).put("contentHash",s.imageHash());
+        return send(message,"INTERNAL_CASE_MQ_REQUESTED",attempt.attemptId(),deadline);
+    }
+
+    VerifiedPublicationPort.DeliveryStatus enqueueInternalGroup(DepartmentPublicationDeliveryLedger.Attempt attempt,
+            MarketingHrInternalCaseMq.GroupAdmission target,Instant deadline){
+        var f=attempt.facts();var c=target.consent();var g=target.group();var d=target.decision();
+        if(!LEDGER_PLATFORM.equals(f.platform())||attempt.status()!=DepartmentPublicationDeliveryLedger.Status.CLAIMED
+                ||f.actorUserId()!=c.operator()||f.departmentId()!=c.department()||f.accountId()!=c.department()||f.bindingVersion()!=1
+                ||!f.planId().equals(d.id())||!f.contentId().equals(c.draft())||f.contentRevision()!=c.revision()
+                ||!f.contentHash().equals(c.frozen())||g.images().size()!=2||f.uses().size()!=2)
+            return VerifiedPublicationPort.DeliveryStatus.FAILED;
+        var msg=json.createObjectNode().put("schemaVersion",1).put("type","INTERNAL_CASE_GROUP_MQ_REQUESTED")
+            .put("companyId",Long.toString(c.company())).put("departmentId",Long.toString(c.department()))
+            .put("messageKey",attempt.attemptId()).put("receiptId",attempt.receiptId()).put("approvalId",d.id())
+            .put("snapshotHash",f.snapshotHash());
+        msg.putObject("groupRef").put("draftId",c.draft()).put("revision",c.revision()).put("groupId",c.packet()).put("groupHash",c.frozen())
+            .put("confirmationId",c.confirmation());
+        var ordered=msg.putArray("images");
+        for(int i=0;i<2;i++){
+            var x=g.images().get(i);
+            String right=i==0?d.image():d.second();
+            if(!f.uses().contains(new DepartmentPublicationDeliveryLedger.RightUse(right,x.imageUuid(),x.imageVersion(),x.imageHash(),"TRADE_COMPLETED_CASE")))
+                return VerifiedPublicationPort.DeliveryStatus.FAILED;
+            ordered.addObject().put("position",i+1).put("assetId",x.imageUuid()).put("version",x.imageVersion())
+                .put("contentHash",x.imageHash()).put("previewSha256",x.previewSha256());
+        }
+        return send(msg,"INTERNAL_CASE_GROUP_MQ_REQUESTED",attempt.attemptId(),deadline);
+    }
+
     private VerifiedPublicationPort.DeliveryStatus send(JsonNode request, String tag, String key, Instant deadline) {
         var message = new Message(topic, tag, key, request.toString().getBytes(StandardCharsets.UTF_8));
         long budget = Math.min(3000, Duration.between(clock.instant(), deadline).toMillis());

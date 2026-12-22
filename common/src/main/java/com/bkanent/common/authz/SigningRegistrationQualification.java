@@ -32,7 +32,12 @@ public final class SigningRegistrationQualification {
     private SigningRegistrationQualification() { }
 
     public record Request(long listingId, long listingVersion, String collaborationId, long collaborationVersion,
-                          long buyerUserId, PartyFact seller, PartyFact buyer) implements Serializable {
+                          long buyerUserId, PartyFact seller, PartyFact buyer,
+                          HrBuyerScope hrBuyerScope) implements Serializable {
+        public Request(long listingId,long listingVersion,String collaborationId,long collaborationVersion,
+                       long buyerUserId,PartyFact seller,PartyFact buyer) {
+            this(listingId,listingVersion,collaborationId,collaborationVersion,buyerUserId,seller,buyer,null);
+        }
         public Request {
             AuthzContract.require(listingId > 0 && listingVersion >= 0 && collaborationId != null
                     && collaborationId.matches(UUID) && collaborationVersion > 0 && buyerUserId > 0
@@ -40,6 +45,15 @@ public final class SigningRegistrationQualification {
                     && !seller.attestationId().equals(buyer.attestationId()));
         }
         @Override public String toString() { return "SigningRegistrationQualification.Request[REDACTED]"; }
+    }
+
+    /** 只做本次配对的附加限制；不作为交接、查人或用户授予凭证。 */
+    public record HrBuyerScope(long originalStore,String caseTarget,String exactConfirmation) implements Serializable {
+        public HrBuyerScope {
+            AuthzContract.require(originalStore>0);
+            AuthzContract.hash(caseTarget);
+            AuthzContract.hash(exactConfirmation);
+        }
     }
 
     public record PartyFact(long profileId, String attestationId, long identityRevision) implements Serializable {
@@ -90,7 +104,9 @@ public final class SigningRegistrationQualification {
     public static String authHash(Request request, AuthzResponse actor) {
         return digest("bkanent:signing-registration-qualification:v1\n" + request.listingId() + "\n" + request.listingVersion()
                 + "\n" + request.collaborationId() + "\n" + request.collaborationVersion() + "\n" + request.buyerUserId()
-                + "\n" + fields(request.seller()) + "\n" + fields(request.buyer()) + "\n" + AuthzCanonicalHash.signedResponseHash(actor));
+                + "\n" + fields(request.seller()) + "\n" + fields(request.buyer()) + "\n" + AuthzCanonicalHash.signedResponseHash(actor)
+                + (request.hrBuyerScope()==null?"":"\nhr-buyer-v1\n"+request.hrBuyerScope().originalStore()+"\n"
+                        +request.hrBuyerScope().caseTarget()+"\n"+request.hrBuyerScope().exactConfirmation()));
     }
 
     public static SigningBrokerPair.Receipt verifyGrant(Request request, Grant grant, AuthzResponse actor,

@@ -22,6 +22,8 @@ import static com.bkanent.marketing.campaign.DepartmentPublicationAuthority.Oper
 /** Read-only inventory of the original publisher's unresolved attempts; no review or send authority is issued. */
 @Service
 public class PublicationVerificationQuery {
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private MarketingHrInternalCaseMq internalCaseMq;
     private final PublicationTargetHistory history;
     private final DepartmentPublicationAuthority authority;
 
@@ -43,6 +45,13 @@ public class PublicationVerificationQuery {
         }
         long actor = AuthzRequestScope.actorId(), company = context.companyId(), department = context.departmentId();
         try {
+            if(internalCaseMq!=null){
+                var internal=internalCaseMq.readByOriginalDepartment(draft,revision);
+                if(internal.isPresent()){
+                    var v=internal.get();
+                    return Optional.of(new CaseQueueReceipt(v.receiptId(),v.messageKey(),v.status(),false,v.originalDeadline()));
+                }
+            }
             var candidates = history.locateCaseQueueReceipt(actor, company, department, draft, revision);
             if (candidates.isEmpty()) return Optional.empty();
             if (candidates.size() != 1) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
@@ -105,7 +114,10 @@ public class PublicationVerificationQuery {
         }
     }
 
-    public record CaseQueueReceipt(String receiptId, String queueMessageKey, String status, boolean externalPublished) {}
+    public record CaseQueueReceipt(String receiptId,String queueMessageKey,String status,boolean externalPublished,
+            @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL) Instant originalDeadline) {
+        public CaseQueueReceipt(String r,String k,String s,boolean e){this(r,k,s,e,null);}
+    }
 
     public Page unverified(long accountId, String after, int limit) {
         var scope = scope(accountId, after, limit);

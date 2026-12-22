@@ -28,6 +28,20 @@ public class ListingSigningPrecheckService {
     }
 
     CheckedIdentity check(long listingId, Input in) {
+        return checkOwner(listingId,in,null,null);
+    }
+
+    CheckedIdentity checkAfterReturnHandoff(long listingId,Input in,ListingHrReturnedSigning.Access access){
+        if(access==null||!access.admits(listingId,AuthzRequestScope.actorId(),AuthzRequestScope.requireBrokerIdentity()))throw denied();
+        return checkOwner(listingId,in,access.original(),access.originalBroker());
+    }
+
+    CheckedIdentity checkAfterUnsignedHandoff(long listingId,Input in,ListingHrUnsignedSigning.Access access){
+        if(access==null||!access.admits(listingId,AuthzRequestScope.actorId(),AuthzRequestScope.requireBrokerIdentity()))throw denied();
+        return checkOwner(listingId,in,access.original(),access.originalBroker());
+    }
+
+    private CheckedIdentity checkOwner(long listingId,Input in,Long lineage,Long lineageBroker){
         AuthzRequestScope.requireOperation(ListingSigningIdentityRequest.OPERATION);
         AuthzRequestScope.requireOperation(ListingSigningIdentityRequest.CUSTOMER_OPERATION);
         if (listingId <= 0 || in == null || in.buyerProfileId() == null || in.buyerProfileId() <= 0
@@ -37,11 +51,14 @@ public class ListingSigningPrecheckService {
         }
         long actor = AuthzRequestScope.actorId();
         long broker = AuthzRequestScope.requireBrokerIdentity();
-        var first = current(listingId, actor, broker);
+        // 房源核原属；Customer 仍由同一真实新会话发起 fresh 双方经办核验，不代入原人。
+        long original=lineage==null?actor:lineage;
+        long originalBroker=lineageBroker==null?broker:lineageBroker;
+        var first = current(listingId, original, originalBroker);
         if (first.version() != in.expectedVersion()) throw conflict();
         if (in.buyerProfileId() == first.seller()) throw denied();
         var receipt = identities.verify(in.requestId(), listingId, first.version(), in.buyerProfileId(), first.seller());
-        if (!first.equals(current(listingId, actor, broker))) throw conflict();
+        if (!first.equals(current(listingId, original, originalBroker))) throw conflict();
         AuthzRequestScope.requireOperation(ListingSigningIdentityRequest.OPERATION);
         AuthzRequestScope.requireOperation(ListingSigningIdentityRequest.CUSTOMER_OPERATION);
         if (Instant.now().getEpochSecond() >= receipt.expiresAtEpochSecond()) throw new AuthzException(AuthzErrorCode.EXPIRED);

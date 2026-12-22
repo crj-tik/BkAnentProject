@@ -181,6 +181,10 @@ public class ListingSigningCollaborationCorrectionService {
         }));
     }
 
+    private ListingHrCollaborationBuyer hrBuyer;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindHrCollaborationBuyer(ListingHrCollaborationBuyer candidate){hrBuyer=candidate;}
+
     private UUID linkedSigning(long listing, UUID collaboration, Actor actor) {
         var matches = jdbc.query("""
                 SELECT l.signing_id FROM listing_signing_collaboration_registration l
@@ -190,6 +194,8 @@ public class ListingSigningCollaborationCorrectionService {
                 """, (r, n) -> UUID.fromString(r.getString(1)), collaboration.toString(), listing, actor.company(),
                 actor.user(), actor.broker(), actor.user(), actor.broker());
         if (matches.size() != 1) throw denied();
+        // 尚未接入退回后的逐方新确认，禁止拿旧买方读回或续办新买方实际参与的单。
+        if(hrBuyer!=null&&hrBuyer.bindingExists(listing,matches.get(0).toString()))throw denied();
         return matches.get(0);
     }
 
@@ -573,6 +579,7 @@ public class ListingSigningCollaborationCorrectionService {
                 r.getLong(6), r.getString(7), r.getLong(8), r.getString(9), r.getBoolean(10), r.getBoolean(11), r.getString(12), r.getLong(13), r.getLong(14)),
                 returnRevision, listing, signing.toString(), actor.company(), actor.user(), actor.broker(), sellerOnly ? 0 : 1, actor.user(), actor.broker());
         if (rows.size() != 1) throw denied();
+        if(hrBuyer!=null&&hrBuyer.bindingExists(listing,signing.toString()))throw denied();
         return rows.get(0);
     }
 

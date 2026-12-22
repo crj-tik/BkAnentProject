@@ -23,27 +23,35 @@ public final class TradeCaseGroupRightSubject {
     }
 
     public Subject lock(long owner, Target target) {
-        var checked = check(owner, target);
+        var checked = check(owner, target,false);
         return checked == null ? null : checked.subject();
+    }
+    public Subject lockInternal(long owner,Target target){
+        var checked=check(owner,target,true);return checked==null?null:checked.subject();
+    }
+    Subject lockOwnerSource(long owner,Target target){
+        var checked=check(owner,target,null);return checked==null?null:checked.subject();
     }
 
     /** 调用方先验证渠道和本次阅览交接；只投影脱敏后的冻结文本或有序带标预览。 */
-    public ReviewCopy lockReviewCopy(long owner, Target target) {
-        var checked = check(owner, target);
+    public ReviewCopy lockReviewCopy(long owner, Target target) {return lockReviewCopy(owner,target,false);}
+    public ReviewCopy lockReviewCopy(long owner,Target target,boolean internal){
+        var checked = check(owner, target,internal);
         if (checked == null) return null;
         return new ReviewCopy(checked.copy().title(), checked.copy().body(), checked.subject().bodyHash(),
                 checked.subject().images().stream().map(TradeMarketingImageCandidateService.GroupImage::previewSha256).toList());
     }
 
-    public ReviewImage lockReviewImage(long owner, Target target, int position) {
+    public ReviewImage lockReviewImage(long owner,Target target,int position){return lockReviewImage(owner,target,position,false);}
+    public ReviewImage lockReviewImage(long owner,Target target,int position,boolean internal) {
         if (position < 1 || position > 2) return null;
-        var checked = check(owner, target);
+        var checked = check(owner, target,internal);
         if (checked == null) return null;
         var entry = checked.evidence().entries().get(position - 1);
         return new ReviewImage(entry.png(), entry.selection().previewSha256());
     }
 
-    private CheckedGroup check(long owner, Target target) {
+    private CheckedGroup check(long owner,Target target,Boolean internal) {
         if (!TransactionSynchronizationManager.isActualTransactionActive()) {
             throw new IllegalStateException("Group rights require a transaction");
         }
@@ -75,6 +83,12 @@ public final class TradeCaseGroupRightSubject {
             return null;
         }
 
+        if(internal!=null){
+            var keys=jdbc.queryForList("""
+                SELECT request_id FROM marketing_trade_image_group_confirmation WHERE confirmation_id=? AND actor_user_id=?
+                """,String.class,target.confirmationId(),owner);
+            if(keys.size()!=1||internal.booleanValue()!=keys.get(0).matches("hr-mq-internal:[a-f0-9]{64}"))return null;
+        }
         var copy = currentCopy(owner, group);
         if (copy == null || previouslyReturnedUnchanged(owner, group)) return null;
         for (var image : group.images().stream().sorted(Comparator.comparing(

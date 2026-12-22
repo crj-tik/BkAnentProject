@@ -1,0 +1,236 @@
+package com.bkanent.marketing.handoff;
+
+import com.bkanent.common.a2a.workflow.MarketingReturnLineage;
+import com.bkanent.common.authz.*;
+import com.bkanent.common.authz.HrHandoffCompletionEvidence.*;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.time.Clock;
+import java.util.*;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
+
+/** 原稿确已保存才变站内责任指针；保存历史、私会话、原权限和发布动作不承继。 */
+final class MarketingHrWorkflowSaveResponsibility {
+    static final String SWITCH="handoff.hr-rehearsal.linked-store-save-enabled";
+    record Draft(String content,String task,Item item,String pair,String listing,String reviewTask) {
+        HrHandoffStoreDraftJoin.Link link(){return new HrHandoffStoreDraftJoin.Link(item.opaqueRef(),listing,pair);}
+    }
+    private record Facts(String content,String task,String run,String request,long listing,long broker,String continuation,
+                         String originalDigest,String continuedDigest,String receipt,String contentHash,String admit,String finish,
+                         String root,String result,String activeReview,java.time.Instant deadline) { }
+    private record ReviewStep(String kind,String task,String request,String receipt,String receiptDigest,
+                              java.time.Instant deadline,java.time.Instant recorded,String approval,String decisionApproval,
+                              String stage,JsonNode root,JsonNode result) { }
+    private record Review(String task,String pair) { }
+    private record Stored(String target,String source,long actor,long broker,String prepared,String effect) { }
+    private final JdbcTemplate jdbc;
+    private final ObjectMapper json;
+    private final Pin marketing;
+    private final Clock clock;
+    private final boolean reviewEnabled;
+    private final TransactionTemplate tx;
+    MarketingHrWorkflowSaveResponsibility(JdbcTemplate jdbc,ObjectMapper json,Pin marketing,Clock clock){
+        this(jdbc,json,marketing,clock,false);
+    }
+    MarketingHrWorkflowSaveResponsibility(JdbcTemplate jdbc,ObjectMapper json,Pin marketing,Clock clock,boolean reviewEnabled){
+        this.jdbc=jdbc;this.json=json;this.marketing=marketing;this.clock=clock;this.reviewEnabled=reviewEnabled;
+        tx=new TransactionTemplate(new DataSourceTransactionManager(Objects.requireNonNull(jdbc.getDataSource())));
+        tx.setIsolationLevel(TransactionDefinition.ISOLATION_SERIALIZABLE);tx.setTimeout(4);
+    }
+    Draft observe(Target t){
+        var all=observeAll(t);
+        if(all.size()>1)throw unknown();
+        return all.isEmpty()?null:all.get(0);
+    }
+    List<Draft> observeAll(Target t){return observeAll(t,true,false);}
+    List<Draft> observeAll(Target t,boolean withTrade){return observeAll(t,true,withTrade);}
+    List<Draft> observeCommitted(Target t){return observeAll(t,false,false);}
+    List<Draft> observeCommitted(Target t,boolean withTrade){return observeAll(t,false,withTrade);}
+    private List<Draft> observeAll(Target t,boolean live,boolean withTrade){
+        if(!TransactionSynchronizationManager.isActualTransactionActive()
+               ||!Integer.valueOf(java.sql.Connection.TRANSACTION_SERIALIZABLE).equals(TransactionSynchronizationManager.getCurrentTransactionIsolationLevel()))throw unknown();
+        long a=t.source().outgoing();
+        if(exists("SELECT 1 FROM marketing_hr_workflow_save_handler WHERE receiver_user_id=?",a))throw unknown();
+        // 不按原店丢弃原稿；没有当前版同事务回执证明者继续由外层整案根拦截。
+        var all=jdbc.query("""
+             SELECT o.content_id,o.task_id,o.run_id,o.request_id,o.listing_id,o.author_broker_id,
+                    o.continuation_id,o.initial_request_digest,o.continuation_digest,o.result_message_id,o.content_hash,
+                    o.initial_authority_digest,o.finish_authority_digest,t.initial_request_json,r.result_json,
+                    d.active_review_task_id,d.review_expires_at
+               FROM marketing_hr_workflow_save_origin o
+               JOIN marketing_workflow_draft_task t ON t.task_id=o.task_id AND t.owner_user_id=o.author_user_id
+                     AND t.run_id=o.run_id AND t.workflow_id=o.run_id AND t.action_name='marketing.draft.save' AND t.stage='DONE'
+               JOIN marketing_workflow_draft_receipt r ON r.task_id=o.task_id AND r.request_message_id=o.continuation_id
+                     AND r.request_hash=o.continuation_digest
+               JOIN marketing_workflow_draft d ON d.content_id=o.content_id AND d.owner_user_id=o.author_user_id AND d.current_revision=1
+               JOIN marketing_workflow_draft_revision v ON v.content_id=d.content_id AND v.revision_no=o.revision_no AND v.revision_no=d.current_revision
+                   AND v.content_hash=o.content_hash
+              WHERE o.author_user_id=? AND o.company_id=? AND o.store_org_id=? AND o.revision_no=1
+              ORDER BY o.task_id LIMIT 65
+              """,(r,n)->new Facts(r.getString(1),r.getString(2),r.getString(3),r.getString(4),r.getLong(5),r.getLong(6),
+                r.getString(7),r.getString(8),r.getString(9),r.getString(10),r.getString(11),r.getString(12),r.getString(13),r.getString(14),r.getString(15),
+                r.getString(16),r.getTimestamp(17)==null?null:r.getTimestamp(17).toInstant()),
+                a,t.source().company(),t.originalStore());
+        if(all.size()>64||!jdbc.queryForList("SELECT task_id FROM marketing_hr_workflow_save_origin WHERE author_user_id=? ORDER BY task_id LIMIT 65",String.class,a)
+            .equals(all.stream().map(Facts::task).toList()))throw unknown();
+        var drafts=all.stream().map(x->exact(t,x,all.size()>1||withTrade,live)).sorted(Comparator.comparing(v->v.item().opaqueRef())).toList();
+        if(drafts.stream().map(Draft::content).distinct().count()!=drafts.size()
+            ||drafts.stream().map(Draft::pair).distinct().count()!=drafts.size())throw unknown();
+        return drafts;
+    }
+    private Draft exact(Target t,Facts x,boolean multi,boolean live) {
+        var root=parse(x.root());var result=parse(x.result());var ref=result.at("/payload/ref");var assets=result.at("/payload/assetRefs");
+        if(x.listing()<1||x.broker()<1||!hash(x.contentHash())||!hash(x.admit())||!hash(x.finish())
+                ||!x.originalDigest().equals(MarketingReturnLineage.requestHash(root))
+                ||!x.request().equals(root.path("idempotencyKey").textValue())||!x.task().equals(root.path("messageId").textValue())
+                ||!x.run().equals(result.path("workflowId").textValue())||!x.run().equals(root.path("workflowId").textValue())
+                ||!"marketing.draft.save".equals(root.path("action").textValue())||!"marketing.draft.save".equals(result.path("action").textValue())
+                ||!"legacy-local".equals(root.at("/payload/listingRef/sourceSystem").textValue())
+                ||!Long.toString(x.listing()).equals(root.at("/payload/listingRef/sourceId").textValue())
+                ||!"SUCCEEDED".equals(result.path("status").textValue())||!x.receipt().equals(result.path("messageId").textValue())
+                ||!x.continuation().equals(result.path("inReplyTo").textValue())||!x.content().equals(ref.path("contentId").textValue())
+                ||ref.path("revision").longValue()!=1||!x.contentHash().equals(ref.path("contentHash").textValue())
+                ||!assets.isArray()||!assets.isEmpty())throw unknown();
+        var pair=HrHandoffStoreDraftJoin.bound(t,x.listing(),x.run(),x.request(),x.task(),x.continuation(),x.originalDigest(),x.continuedDigest());
+        var review=review(t,x,ref,pair,live);
+        if(review!=null)pair=review.pair();
+        var listing=HrHandoffStoreDraftJoin.listingPointer(t,x.listing());
+        var pointer=multi?HrHandoffStoreDraftJoin.multiPointer(listing,pair):HrHandoffStoreDraftJoin.marketingPointer(listing);
+        var revision=HrHandoffCompletionEvidence.digest(String.join("\n","store-workflow-current-version:v1",pointer,pair,x.content(),x.contentHash(),x.receipt(),x.admit(),x.finish()));
+        return new Draft(x.content(),x.task(),new Item(pointer,revision),pair,listing,review==null?null:review.task());
+    }
+    private Review review(Target t,Facts x,JsonNode ref,String savePair,boolean live){
+        var approval=jdbc.queryForList("""
+            SELECT approval_id FROM marketing_workflow_draft_approval
+             WHERE content_id=? ORDER BY approval_id LIMIT 2
+            """,String.class,x.content());
+        if(!reviewEnabled){
+            if(!approval.isEmpty()||x.activeReview()!=null||x.deadline()!=null)throw unknown();
+            return null;
+        }
+        var rows=jdbc.query("""
+            SELECT o.step_kind,o.review_task_id,o.request_message_id,o.receipt_message_id,o.receipt_digest,
+                   o.original_deadline,o.recorded_at,o.approval_id,o.decision_approval_id,t.stage,t.initial_request_json,r.result_json
+              FROM marketing_hr_workflow_review_origin o
+              JOIN marketing_workflow_draft_task t ON t.task_id=o.review_task_id AND t.owner_user_id=o.original_actor
+                   AND t.run_id=? AND t.workflow_id=t.run_id AND t.action_name='marketing.draft.submit'
+              JOIN marketing_workflow_draft_receipt r ON r.task_id=o.review_task_id AND r.request_message_id=o.request_message_id
+                   AND r.request_hash=o.request_digest
+             WHERE o.save_task_id=? AND o.content_id=? AND o.revision_no=1 AND o.content_hash=?
+                   AND o.original_actor=? AND o.company_id=? AND o.original_store=? AND o.original_broker=?
+                   AND CHAR_LENGTH(o.authority_digest)=64
+             ORDER BY CASE o.step_kind WHEN 'OPEN' THEN 1 WHEN 'DECISION' THEN 2 WHEN 'APPROVED' THEN 3 ELSE 4 END LIMIT 4
+            """,(r,n)->new ReviewStep(r.getString(1),r.getString(2),r.getString(3),r.getString(4),r.getString(5),
+                    r.getTimestamp(6).toInstant(),r.getTimestamp(7).toInstant(),r.getString(8),r.getString(9),
+                    r.getString(10),parse(r.getString(11)),parse(r.getString(12))),
+                    x.run(),x.task(),x.content(),x.contentHash(),t.source().outgoing(),t.source().company(),t.originalStore(),x.broker());
+        var count=jdbc.queryForObject("SELECT COUNT(*) FROM marketing_hr_workflow_review_origin WHERE save_task_id=? OR content_id=?",Integer.class,x.task(),x.content());
+        if(count==null||count!=rows.size())throw unknown();
+        if(rows.isEmpty()){
+            if(!approval.isEmpty()||x.activeReview()!=null||x.deadline()!=null)throw unknown();
+            return null;
+        }
+        var open=rows.get(0);var root=open.root();var response=open.result();var until=open.deadline();
+        if(!"OPEN".equals(open.kind())||!open.task().equals(open.request())||!open.task().equals(root.path("messageId").textValue())
+                ||!x.run().equals(root.path("workflowId").textValue())||!"REQUEST".equals(root.path("kind").textValue())
+                ||!"marketing.draft.submit".equals(root.path("action").textValue())||!ref.equals(root.at("/payload/draft"))
+                ||!root.at("/payload/selectedAssets").isArray()||!root.at("/payload/selectedAssets").isEmpty()
+                ||!"WAITING_HUMAN".equals(response.path("status").textValue())
+                ||!"marketing.review-draft".equals(response.at("/payload/humanAction").textValue())
+                ||!ref.equals(response.at("/payload/view/draft/ref"))
+                ||!until.equals(readInstant(response.at("/payload/expiresAt").textValue())))throw unknown();
+        var committed=new ArrayList<HrHandoffStoreDraftJoin.ReviewStep>();
+        for(var s:rows){
+            var result=s.result();
+            if(!open.task().equals(s.task())||!until.equals(s.deadline())||s.recorded().isBefore(open.recorded())
+                    ||!s.recorded().isBefore(until)||!s.request().equals(result.path("inReplyTo").textValue())
+                    ||!x.run().equals(result.path("workflowId").textValue())||!s.receipt().equals(result.path("messageId").textValue())
+                    ||!"marketing.draft.submit".equals(result.path("action").textValue())
+                    ||!s.receiptDigest().equals(AuthzCanonicalHash.bodyHash(result.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8))))throw unknown();
+            var hashes=jdbc.queryForList("""
+                SELECT request_digest FROM marketing_hr_workflow_review_origin
+                 WHERE review_task_id=? AND step_kind=? AND request_message_id=?
+                """,String.class,s.task(),s.kind(),s.request());
+            if(hashes.size()!=1)throw unknown();
+            committed.add(new HrHandoffStoreDraftJoin.ReviewStep(s.kind(),hashes.get(0),MarketingReturnLineage.requestHash(result)));
+        }
+        if(!committed.get(0).request().equals(MarketingReturnLineage.requestHash(root)))throw unknown();
+        if(rows.size()==1){
+            if(!"REVIEW".equals(open.stage())||!open.task().equals(x.activeReview())||!until.equals(x.deadline())
+                    ||!approval.isEmpty()||(live&&!until.isAfter(clock.instant())))throw unknown();
+        }else if(rows.size()==3){
+            var decide=rows.get(1);var finalStep=rows.get(2);
+            if(!"DECISION".equals(decide.kind())||!"APPROVED".equals(finalStep.kind())||!"DONE".equals(open.stage())
+                    ||finalStep.recorded().isBefore(decide.recorded())||x.activeReview()!=null||x.deadline()!=null
+                    ||!"WAITING_DOMAIN".equals(decide.result().path("status").textValue())
+                    ||!"SUCCEEDED".equals(finalStep.result().path("status").textValue())
+                    ||finalStep.approval()==null||!finalStep.approval().equals(decide.decisionApproval())
+                    ||!finalStep.approval().equals(finalStep.result().at("/payload/approvalId").textValue())
+                    ||!ref.equals(finalStep.result().at("/payload/draft/ref"))||!approval.equals(List.of(finalStep.approval())))throw unknown();
+        }else throw unknown();
+        return new Review(open.task(),HrHandoffStoreDraftJoin.reviewPair(savePair,until.toEpochMilli(),committed));
+    }
+    private static java.time.Instant readInstant(String raw){
+        try{return java.time.Instant.parse(raw);}catch(RuntimeException malformed){throw unknown();}
+    }
+    String step(MarketingHrCaseWorkflow.WorkOrder o,UserSeal checked,Draft item,String parent,Runnable verifiedFence,
+                MarketingHrDirectSourceEffect gate){
+        gate.requireDraftProof(o,checked,parent);
+        return Objects.requireNonNull(tx.execute(state->{
+            verifiedFence.run();
+            return stepInVerifiedTransaction(o,checked,item,parent);
+        }));
+    }
+    // 混合案由同一营销事务先核总权，再逐项用本域原源和准备收据承接。
+    String stepInVerifiedTransaction(MarketingHrCaseWorkflow.WorkOrder o,UserSeal checked,Draft item,String parent){
+        return stepInVerifiedTransaction(o,checked,item,parent,false);
+    }
+    String stepInVerifiedTransaction(MarketingHrCaseWorkflow.WorkOrder o,UserSeal checked,Draft item,String parent,boolean withTrade){
+        if(!TransactionSynchronizationManager.isActualTransactionActive()||TransactionSynchronizationManager.isCurrentTransactionReadOnly()
+            ||!Integer.valueOf(java.sql.Connection.TRANSACTION_SERIALIZABLE).equals(TransactionSynchronizationManager.getCurrentTransactionIsolationLevel()))throw conflict();
+        var t=o.target();var s=t.source();boolean prepare=o.effect()==Effect.PREPARED_NO_EFFECT;
+            if(!jdbc.queryForList("SELECT content_id FROM marketing_workflow_draft WHERE content_id=? AND owner_user_id=? FOR UPDATE",
+                    String.class,item.content(),s.outgoing()).equals(List.of(item.content()))||!(prepare?observeAll(t,withTrade):observeCommitted(t,withTrade)).contains(item))throw conflict();
+            o.verify(marketing,clock);
+            var rows=jdbc.query("""
+                SELECT target_digest,source_version,receiver_user_id,receiver_broker_id,prepared_receipt,effective_receipt
+                   FROM marketing_hr_workflow_save_handler WHERE content_id=? AND revision_no=1 FOR UPDATE
+                """,(r,n)->new Stored(r.getString(1),r.getString(2),r.getLong(3),r.getLong(4),r.getString(5),r.getString(6)),item.content());
+            if(rows.size()>1)throw conflict();var before=rows.isEmpty()?null:rows.get(0);
+            String expected=HrHandoffCompletionEvidence.digest("marketing-store-draft-prepare:v1\n"+t.binding()+"\n"+o.sourceDigest()+"\n"+o.approvedDecision()
+                    +"\n"+item.item().versionDigest()+"\n"+checked.recipientBroker());
+            if(before!=null&&!before.target().equals(t.binding())&&prepare&&before.effect()==null&&jdbc.update("""
+                DELETE h FROM marketing_hr_workflow_save_handler h JOIN marketing_hr_case_version v ON v.case_ref=h.case_ref AND v.version_no=h.case_version
+                 WHERE h.content_id=? AND h.revision_no=1 AND h.target_digest=? AND h.case_ref=? AND h.case_version<? AND v.phase IN ('STALE','REJECTED')
+                """,item.content(),before.target(),s.caseRef().toString(),t.version())==1)before=null;
+            if(before!=null&&(!before.target().equals(t.binding())||!before.source().equals(item.item().versionDigest())||before.actor()!=s.receiver()
+                    ||before.broker()!=checked.recipientBroker()||!expected.equals(before.prepared())))throw conflict();
+            if(prepare){
+                if(before==null&&jdbc.update("""
+                      INSERT INTO marketing_hr_workflow_save_handler(content_id,revision_no,case_ref,case_version,target_digest,source_version,
+                           author_user_id,receiver_user_id,receiver_broker_id,original_store,prepared_receipt) VALUES(?,1,?,?,?,?,?,?,?,?,?)
+                      """,item.content(),s.caseRef().toString(),t.version(),t.binding(),item.item().versionDigest(),s.outgoing(),
+                      s.receiver(),checked.recipientBroker(),t.originalStore(),expected)!=1)throw conflict();
+                o.verify(marketing,clock);return expected;
+            }
+            if(before==null||!expected.equals(parent))throw conflict();
+            String effect=HrHandoffCompletionEvidence.digest("marketing-store-draft-effective:v1\n"+expected+"\n"+checked.request()+"\n"+o.fence());
+            if(before.effect()!=null){if(!effect.equals(before.effect()))throw conflict();return effect;}
+            if(jdbc.update("""
+                 UPDATE marketing_hr_workflow_save_handler SET effective_receipt=? WHERE content_id=? AND revision_no=1
+                  AND target_digest=? AND prepared_receipt=? AND effective_receipt IS NULL
+                 """,effect,item.content(),t.binding(),expected)!=1)throw conflict();
+            o.verify(marketing,clock);return effect;
+    }
+    private JsonNode parse(String data){
+        try{return Objects.requireNonNull(json.readTree(data));}catch(com.fasterxml.jackson.core.JsonProcessingException|RuntimeException bad){throw unknown();}
+    }
+    private boolean exists(String q,Object...p){return Boolean.TRUE.equals(jdbc.queryForObject("SELECT EXISTS("+q+")",Boolean.class,p));}
+    private static boolean hash(String s){return s!=null&&s.matches("[a-f0-9]{64}");}
+    private static AuthzException unknown(){return new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);}
+    private static AuthzException conflict(){return new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);}
+}

@@ -600,6 +600,19 @@ public final class AuthorizationRepository {
         });
     }
 
+    /** 仅从 Auth 持久关系核对唯一的当下门店，不能让历史归因替代实时资格。 */
+    public boolean hasUniqueCurrentStore(long user,long company,long store,Instant now){
+        if(user<=0||company<=0||store<=0||now==null)return false;
+        var at=timestamp(now);
+        return jdbc.query("""
+              SELECT o.id,m.is_primary,o.parent_id,o.status FROM auth_org_membership m
+              JOIN auth_org_unit o ON o.id=m.org_id AND o.org_type='STORE'
+              WHERE m.user_id=? AND m.status='ACTIVE' AND (m.valid_from IS NULL OR m.valid_from<=?)
+                AND (m.valid_until IS NULL OR m.valid_until>?) LIMIT 2
+            """,(r,n)->r.getLong(1)==store&&r.getBoolean(2)&&r.getLong(3)==company&&"ACTIVE".equals(r.getString(4)),
+            user,at,at).equals(List.of(true));
+    }
+
     JdbcTemplate jdbc() {
         return jdbc;
     }

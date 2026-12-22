@@ -68,6 +68,12 @@ public class TradeMarketingDraftService {
     private final TransactionTemplate transaction;
     private final MarketingCandidateReadClient candidates;
     private final ObjectMapper mapper;
+    private MarketingHrTradeContinuation handoffTrade;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindHrTradeContinuation(MarketingHrTradeContinuation actual) { this.handoffTrade=actual; }
+    private MarketingHrTradeDraftOrigin hrDraftOrigin;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindHrDraftOrigin(MarketingHrTradeDraftOrigin origin) { this.hrDraftOrigin=origin; }
 
     public TradeMarketingDraftService(JdbcTemplate jdbc, PlatformTransactionManager tx,
                                       MarketingCandidateReadClient candidates, ObjectMapper mapper) {
@@ -197,6 +203,8 @@ public class TradeMarketingDraftService {
                 || (input.draftId() == null ? input.expectedRevision() != 0
                 : !input.draftId().matches(ID_PATTERN) || input.expectedRevision() < 1)) throw invalid();
         var exact = input.candidate();
+        if (input.handoff()!=null && (handoffTrade==null || origin!=null || remediation!=null || commandHash!=null)) throw invalid();
+        var continuing=input.handoff()==null?null:handoffTrade.precheck(input,actor);
         if (!SHOWCASE.equals(exact.marketingUse()) && !CASE.equals(exact.marketingUse())) throw invalid();
         if (!"legacy-local".equals(exact.listingRef().sourceSystem()) || !exact.listingRef().sourceId().matches("[1-9][0-9]{0,18}")) {
             throw invalid();
@@ -212,6 +220,8 @@ public class TradeMarketingDraftService {
             requestMaterial = String.join("\n", requestMaterial, "after-image-finding", correction.origin().packetId(),
                     correction.origin().findingId(), correction.digest());
         }
+        if (continuing!=null) requestMaterial=String.join("\n",requestMaterial,"handoff-private-new-work-v1",continuing.ref().toString(),
+                Long.toString(continuing.version()),continuing.manifest(),continuing.original(),Long.toString(continuing.originalRevision()),continuing.digest());
         byte[] hash = commandHash == null ? bytes(digest(requestMaterial)) : commandHash;
         var observed = input.draftId() == null ? null : readHead(input.draftId(), actor, false);
         var previous = byRequest(actor, input.requestId());
@@ -225,13 +235,15 @@ public class TradeMarketingDraftService {
 
         try {
             // Network evidence must be obtained before taking a draft database lock. Only a private draft results.
-            var checked = verifySource.apply(exact);
+            var checked = continuing==null?verifySource.apply(exact):handoffTrade.readCompletedSource(continuing,actor,exact,verifySource);
             return Objects.requireNonNull(transaction.execute(tx -> {
                 authorize.run();
                 var head = input.draftId() == null ? null : readHead(input.draftId(), actor, true);
                 Long saleHead = origin == null ? null : readSaleHead(origin, actor, true);
                 var repeated = byRequest(actor, input.requestId());
                 if (repeated != null) return replay(repeated, hash, authorize);
+                if (continuing!=null) handoffTrade.recheckInWrite(input,actor,continuing);
+                else if (head!=null && handoffTrade!=null) handoffTrade.requireOriginalEditable(input.draftId());
                 if (origin != null) verifySaleRevision(origin, exact.listingRef(), saleHead, true);
                 if (head != null) {
                     ensureEditable(head, input);
@@ -270,6 +282,8 @@ public class TradeMarketingDraftService {
                         checked.listingRef().sourceId(), checked.marketingUse(), checked.listingVersion(), checked.basisRef(),
                         template.title(), template.body(), bytes(content), now);
                 recordOriginalScope(id, revision, actor, bytes(content), authority);
+                if (continuing!=null) handoffTrade.record(continuing,id,actor,hash);
+                if (hrDraftOrigin!=null && origin==null && correction==null) hrDraftOrigin.record(id,revision,actor,bytes(content));
                 if (origin != null) {
                     jdbc.update("""
                             INSERT INTO marketing_trade_draft_sale_origin
@@ -439,6 +453,7 @@ public class TradeMarketingDraftService {
                 var head = readHead(id, actor, true);
                 var repeated = reviewByRequest(actor, input.requestId());
                 if (repeated != null) return reviewReplay(repeated, hash, authorize);
+                if (handoffTrade!=null) handoffTrade.requireOriginalEditable(id);
                 // 并发换稿和图文送审共用稿头锁，旧版本和已冻结的图文不再另写纯文案审核。
                 if (origin != null) requireConversionOrigin(id, actor, origin);
                 if (jdbc.queryForObject("""
@@ -868,7 +883,12 @@ public class TradeMarketingDraftService {
     private static AuthzException denied() { return new AuthzException(AuthzErrorCode.PERMISSION_DENIED); }
     private static AuthzException conflict() { return new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT); }
 
-    public record SaveRequest(String requestId, String draftId, Long expectedRevision, ListingMarketingCandidateCheckInput candidate) { }
+    public record SaveRequest(String requestId,String draftId,Long expectedRevision,ListingMarketingCandidateCheckInput candidate,
+                              MarketingHrTradeContinuation.Request handoff) {
+        public SaveRequest(String requestId,String draftId,Long expectedRevision,ListingMarketingCandidateCheckInput candidate) {
+            this(requestId,draftId,expectedRevision,candidate,null);
+        }
+    }
     public record ConvertRequest(String requestId, SaleOrigin origin, ListingMarketingCandidateCheckInput candidate) { }
     public record CorrectionRequest(String requestId, String findingId, ListingMarketingCandidateCheckInput candidate) { }
     public record CorrectionOrigin(String packetId, String findingId, long revision) { }

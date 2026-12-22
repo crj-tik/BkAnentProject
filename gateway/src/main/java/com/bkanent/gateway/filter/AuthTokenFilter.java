@@ -35,21 +35,31 @@ public class AuthTokenFilter implements GlobalFilter, Ordered {
     private final GatewayAccessProperties gatewayAccessProperties;
 
     private final GatewayAuthorizationFilter authorizationFilter;
+    private final GatewayHrHandoffIngress hrHandoff;
 
     public AuthTokenFilter(GatewayAccessProperties gatewayAccessProperties) {
         this.gatewayAccessProperties = gatewayAccessProperties;
         this.authorizationFilter = null;
+        this.hrHandoff = null;
     }
 
     @org.springframework.beans.factory.annotation.Autowired
     public AuthTokenFilter(GatewayAccessProperties gatewayAccessProperties,
-                           org.springframework.beans.factory.ObjectProvider<GatewayAuthorizationFilter> authorization) {
+                           org.springframework.beans.factory.ObjectProvider<GatewayAuthorizationFilter> authorization,
+                           org.springframework.beans.factory.ObjectProvider<GatewayHrHandoffIngress> hrHandoff) {
         this.gatewayAccessProperties = gatewayAccessProperties;
         this.authorizationFilter = authorization.getIfAvailable();
+        this.hrHandoff = hrHandoff.getIfAvailable();
     }
 
     @Override
     public Mono<Void> filter(ServerWebExchange exchange, GatewayFilterChain chain) {
+        if (com.bkanent.common.authz.HrHandoffIngress.PATH.equals(exchange.getRequest().getURI().getRawPath())) {
+            // 仅精确的独立服务入口；不能加入公共白名单或借普通登录转入。
+            if(hrHandoff==null) return GatewayHrHandoffIngress.error(exchange,404,"HANDOFF_HR_NOT_ENABLED");
+            if(authorizationFilter==null) return GatewayHrHandoffIngress.error(exchange,503,"AUTHORIZATION_UNAVAILABLE");
+            return hrHandoff.filter(exchange,chain);
+        }
         if (authorizationFilter != null) return authorizationFilter.filter(exchange, chain);
         if (gatewayAccessProperties.isAuthorizationEnabled()) {
             return writeJsonResponse(exchange, HttpStatus.SERVICE_UNAVAILABLE, "授权配置尚未就绪");

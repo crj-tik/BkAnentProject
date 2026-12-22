@@ -23,7 +23,19 @@ public class OrchestrationStore {
     private final ObjectMapper mapper;
     public OrchestrationStore(JdbcTemplate jdbc, ObjectMapper mapper) { this.jdbc = jdbc; this.mapper = mapper; }
 
-    public void register(String runId, SupervisorTaskRequest request) {
+    private com.bkanent.agent.workflow.AgentHrScopeAdmission hrAdmission;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindHrScopeAdmission(com.bkanent.agent.workflow.AgentHrScopeAdmission scope){hrAdmission=scope;}
+
+    public void register(String runId,SupervisorTaskRequest request){
+        var guard=hrAdmission;
+        if(guard==null){insertOriginal(runId,request);return;}
+        guard.create(com.bkanent.agent.workflow.AgentHrScopeAdmission.Kind.ROOT,runId,request.userId(),()->{
+            insertOriginal(runId,request);return null;
+        });
+    }
+
+    private void insertOriginal(String runId, SupervisorTaskRequest request) {
         try { jdbc.update("INSERT INTO agent_orchestration_run(run_id,user_id,request_json,lease_until_ms) VALUES (?,?,?,0)",
                 runId, request.userId(), json(request)); }
         catch (DuplicateKeyException exception) { assertOriginalRequest(runId, request); }

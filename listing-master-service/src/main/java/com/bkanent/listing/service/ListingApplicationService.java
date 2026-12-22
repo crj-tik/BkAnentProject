@@ -46,6 +46,9 @@ public class ListingApplicationService {
     private final ListingApplicationReviewAuthorization reviewAuthorization;
     private final ListingApplicationReviewStore reviews;
     private final ListingStatusRecordMapper history;
+    private ListingHrApplicationOrigin hrOriginal;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindHrOriginal(ListingHrApplicationOrigin candidate){hrOriginal=candidate;}
 
     public ListingApplicationService(JdbcTemplate jdbc, PlatformTransactionManager transactions,
                                      ListingDelistService delists, ListingRagOutbox outbox,
@@ -66,6 +69,14 @@ public class ListingApplicationService {
         read.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
         this.write = new TransactionTemplate(transactions);
     }
+
+    private ListingHrAppointmentParentFence hrParentFence;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindHrParentFence(ListingHrAppointmentParentFence gate){hrParentFence=gate;}
+
+    private ListingHrScopeAdmission hrIntake;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindHrScopeAdmission(ListingHrScopeAdmission actual){hrIntake=actual;}
 
     public ListingApplicationResponse submit(long id, ListingApplicationRequest request) {
         AuthzRequestScope.requireOperation(SUBMIT);
@@ -93,6 +104,8 @@ public class ListingApplicationService {
                 prepared.row().draft().ownerCustomerId(), request.requestId());
         try {
             return write.execute(tx -> {
+                var scope=hrIntake==null?null:hrIntake.original(actor);
+                if(scope!=null)hrIntake.locks(actor);
                 // InnoDB must not establish a consistent-read snapshot until BOTH writer locks have been acquired.
                 outbox.lock(id);
                 delists.requireOwnedListing(id, SUBMIT, true);
@@ -104,8 +117,11 @@ public class ListingApplicationService {
                 if (!current.equals(prepared.row())) throw ListingDelistConflict.LISTING_VERSION_CONFLICT.failure();
                 Instant now = Instant.now();
                 requireLive(actor, proof.expiresAt(), now);
+                if(scope!=null)hrIntake.allowCreation(scope);
                 var accepted = store.insert(id, actor, request, prepared.hash(), type, current, now, proof.ownerIdentityRevision(),
                         AuthzRequestScope.requireCurrent().context().companyId());
+                if(hrOriginal!=null)hrOriginal.record(id,accepted,actor,prepared.hash());
+                if(scope!=null)hrIntake.record(scope,ListingHrScopeAdmission.Kind.APPLICATION,accepted.applicationId());
                 // The unique-key insert itself can wait. Never commit after that wait with an expired proof.
                 requireLive(actor, proof.expiresAt(), Instant.now());
                 return accepted;
@@ -218,6 +234,7 @@ public class ListingApplicationService {
                         throw ListingDelistConflict.LISTING_VERSION_CONFLICT.failure();
                     }
                     requireLive(actor, verifiedOwner.expiresAt(), Instant.now());
+                    if(hrParentFence!=null)hrParentFence.requireUnreserved(id);
                     int changed = jdbc.update("""
                             UPDATE listing_info SET status='ON_SALE',version=version+1,updated_at=CURRENT_TIMESTAMP
                             WHERE id=? AND version=? AND status=? AND deleted=0

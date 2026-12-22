@@ -45,6 +45,17 @@ public class ListingTransferReviewQueueService {
                     WHERE c.listing_id=l.id AND c.signing_id=r.signing_id)
             """;
 
+    private static final String PRIOR_REPORTER=" AND s.actor_user_id=r.actor_user_id AND s.broker_id=d.broker_id";
+    private static final String CONTINUATION_PENDING=PENDING.replace(PRIOR_REPORTER,"""
+                  AND ((s.actor_user_id=r.actor_user_id AND s.broker_id=d.broker_id) OR EXISTS (
+                      SELECT 1 FROM listing_hr_transfer_continuation x JOIN listing_hr_transfer_handler y
+                        ON y.signing_id=x.signing_id AND y.case_ref=x.case_ref AND y.version_no=x.version_no AND y.effect_id=x.effect_id
+                       AND y.original_actor=r.actor_user_id AND y.original_broker=d.broker_id AND y.company_id=r.registered_company_id
+                       AND y.next_actor=x.actual_actor AND y.next_broker=x.actual_broker
+                      WHERE x.submission_id=s.submission_id AND x.signing_id=r.signing_id AND x.actual_actor=s.actor_user_id AND x.actual_broker=s.broker_id))
+            """) + """
+              AND NOT EXISTS (SELECT 1 FROM listing_hr_transfer_handler m WHERE m.signing_id=r.signing_id AND m.listing_id=l.id AND m.next_actor=?)
+            """;
     private static final String TERMINATED_SCOPE = BOUND_REGISTRATION + """
             JOIN listing_transfer_termination t ON t.listing_id=l.id AND t.signing_id=r.signing_id
                 AND t.released_hold_id=r.initial_hold_id AND t.revision_after=r.registration_revision
@@ -59,6 +70,19 @@ public class ListingTransferReviewQueueService {
             """ + ListingSigningCurrentVersionService.COLLABORATION_BUYER_EXCLUSION;
 
     private final JdbcTemplate jdbc;
+    private ListingHrUnsignedSigning hrUnsigned;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindHrUnsignedSigning(ListingHrUnsignedSigning actual){hrUnsigned=actual;}
+    private ListingHrCollaborationBuyer hrBuyer;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindHrCollaborationBuyer(ListingHrCollaborationBuyer candidate){hrBuyer=candidate;}
+    private String firstHandoffScope(String sql){
+        var first=hrUnsigned==null?sql:ListingHrUnsignedSigning.transferMaterialScope(sql);
+        return hrBuyer==null?first:ListingHrCollaborationBuyer.reviewerScope(first);
+    }
+    private ListingHrReturnedTransfer hrReturned;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindHrReturnedTransfer(ListingHrReturnedTransfer actual) { hrReturned=actual; }
     private final ListingTransferReviewScopeProperties scope;
 
     public ListingTransferReviewQueueService(JdbcTemplate jdbc, ListingTransferReviewScopeProperties scope) {
@@ -74,6 +98,7 @@ public class ListingTransferReviewQueueService {
 
     // 办结后仍核对原批准范围，不能用已经出队的待审条件拒绝原回执。
     boolean canReviewApproved(long listing, UUID signing) {
+        if (hrReturned!=null) hrReturned.excludeActualReviewer(listing,signing.toString(),AuthzRequestScope.actorId());
         return inCompanyScope(APPROVED_SCOPE + SAME_COMPANY_APPROVED, listing, signing);
     }
 
@@ -81,18 +106,22 @@ public class ListingTransferReviewQueueService {
     boolean canReplayTermination(long listing, UUID signing) {
         Long company = queueCompany();
         long actor = AuthzRequestScope.actorId();
-        return company != null && Boolean.TRUE.equals(jdbc.queryForObject("SELECT EXISTS(SELECT 1 " + TERMINATED_SCOPE
+        return company != null && Boolean.TRUE.equals(jdbc.queryForObject("SELECT EXISTS(SELECT 1 " + firstHandoffScope(TERMINATED_SCOPE)
                 + " AND l.id=? AND r.signing_id=? AND t.actor_user_id=?)",
                 Boolean.class, company, actor, actor, listing, signing.toString(), actor));
     }
 
     boolean canReadPending(long listing, UUID signing) {
-        return inCompanyScope(PENDING, listing, signing);
+        if (hrReturned==null) return inCompanyScope(PENDING, listing, signing);
+        var company=queueCompany(); long actor=AuthzRequestScope.actorId();
+        hrReturned.excludeActualReviewer(listing,signing.toString(),actor);
+        return company!=null && Boolean.TRUE.equals(jdbc.queryForObject("SELECT EXISTS(SELECT 1 "+firstHandoffScope(CONTINUATION_PENDING)
+                +" AND l.id=? AND r.signing_id=?)",Boolean.class,company,actor,actor,actor,listing,signing.toString()));
     }
 
     private boolean inCompanyScope(String fromAndWhere, long listing, UUID signing) {
         Long company = queueCompany();
-        return company != null && Boolean.TRUE.equals(jdbc.queryForObject("SELECT EXISTS(SELECT 1 " + fromAndWhere
+        return company != null && Boolean.TRUE.equals(jdbc.queryForObject("SELECT EXISTS(SELECT 1 " + firstHandoffScope(fromAndWhere)
                 + " AND l.id=? AND r.signing_id=?)", Boolean.class, company, AuthzRequestScope.actorId(), AuthzRequestScope.actorId(), listing, signing.toString()));
     }
 
@@ -101,12 +130,16 @@ public class ListingTransferReviewQueueService {
         if (company == null) throw denied();
         if (limit < 1 || limit > 50) throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
         long actor = AuthzRequestScope.actorId();
+        boolean hr=hrReturned!=null;
+        String filtered=firstHandoffScope(hr?CONTINUATION_PENDING:PENDING);
         var args = new ArrayList<Object>(List.of(company, actor, actor));
+        if (hr) args.add(actor);
         String seek = "";
         if (after != null) {
             // 游标也要在本公司当前待审范围内；材料出队后请从首页刷新。
-            var anchor = jdbc.query("SELECT s.submitted_ms " + PENDING + " AND s.submission_id=?",
-                    (r, n) -> r.getLong(1), company, actor, actor, after.toString());
+            var anchorArgs=new ArrayList<Object>(args); anchorArgs.add(after.toString());
+            var anchor = jdbc.query("SELECT s.submitted_ms " + filtered + " AND s.submission_id=?",
+                    (r, n) -> r.getLong(1), anchorArgs.toArray());
             if (anchor.size() != 1) throw denied();
             seek = " AND (s.submitted_ms>? OR (s.submitted_ms=? AND s.submission_id>?))";
             args.addAll(List.of(anchor.get(0), anchor.get(0), after.toString()));
@@ -114,7 +147,7 @@ public class ListingTransferReviewQueueService {
         args.add(limit + 1);
         // 列表只返回定位与版本；退回件、旧版和已办结件不在待审队列。
         var rows = jdbc.query("SELECT l.id,r.signing_id,s.submission_id,s.evidence_revision,s.submitted_ms "
-                + PENDING + seek + " ORDER BY s.submitted_ms,s.submission_id LIMIT ?", (r, n) -> new Item(
+                + filtered + seek + " ORDER BY s.submitted_ms,s.submission_id LIMIT ?", (r, n) -> new Item(
                 r.getLong(1), r.getString(2), r.getString(3), r.getLong(4), Instant.ofEpochMilli(r.getLong(5))), args.toArray());
         if (!company.equals(queueCompany())) throw denied();
         var items = List.copyOf(rows.subList(0, Math.min(rows.size(), limit)));

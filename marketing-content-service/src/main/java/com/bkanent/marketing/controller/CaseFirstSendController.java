@@ -74,8 +74,10 @@ public class CaseFirstSendController {
     public ResponseEntity<ApiResponse<CaseFirstSendWorkflow.Receipt>> confirm(
             @PathVariable(name = "accountId") long accountId, @RequestBody byte[] raw) {
         try {
+            CaseFirstSendWorkflow.Command command=reader.readValue(raw);
+            if(Boolean.TRUE.equals(command.internalDepartmentMq()))throw CampaignDomainException.invalid("internal MQ is not direct send");
             return ResponseEntity.ok().cacheControl(CacheControl.noStore())
-                    .body(ApiResponse.ok(workflow.confirmFirstSend(accountId, reader.readValue(raw))));
+                    .body(ApiResponse.ok(workflow.confirmFirstSend(accountId, command)));
         } catch (java.io.IOException malformed) {
             throw CampaignDomainException.invalid("invalid case first send confirmation");
         }

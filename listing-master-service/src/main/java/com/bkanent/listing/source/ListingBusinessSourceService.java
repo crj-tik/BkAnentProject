@@ -30,6 +30,9 @@ public class ListingBusinessSourceService {
     private static final int MAX_LIMIT = 100;
     private static final int MAX_REFS = 20;
     private final ListingSourceAdapter source;
+    private com.bkanent.listing.service.ListingHrStoreContinuation hrContinuation;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindHrContinuation(com.bkanent.listing.service.ListingHrStoreContinuation source){hrContinuation=source;}
 
     public ListingBusinessSourceService(ListingSourceAdapter source) {
         this.source = source;
@@ -86,6 +89,16 @@ public class ListingBusinessSourceService {
         validateBatchReadResult(List.of(versionRef), List.of(item));
         if (!scope.equals(requireWorkflowReadScope())) throw ListingBusinessApiException.authenticationRequired();
         return item;
+    }
+
+    public ListingSnapshotBatchReadItem readWorkflowSnapshot(ListingRef ref,String purpose,String run) {
+        var continued=com.bkanent.common.authz.HrHandoffStoreContinuation.parse(run);
+        if(continued==null)return readWorkflowSnapshot(ref);
+        if(!run.equals(A2aCredentialContext.required().authorizationContext().runId()))
+            throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        if(hrContinuation==null||!"legacy-local".equals(ref.sourceSystem())||!Long.toString(continued.listing()).equals(ref.sourceId())
+                ||!(source instanceof LegacyLocalListingSourceAdapter local))throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        return hrContinuation.read(continued,purpose,original->local.readContinuationSnapshot(ref,original,continued.listingVersion()));
     }
 
     public ListingMarketingCandidatePage.Item checkWorkflowTradeSource(ListingMarketingCandidateCheckInput input) {

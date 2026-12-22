@@ -197,6 +197,67 @@ class AuthAuthorizationRpcServiceImplTest {
     }
 
     @Test
+    void adoptedBuyerRegistrationRequiresCurrentUniqueOriginalStoreAndBindsExactChoice() throws Exception {
+        var f=new SigningFixture();
+        f.base.properties.getTrustedCallers().get("listing-key").setOperations(Set.of("CHECK_SIGNING_REGISTRATION_PAIR"));
+        f.role(7,100,41L,SigningRegistrationQualification.SELLER_OPERATIONS,"ACTIVE",2);
+        f.role(8,100,42L,SigningRegistrationQualification.BUYER_OPERATIONS,"ACTIVE",2,882L);
+        var seller=f.entry(7,111);
+        var old=registration(11,8,17);
+        var exact=new SigningRegistrationQualification.Request(old.listingId(),old.listingVersion(),old.collaborationId(),old.collaborationVersion(),
+                old.buyerUserId(),old.seller(),old.buyer(),new SigningRegistrationQualification.HrBuyerScope(882L,"a".repeat(64),"b".repeat(64)));
+        assertThatThrownBy(()->f.base.service.checkSigningRegistrationPair(exact,seller,f.registrationProof(exact,seller,112)))
+                .hasMessage("PERMISSION_DENIED");
+        org.springframework.test.util.ReflectionTestUtils.setField(f.base.service,"hrBuyerRegistration",true);
+        var ds=new org.springframework.jdbc.datasource.DriverManagerDataSource("jdbc:h2:mem:hr_exact_buyer_store;DB_CLOSE_DELAY=-1","sa","");
+        var j=new org.springframework.jdbc.core.JdbcTemplate(ds);
+        j.execute("CREATE TABLE auth_org_unit(id BIGINT PRIMARY KEY,parent_id BIGINT,org_type VARCHAR(20),status VARCHAR(20))");
+        j.execute("CREATE TABLE auth_org_membership(user_id BIGINT,org_id BIGINT,is_primary BOOLEAN,status VARCHAR(20),valid_from TIMESTAMP,valid_until TIMESTAMP)");
+        j.update("INSERT INTO auth_org_unit VALUES (882,100,'STORE','ACTIVE'),(883,100,'STORE','ACTIVE')");
+        j.update("INSERT INTO auth_org_membership VALUES (8,882,TRUE,'ACTIVE',NULL,NULL)");
+        var real=new AuthorizationRepository(j,new org.springframework.jdbc.datasource.DataSourceTransactionManager(ds));
+        doAnswer(c->real.hasUniqueCurrentStore(c.getArgument(0),c.getArgument(1),c.getArgument(2),c.getArgument(3)))
+           .when(f.base.repository).hasUniqueCurrentStore(anyLong(),anyLong(),anyLong(),any());
+        var proof=f.registrationProof(exact,seller,113);
+        var answer=f.base.service.checkSigningRegistrationPair(exact,seller,proof);
+        assertThat(SigningRegistrationQualification.verifyGrant(exact,new SigningRegistrationQualification.Grant(proof,answer),
+                seller,f.base.authorityKeys(),f.base.clock.instant()).buyerBrokerId()).isEqualTo(42);
+        assertThatThrownBy(()->SigningRegistrationQualification.verifyGrant(old,new SigningRegistrationQualification.Grant(proof,answer),
+                seller,f.base.authorityKeys(),f.base.clock.instant())).hasMessage("PERMISSION_DENIED");
+        j.update("INSERT INTO auth_org_membership VALUES (8,883,FALSE,'ACTIVE',NULL,NULL)");
+        assertThatThrownBy(()->f.base.service.checkSigningRegistrationPair(exact,seller,f.registrationProof(exact,seller,114)))
+                .hasMessage("PERMISSION_DENIED");
+        j.update("DELETE FROM auth_org_membership WHERE org_id=883");
+        f.role(8,100,42L,SigningRegistrationQualification.BUYER_OPERATIONS,"ACTIVE",3,883L);
+        assertThatThrownBy(()->f.base.service.checkSigningRegistrationPair(exact,seller,f.registrationProof(exact,seller,115)))
+                .hasMessage("PERMISSION_DENIED");
+        System.out.println("HR_DUAL_ACTUAL_BUYER_CURRENT_ORIGINAL_STORE_SERVER_QUALIFICATION_OK");
+    }
+
+    @Test
+    void listingInviteStoreIsNarrowSignatureBoundAndAbsentFromLegacyPair() throws Exception {
+        var fixture=new SigningFixture();
+        fixture.role(7,100,41L,List.of(SigningBrokerPair.INVITE),"ACTIVE",2,881L);
+        fixture.role(8,100,42L,List.of(SigningBrokerPair.RECEIVE),"ACTIVE",2,882L);
+        var actor=fixture.entry(7,121);
+        var old=new SigningBrokerPair.Request(11,5,8,true);
+        var scoped=new SigningBrokerPair.Request(11,5,8,true,true);
+        var legacy=fixture.base.service.checkSigningBrokerPair(old,actor,fixture.proof(old,actor,122));
+        assertThat(legacy.inviteBuyerStore()).isNull();
+        assertThatThrownBy(()->fixture.base.service.checkSigningBrokerPair(scoped,actor,fixture.proof(scoped,actor,123))).hasMessage("PERMISSION_DENIED");
+        org.springframework.test.util.ReflectionTestUtils.setField(fixture.base.service,"hrScopeForInvite",true);
+        java.util.concurrent.atomic.AtomicBoolean active=new java.util.concurrent.atomic.AtomicBoolean(true);
+        doAnswer(call->active.get()).when(fixture.base.repository).hasUniqueCurrentStore(8,100,882,fixture.base.clock.instant());
+        var p=fixture.proof(scoped,actor,124);
+        var r=fixture.base.service.checkSigningBrokerPair(scoped,actor,p);
+        assertThat(SigningBrokerPair.verify(r,p,fixture.base.authorityKeys(),fixture.base.clock.instant()).inviteBuyerStore()).isEqualTo(882L);
+        assertThatThrownBy(()->SigningBrokerPair.verify(r,fixture.proof(old,actor,124),fixture.base.authorityKeys(),fixture.base.clock.instant()))
+                .isInstanceOf(AuthzException.class);
+        active.set(false);
+        assertThatThrownBy(()->fixture.base.service.checkSigningBrokerPair(scoped,actor,fixture.proof(scoped,actor,125))).hasMessage("PERMISSION_DENIED");
+    }
+
+    @Test
     void correctionGrantBindsSpecificSnapshotAndBothCurrentCorrectionPermissions() throws Exception {
         var f = new SigningFixture();
         f.base.properties.getTrustedCallers().get("listing-key").setOperations(Set.of("CHECK_SIGNING_CORRECTION_PAIR"));
@@ -265,8 +326,13 @@ class AuthAuthorizationRpcServiceImplTest {
         }
 
         void role(long user, long company, Long broker, List<String> operations, String status, long revision) {
+            role(user,company,broker,operations,status,revision,null);
+        }
+
+        void role(long user,long company,Long broker,List<String> operations,String status,long revision,Long exactStore){
             var ids = new java.util.HashMap<>(Map.of("COMPANY", company, "STORE", user + 300));
             if (broker != null) ids.put("BROKER", broker);
+            if(exactStore!=null)ids.put(AuthzContract.ORG_STORE_IDENTITY,exactStore);
             when(base.repository.snapshot(eq(user), any())).thenReturn(Optional.of(new EffectivePermissionService.Snapshot(
                     user, revision, 1, status, false, 1, operations, user == 8 ? Instant.ofEpochSecond(base.now + 7) : null, ids)));
             when(base.repository.currentVersion(user)).thenReturn(Optional.of(new AuthorizationRepository.UserVersion(

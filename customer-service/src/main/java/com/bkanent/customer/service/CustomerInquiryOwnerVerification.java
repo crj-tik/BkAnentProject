@@ -17,6 +17,9 @@ public class CustomerInquiryOwnerVerification {
     private final JdbcTemplate jdbc;
     private final ListingInquiryVerifyClient listing;
     private final TransactionTemplate tx;
+    private CustomerHrCaseBusinessFence caseFence;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindHrCaseFence(CustomerHrCaseBusinessFence fence){this.caseFence=fence;}
 
     public CustomerInquiryOwnerVerification(JdbcTemplate jdbc, ListingInquiryVerifyClient listing,
                                             PlatformTransactionManager transactions) {
@@ -55,6 +58,7 @@ public class CustomerInquiryOwnerVerification {
             if (!actor.equals(actor(id,"POST"))) throw denied();
             var existing=receipt(id,actor,command.requestId());
             if (existing!=null) return existing;
+            if(caseFence!=null)caseFence.requireInquiryWrite(id,actor.user(),actor.broker());
             if (!prior.equals(current) || current.generation()==Long.MAX_VALUE) throw conflict();
             requireOrigin(current,actor);
             long now=Instant.now().toEpochMilli(), next=current.generation()+1;
@@ -94,6 +98,7 @@ public class CustomerInquiryOwnerVerification {
                 r.getString(5),r.getTimestamp(6),r.getLong(7)),id,actor.user(),actor.broker())
                 .stream().findFirst().orElseThrow(CustomerInquiryOwnerVerification::denied);
         if (lock ? !lockedCustomer.equals(row.customerId()) : !customerOwned(row.customerId(),actor,false)) throw denied();
+        if(caseFence!=null)caseFence.inquiry(id,actor.user(),actor.broker());
         return row;
     }
 

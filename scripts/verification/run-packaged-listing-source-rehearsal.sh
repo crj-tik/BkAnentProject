@@ -67,6 +67,65 @@ exact_viewing_anomaly="${BK_VIEWING_EXACT_ANOMALY_NATIVE:-0}"
 independent_text_probe="${BK_INDEPENDENT_TEXT_DRAFT_PROBE:-0}"
 handoff_participant_probe="${BK_HANDOFF_PARTICIPANT_GATEWAY_PROBE:-0}"
 handoff_admin_probe="${BK_HANDOFF_ADMIN_GATEWAY_PROBE:-0}"
+hr_ingress_probe="${BK_HANDOFF_HR_GATEWAY_PROBE:-0}"
+hr_managed_default_off_probe="${BK_HANDOFF_HR_RUNTIME_DEFAULT_OFF:-0}"
+hr_complete_probe="${BK_HANDOFF_HR_COMPLETE_NATIVE:-0}"
+hr_nonempty_probe="${BK_HANDOFF_HR_NONEMPTY_NATIVE:-0}"
+hr_linked_probe="${BK_HANDOFF_HR_LINKED_SAVE_NATIVE:-0}"
+hr_combined_probe="${BK_HANDOFF_HR_COMBINED_NATIVE:-0}"
+hr_station_rights_probe="${BK_HANDOFF_HR_STATION_SIGNING_RIGHTS_NATIVE:-0}"
+hr_shared_root_probe="${BK_HANDOFF_HR_SHARED_ROOT_NATIVE:-0}"
+hr_multimember_probe="${BK_HANDOFF_HR_MULTIMEMBER_NATIVE:-0}"
+hr_multi_listings_probe="${BK_HANDOFF_HR_MULTI_LISTINGS_NATIVE:-0}"
+hr_store_continuation_probe="${BK_HANDOFF_HR_STORE_CONTINUATION_NATIVE:-0}"
+hr_store_original_review_probe="${BK_HANDOFF_HR_ORIGINAL_STORE_REVIEW_NATIVE:-0}"
+hr_completed_trade_probe="${BK_HANDOFF_HR_COMPLETED_TRADE_NATIVE:-0}"
+hr_internal_case_mq_probe="${BK_HANDOFF_HR_INTERNAL_CASE_MQ_NATIVE:-0}"
+hr_internal_case_group_mq_probe="${BK_HANDOFF_HR_INTERNAL_CASE_GROUP_MQ_NATIVE:-0}"
+[[ "$hr_internal_case_group_mq_probe" == 0 || ( "$hr_internal_case_group_mq_probe" == 1 && "$hr_internal_case_mq_probe" == 1 ) ]] || exit 64
+[[ "$hr_internal_case_mq_probe" == 0 || ( "$hr_internal_case_mq_probe" == 1 && "$hr_completed_trade_probe" == 1 &&
+    "$hr_complete_probe" == 1 && "$mode" == --source-only && -n "${ROCKETMQ_HOME:-}" ) ]] || exit 64
+[[ "$hr_completed_trade_probe" == 0 || ( "$hr_completed_trade_probe" == 1 && "$hr_store_original_review_probe" == 1 ) ]] || exit 64
+[[ "$hr_store_original_review_probe" == 0 || ( "$hr_store_original_review_probe" == 1 && "$hr_store_continuation_probe" == 1 ) ]] || exit 64
+[[ "$hr_store_continuation_probe" == 0 || ( "$hr_store_continuation_probe" == 1 && "$hr_multi_listings_probe" == 1 ) ]] || exit 64
+[[ "$hr_multi_listings_probe" == 0 || ( "$hr_multi_listings_probe" == 1 && "$hr_multimember_probe" == 1 ) ]] || exit 64
+[[ "$hr_multimember_probe" == 0 || ( "$hr_multimember_probe" == 1 && "$hr_shared_root_probe" == 1 && "$mode" == --source-only ) ]] || exit 64
+[[ "$hr_shared_root_probe" == 0 || ( "$hr_shared_root_probe" == 1 && "$hr_combined_probe" == 1 && "$hr_station_rights_probe" == 0 && "$mode" == --source-only ) ]] || exit 64
+hr_dual_pending_probe="${BK_HANDOFF_HR_ORIGINAL_DUAL_PENDING_NATIVE:-0}"
+[[ "$hr_dual_pending_probe" == 0 || ( "$hr_dual_pending_probe" == 1 && "$hr_station_rights_probe" == 1 && "$mode" == --source-only ) ]] || exit 64
+hr_station_precommit_probe="${BK_HANDOFF_HR_STATION_PRECOMMIT_NEGATIVE_NATIVE:-0}"
+if [[ "$hr_station_precommit_probe" != 0 && "$hr_station_precommit_probe" != 1 ]] ||
+   [[ "$hr_station_precommit_probe" == 1 && "$hr_station_rights_probe" != 1 ]]; then
+    printf '%s\n' '站内作废前置负例必须使用同一隔离营销交接候选' >&2; exit 2
+fi
+[[ "$hr_station_rights_probe" == 0 || ( "$hr_station_rights_probe" == 1 && "$hr_combined_probe" == 1 && "$mode" == --source-only ) ]] || exit 64
+[[ "$hr_combined_probe" == 0 || ( "$hr_combined_probe" == 1 && "$hr_linked_probe" == 1 && "$mode" == --source-only ) ]] || exit 64
+[[ "$hr_linked_probe" == 0 || ( "$hr_linked_probe" == 1 && "$hr_complete_probe" == 1 && "$hr_nonempty_probe" == 0 && "$mode" == --source-only ) ]] || exit 64
+[[ "$hr_nonempty_probe" == 0 || ( "$hr_nonempty_probe" == 1 && "$hr_complete_probe" == 1 ) ]] || exit 64
+[[ "$hr_complete_probe" == 0 || ( "$hr_complete_probe" == 1 && "$hr_ingress_probe" == 1 && "$mode" == --source-only ) ]] || exit 64
+[[ "$hr_managed_default_off_probe" == 0 || ( "$hr_managed_default_off_probe" == 1 && "$store_save_probe" == 1
+    && "$store_save_witness_probe" == 0 && "$hr_ingress_probe" == 0 && "$hr_complete_probe" == 0 && "$mode" == --source-only
+    && "${BK_STORE_SAVE_TEST_STAGE:-prepare}" == prepare
+    && "${BK_ONSALE_MQ_PROBE:-0}" == 0 && "${BK_SAME_HOUSE_MQ_PROBE:-0}" == 0 && -z "${BK_ONSALE_FRONTEND_DIR:-}"
+    && "$(awk -F: 'NR>2 {gsub(/ /,"",$1);print $1}' /proc/net/dev)" == lo
+    && -z "$(awk 'NR>1 && $1 != "lo" {print $1}' /proc/net/route)"
+    && -z "$(awk 'NF && $NF != "lo" {print $NF}' /proc/net/ipv6_route)" ) ]] || exit 64
+if [[ "$hr_complete_probe" == 1 ]]; then
+    # 不进入 Broker、页面、外部账号或任何旧专项探针。现有 HR guard 再验证仅有 lo。
+    [[ "${BK_ONSALE_MQ_PROBE:-0}" == 0 && "${BK_SAME_HOUSE_MQ_PROBE:-0}" == 0 &&
+       "${BK_INDEPENDENT_TEXT_DEPARTMENT_PROBE:-0}" == 0 && "${BK_INDEPENDENT_TEXT_DEPARTMENT_QUEUE_PROBE:-0}" == 0 &&
+       "$(awk 'NR>1 && $1 != "lo" {print $1}' /proc/net/route)" == "" &&
+       "$(awk 'NF && $NF != "lo" {print $NF}' /proc/net/ipv6_route)" == "" ]] || exit 64
+fi
+if [[ "$hr_ingress_probe" != 0 ]]; then
+    [[ "$hr_ingress_probe" == 1 && "$mode" == --source-only && "$independent_text_probe" == 0 && "$handoff_admin_probe" == 0
+       && "$handoff_participant_probe" == 0 && "$registration_day_probe" == 0 && "$inquiry_day_probe" == 0 && "$store_save_probe" == 0
+       && "$viewing_inbox_chain" == 0 && "$appointment_inbox" == 0 && "${BK_DERIVATIVE_INBOX_PROBE:-0}" == 0
+       && "${BK_EXTERNAL_LOSS_INBOX_PROBE:-0}" == 0 && -z "${BK_ONSALE_FRONTEND_DIR:-}"
+       && "$(awk -F: 'NR>2 {gsub(/ /,"",$1);print $1}' /proc/net/dev)" == lo ]] || exit 64
+    # 复用现有本地原生五进程模式；分流到 HR 专用探针，不会跑纯文业务或 Broker。
+    independent_text_probe=1
+fi
 if [[ "$handoff_admin_probe" == 1 ]]; then
     [[ "$handoff_participant_probe" == 0 && "$mode" == --source-only && "$registration_day_probe" == 0
         && "$inquiry_day_probe" == 0 && "$viewing_inbox_chain" == 0 && "${BK_DERIVATIVE_INBOX_PROBE:-0}" == 0 && "${BK_EXTERNAL_LOSS_INBOX_PROBE:-0}" == 0 && "$appointment_inbox" == 0 ]] || exit 64
@@ -196,12 +255,12 @@ if [[ "$registration_day_probe" == 1 || "$viewing_inbox_chain" == 1 || "$derivat
     native_auth=true; native_customer=true; native_listing=true; native_marketing=true
     source "$p/packaged-sale-native-mysql.sh"
 fi
-if [[ "$store_save_probe" == 1 ]]; then
+if [[ "$store_save_probe" == 1 || "$hr_complete_probe" == 1 ]]; then
     native_auth=true; native_customer=true; native_listing=true; native_marketing=true; native_internal=true
     source "$p/packaged-sale-native-mysql.sh"
 fi
 live_sale=false
-if [[ "$mode" == --actual-sale-mq || "$store_save_probe" == 1 ]]; then
+if [[ "$mode" == --actual-sale-mq || "$store_save_probe" == 1 || "$hr_complete_probe" == 1 ]]; then
     live_sale=true
     source "$p/packaged-sale-runtime.sh"
 fi
@@ -265,7 +324,7 @@ register_packaged_app() {
     stored=("$@")
     app_names+=("$name")
     launch_packaged_app "$name"
-    if [[ -n "${BK_ONSALE_FRONTEND_DIR:-}" || "$appointment_inbox" == 1 || "$registration_day_probe" == 1 || "$store_save_probe" == 1 ]]; then wait_frontend_mq_app_rpc "$name"; fi
+    if [[ -n "${BK_ONSALE_FRONTEND_DIR:-}" || "$appointment_inbox" == 1 || "$registration_day_probe" == 1 || "$store_save_probe" == 1 || "$hr_complete_probe" == 1 ]]; then wait_frontend_mq_app_rpc "$name"; fi
 }
 stop_packaged_apps() {
     local name
@@ -288,7 +347,7 @@ java_bin="${JAVA_HOME:+$JAVA_HOME/bin/}java"
 jar_bin="${JAVA_HOME:+$JAVA_HOME/bin/}jar"
 java_env=(env -i PATH="$PATH" HOME="$w" LANG=C.UTF-8 DUBBO_IP_TO_BIND=::1 DUBBO_IP_TO_REGISTRY=::1)
 java_local=("${java_env[@]}" "$java_bin")
-if [[ -n "${BK_ONSALE_FRONTEND_DIR:-}" || "$appointment_inbox" == 1 || "$registration_day_probe" == 1 || "$store_save_probe" == 1 ]]; then
+if [[ -n "${BK_ONSALE_FRONTEND_DIR:-}" || "$appointment_inbox" == 1 || "$registration_day_probe" == 1 || "$store_save_probe" == 1 || "$hr_complete_probe" == 1 ]]; then
     # 仅限制并行隔离制品的资源占用，保留各层的正式超时与鉴权。
     java_local+=(-Xmx512m -XX:ActiveProcessorCount=3 -XX:+UseSerialGC)
 fi
@@ -301,6 +360,13 @@ openssl rand -hex 25 > "$w/pass"
 openssl rand -hex 32 > "$w/customer-shared"
 openssl rand -hex 32 > "$w/marketing-shared"
 key_types=(auth gateway listing customer)
+if [[ "$hr_ingress_probe" == 1 || "$hr_managed_default_off_probe" == 1 ]]; then key_types+=(hr-fixture hr-untrusted); fi
+if [[ "$hr_complete_probe" == 1 ]]; then key_types+=(hr-case-marketing source-customer source-listing source-marketing source-agent); fi
+if [[ "$hr_nonempty_probe" == 1 ]]; then key_types+=(listing-day-store customer-inquiry-day formal-appointment-day); fi
+if [[ "$hr_linked_probe" == 1 && "$hr_combined_probe" == 0 ]]; then key_types+=(listing-day-store); fi
+if [[ "$hr_combined_probe" == 1 ]]; then
+    key_types+=(listing-day-store customer-inquiry-day formal-appointment-day listing-draft-day-store listing-single-sign-submit listing-transfer-first-store listing-transfer-correction-store)
+fi
 if [[ "$exact_viewing_anomaly" == 1 ]]; then key_types+=(viewing-history-customer); fi
 if [[ "$handoff_participant_probe" == 1 ]]; then key_types+=(handoff-participant); fi
 if [[ "$handoff_admin_probe" == 1 ]]; then key_types+=(handoff-admin); fi
@@ -310,13 +376,14 @@ if [[ "$formal_appointment_day_probe" == 1 ]]; then key_types+=(formal-appointme
 if [[ "$signing_draft_day_probe" == 1 || "$single_signing_submit_day_probe" == 1 ]]; then key_types+=(listing-draft-day-store); fi
 if [[ "$single_signing_submit_day_probe" == 1 || "$dual_registration_day_probe" == 1 || "$single_resubmit_day_probe" == 1 ]]; then key_types+=(listing-single-sign-submit); fi
 if [[ "$single_resubmit_day_probe" == 1 ]]; then key_types+=(listing-single-sign-resubmit); fi
-if [[ "$dual_registration_day_probe" == 1 ]]; then key_types+=(listing-dual-registration); fi
+if [[ "$dual_registration_day_probe" == 1 || "$hr_dual_pending_probe" == 1 ]]; then key_types+=(listing-dual-registration); fi
 if [[ "$dual_resubmit_day_probe" == 1 ]]; then key_types+=(listing-dual-resubmit); fi
 if [[ "$transfer_first_day_probe" == 1 || "$transfer_correction_day_probe" == 1 ]]; then key_types+=(listing-transfer-first-store); fi
 if [[ "$transfer_correction_day_probe" == 1 ]]; then key_types+=(listing-transfer-correction-store); fi
 if [[ "$appointment_inbox" == 1 ]]; then key_types+=(notification listing-notice); fi
 if [[ "$derivative_inbox" == 1 ]]; then key_types+=(marketing-derivative); fi
 if "$live_sale"; then key_types+=(agent marketing); fi
+if [[ "$hr_shared_root_probe" == 1 ]]; then key_types+=(hr-shared-root-media); fi
 for type in "${key_types[@]}"; do
     openssl genpkey -algorithm ED25519 -out "$w/$type.pem"
     openssl pkey -in "$w/$type.pem" -pubout -outform DER | base64 -w0 > "$w/$type.pub"
@@ -469,6 +536,13 @@ PY
 )
 for fragment in auth-redis auth-agent-trust auth-a2a listing-a2a marketing-a2a; do : > "$w/$fragment.yaml"; done
 if "$live_sale"; then start_live_sale_dependencies; prepare_live_sale_yaml; fi
+hr_auth_props=(); hr_customer_props=(); hr_listing_props=(); hr_agent_props=(); hr_marketing_props=()
+hr_customer_rpc=(); hr_listing_rpc=(); hr_agent_rpc=(); hr_marketing_rpc=()
+if [[ "$hr_complete_probe" == 1 ]]; then
+    source "$p/packaged-formal-hr-runtime.sh"
+    hr_full_scope_args
+    hr_full_prepare_native
+fi
 agent_audience=
 if "$live_sale"; then agent_audience=", agent-service"; fi
 notification_audience=
@@ -539,6 +613,52 @@ if [[ "$formal_appointment_day_probe" == 1 ]]; then
     enabled: false
     auth-key-id: formal-appointment-day-rehearsal
     auth-private-key-file: $w/formal-appointment-day.pem"
+fi
+if [[ "$hr_nonempty_probe" == 1 || "$hr_combined_probe" == 1 ]]; then
+    daily_directory_yaml="    work-store-history-enabled: true
+    listing-registration-day-store-enabled: true
+    customer-inquiry-day-store-enabled: true
+    listing-viewing-appointment-day-store-enabled: true"
+    daily_auth_yaml="      listing-day-registration-rehearsal:
+        service: listing-master-service
+        public-key: $(cat "$w/listing-day-store.pub")
+        operations: [CHECK_LISTING_REGISTRATION_DAY_STORE]
+        audiences: [listing-master-service]"
+    inquiry_day_auth_yaml="      customer-inquiry-day-rehearsal:
+        service: customer-service
+        public-key: $(cat "$w/customer-inquiry-day.pub")
+        operations: [CHECK_CUSTOMER_INQUIRY_DAY_STORE]
+        audiences: [customer-service]"
+    formal_appointment_day_auth_yaml="      formal-appointment-day-rehearsal:
+        service: listing-master-service
+        public-key: $(cat "$w/formal-appointment-day.pub")
+        operations: [CHECK_LISTING_VIEWING_APPOINTMENT_DAY_STORE]
+        audiences: [listing-master-service]"
+    daily_listing_yaml="  registration-day-store:
+    enabled: true
+    auth-key-id: listing-day-registration-rehearsal
+    auth-private-key-file: $w/listing-day-store.pem"
+    inquiry_day_customer_yaml="  inquiry-day-store:
+    enabled: true
+    auth-key-id: customer-inquiry-day-rehearsal
+    auth-private-key-file: $w/customer-inquiry-day.pem"
+    formal_appointment_day_listing_yaml="  viewing-appointment-day-store:
+    enabled: true
+    auth-key-id: formal-appointment-day-rehearsal
+    auth-private-key-file: $w/formal-appointment-day.pem"
+fi
+if [[ "$hr_linked_probe" == 1 && "$hr_combined_probe" == 0 ]]; then
+    daily_directory_yaml="    work-store-history-enabled: true
+    listing-registration-day-store-enabled: true"
+    daily_auth_yaml="      listing-day-registration-rehearsal:
+        service: listing-master-service
+        public-key: $(cat "$w/listing-day-store.pub")
+        operations: [CHECK_LISTING_REGISTRATION_DAY_STORE]
+        audiences: [listing-master-service]"
+    daily_listing_yaml="  registration-day-store:
+    enabled: true
+    auth-key-id: listing-day-registration-rehearsal
+    auth-private-key-file: $w/listing-day-store.pem"
 fi
 draft_day_auth_yaml=
 draft_day_listing_yaml=
@@ -630,6 +750,19 @@ if [[ "$dual_registration_day_probe" == 1 ]]; then
     auth-key-id: listing-dual-registration-rehearsal
     auth-private-key-file: $w/listing-dual-registration.pem"
 fi
+if [[ "$hr_dual_pending_probe" == 1 ]]; then
+    # 合案仍需单经纪退回过户的原来源；双经纪使用独立原用途与短票，两条流程都不借签名。
+    dual_day_control_yaml="    listing-collaboration-registration-day-store-enabled: true"
+    dual_day_auth_yaml="      listing-dual-registration-rehearsal:
+        service: listing-master-service
+        public-key: $(cat "$w/listing-dual-registration.pub")
+        operations: [CHECK_LISTING_COLLABORATION_REGISTRATION_DAY_STORE]
+        audiences: [listing-master-service]"
+    dual_day_listing_yaml="  collaboration-registration-day-store:
+    enabled: true
+    auth-key-id: listing-dual-registration-rehearsal
+    auth-private-key-file: $w/listing-dual-registration.pem"
+fi
 single_resubmit_auth_yaml=
 single_resubmit_listing_yaml=
 single_resubmit_control_yaml=
@@ -662,6 +795,49 @@ if [[ "$dual_resubmit_day_probe" == 1 ]]; then
     enabled: false
     auth-key-id: listing-dual-resubmit-rehearsal
     auth-private-key-file: $w/listing-dual-resubmit.pem"
+fi
+if [[ "$hr_combined_probe" == 1 ]]; then
+    # 四份现有本人原件用途使用各自夹具密钥；不借相邻服务作用或外部接口。
+    draft_day_control_yaml="    listing-signing-draft-day-store-enabled: true"
+    draft_day_auth_yaml="      listing-draft-day-rehearsal:
+        service: listing-master-service
+        public-key: $(cat "$w/listing-draft-day-store.pub")
+        operations: [CHECK_LISTING_SIGNING_DRAFT_DAY_STORE]
+        audiences: [listing-master-service]"
+    draft_day_listing_yaml="  signing-draft-day-store:
+    enabled: true
+    auth-key-id: listing-draft-day-rehearsal
+    auth-private-key-file: $w/listing-draft-day-store.pem"
+    single_submit_control_yaml="    listing-single-signing-submission-day-store-enabled: true"
+    single_submit_auth_yaml="      listing-single-sign-submit-rehearsal:
+        service: listing-master-service
+        public-key: $(cat "$w/listing-single-sign-submit.pub")
+        operations: [CHECK_LISTING_SINGLE_SIGNING_SUBMISSION_DAY_STORE]
+        audiences: [listing-master-service]"
+    single_submit_listing_yaml="  single-signing-submission-day-store:
+    enabled: true
+    auth-key-id: listing-single-sign-submit-rehearsal
+    auth-private-key-file: $w/listing-single-sign-submit.pem"
+    transfer_day_control_yaml="    listing-transfer-first-day-store-enabled: true"
+    transfer_day_auth_yaml="      listing-transfer-first-rehearsal:
+        service: listing-master-service
+        public-key: $(cat "$w/listing-transfer-first-store.pub")
+        operations: [CHECK_LISTING_TRANSFER_FIRST_DAY_STORE]
+        audiences: [listing-master-service]"
+    transfer_day_listing_yaml="  transfer-first-day-store:
+    enabled: true
+    auth-key-id: listing-transfer-first-rehearsal
+    auth-private-key-file: $w/listing-transfer-first-store.pem"
+    correction_day_control_yaml="    listing-transfer-correction-day-store-enabled: true"
+    correction_day_auth_yaml="      listing-transfer-correction-rehearsal:
+        service: listing-master-service
+        public-key: $(cat "$w/listing-transfer-correction-store.pub")
+        operations: [CHECK_LISTING_TRANSFER_CORRECTION_DAY_STORE]
+        audiences: [listing-master-service]"
+    correction_day_listing_yaml="  transfer-correction-day-store:
+    enabled: true
+    auth-key-id: listing-transfer-correction-rehearsal
+    auth-private-key-file: $w/listing-transfer-correction-store.pem"
 fi
 correction_pair_operation=
 if [[ "$dual_resubmit_day_probe" == 1 ]]; then correction_pair_operation=", CHECK_SIGNING_CORRECTION_PAIR"; fi
@@ -781,7 +957,7 @@ namesrv=
 topic=
 register_packaged_app auth "${java_local[@]}" -jar "$authjar" --spring.profiles.active="$auth_profiles" --server.address=127.0.0.1 --server.port="$authport" \
   --dubbo.protocol.port="$authrpc" --spring.datasource.url="$db" --spring.sql.init.mode=never \
-  --spring.config.additional-location="$auth_configs"
+  --spring.config.additional-location="$auth_configs" "${hr_auth_props[@]}"
 base=(--server.address=127.0.0.1 --spring.sql.init.mode=never
     --spring.cloud.nacos.config.enabled=false --spring.cloud.nacos.discovery.enabled=false
     --spring.cloud.nacos.config.import-check.enabled=false --spring.cloud.service-registry.auto-registration.enabled=false
@@ -804,6 +980,17 @@ boot(){
         printf 'SYSTEM\n' > "$w/draft-approval-clock"
         loader+=",$w/isolated-expiry-clock.jar"
         args+=("-Dbk.rehearsal.draft.clock.file=$w/draft-approval-clock" "-Dloader.main=$initializer")
+    fi
+    if [[ "$config" == agent && "$hr_linked_probe" == 1 ]]; then
+        local initializer="com.bkanent.agent.client.PackagedStoreSaveLostResponse"
+        local compiled="$w/link-drop-class"
+        mkdir -p "$compiled" "$w/link-drop-agent-lib"
+        (cd "$w/link-drop-agent-lib"; "$jar_bin" xf "$root/agent-service/target/agent-service-1.0.0-SNAPSHOT.jar" BOOT-INF/lib BOOT-INF/classes)
+        "${JAVA_HOME:+$JAVA_HOME/bin/}javac" -cp "$w/link-drop-agent-lib/BOOT-INF/classes:$w/link-drop-agent-lib/BOOT-INF/lib/*" \
+            -d "$compiled" "$p/fixtures/PackagedStoreSaveLostResponse.java"
+        "$jar_bin" cf "$w/isolated-link-save-drop.jar" -C "$compiled" .
+        loader+=",$w/isolated-link-save-drop.jar"
+        args+=("-Dbk.rehearsal.linked.save.drop=1" "-Dbk.rehearsal.linked.save.multi=${hr_multimember_probe:-0}" "-Dloader.main=$initializer")
     fi
     local defaults=(--spring.datasource.username=sa --spring.datasource.password=)
     # MySQL 配置只由本次临时实例生成，不允许沿用 H2 凭据或现有部署配置。
@@ -949,7 +1136,7 @@ if [[ "$appointment_probe" == 1 || "$case_selection" == 1 || "$appointment_inbox
         printf 'isolated\n' > "$w/appointment-enabled"
     fi
 else
-    if [[ "$inquiry_day_probe" == 1 ]]; then
+    if [[ "$inquiry_day_probe" == 1 || "$hr_nonempty_probe" == 1 || "$hr_combined_probe" == 1 ]]; then
         auth_rpc=com.bkanent.common.authz.AuthAuthorizationRpcService
         unused+=("-D$inquiry_rpc=dubbo://[::1]:$listingrpc/$inquiry_rpc?serialization=fastjson2ctor"
                  "-D$auth_rpc=dubbo://[::1]:$authrpc/$auth_rpc?serialization=fastjson2ctor")
@@ -987,7 +1174,7 @@ if [[ "$exact_viewing_anomaly" == 1 ]]; then
     isolated_customer_args+=(--spring.profiles.active=local,viewing-history-rehearsal --server.max-http-request-header-size=32KB)
 fi
 boot customer-service customer "$customerdb" "$customerport" "$customerrpc" "${unused[@]}" "${isolated_customer_rpcs[@]}" \
-  "${inquiry_owner_verification_args[@]}" "${isolated_customer_args[@]}"
+  "${hr_customer_rpc[@]}" "${inquiry_owner_verification_args[@]}" "${isolated_customer_args[@]}" "${hr_customer_props[@]}"
 beacon_override=()
 beacon_port=1
 if "$live_sale"; then beacon_port="$authrpc"; fi
@@ -995,7 +1182,7 @@ beacon_override=("-Dcom.bkanent.common.rpc.A2aBeaconRpcService=dubbo://[::1]:$be
 mapfile -t unused < <(names RagPrincipalRpcService RagIndexRpcService RagRetrievalRpcService)
 if [[ "$appointment_probe" == 1 || "$case_selection" == 1 || "$appointment_inbox" == 1 ]]; then
     unused+=("${case_appointment_rpcs[@]}")
-elif [[ "$formal_appointment_day_probe" == 1 || "${BK_INQUIRY_OWNER_APPOINTMENT_PROBE:-0}" == 1 ]]; then
+elif [[ "$formal_appointment_day_probe" == 1 || "$hr_nonempty_probe" == 1 || "$hr_combined_probe" == 1 || "${BK_INQUIRY_OWNER_APPOINTMENT_PROBE:-0}" == 1 ]]; then
     endpoint=com.bkanent.common.rpc.ListingViewingAppointmentRpcService
     unused+=("-D$endpoint=dubbo://[::1]:$customerrpc/$endpoint?serialization=fastjson2ctor"
              "$(names ListingTemporaryAppointmentRpcService)")
@@ -1004,10 +1191,10 @@ else
 fi
 if [[ "$appointment_inbox" == 1 ]]; then boot_appointment_inbox; fi
 name=com.bkanent.common.rpc.CustomerProfileVerifyRpcService
-boot listing-master-service listing "$listingdb" "$listingport" "$listingrpc" "${unused[@]}" "${beacon_override[@]}" "${notice_rpc_args[@]}" \
+boot listing-master-service listing "$listingdb" "$listingport" "$listingrpc" "${unused[@]}" "${beacon_override[@]}" "${notice_rpc_args[@]}" "${hr_listing_rpc[@]}" \
   "-D$name=dubbo://[::1]:$customerrpc/$name?serialization=fastjson2ctor" \
   "-Dcom.bkanent.common.rpc.ListingSigningIdentityRpcService=dubbo://[::1]:$customerrpc/com.bkanent.common.rpc.ListingSigningIdentityRpcService?serialization=fastjson2ctor" \
-  "-Dcom.bkanent.common.authz.AuthAuthorizationRpcService=dubbo://[::1]:$authrpc/com.bkanent.common.authz.AuthAuthorizationRpcService?serialization=fastjson2ctor"
+  "-Dcom.bkanent.common.authz.AuthAuthorizationRpcService=dubbo://[::1]:$authrpc/com.bkanent.common.authz.AuthAuthorizationRpcService?serialization=fastjson2ctor" "${hr_listing_props[@]}"
 boot_packaged_gateway() {
 agent_audience_yaml=
 agent_route_yaml=
@@ -1024,7 +1211,18 @@ if "$native_auth" && [[ "${BK_SALE_MEASURE_AUTH_HEADERS:-0}" == 1 ]]; then
     gateway_auth_port="$(cat "$w/auth-meter-port")"
     [[ "$gateway_auth_port" =~ ^[0-9]{1,5}$ ]]
 fi
+hr_gateway_yaml=
+hr_gateway_args=()
+if [[ "$hr_ingress_probe" == 1 ]]; then
+    hr_gateway_yaml="handoff:
+  hr-rehearsal:
+    enabled: $([[ "$hr_complete_probe" == 1 ]] && echo true || echo false)
+    key-id: hr-fixture-key
+    public-key: $(cat "$w/hr-fixture.pub")"
+    hr_gateway_args=(--spring.profiles.active=handoff-hr-rehearsal)
+fi
 cat > "$w/gw.yml" <<YML
+$hr_gateway_yaml
 gateway:
   authorization:
     enabled: true
@@ -1069,7 +1267,7 @@ dubbo:
       url: "dubbo://[::1]:$authrpc/com.bkanent.common.authz.AuthAuthorizationRpcService?serialization=fastjson2ctor"
 YML
 register_packaged_app gateway "${java_local[@]}" "-Dcom.bkanent.common.authz.AuthAuthorizationRpcService=dubbo://[::1]:$authrpc/com.bkanent.common.authz.AuthAuthorizationRpcService?serialization=fastjson2ctor" \
-  -jar "$root/gateway/target/gateway-1.0.0-SNAPSHOT.jar" --server.address=127.0.0.1 --server.port="$gwport" --spring.config.location="file:$w/gw.yml" \
+  -jar "$root/gateway/target/gateway-1.0.0-SNAPSHOT.jar" --server.address=127.0.0.1 --server.port="$gwport" --spring.config.location="file:$w/gw.yml" "${hr_gateway_args[@]}" \
   --spring.cloud.nacos.config.enabled=false --spring.cloud.nacos.discovery.enabled=false --dubbo.application.name=gateway \
   --dubbo.registry.address=N/A --dubbo.application.qos-enable=false --dubbo.protocol.port="$gwrpc"
 }
@@ -1146,7 +1344,7 @@ fi
 
 image_props=()
 image_java=()
-if [[ "$mode" != --source-only ]]; then
+if [[ "$mode" != --source-only || "$hr_internal_case_mq_probe" == 1 ]]; then
     font="$(realpath "${BK_REHEARSAL_CJK_FONT:-/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc}")"
     [[ -r "$font" && "$font" =~ ^/[A-Za-z0-9/_.-]+$ ]]
     openssl req -x509 -newkey rsa:2048 -nodes -keyout "$w/image.key" -out "$w/image.pem" -days 1 \
@@ -1154,7 +1352,9 @@ if [[ "$mode" != --source-only ]]; then
     keytool_bin="${JAVA_HOME:+$JAVA_HOME/bin/}keytool"
     "$keytool_bin" -importcert -storetype PKCS12 -keystore "$w/fixture-trust.p12" -storepass changeit \
       -alias fixture-loopback -noprompt -file "$w/image.pem" >> "$logs/image-cert.log" 2>&1
-    python3 "$p/packaged-converted-case-fixture.py" serve "$w" > "$logs/image-http.log" 2>&1 & pids+=($!)
+    local_image_mode=serve
+    [[ "$hr_internal_case_mq_probe" == 0 ]] || local_image_mode=serve-hr-case-mq
+    python3 "$p/packaged-converted-case-fixture.py" "$local_image_mode" "$w" > "$logs/image-http.log" 2>&1 & pids+=($!)
     for attempt in $(seq 1 40); do [[ ! -s "$w/image-port" ]] || break; sleep .1; done
     image_port="$(cat "$w/image-port")"
     image_java=("-Djavax.net.ssl.trustStore=$w/fixture-trust.p12" "-Djavax.net.ssl.trustStorePassword=changeit" "-Djava.awt.headless=true")
@@ -1164,7 +1364,7 @@ if [[ "$mode" != --source-only ]]; then
                   "--marketing.reviewed-images.secret-key=$(openssl rand -hex 32)"
                   "--marketing.reviewed-images.font-file=$font" )
 fi
-if ! "$case_mq" && [[ "$mode" == --case-mq || "$mode" == --actual-sale-mq ]]; then
+if ! "$case_mq" && [[ "$mode" == --case-mq || "$mode" == --actual-sale-mq || "$hr_internal_case_mq_probe" == 1 ]]; then
     # 仅显式模式连接本轮新建的回环 Broker；默认用权模式无队列写入。
     source "$p/marketing-case-loopback-broker.sh"
     start_case_loopback_broker
@@ -1217,7 +1417,18 @@ if [[ "$handoff_admin_probe" == 1 ]]; then
     done
     isolated_marketing_args=(--spring.profiles.active=handoff-rehearsal)
 fi
+hr_marketing_yaml=
+if [[ "$hr_ingress_probe" == 1 ]]; then
+    hr_marketing_yaml="handoff:
+  hr-rehearsal:
+    enabled: false
+    company-id: 50
+    key-id: hr-fixture-key
+    public-key: $(cat "$w/hr-fixture.pub")"
+    isolated_marketing_args=(--spring.profiles.active=handoff-hr-rehearsal)
+fi
 cat > "$w/marketing.yml" <<YML
+$hr_marketing_yaml
 $(cat "$w/marketing-a2a.yaml")
 $isolated_marketing_yaml
 marketing:
@@ -1265,9 +1476,20 @@ YML
 mapfile -t unused < <(names ListingMasterRpcService AuthPermissionRpcService MediaWorkerRpcService MemoryRpcService MemoryV2RpcService NotificationRpcService)
 name=com.bkanent.common.rpc.ListingBusinessSourceRpcService
 boot marketing-content-service marketing "$marketingdb" "$marketingport" "$marketingrpc" "${unused[@]}" "${beacon_override[@]}" "${derivative_marketing_rpcs[@]}" "${participant_market_rpcs[@]}" "${isolated_marketing_rpcs[@]}" \
-  "${image_java[@]}" "-D$name=dubbo://[::1]:$listingrpc/$name?serialization=fastjson2ctor" "${image_props[@]}" "${isolated_marketing_args[@]}"
+  "${hr_marketing_rpc[@]}" "${image_java[@]}" "-D$name=dubbo://[::1]:$listingrpc/$name?serialization=fastjson2ctor" "${image_props[@]}" "${isolated_marketing_args[@]}" "${hr_marketing_props[@]}"
+if [[ "$hr_complete_probe" == 1 ]]; then
+    boot_live_sale_agent_and_memory "${hr_agent_rpc[@]}" "${hr_agent_props[@]}"
+    boot_packaged_gateway
+    if [[ "$hr_linked_probe" == 1 ]]; then verify_packaged_formal_linked_hr > >(tee -a "$logs/result.log"); else verify_packaged_formal_hr > >(tee -a "$logs/result.log"); fi
+    exit 0
+fi
 if [[ "$independent_text_probe" == 1 ]]; then
     boot_packaged_gateway
+    if [[ "$hr_ingress_probe" == 1 ]]; then
+        source "$p/packaged-hr-handoff-gateway-runtime.sh"
+        verify_packaged_hr_handoff
+        exit 0
+    fi
     if [[ "$handoff_admin_probe" == 1 ]]; then
         source "$p/packaged-handoff-admin-gateway-runtime.sh"
         verify_handoff_admin_gateway
@@ -1332,6 +1554,30 @@ WHERE w.run_id='packaged-original-sale' AND w.actor_id='103' AND t.owner_user_id
 SQL
 )" == 1 ]]
     echo HANDOFF_STORE_ACTOR_REAL_GATEWAY_SAVE_EXACT_DURABLE_EXCHANGE_NO_DEPARTMENT_LINEAGE_OK | tee -a "$logs/result.log"
+    if [[ "$hr_managed_default_off_probe" == 1 ]]; then
+        # 不重启为 HR 模式。普通建档、挂牌、Agent 编排 SAVE、营销落稿已经真实执行；
+        # 仍处于默认配置，用合法合成 HR 签名直达现有 Gate 和 Marketing，只应 404。
+        disabled_fixture="$w/hr-managed-default-off"
+        mkdir -m 700 "$disabled_fixture"
+        "${JAVA_HOME:+$JAVA_HOME/bin/}javac" -cp "$cp" -d "$disabled_fixture" "$p/fixtures/PackagedHrIngressRebuildProbe.java"
+        "${java_local[@]}" -cp "$disabled_fixture:$cp" PackagedHrIngressRebuildProbe "$gwport" "$marketingport" disabled \
+            "$w/hr-fixture.pem" "$w/hr-untrusted.pem" "$w/hr-default-no-case" | tee -a "$logs/result.log"
+        for d in customer listing agent marketing; do
+            check_sql=''
+            inputs=("$root/sql/migrations/20261222_${d}_hr_case_storage.sql")
+            if [[ "$d" == marketing ]]; then inputs+=("$root/sql/migrations/20261222_marketing_hr_station_mq_origin.sql"); fi
+            mapfile -t tables < <(sed -nE 's/^CREATE TABLE IF NOT EXISTS ((customer|listing|agent|marketing)_hr_[a-z0-9_]+)[[:space:]]*\(.*/\1/p' "${inputs[@]}")
+            case "$d" in customer) total=9;; listing) total=25;; agent) total=7;; marketing) total=23;; esac
+            [[ "${#tables[@]}" == "$total" ]]
+            for t in "${tables[@]}"; do
+                [[ "$t" =~ ^${d}_hr_[a-z0-9_]+$ ]]
+                check_sql+="${check_sql:+ AND }NOT EXISTS(SELECT 1 FROM $t LIMIT 1)"
+            done
+            [[ "$(sale_mysql_root "bk_$d" -e "SELECT $check_sql")" == 1 ]]
+        done
+        echo HR_MANAGED_DEFAULT_OFF_REAL_NORMAL_WRITES_AND_SIGNED_HR_DENIED_FOUR_DB_ZERO_ROWS_OK | tee -a "$logs/result.log"
+        exit 0
+    fi
     if [[ "$store_save_witness_probe" == 1 ]]; then
         for i in $(seq 1 20); do
             [[ "$(sale_mysql_root bk_auth -e 'SELECT COUNT(*) FROM auth_handoff_store_save_witness')" == 1 ]] && break

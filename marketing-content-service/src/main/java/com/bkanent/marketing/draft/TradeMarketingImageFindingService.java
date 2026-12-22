@@ -66,6 +66,8 @@ public class TradeMarketingImageFindingService {
     private static final String EXACT_PENDING_IMAGE = PENDING_IMAGE + """
             AND p.draft_id=? AND p.packet_id=? AND p.revision=? AND v.content_digest=?
             """;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private com.bkanent.marketing.campaign.MarketingHrInternalCaseMq internalCaseMq;
     private final JdbcTemplate jdbc;
     private final TradeMarketingImageCandidateService images;
     private final TransactionTemplate tx;
@@ -275,10 +277,17 @@ public class TradeMarketingImageFindingService {
             throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
         }
         if (origin != null) images.requireWorkflowReviewOrigin(draftId, actor, origin);
-        var hash = scopedHash != null ? scopedHash : HexFormat.of().parseHex(AuthzCanonicalHash.bodyHash(String.join("\n",
-                "trade-image-internal-deidentification:v1", draftId, packetId, input.previewSha256())
+        var route=input.internalMq();
+        if(route!=null&&(scopedHash!=null||origin!=null||internalCaseMq==null))throw denied();
+        if(input.requestId().startsWith("hr-mq-internal:"))throw denied();
+        // 全部旧外渠路径在原确认处排除此显式类型；开关关闭也不能把这次内部确认转作别的目的。
+        String storageKey=route==null?input.requestId():"hr-mq-internal:"+AuthzCanonicalHash.bodyHash(
+                input.requestId().getBytes(StandardCharsets.UTF_8));
+        var hash = scopedHash != null ? scopedHash : HexFormat.of().parseHex(AuthzCanonicalHash.bodyHash((String.join("\n",
+                route==null?"trade-image-internal-deidentification:v1":"trade-image-internal-mq-consent:v1", draftId, packetId, input.previewSha256())
+                +(route==null?"":"\n"+route.departmentId()+"\n"+route.operatorUserId()))
                 .getBytes(StandardCharsets.UTF_8)));
-        var prior = confirmationByRequest(actor, input.requestId());
+        var prior = confirmationByRequest(actor, storageKey);
         if (prior != null) return replayConfirmation(prior, hash, authorize);
         try {
             var checked = check.get();
@@ -287,7 +296,7 @@ public class TradeMarketingImageFindingService {
                 // 内部确认和退回共享草稿头锁；旧修订、被替换的素材或历史退回不能被覆盖。
                 images.lockCheckedPacket(checked, actor, authorize);
                 if (origin != null) images.requireWorkflowReviewOrigin(draftId, actor, origin);
-                var repeated = confirmationByRequest(actor, input.requestId());
+                var repeated = confirmationByRequest(actor, storageKey);
                 if (repeated != null) return replayConfirmation(repeated, hash, authorize);
                 ensurePending(actor, draftId, packetId);
                 images.readPacketPng(draftId, packetId, actor, authorize);
@@ -297,12 +306,13 @@ public class TradeMarketingImageFindingService {
                         INSERT INTO marketing_trade_image_internal_confirmation
                           (confirmation_id,packet_id,actor_user_id,request_id,request_hash,preview_hash,recorded_ms)
                         VALUES (?,?,?,?,?,?,?)
-                        """, id, packetId, actor, input.requestId(), hash, HexFormat.of().parseHex(input.previewSha256()), now);
+                        """, id, packetId, actor, storageKey, hash, HexFormat.of().parseHex(input.previewSha256()), now);
+                if(route!=null)internalCaseMq.recordAuthor(draftId,packetId,checked.packet().revision(),id,input.previewSha256(),route);
                 authorize.run();
                 return internalReceipt(id, packetId, draftId, checked.packet().revision(), input.previewSha256(), now);
             }));
         } catch (RagException | AuthzException | DuplicateKeyException failure) {
-            var committed = confirmationByRequest(actor, input.requestId());
+            var committed = confirmationByRequest(actor, storageKey);
             if (committed != null) return replayConfirmation(committed, hash, authorize);
             if (failure instanceof DuplicateKeyException) throw conflict();
             throw failure;
@@ -394,7 +404,10 @@ public class TradeMarketingImageFindingService {
     public record Receipt(String findingId, String packetId, String draftId, long revision, String previewSha256,
                           FindingReason reason, String remediation, Instant recordedAt, String reviewStatus,
                           boolean publishable) { }
-    public record InternalRequest(String requestId, String previewSha256, Boolean humanReviewedDeidentification) { }
+    public record InternalRequest(String requestId, String previewSha256, Boolean humanReviewedDeidentification,
+                                  com.bkanent.marketing.campaign.MarketingHrInternalCaseMq.Route internalMq) {
+        public InternalRequest(String id,String preview,Boolean accepted){this(id,preview,accepted,null);}
+    }
     public record InternalConfirmation(String confirmationId, String packetId, String draftId, long revision,
                                        String previewSha256, Instant recordedAt, String reviewStatus, boolean publishable) { }
     public record UseStatus(String packetId, long revision, String previewSha256, String imageUuid, long imageVersion,

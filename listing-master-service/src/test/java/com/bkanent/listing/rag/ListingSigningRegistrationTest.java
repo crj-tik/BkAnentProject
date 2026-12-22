@@ -94,6 +94,10 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
     private static final String WRONG = "00000000-0000-4000-8000-000000000001";
 
     private ListingTransferEvidenceService transferService;
+    private ListingSigningCurrentVersionService signingVersionFixture;
+    private com.bkanent.listing.service.ListingOwnSigningHistoryService signingHistoryFixture;
+    private ListingTransferReviewQueueService transferQueueFixture;
+    private ListingTransferCompletionService transferCompletionFixture;
 
     @BeforeEach
     void setupSigning() {
@@ -123,6 +127,7 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         var revisions = new ListingSigningRevisionController(
                 new ListingSigningReturnService(jdbc, tx.getTransactionManager(), returnScope, versions), registration);
         reviewScope.setGrants(List.of(new ListingSigningReviewScopeProperties.ScopeGrant(775, 11, 123L, null)));
+        signingVersionFixture=versions;
         var currentVersion = new ListingSigningCurrentVersionController(versions);
         var approval = new ListingSigningApprovalController(
                 new ListingSigningApprovalService(jdbc, tx.getTransactionManager(), reviewScope, versions, new java.time.Clock() {
@@ -135,10 +140,11 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         transferService = new ListingTransferEvidenceService(jdbc, tx.getTransactionManager(), versions);
         var transferEvidence = new ListingTransferEvidenceController(transferService);
         var transferQueue = new ListingTransferReviewQueueService(jdbc, transferScope);
-        var transferCompletion = new ListingTransferCompletionController(new ListingTransferCompletionService(
-                jdbc, tx.getTransactionManager(), versions, transferService, transferScope, transferQueue));
-        var history = new com.bkanent.listing.controller.ListingOwnSigningHistoryController(
-                new com.bkanent.listing.service.ListingOwnSigningHistoryService(jdbc, tx.getTransactionManager(), versions, transferService));
+        transferQueueFixture=transferQueue;
+        transferCompletionFixture=new ListingTransferCompletionService(jdbc,tx.getTransactionManager(),versions,transferService,transferScope,transferQueue);
+        var transferCompletion=new ListingTransferCompletionController(transferCompletionFixture);
+        signingHistoryFixture=new com.bkanent.listing.service.ListingOwnSigningHistoryService(jdbc,tx.getTransactionManager(),versions,transferService);
+        var history=new com.bkanent.listing.controller.ListingOwnSigningHistoryController(signingHistoryFixture);
         signing = MockMvcBuilders.standaloneSetup(controller, cancellation, revisions, currentVersion, appointments,
                 appointmentLifecycle(), approval, transferEvidence, transferCompletion, new ListingTransferReviewQueueController(transferQueue), history).setControllerAdvice(new AuthzRestExceptionHandler())
                 .addFilters(new ListingAuthorizationIngressFilter(props)).build();
@@ -197,6 +203,13 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
     @Test
     void singleSubmissionFreezesItsOwnDayAndRollsBackRegistrationAndHoldIfProvenanceFails() throws Exception {
         installSingleSubmissionStore();
+        org.mockito.Mockito.doAnswer(call->{
+            long buyer=call.getArgument(3),seller=call.getArgument(4);
+            var seeded=identityReceipt(buyer,seller);
+            return new ListingSigningIdentityReceipt(seeded.contractVersion(),seeded.requestId(),seeded.requestHash(),seeded.expiresAtEpochSecond(),
+                    new ListingSigningIdentityReceipt.Party(buyer,seeded.buyer().attestationId(),0),
+                    new ListingSigningIdentityReceipt.Party(seller,seeded.seller().attestationId(),0));
+        }).when(signingIdentities).verify(anyString(),anyLong(),anyLong(),anyLong(),anyLong());
         String draft = draft("submitted-draft", 9);
         var ids = Map.of("BROKER", 41L, "COMPANY", 101L, "STORE", 1882L);
         var path = DRAFT + "/" + draft + "/submit";
@@ -249,6 +262,11 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         assertEquals(1, count("primary_hold"));
         assertEquals(0, count("approval"));
         assertEquals(0, completionCount());
+        assertEquals(1,value("SELECT COUNT(*) FROM listing_signing_registration WHERE buyer_identity_revision=0 AND seller_identity_revision=0"));
+        com.bkanent.listing.service.ListingHrInventoryFixture.assertRealPendingFollowUp(jdbc,signingVersionFixture,signing,registered.path("signingId").asText(),
+                (actor,broker,shop,ops,where)->signedAs(new byte[0],ops,Map.of("BROKER",broker,"COMPANY",101L,"ORG_STORE",shop,"STORE",1882L),where,false,Long.toString(actor),HttpMethod.GET),
+                ()->returnRequest(registered,"hr-native-pending-independent-return",1,"材料复核", "776",RETURN));
+
     }
 
     @Test
@@ -533,6 +551,154 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         assertEquals(0, count("primary_hold"));
         assertEquals(1, count("cancellation"));
         assertEquals(2, value("SELECT registration_revision FROM listing_signing_registration"));
+    }
+
+    @Test
+    void hrUnsignedDraftRunsExistingFirstSubmitThenIndependentSigningAndTransferWithoutRewritingOriginalDraft() throws Exception {
+        installDraftStoreTable();installSingleSubmissionStore();
+        for(String file:List.of("../sql/migrations/20261215_listing_registration_store_origin.sql",
+                "../scripts/verification/fixtures/listing-hr-effect-membership.sql","../scripts/verification/fixtures/listing-hr-unsigned-signing.sql")){
+            var ddl=Files.readString(Path.of(file)).replace(" CHARACTER SET ascii COLLATE ascii_bin","")
+                    .replace(" CHARACTER SET utf8mb4 COLLATE utf8mb4_bin","").replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4","").replace(" ENGINE=InnoDB","");
+            for(var stmt:ddl.split(";\\s*\\n"))if(!stmt.isBlank())jdbc.execute(stmt);
+        }
+        jdbc.update("INSERT INTO listing_registration_store_origin VALUES(11,0,101,123,41,882,1882,'fixture-origin',?,?,?,?)",
+                new byte[32],"8".repeat(64),"9".repeat(64),Instant.now().getEpochSecond());
+        var l=java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var a=java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var store=new ListingRegistrationDayStoreReceipt.Store(72,882,1882,4);
+        attachDraftStore(java.time.Clock.systemUTC(),(t,b,dig,ctx,p)->{
+            var at=Instant.now();
+            return ListingSigningDraftDayStoreReceipt.issue(t,ctx,b,p,123,101,41,
+                    ListingRegistrationDayStoreReceipt.businessDate(at),store,store,at,at.plusSeconds(5).getEpochSecond(),"receipt",a.getPrivate());
+        },l,a);
+        byte[] body=json.writeValueAsBytes(Map.of("buyerProfileId",9L,"expectedVersion",5L,"requestId","hr-unsigned-actual-draft"));
+        var original=Map.of("BROKER",41L,"COMPANY",101L,"STORE",1882L,"ORG_STORE",882L);
+        var recipient=Map.of("BROKER",42L,"COMPANY",101L,"STORE",1882L,"ORG_STORE",882L);
+        var draft=accepted(signing.perform(signedAs(body,OPS,original,DRAFT,false,"123",HttpMethod.POST)).andExpect(status().isOk()).andReturn()).path("draftId").asText();
+        var complete=com.bkanent.listing.service.ListingHrUnsignedSigningFixture.attach(jdbc,registrationForDraftStore,signingVersionFixture,
+                    transferService,transferQueueFixture,signingHistoryFixture,UUID.fromString(draft));
+        var firstProof=new java.util.concurrent.atomic.AtomicInteger();
+        org.mockito.Mockito.doAnswer(call->{
+            assertEquals(124,com.bkanent.common.authz.AuthzRequestScope.actorId());assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
+            return identityReceipt(call.getArgument(3),call.getArgument(4));
+        }).when(signingIdentities).verify(anyString(),anyLong(),anyLong(),anyLong(),anyLong());
+        registrationForDraftStore.setSingleSigningSubmissionDayStore(new com.bkanent.listing.service.ListingSingleSigningSubmissionDayStoreProvenance(jdbc,
+                (t,b,dig,ctx,p)->{
+                    assertEquals("124",ctx.context().actorId());assertEquals(draft,t.draft().toString());
+                    assertFalse(TransactionSynchronizationManager.isActualTransactionActive());firstProof.incrementAndGet();
+                    var at=Instant.now();
+                    return com.bkanent.common.authz.ListingSingleSigningSubmissionDayStoreReceipt.issue(t,ctx,b,p,124,101,42,
+                        ListingRegistrationDayStoreReceipt.businessDate(at),store,store,at,at.plusSeconds(5).getEpochSecond(),"receipt",a.getPrivate());
+                },"listing",l.getPrivate(),Map.of("receipt",a.getPublic()),java.time.Clock.systemUTC()));
+        byte[] payload=declaration("hr-exact-new-first-sign","320.25").getBytes(StandardCharsets.UTF_8);
+        String first=DRAFT+"/"+draft+"/submit";
+        signing.perform(signedAs(payload,OPS,recipient,first,false,"124",HttpMethod.POST)).andExpect(status().isConflict());
+        assertEquals(0,count("primary_hold"));
+        complete.set(true);
+        signing.perform(signedAs(payload,OPS,original,first,false,"123",HttpMethod.POST)).andExpect(status().isForbidden());
+        var reg=accepted(signing.perform(signedAs(payload,OPS,recipient,first,false,"124",HttpMethod.POST)).andExpect(status().isOk()).andReturn());
+        assertEquals(reg,accepted(signing.perform(signedAs(payload,OPS,recipient,first,false,"124",HttpMethod.POST)).andExpect(status().isOk()).andReturn()));
+        assertEquals(1,firstProof.get());assertEquals(123,value("SELECT actor_user_id FROM listing_signing_draft"));
+        assertEquals(123,value("SELECT owner_user_id FROM listing_info WHERE id=11"));assertEquals(124,value("SELECT actor_user_id FROM listing_signing_registration"));
+        assertEquals(1,value("SELECT COUNT(*) FROM listing_hr_unsigned_signing_submission WHERE company_id=101 AND original_store=882"));
+        assertEquals(1,count("primary_hold"));
+        reviewScope.setQueueCompanyIds(java.util.Set.of(101L));
+        assertEquals(1,companySigningQueue(Map.of("COMPANY",101L)).size());
+        for(String self:List.of("123","124")) signing.perform(signedAs(new byte[0],REVIEW,Map.of("COMPANY",101L),"/listings/11/signing/registrations/"+reg.path("signingId").asText(),
+                false,self,HttpMethod.GET)).andExpect(status().isForbidden());
+        var approval=confirmSigning(reg,"hr-independent-signed-approval");
+        var transferCommand=json.createObjectNode().put("requestId","hr-actual-transfer-submission").put("approvalId",approval.path("approvalId").asText())
+            .put("holdId",approval.path("holdId").asText()).put("expectedRegistrationRevision",approval.path("registrationRevision").asLong())
+            .put("expectedEvidenceRevision",0).put("reportedTransferredAt","2026-12-02T09:00:00Z").put("evidenceNote","实际新经办原店合成证明");
+        var path=decisionPath(reg,"transfer-submissions");
+        signing.perform(signedAs(json.writeValueAsBytes(transferCommand),TRANSFER,recipient,path,false,"124",HttpMethod.POST)).andExpect(status().isOk());
+        transferScope.setQueueCompanyIds(java.util.Set.of(101L));authorizeTransferReviewer(reg);
+        assertEquals(124,value("SELECT actor_user_id FROM listing_transfer_submission"));
+        assertEquals(1,companyTransferQueue(Map.of("COMPANY",101L),"774").path("items").size());
+        assertEquals(0,companyTransferQueue(Map.of("COMPANY",101L),"124").path("items").size());
+        transferScope.setCompletionEnabled(true);
+        var pending=transferReview(reg);
+        signing.perform(completeTransfer(reg,pending,"hr-independent-transfer-confirm","合成独立确认","774",true,TRANSFER_CONFIRM)).andExpect(status().isOk());
+        assertEquals(1,completionCount());assertEquals(774,value("SELECT actor_user_id FROM listing_transfer_completion"));assertEquals(1,count("primary_hold"));
+        System.out.println("HR_UNSIGNED_REAL_SIGNED_DRAFT_AND_FIRST_SUBMIT_ACTUAL_HANDLER_APPROVE_TRANSFER_ORIGINAL_HISTORY_OK");
+    }
+
+    @Test
+    void hrRealFirstReturnedSigningNewHandlerResubmitsByExistingSignedRouteAndOriginalReviewRemainsIndependent() throws Exception {
+        installSingleSubmissionStore();
+        for(String file:List.of("../sql/migrations/20261215_listing_registration_store_origin.sql",
+                "../sql/migrations/20261215_listing_signing_single_resubmission_day_store_origin.sql",
+                "../scripts/verification/fixtures/listing-hr-effect-membership.sql",
+                "../scripts/verification/fixtures/listing-hr-returned-signing.sql")){
+            var ddl=Files.readString(Path.of(file)).replace(" CHARACTER SET ascii COLLATE ascii_bin","")
+                    .replace(" CHARACTER SET utf8mb4 COLLATE utf8mb4_bin","").replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4","").replace(" ENGINE=InnoDB","");
+            for(var stmt:ddl.split(";\\s*\\n"))if(!stmt.isBlank())jdbc.execute(stmt);
+        }
+        jdbc.update("INSERT INTO listing_registration_store_origin VALUES(11,0,101,123,41,882,1882,'fixture-origin',?,?,?,?)",
+                new byte[32],"8".repeat(64),"9".repeat(64),Instant.now().getEpochSecond());
+        String d=draft("hr-exact-returned-original",9);
+        var listingKeys=java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var receiptKeys=java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var atStore=new ListingRegistrationDayStoreReceipt.Store(72,882,1882,4);
+        registrationForDraftStore.setSingleSigningSubmissionDayStore(new com.bkanent.listing.service.ListingSingleSigningSubmissionDayStoreProvenance(jdbc,
+                (t,b,dig,ingress,proof)->{
+                    var at=Instant.now();
+                    return com.bkanent.common.authz.ListingSingleSigningSubmissionDayStoreReceipt.issue(t,ingress,b,proof,
+                        123,101,41,ListingRegistrationDayStoreReceipt.businessDate(at),atStore,atStore,at,at.plusSeconds(5).getEpochSecond(),
+                        "receipt",receiptKeys.getPrivate());
+                },"listing",listingKeys.getPrivate(),Map.of("receipt",receiptKeys.getPublic()),java.time.Clock.systemUTC()));
+        var original=accepted(signing.perform(signedAs(declaration("hr-before-return","320.25").getBytes(StandardCharsets.UTF_8),
+                OPS,Map.of("BROKER",41L,"COMPANY",101L,"STORE",1882L,"ORG_STORE",882L),DRAFT+"/"+d+"/submit",
+                false,"123",HttpMethod.POST)).andExpect(status().isOk()).andReturn());
+        var returned=accepted(signing.perform(returnRequest(original,"hr-independent-return",1,"更正合成材料","776",RETURN))
+                .andExpect(status().isOk()).andReturn());
+        var signingId=UUID.fromString(original.path("signingId").asText());
+        var effective=com.bkanent.listing.service.ListingHrReturnedSigningFixture.attach(jdbc,registrationForDraftStore,signingVersionFixture,signingId);
+        var partyRechecks=new java.util.concurrent.atomic.AtomicInteger();
+        org.mockito.Mockito.doAnswer(call->{
+            assertEquals(124,com.bkanent.common.authz.AuthzRequestScope.actorId());
+            assertEquals(42,com.bkanent.common.authz.AuthzRequestScope.requireBrokerIdentity());
+            partyRechecks.incrementAndGet();
+            assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
+            return identityReceipt(call.getArgument(3),call.getArgument(4));
+        }).when(signingIdentities).verify(anyString(),anyLong(),anyLong(),anyLong(),anyLong());
+        var signedDay=new java.util.concurrent.atomic.AtomicInteger();
+        registrationForDraftStore.setSingleSigningResubmissionDayStore(new com.bkanent.listing.service.ListingSingleSigningResubmissionDayStoreProvenance(jdbc,
+                (t,b,dig,ingress,proof)->{
+                    assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
+                    assertEquals("124",ingress.context().actorId());assertEquals(returned.path("eventId").asText(),t.returnId().toString());
+                    signedDay.incrementAndGet();
+                    var at=Instant.now();
+                    return com.bkanent.common.authz.ListingSingleSigningResubmissionDayStoreReceipt.issue(t,ingress,b,proof,124,101,42,
+                        ListingRegistrationDayStoreReceipt.businessDate(at),atStore,atStore,at,at.plusSeconds(5).getEpochSecond(),"receipt",receiptKeys.getPrivate());
+                },"listing",listingKeys.getPrivate(),Map.of("receipt",receiptKeys.getPublic()),java.time.Clock.systemUTC()));
+        var item=decisionPath(original,"resubmit");
+        var cmd=json.createObjectNode().put("holdId",original.path("holdId").asText()).put("reason","本人按确切版本重提").put("expectedRegistrationRevision",2);
+        cmd.set("declaration",json.readTree(declaration("hr-receiver-real-resubmit","322.00")));
+        byte[] body=json.writeValueAsBytes(cmd);
+        var receiver=Map.of("BROKER",42L,"COMPANY",101L,"STORE",1882L,"ORG_STORE",882L);
+        signing.perform(signedAs(body,OPS,receiver,item,false,"124",HttpMethod.POST)).andExpect(status().isConflict());
+        effective.set(true);
+        signing.perform(signedAs(body,OPS,Map.of("BROKER",42L,"COMPANY",101L,"STORE",1882L,"ORG_STORE",881L),item,false,"124",HttpMethod.POST))
+                .andExpect(status().isForbidden());
+        signing.perform(signedAs(body,OPS,receiver,item,false,"123",HttpMethod.POST)).andExpect(status().isForbidden());
+        signing.perform(signedAs(json.writeValueAsBytes(cmd.deepCopy().put("expectedRegistrationRevision",1)),OPS,receiver,item,false,"124",HttpMethod.POST))
+                .andExpect(status().isConflict());
+        var ok=accepted(signing.perform(signedAs(body,OPS,receiver,item,false,"124",HttpMethod.POST)).andExpect(status().isOk()).andReturn());
+        assertEquals(ok,accepted(signing.perform(signedAs(body,OPS,receiver,item,false,"124",HttpMethod.POST)).andExpect(status().isOk()).andReturn()));
+        assertEquals(1,partyRechecks.get());assertEquals(1,signedDay.get());
+        assertEquals(123,value("SELECT actor_user_id FROM listing_signing_registration"));
+        assertEquals(123,value("SELECT actor_user_id FROM listing_signing_draft"));
+        assertEquals(776,value("SELECT actor_user_id FROM listing_signing_revision WHERE revision_after=2"));
+        assertEquals(124,value("SELECT actor_user_id FROM listing_signing_revision WHERE revision_after=3"));
+        assertEquals(1,value("SELECT COUNT(*) FROM listing_hr_returned_signing_continuation"));
+        assertEquals(1,count("primary_hold"));
+        reviewScope.setQueueCompanyIds(java.util.Set.of(101L));
+        assertTrue(accepted(signing.perform(signedAs(new byte[0],REVIEW,Map.of("COMPANY",101L),"/listings/signing-review/queue",
+                  false,"124",HttpMethod.GET)).andExpect(status().isOk()).andReturn()).path("items").isEmpty());
+        assertEquals(1,companySigningQueue(Map.of("COMPANY",101L)).size());
+        System.out.println("HR_FIRST_RETURNED_SIGNING_EXISTING_HTTP_NEW_HANDLER_ACTUAL_AUTHORITY_ORIGINAL_HOLD_OK");
     }
 
     @Test
@@ -2427,6 +2593,58 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
                 "synthetic first return", "774", true, TRANSFER_RETURN)).andExpect(status().isOk()).andReturn());
         com.bkanent.listing.source.ReturnedTransferInventoryAssertions.exact(jdbc, returnReceipt.path("returnId").asText(),
                 first.path("submissionId").asText(), 1);
+        for (String f:List.of("../sql/migrations/20261215_listing_registration_store_origin.sql","../scripts/verification/fixtures/listing-hr-returned-transfer.sql","../scripts/verification/fixtures/listing-hr-effect-membership.sql")) {
+            var ddl=Files.readString(Path.of(f)).replace(" CHARACTER SET ascii COLLATE ascii_bin", "").replace(" CHARACTER SET utf8mb4 COLLATE utf8mb4_bin", "")
+                    .replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4", "").replace(" ENGINE=InnoDB", "");
+            for(var stmt:ddl.split(";\\s*\\n")) if(!stmt.isBlank()) jdbc.execute(stmt);
+        }
+        jdbc.update("INSERT INTO listing_registration_store_origin VALUES(11,0,101,123,41,882,1882,'fixture-origin',?,?,?,?)",
+                new byte[32],"8".repeat(64),"9".repeat(64),Instant.now().getEpochSecond());
+        var fence=com.bkanent.listing.service.ListingHrReturnedTransferFixture.attach(jdbc,transferService,transferQueueFixture,
+                transferCompletionFixture,signId.toString(),returnReceipt.path("returnId").asText());
+        transferService.setTransferCorrectionDayStore(new com.bkanent.listing.service.ListingTransferCorrectionDayStoreProvenance(jdbc,
+                (target, original, digest, ingress, proof) -> {
+                    assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
+                    assertEquals("124",ingress.context().actorId());
+                    var at=Instant.now();
+                    return com.bkanent.common.authz.ListingTransferCorrectionDayStoreReceipt.issue(target, ingress, original,proof,
+                            124,101,42,ListingRegistrationDayStoreReceipt.businessDate(at),
+                            new ListingRegistrationDayStoreReceipt.Store(71,881,1881,9),new ListingRegistrationDayStoreReceipt.Store(72,882,1882,4),
+                            at,at.plusSeconds(5).getEpochSecond(),"receipt",receiptKeys.getPrivate());
+                },"listing",listingKeys.getPrivate(),Map.of("receipt",receiptKeys.getPublic()),java.time.Clock.systemUTC()));
+        var correction=json.createObjectNode().put("requestId","hr-new-broker-correction").put("approvalId",approval.path("approvalId").asText())
+                .put("holdId",approval.path("holdId").asText()).put("expectedRegistrationRevision",approval.path("registrationRevision").asLong())
+                .put("expectedEvidenceRevision",1).put("reportedTransferredAt","2026-12-02T10:00:00Z").put("evidenceNote","synthetic successor materials")
+                .put("revisionReason","explicit returned correction").put("expectedReturnId",returnReceipt.path("returnId").asText());
+        var bodyNew=json.writeValueAsBytes(correction); var where=decisionPath(registration,"transfer-submissions/correct-returned");
+        var recipient=Map.of("BROKER",42L,"COMPANY",101L,"STORE",1882L,"ORG_STORE",882L);
+        signing.perform(signedAs(bodyNew,TRANSFER,recipient,where,false,"124",HttpMethod.POST)).andExpect(status().isConflict());
+        assertEquals(1,value("SELECT COUNT(*) FROM listing_transfer_submission"));
+        fence.set(true);
+        signing.perform(signedAs(bodyNew,TRANSFER,recipient,where,false,"123",HttpMethod.POST)).andExpect(status().isForbidden());
+        signing.perform(signedAs(bodyNew,TRANSFER,Map.of("BROKER",42L,"COMPANY",101L,"STORE",1882L,"ORG_STORE",881L),where,false,"124",HttpMethod.POST)).andExpect(status().isForbidden());
+        signing.perform(signedAs(json.writeValueAsBytes(correction.deepCopy().put("expectedReturnId",UUID.randomUUID().toString())),
+                TRANSFER,recipient,where,false,"124",HttpMethod.POST)).andExpect(status().isConflict());
+        var corrected=accepted(signing.perform(signedAs(bodyNew,TRANSFER,recipient,where,false,"124",HttpMethod.POST)).andExpect(status().isOk()).andReturn());
+        assertEquals(corrected,accepted(signing.perform(signedAs(bodyNew,TRANSFER,recipient,where,false,"124",HttpMethod.POST)).andExpect(status().isOk()).andReturn()));
+        assertEquals(123,value("SELECT actor_user_id FROM listing_signing_registration WHERE signing_id='"+signId+"'"));
+        assertEquals(123,value("SELECT actor_user_id FROM listing_transfer_submission WHERE evidence_revision=1"));
+        assertEquals(124,value("SELECT actor_user_id FROM listing_transfer_submission WHERE evidence_revision=2"));
+        assertEquals(1,value("SELECT COUNT(*) FROM listing_hr_transfer_continuation"));
+        var pending=companyTransferQueue(Map.of("COMPANY",101L),"774").path("items");
+        assertEquals(1,pending.size()); assertEquals(corrected.path("submissionId"),pending.get(0).path("submissionId"));
+        assertEquals(0,companyTransferQueue(Map.of("COMPANY",101L),"124").path("items").size());
+        signing.perform(signedAs(new byte[0],TRANSFER_REVIEW,Map.of("COMPANY",101L),decisionPath(registration,"transfer-review/current"),false,"124",HttpMethod.GET)).andExpect(status().isForbidden());
+        var after=accepted(signing.perform(signedAs(new byte[0],TRANSFER_REVIEW,Map.of("COMPANY",101L),decisionPath(registration,"transfer-review/current"),false,"774",HttpMethod.GET)).andExpect(status().isOk()).andReturn());
+        assertEquals(corrected.path("submissionId"),after.path("submissionId"));
+        fence.set(false);
+        signing.perform(returnTransfer(registration,after,"review-new-actual-material","合成独立复核退回","774",true,TRANSFER_RETURN)).andExpect(status().isConflict());
+        assertEquals(1,value("SELECT COUNT(*) FROM listing_transfer_return"));
+        fence.set(true);
+        signing.perform(returnTransfer(registration,after,"review-new-actual-material","合成独立复核退回","774",true,TRANSFER_RETURN)).andExpect(status().isOk());
+        assertEquals(2,value("SELECT COUNT(*) FROM listing_transfer_return"));
+        assertEquals(1,count("primary_hold")); assertEquals(0,completionCount());
+        System.out.println("HR_RETURNED_TRANSFER_SIGNED_CORRECTION_REAL_QUEUE_INDEPENDENT_REVIEW_ORIGINAL_HOLD_OK");
         jdbc.update("UPDATE listing_info SET status='SOLD' WHERE id=11");
         com.bkanent.listing.source.ReturnedTransferInventoryAssertions.blocked(jdbc);
     }

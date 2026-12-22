@@ -33,6 +33,9 @@ public class CasePublicationQueueWorkflow {
     private final TransactionTemplate tx;
     private final ObjectProvider<RocketMqPublicationQueue> queues;
     private final ObjectProvider<RightsVerifier> verifiers;
+    private MarketingHrStationMqOrigin stationOrigin;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindStationOrigin(MarketingHrStationMqOrigin origin){stationOrigin=origin;}
 
     public CasePublicationQueueWorkflow(DepartmentPublicationAuthority authority, DepartmentPublicationDeliveryLedger ledger,
             PlatformTransactionManager manager, ObjectProvider<RocketMqPublicationQueue> queues,
@@ -44,9 +47,13 @@ public class CasePublicationQueueWorkflow {
         this.verifiers = verifiers;
     }
 
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private MarketingHrInternalCaseMq internalCaseMq;
+
     public Receipt enqueue(long account, CaseFirstSendWorkflow.Command confirmation) {
         validateConfirmation(confirmation == null ? null : confirmation.confirmFirstSend(),
                 confirmation == null ? null : confirmation.requestId());
+        if(Boolean.TRUE.equals(confirmation.internalDepartmentMq()))return enqueueByOriginalDepartment(account,confirmation);
         var request = new CasePreparationRequest(confirmation.expectedBindingVersion(), confirmation.decisionId(), confirmation.target());
         Supplier<CaseQueueTarget> lockTarget = () -> authority.lockApprovedCaseQueueTarget(account, request);
         var original = tx.execute(status -> lockTarget.get());
@@ -80,6 +87,7 @@ public class CasePublicationQueueWorkflow {
     public Receipt enqueueGroup(long account, GroupCommand confirmation) {
         validateConfirmation(confirmation == null ? null : confirmation.confirmFirstSend(),
                 confirmation == null ? null : confirmation.requestId());
+        if(internalCaseMq!=null&&internalCaseMq.isInternalGroup(confirmation.target()))return enqueueOriginalDepartmentGroup(account,confirmation);
         var request = new GroupPreparationRequest(confirmation.expectedBindingVersion(), confirmation.decisionId(),
                 confirmation.target());
         Supplier<GroupQueueTarget> lockTarget = () -> authority.lockApprovedGroupQueueTarget(account, request);
@@ -105,6 +113,41 @@ public class CasePublicationQueueWorkflow {
         }, queue::enqueueGroup);
     }
 
+    private Receipt enqueueByOriginalDepartment(long department,CaseFirstSendWorkflow.Command command){
+        if(internalCaseMq==null)throw forbidden();
+        Supplier<MarketingHrInternalCaseMq.Admission> locked=()->internalCaseMq.lockForQueue(department,command);
+        var orig=tx.execute(s->locked.get());var c=orig.consent();var s=orig.subject();var approved=orig.decision();
+        // 同稿唯一内部首投；临时错拨部门、换人、换版或改请求都不能再产生另一个原键。
+        var key=new Key("trade-case-internal-mq:"+c.company()+":"+c.draft(),"first-send");
+        String snapshot=MarketingHrInternalCaseMq.digest("trade-case-internal-mq:v1",command.requestId(),c.company(),
+            c.department(),c.operator(),approved.id(),approved.digest(),s.frozenHash());
+        var facts=new Facts(c.operator(),c.department(),c.department(),1,VerifiedPublicationPort.Queue.LEDGER_PLATFORM,approved.id(),1,snapshot,c.draft(),
+            c.revision(),s.frozenHash(),List.of(new RightUse(approved.image(),s.imageUuid(),s.imageVersion(),s.imageHash(),"TRADE_COMPLETED_CASE")));
+        var prior=ledger.find(key).orElse(null);
+        if(prior!=null)return checkedReceipt(prior,facts);
+        var queue=requireQueue();
+        return dispatch(key,facts,orig,locked,MarketingHrInternalCaseMq.Admission::expiry,queue::enqueueInternalCase,
+                (attempt,current,until)->internalCaseMq.recordAttempt(attempt,current,until));
+    }
+
+    private Receipt enqueueOriginalDepartmentGroup(long department,GroupCommand command){
+        Supplier<MarketingHrInternalCaseMq.GroupAdmission> locked=()->internalCaseMq.lockForGroupQueue(department,command);
+        var o=tx.execute(s->locked.get());var c=o.consent();var approved=o.decision();
+        var target=o.target();var g=o.group();
+        var key=new Key("trade-case-internal-mq:"+c.company()+":"+c.draft(),"first-send");
+        var a=g.images().get(0);var b=g.images().get(1);
+        String snap=MarketingHrInternalCaseMq.digest("trade-case-internal-group-mq:v1",command.requestId(),c.company(),
+            c.department(),c.operator(),approved.id(),approved.digest(),target.groupHash(),a.previewSha256(),b.previewSha256());
+        var facts=new Facts(c.operator(),c.department(),c.department(),1,VerifiedPublicationPort.Queue.LEDGER_PLATFORM,approved.id(),1,
+            snap,c.draft(),c.revision(),c.frozen(),List.of(new RightUse(approved.image(),a.imageUuid(),a.imageVersion(),a.imageHash(),"TRADE_COMPLETED_CASE"),
+                new RightUse(approved.second(),b.imageUuid(),b.imageVersion(),b.imageHash(),"TRADE_COMPLETED_CASE")));
+        var prior=ledger.find(key).orElse(null);
+        if(prior!=null)return checkedReceipt(prior,facts);
+        var queue=requireQueue();
+        return dispatch(key,facts,o,locked,MarketingHrInternalCaseMq.GroupAdmission::expiry,queue::enqueueInternalGroup,
+                (attempt,current,until)->internalCaseMq.recordGroupAttempt(attempt,current,until));
+    }
+
     static Key firstSendKey(long account, String draft) {
         // 单图与双图共用同账号同逻辑稿的首发防重键，换版本、模式或请求号都不是新的首发。
         return new Key("trade-case-mq:" + account + ":" + draft, "first-send");
@@ -128,12 +171,18 @@ public class CasePublicationQueueWorkflow {
 
     private <T> Receipt dispatch(Key key, Facts facts, T original, Supplier<T> lockTarget,
                                  ToLongFunction<T> finalDeadline, QueueSend<T> enqueue) {
+        return dispatch(key,facts,original,lockTarget,finalDeadline,enqueue,stationOrigin==null?null:(a,t,d)->
+                    stationOrigin.recordCase(a,t instanceof GroupQueueTarget,d));
+    }
+    private <T> Receipt dispatch(Key key, Facts facts, T original, Supplier<T> lockTarget,
+                                 ToLongFunction<T> finalDeadline, QueueSend<T> enqueue,OriginWriter<T> origin) {
         var dispatch = tx.execute(status -> {
             // 领取投递前重核同一终审、账号、当前稿头和每项原用权。
             var current = lockTarget.get();
             if (!original.equals(current)) throw forbidden();
-            finalDeadline.applyAsLong(current);
-            var attempt = ledger.createOrRead(key, facts);
+            long originalDeadline=finalDeadline.applyAsLong(current);
+            var attempt=origin==null?ledger.createOrRead(key,facts):ledger.createWithStationOrigin(key,facts,created->
+                origin.record(created,current,originalDeadline));
             // 只有新鲜占用者可调用一次 broker，重放及进程重启均不能重新取得发送权。
             return new Dispatch(attempt, ledger.claim(key, Duration.ofSeconds(15)).orElse(null));
         });
@@ -168,6 +217,9 @@ public class CasePublicationQueueWorkflow {
             return checkedReceipt(ledger.find(key).orElseThrow(), facts);
         });
     }
+
+    @FunctionalInterface
+    private interface OriginWriter<T> { void record(Attempt a,T target,long limit); }
 
     @FunctionalInterface
     private interface QueueSend<T> {

@@ -43,15 +43,20 @@ public class DepartmentPublicationDeliveryLedger {
 
     /** Inserts the frozen facts and rights in the caller's transaction, or reads a matching committed attempt. */
     public Attempt createOrRead(Key key, Facts facts) {
-        return create(key, facts, false);
+        return create(key, facts, false,null);
     }
 
     /** A linked resend must insert a new attempt; an unrelated attempt can never be adopted as its result. */
     Attempt createNew(Key key, Facts facts) {
-        return create(key, facts, true);
+        return create(key, facts, true,null);
     }
 
-    private Attempt create(Key key, Facts facts, boolean requireNew) {
+    // 只在原新建事务内产出归属证；旧键重放经过上方/下方既有防重，不用于补录。
+    Attempt createWithStationOrigin(Key key,Facts facts,java.util.function.Consumer<Attempt> capture){
+        return create(key,facts,false,Objects.requireNonNull(capture));
+    }
+
+    private Attempt create(Key key, Facts facts, boolean requireNew,java.util.function.Consumer<Attempt> capture) {
         requireTransaction();
         Objects.requireNonNull(facts);
         String attemptId = UUID.randomUUID().toString();
@@ -84,7 +89,9 @@ public class DepartmentPublicationDeliveryLedger {
                     VALUES (?,?,?,?,?,?)
                     """, attemptId, use.rightId(), use.imageUuid(), use.imageVersion(), use.imageHash(), use.purpose());
         }
-        return read(key, true).orElseThrow();
+        var created=read(key, true).orElseThrow();
+        if(capture!=null)capture.accept(created);
+        return created;
     }
 
     /** Internal read; the caller must check access and the exact human command before exposing the result. */

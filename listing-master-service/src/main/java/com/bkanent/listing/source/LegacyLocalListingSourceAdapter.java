@@ -248,6 +248,20 @@ public class LegacyLocalListingSourceAdapter implements ListingSourceAdapter {
         return readWorkflowSnapshot(ref, scope, false);
     }
 
+    ListingSnapshotBatchReadItem readContinuationSnapshot(ListingRef ref,long original,long exactVersion) {
+        Long id=localId(ref);
+        if(id==null||original<1||exactVersion<0)return new ListingSnapshotBatchReadItem(ref,ListingSourceStatus.NOT_ACCESSIBLE,null);
+        var query=workflowFactsQuery().eq(ListingEntity::getId,id).eq(ListingEntity::getDeleted,0)
+                .eq(ListingEntity::getOwnerUserId,original).eq(ListingEntity::getVersion,exactVersion)
+                .eq(ListingEntity::getStatus,ListingStatusEnum.ON_SALE.name())
+                .notExists("SELECT 1 FROM listing_signing_primary_hold h WHERE h.listing_id=listing_info.id")
+                .notExists(ListingMapper.APPROVED_PRIMARY_SIGNING)
+                .notExists("SELECT 1 FROM listing_transfer_completion c WHERE c.listing_id=listing_info.id");
+        var rows=select(query);
+        if(rows.size()!=1)return new ListingSnapshotBatchReadItem(ref,ListingSourceStatus.NOT_ACCESSIBLE,null);
+        return new ListingSnapshotBatchReadItem(ref,ListingSourceStatus.CURRENT,workflowFacts(ref,rows.get(0)));
+    }
+
     private ListingSnapshotBatchReadItem readWorkflowSnapshot(ListingRef ref, ListingAccessScope scope, boolean candidateCheck) {
         Long id = localId(ref);
         if (id == null) return new ListingSnapshotBatchReadItem(ref, ListingSourceStatus.NOT_ACCESSIBLE, null);

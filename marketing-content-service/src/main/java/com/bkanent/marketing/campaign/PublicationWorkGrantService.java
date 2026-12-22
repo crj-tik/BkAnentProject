@@ -28,6 +28,14 @@ public class PublicationWorkGrantService {
     private static final String AUDIENCE = "marketing-content-service";
     private final JdbcTemplate jdbc;
     private final PublicationWorkGrantLedger ledger;
+    private com.bkanent.marketing.draft.MarketingHrDirectSourceManagement sharedAuthority;
+    private com.bkanent.marketing.draft.RootDerivativeGrantService derivativeLineage;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void shareEffectiveWorkAuthority(com.bkanent.marketing.draft.MarketingHrDirectSourceManagement authority,
+            com.bkanent.marketing.draft.RootDerivativeGrantService lineage) {
+        sharedAuthority=authority;
+        derivativeLineage=lineage;
+    }
     private final Clock clock = Clock.tickMillis(ZoneOffset.UTC);
     private final LockedOwnershipSource ownership = new LockedOwnershipSource() {
         @Override
@@ -133,7 +141,7 @@ public class PublicationWorkGrantService {
                 FROM marketing_publication_original_authority WHERE company_id=? AND work_uuid=? FOR UPDATE
                 """, (rs,n) -> new Origin(rs.getLong(1), rs.getLong(2), rs.getString(3), rs.getString(4),
                 rs.getLong(5), rs.getLong(6), rs.getString(7)), work.companyId(), id).stream().findFirst().orElse(null);
-        if (row == null) return Optional.empty();
+        if(row==null) return adopted(work,0);
         // 已发布版可在同 UUID 下升级；这里锁定它的原作归属，而不是把当前版固化到许可。
         var published = jdbc.query("""
                 SELECT owner_user_id FROM marketing_draft_image_publication WHERE image_uuid=? FOR UPDATE
@@ -142,8 +150,18 @@ public class PublicationWorkGrantService {
                 SELECT COUNT(*) FROM marketing_draft_image_success
                 WHERE image_uuid=? AND batch_id=? AND item_id=? AND image_revision=1 AND image_hash=?
                 """, Integer.class, id, row.batch(), row.item(), row.hash()) != 1) return Optional.empty();
-        return Optional.of(new OwnershipEvidence(work, row.holder(), row.version(), row.batch()+"/"+row.item(),
-                Instant.ofEpochMilli(row.verifiedAt()), null, Verification.VERIFIED));
+        var adopted=adopted(work,row.creator());
+        return adopted.isPresent()?adopted:Optional.of(new OwnershipEvidence(work, row.holder(), row.version(),
+                row.batch()+"/"+row.item(),Instant.ofEpochMilli(row.verifiedAt()),null,Verification.VERIFIED));
+    }
+
+    private Optional<OwnershipEvidence> adopted(WorkKey work,long creator) {
+        if(sharedAuthority==null)return Optional.empty();
+        var binding=AuthzRequestScope.requireOriginalIngress().binding();
+        var holder=sharedAuthority.workGrantHolder(work.workUuid(),work.companyId(),creator,
+                !binding.targetPath().endsWith("/revocation"),derivativeLineage);
+        return holder==null?Optional.empty():Optional.of(new OwnershipEvidence(work,holder.user(),holder.version(),
+                holder.sourceRef(),holder.established(),null,Verification.VERIFIED));
     }
 
     private record Origin(long holder, long version, String batch, String item, long verifiedAt, long creator, String hash) { }

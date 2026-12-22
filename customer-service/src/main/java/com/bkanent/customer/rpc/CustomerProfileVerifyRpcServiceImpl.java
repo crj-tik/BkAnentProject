@@ -32,6 +32,10 @@ import java.time.ZoneId;
 @DubboService(serialization = "fastjson2ctor", preferSerialization = "fastjson2ctor")
 public class CustomerProfileVerifyRpcServiceImpl implements CustomerProfileVerifyRpcService {
 
+    private com.bkanent.customer.service.CustomerHrCaseBusinessFence caseFence;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindHrCaseFence(com.bkanent.customer.service.CustomerHrCaseBusinessFence fence) { this.caseFence=fence; }
+
     private final CustomerRpcIdentity identity;
     private final CustomerDomainService customerDomainService;
 
@@ -49,6 +53,8 @@ public class CustomerProfileVerifyRpcServiceImpl implements CustomerProfileVerif
         if (profile == null) {
             return notVerified(request, CustomerProfileVerifyResponse.NOT_FOUND);
         }
+        try { if (caseFence!=null) caseFence.profile(profile.getId(),profile.getOwnerUserId(),profile.getBrokerId()); }
+        catch (com.bkanent.common.authz.AuthzException pending) { return notVerified(request,CustomerProfileVerifyResponse.NOT_ACCESSIBLE); }
         if (profile.getProfileType() == null
                 || !request.request().expectedProfileType().equalsIgnoreCase(profile.getProfileType())) {
             return notVerified(request, CustomerProfileVerifyResponse.INVALID_PROFILE_TYPE);
@@ -133,6 +139,8 @@ public class CustomerProfileVerifyRpcServiceImpl implements CustomerProfileVerif
                 && (caller.businessWide() || (profile.getOwnerUserId() != null
                     ? profile.getOwnerUserId().equals(caller.actorUserId())
                     : caller.brokerId() != null && caller.brokerId().equals(profile.getBrokerId())));
+        if (verified && caseFence!=null) try { caseFence.profile(profile.getId(),profile.getOwnerUserId(),profile.getBrokerId()); }
+            catch (com.bkanent.common.authz.AuthzException pending) { throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE); }
         if (verified && submission && (profile.getIdentityRevision() == null || profile.getIdentityRevision() < 0)) {
             throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
         }

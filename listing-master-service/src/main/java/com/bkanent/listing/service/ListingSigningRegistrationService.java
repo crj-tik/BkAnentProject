@@ -33,6 +33,12 @@ public class ListingSigningRegistrationService {
     private final ListingSigningPrecheckService identities;
     private final ListingSigningRevisionJournal journal;
     private ListingSigningDraftDayStoreProvenance draftDayStore;
+    private ListingHrUnsignedSigning hrUnsigned;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindHrUnsignedSigning(ListingHrUnsignedSigning scope){hrUnsigned=scope;}
+    private ListingHrReturnedSigning hrReturnedSigning;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindHrReturnedSigning(ListingHrReturnedSigning scope){hrReturnedSigning=scope;}
     private ListingSingleSigningSubmissionDayStoreProvenance submissionDayStore;
     private ListingSingleSigningResubmissionDayStoreProvenance resubmissionDayStore;
 
@@ -56,6 +62,10 @@ public class ListingSigningRegistrationService {
         this.journal = new ListingSigningRevisionJournal(jdbc);
     }
 
+    private ListingHrScopeAdmission hrIntake;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindHrScopeAdmission(ListingHrScopeAdmission actual){hrIntake=actual;}
+
     public DraftReceipt draft(long listing, ListingSigningPrecheckService.Input in) {
         var actor = actor();
         if (listing <= 0 || in == null || in.buyerProfileId() == null || in.buyerProfileId() <= 0
@@ -69,10 +79,13 @@ public class ListingSigningRegistrationService {
         var origin = source != null && trustedDraftOwner(listing, in.expectedVersion(), actor)
                 ? source.prepare(new ListingSigningDraftDayStoreReceipt.Target(listing, in.expectedVersion())) : null;
         return Objects.requireNonNull(transaction.execute(status -> {
+            var scope=hrIntake==null?null:hrIntake.original(actor.user());
+            if(scope!=null)hrIntake.locks(actor.user());
             var current = lockListing(listing, actor);
             var repeated = draftByRequest(actor.user(), in.requestId());
             if (repeated != null) return replayDraft(repeated, listing, in);
             ensureProof(current, proof, in.buyerProfileId());
+            if(scope!=null)hrIntake.allowCreation(scope);
             var row = new Draft(UUID.randomUUID().toString(), listing, current.version(), in.buyerProfileId(), current.seller(),
                     actor.user(), System.currentTimeMillis());
             try {
@@ -88,6 +101,7 @@ public class ListingSigningRegistrationService {
                 if (!trustedDraftOwner(listing, row.version(), actor)) throw denied();
                 source.recordInDraft(origin, row.id(), listing, row.version(), actor.user(), actor.broker(), in.requestId());
             }
+            if(scope!=null)hrIntake.record(scope,ListingHrScopeAdmission.Kind.DRAFT,row.id());
             return draftReceipt(row);
         }));
     }
@@ -102,25 +116,35 @@ public class ListingSigningRegistrationService {
     public SigningReceipt submit(long listing, UUID draftId, Submission in) {
         var actor = actor();
         if (listing <= 0 || draftId == null) throw invalid();
-        var facts = declaration(in, draftId);
-        identities.current(listing, actor.user(), actor.broker());
-        var draft = requireDraft(listing, draftId.toString(), actor.user());
-        var previous = signingByRequest(actor.user(), in.requestId());
-        if (previous != null) return replaySubmit(previous, draft, facts.hash());
-
-        // The HTTP preview isn't authority: request fresh verified parties for this very submission.
-        var proof = identities.check(listing, new ListingSigningPrecheckService.Input(draft.buyer(), draft.version(), in.requestId()));
-        var source = submissionDayStore;
+        var facts=declaration(in,draftId);
+        var adopted=hrUnsigned==null?null:hrUnsigned.forWrite(listing,draftId,actor.user(),actor.broker());
+        var keeper=adopted==null?actor:new Actor(adopted.original(),adopted.originalBroker());
+        identities.current(listing,keeper.user(),keeper.broker());
+        var draft=requireDraft(listing,draftId.toString(),keeper.user());
+        var previous=signingByRequest(actor.user(),in.requestId());
+        if(previous!=null){
+            if(hrUnsigned!=null)hrUnsigned.requireReplay(adopted,previous);
+            return replaySubmit(previous,draft,facts.hash());
+        }
+        // 主体不能替换为原经办：两份 Customer 身份仍由有权的新提交者本人重新核验。
+        var input=new ListingSigningPrecheckService.Input(draft.buyer(),draft.version(),in.requestId());
+        var proof=adopted==null?identities.check(listing,input):identities.checkAfterUnsignedHandoff(listing,input,adopted);
+        var source=submissionDayStore;
+        if(adopted!=null&&source==null)throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
         UUID signingId = UUID.randomUUID();
         UUID holdId = UUID.randomUUID();
         ListingSingleSigningSubmissionDayStoreReceipt.Target target = null;
         ListingSingleSigningSubmissionDayStoreProvenance.Prepared prepared = null;
         if (source != null) {
             var replay = transaction.execute(status -> {
-                var current = lockListing(listing, actor);
-                var repeated = signingByRequest(actor.user(), in.requestId());
-                if (repeated != null) return replaySubmit(repeated, draft, facts.hash());
-                verifySingleSubmission(current, proof, draft, actor, listing);
+                var current=lockListing(listing,keeper);
+                var repeated=signingByRequest(actor.user(),in.requestId());
+                if(hrUnsigned!=null)hrUnsigned.assertCurrent(listing,draftId,adopted,repeated==null);
+                if(repeated!=null){
+                    if(hrUnsigned!=null)hrUnsigned.requireReplay(adopted,repeated);
+                    return replaySubmit(repeated,draft,facts.hash());
+                }
+                verifySingleSubmission(current,proof,draft,keeper,listing);
                 return null;
             });
             if (replay != null) return replay;
@@ -131,13 +155,17 @@ public class ListingSigningRegistrationService {
         var dayTarget = target;
         var dayProof = prepared;
         return Objects.requireNonNull(transaction.execute(status -> {
-            var current = lockListing(listing, actor);
-            var repeated = signingByRequest(actor.user(), in.requestId());
-            if (repeated != null) return replaySubmit(repeated, draft, facts.hash());
-            if (dayProof == null) verifySubmission(current, proof, draft, listing);
+            var current=lockListing(listing,keeper);
+            var repeated=signingByRequest(actor.user(),in.requestId());
+            if(hrUnsigned!=null)hrUnsigned.assertCurrent(listing,draftId,adopted,repeated==null);
+            if(repeated!=null){
+                if(hrUnsigned!=null)hrUnsigned.requireReplay(adopted,repeated);
+                return replaySubmit(repeated,draft,facts.hash());
+            }
+            if(dayProof==null)verifySubmission(current,proof,draft,listing);
             else {
-                verifySingleSubmission(current, proof, draft, actor, listing);
-                var lockedDraft = requireDraft(listing, draft.id(), actor.user());
+                verifySingleSubmission(current,proof,draft,keeper,listing);
+                var lockedDraft=requireDraft(listing,draft.id(),keeper.user());
                 if (!dayTarget.equals(singleSubmissionTarget(listing, draftId, lockedDraft, facts, proof, signingId, holdId))) {
                     throw conflict();
                 }
@@ -146,14 +174,15 @@ public class ListingSigningRegistrationService {
             // 只冻结正式发起时的签名公司；旧经纪号归属不自动进入公司队列。
             Long company = Boolean.TRUE.equals(jdbc.queryForObject("""
                     SELECT EXISTS(SELECT 1 FROM listing_info WHERE id=? AND owner_user_id=?)
-                    """, Boolean.class, listing, actor.user()))
-                    ? AuthzRequestScope.businessIdentity(com.bkanent.common.authz.AuthzContract.COMPANY_IDENTITY) : null;
+                    """,Boolean.class,listing,keeper.user()))
+                    ?AuthzRequestScope.businessIdentity(com.bkanent.common.authz.AuthzContract.COMPANY_IDENTITY):null;
             var row = persistPrimary(jdbc, listing, draft.id(), actor.user(), in.requestId(), facts,
                     pair.buyer().attestationId(), pair.buyer().identityRevision(), pair.seller().attestationId(),
                     pair.seller().identityRevision(), company, signingId.toString(), holdId.toString());
             if (dayProof != null) {
-                source.recordInRegistration(dayProof, dayTarget, actor.user(), actor.broker(), company, in.requestId());
-                ensureProof(current, proof, draft.buyer());
+                source.recordInRegistration(dayProof,dayTarget,actor.user(),actor.broker(),company,in.requestId());
+                if(hrUnsigned!=null)hrUnsigned.append(adopted,row,in.requestId(),listing,company);
+                ensureProof(current,proof,draft.buyer());
             }
             return signingReceipt(row, draft);
         }));
@@ -234,14 +263,22 @@ public class ListingSigningRegistrationService {
         var facts = declaration(declared, signing);
         String action = ListingSigningRevisionJournal.RESUBMIT;
         byte[] hash = ListingSigningRevisionJournal.hash(action, listing, signing, input.holdId(), expected, facts.hash(), reason);
-        var binding = identities.current(listing, actor.user(), actor.broker());
-        var draft = correctionDraft(listing, signing, actor);
+        var adopted=hrReturnedSigning==null?null:hrReturnedSigning.forWrite(listing,signing,actor.user(),actor.broker());
+        var fromUnsigned=adopted!=null||hrUnsigned==null?null:hrUnsigned.active(listing,signing,actor.user(),actor.broker());
+        var original=adopted!=null?new Actor(adopted.original(),adopted.originalBroker())
+                  :fromUnsigned!=null?new Actor(fromUnsigned.original(),fromUnsigned.originalBroker()):actor;
+        var reporter=adopted==null?actor:original;
+        var binding=identities.current(listing,original.user(),original.broker());
+        var draft=correctionDraft(listing,signing,original,reporter);
         if (binding.seller() != draft.seller()) throw conflict();
         // Lost-response replay does not require fresh remote proof, but must pass current listing/party authorization.
         var previous = journal.replay(actor.user(), action, declared.requestId(), hash);
-        var proof = previous == null ? identities.check(listing,
-                new ListingSigningPrecheckService.Input(draft.buyer(), binding.version(), declared.requestId())) : null;
+        if(adopted!=null && previous==null && expected!=2) throw conflict();
+        var required=new ListingSigningPrecheckService.Input(draft.buyer(),binding.version(),declared.requestId());
+        var proof=previous!=null?null:adopted!=null?identities.checkAfterReturnHandoff(listing,required,adopted)
+                  :fromUnsigned!=null?identities.checkAfterUnsignedHandoff(listing,required,fromUnsigned):identities.check(listing,required);
         var source = resubmissionDayStore;
+        if((adopted!=null||fromUnsigned!=null)&&source==null)throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
         String hold = input.holdId().toString();
         UUID event = UUID.randomUUID();
         ReturnedSigning returned = null;
@@ -249,12 +286,18 @@ public class ListingSigningRegistrationService {
         ListingSingleSigningResubmissionDayStoreProvenance.Prepared prepared = null;
         if (source != null && proof != null) {
             var preview = Objects.requireNonNull(transaction.execute(tx -> {
-                var current = lockListing(listing, actor);
-                var repeated = journal.replay(actor.user(), action, declared.requestId(), hash);
-                if (repeated != null) return new ResubmissionPreview(repeated, null);
-                ensureProof(current, proof, draft.buyer());
-                if (!trustedDraftOwner(listing, current.version(), actor)) throw denied();
-                return new ResubmissionPreview(null, exactReturnForResubmission(listing, signing, hold, expected, actor));
+                var current=lockListing(listing,original);
+                if(hrReturnedSigning!=null)hrReturnedSigning.assertCurrent(listing,signing,adopted,false);
+                if(hrUnsigned!=null)hrUnsigned.assertContinuation(listing,fromUnsigned);
+                var repeated=journal.replay(actor.user(),action,declared.requestId(),hash);
+                if(repeated!=null){
+                    if(hrReturnedSigning!=null)hrReturnedSigning.assertOwnReplay(adopted,repeated);
+                    return new ResubmissionPreview(repeated,null);
+                }
+                if(hrReturnedSigning!=null)hrReturnedSigning.assertCurrent(listing,signing,adopted,true);
+                ensureProof(current,proof,draft.buyer());
+                if(!trustedDraftOwner(listing,current.version(),original))throw denied();
+                return new ResubmissionPreview(null,exactReturnForResubmission(listing,signing,hold,expected,original,reporter));
             }));
             if (preview.replay() != null) return preview.replay();
             returned = preview.returned();
@@ -269,16 +312,22 @@ public class ListingSigningRegistrationService {
         var frozenTarget = target;
         var dayProof = prepared;
         return Objects.requireNonNull(transaction.execute(tx -> {
-            var current = lockListing(listing, actor);
+            var current=lockListing(listing,original);
             actor();
-            if (current.seller() != draft.seller()) throw conflict();
-            var repeated = journal.replay(actor.user(), action, declared.requestId(), hash);
-            if (repeated != null) return repeated;
-            if (proof == null) throw conflict();
-            ensureProof(current, proof, draft.buyer());
-            if (dayProof != null) {
-                if (!trustedDraftOwner(listing, current.version(), actor)) throw denied();
-                if (!frozenReturn.equals(exactReturnForResubmission(listing, signing, hold, expected, actor))
+            if(current.seller()!=draft.seller())throw conflict();
+            if(hrReturnedSigning!=null)hrReturnedSigning.assertCurrent(listing,signing,adopted,false);
+            if(hrUnsigned!=null)hrUnsigned.assertContinuation(listing,fromUnsigned);
+            var repeated=journal.replay(actor.user(),action,declared.requestId(),hash);
+            if(repeated!=null){
+                if(hrReturnedSigning!=null)hrReturnedSigning.assertOwnReplay(adopted,repeated);
+                return repeated;
+            }
+            if(proof==null)throw conflict();
+            if(hrReturnedSigning!=null)hrReturnedSigning.assertCurrent(listing,signing,adopted,true);
+            ensureProof(current,proof,draft.buyer());
+            if(dayProof!=null){
+                if(!trustedDraftOwner(listing,current.version(),original))throw denied();
+                if(!frozenReturn.equals(exactReturnForResubmission(listing,signing,hold,expected,original,reporter))
                         || current.version() != frozenTarget.version()
                         || !singlePartyProofDigest(proof).equals(frozenTarget.partyProofDigest())) throw conflict();
             }
@@ -290,13 +339,14 @@ public class ListingSigningRegistrationService {
                     parties.seller().attestationId(), parties.seller().identityRevision()), event.toString());
             if (dayProof != null) {
                 source.recordInRevision(dayProof, frozenTarget, actor.user(), actor.broker(), frozenReturn.company(), declared.requestId());
+                if(hrReturnedSigning!=null)hrReturnedSigning.recordActual(adopted,receipt);
                 ensureProof(current, proof, draft.buyer());
             }
             return receipt;
         }));
     }
 
-    private ReturnedSigning exactReturnForResubmission(long listing, UUID signing, String hold, long expected, Actor actor) {
+    private ReturnedSigning exactReturnForResubmission(long listing,UUID signing,String hold,long expected,Actor original,Actor reporter){
         if (expected <= 1) throw conflict();
         Long company = AuthzRequestScope.businessIdentity(com.bkanent.common.authz.AuthzContract.COMPANY_IDENTITY);
         if (company == null) throw denied();
@@ -306,7 +356,7 @@ public class ListingSigningRegistrationService {
                     CASE WHEN b.revision_after=2 THEN r.request_hash ELSE p.request_hash END
                 FROM listing_signing_registration r
                 JOIN listing_signing_draft d ON d.draft_id=r.draft_id AND d.listing_id=?
-                    AND d.actor_user_id=r.actor_user_id AND d.broker_id=?
+                    AND d.actor_user_id=? AND d.broker_id=?
                 JOIN listing_signing_primary_hold h ON h.listing_id=d.listing_id AND h.signing_id=r.signing_id
                     AND h.hold_id=r.initial_hold_id
                 JOIN listing_signing_revision b ON b.signing_id=r.signing_id AND b.listing_id=d.listing_id
@@ -323,7 +373,7 @@ public class ListingSigningRegistrationService {
                     AND NOT EXISTS (SELECT 1 FROM listing_signing_cancellation c WHERE c.signing_id=r.signing_id)
                 """, (rs, index) -> new ReturnedSigning(company, UUID.fromString(rs.getString(1)),
                 HexFormat.of().formatHex(rs.getBytes(2)), rs.getLong(3), HexFormat.of().formatHex(rs.getBytes(4))),
-                listing, actor.broker(), signing.toString(), hold, expected, actor.user(), company);
+                listing,original.user(),original.broker(),signing.toString(),hold,expected,reporter.user(),company);
         if (rows.size() != 1) throw conflict();
         return rows.get(0);
     }
@@ -331,14 +381,14 @@ public class ListingSigningRegistrationService {
     private record ResubmissionPreview(RevisionReceipt replay, ReturnedSigning returned) {}
     private record ReturnedSigning(long company, UUID returnId, String returnDigest, long priorListingVersion, String priorDigest) {}
 
-    private CorrectionDraft correctionDraft(long listing, UUID signing, Actor actor) {
+    private CorrectionDraft correctionDraft(long listing,UUID signing,Actor original,Actor reporter){
         var rows = jdbc.query("""
                 SELECT d.buyer_profile_id,d.seller_profile_id
                 FROM listing_signing_registration r JOIN listing_signing_draft d ON d.draft_id=r.draft_id
                 WHERE r.signing_id=? AND r.actor_user_id=? AND d.listing_id=? AND d.actor_user_id=? AND d.broker_id=?
                   AND NOT EXISTS (SELECT 1 FROM listing_signing_collaboration_registration c WHERE c.signing_id=r.signing_id)
                 """, (r, n) -> new CorrectionDraft(r.getLong(1), r.getLong(2)),
-                signing.toString(), actor.user(), listing, actor.user(), actor.broker());
+                signing.toString(),reporter.user(),listing,original.user(),original.broker());
         if (rows.isEmpty()) throw denied();
         return rows.get(0);
     }

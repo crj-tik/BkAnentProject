@@ -33,7 +33,16 @@ final class SupervisedDraftStore {
         return transaction.execute(ignored -> work.get());
     }
 
-    void register(String run, String actor, String session, long now) {
+    private AgentHrScopeAdmission hrAdmission;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindHrScopeAdmission(AgentHrScopeAdmission scope){hrAdmission=scope;}
+
+    void register(String run,String actor,String session,long now){
+        if(hrAdmission==null){insertOriginal(run,actor,session,now);return;}
+        hrAdmission.create(AgentHrScopeAdmission.Kind.SUPERVISED_DRAFT,run,actor,()->{insertOriginal(run,actor,session,now);return null;});
+    }
+
+    private void insertOriginal(String run, String actor, String session, long now) {
         try {
             jdbc.update("INSERT INTO agent_supervised_draft_workflow(run_id,actor_id,session_id,state_json,updated_ms) VALUES (?,?,?,?,?)",
                     run, actor, session, encode(State.empty()), now);

@@ -26,6 +26,15 @@ public class ListingTransferEvidenceService {
     private static final String SUBMITTED = "SUBMITTED";
     private static final long MAX_EVIDENCE_MS = Instant.parse("9999-12-31T23:59:59Z").toEpochMilli();
     private final JdbcTemplate jdbc;
+    private ListingHrScopeAdmission hrIntake;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindHrScopeAdmission(ListingHrScopeAdmission candidate){hrIntake=candidate;}
+    private ListingHrUnsignedSigning hrUnsigned;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindHrUnsignedSigning(ListingHrUnsignedSigning actual){hrUnsigned=actual;}
+    private ListingHrReturnedTransfer hrReturned;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindHrReturnedTransfer(ListingHrReturnedTransfer actual) { hrReturned=actual; }
     private final TransactionTemplate transaction;
     private final ListingSigningCurrentVersionService versions;
 
@@ -92,7 +101,7 @@ public class ListingTransferEvidenceService {
         if (target != null) {
             // 先在原权威锁内检查旧键和当前确切前序；远程取票不得占 Listing 写锁。
             var replay = transaction.execute(tx -> {
-                var locked = requireOwnRegistration(listing, id);
+                var locked = requireOwnRegistration(listing, id,in.expectedReturnId(),false);
                 var binding = approvedInProgress(listing, id);
                 requireBinding(binding, approval, hold, in.expectedRegistrationRevision());
                 var previous = originalReceipt(locked.actor(), in.requestId(), requestHash);
@@ -109,7 +118,7 @@ public class ListingTransferEvidenceService {
         ListingTransferCorrectionDayStoreProvenance.Prepared correctionPrepared = null;
         if (correctionSource != null) {
             var preview = Objects.requireNonNull(transaction.execute(tx -> {
-                var locked = requireOwnRegistration(listing, id);
+                var locked = requireOwnRegistration(listing, id,in.expectedReturnId(),false);
                 var binding = approvedInProgress(listing, id);
                 requireBinding(binding, approval, hold, in.expectedRegistrationRevision());
                 var previous = originalReceipt(locked.actor(), in.requestId(), requestHash);
@@ -117,7 +126,7 @@ public class ListingTransferEvidenceService {
                 trustedCompany(listing, id);
                 if (completed(listing, id) || latestRevision(listing, id) != in.expectedEvidenceRevision()) throw conflict();
                 var previousMaterial = requireCurrentReturn(listing, id, binding, in.expectedEvidenceRevision(), in.expectedReturnId());
-                previousMaterial.requireOwner(locked);
+                requirePriorMaterial(locked,binding,in.expectedReturnId(),in.expectedEvidenceRevision(),previousMaterial);
                 return new CorrectionPreview(null, previousMaterial);
             }));
             if (preview.replay() != null) return preview.replay();
@@ -132,12 +141,15 @@ public class ListingTransferEvidenceService {
         var finalCorrectionTarget = correctionTarget;
         var proof = prepared;
         return Objects.requireNonNull(transaction.execute(tx -> {
-            var locked = requireOwnRegistration(listing, id);
+            var scope=hrIntake==null?null:hrIntake.original(AuthzRequestScope.actorId());
+            if(scope!=null)hrIntake.locks(scope.actor());
+            var locked = requireOwnRegistration(listing, id,in.expectedReturnId(),false);
             var binding = approvedInProgress(listing, id);
             requireBinding(binding, approval, hold, in.expectedRegistrationRevision());
             var previous = originalReceipt(locked.actor(), in.requestId(), requestHash);
             if (previous != null) return previous;
             Long company = proof == null && correctionProof == null ? null : trustedCompany(listing, id);
+            if (locked.handoff()!=null && (correctionProof==null || in.expectedReturnId()==null)) throw denied();
             if (completed(listing, id)) throw conflict();
             long now = System.currentTimeMillis();
             if (transferMs < binding.signedMs() || transferMs > now) throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
@@ -146,11 +158,12 @@ public class ListingTransferEvidenceService {
                 // 已锁房源，并核过最新材料版；显式补正不可借其他材料、主位或审批的退回。
                 var previousMaterial = requireCurrentReturn(listing, id, binding, in.expectedEvidenceRevision(), in.expectedReturnId());
                 if (finalCorrectionTarget != null) {
-                    previousMaterial.requireOwner(locked);
+                    requirePriorMaterial(locked,binding,in.expectedReturnId(),in.expectedEvidenceRevision(),previousMaterial);
                     if (!previousMaterial.submission().equals(finalCorrectionTarget.returnedSubmission().toString())
                             || !previousMaterial.digest().equals(finalCorrectionTarget.returnedMaterialDigest())) throw conflict();
                 }
             }
+            if(scope!=null)hrIntake.allowCreation(scope);
             var receipt = new Receipt(submission.toString(), listing, id, approval, hold, in.expectedEvidenceRevision() + 1,
                     Instant.ofEpochMilli(now), SUBMITTED);
             try {
@@ -167,6 +180,12 @@ public class ListingTransferEvidenceService {
             if (proof != null) source.recordInSubmission(proof, target, locked.actor(), locked.broker(), company, in.requestId());
             if (correctionProof != null) correctionSource.recordInSubmission(correctionProof, finalCorrectionTarget,
                     locked.actor(), locked.broker(), company, in.requestId());
+            if (locked.handoff()!=null) {
+                var prior=requireCurrentReturn(listing,id,binding,in.expectedEvidenceRevision(),in.expectedReturnId());
+                hrReturned.recordActualCorrection(locked.handoff(),receipt.submissionId(),in.expectedReturnId().toString(),prior.submission(),
+                        in.expectedEvidenceRevision(),prior.digest());
+            }
+            if(scope!=null&&locked.actor()==scope.actor())hrIntake.record(scope,ListingHrScopeAdmission.Kind.TRANSFER,receipt.submissionId());
             return receipt;
         }));
     }
@@ -189,6 +208,14 @@ public class ListingTransferEvidenceService {
 
     private long trustedCompany(long listing, String signing) {
         var company = AuthzRequestScope.businessIdentity(AuthzContract.COMPANY_IDENTITY);
+        if(company!=null&&hrUnsigned!=null){
+            var path=hrUnsigned.registered(listing,signing);
+            if(path!=null){
+                if(company!=path.company()||hrUnsigned.active(listing,UUID.fromString(signing),AuthzRequestScope.actorId(),
+                        AuthzRequestScope.requireBrokerIdentity())==null)throw denied();
+                return company;
+            }
+        }
         if (company == null || !Boolean.TRUE.equals(jdbc.queryForObject("""
                 SELECT EXISTS (SELECT 1 FROM listing_signing_registration r JOIN listing_info l ON l.id=?
                     WHERE r.signing_id=? AND r.registered_company_id=? AND r.actor_user_id=l.owner_user_id)
@@ -215,7 +242,7 @@ public class ListingTransferEvidenceService {
         if (listing <= 0 || signing == null) throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
         String id = signing.toString();
         return Objects.requireNonNull(transaction.execute(tx -> {
-            requireOwnRegistration(listing, id);
+            requireOwnRegistration(listing, id,null,true);
             return currentUnderListingLock(listing, id);
         }));
     }
@@ -284,7 +311,16 @@ public class ListingTransferEvidenceService {
                 """, Boolean.class, listing, signing));
     }
 
-    private Authenticated requireOwnRegistration(long listing, String signing) {
+    private void requirePriorMaterial(Authenticated live,Binding binding,UUID returned,long revision,ReturnedMaterial prior) {
+        var h=live.handoff();
+        if (h==null) { prior.requireOwner(live); return; }
+        if (returned==null || h.registrationRevision()!=binding.revision() || !h.approval().equals(binding.approval()) || !h.hold().equals(binding.hold())) throw conflict();
+        if (revision==h.evidenceRevision()) {
+            if (!h.returned().equals(returned.toString()) || !h.submission().equals(prior.submission()) || !h.content().equals(prior.digest())
+                    || prior.actor()!=h.originalActor() || prior.broker()!=h.originalBroker()) throw conflict();
+        } else if (revision<h.evidenceRevision() || !hrReturned.isVerifiedContinuation(h,prior.submission(),prior.actor(),prior.broker())) throw conflict();
+    }
+    private Authenticated requireOwnRegistration(long listing, String signing,UUID expectedReturn,boolean read) {
         var listingOwner = versions.lockListing(listing);
         AuthzRequestScope.requireOperation(OPERATION);
         long actor = AuthzRequestScope.actorId();
@@ -296,11 +332,33 @@ public class ListingTransferEvidenceService {
                 """, (r, n) -> new Source(r.getLong(1), r.getLong(2), r.getLong(3), r.getLong(4)), signing, listing);
         if (submitters.size() != 1) throw denied();
         var source = submitters.get(0);
+        var active=hrReturned==null?null:hrReturned.lookup(listing,signing,true);
+        if (active!=null) {
+            if (active.effect()==null) { if (!read) throw conflict(); }
+            else {
+                if (!read && expectedReturn==null) throw denied(); // 不借退回交接首次登记、主动补件或其他签约。
+                hrReturned.requireAssigned(active,actor,broker);
+                if (source.reporter()!=active.originalActor() || source.draftReporter()!=active.originalActor() || source.broker()!=active.originalBroker()
+                        || !Long.valueOf(active.originalActor()).equals(listingOwner.user()) || !Long.valueOf(active.originalBroker()).equals(listingOwner.broker())
+                        || !Objects.equals(listingOwner.seller(),source.seller()) || !"ON_SALE".equals(listingOwner.status())) throw denied();
+                return new Authenticated(actor,broker,active);
+            }
+        }
+        if(hrUnsigned!=null){
+            var first=hrUnsigned.registered(listing,signing);
+            if(first!=null){
+                if(first.receiver()!=actor||first.receiverBroker()!=broker||first.original()!=source.draftReporter()||first.originalBroker()!=source.broker()
+                        ||!Objects.equals(listingOwner.user(),first.original())||!Objects.equals(listingOwner.broker(),first.originalBroker())
+                        ||!Objects.equals(listingOwner.seller(),source.seller())||!"ON_SALE".equals(listingOwner.status())
+                        ||hrUnsigned.active(listing,UUID.fromString(signing),actor,broker)==null)throw denied();
+                return new Authenticated(actor,broker,null);
+            }
+        }
         if (source.reporter() != actor || source.draftReporter() != actor || source.broker() != broker
                 || !(listingOwner.user() != null ? listingOwner.user().equals(actor) : Objects.equals(listingOwner.broker(), broker))
                 || !Objects.equals(listingOwner.seller(), source.seller())
                 || !"ON_SALE".equals(listingOwner.status())) throw denied();
-        return new Authenticated(actor, broker);
+        return new Authenticated(actor, broker,null);
     }
 
     private Binding approvedInProgress(long listing, String signing) {
@@ -353,6 +411,6 @@ public class ListingTransferEvidenceService {
         }
     }
     private record Binding(String approval, String hold, long revision, Long signedMs) { }
-    private record Authenticated(long actor, long broker) { }
+    private record Authenticated(long actor, long broker,ListingHrReturnedTransfer.Handler handoff) { }
     private record Source(long reporter, long draftReporter, long broker, long seller) { }
 }

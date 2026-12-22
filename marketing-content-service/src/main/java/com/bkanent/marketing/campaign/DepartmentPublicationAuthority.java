@@ -39,6 +39,12 @@ public class DepartmentPublicationAuthority {
     private static final String SALES = "SALES_PROMOTION";
     private static final String TRADE_CASE = "TRADE_COMPLETED_CASE";
 
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private MarketingHrInternalCaseMq internalCaseMq;
+    private MarketingHrInternalCaseMq requireInternalCaseMq(){
+        if(internalCaseMq==null)throw forbidden();
+        return internalCaseMq;
+    }
     private final JdbcTemplate jdbc;
     private final ObjectMapper json;
     private final TradeCaseImageRightSubject caseSubjects;
@@ -153,6 +159,7 @@ public class DepartmentPublicationAuthority {
 
     @Transactional
     public CaseRightReceipt registerCaseGroupPart(long accountId, GroupPartRequest request) {
+        if(request!=null&&internalCaseMq!=null&&internalCaseMq.isInternalGroup(request.target()))return internalCaseMq.approveGroupPart(accountId,request);
         if (request == null || request.position() < 0 || request.position() > 2 || !TRADE_CASE.equals(request.purpose())
                 || !Boolean.TRUE.equals(request.evidenceVerified())) throw invalid();
         id(request.requestId(), 96);
@@ -192,6 +199,7 @@ public class DepartmentPublicationAuthority {
     public void revokeCaseGroupPart(long accountId, long expectedBindingVersion, String rightId) {
         if (!AuthzRequestScope.present()) throw forbidden();
         uuid(rightId);
+        if(internalCaseMq!=null&&internalCaseMq.revokeGroupPart(accountId,expectedBindingVersion,rightId))return;
         var channel = requireLockedGrant(accountId, Operation.RIGHTS_REVIEW);
         if (channel.version() != expectedBindingVersion) throw stale();
         if (!Boolean.TRUE.equals(jdbc.query("""
@@ -249,6 +257,7 @@ public class DepartmentPublicationAuthority {
     @Transactional
     public void revokeGroupPreviewHandoff(long accountId, String handoff, long bindingVersion) {
         requireGroupPreviewOwner();
+        if(handoff!=null&&handoff.startsWith("mgi-")){requireInternalCaseMq().revokeGroupReview(accountId,handoff,bindingVersion);return;}
         groupId(handoff, "mgr-");
         positive(bindingVersion);
         var channel = requireLockedGrant(accountId, Operation.PUBLISH);
@@ -264,6 +273,7 @@ public class DepartmentPublicationAuthority {
 
     @Transactional
     public GroupPreviewView readGroupReviewPreview(long accountId, String handoff) {
+        if(handoff!=null&&handoff.startsWith("mgi-"))return requireInternalCaseMq().reviewGroup(accountId,handoff);
         var row = requireGroupPreviewReviewer(accountId, handoff);
         var copy = groupSubjects.lockReviewCopy(row.owner(), row.target());
         if (copy == null) throw forbidden();
@@ -276,6 +286,7 @@ public class DepartmentPublicationAuthority {
     @Transactional
     public TradeCaseGroupRightSubject.ReviewImage readGroupReviewImage(long accountId, String handoff, int position) {
         if (position != 1 && position != 2) throw invalid();
+        if(handoff!=null&&handoff.startsWith("mgi-"))return requireInternalCaseMq().reviewGroupImage(accountId,handoff,position);
         var row = requireGroupPreviewReviewer(accountId, handoff);
         var image = groupSubjects.lockReviewImage(row.owner(), row.target(), position);
         if (image == null) throw forbidden();
@@ -286,6 +297,7 @@ public class DepartmentPublicationAuthority {
 
     @Transactional
     public GroupFinalApprovalReceipt approveGroupReview(long accountId, String handoffId, GroupFinalApprovalRequest request) {
+        if(request!=null&&handoffId!=null&&handoffId.startsWith("mgi-"))return requireInternalCaseMq().approveGroupFinal(accountId,handoffId,request);
         if (request == null || !Boolean.TRUE.equals(request.confirmDeidentifiedCombination())
                 || !isSha(request.groupHash()) || !isSha(request.contentDigest()) || request.orderedPreviewSha256() == null
                 || request.orderedPreviewSha256().size() != 2
@@ -519,6 +531,7 @@ public class DepartmentPublicationAuthority {
     @Transactional
     public GroupRightsReviewView inspectCaseGroupForRegistration(long accountId, GroupRightsInspection input) {
         if (input == null) throw invalid();
+        if(internalCaseMq!=null&&internalCaseMq.isInternalGroup(input.target()))return internalCaseMq.inspectGroup(accountId,input);
         var proof = lockGroupForRights(accountId, input.expectedBindingVersion(), input.target());
         // 精确人工确认引用仅能换取三项摘要和当前有效状态，不开放原稿、原图、审核员身份或许可原件。
         return new GroupRightsReviewView(TRADE_CASE, List.of(proof.part(0), proof.part(1), proof.part(2)),
@@ -673,6 +686,8 @@ public class DepartmentPublicationAuthority {
     @Transactional
     public CaseRightReceipt approveCaseImage(long accountId, CaseRightRequest request) {
         if (request == null || request.target() == null) throw invalid();
+        if(Boolean.TRUE.equals(request.internalDepartmentMq()))return requireInternalCaseMq().approve(accountId,
+                request.expectedBindingVersion(),request.requestId(),request.target(),request.evidenceRef(),request.expiresAtEpochSecond(),"IMAGE");
         id(request.evidenceRef(), 128);
         Long expires = request.expiresAtEpochSecond();
         if (expires != null) validateCaseExpiry(expires);
@@ -733,6 +748,8 @@ public class DepartmentPublicationAuthority {
     @Transactional
     public CaseRightReceipt approveCaseBody(long accountId, CaseBodyRightRequest request) {
         if (request == null) throw invalid();
+        if(Boolean.TRUE.equals(request.internalDepartmentMq()))return requireInternalCaseMq().approve(accountId,
+                request.expectedBindingVersion(),request.requestId(),request.target(),request.evidenceRef(),request.expiresAtEpochSecond(),"BODY");
         id(request.evidenceRef(), 128);
         // 记录核验过的外部引用及到期时间，不接收许可原文，也不将引用视为系统鉴真结果。
         validateCaseExpiry(request.expiresAtEpochSecond());
@@ -767,6 +784,7 @@ public class DepartmentPublicationAuthority {
     @Transactional
     public void revokeCaseBody(long accountId, String rightId) {
         uuid(rightId);
+        if(internalCaseMq!=null&&internalCaseMq.revokeIfOwned(accountId,rightId,"BODY"))return;
         Channel channel = requireLockedGrant(accountId, Operation.RIGHTS_REVIEW);
         // 同部门授权员可撤，但不能跨账号或沿用已失效的绑定回执；同号重复撤回不改历史。
         Integer found = jdbc.query("""
@@ -783,6 +801,7 @@ public class DepartmentPublicationAuthority {
     @Transactional
     public CaseFinalReceipt approveCaseFinal(long accountId, CaseFinalRequest request) {
         if (request == null || !Boolean.TRUE.equals(request.confirmDeidentifiedCombination())) throw invalid();
+        if(Boolean.TRUE.equals(request.internalDepartmentMq()))return requireInternalCaseMq().approveFinal(accountId,request);
         uuid(request.bodyRightId());
         uuid(request.imageRightId());
         var proof = lockCaseForReviewer(accountId, request.expectedBindingVersion(), request.requestId(), request.target());
@@ -1132,6 +1151,7 @@ public class DepartmentPublicationAuthority {
     @Transactional
     public void revoke(long accountId, String rightId) {
         uuid(rightId);
+        if(internalCaseMq!=null&&internalCaseMq.revokeIfOwned(accountId,rightId,"IMAGE"))return;
         Channel channel = requireLockedGrant(accountId, Operation.RIGHTS_REVIEW);
         long reviewer = actor();
         var proof = jdbc.queryForList("""
@@ -1452,11 +1472,18 @@ public class DepartmentPublicationAuthority {
     public record PreReviewRightRequest(long expectedBindingVersion, PreReviewUse use, String evidenceRef) { }
     public record CaseImageTarget(String draftId, String packetId, long revision, String previewSha256) { }
     public record CaseRightRequest(long expectedBindingVersion, String requestId, CaseImageTarget target,
-                                   String evidenceRef, Long expiresAtEpochSecond) { }
+                                   String evidenceRef, Long expiresAtEpochSecond,Boolean internalDepartmentMq) {
+        public CaseRightRequest(long v,String k,CaseImageTarget t,String e,Long x){this(v,k,t,e,x,null);}
+    }
     public record CaseBodyRightRequest(long expectedBindingVersion, String requestId, CaseImageTarget target,
-                                       String evidenceRef, long expiresAtEpochSecond) { }
+                                       String evidenceRef, long expiresAtEpochSecond,Boolean internalDepartmentMq) {
+        public CaseBodyRightRequest(long v,String k,CaseImageTarget t,String e,long x){this(v,k,t,e,x,null);}
+    }
     public record CaseFinalRequest(long expectedBindingVersion, String requestId, CaseImageTarget target,
-                                   String bodyRightId, String imageRightId, Boolean confirmDeidentifiedCombination) { }
+                                   String bodyRightId, String imageRightId, Boolean confirmDeidentifiedCombination,
+                                   Boolean internalDepartmentMq) {
+        public CaseFinalRequest(long v,String k,CaseImageTarget t,String b,String i,Boolean ok){this(v,k,t,b,i,ok,null);}
+    }
     public record CaseFinalReceipt(String decisionId, String status, boolean publishable) { }
     public record CasePreparationRequest(long expectedBindingVersion, String decisionId, CaseImageTarget target) { }
     public record CasePreparationReceipt(String decisionId, String status, boolean publishable) { }

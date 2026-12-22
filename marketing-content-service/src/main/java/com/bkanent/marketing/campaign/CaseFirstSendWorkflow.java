@@ -322,7 +322,9 @@ public class CaseFirstSendWorkflow {
     public record Verification(CaseDispatchIdentity candidate, boolean bodyAllowed, boolean imageAllowed, long checkedAtEpochSecond,
                                long expiresAtEpochSecond) { }
     public record Command(long expectedBindingVersion, String decisionId, CaseImageTarget target, String requestId,
-                          Boolean confirmFirstSend) { }
+                          Boolean confirmFirstSend,Boolean internalDepartmentMq) {
+        public Command(long v,String d,CaseImageTarget t,String k,Boolean confirm){this(v,d,t,k,confirm,null);}
+    }
     public record ResumeCommand(long expectedBindingVersion, String decisionId, CaseImageTarget target,
                                 String originalRequestId, String attemptId, Boolean confirmResume) { }
     public record LoginVerification(CaseDispatchIdentity identity, String attemptId, boolean ready, long checkedAtEpochSecond,

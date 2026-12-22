@@ -65,6 +65,8 @@ public class ListingSigningCancellationService {
                 if (stored.receipt().listingId() != listingId || !MessageDigest.isEqual(stored.hash(), hash)) throw conflict();
                 return stored.receipt();
             }
+            // 合法旧取消已原样返回；新的主位释放不能越过同案真实待审准备。
+            versions.requireSigningMutationOpen(listingId,signingId);
             // 只有精确版本的未批准签约可取消，且只释放与签约号和主位号同时相符的记录。
             int updated = jdbc.update("""
                     UPDATE listing_signing_registration SET status='CANCELLED', registration_revision=?
@@ -96,6 +98,7 @@ public class ListingSigningCancellationService {
     private long authorizeLocked(long listing, UUID signing, ListingSigningCurrentVersionService.LockedListing owner) {
         requireAction();
         long actor = AuthzRequestScope.actorId();
+        if (versions.designatedFollowUp(listing,signing)) throw denied();
         if (versions.canReviewCompany(listing, signing)) return actor;
         // 旧管理员仍需本动作的逐房授权，仍不能办理本人参与的双经纪签约。
         if (AuthzRequestScope.businessAdmin() && scope.getGrants().stream().anyMatch(g ->

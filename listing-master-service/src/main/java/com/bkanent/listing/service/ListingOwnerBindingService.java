@@ -108,10 +108,15 @@ public class ListingOwnerBindingService {
         }
     }
 
+    private ListingHrAppointmentParentFence hrParentFence;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindHrParentFence(ListingHrAppointmentParentFence gate){hrParentFence=gate;}
+
     private Receipt save(long id, long actor, ManagedDraft draft, ListingOwnerConfirmRequest request) {
         long version = draft.version() + 1L;
         Long before = draft.draft().ownerCustomerId();
         String changeId = UUID.randomUUID().toString();
+        if(hrParentFence!=null)hrParentFence.requireUnreserved(id);
         int updated = jdbc.update("""
                 UPDATE listing_info SET owner_customer_id=?,version=?,updated_at=CURRENT_TIMESTAMP
                 WHERE id=? AND deleted=0 AND version=? AND status=?

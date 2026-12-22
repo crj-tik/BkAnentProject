@@ -181,6 +181,8 @@ class TradeMarketingDraftHttpTest {
         groupRights = publication;
         publicationInventory = new PublicationVerificationQuery(new PublicationTargetHistory(jdbc), publication);
         registeredCaseRights = new RocketMqPublicationConfiguration().registeredCaseRightsVerifier(publication);
+        caseQueueWorkflow = new CasePublicationQueueWorkflow(publication,new DepartmentPublicationDeliveryLedger(jdbc),manager,
+                caseProbes.getBeanProvider(RocketMqPublicationQueue.class),caseProbes.getBeanProvider(CasePublicationQueueWorkflow.RightsVerifier.class));
         mvc = MockMvcBuilders.standaloneSetup(new TradeMarketingDraftController(service, new TradeMarketingDraftRecoveryService(jdbc),
                 imageService, findingService, json),
                 new DraftImageController(ledger, null, null), new DraftImageLibraryController(new DraftImageLibraryService(jdbc)),
@@ -189,15 +191,15 @@ class TradeMarketingDraftHttpTest {
                 new com.bkanent.marketing.controller.PublicationVerificationController(publicationInventory),
                 new com.bkanent.marketing.controller.CaseFirstSendController(new CaseFirstSendWorkflow(jdbc, publication,
                         manager, caseProbes.getBeanProvider(CaseFirstSendWorkflow.IsolatedProbe.class)),
-                        new CasePublicationQueueWorkflow(publication, new DepartmentPublicationDeliveryLedger(jdbc), manager,
-                                caseProbes.getBeanProvider(RocketMqPublicationQueue.class),
-                                caseProbes.getBeanProvider(CasePublicationQueueWorkflow.RightsVerifier.class)), json),
+                        caseQueueWorkflow, json),
                 new CaseAdmissionProbe(publication, caseTransactions))
                 .setControllerAdvice(new com.bkanent.marketing.controller.CampaignExceptionHandler(), new CaseAuthorizationErrors())
                 .addFilters(new AuthzIngressFilter("/marketing", "marketing-content-service", AuthzContract.MAX_BODY_BYTES,
                         Map.of("issuer", ServiceIdentityCrypto.encodePublicKey(authority.getPublic())))).build();
         when(listings.checkMarketingCandidate(any(), any())).thenAnswer(this::currentListingEvidence);
     }
+
+    private CasePublicationQueueWorkflow caseQueueWorkflow;
 
     private ListingMarketingCandidatePage.Item currentListingEvidence(org.mockito.invocation.InvocationOnMock call) {
         RagContextAuthorizedMarketingCandidateCheckRequest request = call.getArgument(0);
@@ -215,6 +217,59 @@ class TradeMarketingDraftHttpTest {
 
     @AfterEach
     void close() { if (jdbc != null && !nativeGroupProbe) jdbc.execute("SHUTDOWN"); }
+
+    @Test
+    void exactCompletedTradeDraftContinuationUsesCurrentActorAndPreservesOldRevision() throws Exception {
+        var fixtures=Path.of("scripts/verification/fixtures");
+        if(!Files.isDirectory(fixtures)) fixtures=Path.of("../scripts/verification/fixtures");
+        var paths=List.of("marketing-hr-handoff-ingress.sql","marketing-hr-handoff-case-workflow.sql","marketing-hr-trade-draft-origin.sql");
+        for(String name:paths) new ResourceDatabasePopulator(new FileSystemResource(fixtures.resolve(name))).execute(database);
+        bindManagedTradeOrigin();
+        var from=saved(hrTradePost(body("real-original-hr-draft",null,0,"SHOWCASE","listing-v5"),"42",111,41));
+        String id=from.path("draftId").asText();
+        byte[] oldDigest=jdbc.queryForObject("SELECT content_digest FROM marketing_hr_trade_draft_store_origin WHERE draft_id=? AND revision_no=1 AND author_user_id=42 AND store_id=111",byte[].class,id);
+        assertNotNull(oldDigest);
+        var ref=UUID.randomUUID();String manifest="b".repeat(64),effect="c".repeat(64);
+        var target=new HrHandoffCompletionEvidence.Target(new HrHandoffCustomerOriginRpc.CaseSource(ref,11,42,43,"a".repeat(64)),111,1,manifest);
+        var next=(com.fasterxml.jackson.databind.node.ObjectNode)json.readTree(body("hr-successor-new-draft",null,0,"SHOWCASE","listing-v5"));
+        next.putObject("handoff").put("caseRef",ref.toString()).put("caseVersion",1).put("manifestDigest",manifest)
+                .put("originalDraft",id).put("originalRevision",1).put("originalContentDigest",java.util.HexFormat.of().formatHex(oldDigest));
+        mvc.perform(hrTradePost(next.toString(),"43",111,88)).andExpect(status().isBadRequest());
+        var permitted=new java.util.concurrent.atomic.AtomicBoolean(false);
+        ReflectionTestUtils.invokeMethod(tradeService,"bindHrTradeContinuation",new com.bkanent.marketing.draft.MarketingHrTradeContinuation(jdbc,(c,v,t,e)->{
+            if(!permitted.get() || !ref.equals(c) || v!=1 || !target.binding().equals(t) || !effect.equals(e))
+                throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        }));
+        jdbc.update("INSERT INTO marketing_hr_handoff_request VALUES(?,?,?,?,?,?,?,?,?,?,?)","hr-system",UUID.randomUUID().toString(),ref.toString(),"a".repeat(64),"e".repeat(64),11L,"TRANSFER",42L,43L,"PENDING_SOURCE_VERIFICATION",1L);
+        jdbc.update("INSERT INTO marketing_hr_case_version VALUES(?,?,?,?,?,?)",ref.toString(),1L,111L,manifest,"test-only-not-a-real-complete-manifest","APPLYING");
+        jdbc.update("INSERT INTO marketing_hr_trade_draft_handler VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",id,1L,ref.toString(),1L,manifest,target.binding(),11L,111L,42L,43L,88L,effect);
+        mvc.perform(hrTradePost(next.toString(),"43",111,88)).andExpect(status().isForbidden());
+        jdbc.update("UPDATE marketing_hr_case_version SET phase='COMPLETE' WHERE case_ref=?",ref.toString());
+        mvc.perform(hrTradePost(next.toString(),"43",111,88)).andExpect(status().isForbidden());
+        permitted.set(true);
+        mvc.perform(hrTradePost(next.toString(),"42",111,88)).andExpect(status().isForbidden());
+        mvc.perform(hrTradePost(next.toString(),"43",222,88)).andExpect(status().isForbidden());
+        mvc.perform(hrTradePost(next.toString(),"43",111,89)).andExpect(status().isForbidden());
+        var mismatch=next.deepCopy(); ((com.fasterxml.jackson.databind.node.ObjectNode)mismatch.get("handoff")).put("originalContentDigest","d".repeat(64));
+        mvc.perform(hrTradePost(mismatch.toString(),"43",111,88)).andExpect(status().isForbidden());
+        assertEquals(0,count("marketing_hr_trade_draft_continuation"));
+        var saved=saved(hrTradePost(next.toString(),"43",111,88));
+        var newId=saved.path("draftId").asText();
+        assertNotEquals(id,newId); assertEquals(1,saved.path("revision").asLong()); assertEquals("DRAFT",saved.path("status").asText());
+        assertFalse(saved.path("publishable").asBoolean(true));
+        assertEquals(saved,saved(hrTradePost(next.toString(),"43",111,88)));
+        assertEquals(1,count("marketing_hr_trade_draft_continuation"));
+        assertEquals(0,count("marketing_trade_draft_review")); assertEquals(0,count("marketing_trade_image_review_packet"));
+        assertArrayEquals(oldDigest,jdbc.queryForObject("SELECT content_digest FROM marketing_trade_draft_revision WHERE draft_id=? AND revision=1 AND actor_user_id=42",byte[].class,id));
+        assertEquals(43L,jdbc.queryForObject("SELECT actor_user_id FROM marketing_trade_draft WHERE draft_id=?",Long.class,newId));
+        assertEquals(1L,jdbc.queryForObject("SELECT current_revision FROM marketing_trade_draft WHERE draft_id=?",Long.class,id));
+        System.out.println("HR_TRADE_EXACT_SIGNED_EXPLICIT_NEW_DRAFT_REPLAY_PRIOR_ACTOR_VERSION_UNCHANGED_OK");
+    }
+
+    private MockHttpServletRequestBuilder hrTradePost(String body,String actor,long store,long broker) {
+        return signWithIdentities(HttpMethod.POST,PATH,body,actor,OPS,null,null,
+                Map.of("BROKER",broker,AuthzContract.COMPANY_IDENTITY,11L,"ORG_STORE",store));
+    }
 
     @Test
     void scopedShowcaseAndCompletedCaseArePrivateDraftVersionsWithoutLegacyApproval() throws Exception {
@@ -3379,6 +3434,281 @@ class TradeMarketingDraftHttpTest {
         checkCaseRights(draft, "42", true, null, false, false);
     }
 
+    private void bindManagedTradeOrigin() throws Exception{
+        var env=new org.springframework.mock.env.MockEnvironment()
+                .withProperty("marketing.hr-station-mq.origin-enabled","true")
+                .withProperty("marketing.hr-station-mq.company-id","11");
+        var type=Class.forName("com.bkanent.marketing.draft.MarketingHrTradeDraftOrigin");
+        var ctor=type.getDeclaredConstructor(JdbcTemplate.class,org.springframework.core.env.Environment.class);
+        ctor.setAccessible(true);
+        ReflectionTestUtils.invokeMethod(tradeService,"bindHrDraftOrigin",ctor.newInstance(jdbc,env));
+    }
+
+    @Test
+    void signedInternalCaseGroupMqReusesBothOrderedImagesAndOriginalListingProof() throws Exception {
+        var station=isolatedInternalMq();
+        var oldIds=Map.of("BROKER",41L,AuthzContract.COMPANY_IDENTITY,11L,AuthzContract.ORG_STORE_IDENTITY,111L);
+        var draft=saved(hrTradePost(body("hr-double-case-draft",null,0,"COMPLETED_CASE","listing-v6"),"42",111,41));
+        String id=draft.path("draftId").asText();
+        var a=groupSelection(groupPreview(id,candidateWithValidPng(draft,"hr-double-case-a")).image());
+        var b=groupSelection(groupPreview(id,candidateWithValidPng(draft,"hr-double-case-b")).image());
+        String root=PATH+"/"+id+"/image-group-evidence";
+        var freeze=new TradeMarketingImageCandidateService.GroupRequest("hr-double-case-group",1,draft.path("contentDigest").asText(),List.of(a,b));
+        var group=groupResponse(signed(HttpMethod.POST,root,json.writeValueAsString(freeze),"42",OPS));
+        String path=root+"/"+group.path("groupId").asText();
+        var submit=json.createObjectNode().put("requestId","hr-double-case-submit").put("revision",1)
+            .put("contentDigest",draft.path("contentDigest").asText()).put("groupHash",group.path("groupHash").asText()).put("confirmSubmit",true);
+        var submitted=groupResponse(signed(HttpMethod.POST,path+"/review-submission",submit.toString(),"42",OPS));
+        var cf=(com.fasterxml.jackson.databind.node.ObjectNode)submit.deepCopy();
+        cf.remove("confirmSubmit");
+        cf.put("requestId","hr-double-case-confirm").put("submissionId",submitted.path("submissionId").asText())
+            .put("humanReviewedDeidentification",true);
+        cf.putArray("previewSha256").add(a.previewSha256()).add(b.previewSha256());
+        cf.putObject("internalMq").put("departmentId",DEPARTMENT).put("reviewerUserId",777).put("operatorUserId",4242);
+        var receipt=groupResponse(signWithIdentities(HttpMethod.POST,path+"/internal-confirmation",cf.toString(),"42",REVIEW_OPS,null,null,oldIds));
+        // 已具名确认的同版不能以新键冻结倒序原图；确切旧键仍只回原冻结回执。
+        var reordered=new TradeMarketingImageCandidateService.GroupRequest("hr-double-case-group-reordered",
+            freeze.revision(),freeze.contentDigest(),List.of(b,a));
+        mvc.perform(signed(HttpMethod.POST,root,json.writeValueAsString(reordered),"42",OPS))
+            .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("CONTEXT_CONFLICT"));
+        assertEquals(group,groupResponse(signed(HttpMethod.POST,root,json.writeValueAsString(freeze),"42",OPS)));
+        assertEquals(1,jdbc.queryForObject("SELECT COUNT(*) FROM marketing_trade_image_group_evidence WHERE draft_id=?",
+            Integer.class,id));
+        var target=json.createObjectNode();
+        for(String field:List.of("draftId","revision","groupId","groupHash","submissionId","confirmationId"))target.set(field,receipt.path(field));
+        String channel="/marketing/publication/channels/"+DEPARTMENT+"/rights/trade-case-group";
+        String review=channel+"/preview-handoffs/"+receipt.path("internalReviewRef").asText();
+        mvc.perform(caseSigned(HttpMethod.GET,review,"","4242",PUBLISH,DEPARTMENT)).andExpect(status().isForbidden());
+        var shown=groupResponse(caseSigned(HttpMethod.GET,review,"","777",RIGHT_REVIEW,DEPARTMENT));
+        assertEquals(receipt.path("previewSha256"),shown.path("orderedPreviewSha256"));
+        assertFalse(shown.path("publishable").asBoolean(true));
+        var codes=json.createObjectNode().put("expectedBindingVersion",1);
+        codes.set("target",target);
+        var needs=groupResponse(caseSigned(HttpMethod.POST,channel+"/inspect",codes.toString(),"777",RIGHT_REVIEW,DEPARTMENT));
+        var rights=new java.util.ArrayList<String>();
+        for(int i=0;i<3;i++){
+            var input=codes.deepCopy().put("requestId","hr-double-part-"+i).put("position",i)
+                .put("partHash",needs.path("partHashes").path(i).asText()).put("purpose","TRADE_COMPLETED_CASE")
+                .put("evidenceVerified",true).put("evidenceRef","hr-double-exact-"+i).put("expiresAtEpochSecond",Instant.now().plusSeconds(120).getEpochSecond());
+            var written=groupResponse(caseSigned(HttpMethod.POST,channel+"/parts",input.toString(),"777",RIGHT_REVIEW,DEPARTMENT));
+            rights.add(written.path("rightId").asText());
+        }
+        var verify=json.createObjectNode().put("requestId","hr-double-current-transfer").put("revision",1)
+            .put("groupHash",target.path("groupHash").asText()).put("submissionId",target.path("submissionId").asText())
+            .put("confirmationId",target.path("confirmationId").asText()).put("confirmRefresh",true);
+        var proof=groupResponse(signWithIdentities(HttpMethod.POST,path+"/source-proof",verify.toString(),"42",OPS,null,null,oldIds));
+        var independent=json.createObjectNode().put("expectedBindingVersion",1).put("requestId","hr-double-current-independent")
+            .put("groupHash",target.path("groupHash").asText()).put("contentDigest",receipt.path("contentDigest").asText())
+            .put("sourceProofId",proof.path("proofId").asText()).put("bodyRightId",rights.get(0))
+            .put("firstImageRightId",rights.get(1)).put("secondImageRightId",rights.get(2)).put("confirmDeidentifiedCombination",true);
+        independent.set("orderedPreviewSha256",shown.path("orderedPreviewSha256"));
+        mvc.perform(caseSigned(HttpMethod.POST,review+"/final-decision",
+            independent.deepCopy().put("secondImageRightId",rights.get(1)).toString(),"777",RIGHT_REVIEW,DEPARTMENT)).andExpect(status().isBadRequest());
+        var approved=groupResponse(caseSigned(HttpMethod.POST,review+"/final-decision",independent.toString(),"777",RIGHT_REVIEW,DEPARTMENT));
+        assertEquals("APPROVED_INTERNAL",approved.path("status").asText());
+        var sends=new AtomicInteger();
+        String topic="bk-marketing-publication-it-internal-group";
+        caseProbes.addBean("internalGroupBrokerBoundary",new RocketMqPublicationQueue(null,null,json,java.time.Clock.systemUTC(),topic,
+            (msg, budget)->{
+                var got=json.readTree(msg.getBody());
+                assertEquals("INTERNAL_CASE_GROUP_MQ_REQUESTED",got.path("type").asText());
+                assertFalse(got.has("accountId")); assertFalse(got.has("body"));
+                assertEquals(a.previewSha256(),got.path("images").path(0).path("previewSha256").asText());
+                assertEquals(b.previewSha256(),got.path("images").path(1).path("previewSha256").asText());
+                sends.incrementAndGet();
+                return null; // 单测验证原确认和单次发送，不能冒充真实 ACK。
+            }));
+        var cmd=codes.deepCopy().put("decisionId",approved.path("decisionId").asText()).put("requestId","hr-double-one-send").put("confirmFirstSend",true);
+        String queue=GROUP_MQ.replace("/channels/7/","/channels/"+DEPARTMENT+"/");
+        mvc.perform(caseSigned(HttpMethod.POST,queue,cmd.toString(),"777",RIGHT_REVIEW,DEPARTMENT)).andExpect(status().isForbidden());
+        var result=mvc.perform(caseSigned(HttpMethod.POST,queue,cmd.toString(),"4242",PUBLISH,DEPARTMENT))
+            .andExpect(status().isConflict()).andReturn().getResponse();
+        var original=json.readTree(result.getContentAsByteArray()).path("data");
+        assertEquals("QUEUE_OUTCOME_UNKNOWN",original.path("status").asText());
+        assertEquals(original.path("receiptId").asText(),station.readOriginal(11,111,42,original.path("queueMessageKey").asText()).orElseThrow().receiptId());
+        mvc.perform(caseSigned(HttpMethod.POST,queue,cmd.toString(),"4242",PUBLISH,DEPARTMENT)).andExpect(status().isConflict());
+        assertEquals(1,sends.get()); assertEquals(1,count("marketing_hr_internal_case_mq_attempt"));
+        assertEquals(0,count("marketing_campaign_account"));
+        System.out.println("HR_INTERNAL_MQ_GROUP_REAL_OWNER_LISTING_WITNESS_TWO_POSITIONS_AND_NAMED_DEPARTMENT_ONE_KEY_OK");
+    }
+
+    private MarketingHrInternalCaseMq isolatedInternalMq() throws Exception{
+        if(!nativeGroupProbe){
+            for(var m:List.of("20261026_marketing_campaign_lifecycle.sql","20261204_marketing_publication_delivery.sql",
+                              "20261211_marketing_publication_mq.sql","20261222_marketing_hr_station_mq_origin.sql",
+                              "20261222_marketing_hr_internal_case_mq.sql","20261222_marketing_hr_internal_case_group_mq.sql")){
+                var file=Path.of("sql/migrations",m);
+                if(!Files.isRegularFile(file))file=Path.of("..").resolve(file);
+                new ResourceDatabasePopulator(new FileSystemResource(file)).execute(database);
+            }
+            // 仅测试结构，不预置任何审核、业务证据、接手人或原权限。原生使用受管表。
+            jdbc.execute("CREATE TABLE marketing_hr_case_version(case_ref VARCHAR(36),version_no BIGINT,phase VARCHAR(24))");
+            jdbc.execute("CREATE TABLE marketing_hr_private_scope_fence(actor_id BIGINT PRIMARY KEY,case_ref VARCHAR(36),version_no BIGINT)");
+        }
+        bindManagedTradeOrigin();
+        var station=new MarketingHrInternalCaseMq(jdbc);
+        ReflectionTestUtils.setField(findingService,"internalCaseMq",station);
+        Object groupRightsTarget=org.springframework.test.util.AopTestUtils.getTargetObject(groupRights);
+        ReflectionTestUtils.setField(groupRightsTarget,"internalCaseMq",station);
+        ReflectionTestUtils.setField(caseQueueWorkflow,"internalCaseMq",station);
+        ReflectionTestUtils.setField(publicationInventory,"internalCaseMq",station);
+        ReflectionTestUtils.setField(groupService,"internalCaseMq",station);
+        return station;
+    }
+
+    @Test
+    void signedInternalCaseMqNamedDepartmentUsesSeparateRealActorsAndKeepsOriginalStatus() throws Exception {
+        var station=isolatedInternalMq();
+        var sends=new AtomicInteger();
+        String topic="bk-marketing-publication-it-internal-case";
+        caseProbes.addBean("internalCaseOnlyBrokerBoundary",new RocketMqPublicationQueue(null,null,json,java.time.Clock.systemUTC(),topic,
+            (message,budget)->{
+                var payload=json.readTree(message.getBody());
+                assertEquals("INTERNAL_CASE_MQ_REQUESTED",payload.path("type").asText());
+                assertEquals(Long.toString(DEPARTMENT),payload.path("departmentId").asText());
+                assertFalse(payload.has("accountId"));assertFalse(payload.has("body"));assertFalse(payload.has("externalId"));
+                // 只验证应用的真实发送调用及不明回执处理；此替身不能当成真实 Broker ACK。
+                if(sends.incrementAndGet()==1)return null;
+                return new org.apache.rocketmq.client.producer.SendResult(
+                    org.apache.rocketmq.client.producer.SendStatus.SEND_OK,"synthetic-"+message.getKeys(),"synthetic-offset",
+                    new org.apache.rocketmq.common.message.MessageQueue(topic,"isolated-broker",0),0);
+            }));
+        // 既有尝试表为空，不预植假审批或外部账号；实际由三个不同主体的签名 HTTP 写入。
+        var authorIds=Map.of("BROKER",41L,AuthzContract.COMPANY_IDENTITY,11L,AuthzContract.ORG_STORE_IDENTITY,111L);
+        String enqueue=CASE_MQ.replace("/channels/7/","/channels/"+DEPARTMENT+"/");
+        String revoke=CASE_BODY.replace("/channels/7/","/channels/"+DEPARTMENT+"/");
+        for(int i=0;i<3;i++){
+            String key="role-split-case-"+i;
+            var draft=saved(hrTradePost(body(key+"-save",null,0,"COMPLETED_CASE","listing-v6"),"42",111,41));
+            var packet=freezeForFinding(draft,key);var target=replacementTarget(packet);
+            String confirmPath=findingPath(packet)+"/internal-confirmation";
+            var confirm=(com.fasterxml.jackson.databind.node.ObjectNode)json.readTree(internalInput(key+"-confirmation",packet));
+            confirm.putObject("internalMq").put("departmentId",DEPARTMENT).put("operatorUserId",4242);
+            var originalConfirmation=saved(signWithIdentities(HttpMethod.POST,confirmPath,confirm.toString(),"42",REVIEW_OPS,null,null,authorIds));
+            assertEquals(originalConfirmation,saved(signWithIdentities(HttpMethod.POST,confirmPath,confirm.toString(),"42",REVIEW_OPS,null,null,authorIds)));
+            var switched=confirm.deepCopy();((com.fasterxml.jackson.databind.node.ObjectNode)switched.path("internalMq")).put("operatorUserId",5252);
+            mvc.perform(signWithIdentities(HttpMethod.POST,confirmPath,switched.toString(),"42",REVIEW_OPS,null,null,authorIds))
+                .andExpect(status().isConflict());
+            var right=json.createObjectNode().put("expectedBindingVersion",1).put("requestId",key+"-image")
+                .put("internalDepartmentMq",true).put("evidenceRef","isolated-"+key)
+                .put("expiresAtEpochSecond",Instant.now().plusSeconds(300).getEpochSecond());
+            right.set("target",target);
+            String imageRoute=CASE_RIGHTS.replace("/channels/7/","/channels/"+DEPARTMENT+"/");
+            mvc.perform(caseSigned(HttpMethod.POST,imageRoute,right.toString(),"777",RIGHT_REVIEW,DEPARTMENT+1)).andExpect(status().isForbidden());
+            var image=saved(caseSigned(HttpMethod.POST,imageRoute,right.toString(),"777",RIGHT_REVIEW,DEPARTMENT)).path("rightId").asText();
+            var body=saved(caseSigned(HttpMethod.POST,revoke,right.deepCopy().put("requestId",key+"-body").toString(),"777",RIGHT_REVIEW,DEPARTMENT))
+                    .path("rightId").asText();
+            var fin=json.createObjectNode().put("expectedBindingVersion",1).put("requestId",key+"-final")
+                .put("internalDepartmentMq",true).put("bodyRightId",body).put("imageRightId",image).put("confirmDeidentifiedCombination",true);
+            fin.set("target",target);
+            String decision=saved(caseSigned(HttpMethod.POST,CASE_FINAL.replace("/channels/7/","/channels/"+DEPARTMENT+"/"),
+                fin.toString(),"777",RIGHT_REVIEW,DEPARTMENT)).path("decisionId").asText();
+            var cmd=json.createObjectNode().put("expectedBindingVersion",1).put("requestId",key+"-enqueue")
+                    .put("internalDepartmentMq",true).put("decisionId",decision).put("confirmFirstSend",true);
+            cmd.set("target",target);
+            mvc.perform(caseSigned(HttpMethod.POST,enqueue,cmd.toString(),"5252",PUBLISH,DEPARTMENT)).andExpect(status().isForbidden());
+            mvc.perform(caseSigned(HttpMethod.POST,enqueue,cmd.toString(),"4242",PUBLISH,DEPARTMENT+1)).andExpect(status().isForbidden());
+            mvc.perform(signWithIdentities(HttpMethod.POST,enqueue,cmd.toString(),"42",PUBLISH,null,null,authorIds)).andExpect(status().isForbidden());
+            var wrongVersion=cmd.deepCopy();
+            ((com.fasterxml.jackson.databind.node.ObjectNode)wrongVersion.path("target")).put("revision",2);
+            mvc.perform(caseSigned(HttpMethod.POST,enqueue,wrongVersion.toString(),"4242",PUBLISH,DEPARTMENT)).andExpect(status().isForbidden());
+            if(i==2){
+                mvc.perform(caseSigned(HttpMethod.POST,revoke+"/"+body+"/revoke","","777",RIGHT_REVIEW,DEPARTMENT))
+                    .andExpect(status().isOk());
+                mvc.perform(caseSigned(HttpMethod.POST,enqueue,cmd.toString(),"4242",PUBLISH,DEPARTMENT)).andExpect(status().isForbidden());
+                continue;
+            }
+            var response=mvc.perform(caseSigned(HttpMethod.POST,enqueue,cmd.toString(),"4242",PUBLISH,DEPARTMENT))
+                .andExpect(status().is(i==0?409:200)).andReturn().getResponse();
+            var received=json.readTree(response.getContentAsByteArray()).path("data");
+            assertEquals(i==0?"QUEUE_OUTCOME_UNKNOWN":"ENQUEUED",received.path("status").asText());
+            assertFalse(received.path("externalPublished").asBoolean(true));
+            var lease=station.readOriginal(11,111,42,received.path("queueMessageKey").asText()).orElseThrow();
+            assertEquals(received.path("receiptId").asText(),lease.receiptId());
+            assertEquals(i==0?"QUEUE_OUTCOME_UNKNOWN":"ENQUEUED",lease.status());
+            assertTrue(station.readOriginal(11,111,43,lease.messageKey()).isEmpty());
+            String read="/marketing/publication/trade-cases/"+draft.path("draftId").asText()+"/revisions/1/queue-receipt";
+            var originalRead=saved(caseSigned(HttpMethod.GET,read,"","4242",PUBLISH,DEPARTMENT));
+            assertEquals(lease.messageKey(),originalRead.path("queueMessageKey").asText());
+            assertFalse(originalRead.path("originalDeadline").isMissingNode());
+            mvc.perform(caseSigned(HttpMethod.GET,read,"","5252",PUBLISH,DEPARTMENT)).andExpect(status().isNotFound());
+            var same=mvc.perform(caseSigned(HttpMethod.POST,enqueue,cmd.toString(),"4242",PUBLISH,DEPARTMENT))
+                .andExpect(status().is(i==0?409:200)).andReturn().getResponse();
+            assertEquals(received,json.readTree(same.getContentAsByteArray()).path("data"));
+            assertEquals(lease,station.readOriginal(11,111,42,lease.messageKey()).orElseThrow());
+        }
+        assertEquals(2,sends.get());
+        assertEquals(2,count("marketing_hr_internal_case_mq_attempt"));
+        assertEquals(0,count("marketing_campaign_account"));
+        System.out.println("HR_INTERNAL_MQ_SIGNED_STORE_AUTHOR_NAMED_INDEPENDENT_DEPT_ORIGINAL_KEY_AND_NO_EXTERNAL_ACCOUNT_OK");
+    }
+
+    @Test
+    void signedCaseQueueUsesOriginalStoreAndKeyWithoutSecondSendAfterUnknown() throws Exception {
+        caseAccounts("42");
+        if(!nativeGroupProbe){
+            var migration=Path.of("sql/migrations/20261222_marketing_hr_station_mq_origin.sql");
+            if(!Files.isRegularFile(migration))migration=Path.of("..").resolve(migration);
+            new ResourceDatabasePopulator(new FileSystemResource(migration)).execute(database);
+        }
+        bindManagedTradeOrigin();
+        var origin=new MarketingHrStationMqOrigin(jdbc,11);
+        caseQueueWorkflow.bindStationOrigin(origin);
+        var sends=new AtomicInteger();
+        String topic="bk-marketing-publication-it-hr-origin";
+        caseProbes.addBean("isolatedHrOriginQueue",new RocketMqPublicationQueue(null,null,json,java.time.Clock.systemUTC(),topic,(message,budget)->{
+            sends.incrementAndGet(); // 仅故障替身；无任何实际外部或 Broker 访问。
+            if(sends.get()==1)return null;
+            return new org.apache.rocketmq.client.producer.SendResult(
+                org.apache.rocketmq.client.producer.SendStatus.SEND_OK,"isolated-"+message.getKeys(),"isolated-offset",
+                new org.apache.rocketmq.common.message.MessageQueue(topic,"isolated-broker",0),0);
+        }));
+        caseProbes.addBean("registeredCaseRightsVerifier",registeredCaseRights);
+        var draft=saved(hrTradePost(body("hr-mq-genuine-original-store",null,0,"COMPLETED_CASE","listing-v6"),"42",111,41));
+        String id=draft.path("draftId").asText();
+        assertEquals(1,jdbc.queryForObject("SELECT COUNT(*) FROM marketing_hr_trade_draft_store_origin WHERE draft_id=? AND author_user_id=42 AND store_id=111",Integer.class,id));
+        var packet=freezeForFinding(draft,"hr-mq-original-packet");
+        var approved=approveReplacementCase(packet,"hr-mq-original-single",null);
+        var independent=approveReplacementCase(packet,"hr-mq-original-second-target",null,8,false);
+        var lost=mvc.perform(caseSigned(HttpMethod.POST,CASE_MQ,approved.send().toString(),"42",PUBLISH,DEPARTMENT))
+                .andExpect(status().isConflict()).andExpect(header().string("Cache-Control","no-store")).andReturn().getResponse();
+        var envelope=json.readTree(lost.getContentAsByteArray());
+        assertFalse(envelope.path("success").asBoolean(true));
+        assertEquals("QUEUE_OUTCOME_UNKNOWN",envelope.path("code").asText());
+        var result=envelope.path("data");
+        String key=result.path("queueMessageKey").asText();
+        assertEquals("QUEUE_OUTCOME_UNKNOWN",result.path("status").asText());
+        assertFalse(result.path("externalPublished").asBoolean(true));
+        var before=jdbc.queryForList("SELECT * FROM marketing_publication_delivery_attempt");
+        var waiting=origin.readOriginal(11,111,42,key,Instant.now()).orElseThrow();
+        assertEquals(MarketingHrStationMqOrigin.State.QUEUE_OUTCOME_UNKNOWN,waiting.status());
+        assertEquals(result.path("receiptId").asText(),waiting.originalReceipt());
+        assertEquals(key,waiting.originalMessageKey());
+        assertEquals(3,waiting.attemptVersion());
+        assertNotNull(waiting.originalAuthorizationUntil());
+        assertNotNull(waiting.originalLeaseUntil());
+        assertTrue(origin.readOriginal(11,112,42,key,Instant.now()).isEmpty());
+        assertTrue(origin.readOriginal(11,111,43,key,Instant.now()).isEmpty());
+        assertThrows(AuthzException.class,()->origin.readOriginal(12,111,42,key,Instant.now()));
+        assertEquals(waiting,new MarketingHrStationMqOrigin(jdbc,11).readOriginal(11,111,42,key,Instant.now()).orElseThrow());
+        var repeated=mvc.perform(caseSigned(HttpMethod.POST,CASE_MQ,approved.send().toString(),"42",PUBLISH,DEPARTMENT))
+                .andExpect(status().isConflict()).andExpect(header().string("Cache-Control","no-store")).andReturn().getResponse();
+        assertEquals(envelope,json.readTree(repeated.getContentAsByteArray()));
+        assertEquals(before,jdbc.queryForList("SELECT * FROM marketing_publication_delivery_attempt"));
+        assertEquals(1,sends.get());
+        assertEquals(1,count("marketing_hr_station_mq_origin"));
+
+        // 第二个独立目标携真实站内鉴权和旧稿源；替身 ACK 只读历史，不证明外部发布。
+        var ack=saved(caseSigned(HttpMethod.POST,CASE_MQ.replace("/7/","/8/"),independent.send().toString(),"42",PUBLISH,DEPARTMENT));
+        assertEquals("ENQUEUED",ack.path("status").asText());
+        assertFalse(ack.path("externalPublished").asBoolean(true));
+        var history=origin.readOriginal(11,111,42,ack.path("queueMessageKey").asText(),Instant.now()).orElseThrow();
+        assertEquals(MarketingHrStationMqOrigin.State.ENQUEUED_HISTORY,history.status());
+        assertEquals(2,sends.get());
+        assertEquals(2,count("marketing_hr_station_mq_origin"));
+        System.out.println("HR_SIGNED_CASE_MQ_GENUINE_ORIGINAL_STORE_ORIGINAL_UNKNOWN_KEY_NO_RESEND_AND_ACK_HISTORY_OK");
+    }
+
     @Test
     void singleCaseQueueHandoffUsesExactHistoricalImageAndOriginalRights() throws Exception {
         caseAccounts("42");
@@ -5368,7 +5698,11 @@ class TradeMarketingDraftHttpTest {
 
     private MockHttpServletRequestBuilder makeSigned(HttpMethod method, String path, String body, String actor, List<String> ops,
                                                       String query, Long department) {
+        return signWithIdentities(method,path,body,actor,ops,query,department,null);
+    }
 
+    private MockHttpServletRequestBuilder signWithIdentities(HttpMethod method,String path,String body,String actor,List<String> ops,
+                                                            String query,Long department,Map<String,Long> scopedIds) {
         byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
         long now = Instant.now().getEpochSecond();
         byte[] random = new byte[32];
@@ -5377,7 +5711,7 @@ class TradeMarketingDraftHttpTest {
         String digest = AuthzCanonicalHash.bodyHash(bytes);
         var binding = new RequestBinding("gateway", "marketing-content-service", method.name(), path, path,
                 AuthzWireCodec.parseQuery(query), UUID.randomUUID().toString(), null, null, digest, digest, nonce, now, now + 60);
-        var ids = department == null ? Map.of("BROKER", 41L) : Map.of("BROKER", 41L,
+        var ids = scopedIds!=null ? scopedIds : department == null ? Map.of("BROKER", 41L) : Map.of("BROKER", 41L,
                 AuthzContract.DEPARTMENT_IDENTITY, department, AuthzContract.COMPANY_IDENTITY, 11L);
         var permissions = department == null ? ops : AuthzOperationPolicy.requiredPermissions(ops);
         var operations = department == null ? ops : AuthzOperationPolicy.contextOperations(ops);

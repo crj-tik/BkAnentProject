@@ -48,7 +48,7 @@ public class RootDerivativePublicationService {
         if (version != 1 || hash == null || !hash.matches("[a-f0-9]{64}") || title == null
                 || title.isBlank() || title.length() > 120) throw invalid();
         title = title.strip();
-        var draft = drafts.get(id);
+        var draft = drafts.ownForPublication(id,actor);
         if (draft == null) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
         if (!draft.image().contentHash().equals(hash)) throw conflict();
         var recorded = fromDraft(id, actor);
@@ -58,7 +58,8 @@ public class RootDerivativePublicationService {
         grants.requireSourceUseForPublication(actor, draft.sourceImage(), UUID.fromString(draft.directGrant().grantId()), draft.requestedUse());
         recorded = fromDraft(id, actor);
         if (recorded != null) return same(recorded, hash, title);
-        var bytes = drafts.png(id);
+        drafts.fenceNativePrivateMutation(id);
+        var bytes = drafts.basePng(id,actor);
         if (bytes == null || !DraftImageLibraryService.sha256(bytes).equals(hash)) throw conflict();
         AuthzRequestScope.requireOperation(WRITE);
         jdbc.update("""

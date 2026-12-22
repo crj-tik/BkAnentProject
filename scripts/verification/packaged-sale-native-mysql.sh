@@ -76,7 +76,9 @@ GRANT SELECT ON bk_customer.* TO 'bk_sale_customer_reader'@'127.0.0.1';
 SQL
         # 仅准备档案；核验与档案修订必须走真实签名入口及受管触发器。
         [[ "$(sale_mysql_root -e 'SELECT COUNT(*) FROM bk_customer.customer_profile')" == 0 ]]
-        sale_mysql_root bk_customer < "$p/packaged-listing-fixtures/customer-profiles.sql"
+        if [[ "${hr_complete_probe:-0}" != 1 ]]; then
+            sale_mysql_root bk_customer < "$p/packaged-listing-fixtures/customer-profiles.sql"
+        fi
         customerdb="jdbc:mysql://127.0.0.1:$mysql_port/bk_customer?sslMode=DISABLED&allowPublicKeyRetrieval=true&connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true"
         printf 'spring:\n  datasource:\n    username: bk_sale_customer_app\n    password: %s\n    driver-class-name: com.mysql.cj.jdbc.Driver\n' "$customer_pw" > "$w/customer-db.yaml"
     fi

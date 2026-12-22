@@ -37,14 +37,22 @@ class CustomerInquiryDayStoreHttpTest {
     private static final String OP=CustomerInquiryDayStoreReceipt.OPERATION;
 
     @Test void ownInquiryPersistedOnceOldReplayIsNotBackfilledAndOriginFailureRollsBack() throws Exception {
-        runSignedInquiry(false);
+        runSignedInquiry(false,false);
     }
 
     @Test void sameDayMovesKeepAttributionAndClassifyByProvenClientAssetStore() throws Exception {
-        runSignedInquiry(true);
+        runSignedInquiry(true,false);
     }
 
-    private void runSignedInquiry(boolean assetMode) throws Exception {
+    @Test void hrReadOwnProfilesAndUnfinishedInquiriesUseOneOriginalStoreSnapshot() throws Exception {
+        runSignedInquiry(true,true);
+    }
+
+    @Test void signedLifecycleAuthorityFeedsExactlyThePhysicalCurrentHandlerCas() throws Exception {
+        runSignedInquiry(true,true,true);
+    }
+    private void runSignedInquiry(boolean assetMode,boolean hrMode) throws Exception { runSignedInquiry(assetMode,hrMode,false); }
+    private void runSignedInquiry(boolean assetMode,boolean hrMode,boolean strictMode) throws Exception {
         var database=new EmbeddedDatabaseBuilder().generateUniqueName(true).setType(EmbeddedDatabaseType.H2).build();
         try {
             var jdbc=new JdbcTemplate(database);
@@ -75,6 +83,14 @@ class CustomerInquiryDayStoreHttpTest {
                 var newClient=new CustomerEntity();
                 newClient.setId(10L); newClient.setOwnerUserId(123L); newClient.setBrokerId(41L); newClient.setProfileType("CUSTOMER");
                 when(domain.getById(10L)).thenReturn(newClient);
+            }
+            if (hrMode) {
+                // 仅为真 2730 只读字段提供 H2 物理投影；真实有签建档在原 Profile HTTP 回归单验。
+                for(String ddl:List.of("identity_revision BIGINT NOT NULL DEFAULT 0","name VARCHAR(64)","mobile VARCHAR(48)",
+                        "wechat_no VARCHAR(64)","gender VARCHAR(16)","intention VARCHAR(64)","preferred_area VARCHAR(128)",
+                        "preferred_layout VARCHAR(64)","budget_min DECIMAL(12,2)","budget_max DECIMAL(12,2)",
+                        "preferred_area_min DECIMAL(10,2)","preferred_area_max DECIMAL(10,2)","source_channel VARCHAR(64)",
+                        "remark VARCHAR(255)","created_at TIMESTAMP","updated_at TIMESTAMP")) jdbc.execute("ALTER TABLE customer_profile ADD COLUMN "+ddl);
             }
             var inquiries=mock(CustomerListingInquiryDomainService.class);
             var ids=new AtomicInteger(100);
@@ -171,7 +187,16 @@ class CustomerInquiryDayStoreHttpTest {
             jdbc.update("UPDATE customer_listing_inquiry SET validation_state='CONFIRMED',status='UNKNOWN' WHERE id<>101");
             assertTrue(facts.inspect(scope).blocked(),"未识别状态不能作为零待办");
             if (assetMode) {
-                jdbc.update("UPDATE customer_listing_inquiry SET status='CLOSED'");
+                if (hrMode) {
+                    // 另起本案这两条真实 HTTP 数据，移除前一子用例有意损坏的隔离测试资料。
+                    jdbc.update("DELETE FROM customer_inquiry_day_store_origin");
+                    jdbc.update("DELETE FROM customer_inquiry_command_receipt");
+                    jdbc.update("DELETE FROM customer_listing_inquiry");
+                } else jdbc.update("UPDATE customer_listing_inquiry SET status='CLOSED'");
+                if (strictMode) {
+                    strictLifecycleAndCas(jdbc,tx,domain,inquiries,receipts,service,mvc,filter,gateway,ids);
+                    return;
+                }
                 jdbc.execute(Files.readString(Path.of("../sql/migrations/20261216_customer_profile_original_store.sql"))
                         .replace(" CHARACTER SET ascii COLLATE ascii_bin","").replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",""));
                 // 2730 原档案夹具不授外店权限；两条新增问询分别使用当时本店签名。
@@ -179,7 +204,7 @@ class CustomerInquiryDayStoreHttpTest {
                         INSERT INTO customer_profile_original_store(profile_id,profile_type,company_id,store_org_id,initial_owner_user_id,
                             initial_broker_id,initial_identity_revision,created_ms,ingress_binding_sha256,signed_scope_sha256)
                         VALUES (?,'CUSTOMER',50,?,123,41,0,?,?,?)
-                        """,id,id==9?881L:882L,Instant.now().minusSeconds(60).toEpochMilli(),
+                        """,id,hrMode || id==9?881L:882L,Instant.now().minusSeconds(60).toEpochMilli(),
                         (id==9?"a":"c").repeat(64),(id==9?"b":"d").repeat(64));
                 mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",PATH,cmd.formatted("asset-old"),123,
                         Map.of("BROKER",41L,"COMPANY",50L,"STORE",1881L,"ORG_STORE",881L),List.of(OP)))
@@ -191,6 +216,10 @@ class CustomerInquiryDayStoreHttpTest {
                         WHERE command_id LIKE 'asset-%' ORDER BY command_id
                         """,(r,n)->r.getString(1)+":"+r.getLong(2)+":"+r.getLong(3)));
                 assertEquals(1,value(jdbc,"SELECT COUNT(DISTINCT business_date) FROM customer_inquiry_day_store_origin WHERE command_id LIKE 'asset-%'"));
+                if (hrMode) {
+                    testHrScope(jdbc,receipts);
+                    return;
+                }
                 var readJdbc=new JdbcTemplate(database) {
                     @Override public <T> T queryForObject(String sql,Class<T> type) {
                         // H2 不支持 MySQL 会话变量；仍须真实进入只读事务。物理会话另由原生回归覆盖。
@@ -285,6 +314,216 @@ class CustomerInquiryDayStoreHttpTest {
                 assertEquals(2,value(jdbc,"SELECT COUNT(*) FROM customer_inquiry_day_store_origin WHERE command_id LIKE 'asset-%'"));
             }
         } finally { database.shutdown(); }
+    }
+
+    private static void strictLifecycleAndCas(JdbcTemplate db,JdbcTransactionManager tx,CustomerDomainService profiles,
+            CustomerListingInquiryDomainService inquiries,CustomerInquiryCommandReceiptStore receipts,CustomerListingInquiryServiceImpl following,
+            org.springframework.test.web.servlet.MockMvc inquiryHttp,AuthzIngressFilter filter,java.security.KeyPair gateway,AtomicInteger ids) throws Exception {
+        db.update("DELETE FROM customer_profile WHERE id IN (9,10)"); // 只清除本测试前半部合成输入，非业务删除或回填。
+        for(String sql:List.of("20261216_customer_profile_original_store.sql","20261216_customer_profile_creation_origin.sql","20261216_customer_inquiry_status_origin.sql"))
+            fixtureDdl(db,Files.readString(Path.of("../sql/migrations",sql)));
+        for(String sql:List.of("customer-hr-creation-coverage.sql","customer-hr-lifecycle-coverage.sql","customer-hr-case-effective-cas.sql")) {
+            var ddl=Files.readString(Path.of("../scripts/verification/fixtures",sql));int trigger=ddl.indexOf("CREATE TRIGGER");
+            fixtureDdl(db,trigger<0?ddl:ddl.substring(0,trigger));
+        }
+        var env=new org.springframework.mock.env.MockEnvironment().withProperty("server.address","127.0.0.1");
+        var creation=new CustomerHrCreationCoverage(db,env); var life=new CustomerHrLifecycleCoverage(db,env);
+        following.setHrCreationCoverage(creation); following.setHrLifecycleCoverage(life);
+        following.setStatusOrigin(new CustomerInquiryStatusOrigin(db));
+        var management=new com.bkanent.customer.service.impl.CustomerManagementServiceImpl(profiles,null,null,null,
+                mock(com.bkanent.customer.converter.CustomerConverter.class),null,null);
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(management,"bindProfileCreationOrigin",new CustomerProfileCreationOrigin(db));
+        management.setHrCreationCoverage(creation); management.setHrLifecycleCoverage(life);
+        var proxy=new ProxyFactory(management);
+        proxy.addAdvice(new TransactionInterceptor(tx,new AnnotationTransactionAttributeSource()));
+        var profileHttp=MockMvcBuilders.standaloneSetup(new com.bkanent.customer.controller.CustomerController(
+                (CustomerManagementService)proxy.getProxy(),null)).setControllerAdvice(new AuthzRestExceptionHandler()).addFilters(filter).build();
+        var profileIds=new AtomicInteger(8);
+        when(profiles.save(any(CustomerEntity.class))).thenAnswer(c->{
+            CustomerEntity e=c.getArgument(0);e.setId((long)profileIds.incrementAndGet());
+            db.update("INSERT INTO customer_profile(id,owner_user_id,broker_id,profile_type,deleted,name,created_at,updated_at) VALUES(?,?,?,?,0,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
+                    e.getId(),e.getOwnerUserId(),e.getBrokerId(),e.getProfileType(),e.getName());
+            entityStart(db,"PROFILE",e.getId(),e.getId(),null);
+            doReturn(e).when(profiles).getById(e.getId());
+            return true;
+        });
+        when(profiles.removeById(10L)).thenAnswer(c->{
+            db.update("UPDATE customer_profile SET deleted=1 WHERE id=10");
+            entityEnd(db,"PROFILE",10,10,null,null,1);return true;
+        });
+        doAnswer(c->{
+            CustomerListingInquiryEntity e=c.getArgument(0);e.setId((long)ids.incrementAndGet());
+            db.update("""
+                    INSERT INTO customer_listing_inquiry(id,customer_id,listing_id,broker_id,owner_user_id,status,validation_state,
+                      checked_listing_version,inquiry_channel,inquiry_content,checked_at) VALUES(?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
+                    """,e.getId(),e.getCustomerId(),e.getListingId(),e.getBrokerId(),e.getOwnerUserId(),e.getStatus(),e.getValidationState(),
+                    e.getCheckedListingVersion(),e.getInquiryChannel(),e.getInquiryContent());
+            entityStart(db,"INQUIRY",e.getId(),e.getCustomerId(),e.getStatus());return true;
+        }).when(inquiries).save(any(CustomerListingInquiryEntity.class));
+        var idsByStore=Map.of("BROKER",41L,"COMPANY",50L,"STORE",1881L,"ORG_STORE",881L);
+        for(String type:List.of("CUSTOMER","OWNER")) profileHttp.perform(CustomerSignedHttpFixture.signed(gateway,"POST","/customers",
+                "{\"profileType\":\""+type+"\",\"name\":\"合成原店档案\",\"mobile\":\"00000000231\",\"brokerId\":41}",123,idsByStore,List.of("customer.create")))
+                .andExpect(status().isOk());
+        for(String tag:List.of("hr-live-real","hr-closed-real")) inquiryHttp.perform(CustomerSignedHttpFixture.signed(gateway,"POST",PATH,
+                "{\"listingId\":77,\"inquiryContent\":\"合成未结原件\",\"requestId\":\""+tag+"\"}",123,idsByStore,List.of(OP))).andExpect(status().isOk());
+        long live=value(db,"SELECT inquiry_id FROM customer_inquiry_day_store_origin WHERE command_id='hr-live-real'");
+        long closing=value(db,"SELECT inquiry_id FROM customer_inquiry_day_store_origin WHERE command_id='hr-closed-real'");
+        var last=inquiries.getById(closing);last.setCheckedAt(java.time.LocalDateTime.now());
+        var existing=profiles.getById(9L);
+        when(profiles.getOne(any(com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper.class))).thenReturn(existing);
+        when(inquiries.getOne(any(com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper.class))).thenReturn(last);
+        when(inquiries.updateById(any(CustomerListingInquiryEntity.class))).thenAnswer(c->{
+            CustomerListingInquiryEntity e=c.getArgument(0);
+            assertEquals(closing,e.getId());db.update("UPDATE customer_listing_inquiry SET status=? WHERE id=?",e.getStatus(),e.getId());
+            entityEnd(db,"INQUIRY",e.getId(),e.getCustomerId(),"OPEN",e.getStatus(),0);return true;
+        });
+        inquiryHttp.perform(CustomerSignedHttpFixture.signed(gateway,"PUT","/customers/inquiries/"+closing+"/status","{\"status\":\"CLOSED\"}",123,idsByStore,List.of(OP)))
+                .andExpect(status().isOk());
+        profileHttp.perform(CustomerSignedHttpFixture.signed(gateway,"DELETE","/customers/10","",123,idsByStore,List.of("customer.delete.own")))
+                .andExpect(status().isOk());
+        assertEquals(2,value(db,"SELECT COUNT(*) FROM customer_hr_lifecycle_terminal"));
+        assertEquals(1,value(db,"SELECT COUNT(*) FROM customer_inquiry_status_origin WHERE status_after='CLOSED'"));
+        var gen=KeyPairGenerator.getInstance("Ed25519");var marketing=gen.generateKeyPair();var auth=gen.generateKeyPair();var customer=gen.generateKeyPair();
+        var clock=Clock.fixed(Instant.now(),java.time.ZoneOffset.UTC);long sec=clock.instant().getEpochSecond();
+        var marketPin=new HrHandoffCompletionEvidence.Pin("market",marketing.getPublic());
+        var authPin=new HrHandoffCompletionEvidence.Pin("auth",auth.getPublic());
+        var customerPin=new HrHandoffCompletionEvidence.Pin("signed-domain",customer.getPublic());
+        var reader=new HrHandoffCustomerOriginReader(db,clock,50,marketPin.id(),marketPin.key(),customerPin.id(),customer.getPrivate(),receipts);
+        var released=new java.util.concurrent.atomic.AtomicBoolean(false);
+        HrHandoffEffectiveVisibilityRpc center=q->{
+            q.verify(customerPin,clock.instant());
+            assertEquals(HrHandoffEffectiveVisibilityRpc.Purpose.RELEASE_PREPARED,q.use());
+            return released.get()?HrHandoffEffectiveVisibilityRpc.Proof.sign(q,clock.instant(),marketPin.id(),marketing.getPrivate()):null;
+        };
+        var caseFence=new CustomerHrCaseBusinessFence(db,center,marketPin,customerPin.id(),customer.getPrivate(),clock);
+        caseFence.bindAdmission(new CustomerHrCaseAdmission(db,50,center,marketPin,customerPin.id(),customer.getPrivate(),clock));
+        // 真实签名原业务入口与真实 Customer 域 prepare 使用同一个 H2 事务/持久围栏；中心值是依赖夹具。
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(management,"bindHrCaseFence",caseFence);
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(following,"bindHrCaseFence",caseFence);
+        var actualWriter=new CustomerHrResponsibilityCas(db,50,marketPin,authPin,reader.nativeOwnerCasAuthority(),clock,caseFence);
+        var provider=CustomerHrDomainConfiguration.provider(50,marketPin,authPin,customerPin,customer.getPrivate(),reader,actualWriter,clock);
+        var original=new HrHandoffCustomerOriginRpc.CaseSource(java.util.UUID.randomUUID(),50,123,125,"a".repeat(64));
+        var target=new HrHandoffCompletionEvidence.Target(original,881,1,"b".repeat(64));
+        var nonce=java.util.UUID.randomUUID();
+        var unsigned=new HrHandoffCustomerDomainRpc.Cut(HrHandoffCustomerDomainRpc.Read.SOURCE,target,null,nonce,sec,sec+8,"market",null);
+        assertEquals(AuthzErrorCode.PERMISSION_DENIED,assertThrows(AuthzException.class,()->provider.source(unsigned)).code());
+        var seen=provider.source(HrHandoffCustomerDomainRpc.Cut.sign(HrHandoffCustomerDomainRpc.Read.SOURCE,target,null,nonce,clock.instant(),marketPin.id(),marketing.getPrivate()));
+        var rights=provider.rights(HrHandoffCustomerDomainRpc.Cut.sign(HrHandoffCustomerDomainRpc.Read.RIGHTS,target,seen,java.util.UUID.randomUUID(),clock.instant(),marketPin.id(),marketing.getPrivate()));
+        rights.verify(target,seen,customerPin,clock.instant());
+        seen.verify(HrHandoffCompletionEvidence.Domain.CUSTOMER,HrHandoffCompletionEvidence.caseKey(original,881),nonce,
+                new HrHandoffCompletionEvidence.Pin("signed-domain",customer.getPublic()),clock.instant());
+        assertEquals(List.of(1,1,0),seen.cuts().stream().map(f->f.items().size()).toList());
+        assertThrows(AuthzException.class,()->reader.issueNativeScope(new HrHandoffCompletionEvidence.Target(original,882,1,target.manifestDigest()),java.util.UUID.randomUUID()));
+        db.update("UPDATE customer_listing_inquiry SET status='CLOSED' WHERE id=?",live); // 旁路只改状态，没有 2450/终态原件。
+        assertThrows(AuthzException.class,()->reader.issueNativeScope(target,java.util.UUID.randomUUID()));
+        db.update("UPDATE customer_listing_inquiry SET status='OPEN' WHERE id=?",live);
+        var facts=db.queryForList("SELECT * FROM customer_profile_original_store WHERE profile_id IN(9,10) ORDER BY profile_id");
+        var inquiriesBefore=db.queryForList("SELECT * FROM customer_inquiry_day_store_origin ORDER BY inquiry_id");
+
+        String prior="f".repeat(64);
+        var review=casSeal(auth,target,HrHandoffCompletionEvidence.Action.INDEPENDENT_REVIEW,prior,sec);
+        String decision=HrHandoffCompletionEvidence.digest(review.action().name()+"\n"+target.binding()+"\n"+review.actor()+"\n"+review.request()+"\n"+prior);
+        var d=HrHandoffCompletionEvidence.Domain.CUSTOMER;
+        var prepare=HrHandoffCustomerDomainRpc.Write.sign(HrHandoffCompletionEvidence.Effect.PREPARED_NO_EFFECT,target,decision,seen.stableDigest(),null,review,
+                java.util.UUID.randomUUID(),clock.instant(),marketPin.id(),marketing.getPrivate());
+        var prepared=provider.apply(prepare);
+        prepared.verify(d,prepare.effect(),target,decision,seen.stableDigest(),prepare.nonce(),customerPin,clock.instant());
+        assertEquals(123,value(db,"SELECT owner_user_id FROM customer_profile WHERE id=9"));
+        assertEquals(1,value(db,"SELECT COUNT(*) FROM customer_hr_scope_reservation WHERE actor_id=123 AND original_store=881"));
+        String newBody="{\"profileType\":\"CUSTOMER\",\"name\":\"合成新增\",\"mobile\":\"00000000921\",\"brokerId\":41}";
+        profileHttp.perform(CustomerSignedHttpFixture.signed(gateway,"POST","/customers",newBody,123,idsByStore,List.of("customer.create")))
+                .andExpect(status().isConflict());
+        var distinct=Map.of("BROKER",41L,"COMPANY",50L,"STORE",1882L,"ORG_STORE",882L);
+        profileHttp.perform(CustomerSignedHttpFixture.signed(gateway,"POST","/customers",newBody,123,distinct,List.of("customer.create")))
+                .andExpect(status().isOk());
+        assertEquals(882,value(db,"SELECT store_org_id FROM customer_profile_original_store WHERE profile_id=11"));
+        assertEquals(seen.stableDigest(),reader.issueNativeScope(target,java.util.UUID.randomUUID()).stableDigest());
+        var activation=casSeal(auth,target,HrHandoffCompletionEvidence.Action.ACTIVATE,"e".repeat(64),sec);
+        var commit=HrHandoffCustomerDomainRpc.Write.sign(HrHandoffCompletionEvidence.Effect.EFFECTIVE,target,decision,seen.stableDigest(),prepared.receiptId(),
+                activation,java.util.UUID.randomUUID(),clock.instant(),marketPin.id(),marketing.getPrivate());
+        var effect=provider.apply(commit);
+        effect.verify(d,commit.effect(),target,decision,seen.stableDigest(),commit.nonce(),customerPin,clock.instant());
+        assertEquals(effect.receiptId(),provider.apply(commit).receiptId());
+        assertEquals(125,value(db,"SELECT owner_user_id FROM customer_profile WHERE id=9"));
+        assertEquals(125,value(db,"SELECT owner_user_id FROM customer_listing_inquiry WHERE id="+live));
+        assertEquals(123,value(db,"SELECT owner_user_id FROM customer_profile WHERE id=10"));
+        assertEquals(123,value(db,"SELECT owner_user_id FROM customer_listing_inquiry WHERE id="+closing));
+        assertEquals(facts,db.queryForList("SELECT * FROM customer_profile_original_store WHERE profile_id IN(9,10) ORDER BY profile_id"));
+        assertEquals(inquiriesBefore,db.queryForList("SELECT * FROM customer_inquiry_day_store_origin ORDER BY inquiry_id"));
+        assertEquals(123,value(db,"SELECT owner_user_id FROM customer_profile WHERE id=11"));
+        profileHttp.perform(CustomerSignedHttpFixture.signed(gateway,"POST","/customers",newBody,123,idsByStore,List.of("customer.create")))
+                .andExpect(status().isConflict());
+        released.set(true);
+        profileHttp.perform(CustomerSignedHttpFixture.signed(gateway,"POST","/customers",newBody,123,idsByStore,List.of("customer.create")))
+                .andExpect(status().isOk());
+        assertEquals(0,value(db,"SELECT COUNT(*) FROM customer_hr_scope_reservation"));
+        assertEquals(effect.receiptId(),provider.apply(commit).receiptId());
+        System.out.println("HR_REAL_SIGNED_CUSTOMER_LIFECYCLE_SAME_SCOPE_SEAL_PHYSICAL_HANDLER_CAS_ORIGINALS_OK");
+        System.out.println("HR_CUSTOMER_NATIVE_PREPARED_EXACT_OLD_SHOP_CREATION_FENCE_REAL_HTTP_OTHER_ORIGIN_STABLE_RELEASE_OK");
+    }
+    private static void fixtureDdl(JdbcTemplate db,String ddl) {
+        var sql=ddl.replace(" CHARACTER SET ascii COLLATE ascii_bin", "").replaceAll("(?m) ENGINE=InnoDB[^;]*", "")
+                .replaceAll("UNIQUE KEY [A-Za-z0-9_]+\\(","UNIQUE (").replaceAll(",\\s*KEY [A-Za-z0-9_]+\\([^)]*\\)","");
+        for(String q:sql.split(";")) if(!q.isBlank()) db.execute(q);
+    }
+    private static void entityStart(JdbcTemplate db,String kind,long id,long profile,String status) {
+        // 测试 DB 按真实 MySQL 触发器字段镜像当前 DAO 一笔写；终态原操作仍必须由真实签名 HTTP 产生。
+        db.update("INSERT INTO customer_hr_lifecycle_event(item_kind,resource_id,edge,after_profile_id,after_owner,after_broker,after_deleted,after_status) VALUES(?,?,'CREATED',?,123,41,0,?)",kind,id,profile,status);
+    }
+    private static void entityEnd(JdbcTemplate db,String kind,long id,long profile,String before,String after,int deleted) {
+        db.update("""
+                INSERT INTO customer_hr_lifecycle_event(item_kind,resource_id,edge,before_profile_id,before_owner,before_broker,before_deleted,before_status,
+                    after_profile_id,after_owner,after_broker,after_deleted,after_status) VALUES(?,?,'CHANGED',?,123,41,0,?,?,123,41,?,?)
+                """,kind,id,profile,before,profile,deleted,after);
+    }
+    private static HrHandoffCompletionEvidence.UserSeal casSeal(java.security.KeyPair k,HrHandoffCompletionEvidence.Target t,HrHandoffCompletionEvidence.Action action,String prior,long ts) {
+        var u=new HrHandoffCompletionEvidence.UserSeal(action,t.binding(),java.util.UUID.randomUUID(),107,42,"c".repeat(64),prior,ts,ts+8,"auth",null);
+        return new HrHandoffCompletionEvidence.UserSeal(action,t.binding(),u.request(),107,42,u.originalRequestDigest(),prior,ts,ts+8,"auth",
+                casSign("bkanent:hr-handoff:completion:v1:auth:"+HrHandoffCompletionEvidence.purposeToken(action),u.bytes(),k));
+    }
+    private static String casSign(String purpose,byte[] bytes,java.security.KeyPair k) {
+        return ServiceIdentityCrypto.encodeSignature(ServiceIdentityCrypto.sign(purpose,AuthzContract.ALGORITHM,bytes,k.getPrivate()));
+    }
+
+    private static void testHrScope(JdbcTemplate jdbc,CustomerInquiryCommandReceiptStore receipts) throws Exception {
+        var gen=KeyPairGenerator.getInstance("Ed25519"); var marketing=gen.generateKeyPair(); var customer=gen.generateKeyPair();
+        var clock=Clock.systemUTC();
+        var reader=new HrHandoffCustomerOriginReader(jdbc,clock,50,"hr-marketing",marketing.getPublic(),"hr-customer",customer.getPrivate(),receipts);
+        var scope=new HrHandoffCustomerOriginRpc.CaseSource(java.util.UUID.randomUUID(),50,123,125,"a".repeat(64));
+        java.util.function.Function<HrHandoffCustomerOriginRpc.CaseSource,HrHandoffCustomerOriginRpc.AssetChallenge> issue=
+                id->HrHandoffCustomerOriginRpc.AssetChallenge.issue(id,java.util.UUID.randomUUID(),clock.instant(),"hr-marketing",marketing.getPrivate());
+        var original=jdbc.queryForList("SELECT * FROM customer_inquiry_day_store_origin ORDER BY inquiry_id");
+        long firstId=value(jdbc,"SELECT inquiry_id FROM customer_inquiry_day_store_origin WHERE command_id='asset-old'");
+        var challenge=issue.apply(scope);
+        var observed=reader.readAssetVersions(challenge);
+        observed.verify(challenge,"hr-customer",customer.getPublic(),clock.instant());
+        var present=HrHandoffCustomerOriginRpc.AssetStatus.OBSERVED_PROFILE_AND_OPEN_INQUIRY;
+        var unknown=HrHandoffCustomerOriginRpc.AssetStatus.UNKNOWN;
+        assertEquals(present,observed.status()); assertEquals(881L,observed.observedStore());
+        assertEquals(2,observed.profiles().size()); assertEquals(2,observed.inquiries().size());
+        var second=reader.readAssetVersions(issue.apply(scope));
+        assertEquals(observed.profiles(),second.profiles()); assertEquals(observed.inquiries(),second.inquiries());
+        var another=new HrHandoffCustomerOriginRpc.CaseSource(java.util.UUID.randomUUID(),50,123,125,"a".repeat(64));
+        assertEquals(AuthzErrorCode.PERMISSION_DENIED,assertThrows(AuthzException.class,
+                ()->observed.verify(issue.apply(another),"hr-customer",customer.getPublic(),clock.instant())).code());
+        assertEquals(AuthzErrorCode.PERMISSION_DENIED,assertThrows(AuthzException.class,
+                ()->reader.readAssetVersions(issue.apply(new HrHandoffCustomerOriginRpc.CaseSource(scope.caseRef(),51,123,125,scope.registeredDigest())))).code());
+        jdbc.update("UPDATE customer_profile SET name='仅合成改版' WHERE id=9");
+        var edited=reader.readAssetVersions(issue.apply(scope));
+        assertEquals(present,edited.status()); assertNotEquals(observed.profiles(),edited.profiles()); assertEquals(observed.inquiries(),edited.inquiries());
+        jdbc.update("UPDATE customer_listing_inquiry SET status='closed' WHERE id=?",firstId);
+        assertEquals(unknown,reader.readAssetVersions(issue.apply(scope)).status());
+        jdbc.update("UPDATE customer_listing_inquiry SET status='CLOSED' WHERE id=?",firstId);
+        var current=reader.readAssetVersions(issue.apply(scope));
+        assertEquals(present,current.status()); assertEquals(1,current.inquiries().size());
+        // 仅当前状态分组，不是正式关闭的独立签名收尾；后一阶段另验。
+        jdbc.update("INSERT INTO customer_listing_inquiry(id,customer_id,listing_id,owner_user_id,broker_id,status,validation_state,checked_listing_version) VALUES(900,9,77,123,41,'OPEN','CONFIRMED','5')");
+        assertEquals(unknown,reader.readAssetVersions(issue.apply(scope)).status());
+        jdbc.update("DELETE FROM customer_listing_inquiry WHERE id=900");
+        jdbc.update("UPDATE customer_profile SET owner_user_id=124 WHERE id=9");
+        assertEquals(unknown,reader.readAssetVersions(issue.apply(scope)).status());
+        assertEquals(original,jdbc.queryForList("SELECT * FROM customer_inquiry_day_store_origin ORDER BY inquiry_id"));
+        System.out.println("HR_REBUILD_CUSTOMER_REAL_SIGNED_INQUIRY_SAME_CUT_DRIFT_LEGACY_UNKNOWN_OK");
     }
 
     private static CustomerHandoffInquiryCase.Live assetAuthorization(HandoffFinalizeCaseEvidence.ReadPermit permit,

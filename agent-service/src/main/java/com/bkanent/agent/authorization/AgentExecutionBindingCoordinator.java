@@ -94,9 +94,13 @@ public final class AgentExecutionBindingCoordinator {
         if (generated && (!"SAVE".equals(commandType) || !"marketing.draft.write.own".equals(operation))) {
             throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
         }
+        // 在专用的新本人确认请求里一并验既有写权，不用旧确认身份，也不改变普通工作流的签发。
+        boolean hrReview=com.bkanent.common.authz.HrHandoffStoreContinuation.reserved(runId)
+                && "marketing.draft.review.own".equals(operation);
         bindTuple(actor, runId, sessionId, supervisedDraftExecutionHash(actor, runId, sessionId, requestId, command),
                 generated ? java.util.List.of("listing.read", operation, "agent.workflow.read", "agent.workflow.artifact.read")
-                        : adjustsImages ? java.util.List.of(operation) : java.util.List.of("listing.read", operation));
+                        : adjustsImages ? java.util.List.of(operation) : hrReview
+                        ? java.util.List.of("listing.read", operation, "marketing.draft.write.own") : java.util.List.of("listing.read", operation));
     }
 
     public void bindSupervisedTradeReviewRead(String actor, String runId, String sessionId, String requestId,

@@ -148,7 +148,7 @@ YML
       "-Dcom.bkanent.common.rpc.AuthPermissionRpcService=dubbo://[::1]:$authrpc/com.bkanent.common.rpc.AuthPermissionRpcService?serialization=fastjson2ctor" \
       "-Dcom.bkanent.common.authz.AuthAuthorizationRpcService=dubbo://[::1]:$authrpc/com.bkanent.common.authz.AuthAuthorizationRpcService?serialization=fastjson2ctor" \
       "-Dcom.bkanent.common.rpc.A2aBeaconRpcService=dubbo://[::1]:$authrpc/com.bkanent.common.rpc.A2aBeaconRpcService?serialization=fastjson2ctor" \
-      "-Djavax.net.ssl.trustStore=$w/agent-trust.p12" -Djavax.net.ssl.trustStorePassword=changeit "${store_witness_profile[@]}"
+      "-Djavax.net.ssl.trustStore=$w/agent-trust.p12" -Djavax.net.ssl.trustStorePassword=changeit "${store_witness_profile[@]}" "$@"
 }
 
 prepare_live_sale_yaml() {

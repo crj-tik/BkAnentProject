@@ -1,0 +1,765 @@
+"""只由现有隔离正式交接探针载入：同一实际 STORE SAVE 的原稿、站内待核和挂牌。"""
+import json,time,uuid
+run='hr-linked-store-draft'
+request='hr-linked-save-one'
+command_route='/agent/supervisor/marketing-draft-runs/'+run+'/commands'
+old_login='pilot-agent'
+recipient_login='pilot-buyer'
+
+import hashlib
+from collections import Counter
+from datetime import datetime,timezone,timedelta
+
+combined=(w/'hr-full-combined').is_file()
+station=(w/'hr-full-station-rights').is_file()
+shared=(w/'hr-shared-root').is_file()
+multi=(w/'hr-multimember').is_file()
+multi_listings=(w/'hr-multi-listings').is_file()
+assert not multi_listings or (multi and combined and shared and not station)
+store_continuation=(w/'hr-store-continuation').is_file()
+assert not store_continuation or multi_listings
+original_store_review=(w/'hr-original-store-review').is_file()
+assert not original_store_review or store_continuation
+completed_trade=(w/'hr-completed-trade-continuation').is_file()
+assert not completed_trade or original_store_review
+internal_case_mq=(w/'hr-internal-case-mq').is_file()
+assert not internal_case_mq or completed_trade
+if internal_case_mq:
+    import runpy
+    from pathlib import Path
+    mq_probe=runpy.run_path(str(Path(__file__).with_name('packaged-formal-hr-internal-case-mq.py')))
+if shared:
+    import runpy
+    from pathlib import Path
+    shared_probe=runpy.run_path(str(Path(__file__).with_name('packaged-formal-hr-shared-root.py')))
+    def shared_checks(data,old,receiver,outsider,effective,finish=False):
+        shared_probe['shared_root_checks'](data,call,raw,png,old,receiver,outsider,login('pilot-hr-grantee'),effective,finish)
+        if multi:shared_probe['multimember_checks'](data,call,raw,old,receiver,outsider,effective,finish)
+dual_pending=(w/'hr-original-dual-pending').is_file()
+library='/marketing/draft-images/library/imports'
+
+def available(owner,token,key):
+    body={'ownerCustomerId':int(owner),'requestId':key+'-register',
+          'title':'隔离合成原店挂牌','address':'隔离合成地址','communityName':'隔离合成小区',
+          'districtCode':'440106','layout':'2室','area':85,'totalPrice':100}
+    house=call('POST','/listings',token,body)
+    lid=int(house['id']); v=int(house['version']); path=f'/listings/{lid}/listing-applications'
+    app=call('POST',path,token,{'requestId':key+'-open','expectedVersion':v})
+    review=call('POST',path+'/'+app['applicationId']+'/review',login('pilot-review'),
+                {'requestId':key+'-open-reviewed','expectedSubmittedVersion':v,'decision':'APPROVE'})
+    assert review['listingStatus']=='ON_SALE'
+    return lid,int(call('GET',f'/listings/{lid}',token)['version'])
+
+def synthetic_document(seq):
+    bare="999999"+"19900101"+f"{seq:03d}"
+    weights=(7,9,10,5,8,4,2,1,6,3,7,9,10,5,8,4,2)
+    return bare+"10X98765432"[sum(int(n)*w for n,w in zip(bare,weights))%11]
+
+def seed_combined(old,receiver):
+    buyer_name='同案合成买方'
+    bp=call('POST','/customers',old,{'profileType':'CUSTOMER','name':buyer_name,'mobile':'00000000056'})
+    buyer=int(bp['id'])
+    owner=call('POST','/customers',receiver,{'profileType':'OWNER','name':'预约房合成房主','mobile':'00000000057'})
+    vhome,ver=available(owner['id'],receiver,'hr-combined-view')
+    inquiry=call('POST',f'/customers/{buyer}/inquiries',old,{'listingId':vhome,'requestId':'hr-combined-inquiry',
+        'inquiryChannel':'OTHER','inquiryContent':'合成客户本人未结问询'})
+    assert inquiry['status']=='OPEN' and inquiry['validationState']=='CONFIRMED' and int(inquiry['checkedListingVersion'])==ver
+    planned=(datetime.now(timezone.utc)+timedelta(days=3)).replace(microsecond=0).isoformat(timespec='milliseconds')
+    appointment=call('POST',f'/listings/{vhome}/viewing-appointments',old,{'inquiryId':int(inquiry['id']),
+        'expectedListingVersion':ver,'requestId':'hr-combined-appointment','plannedAt':planned})
+    assert appointment['originalStatus']=='SCHEDULED'
+    picture=call('POST',library+'?requestId=hr-combined-private',old,raw_body=png(),mime='image/png')
+    assert picture['visibility']=='PRIVATE' and picture['publishable'] is False and picture['image']['version']==1
+    seller_name='退回房合成房主'
+    hold_owner=call('POST','/customers',old,{'profileType':'OWNER','name':seller_name,'mobile':'00000000058'})
+    seller=int(hold_owner['id'])
+    thome,ver=available(seller,old,'hr-combined-transfer')
+    for idx,(pid,name) in enumerate(((seller,seller_name),(buyer,buyer_name))):
+        doc=call('POST',f'/customers/{pid}/identity-attestation',old,
+             {'documentName':name,'documentNumber':synthetic_document(91+idx),'originalChecked':True})
+        assert doc['status']=='DOCUMENT_CHECK_RECORDED' and doc['attestationId']
+    drafts=f'/listings/{thome}/signing/drafts'
+    draft=call('POST',drafts,old,{'buyerProfileId':buyer,'expectedVersion':ver,'requestId':'hr-combined-signing-draft'})
+    signed=call('POST',drafts+f"/{draft['draftId']}/submit",old,
+             {'requestId':'hr-combined-sign','signedConfirmed':True,
+              'signedAt':(datetime.now(timezone.utc)-timedelta(seconds=60)).isoformat(timespec='milliseconds'),
+              'declaredPriceYuan':100,'evidenceNote':'隔离确切合成签约'})
+    assert signed['originalStatus']=='PENDING_REVIEW'
+    reg=f"/listings/{thome}/signing/registrations/{signed['signingId']}"
+    signer=login('pilot-sign-review');transfer_reviewer=login('pilot-transfer-review')
+    sr=call('GET',reg,signer)
+    approved=call('POST',reg+'/approve',signer,{'requestId':'hr-combined-sign-approved','holdId':signed['holdId'],
+        'expectedRegistrationRevision':sr['registrationRevision'],'expectedFactsRevision':sr['factsRevision'],
+        'versionDigest':sr['versionDigest'],'reason':'隔离独立专岗确认'})
+    submit=reg+'/transfer-submissions'
+    cmd={'requestId':'hr-combined-transfer-first','approvalId':approved['approvalId'],'holdId':approved['holdId'],
+        'expectedRegistrationRevision':approved['registrationRevision'],'expectedEvidenceRevision':0,
+        'reportedTransferredAt':datetime.now(timezone.utc).isoformat(timespec='milliseconds'),'evidenceNote':'合成真实首次材料'}
+    first=call('POST',submit,old,cmd)
+    check=call('GET',reg+'/transfer-review/current',transfer_reviewer)
+    assert first['submissionId']==check['submissionId'] and int(first['evidenceRevision'])==1
+    returned=call('POST',reg+'/transfer-review/return',transfer_reviewer,
+         {**{k:check[k] for k in ('approvalId','holdId','registrationRevision','submissionId','evidenceRevision','contentDigest')},
+          'requestId':'hr-combined-transfer-return','reason':'隔离独立审核原件退回'})
+    assert call('GET',submit+'/current',old)['status']=='RETURNED'
+    correction={**cmd,'requestId':'hr-combined-transfer-recipient-correction','expectedEvidenceRevision':1,
+                'expectedReturnId':returned['returnId'],'revisionReason':'指定接手人补正同一真实退回',
+                'evidenceNote':'同案精确补正非替换原件'}
+    return {'buyer':buyer,'inquiry':int(inquiry['id']),'vhome':vhome,'appointment':appointment['appointmentId'],
+            'planned':appointment['plannedAt'],'image':picture['image'],'return_reg':reg,'return_first':first['submissionId'],
+            'return_digest':check['contentDigest'],'correction':correction}
+
+def seed_multi_listing(old,buyer):
+    # 真实签约、退回和待审均走原路由和独审，只把既有类型放进同一全量清单。
+    signer=login('pilot-sign-review');transfer=login('pilot-transfer-review')
+    def submit(key,seq):
+        name='原店合成卖方'+str(seq)
+        owner=call('POST','/customers',old,{'profileType':'OWNER','name':name,'mobile':'000000000'+str(seq)})
+        att=call('POST',f"/customers/{owner['id']}/identity-attestation",old,{'documentName':name,
+            'documentNumber':synthetic_document(seq),'originalChecked':True})
+        assert att['status']=='DOCUMENT_CHECK_RECORDED'
+        lid,version=available(owner['id'],old,key)
+        root=f'/listings/{lid}/signing/drafts'
+        draft=call('POST',root,old,{'buyerProfileId':buyer,'expectedVersion':version,'requestId':key+'-draft'})
+        when=(datetime.now(timezone.utc)-timedelta(seconds=45)).isoformat(timespec='milliseconds')
+        signed=call('POST',root+'/'+draft['draftId']+'/submit',old,{'requestId':key+'-signed','signedConfirmed':True,
+             'signedAt':when,'declaredPriceYuan':100,'evidenceNote':'隔离同案并列签约的确切原件'})
+        assert signed['originalStatus']=='PENDING_REVIEW'
+        return f"/listings/{lid}/signing/registrations/{signed['signingId']}",signed['holdId']
+    reg,hold=submit('hr-multi-returned-second',96)
+    x=call('GET',reg,signer)
+    approved=call('POST',reg+'/approve',signer,{'requestId':'hr-multi-returned-signed-approved','holdId':hold,
+        'expectedRegistrationRevision':x['registrationRevision'],'expectedFactsRevision':x['factsRevision'],
+        'versionDigest':x['versionDigest'],'reason':'隔离原专项真实签约批准'})
+    path=reg+'/transfer-submissions'
+    command={'requestId':'hr-multi-returned-first','approvalId':approved['approvalId'],'holdId':approved['holdId'],
+         'expectedRegistrationRevision':approved['registrationRevision'],'expectedEvidenceRevision':0,
+         'reportedTransferredAt':datetime.now(timezone.utc).isoformat(timespec='milliseconds'),'evidenceNote':'隔离真实第二笔待核材料'}
+    first=call('POST',path,old,command)
+    current=call('GET',reg+'/transfer-review/current',transfer)
+    assert current['submissionId']==first['submissionId']
+    returned=call('POST',reg+'/transfer-review/return',transfer,{**{k:current[k] for k in ('approvalId','holdId','registrationRevision','submissionId','evidenceRevision','contentDigest')},
+          'requestId':'hr-multi-returned-independent','reason':'隔离原审核第二笔真实退回'})
+    correction={**command,'requestId':'hr-multi-returned-correction','expectedEvidenceRevision':1,
+          'expectedReturnId':returned['returnId'],'revisionReason':'同案第二原回执','evidenceNote':'隔离合成第二笔接手人的材料'}
+    return dict(transfer=path,source=first['submissionId'],correction=correction,
+        pending=[submit('hr-multi-pending-one',97),submit('hr-multi-pending-two',98)])
+
+def assert_multi_listing(data,old,receiver,outsider,effective,finish=False):
+    submit=data['transfer']
+    path=submit+'/current'
+    if not effective:
+        call('GET',path,receiver,expect=403)
+        assert call('GET',path,old)['submissionId']==data['source']
+    else:
+        for denied in (old,outsider):call('GET',path,denied,expect=403)
+        assert call('GET',path,receiver)['submissionId']==data['source']
+    signer=login('pilot-sign-review')
+    for reg,hold in data['pending']:
+        if not effective:
+            call('GET',reg,receiver,expect=403)
+            assert call('GET',reg,old)['status']=='PENDING_REVIEW'
+        else:
+            for denied in (old,outsider):call('GET',reg,denied,expect=403)
+            view=call('GET',reg,receiver)
+            assert view['status']=='PENDING_REVIEW' and view['primaryHoldActive'] is True and view.get('versionDigest') is None
+        if finish:
+            x=call('GET',reg,signer)
+            requested={'requestId':'hr-multi-confirm-'+hold,'holdId':hold,
+                'expectedRegistrationRevision':x['registrationRevision'],'expectedFactsRevision':x['factsRevision'],
+                'versionDigest':x['versionDigest'],'reason':'同案仍由原签约独立专岗办理'}
+            call('POST',reg+'/approve',receiver,requested,expect=403)
+            approved=call('POST',reg+'/approve',signer,requested)
+            assert approved['holdId']==hold and call('POST',reg+'/approve',signer,requested)==approved
+    if finish:
+        path=submit+'/correct-returned'
+        correction={**data['correction'],'reportedTransferredAt':datetime.now(timezone.utc).isoformat(timespec='milliseconds')}
+        call('POST',path,old,correction,expect=403)
+        done=call('POST',path,receiver,correction)
+        assert done['submissionId']!=data['source'] and int(done['evidenceRevision'])==2
+        assert call('POST',path,receiver,correction)==done
+        assert call('GET',submit.removesuffix('/transfer-submissions')+'/transfer-review/current',login('pilot-transfer-review'))['submissionId']==done['submissionId']
+        print('HR_FORMAL_V2_MULTIPLE_SIGNING_AND_RETURNED_CONTINUE_WITH_REAL_ROLES_OK',flush=True)
+
+def seed_station_rights(old,receiver,data):
+    # 新单经纪待审只挂确切原首审和原交易；原过户房和业务版各自独立。
+    owner_name='待审房合成房主'
+    owner=call('POST','/customers',old,{'profileType':'OWNER','name':owner_name,'mobile':'00000000059'})
+    house,ver=available(owner['id'],old,'hr-station-pending')
+    attest=call('POST',f"/customers/{owner['id']}/identity-attestation",old,
+        {'documentName':owner_name,'documentNumber':synthetic_document(94),'originalChecked':True})
+    assert attest['status']=='DOCUMENT_CHECK_RECORDED'
+    body={'requestId':'hr-station-pending-signed','signedConfirmed':True,
+          'signedAt':(datetime.now(timezone.utc)-timedelta(seconds=60)).isoformat(timespec='milliseconds'),
+          'declaredPriceYuan':100,'evidenceNote':'隔离原待审签约真实材料'}
+    if dual_pending:
+        buyer=login('pilot-hr-outsider')
+        buyer_name='隔离确切跨店原买方档案'
+        profile=call('POST','/customers',buyer,{'profileType':'CUSTOMER','name':buyer_name,'mobile':'00000000060'})
+        proof=call('POST',f"/customers/{profile['id']}/identity-attestation",buyer,
+            {'documentName':buyer_name,'documentNumber':synthetic_document(95),'originalChecked':True})
+        assert proof['status']=='DOCUMENT_CHECK_RECORDED'
+        path=f'/listings/{house}/signing/collaborations'
+        invite=call('POST',path,old,{'expectedListingVersion':ver,'buyerUserId':214,'requestId':'hr-station-original-dual-invite'})
+        collaboration=path+'/'+invite['collaborationId']
+        bc={'expectedCollaborationVersion':1,'requestId':'hr-station-original-dual-bc','buyerProfileId':int(profile['id'])}
+        sc={'expectedCollaborationVersion':1,'requestId':'hr-station-original-dual-sc'}
+        call('POST',collaboration+'/buyer-confirmation',old,bc,expect=403)
+        call('POST',collaboration+'/seller-confirmation',buyer,sc,expect=403)
+        call('POST',collaboration+'/buyer-confirmation',receiver,bc,expect=403)
+        original_buyer=call('POST',collaboration+'/buyer-confirmation',buyer,bc)
+        body['expectedCollaborationVersion']=1
+        call('POST',collaboration+'/registration',old,body,expect=409) # 买方单签不能登记或占主位。
+        original_seller=call('POST',collaboration+'/seller-confirmation',old,sc)
+        assert original_buyer['collaborationId']==original_seller['collaborationId']==invite['collaborationId']
+        call('POST',collaboration+'/registration',buyer,body,expect=403)
+        signed=call('POST',collaboration+'/registration',old,body)
+        assert call('POST',collaboration+'/registration',old,body)==signed
+        assert call('GET',collaboration+'/registration',old)['signingId']==signed['signingId']
+        data.update(dual_collaboration=collaboration,dual_buyer=original_buyer,dual_register=body,dual_receipt=signed)
+    else:
+        root=f'/listings/{house}/signing/drafts'
+        draft=call('POST',root,old,{'buyerProfileId':data['buyer'],'expectedVersion':ver,'requestId':'hr-station-pending-draft'})
+        signed=call('POST',root+f"/{draft['draftId']}/submit",old,body)
+    assert signed['originalStatus']=='PENDING_REVIEW'
+    data['pending_signing']=f"/listings/{house}/signing/registrations/{signed['signingId']}"
+    data['pending_hold']=signed['holdId']
+    data['pending_home']=house
+    base='/marketing/draft-images'
+    requests=base+'/derivative-applications'
+    upstream=login('pilot-hr-upstream'); grantee=login('pilot-hr-grantee')
+    rootid,rootsha=(w/'hr-station-root').read_text().split()
+    publish=call('POST',base+'/library/'+rootid+'/publish',upstream,{'version':1,'contentHash':rootsha})
+    assert publish['imageUuid']==rootid
+    call('PUT',base+'/library/'+rootid+'/scope',upstream,{'scope':'STORE'})
+    purpose='原店内部培训'
+    app=call('PUT',requests+'/requests/hr-station-upstream/exact',old,
+        {'sourceImageUuid':rootid,'requestedUse':purpose,'expectedSourceVersion':1,'expectedSourceHash':rootsha})
+    grant=call('PUT',requests+'/'+app['applicationId']+'/decision',upstream,{'decision':'APPROVE'})['grant']['grantId']
+    from urllib.parse import urlencode
+    pixels=png()
+    query=urlencode({'sourceUuid':rootid,'sourceRevision':1,'sourceHash':rootsha,'grantId':grant,'requestedUse':purpose})
+    derived=call('PUT',base+'/derivative-drafts/requests/hr-station-direct-exact?'+query,old,raw_body=pixels,mime='image/png')['image']
+    derived_id=derived['imageUuid']
+    pub=call('PUT',base+'/derivative-publications/'+derived_id,old,
+        {'version':1,'contentHash':derived['contentHash'],'title':'合成实际站内衍生源'})['publishedPreviewRef']
+    body={'sourceImageUuid':derived_id,'sourcePublicationRef':pub,'requestedUse':purpose,
+          'expectedSourceVersion':1,'expectedSourceHash':derived['contentHash']}
+    before=call('PUT',requests+'/requests/hr-station-old-child/exact',grantee,body)['applicationId']
+    old_grant=call('PUT',requests+'/'+before+'/decision',old,{'decision':'APPROVE'})['grant']
+    after=call('PUT',requests+'/requests/hr-station-new-child/exact',grantee,body)['applicationId']
+    assert old_grant['upstreamGrants'][0]['grantId']==grant
+    data.update({'upstream_right':grant,'direct_source':derived_id,'direct_pending':after,'direct_old_app':before,
+                 'direct_old_grant':old_grant['grantId'],'direct_pub':pub,'direct_sha':derived['contentHash']})
+
+def station_checks(data,old,receiver,outsider,effective,actual=False):
+    if not station:return
+    reg=data['pending_signing']
+    requests='/marketing/draft-images/derivative-applications'
+    pending=requests+'/sources/'+data['direct_source']+'/pending'
+    decision=requests+'/'+data['direct_pending']+'/decision'
+    if not effective:
+        call('GET',reg,receiver,expect=403)
+        call('GET',pending,receiver,expect=403)
+        assert call('GET',reg,old)['status']=='PENDING_REVIEW'
+        return
+    call('GET',reg,old,expect=403);call('GET',reg,outsider,expect=403)
+    stage=call('GET',reg,receiver)
+    assert stage['status']=='PENDING_REVIEW' and stage['primaryHoldActive'] is True
+    assert stage.get('originalHoldId') is None and stage.get('versionDigest') is None
+    visible=call('GET',pending,receiver)
+    assert {a['applicationId'] for a in visible}=={data['direct_pending']}
+    call('GET',pending,old,expect=403);call('GET',pending,outsider,expect=403)
+    if not actual:return
+    if dual_pending:
+        path=data['dual_collaboration']
+        call('GET',path+'/registration',old,expect=403)
+        call('GET',path+'/registration',receiver,expect=403)
+        call('GET',path+'/buyer-confirmation',receiver,expect=403)
+        call('GET',path+'/seller-confirmation',receiver,expect=403)
+        assert call('GET',path+'/buyer-confirmation',outsider)==data['dual_buyer']
+        call('POST',path+'/registration',receiver,data['dual_register'],expect=403)
+        call('POST',path+'/registration',outsider,data['dual_register'],expect=403)
+        for changed in ({'expectedCollaborationVersion':2},{'requestId':'hr-dual-other-business-key'},
+                        {'evidenceNote':'隔离同键不同声明原件'}):
+            call('POST',path+'/registration',old,{**data['dual_register'],**changed},expect=409)
+        assert call('POST',path+'/registration',old,data['dual_register'])==data['dual_receipt']
+    # 上游已独立撤回，接手只能真实拒绝/撤销下游，不能重发原用途许可或由待审跟进代替签约专岗。
+    call('PUT',decision,receiver,{'decision':'APPROVE'},expect=403)
+    call('PUT',decision,old,{'decision':'REJECT','reason':'旧作者不得迟到决定'},expect=403)
+    rejected={'decision':'REJECT','reason':'上游正式撤回，当前用途无可依赖许可'}
+    saved=call('PUT',decision,receiver,rejected)
+    assert saved['decision']['decidedByUserId']=='105' and call('PUT',decision,receiver,rejected)==saved
+    revoked=call('PUT',requests+'/grants/'+data['direct_old_grant']+'/revocation',receiver)
+    assert revoked['revokedByUserId']=='105' and call('PUT',requests+'/grants/'+data['direct_old_grant']+'/revocation',receiver)==revoked
+    former=call('GET',requests+'/'+data['direct_old_app'],login('pilot-hr-grantee'))
+    assert former['effective'] is False and former['outcome']['grant']['approvedByUserId']=='103'
+    signer=login('pilot-sign-review'); current=call('GET',reg,signer)
+    if dual_pending:
+        queue='/listings/signing-review/queue?limit=50'
+        assert any(q['signingId']==reg.rsplit('/',1)[-1] for q in call('GET',queue,signer)['items'])
+        for actor in (old,receiver,outsider):call('GET',queue,actor,expect=403)
+    command={'requestId':'hr-station-independent-signing-approve','holdId':data['pending_hold'],
+          'expectedRegistrationRevision':current['registrationRevision'],'expectedFactsRevision':current['factsRevision'],
+          'versionDigest':current['versionDigest'],'reason':'仍由实际原独立签约专岗办理'}
+    call('POST',reg+'/approve',receiver,command,expect=403)
+    result=call('POST',reg+'/approve',signer,command)
+    assert result['holdId']==data['pending_hold'] and result['approvalId']
+    assert call('POST',reg+'/approve',signer,command)==result
+    if dual_pending:
+        # 原卖方正常历史仍可读，在审职责投影不把原买方或接手人变成原登记人。
+        assert call('GET',data['dual_collaboration']+'/registration',old)['status']=='APPROVED'
+
+
+
+def exact_cold_customer_read(path,receiver):
+    """一条真实获准读请求证明业务授权可用；503 本身从不等于拒绝。"""
+    import os
+    service=Path(os.environ['BK_HR_SHARED_CUSTOMER_COLD_LOG'])
+    access=Path(os.environ['BK_HR_SHARED_CUSTOMER_COLD_ACCESS'])
+    off=service.stat().st_size
+    access_off=access.stat().st_size if access.exists() else 0
+    status,reply=raw('GET',path,receiver)
+    if status==503:
+        def tail(p,offset):
+            if not p.exists():return ''
+            with p.open('rb') as f:
+                f.seek(offset)
+                return f.read(262144).decode('utf-8',errors='replace')
+        body=json.loads(reply)
+        assert body.get('code')=='AUTHORIZATION_UNAVAILABLE',('冷客户读取非验证过的503类型',body.get('code'))
+        target='GET '+path+' 503'
+        # 只等访问日志落盘，不发送额外访问；跨入 Customer 才允许匹配该独立 RPC。
+        access_lines=tail(access,access_off).splitlines()
+        if target not in access_lines:
+            time.sleep(.15)
+            access_lines=tail(access,access_off).splitlines()
+        event=tail(service,off)
+        prefix='HR_CUSTOMER_COLD_VISIBILITY_RPC_CHECK_TIMEOUT '
+        verified_timeout=any(line.endswith(prefix+phase) for line in event.splitlines()
+                             for phase in ('CLIENT_SEND','SERVER_RESPONSE'))
+        reached_customer=target in access_lines
+        assert reached_customer and verified_timeout,(
+            '冷客户授权不可用，未证实该可见性RPC超时',reached_customer,verified_timeout)
+        print('HR_SHARED_COLD_CUSTOMER_VISIBILITY_TIMEOUT_ONE_READ_RETRY',flush=True)
+        status,reply=raw('GET',path,receiver)
+    assert status==200,('冷客户获准读取必须成功',status)
+    parsed=json.loads(reply)
+    assert parsed.get('success') is True and 'data' in parsed
+    return parsed['data']
+
+
+def combined_checks(data,previous,receiver,outsider,effective,act_now=False):
+    buyer='/customers/'+str(data['buyer']); inquiries=buyer+'/inquiries'
+    app=f"/listings/{data['vhome']}/viewing-appointments/{data['appointment']}"
+    submit=data['return_reg']+'/transfer-submissions'
+    pic=library+'/'+data['image']['imageUuid']; exact=pic+'/versions/1/'+data['image']['contentHash']
+    if not effective:
+        call('GET',buyer,receiver,expect=403); call('GET',app,receiver,expect=403)
+        call('GET',pic,receiver,expect=404); call('GET',submit+'/current',receiver,expect=403)
+        pre_status,pre_bytes=raw('GET',exact,previous)
+        assert pre_status==200 and hashlib.sha256(pre_bytes).hexdigest()==data['image']['contentHash'],('原作者私图不应提前失权',pre_status)
+        return
+    cold_customer=shared and phase=='cold'
+    if cold_customer:
+        profile=exact_cold_customer_read(buyer,receiver)['profile']
+        assert int(profile['id'])==data['buyer'] and int(profile['brokerId'])==403
+        assert any(int(i['id'])==data['inquiry'] and i['status']=='OPEN'
+                   for i in call('GET',inquiries,receiver))
+        # 在同一已生效业务链路下逐一验原人/他人真的403，错误响应不计入通过。
+        for path in (buyer,inquiries):
+            call('GET',path,previous,expect=403);call('GET',path,outsider,expect=403)
+        print('HR_SHARED_COLD_CUSTOMER_EFFECTIVE_READS_AND_ACTUAL_DENIALS_OK',flush=True)
+    for path in ((app,submit+'/current') if cold_customer else (buyer,inquiries,app,submit+'/current')):
+        call('GET',path,previous,expect=403);call('GET',path,outsider,expect=403)
+    call('GET',pic,previous,expect=403);call('GET',pic,outsider,expect=404)
+    actual=call('GET',pic,receiver)
+    assert actual['visibility']=='PRIVATE' and actual['publishable'] is False and actual['image']==data['image']
+    status,png_body=raw('GET',exact,receiver)
+    assert status==200 and hashlib.sha256(png_body).hexdigest()==data['image']['contentHash']
+    if not cold_customer:
+        assert call('GET',buyer,receiver)
+        assert any(int(i['id'])==data['inquiry'] and i['status']=='OPEN' for i in call('GET',inquiries,receiver))
+    booking=call('GET',app,receiver)
+    assert booking['status']=='SCHEDULED' and booking['plannedAt']==data['planned']
+    old_transfer=call('GET',submit+'/current',receiver)
+    assert old_transfer['submissionId']==data['return_first'] and old_transfer['contentDigest']==data['return_digest'] and old_transfer['status']=='RETURNED'
+    if not act_now:return
+    req={'requestId':'hr-combined-receiver-cancel','reason':'指定接手方办理本预约'}
+    call('POST',app+'/cancel',previous,req,expect=403)
+    canceled=call('POST',app+'/cancel',receiver,req)
+    assert canceled['originalStatus']=='CANCELLED' and call('POST',app+'/cancel',receiver,req)==canceled
+    c={**data['correction'],'reportedTransferredAt':datetime.now(timezone.utc).isoformat(timespec='milliseconds')}
+    path=submit+'/correct-returned'
+    call('POST',path,previous,c,expect=403)
+    invalid={**c,'expectedReturnId':str(uuid.uuid4())}
+    call('POST',path,receiver,invalid,expect=409)
+    added=call('POST',path,receiver,c)
+    assert added['submissionId']!=data['return_first'] and int(added['evidenceRevision'])==2
+    assert call('POST',path,receiver,c)==added
+    visible=call('GET',data['return_reg']+'/transfer-review/current',login('pilot-transfer-review'))
+    assert visible['submissionId']==added['submissionId'] and visible['status']=='SUBMITTED'
+
+def seed_completed_trade(old,buyer):
+    name='合成原成交卖方'
+    owner=call('POST','/customers',old,{'profileType':'OWNER','name':name,'mobile':'00000000078'})
+    attestation=call('POST',f"/customers/{owner['id']}/identity-attestation",old,{'documentName':name,
+        'documentNumber':synthetic_document(99),'originalChecked':True})
+    assert attestation['status']=='DOCUMENT_CHECK_RECORDED' and attestation['attestationId']
+    lid,v=available(owner['id'],old,'hr-completed-original-business')
+    root=f'/listings/{lid}/signing/drafts'
+    d=call('POST',root,old,{'buyerProfileId':buyer,'expectedVersion':v,'requestId':'hr-completed-original-draft'})
+    signer=login('pilot-sign-review');reviewer=login('pilot-transfer-review')
+    reg=call('POST',root+'/'+d['draftId']+'/submit',old,{'requestId':'hr-completed-original-submit','signedConfirmed':True,
+        'signedAt':(datetime.now(timezone.utc)-timedelta(seconds=45)).isoformat(timespec='milliseconds'),
+        'declaredPriceYuan':100,'evidenceNote':'隔离确切业务原件'})
+    regpath=f"/listings/{lid}/signing/registrations/{reg['signingId']}"
+    observed=call('GET',regpath,signer)
+    approved=call('POST',regpath+'/approve',signer,{'requestId':'hr-completed-original-approval','holdId':reg['holdId'],
+        'expectedRegistrationRevision':observed['registrationRevision'],'expectedFactsRevision':observed['factsRevision'],
+        'versionDigest':observed['versionDigest'],'reason':'真实独立签约批准'})
+    call('POST',regpath+'/transfer-submissions',old,{'requestId':'hr-completed-original-transfer','approvalId':approved['approvalId'],
+        'holdId':approved['holdId'],'expectedRegistrationRevision':approved['registrationRevision'],'expectedEvidenceRevision':0,
+        'reportedTransferredAt':datetime.now(timezone.utc).isoformat(timespec='milliseconds'),'evidenceNote':'实际成交首笔提交'})
+    q=call('GET',regpath+'/transfer-review/current',reviewer)
+    completion=call('POST',regpath+'/transfer-review/confirm',reviewer,{**{k:q[k] for k in
+        ('approvalId','holdId','registrationRevision','submissionId','evidenceRevision','contentDigest')},
+        'requestId':'hr-completed-original-confirm','reason':'确切完成事实测试'})
+    assert completion['originalStatus']=='TRANSFER_COMPLETED'
+    v=int(call('GET',f'/listings/{lid}',old)['version'])
+    millis=int(datetime.fromisoformat(completion['transferredAt'].replace('Z','+00:00')).timestamp()*1000+0.5)
+    basis='transfer-completion:'+hashlib.sha256(('\n'.join(('listing-marketing-trade-candidate:v1','legacy-local',str(lid),
+        'listing-v'+str(v),'COMPLETED_CASE',completion['completionId'],str(millis)))).encode()).hexdigest()
+    candidate={'listingRef':{'sourceSystem':'legacy-local','sourceId':str(lid)},
+               'marketingUse':'COMPLETED_CASE','expectedListingVersion':'listing-v'+str(v),'expectedBasisRef':basis}
+    draft=call('POST','/marketing/drafts/v2/trade',old,{'requestId':'hr-completed-trade-private-original','expectedRevision':0,'candidate':candidate})
+    assert draft['status']=='DRAFT' and draft['revision']==1 and not draft['publishable']
+    return {'id':draft['draftId'],'candidate':candidate,'completion_id':completion['completionId']}
+
+def settle_original_review(path,old,origin,approved):
+    # 真 SAVE 已落账且只丢回包；由原人按原键恢复后，用既有独立站内命令取得待审/批准。
+    saved=call('POST',path,old,{'sessionId':origin['sessionId'],'requestId':origin['requestId'],'type':'RECOVER'})
+    assert saved['status']=='SAVED' and saved['draft']['ref']['revision']==1
+    suffix='approved' if approved else 'pending'
+    waiting=call('POST',path,old,{'sessionId':origin['sessionId'],'requestId':'hr-original-submit-'+suffix,'type':'SUBMIT',
+                                'draft':saved['draft']['ref'],'selectedAssets':[]})
+    assert waiting['status']=='WAITING_HUMAN'
+    uri='/agent/studio/v1/marketing-draft-approvals/'+waiting['approvalId']
+    view=call('GET',uri,old)
+    decision={'sessionId':origin['sessionId'],'requestId':'hr-original-decide-'+suffix,'type':'DECIDE',
+              'approvalId':waiting['approvalId'],'subject':view['subject'],'decision':'APPROVE','answers':{}}
+    if approved:
+        result=call('POST',path,old,decision)
+        assert result['status']=='APPROVED' and result['draft']==waiting['draft']
+    return {'decision':decision,'expires':view['expiresAt'],'ref':saved['draft']['ref']}
+
+if phase=='seed':
+    seed=login('pilot-admin')
+    people=((103,881),(105,881),(214,882))+(((215,881),(216,881)) if station else (((216,881),) if shared else ()))
+    for person,shop in people:
+        call('POST',f'/auth/authorization/organizations/{shop}/members',seed,{'userId':person,'primary':True})
+    # 任职按微秒生效，网关签名以整秒记时；首次挂牌的签名要晚于已响应的合成任职。
+    time.sleep(1.05)
+    old=login(old_login)
+    owner=call('POST','/customers',old,{'profileType':'OWNER','name':'原店合成房主','mobile':'00000000045'})
+    house=call('POST','/listings',old,{'ownerCustomerId':int(owner['id']),'requestId':'hr-linked-real-home',
+        'title':'原店合成在售挂牌','address':'合成样本地址','communityName':'合成样本小区','districtCode':'440106','layout':'2室','area':85,'totalPrice':100})
+    lid=int(house['id']); review_route=f'/listings/{lid}/listing-applications'
+    first=call('POST',review_route,old,{'requestId':'hr-linked-real-first','expectedVersion':int(house['version'])})
+    done=call('POST',review_route+'/'+first['applicationId']+'/review',login('pilot-review'),{'requestId':'hr-linked-real-first-approved',
+        'expectedSubmittedVersion':int(house['version']),'decision':'APPROVE'})
+    assert done['listingStatus']=='ON_SALE'
+    run_data={'sessionId':'hr-linked-separate-session','requestId':request,'type':'SAVE',
+        'listingRef':{'sourceSystem':'legacy-local','sourceId':str(lid)},'title':'一次合成站内 SAVE','body':'只丢该次成功响应，保留真实原稿。'}
+    result=call('POST',command_route,old,run_data)
+    assert result['status']=='RECOVERY_REQUIRED' and result['failure']['code']=='DRAFT_TRANSPORT_UNKNOWN'
+    assert call('GET',command_route.removesuffix('/commands'),old)['recoveryRequestId']==request
+    call('GET',command_route.removesuffix('/commands'),login(recipient_login),expect=404)
+    orig_wait=settle_original_review(command_route,old,run_data,False) if original_store_review else None
+    orig_approved=None
+    second_listing=lid
+    if multi_listings:
+        second_owner=call('POST','/customers',old,{'profileType':'OWNER','name':'第二在售挂牌合成房主','mobile':'00000000065'})
+        second_listing,_=available(second_owner['id'],old,'hr-two-active-original-homes')
+        assert second_listing!=lid
+    if multi:
+        path='/agent/supervisor/marketing-draft-runs/hr-linked-store-draft-second'
+        other={**run_data,'requestId':'hr-linked-save-two','sessionId':'hr-linked-separate-session-second',
+               'listingRef':{'sourceSystem':'legacy-local','sourceId':str(second_listing)},
+               'title':'第二份合成 SAVE','body':'第二份原稿也只丢成功回包。'}
+        second=call('POST',path+'/commands',old,other)
+        assert second['status']=='RECOVERY_REQUIRED' and second['failure']['code']=='DRAFT_TRANSPORT_UNKNOWN'
+        assert call('GET',path,old)['recoveryRequestId']=='hr-linked-save-two'
+        call('GET',path,login(recipient_login),expect=404)
+        if original_store_review:orig_approved=settle_original_review(path+'/commands',old,other,True)
+    side=seed_combined(old,login(recipient_login)) if combined else {}
+    if multi:side['multi_listing']=seed_multi_listing(old,side['buyer'])
+    if completed_trade:side['completed_trade']=seed_completed_trade(old,side['buyer'])
+    if internal_case_mq:side['internal_case_mq']=mq_probe['seed'](w,call,raw,login,old,side['completed_trade'])
+    if station:seed_station_rights(old,login(recipient_login),side)
+    if shared:side.update(shared_probe['seed_shared_root'](w,call,old,login('pilot-hr-grantee'),lid,png))
+    if multi:
+        upstream=login('pilot-hr-grantee')
+        upstream_owner=call('POST','/customers',upstream,{'profileType':'OWNER','name':'另一合成原作者挂牌资料','mobile':'00000000064'})
+        own_listing,_=available(upstream_owner['id'],upstream,'hr-multi-unpublished-upstream')
+        side.update(shared_probe['seed_multimember'](w,call,old,lid,png,upstream,own_listing))
+    if multi_listings:side['second_listing']=second_listing
+    if original_store_review:
+        assert orig_wait and orig_approved and orig_wait['ref']!=orig_approved['ref']
+        side.update(original_wait=orig_wait,original_approved=orig_approved)
+    (w/'hr-full-data').write_text(json.dumps({'listing':lid,'application':first['applicationId'],'profile':str(owner['id']),**side}))
+    print('HR_LINKED_ORIGINAL_AUTH_GATEWAY_SAVE_LISTING_AND_RECOVERY_REQUIRED_OK',flush=True)
+else:
+    assert phase in ('prepare-negative','resume','cold','combined-actions','committed-negative','revoke-while-committed',
+                     'activation-rollback','revoke-before-commit','precommit-cold','store-continuation','trade-continuation')
+    old=login(old_login);receiver=login(recipient_login);reviewer=login('pilot-hr-custodian');outsider=login('pilot-hr-outsider')
+    case=str(uuid.UUID((w/'hr-full-one-case-ref').read_text()))
+    data=json.loads((w/'hr-full-data').read_text());versions=f'/marketing/handoff/cases/{case}/versions/'
+    def act(op,token,key,status=200,manifest=None):
+        return call('POST',versions+str(data['version'])+'/'+op,token,expect=status,
+            raw_body=(str(key)+'\n'+(manifest or data['manifest'])+'\n').encode('ascii'),mime='text/plain')
+    def read(version,token,status=200):
+        return call('GET',versions+str(version)+'/participant-list?handoff=hr',token,expect=status)
+    if phase=='trade-continuation':
+        assert completed_trade
+        plan=call('GET',versions+str(data['version'])+'/participant-list?handoff=hr&view=work',receiver)
+        links=[x for x in plan['stationResources'] if x['kind']=='TRADE_DRAFT_CONTINUE']
+        assert len(links)==1
+        link=links[0]; old_trade=data['completed_trade']
+        assert link['href']=='/marketing/drafts/v2/trade' and link['input']['candidate']==old_trade['candidate']
+        assert link['input']['handoff']['originalDraft']==old_trade['id']
+        body={**link['input'],'requestId':'hr-completed-trade-current-receiver'}
+        wrong={**body,'requestId':'hr-completed-trade-wrong-version','candidate':{**body['candidate'],'expectedListingVersion':'listing-v999'}}
+        call('POST',link['href'],receiver,wrong,expect=403)
+        call('POST',link['href'],outsider,body,expect=403)
+        older=call('GET',link['href']+'/'+old_trade['id'],old)
+        call('GET',link['href']+'/'+old_trade['id'],receiver,expect=403)
+        fresh=call('POST',link['href'],receiver,body)
+        assert fresh['draftId']!=old_trade['id'] and fresh['revision']==1 and fresh['status']=='DRAFT' and not fresh['publishable']
+        assert call('POST',link['href'],receiver,body)==fresh
+        assert call('GET',link['href']+'/'+old_trade['id'],old)==older
+        print('HR_FORMAL_COMPLETED_TRADE_AUTHORIZED_SCOPED_REST_FOLLOW_UP_HISTORY_OK',flush=True)
+    elif phase=='store-continuation':
+        assert combined and store_continuation and read(data['version'],receiver)['state']=='COMPLETE'
+        ws=call('GET',versions+str(data['version'])+'/participant-list?handoff=hr&view=work',receiver)
+        routes=[x['href'] for x in ws['stationResources'] if x['kind']=='STORE_DRAFT_CONTINUE']
+        assert len(routes)==2
+        def key_of(path):
+            prefix='/agent/supervisor/marketing-draft-runs/'
+            assert path.startswith(prefix) and path.endswith('/commands')
+            key=path[len(prefix):-len('/commands')].split('.')
+            assert len(key)==7 and key[:2]==['h47',uuid.UUID(case).hex] and int(key[2],36)==data['version']
+            return key
+        by_house={int(key_of(p)[3],36):p for p in routes}
+        assert set(by_house)=={data['listing'],data['second_listing']}
+        def command(path,token,house,suffix,expect_draft=None):
+            req={'sessionId':'isolated-hr-store-continue-'+suffix,'requestId':'hr-store-continue-'+suffix,'type':'SAVE',
+                 'listingRef':{'sourceSystem':'legacy-local','sourceId':str(house)},'title':'交接后本人明确新建纯文案',
+                 'body':'隔离续作本案原挂牌，不复制旧正文或素材。'}
+            out=call('POST',path,token,req)
+            if expect_draft is None:assert out.get('draft') is None and out['status']!='SAVED'
+            return req,out
+        exact=by_house[data['listing']]
+        bits=key_of(exact)
+        def altered(index,value):
+            x=bits[:];x[index]=value;x[-1]=uuid.uuid4().hex[:12]
+            return '/agent/supervisor/marketing-draft-runs/'+'.'.join(x)+'/commands'
+        danger=by_house[data['second_listing']]
+        command(altered(5,key_of(danger)[5]),receiver,data['listing'],'wrong-source')
+        command(altered(1,uuid.uuid4().hex),receiver,data['listing'],'wrong-case')
+        command(altered(2,'z'),receiver,data['listing'],'wrong-version')
+        wrong=bits[:];wrong[-1]=uuid.uuid4().hex[:12]
+        command('/agent/supervisor/marketing-draft-runs/'+'.'.join(wrong)+'/commands',outsider,data['listing'],'wrong-actor')
+        command('/agent/supervisor/marketing-draft-runs/hr-ordinary-original-listing-check/commands',receiver,data['listing'],'plain-other-case')
+        # 本人显式 SAVE → 普通本人待审 → 本人使用新确认，真实 Listing 护栏再次核准而非恢复旧会话。
+        start,created=command(exact,receiver,data['listing'],'fresh-author',True)
+        assert created['status']=='SAVED' and created['draft']['ref']['revision']==1 and not created['draft']['assetRefs']
+        original='mwd-'+str(uuid.UUID(hex=bits[5]))
+        assert created['draft']['ref']['contentId']!=original and call('POST',exact,receiver,start)==created
+        fresh={'sessionId':start['sessionId'],'requestId':'hr-store-continue-submit','type':'SUBMIT',
+               'draft':created['draft']['ref'],'selectedAssets':[]}
+        waiting=call('POST',exact,receiver,fresh)
+        assert waiting['status']=='WAITING_HUMAN'
+        approval='/agent/studio/v1/marketing-draft-approvals/'+waiting['approvalId']
+        current=call('GET',approval,receiver)
+        call('GET',approval,old,expect=404)
+        decision={'sessionId':start['sessionId'],'requestId':'hr-store-continue-new-approve','type':'DECIDE',
+                  'approvalId':waiting['approvalId'],'subject':current['subject'],'decision':'APPROVE','answers':{}}
+        final=call('POST',exact,receiver,decision)
+        assert final['status']=='APPROVED' and final['draft']==waiting['draft']
+        assert call('POST',exact,receiver,decision)==final
+        print('HR_FORMAL_STORE_CONTINUATION_FROM_ORIGINAL_EXACT_WORK_LINK_TO_NEW_SELF_APPROVAL_OK',flush=True)
+    elif phase=='combined-actions':
+        assert combined and read(data['version'],receiver)['state']=='COMPLETE'
+        combined_checks(data,old,receiver,outsider,True,True)
+        station_checks(data,old,receiver,outsider,True,True)
+        if shared:shared_checks(data,old,receiver,outsider,True,True)
+        if multi:assert_multi_listing(data['multi_listing'],old,receiver,outsider,True,True)
+    elif phase in ('activation-rollback','revoke-before-commit','precommit-cold'):
+        assert station and (w/'hr-station-precommit-negative').is_file()
+        base='/marketing/draft-images/derivative-applications'
+        if phase=='revoke-before-commit':
+            revoke=base+'/grants/'+data['upstream_right']+'/revocation'
+            upstream=login('pilot-hr-upstream')
+            result=call('PUT',revoke,upstream)
+            assert result['revokedByUserId']=='215' and call('PUT',revoke,upstream)==result
+        if phase!='activation-rollback':
+            outcome=call('GET',base+'/'+data['direct_old_app'],login('pilot-hr-grantee'))
+            assert outcome['effective'] is False
+        rejected=act('approve',reviewer,data['approve'],503)
+        assert rejected.get('code')=='AUTHORIZATION_UNAVAILABLE'
+        combined_checks(data,old,receiver,outsider,False)
+        station_checks(data,old,receiver,outsider,False)
+        if phase=='activation-rollback':
+            assert read(data['version'],receiver)['state']=='APPROVED'
+    elif phase=='committed-negative':
+        assert station
+        rejected=act('approve',reviewer,data['approve'],503)
+        assert rejected.get('code')=='AUTHORIZATION_UNAVAILABLE'
+        read(data['version'],receiver,403)
+        pic=library+'/'+data['image']['imageUuid']
+        holder=raw('GET',pic+'/versions/1/'+data['image']['contentHash'],old)
+        assert holder[0]==200 and hashlib.sha256(holder[1]).hexdigest()==data['image']['contentHash']
+        call('GET',pic,receiver,expect=404)
+    elif phase=='revoke-while-committed':
+        assert station
+        base='/marketing/draft-images/derivative-applications'
+        revoke=base+'/grants/'+data['upstream_right']+'/revocation'
+        upstream=login('pilot-hr-upstream')
+        result=call('PUT',revoke,upstream)
+        assert result['revokedByUserId']=='215' and call('PUT',revoke,upstream)==result
+        facts=call('GET',base+'/'+data['direct_old_app'],login('pilot-hr-grantee'))
+        assert facts['effective'] is False
+        print('HR_STATION_REAL_UPSTREAM_REVOKE_WHILE_COMMITTED_NO_INHERITANCE_OK',flush=True)
+    elif phase=='prepare-negative':
+        end=time.monotonic()+125
+        while True:
+            code,_=raw('GET',versions+'0/participant-list?handoff=hr',receiver)
+            if code==200:break
+            assert code in (403,409,503) and time.monotonic()<end,('未取得真 STORE 草稿待办同版',code)
+            time.sleep(.8)
+        view=read(0,receiver)
+        assert view['state']=='FROZEN' and view['confirmable'] is True and len(view['coveredFamilies'])==19
+        if combined:
+            expected={'CUSTOMER_PROFILES':3,'CUSTOMER_OPEN_INQUIRIES':1,'LISTING_APPOINTMENTS_AND_OTHER_WORK':2,
+                'LISTING_RETURNED_TRANSFER':1,'MARKETING_MATERIALS':1,'MARKETING_DRAFTS':1,'AGENT_RECOVERY_AND_OTHER_WORK':1}
+            if station:expected.update(CUSTOMER_PROFILES=4,MARKETING_MATERIALS=2,MARKETING_MATERIAL_RIGHTS=1,LISTING_PENDING_SIGNING=1)
+            if shared:expected.update(MARKETING_MATERIALS=2,MARKETING_MATERIAL_RIGHTS=1)
+            if multi:expected.update(CUSTOMER_PROFILES=6,LISTING_RETURNED_TRANSFER=2,LISTING_PENDING_SIGNING=2,
+                MARKETING_MATERIALS=6,MARKETING_MATERIAL_RIGHTS=2,MARKETING_DRAFTS=2,AGENT_RECOVERY_AND_OTHER_WORK=2)
+            if multi_listings:expected.update(CUSTOMER_PROFILES=7,LISTING_APPOINTMENTS_AND_OTHER_WORK=3)
+            if completed_trade:expected.update(CUSTOMER_PROFILES=8,LISTING_APPOINTMENTS_AND_OTHER_WORK=4,MARKETING_DRAFTS=3)
+            if internal_case_mq:
+                extra=int((w/'hr-internal-case-group-mq').is_file())
+                expected.update(MARKETING_DRAFTS=5,MARKETING_MATERIALS=7+extra,MARKETING_MATERIAL_RIGHTS=3+extra)
+            assert Counter(x['family'] for x in view['items'])==expected
+            combined_checks(data,old,receiver,outsider,False)
+            station_checks(data,old,receiver,outsider,False)
+        else:
+            assert [x['family'] for x in view['items']]==['CUSTOMER_PROFILES','LISTING_APPOINTMENTS_AND_OTHER_WORK','MARKETING_DRAFTS','AGENT_RECOVERY_AND_OTHER_WORK']
+        assert run not in json.dumps(view) and request not in json.dumps(view)
+        data.update({'version':view['archiveVersion'],'manifest':view['listDigest'],'accept':str(uuid.uuid4()),'approve':str(uuid.uuid4())})
+        (w/'hr-full-data').write_text(json.dumps(data))
+        read(0,old,403); read(0,outsider,403); read(data['version']+1,receiver,403)
+        if multi:call('GET',versions+str(data['version'])+'/participant-list?handoff=hr&view=work',receiver,expect=403)
+        act('approve',reviewer,uuid.uuid4(),409)
+        act('accept',old,uuid.uuid4(),403); act('accept',receiver,uuid.uuid4(),409,manifest='0'*64)
+        assert act('accept',receiver,data['accept'])['state']=='ACCEPTED'
+        act('approve',outsider,uuid.uuid4(),403)
+        rejected=act('approve',reviewer,data['approve'],503)
+        assert rejected.get('code')=='AUTHORIZATION_UNAVAILABLE'
+        if combined:combined_checks(data,old,receiver,outsider,False)
+        station_checks(data,old,receiver,outsider,False)
+        if shared:shared_checks(data,old,receiver,outsider,False)
+        if multi:assert_multi_listing(data['multi_listing'],old,receiver,outsider,False)
+        assert read(data['version'],receiver)['state']=='APPROVED'
+    else:
+        if phase=='resume':act('approve',reviewer,uuid.uuid4(),409)
+        if shared and phase=='cold':
+            # 冷启动首次惰性 RPC 建连超时，只允许证据明确的原号回放一次；不放宽服务端验权。
+            import os
+            coldlog=Path(os.environ['BK_HR_SHARED_COLD_LOG'])
+            offset=coldlog.stat().st_size
+            path=versions+str(data['version'])+'/approve'
+            payload=(data['approve']+'\n'+data['manifest']+'\n').encode('ascii')
+            status,reply=raw('POST',path,reviewer,payload,'text/plain')
+            if status==500:
+                with coldlog.open('rb') as log:
+                    log.seek(offset)
+                    event=log.read(262144).decode('utf-8',errors='replace')
+                known_timeout=('Waiting server-side response timeout' in event or 'Sending request timeout in client-side by scan timer' in event)
+                assert known_timeout and all(stamp in event for stamp in ('method: authorize','interface=com.bkanent.common.authz.HrHandoffAuthorityRpc','MarketingHrCaseWorkflow.review')), '冷启失败并非已识别认证 RPC 超时'
+                print('HR_SHARED_COLD_AUTH_RPC_TIMEOUT_SAME_REQUEST_REPLAY',flush=True)
+                assert act('approve',reviewer,data['approve'])['state']=='COMPLETE'
+            else:
+                assert status==200, ('cold same review',status)
+                parsed=json.loads(reply)
+                assert parsed['success'] is True and parsed['data']['state']=='COMPLETE'
+        else:
+            assert act('approve',reviewer,data['approve'])['state']=='COMPLETE'
+        c=read(data['version'],receiver)
+        assert c['state']=='COMPLETE' and c['confirmable'] is False and c['listDigest']==data['manifest']
+        assert {'MARKETING_DRAFTS','AGENT_RECOVERY_AND_OTHER_WORK'} <= {i['family'] for i in c['items']}
+        assert run not in json.dumps(c) and request not in json.dumps(c) and '一次合成站内 SAVE' not in json.dumps(c,ensure_ascii=False)
+        assert c.get('stationResources') in (None,[])
+        if multi:
+            station_path=versions+str(data['version'])+'/participant-list?handoff=hr&view=work'
+            station_view=call('GET',station_path,receiver)
+            assert station_view['listDigest']==data['manifest'] and station_view['confirmable'] is False
+            private=[x for x in station_view['stationResources']
+                     if x['kind'] not in ('STORE_DRAFT_CONTINUE','TRADE_DRAFT_CONTINUE','CASE_MQ_ORIGINAL_READ_ONLY')]
+            if internal_case_mq:
+                if phase in ('resume','cold'):mq_probe['check'](call,login,data,station_view,receiver,old,outsider)
+                mq_links=[x for x in station_view['stationResources'] if x['kind']=='CASE_MQ_ORIGINAL_READ_ONLY']
+                assert len(mq_links)==2
+            else:mq_links=[]
+            if store_continuation:
+                station_drafts=[x for x in station_view['stationResources'] if x['kind']=='STORE_DRAFT_CONTINUE']
+                assert len(station_drafts)==2
+                trade_links=[x for x in station_view['stationResources'] if x['kind']=='TRADE_DRAFT_CONTINUE']
+                assert len(trade_links)==int(completed_trade)
+                assert {x['itemRef'] for x in station_drafts+trade_links+mq_links}=={m['itemRef'] for m in c['items'] if m['family']=='MARKETING_DRAFTS'}
+            else:
+                assert len(private)==len(station_view['stationResources'])
+            resources={x['kind']+':'+x['href']:x for x in private}
+            expected={'EXTERNAL_UPLOAD:'+library+'/'+data['image']['imageUuid'],
+                      'EXTERNAL_UPLOAD:'+library+'/'+data['extra_private']['imageUuid'],
+                      'ORIGINAL_DRAFT:/marketing/draft-images/library/'+data['draft_root']['imageUuid']+'/draft',
+                      'DERIVATIVE_DRAFT:/marketing/draft-images/derivative-drafts/'+data['draft_derivative']['imageUuid']+'/edit-head'}
+            assert set(resources)==expected and len(resources)==len(private)
+            assert {x['itemRef'] for x in resources.values()} <= {x['itemRef'] for x in c['items'] if x['family']=='MARKETING_MATERIALS'}
+            for x in resources.values():assert call('GET',x['href'],receiver)
+            for p in (old,outsider,reviewer):call('GET',station_path,p,expect=403)
+            call('GET',station_path+'&view=work',receiver,expect=403)
+            print('HR_FORMAL_NATIVE_EXACT_RECIPIENT_PRIVATE_WORK_LINKS_'+('COLD' if phase=='cold' else 'WARM')+'_NO_CHANNEL_ACTIONS_OK',flush=True)
+        if combined:
+            assert data['image']['imageUuid'] not in json.dumps(c) and data['correction']['expectedReturnId'] not in json.dumps(c)
+            combined_checks(data,old,receiver,outsider,True)
+            station_checks(data,old,receiver,outsider,True)
+            if shared:shared_checks(data,old,receiver,outsider,True)
+            if multi:assert_multi_listing(data['multi_listing'],old,receiver,outsider,True)
+        if multi:
+            extra='/agent/supervisor/marketing-draft-runs/hr-linked-store-draft-second'
+            call('GET',extra,receiver,expect=404)
+            call('POST',extra+'/commands',receiver,{'sessionId':'hr-linked-separate-session-second','requestId':'hr-linked-save-two','type':'RECOVER'},expect=404)
+            if original_store_review:
+                orig=data['original_approved']
+                original=call('POST',extra+'/commands',old,orig['decision'])
+                assert original['status']=='APPROVED' and original['draft']['ref']==orig['ref']
+            else:
+                call('POST',extra+'/commands',old,{'sessionId':'hr-linked-separate-session-second','requestId':'hr-linked-save-two','type':'RECOVER'},expect=409)
+        read(data['version'],old,403);read(data['version'],outsider,403);read(data['version']+1,receiver,403)
+        call('GET',command_route.removesuffix('/commands'),receiver,expect=404)
+        # 指定人不得替原人打开工作流或执行旧恢复；现经办以本人的站内同案指针可见。
+        call('POST',command_route,receiver,{'sessionId':'hr-linked-separate-session','requestId':request,'type':'RECOVER'},expect=404)
+        if original_store_review:
+            wait=data['original_wait']
+            uri='/agent/studio/v1/marketing-draft-approvals/'+wait['decision']['approvalId']
+            call('GET',uri,receiver,expect=404)
+            assert call('GET',uri,old)['expiresAt']==wait['expires']
+            item=call('POST',command_route,old,wait['decision'],expect=409)
+            assert item['code']=='CONTEXT_CONFLICT'
+            print('HR_FORMAL_ORIGINAL_PENDING_NOT_REUSED_APPROVED_EXACT_HISTORY_'+phase.upper()+'_OK',flush=True)
+        else:
+            call('POST',command_route,old,{'sessionId':'hr-linked-separate-session','requestId':request,'type':'RECOVER'},expect=409)
+        print('HR_LINKED_SAME_CASE_STATION_CURRENT_RECIPIENT_'+phase.upper()+'_OK',flush=True)

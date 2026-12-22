@@ -24,6 +24,28 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 
 class WorkStoreMembershipHistoryTest {
+    @org.junit.jupiter.api.Test
+    void privateHandoffRequiresRealRecipientOperationNotJustMembershipOrReviewer() {
+        var f=com.bkanent.common.authz.HrHandoffCompletionEvidence.Family.MARKETING_MATERIALS;
+        assertThrows(com.bkanent.common.authz.AuthzException.class,
+            ()->HrHandoffAuthorityConfiguration.requireHandledFamilies(java.util.Set.of(f),op->op.equals("marketing.handoff.finalize")));
+        assertDoesNotThrow(()->HrHandoffAuthorityConfiguration.requireHandledFamilies(
+            java.util.Set.of(f),"marketing.draft.write.own"::equals));
+        var unknown=com.bkanent.common.authz.HrHandoffCompletionEvidence.Family.AGENT_UNKNOWN_RESULT;
+        assertThrows(com.bkanent.common.authz.AuthzException.class,
+            ()->HrHandoffAuthorityConfiguration.requireHandledFamilies(java.util.Set.of(f,unknown),op->true));
+    }
+    @Test
+    void appointmentHandoffUsesOnlyExistingTwoPersonalGrants() {
+        var family=HrHandoffCompletionEvidence.Family.LISTING_APPOINTMENTS_AND_OTHER_WORK;
+        var covered=java.util.Set.of(family);
+        var read="listing.viewing.appointment.read.own";
+        var cancel="listing.viewing.appointment.cancel.own";
+        assertTrue(AuthzOperationPolicy.isBaseline("listing.read"));
+        assertDoesNotThrow(()->HrHandoffAuthorityConfiguration.requireHandledFamilies(covered,java.util.Set.of(read,cancel)::contains));
+        assertThrows(AuthzException.class,()->HrHandoffAuthorityConfiguration.requireHandledFamilies(covered,java.util.Set.of(read,"listing.read.all")::contains));
+        assertThrows(AuthzException.class,()->HrHandoffAuthorityConfiguration.requireHandledFamilies(covered,java.util.Set.of(cancel,"listing.read.all")::contains));
+    }
     private JdbcTemplate jdbc;
     private AuthorizationRepository repository;
     private OrganizationManagementService org;
@@ -1043,6 +1065,33 @@ class WorkStoreMembershipHistoryTest {
                 nonce(), now, now + 15, AuthzContract.ALGORITHM, "listing", null), listing.getPrivate());
     }
 
+    @Test void hrUniqueHistoryAnchorDoesNotRequirePersonStillInStoreOrGuessMoves() throws Exception {
+        org.addPrimaryMember(admin,101,1);
+        var keys=java.security.KeyPairGenerator.getInstance("Ed25519");
+        var m=keys.generateKeyPair(); var a=keys.generateKeyPair(); var wrong=keys.generateKeyPair();
+        var mp=new HrHandoffCompletionEvidence.Pin("hr-market-test",m.getPublic());
+        var ap=new HrHandoffCompletionEvidence.Pin("hr-auth-test",a.getPublic());
+        var domains=new java.util.EnumMap<HrHandoffCompletionEvidence.Domain,HrHandoffCompletionEvidence.Pin>(HrHandoffCompletionEvidence.Domain.class);
+        for (var d:HrHandoffCompletionEvidence.Domain.values()) domains.put(d,new HrHandoffCompletionEvidence.Pin(d.name(),keys.generateKeyPair().getPublic()));
+        var rp=HrHandoffAuthorityConfiguration.provider(repository,100,mp,ap,a.getPrivate(),domains,clock);
+        var c=new HrHandoffCustomerOriginRpc.CaseSource(java.util.UUID.randomUUID(),100,1,2,"8".repeat(64));
+        var other=new HrHandoffCustomerOriginRpc.CaseSource(java.util.UUID.randomUUID(),100,1,2,"8".repeat(64));
+        var q=HrHandoffAuthorityRpc.HistoryProbe.sign(c,clock.instant(),mp.id(),m.getPrivate());
+        var observed=rp.historicalOriginalStore(q); observed.verify(q,ap,clock.instant()); assertEquals(101L,observed.store());
+        var x=HrHandoffAuthorityRpc.HistoryProbe.sign(other,clock.instant(),mp.id(),m.getPrivate());
+        assertThrows(AuthzException.class,()->observed.verify(x,ap,clock.instant()));
+        assertThrows(AuthzException.class,()->rp.historicalOriginalStore(HrHandoffAuthorityRpc.HistoryProbe.sign(c,clock.instant(),mp.id(),wrong.getPrivate())));
+        clock.set(clock.instant().plusSeconds(15));
+        org.endPrimaryMember(admin,101,1);
+        var ended=HrHandoffAuthorityRpc.HistoryProbe.sign(c,clock.instant(),mp.id(),m.getPrivate());
+        assertNull(repository.snapshot(1,clock.instant()).orElseThrow().businessIdentities().get(AuthzContract.ORG_STORE_IDENTITY));
+        assertEquals(101L,rp.historicalOriginalStore(ended).store());
+        clock.set(clock.instant().plusSeconds(15));
+        org.addPrimaryMember(admin,102,1);
+        assertEquals(0L,rp.historicalOriginalStore(HrHandoffAuthorityRpc.HistoryProbe.sign(c,clock.instant(),mp.id(),m.getPrivate())).store());
+        System.out.println("HR_ACTUAL_UNIQUE_HISTORICAL_ANCHOR_AFTER_END_MULTIPLE_STORES_UNKNOWN_OK");
+    }
+
     @Test void finalizeScopeUsesAnExactAuditedGrantAndNeverBorrowsAnOldCase() throws Exception {
         jdbc.execute(Files.readString(Path.of("../sql/migrations/20261215_auth_handoff_finalize_scope_grant.sql"))
                 .replace(" CHARACTER SET ascii COLLATE ascii_bin", "").replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4", ""));
@@ -1137,6 +1186,34 @@ class WorkStoreMembershipHistoryTest {
             assertThrows(AuthzException.class, () -> work.confirm(pending.id(),1,pending.digest(),java.util.UUID.randomUUID()));
         }
         assertEquals(1,jdbc.queryForObject("SELECT COUNT(*) FROM auth_handoff_finalize_scope_grant",Integer.class));
+        var hrKeys=java.security.KeyPairGenerator.getInstance("Ed25519");
+        var hrMarketing=hrKeys.generateKeyPair(); var nonMarketing=hrKeys.generateKeyPair();
+        var hrAuth=new HrHandoffCompletionEvidence.Pin("fixture-auth",authority.getPublic());
+        var hrDomainPins=new java.util.EnumMap<HrHandoffCompletionEvidence.Domain,HrHandoffCompletionEvidence.Pin>(HrHandoffCompletionEvidence.Domain.class);
+        for (var d:HrHandoffCompletionEvidence.Domain.values()) hrDomainPins.put(d,new HrHandoffCompletionEvidence.Pin(d.name(),hrKeys.generateKeyPair().getPublic()));
+        var hr=HrHandoffAuthorityConfiguration.provider(repository,100,new HrHandoffCompletionEvidence.Pin("hr-marketing-test",hrMarketing.getPublic()),
+                hrAuth,authority.getPrivate(),hrDomainPins,clock);
+        var hrCase=new HrHandoffCustomerOriginRpc.CaseSource(java.util.UUID.randomUUID(),100,1,6,"2".repeat(64));
+        var hrTarget=new HrHandoffCompletionEvidence.Target(hrCase,101,1,"8".repeat(64));
+        var hrOriginal=hrReviewerRequest(authority,hrMarketing,actual,2,hrTarget);
+        var limitation=hr.authorize(hrOriginal);
+        var replay=hrReviewerRequest(authority,hrMarketing,actual,2,hrTarget,HrHandoffCompletionEvidence.Action.REVIEW_RECEIPT_READ);
+        var readOnly=hr.authorize(replay);
+        readOnly.verify(HrHandoffCompletionEvidence.Action.REVIEW_RECEIPT_READ,hrTarget,replay.userRequest(),2,
+                replay.originalDigest(),replay.prior(),hrAuth,actual);
+        assertThrows(AuthzException.class,()->readOnly.verify(HrHandoffCompletionEvidence.Action.ACTIVATE,hrTarget,replay.userRequest(),2,
+                replay.originalDigest(),replay.prior(),hrAuth,actual));
+        limitation.verify(HrHandoffCompletionEvidence.Action.INDEPENDENT_REJECT,hrTarget,hrOriginal.userRequest(),2,
+                hrOriginal.originalDigest(),hrOriginal.prior(),hrAuth,actual);
+        assertThrows(AuthzException.class,()->limitation.verify(HrHandoffCompletionEvidence.Action.INDEPENDENT_REVIEW,hrTarget,hrOriginal.userRequest(),2,
+                hrOriginal.originalDigest(),hrOriginal.prior(),hrAuth,actual));
+        assertThrows(AuthzException.class,()->hr.authorize(hrReviewerRequest(authority,nonMarketing,actual,2,hrTarget)));
+        assertThrows(AuthzException.class,()->hr.authorize(hrReviewerRequest(authority,hrMarketing,actual,3,hrTarget)));
+        assertThrows(AuthzException.class,()->hr.authorize(hrReviewerRequest(authority,hrMarketing,actual,2,
+                new HrHandoffCompletionEvidence.Target(hrCase,102,1,"8".repeat(64)))));
+        assertThrows(AuthzException.class,()->new HrHandoffAuthorityRpc.Request(HrHandoffCompletionEvidence.Action.INDEPENDENT_REVIEW,
+                hrTarget,hrOriginal.original(),hrOriginal.credentialDigest(),hrOriginal.ingress(),hrOriginal.userRequest(),hrOriginal.actionRequest(),
+                hrOriginal.prior(),List.of(),hrOriginal.issued(),hrOriginal.expires(),hrOriginal.keyId(),null));
         try (var ingress = finalizeIngress(authority, actual, 2, "marketing-content-service", List.of(MarketingHandoffOperations.FINALIZE))) {
             if (bridge!=null) {
                 runCaseBridge(bridge,select,ticket,membership,day);
@@ -1157,6 +1234,9 @@ class WorkStoreMembershipHistoryTest {
             jdbc.update("UPDATE auth_handoff_finalize_scope_grant SET grant_version=2");
             assertThrows(AuthzException.class, () -> select.verifyCurrent(subject,proof,"scope",ticket.getPublic(),ticket.getPrivate()));
             jdbc.update("UPDATE auth_handoff_finalize_scope_grant SET grant_version=1,revoked_at=?",Timestamp.from(actual));
+            assertThrows(AuthzException.class,()->hr.authorize(hrOriginal));
+            assertThrows(AuthzException.class,()->hr.authorize(replay));
+            System.out.println("HR_REAL_SCOPED_REVIEWER_REJECT_ONLY_WRONG_STORE_NO_FULL_GRANT_OK");
             assertThrows(AuthzException.class, () -> select.verifyCurrent(subject,proof,"scope",ticket.getPublic(),ticket.getPrivate()));
             jdbc.update("UPDATE auth_handoff_finalize_scope_grant SET revoked_at=NULL");
             jdbc.update("UPDATE auth_org_unit SET revision=2 WHERE id=101");
@@ -1507,6 +1587,32 @@ class WorkStoreMembershipHistoryTest {
         while (!Files.isRegularFile(file) && System.nanoTime()<end) Thread.sleep(25);
         if (!Files.isRegularFile(file)) throw new AssertionError("案卷签名握手逾期："+file.getFileName());
         return file;
+    }
+
+    private HrHandoffAuthorityRpc.Request hrReviewerRequest(java.security.KeyPair issuer,java.security.KeyPair marketing,
+            Instant at,long user,HrHandoffCompletionEvidence.Target target) {
+        return hrReviewerRequest(issuer,marketing,at,user,target,HrHandoffCompletionEvidence.Action.INDEPENDENT_REJECT);
+    }
+
+    private HrHandoffAuthorityRpc.Request hrReviewerRequest(java.security.KeyPair issuer,java.security.KeyPair marketing,
+            Instant at,long user,HrHandoffCompletionEvidence.Target target,HrHandoffCompletionEvidence.Action action){
+        var id=java.util.UUID.randomUUID(); long ts=at.getEpochSecond();
+        var live=repository.snapshot(user,at).orElseThrow(); var claims=live.businessIdentities(); var nonce=nonce();
+        String audience="marketing-content-service";
+        String path="/marketing/handoff/cases/"+target.source().caseRef()+"/versions/"+target.version()+"/"+HrHandoffAuthorityRpc.verb(action);
+        String credential=AuthzCanonicalHash.credentialDigest("synthetic-reviewer-session-for-auth-fixture");
+        var binding=new RequestBinding("gateway",audience,"POST",path,path,List.of(),id.toString(),null,null,
+                HrHandoffCompletionEvidence.digest(id+"\n"+target.manifestDigest()+"\n"),"3".repeat(64),nonce,ts,ts+25);
+        var snap=AuthzSignature.sign(new AuthorizationSnapshot(Long.toString(user),live.permissionRevision(),live.catalogVersion(),
+                live.businessAdmin(),live.permissions(),null,claims,AuthzContract.ALGORITHM,"fixture-auth",null),issuer.getPrivate());
+        var hash=AuthzCanonicalHash.snapshotHash(snap);
+        var ctx=AuthzSignature.sign(new AuthorizationContext(Long.toString(user),live.permissionRevision(),live.credentialEpoch(),hash,
+                List.of(MarketingHandoffOperations.FINALIZE),audience,binding.requestId(),null,null,binding.policyDigest(),
+                AuthzCanonicalHash.resolveRequestHashFromDigest(credential,binding),nonce,ts,ts+20,ts+25,claims,AuthzContract.ALGORITHM,"fixture-auth",null),issuer.getPrivate());
+        var fresh=AuthzSignature.sign(new AuthzFreshness(Long.toString(user),live.permissionRevision(),live.credentialEpoch(),AuthorizationStatus.ACTIVE,
+                hash,ts,ts+18,nonce,AuthzContract.ALGORITHM,"fixture-auth",null),issuer.getPrivate());
+        return HrHandoffAuthorityRpc.Request.sign(action,target,binding,credential,new AuthzResponse(snap,ctx,fresh),id,id,
+                "7".repeat(64),List.of(),at,"hr-marketing-test",marketing.getPrivate());
     }
 
     private AuthzRequestScope.Scope finalizeIngress(java.security.KeyPair key, Instant at, long actor, String audience, List<String> operations) {

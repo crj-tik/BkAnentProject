@@ -19,9 +19,12 @@ public final class SigningBrokerPair {
 
     private SigningBrokerPair() { }
 
-    public record Request(long listingId, long listingVersion, long otherUserId, boolean sellerSide) implements Serializable {
+    public record Request(long listingId,long listingVersion,long otherUserId,boolean sellerSide,boolean storeForInvite) implements Serializable {
+        public Request(long listingId,long listingVersion,long otherUserId,boolean sellerSide){
+            this(listingId,listingVersion,otherUserId,sellerSide,false);
+        }
         public Request {
-            AuthzContract.require(listingId > 0 && listingVersion >= 0 && otherUserId > 0);
+            AuthzContract.require(listingId>0&&listingVersion>=0&&otherUserId>0&&(!storeForInvite||sellerSide));
         }
     }
 
@@ -29,11 +32,14 @@ public final class SigningBrokerPair {
         // 签名固定房源、版本、对方及原请求，不能替换任何一项。
         return AuthzCanonicalHash.bodyHash((DOMAIN + "\n" + request.listingId() + "\n" + request.listingVersion()
                 + "\n" + request.otherUserId() + "\n" + request.sellerSide() + "\n"
-                + AuthzCanonicalHash.signedResponseHash(actor)).getBytes(StandardCharsets.UTF_8));
+                + AuthzCanonicalHash.signedResponseHash(actor)+(request.storeForInvite()?"\nscoped-invite-store-v1":"")).getBytes(StandardCharsets.UTF_8));
     }
 
     public record Receipt(long companyId, long sellerBrokerId, long buyerBrokerId, long expiresAtEpochSecond,
-                          String keyId, String signature) implements Serializable {
+                          String keyId,String signature,Long inviteBuyerStore) implements Serializable {
+        public Receipt(long company,long seller,long buyer,long expires,String keyId,String signature){
+            this(company,seller,buyer,expires,keyId,signature,null);
+        }
         @Override public String toString() { return "SigningBrokerPair.Receipt[REDACTED]"; }
 
         public void requireLive(Instant now) {
@@ -43,9 +49,14 @@ public final class SigningBrokerPair {
 
     public static Receipt sign(long company, long sellerBroker, long buyerBroker, long expiry, String keyId,
                                CallerProof proof, PrivateKey key) {
-        var receipt = new Receipt(company, sellerBroker, buyerBroker, expiry, keyId, null);
-        return new Receipt(company, sellerBroker, buyerBroker, expiry, keyId, ServiceIdentityCrypto.encodeSignature(
-                ServiceIdentityCrypto.sign(DOMAIN, AuthzContract.ALGORITHM, payload(receipt, proof), key)));
+        return sign(company,sellerBroker,buyerBroker,expiry,keyId,proof,key,null);
+    }
+
+    public static Receipt sign(long company,long sellerBroker,long buyerBroker,long expiry,String keyId,CallerProof proof,
+                               PrivateKey key,Long inviteBuyerStore){
+        var receipt=new Receipt(company,sellerBroker,buyerBroker,expiry,keyId,null,inviteBuyerStore);
+        return new Receipt(company,sellerBroker,buyerBroker,expiry,keyId,ServiceIdentityCrypto.encodeSignature(
+                ServiceIdentityCrypto.sign(DOMAIN,AuthzContract.ALGORITHM,payload(receipt,proof),key)),inviteBuyerStore);
     }
 
     public static Receipt verify(Receipt receipt, CallerProof proof, Map<String, PublicKey> keys, Instant now) {
@@ -53,6 +64,7 @@ public final class SigningBrokerPair {
             AuthzContract.check(receipt != null && receipt.keyId() != null && receipt.companyId() > 0
                     && receipt.sellerBrokerId() > 0 && receipt.buyerBrokerId() > 0
                     && receipt.sellerBrokerId() != receipt.buyerBrokerId()
+                    && (receipt.inviteBuyerStore()==null||receipt.inviteBuyerStore()>0)
                     && receipt.expiresAtEpochSecond() <= proof.expiresAtEpochSecond()
                     && keys.containsKey(receipt.keyId()), AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
             AuthzContract.check(ServiceIdentityCrypto.verify(DOMAIN, AuthzContract.ALGORITHM, payload(receipt, proof),
@@ -67,7 +79,8 @@ public final class SigningBrokerPair {
 
     private static byte[] payload(Receipt r, CallerProof proof) {
         return (proof.requestHash() + "\n" + proof.nonce() + "\n" + r.companyId() + "\n" + r.sellerBrokerId()
-                + "\n" + r.buyerBrokerId() + "\n" + r.expiresAtEpochSecond() + "\n" + r.keyId())
+                + "\n" + r.buyerBrokerId() + "\n" + r.expiresAtEpochSecond() + "\n" + r.keyId()
+                +(r.inviteBuyerStore()==null?"":"\ninvite-original-store-v1\n"+r.inviteBuyerStore()))
                 .getBytes(StandardCharsets.UTF_8);
     }
 }

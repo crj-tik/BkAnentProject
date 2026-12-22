@@ -51,6 +51,9 @@ if stage!='prepare':
     sys.exit(0)
 call('/auth/authorization/organizations/881/members',{'userId':103,'primary':True},org)
 owner,foreign,reviewer=map(login,('pilot-agent','pilot-other','pilot-review'))
+if os.getenv('BK_HANDOFF_HR_RUNTIME_DEFAULT_OFF')=='1':
+    profile=call('/customers',{'profileType':'CUSTOMER','name':'隔离默认关普通建档','mobile':'00000000044'},owner)
+    assert call('/customers/'+str(profile['id']),token=owner)['profile']['id']==profile['id']
 until=time.monotonic()+45
 while True:
     try:

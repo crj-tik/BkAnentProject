@@ -100,6 +100,9 @@ class DraftImageLibraryTest {
     private ImageRef first;
     private byte[] generatedPng;
     private RootDerivativeGrantService grantService;
+    private RootDerivativeDraftService derivativeFixture;
+    private DraftImageCandidateLedger candidateFixture;
+    private KeyPair workerFixture;
 
     @BeforeEach
     void setUp() throws Exception {
@@ -134,7 +137,11 @@ class DraftImageLibraryTest {
         var selections = new DraftImageSelectionService(jdbc, drafts, library);
         var selectionProxy = new ProxyFactory(selections);
         selectionProxy.addAdvice(new TransactionInterceptor(new DataSourceTransactionManager(source), new AnnotationTransactionAttributeSource()));
-        var candidateLedger = new DraftImageCandidateLedger(jdbc, drafts, java.time.Clock.systemUTC());
+        workerFixture=KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var led=new ProxyFactory(new DraftImageCandidateLedger(jdbc,drafts,java.time.Clock.systemUTC(),"hr-media-test",workerFixture.getPublic()));
+        led.addAdvice(new TransactionInterceptor(new DataSourceTransactionManager(source), new AnnotationTransactionAttributeSource()));
+        var candidateLedger=(DraftImageCandidateLedger)led.getProxy();
+        candidateFixture=candidateLedger;
         var workflowProxy = new ProxyFactory(new MarketingDraftWorkflowService(drafts, selections, json,
                 java.time.Clock.systemUTC(), generatedSource));
         workflowProxy.addAdvice(new TransactionInterceptor(new DataSourceTransactionManager(source), new AnnotationTransactionAttributeSource()));
@@ -144,6 +151,7 @@ class DraftImageLibraryTest {
         var derivatives = new ProxyFactory(new RootDerivativeDraftService(jdbc, grantService));
         derivatives.addAdvice(new TransactionInterceptor(new DataSourceTransactionManager(source), new AnnotationTransactionAttributeSource()));
         var derivativeDrafts = (RootDerivativeDraftService) derivatives.getProxy();
+        derivativeFixture=derivativeDrafts;
         var publications = new ProxyFactory(new RootDerivativePublicationService(jdbc, grantService, derivativeDrafts));
         publications.addAdvice(new TransactionInterceptor(new DataSourceTransactionManager(source), new AnnotationTransactionAttributeSource()));
         mvc = MockMvcBuilders.standaloneSetup(new DraftImageLibraryController(library),
@@ -508,6 +516,231 @@ class DraftImageLibraryTest {
                 .andExpect(content().bytes(generatedPng));
         importImage("metadata", OWNER, generatedPng).andExpect(status().isConflict());
         assertThat(count("marketing_private_image_import")).isOne();
+    }
+
+    @Test
+    void sameExactCompletedCasePrivateImportNeverBecomesShared() throws Exception {
+        var fixture=Path.of("scripts/verification/fixtures");
+        if (!Files.isDirectory(fixture)) fixture=Path.of("../scripts/verification/fixtures");
+        for (String file:List.of("marketing-hr-private-import-origin.sql","marketing-hr-private-import-manager.sql")) {
+            var ddl=Files.readString(fixture.resolve(file));
+            // 只在 H2 夹具去除独立的 MySQL 辅助索引，保留完整 FK / 唯一性和检查。
+            jdbc.execute(ddl.replaceFirst("(?m),\\s*KEY ix_mhpio_author\\([^\\n]+\\)", ""));
+        }
+        var env=new org.springframework.mock.env.MockEnvironment().withProperty("server.address","127.0.0.1")
+                .withProperty("handoff.hr-rehearsal.company-id","11");
+        library.bindHrPrivateImportOrigin(new MarketingHrPrivateImportOrigin(jdbc,env));
+        var sourceIds=Map.of("COMPANY",11L,"ORG_STORE",111L,"STORE",311L,"BROKER",71L);
+        var receiverIds=Map.of("COMPANY",11L,"ORG_STORE",111L,"STORE",311L,"BROKER",81L);
+        byte[] sample=png(0x285977);
+        var reply=call("POST",BASE+"/imports?requestId=hr-private-native-source",OWNER,sourceIds,List.of(WRITE),MediaType.IMAGE_PNG,sample)
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        var image=json.treeToValue(json.readTree(reply).at("/data/image"),ImageRef.class);
+        String path=BASE+"/imports/"+image.imageUuid();
+        byte[] kept=jdbc.queryForObject("SELECT png_bytes FROM marketing_private_image_import WHERE image_uuid=?",byte[].class,image.imageUuid().toString());
+        assertThat(kept).isNotEmpty();
+        assertThat(count("marketing_hr_private_import_origin")).isOne();
+        var ref=UUID.randomUUID(); String manifest="b".repeat(64),receipt="c".repeat(64);
+        var scoped=new com.bkanent.common.authz.HrHandoffCompletionEvidence.Target(new com.bkanent.common.authz.HrHandoffCustomerOriginRpc.CaseSource(
+                ref,11,OWNER,MEMBER,"a".repeat(64)),111,1,manifest);
+        var complete=new java.util.concurrent.atomic.AtomicBoolean(false);
+        var manager=new MarketingHrPrivateImportManager(jdbc,(r,v,t,e)->{
+            if (!complete.get() || !ref.equals(r) || v!=1 || !scoped.binding().equals(t) || !receipt.equals(e))
+                throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.PERMISSION_DENIED);
+        });
+        get(path,MEMBER,receiverIds).andExpect(status().isNotFound());
+        library.bindCaseImportManager(manager);
+        get(path,MEMBER,receiverIds).andExpect(status().isNotFound());
+        new TransactionTemplate(new DataSourceTransactionManager(source)).executeWithoutResult(tx->
+                manager.installVerified(scoped,image.imageUuid(),image.contentHash(),81,receipt));
+        get(path,MEMBER,receiverIds).andExpect(status().isForbidden());
+        complete.set(true);
+        get(path,MEMBER,receiverIds).andExpect(status().isOk()).andExpect(jsonPath("$.data.visibility").value("PRIVATE"))
+                .andExpect(jsonPath("$.data.publishable").value(false));
+        get(exact(path,image),MEMBER,receiverIds).andExpect(status().isOk()).andExpect(content().bytes(kept))
+                .andExpect(header().string("Cache-Control","no-store"));
+        get(path,9,receiverIds).andExpect(status().isNotFound());
+        get(path,MEMBER,Map.of("COMPANY",11L,"ORG_STORE",222L,"BROKER",81L)).andExpect(status().isNotFound());
+        get(path,MEMBER,Map.of("COMPANY",11L,"ORG_STORE",111L,"BROKER",82L)).andExpect(status().isNotFound());
+        get(exact(path,new ImageRef(image.imageUuid(),1,"d".repeat(64))),MEMBER,receiverIds).andExpect(status().isNotFound());
+        get(BASE+"/"+image.imageUuid(),MEMBER,receiverIds).andExpect(status().isNotFound());
+        assertThat(jdbc.queryForObject("SELECT owner_user_id FROM marketing_private_image_import WHERE image_uuid=?",Long.class,image.imageUuid().toString())).isEqualTo(OWNER);
+        assertThat(count("marketing_draft_image_publication")).isZero();
+        assertThat(count("marketing_draft_image_share")).isZero();
+        complete.set(false);
+        get(exact(path,image),MEMBER,receiverIds).andExpect(status().isForbidden());
+        System.out.println("HR_PRIVATE_UNSHARED_SIGNED_EXACT_USE_NO_AUTHOR_OR_PUBLICATION_CHANGE_OK");
+    }
+
+    @Test
+    void privateImportActualPreparedReceiptAndManagerApplicationStayInvisibleUntilLedgerComplete() throws Exception {
+        var fixture=Path.of("scripts/verification/fixtures");
+        if (!Files.isDirectory(fixture)) fixture=Path.of("../scripts/verification/fixtures");
+        for (String file:List.of("marketing-hr-handoff-ingress.sql","marketing-hr-handoff-case-workflow.sql","marketing-hr-private-import-origin.sql","marketing-hr-private-import-manager.sql","marketing-hr-private-import-prepare.sql","marketing-hr-bundle-claim.sql")) {
+            var ddl=Files.readString(fixture.resolve(file));
+            // 只在 H2 夹具去除独立的 MySQL 辅助索引，保留完整 FK / 唯一性和检查。
+            for(var stmt:ddl.replace(" CHARACTER SET ascii COLLATE ascii_bin","").replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4","").replace(" ENGINE=InnoDB","")
+                    .replaceFirst("(?m),\\s*KEY ix_mhpio_author\\([^\\n]+\\)", "").split(";\\s*\\n"))
+                if(!stmt.isBlank())jdbc.execute(stmt);
+        }
+        var env=new org.springframework.mock.env.MockEnvironment().withProperty("server.address","127.0.0.1")
+                .withProperty("handoff.hr-rehearsal.company-id","11");
+        library.bindHrPrivateImportOrigin(new MarketingHrPrivateImportOrigin(jdbc,env));
+        var sourceIds=Map.of("COMPANY",11L,"ORG_STORE",111L,"STORE",311L,"BROKER",71L);
+        var receiverIds=Map.of("COMPANY",11L,"ORG_STORE",111L,"STORE",311L,"BROKER",81L);
+        byte[] sample=png(0x285977);
+        var reply=call("POST",BASE+"/imports?requestId=hr-private-native-source",OWNER,sourceIds,List.of(WRITE),MediaType.IMAGE_PNG,sample)
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        var image=json.treeToValue(json.readTree(reply).at("/data/image"),ImageRef.class);
+        String path=BASE+"/imports/"+image.imageUuid();
+        byte[] kept=jdbc.queryForObject("SELECT png_bytes FROM marketing_private_image_import WHERE image_uuid=?",byte[].class,image.imageUuid().toString());
+        assertThat(kept).isNotEmpty();
+        assertThat(count("marketing_hr_private_import_origin")).isOne();
+        var handoff=new com.bkanent.marketing.handoff.MarketingHrDirectSourceEffectFixture(jdbc,image.imageUuid(),OWNER,MEMBER,81,true);
+        com.bkanent.marketing.handoff.MarketingHrDirectSourceEffectFixture.installFixturePrivateOwnerFence(jdbc);
+        jdbc.update("INSERT INTO marketing_hr_private_scope_fence(actor_id,case_ref,version_no,target_digest) VALUES(?,?,1,?)",
+                OWNER,handoff.caseRef().toString(),handoff.targetDigest());
+        var scopedDigest=jdbc.queryForObject("SELECT signed_scope_digest FROM marketing_hr_private_import_origin WHERE image_uuid=?",
+                String.class,image.imageUuid().toString());
+        jdbc.update("UPDATE marketing_hr_private_import_origin SET signed_scope_digest=? WHERE image_uuid=?","d".repeat(64),image.imageUuid().toString());
+        handoff.prepareDeniesChangedSnapshot();
+        assertThat(count("marketing_hr_private_import_prepare")).isZero();
+        jdbc.update("UPDATE marketing_hr_private_import_origin SET signed_scope_digest=? WHERE image_uuid=?",scopedDigest,image.imageUuid().toString());
+        var suspended=new TransactionTemplate(new DataSourceTransactionManager(source));
+        suspended.setPropagationBehavior(org.springframework.transaction.TransactionDefinition.PROPAGATION_NOT_SUPPORTED);
+        var manager=new MarketingHrPrivateImportManager(jdbc,(r,v,t,e)->suspended.executeWithoutResult(ignored->{
+            if(!handoff.persistedVisible(r,v,t,e))throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.PERMISSION_DENIED);
+        }),true,true);
+        // 双向都走实际私图 GET，只有中央办结且同案成员保持原状才能切换现经办。
+        library.bindCaseImportManager(manager);
+        String prepared=handoff.prepare();
+        get(path,OWNER,sourceIds).andExpect(status().isOk());
+        assertThat(count("marketing_hr_private_import_prepare")).isOne();
+        assertThat(count("marketing_hr_private_import_manager")).isZero();
+        get(path,MEMBER,receiverIds).andExpect(status().isNotFound());
+        String effect=handoff.apply();
+        assertThat(count("marketing_hr_private_import_manager")).isOne();
+        assertThat(handoff.replay()).isEqualTo(effect);
+        get(path,OWNER,sourceIds).andExpect(status().isOk());
+        var aggregate=handoff.useExactPrivateV2FixtureReceipt(jdbc,prepared,effect);
+        get(path,OWNER,sourceIds).andExpect(status().isOk()); // 仅有本域 v2，不得提前改现经办。
+        get(path,MEMBER,receiverIds).andExpect(status().isConflict());
+        handoff.markAllFixtureEffects(aggregate);
+        assertThat(handoff.replay()).isEqualTo(effect);
+        get(path,OWNER,sourceIds).andExpect(status().isForbidden());
+        get(exact(path,image),OWNER,sourceIds).andExpect(status().isForbidden());
+        assertThat(count("marketing_hr_private_import_manager")).isOne();
+        get(path,MEMBER,receiverIds).andExpect(status().isOk()).andExpect(jsonPath("$.data.visibility").value("PRIVATE"))
+                .andExpect(jsonPath("$.data.publishable").value(false));
+        get(exact(path,image),MEMBER,receiverIds).andExpect(status().isOk()).andExpect(content().bytes(kept))
+                .andExpect(header().string("Cache-Control","no-store"));
+        get(path,9,receiverIds).andExpect(status().isNotFound());
+        get(path,MEMBER,Map.of("COMPANY",11L,"ORG_STORE",222L,"BROKER",81L)).andExpect(status().isNotFound());
+        get(path,MEMBER,Map.of("COMPANY",11L,"ORG_STORE",111L,"BROKER",82L)).andExpect(status().isNotFound());
+        get(exact(path,new ImageRef(image.imageUuid(),1,"d".repeat(64))),MEMBER,receiverIds).andExpect(status().isNotFound());
+        get(BASE+"/"+image.imageUuid(),MEMBER,receiverIds).andExpect(status().isNotFound());
+        assertThat(jdbc.queryForObject("SELECT owner_user_id FROM marketing_private_image_import WHERE image_uuid=?",Long.class,image.imageUuid().toString())).isEqualTo(OWNER);
+        assertThat(count("marketing_draft_image_publication")).isZero();
+        assertThat(count("marketing_draft_image_share")).isZero();
+        var saved=jdbc.queryForMap("SELECT member_version,member_prepare,member_effect FROM marketing_hr_bundle_member WHERE member_id=?",image.imageUuid().toString());
+        jdbc.update("UPDATE marketing_hr_bundle_member SET member_version=? WHERE member_id=?","8".repeat(64),image.imageUuid().toString());
+        get(path,OWNER,sourceIds).andExpect(status().isConflict());
+        get(path,MEMBER,receiverIds).andExpect(status().isConflict());
+        jdbc.update("DELETE FROM marketing_hr_bundle_member WHERE member_id=?",image.imageUuid().toString());
+        get(path,OWNER,sourceIds).andExpect(status().isConflict());
+        get(path,MEMBER,receiverIds).andExpect(status().isConflict());
+        jdbc.update("""
+                INSERT INTO marketing_hr_bundle_member(case_ref,version_no,member_kind,member_id,member_version,member_prepare,member_effect)
+                VALUES(?,1,'PRIVATE_PNG',?,?,?,?)
+                """,handoff.caseRef().toString(),image.imageUuid().toString(),saved.get("member_version"),saved.get("member_prepare"),saved.get("member_effect"));
+        get(exact(path,image),MEMBER,receiverIds).andExpect(status().isOk()).andExpect(content().bytes(kept));
+        jdbc.update("DELETE FROM marketing_hr_case_domain_receipt WHERE case_ref=? AND domain_name='AGENT' AND effect_name='EFFECTIVE'",
+                handoff.caseRef().toString());
+        get(path,OWNER,sourceIds).andExpect(status().isForbidden());
+        get(path,MEMBER,receiverIds).andExpect(status().isForbidden());
+        System.out.println("HR_PRIVATE_IMPORT_REAL_PREPARE_APPLY_EFFECT_HIDDEN_UNTIL_LEDGER_COMPLETE_FIXTURE_ONLY_OK");
+        System.out.println("HR_PRIVATE_IMPORT_V2_CUTOFF_EXACT_MEMBER_AND_ALL_FOUR_RECEIPTS_OK");
+    }
+
+    @Test
+    @org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable(named="BK_HR_MARKETING_JDBC",matches="jdbc:mysql://127[.]0[.]0[.]1:[0-9]+/bk_marketing([?][^ ]*)?")
+    void privateOnlyNativeScopeRequiresActualActorFenceAndKeepsOriginalBytesAfterRestart() throws Exception {
+        // 必须是刚初始化且只在 127.0.0.1 的一次性原生库，不能以 H2 或无关库替代。
+        var url=System.getenv("BK_HR_MARKETING_JDBC");
+        var nativeSource=new org.springframework.jdbc.datasource.DriverManagerDataSource(url,
+                System.getenv("BK_HR_MARKETING_DB_USER"),System.getenv("BK_HR_MARKETING_DB_PASSWORD"));
+        jdbc=new JdbcTemplate(nativeSource);
+        var installer=new JdbcTemplate(new org.springframework.jdbc.datasource.DriverManagerDataSource(url,
+                System.getenv("BK_HR_MARKETING_INSTALL_USER"),System.getenv("BK_HR_MARKETING_INSTALL_PASSWORD")));
+        assertThat(jdbc.queryForObject("SELECT marker FROM marketing_hr_private_scope_test_marker",String.class))
+                .isEqualTo("DISPOSABLE_PRIVATE_HR_V1");
+        assertThat(count("marketing_private_image_import")).isZero();
+        assertThat(count("marketing_hr_case_version")).isZero();
+        com.bkanent.marketing.handoff.MarketingHrDirectSourceEffectFixture.installNative(installer);
+        // 实际 HTTP、签名 scope、业务事务、二进制 PNG 保持原测试入口；本处只有 Marketing 真域，其它域仍是明确夹具。
+        var proxy=new ProxyFactory(new DraftImageLibraryService(jdbc));
+        proxy.addAdvice(new TransactionInterceptor(new DataSourceTransactionManager(nativeSource),new AnnotationTransactionAttributeSource()));
+        library=(DraftImageLibraryService)proxy.getProxy();
+        var env=new org.springframework.mock.env.MockEnvironment().withProperty("server.address","127.0.0.1")
+            .withProperty("handoff.hr-rehearsal.company-id","11");
+        library.bindHrPrivateImportOrigin(new MarketingHrPrivateImportOrigin(jdbc,env));
+        var ingress=new AuthzIngressFilter("/marketing",SERVICE,AuthzContract.MAX_BODY_BYTES,
+            Map.of(KEY,ServiceIdentityCrypto.encodePublicKey(authority.getPublic())));
+        mvc=MockMvcBuilders.standaloneSetup(new DraftImageLibraryController(library))
+            .setControllerAdvice(new com.bkanent.common.authz.AuthzRestExceptionHandler()).addFilters(ingress).build();
+        var author=Map.of("COMPANY",11L,"ORG_STORE",111L,"STORE",311L,"BROKER",71L);
+        var successor=Map.of("COMPANY",11L,"ORG_STORE",111L,"STORE",311L,"BROKER",81L);
+        var unrelated=Map.of("COMPANY",11L,"ORG_STORE",222L,"STORE",322L,"BROKER",91L);
+        byte[] png=png(0x5755ab);
+        var seed=call("POST",BASE+"/imports?requestId=hr-only-one",OWNER,author,List.of(WRITE),MediaType.IMAGE_PNG,png)
+            .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        var image=json.treeToValue(json.readTree(seed).at("/data/image"),ImageRef.class);
+        var origin=jdbc.queryForMap("SELECT company_id,original_store_id,original_author_id,sanitized_digest FROM marketing_hr_private_import_origin WHERE image_uuid=?",
+            image.imageUuid().toString());
+        byte[] sealed=jdbc.queryForObject("SELECT png_bytes FROM marketing_private_image_import WHERE image_uuid=?",byte[].class,image.imageUuid().toString());
+        String path=BASE+"/imports/"+image.imageUuid();
+        var handoff=new com.bkanent.marketing.handoff.MarketingHrDirectSourceEffectFixture(jdbc,image.imageUuid(),OWNER,MEMBER,81,true,true);
+        handoff.requireActualNativeTriggerIntegrity(installer,jdbc);
+        var backend=new TransactionTemplate(new DataSourceTransactionManager(nativeSource));
+        backend.setPropagationBehavior(org.springframework.transaction.TransactionDefinition.PROPAGATION_NOT_SUPPORTED);
+        library.bindCaseImportManager(new MarketingHrPrivateImportManager(jdbc,(r,v,t,e)->backend.executeWithoutResult(s->{
+            if(!handoff.persistedVisible(r,v,t,e))throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.CONTEXT_CONFLICT);
+        }),true));
+        // 旧/非采集范围确实存在时不签发；不借演员无权限和联系人归属来冒充空。
+        var block=UUID.randomUUID().toString();
+        jdbc.update("INSERT INTO marketing_workflow_draft(content_id,owner_user_id,current_revision) VALUES (?,?,1)",block,OWNER);
+        handoff.requireUnknownCurrentNativeCut();
+        installer.update("DELETE FROM marketing_workflow_draft WHERE content_id=?",block);
+        handoff.prepare();
+        assertThat(count("marketing_hr_private_scope_fence")).isGreaterThanOrEqualTo(1);
+        assertThat(count("marketing_hr_private_import_manager")).isZero();
+        get(path,OWNER,author).andExpect(status().isOk());
+        get(path,MEMBER,successor).andExpect(status().isNotFound());
+        call("POST",BASE+"/imports?requestId=hr-only-second-denied",OWNER,author,List.of(WRITE),MediaType.IMAGE_PNG,png)
+            .andExpect(status().isServiceUnavailable());
+        call("POST",BASE+"/imports?requestId=hr-only-unrelated-allowed",9,unrelated,List.of(WRITE),MediaType.IMAGE_PNG,png)
+            .andExpect(status().isOk());
+        var receipt=handoff.apply();
+        assertThat(handoff.replay()).isEqualTo(receipt);
+        get(path,MEMBER,successor).andExpect(status().isConflict());
+        handoff.markAllFixtureEffects(receipt);
+        get(path,OWNER,author).andExpect(status().isForbidden());
+        get(path,MEMBER,successor).andExpect(status().isOk()).andExpect(jsonPath("$.data.publishable").value(false));
+        get(exact(path,image),MEMBER,successor).andExpect(content().bytes(sealed)).andExpect(header().string("Cache-Control","no-store"));
+        get(path,MEMBER,unrelated).andExpect(status().isNotFound());
+        get(BASE+"/"+image.imageUuid(),MEMBER,successor).andExpect(status().isNotFound());
+        String restart=System.getenv("BK_HR_MARKETING_RESTART");
+        assertThat(restart).isNotBlank(); assertThat(Path.of(restart).isAbsolute()).isTrue();
+        var cold=new ProcessBuilder(restart).redirectErrorStream(true).start();
+        assertThat(cold.waitFor(35,TimeUnit.SECONDS)).isTrue(); assertThat(cold.exitValue()).isZero();
+        get(path,OWNER,author).andExpect(status().isForbidden());
+        get(exact(path,image),MEMBER,successor).andExpect(status().isOk()).andExpect(content().bytes(sealed));
+        assertThat(jdbc.queryForMap("SELECT company_id,original_store_id,original_author_id,sanitized_digest FROM marketing_hr_private_import_origin WHERE image_uuid=?",
+             image.imageUuid().toString())).isEqualTo(origin);
+        assertThat(count("marketing_hr_private_import_manager")).isOne();
+        assertThat(count("marketing_draft_image_publication")).isZero();
+        assertThat(count("marketing_draft_image_share")).isZero();
+        System.out.println("HR_MARKETING_NATIVE_PRIVATE_ONLY_EXACT_SCOPE_FENCE_ACTUAL_IMPORT_COLD_COMPONENT_OK");
     }
 
     @Test
@@ -938,6 +1171,126 @@ class DraftImageLibraryTest {
                 .containsExactly(first.imageUuid().toString());
         assertThat(count("marketing_workflow_draft_approval")).isZero();
         assertThat(count("marketing_derivative_root_revocation")).isOne();
+    }
+
+    @Test
+    void hrDirectSourceDecisionMovesOnlyAfterExactEffectAndPreservesOriginalGrant() throws Exception {
+        var folder=Path.of("../scripts/verification/fixtures");
+        if(!Files.isDirectory(folder))folder=Path.of("scripts/verification/fixtures");
+        for(var file:List.of("marketing-hr-handoff-ingress.sql","marketing-hr-handoff-case-workflow.sql",
+                "marketing-hr-media-origin.sql","marketing-hr-direct-source-responsibility.sql")){
+            var ddl=Files.readString(folder.resolve(file)).replaceAll("(?i) CHARACTER SET ascii COLLATE ascii_bin","")
+                    .replaceAll("(?i) ENGINE=InnoDB(?: DEFAULT CHARSET=utf8mb4(?: COLLATE=utf8mb4_bin)?)?","");
+            for(var stmt:ddl.split(";\\s*\\n"))if(!stmt.isBlank())jdbc.execute(stmt);
+        }
+        var env=new org.springframework.mock.env.MockEnvironment()
+                .withProperty("server.address","127.0.0.1").withProperty("dubbo.protocol.host","::1")
+                .withProperty("handoff.hr-rehearsal.company-id","11");
+        derivativeFixture.bindHrMediaOrigin(new MarketingHrMediaOrigin(jdbc,env));
+        var base="/marketing/draft-images/derivative-applications";var drafts="/marketing/draft-images/derivative-drafts";
+        var pubs="/marketing/draft-images/derivative-publications";
+        long receiver=9,receiverBroker=901, priorApplicant=14, nextApplicant=15;
+        var origins=Map.of("COMPANY",11L,"ORG_STORE",111L,"STORE",311L,"BROKER",810L);
+        var receives=Map.of("COMPANY",11L,"ORG_STORE",111L,"STORE",311L,"BROKER",receiverBroker);
+        var different=Map.of("COMPANY",11L,"ORG_STORE",222L,"STORE",322L,"BROKER",receiverBroker);
+        String use="本店内部培训";
+        var approve=json.createObjectNode().put("decision","APPROVE");
+        publish(BASE+"/"+first.imageUuid(),first,OWNER).andExpect(status().isOk());
+        scope(BASE+"/"+first.imageUuid(),"STORE",OWNER,STORE).andExpect(status().isOk());
+        var fromA=json.createObjectNode().put("sourceImageUuid",first.imageUuid().toString()).put("requestedUse",use);
+        String rootGrant=directGrant(base,"hr-a",MEMBER,fromA,approve);
+        byte[] bBytes=png(0x891d27);
+        var create=org.springframework.web.util.UriComponentsBuilder.fromPath(drafts+"/requests/hr-b")
+                .queryParam("sourceUuid",first.imageUuid()).queryParam("sourceRevision",first.version()).queryParam("sourceHash",first.contentHash())
+                .queryParam("grantId",rootGrant).queryParam("requestedUse",use).build().encode().toUriString();
+        UUID b=UUID.fromString(responseText(call("PUT",create,MEMBER,origins,List.of(WRITE),MediaType.IMAGE_PNG,bBytes),"/data/image/imageUuid"));
+        var bRef=new ImageRef(b,1,hash(bBytes));
+        String publication=publishDerivative(pubs,MEMBER,bRef,"原作者已登记的 B");
+        String privateImage=responseText(derivativeCreate(drafts,"hr-untouched-private",MEMBER,first,rootGrant,use,png(0x5592a3)),"/data/image/imageUuid");
+        assertThat(count("marketing_hr_image_origin")).isOne(); // B 原属来自真实签名准入，而非 SQL 指派。
+        var fromB=json.createObjectNode().put("sourceImageUuid",b.toString()).put("sourcePublicationRef",publication).put("requestedUse",use);
+        String oldApp=responseText(derivativePut(base+"/requests/hr-b-old-app",priorApplicant,STORE,fromB),"/data/applicationId");
+        String oldGrant=responseText(derivativePut(base+"/"+oldApp+"/decision",MEMBER,STORE,approve),"/data/grant/grantId");
+        String newApp=responseText(derivativePut(base+"/requests/hr-b-next-app",nextApplicant,STORE,fromB),"/data/applicationId");
+        var pending=base+"/sources/"+b+"/pending";
+        var decision=base+"/"+newApp+"/decision";
+        var revocation=base+"/grants/"+oldGrant+"/revocation";
+        var originBefore=jdbc.queryForList("SELECT * FROM marketing_hr_image_origin");
+        var immutableBefore=jdbc.queryForList("""
+                SELECT creator_id,source_uuid,source_revision,source_hash,direct_grant_id,content_hash
+                  FROM marketing_root_derivative_draft WHERE image_uuid=?
+                """,b.toString());
+        var oldDecision=jdbc.queryForList("SELECT * FROM marketing_derivative_decision WHERE application_id=?",oldApp);
+        var pubCount=count("marketing_root_derivative_publication");
+        var handoff=new com.bkanent.marketing.handoff.MarketingHrDirectSourceEffectFixture(jdbc,b,MEMBER,receiver,receiverBroker);
+        var visible=new java.util.concurrent.atomic.AtomicReference<String>();
+        grantService.bindHrDirectSourceManagement(new MarketingHrDirectSourceManagement(jdbc,(ref,ver,target,effect)->{
+            // 仅夹具驱动最终显示门，不制造另外三域的正式 EFFECTIVE。
+            if(!ref.equals(handoff.caseRef())||ver!=1||!target.equals(handoff.targetDigest())||!effect.equals(visible.get()))
+                throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.CONTEXT_CONFLICT);
+        }));
+        get(pending,MEMBER,STORE).andExpect(status().isOk()).andExpect(jsonPath("$.data[0].applicationId").value(newApp));
+        derivativePut(decision,receiver,receives,approve).andExpect(status().isForbidden());
+
+        // 同数原申请用途更改不能沿用旧清单；恢复精确原件仅为同一隔离夹具继续验收。
+        jdbc.update("UPDATE marketing_derivative_application SET requested_use=? WHERE application_id=?","变化后用途",newApp);
+        handoff.prepareDeniesChangedSnapshot();
+        assertThat(count("marketing_hr_direct_source_responsibility")).isZero();
+        jdbc.update("UPDATE marketing_derivative_application SET requested_use=? WHERE application_id=?",use,newApp);
+        assertThat(handoff.prepare()).matches("[a-f0-9]{64}");
+        get(pending,MEMBER,STORE).andExpect(status().isOk());
+        derivativePut(decision,receiver,receives,approve).andExpect(status().isForbidden());
+        derivativePut(decision,MEMBER,STORE,approve).andExpect(status().isConflict());
+        derivativePut(base+"/requests/hr-b-fenced",16,STORE,fromB).andExpect(status().isConflict());
+        String physical=handoff.apply();
+        derivativePut(decision,receiver,receives,approve).andExpect(status().isConflict());
+        derivativePut(decision,MEMBER,STORE,approve).andExpect(status().isConflict());
+        assertThat(count("marketing_hr_direct_source_decision")).isZero();
+        derivativePut(decision,OWNER,STORE,approve).andExpect(status().isForbidden());
+        derivativePut(decision,receiver,different,approve).andExpect(status().isForbidden());
+        visible.set(physical);
+
+        get(pending,receiver,receives).andExpect(status().isOk()).andExpect(jsonPath("$.data[0].applicationId").value(newApp));
+        get(pending,OWNER,STORE).andExpect(status().isForbidden());
+        get(pending,MEMBER,STORE).andExpect(status().isForbidden());
+        get(pending,receiver,different).andExpect(status().isForbidden());
+        call("GET",pending,receiver,receives,List.of(),MediaType.APPLICATION_JSON,EMPTY).andExpect(status().isForbidden());
+        derivativePut(decision,receiver,Map.of("COMPANY",11L,"ORG_STORE",111L,"BROKER",909L),approve).andExpect(status().isForbidden());
+        derivativePut(decision,OWNER,STORE,approve).andExpect(status().isForbidden()); // A 的原作者不是 B 的现管理人。
+        derivativePut(decision,MEMBER,STORE,approve).andExpect(status().isForbidden());
+        get(drafts+"/"+privateImage,receiver,receives).andExpect(status().isNotFound());
+        derivativePut(pubs+"/"+b,receiver,receives,json.createObjectNode().put("version",1).put("contentHash",bRef.contentHash())
+                .put("title","接管不等于可发布")) .andExpect(result->{int actual=result.getResponse().getStatus();assertThat(actual).isIn(403,404);});
+
+        // 老许可仍可用；本次新许可决定人是真实接手人，新许可仍只给原申请人及核准用途。
+        get(base+"/"+oldApp,priorApplicant,STORE).andExpect(status().isOk()).andExpect(jsonPath("$.data.effective").value(true));
+        derivativeCreate(drafts,"hr-old-right-still-live",priorApplicant,bRef,oldGrant,use,png(0xa14738)).andExpect(status().isOk());
+        String receipt=derivativePut(decision,receiver,receives,approve).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.decision.decidedByUserId").value(Long.toString(receiver)))
+                .andExpect(jsonPath("$.data.grant.upstreamGrants[0].grantId").value(rootGrant)).andReturn().getResponse().getContentAsString();
+        derivativePut(decision,receiver,receives,approve).andExpect(status().isOk()).andExpect(content().json(receipt));
+        String newGrant=json.readTree(receipt).at("/data/grant/grantId").textValue();
+        derivativeCreate(drafts,"hr-new-right",nextApplicant,bRef,newGrant,use,png(0xb29128)).andExpect(status().isOk());
+        derivativeCreate(drafts,"hr-no-right-inheritance",receiver,bRef,newGrant,use,png(0xd0379a)).andExpect(status().isForbidden());
+        derivativeCreate(drafts,"hr-no-purpose-widening",nextApplicant,bRef,newGrant,"公司对外发布",png(0x81092a)).andExpect(status().isForbidden());
+        assertThat(count("marketing_hr_direct_source_decision")).isOne();
+        call("PUT",revocation,MEMBER,STORE,List.of(WRITE),MediaType.APPLICATION_JSON,EMPTY).andExpect(status().isForbidden());
+        call("PUT",revocation,receiver,different,List.of(WRITE),MediaType.APPLICATION_JSON,EMPTY).andExpect(status().isForbidden());
+        var revoked=call("PUT",revocation,receiver,receives,List.of(WRITE),MediaType.APPLICATION_JSON,EMPTY).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.revokedByUserId").value(Long.toString(receiver))).andReturn().getResponse().getContentAsString();
+        call("PUT",revocation,receiver,receives,List.of(WRITE),MediaType.APPLICATION_JSON,EMPTY).andExpect(status().isOk()).andExpect(content().json(revoked));
+        get(base+"/"+oldApp,priorApplicant,STORE).andExpect(status().isOk()).andExpect(jsonPath("$.data.effective").value(false));
+        get(base+"/"+newApp,nextApplicant,STORE).andExpect(status().isOk()).andExpect(jsonPath("$.data.effective").value(true));
+        assertThat(handoff.replay()).isEqualTo(physical);
+        assertThat(jdbc.queryForList("SELECT * FROM marketing_hr_image_origin")).isEqualTo(originBefore);
+        assertThat(jdbc.queryForList("SELECT * FROM marketing_derivative_decision WHERE application_id=?",oldApp)).isEqualTo(oldDecision);
+        assertThat(jdbc.queryForList("""
+                SELECT creator_id,source_uuid,source_revision,source_hash,direct_grant_id,content_hash
+                  FROM marketing_root_derivative_draft WHERE image_uuid=?
+                """,b.toString())).isEqualTo(immutableBefore);
+        assertThat(count("marketing_root_derivative_publication")).isEqualTo(pubCount);
+        assertThat(count("marketing_derivative_root_revocation")).isOne();
+        System.out.println("HR_MARKETING_DIRECT_SOURCE_EXACT_LOCAL_PREPARE_EFFECT_SIGNED_DECIDE_REVOKE_OLD_GRANT_PRIVATE_OK");
     }
 
     @Test
@@ -1947,6 +2300,72 @@ class DraftImageLibraryTest {
         get(path + "?limit=51", OWNER, STORE).andExpect(status().isBadRequest());
         get(path + "?limit=1", OWNER, Map.of()).andExpect(status().isOk()).andExpect(content().json(firstPage));
         assertThat(originalInventoryCounts()).isEqualTo(counts);
+    }
+
+    @Test
+    void signedNativeThreeRegistryOriginsBindHrPrivateLibraryWithoutOldInference() throws Exception {
+        jdbc.execute("ALTER TABLE marketing_draft_image_batch ADD COLUMN draft_revision_no BIGINT NULL");
+        jdbc.execute("ALTER TABLE marketing_draft_image_batch ADD COLUMN draft_content_hash CHAR(64) NULL");
+        jdbc.execute("ALTER TABLE marketing_draft_image_batch ADD COLUMN created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)");
+        jdbc.execute("ALTER TABLE marketing_draft_image_success ADD COLUMN recorded_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)");
+        var files=Path.of("../scripts/verification/fixtures");
+        for(var name:List.of("marketing-hr-media-origin.sql","marketing-hr-handoff-ingress.sql","marketing-hr-private-import-origin.sql","marketing-hr-private-import-manager.sql")){
+            String ddl=Files.readString(files.resolve(name)).replace(" CHARACTER SET ascii COLLATE ascii_bin","")
+                    .replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin","").replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4","")
+                    .replace(" ENGINE=InnoDB","").replaceFirst("(?m),\\s*KEY ix_mhpio_author\\([^\\n]+\\)","");
+            for(var stmt:ddl.split(";\\s*\\n"))if(!stmt.isBlank())jdbc.execute(stmt);
+        }
+        var env=new org.springframework.mock.env.MockEnvironment().withProperty("server.address","127.0.0.1")
+                .withProperty("handoff.hr-rehearsal.company-id","11");
+        var sources=new MarketingHrMediaOrigin(jdbc,env);
+        candidateFixture.bindHrMediaOrigin(sources);derivativeFixture.bindHrMediaOrigin(sources);
+        library.bindHrPrivateImportOrigin(new MarketingHrPrivateImportOrigin(jdbc,env));
+        var actor=Map.of("COMPANY",11L,"ORG_STORE",111L,"STORE",311L,"BROKER",81L);
+        var batch=responseText(call("POST","/marketing/draft-images/batches",MEMBER,actor,List.of(WRITE),MediaType.APPLICATION_JSON,
+                "{\"listingId\":21}".getBytes(StandardCharsets.UTF_8)),"/data/batchId");
+        var workerImage=new com.bkanent.common.model.MediaImageFact(UUID.randomUUID().toString(),UUID.randomUUID().toString(),1,"6".repeat(64));
+        var worker=new com.bkanent.common.model.MediaImageEvidence(batch,Long.toString(MEMBER),21,System.currentTimeMillis(),workerImage,"hr-media-test",null)
+                .sign(workerFixture.getPrivate());
+        var workerBody=json.writeValueAsBytes(worker);
+        String evidencePath="/marketing/draft-images/evidence";
+        call("POST",evidencePath,MEMBER,actor,List.of(WRITE),MediaType.APPLICATION_JSON,workerBody).andExpect(status().isOk());
+        var moved=Map.of("COMPANY",11L,"ORG_STORE",222L,"STORE",322L,"BROKER",81L);
+        call("POST",evidencePath,MEMBER,moved,List.of(WRITE),MediaType.APPLICATION_JSON,workerBody).andExpect(status().isOk());
+        assertThat(count("marketing_hr_image_batch_origin")).isOne();
+        assertThat(count("marketing_hr_image_origin")).isOne();
+        var generatedActor=jdbc.queryForMap("SELECT author_user,original_store FROM marketing_hr_image_origin WHERE image_uuid=?",workerImage.imageUuid());
+        assertThat(generatedActor.get("author_user")).isEqualTo(MEMBER);
+        assertThat(generatedActor.get("original_store")).isEqualTo(111L);
+        String imagePath=BASE+"/"+first.imageUuid();
+        publish(imagePath,first,OWNER).andExpect(status().isOk());
+        scope(imagePath,"STORE",OWNER,STORE).andExpect(status().isOk());
+        String use="本店培训";
+        String grant=directGrant("/marketing/draft-images/derivative-applications","hr-material-signed-grant",MEMBER,
+                json.createObjectNode().put("sourceImageUuid",first.imageUuid().toString()).put("requestedUse",use),json.createObjectNode().put("decision","APPROVE"));
+        String dp="/marketing/draft-images/derivative-drafts";
+        var derivativePath=org.springframework.web.util.UriComponentsBuilder.fromPath(dp+"/requests/hr-material-derived")
+                .queryParam("sourceUuid",first.imageUuid()).queryParam("sourceRevision",first.version()).queryParam("sourceHash",first.contentHash())
+                .queryParam("grantId",grant).queryParam("requestedUse",use).build().encode().toUriString();
+        byte[] derivativeBytes=png(0x135a81);
+        String derivative=responseText(call("PUT",derivativePath,MEMBER,actor,List.of(WRITE),MediaType.IMAGE_PNG,derivativeBytes),"/data/image/imageUuid");
+        call("PUT",derivativePath,MEMBER,actor,List.of(WRITE),MediaType.IMAGE_PNG,derivativeBytes).andExpect(status().isOk());
+        call("POST",BASE+"/imports?requestId=hr-library-private",MEMBER,actor,List.of(WRITE),MediaType.IMAGE_PNG,png(0x025971))
+                .andExpect(status().isOk());
+        assertThat(count("marketing_hr_image_origin")).isEqualTo(2);
+        assertThat(count("marketing_hr_private_import_origin")).isOne();
+        var target=com.bkanent.marketing.handoff.MarketingHrNativeLibraryFixture.caseFixture(jdbc,MEMBER,9);
+        var before=com.bkanent.marketing.handoff.MarketingHrNativeLibraryFixture.all(jdbc,target);
+        save(BASE+"/"+workerImage.imageUuid(),new ImageRef(UUID.fromString(workerImage.imageUuid()),1,workerImage.sha256()),png(0x772241),MEMBER)
+                .andExpect(status().isOk());
+        var after=com.bkanent.marketing.handoff.MarketingHrNativeLibraryFixture.all(jdbc,target);
+        assertThat(after.stream().map(x->x.opaqueRef()).toList()).isEqualTo(before.stream().map(x->x.opaqueRef()).toList());
+        assertThat(after.stream().filter(x->!before.contains(x)).count()).isEqualTo(1);
+        seed(new ImageRef(UUID.randomUUID(),1,hash(png(0xffcc52))),MEMBER);
+        com.bkanent.marketing.handoff.MarketingHrNativeLibraryFixture.unknown(jdbc,target,1);
+        assertThat(count("marketing_root_derivative_publication")).isZero();
+        assertThat(count("marketing_hr_private_import_manager")).isZero();
+        assertThat(count("marketing_derivative_root_grant")).isOne();
+        System.out.println("HR_MARKETING_THREE_NATIVE_LIBRARY_SIGNED_WRITES_ORIGINAL_STORE_LEGACY_UNKNOWN_OK");
     }
 
     @Test

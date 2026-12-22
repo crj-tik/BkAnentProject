@@ -1,0 +1,686 @@
+#!/usr/bin/env bash
+# 只由原本的 source-only 单栈脚本调用；不单独启动端口或修改外部库。
+hr_full_scope_args(){
+    local q=handoff.hr-rehearsal pfx=handoff.hr-rehearsal.case-authority tag pin
+    local shared=(--spring.profiles.active=local,handoff-hr-rehearsal --server.max-http-request-header-size=32KB "--$q.enabled=true" "--$q.company-id=50")
+    for tag in auth marketing source-customer source-listing source-marketing source-agent; do
+        case "$tag" in auth) pin=auth;; marketing) pin=hr-case-marketing;; *) pin="$tag";; esac
+        shared+=("--$pfx.$tag.key-id=$pin-rehearsal" "--$pfx.$tag.public-key=$(cat "$w/$pin.pub")")
+    done
+    local origin=("--$q.customer-origin.marketing-key-id=hr-case-marketing-rehearsal" "--$q.customer-origin.marketing-public-key=$(cat "$w/hr-case-marketing.pub")"
+        "--$q.customer-origin.customer-key-id=source-customer-rehearsal" "--$q.customer-origin.customer-public-key=$(cat "$w/source-customer.pub")")
+    hr_auth_props=("${shared[@]}" --auth.authorization.work-store-history-enabled=true "--$q.case-authority-enabled=true")
+    hr_customer_props=("${shared[@]}" "${origin[@]}" "--$q.customer-origin-enabled=true" "--$q.customer-domain-enabled=true"
+        "--$q.customer-creation-coverage-enabled=true" "--$q.customer-lifecycle-enabled=true" "--$q.case-visibility-enabled=true"
+        "--$q.customer-origin.customer-private-key-file=$w/source-customer.pem" "--$pfx.source-customer.private-key-file=$w/source-customer.pem")
+    hr_listing_props=("${shared[@]}" "--$q.listing-case-execution-enabled=true" "--$q.listing-physical-vacancy-enabled=true"
+        "--$q.listing-scope-admission-enabled=true" "--$q.case-visibility-enabled=true" "--$pfx.source-listing.private-key-file=$w/source-listing.pem")
+    hr_agent_props=("${shared[@]:1}" --spring.profiles.active=handoff-hr-rehearsal "--$q.agent-case-execution-enabled=true" "--$q.agent-physical-vacancy-enabled=true"
+        "--$q.agent-scoped-admission-enabled=true" "--$q.agent-original-business-enabled=true" "--$q.agent-original-click-enabled=true"
+        "--$q.case-visibility-enabled=true" "--$pfx.source-agent.private-key-file=$w/source-agent.pem")
+    hr_marketing_props=("${shared[@]:1}" --spring.profiles.active=handoff-hr-rehearsal "${origin[@]}" "--$q.customer-origin-enabled=true" "--$q.customer-domain-enabled=true"
+        "--$q.customer-origin.marketing-private-key-file=$w/hr-case-marketing.pem"
+        "--$q.case-visibility-enabled=true" "--$q.case-authority-enabled=true" "--$q.case-workflow-enabled=true"
+        "--$q.activate-four-domain-registry=true" "--$q.case-human-commands-enabled=true" "--$q.case-maintenance-enabled=true"
+        "--$q.marketing-private-use-enabled=true" "--$q.marketing-private-only-domain-enabled=true" "--$q.media-origin-enabled=true" "--$q.private-import-origin-enabled=true"
+        "--$q.listing-case-execution-enabled=true" "--$q.listing-physical-vacancy-enabled=true" "--$q.listing-scope-admission-enabled=true"
+        "--$q.agent-case-execution-enabled=true" "--$q.agent-physical-vacancy-enabled=true" "--$q.agent-scoped-admission-enabled=true"
+        "--$pfx.marketing.private-key-file=$w/hr-case-marketing.pem" "--$pfx.source-marketing.private-key-file=$w/source-marketing.pem")
+    if [[ "$hr_nonempty_probe" == 1 || "$hr_combined_probe" == 1 ]]; then hr_listing_props+=("--$q.listing-formal-appointment-case-enabled=true"); fi
+    if [[ "$hr_combined_probe" == 1 ]]; then hr_listing_props+=("--$q.listing-linked-returned-transfer-enabled=true"); fi
+    if [[ "${hr_multimember_probe:-0}" == 1 ]]; then hr_listing_props+=("--$q.listing-linked-pending-signing-enabled=true"); fi
+    if [[ "${hr_store_continuation_probe:-0}" == 1 ]]; then
+        hr_listing_props+=("--$q.store-continuation-enabled=true")
+        hr_marketing_props+=("--$q.store-continuation-enabled=true")
+        hr_agent_props+=("--$q.store-continuation-enabled=true")
+    fi
+    if [[ "${hr_completed_trade_probe:-0}" == 1 ]]; then
+        hr_listing_props+=("--$q.listing-completed-trade-enabled=true")
+        hr_marketing_props+=("--$q.marketing-completed-trade-case-enabled=true" "--$q.trade-draft-origin-enabled=true")
+    fi
+    if [[ "${hr_internal_case_mq_probe:-0}" == 1 ]]; then
+        hr_marketing_props+=(--marketing.hr-internal-case-mq.enabled=true)
+    fi
+    if [[ "${hr_store_original_review_probe:-0}" == 1 ]]; then
+        hr_marketing_props+=("--$q.workflow-review-origin-enabled=true" "--$q.linked-store-review-case-enabled=true")
+        hr_agent_props+=("--$q.linked-store-review-case-enabled=true")
+    fi
+    if [[ "$hr_linked_probe" == 1 ]]; then
+        hr_listing_props+=("--$q.linked-store-save-enabled=true")
+        hr_marketing_props+=("--$q.linked-store-save-enabled=true" "--$q.workflow-save-origin-enabled=true")
+        hr_agent_props+=("--$q.linked-store-save-enabled=true")
+    fi
+    if [[ "$hr_station_rights_probe" == 1 ]]; then
+        hr_listing_props+=("--$q.listing-linked-pending-signing-enabled=true")
+        hr_marketing_props+=("--$q.marketing-direct-source-enabled=true" "--$q.marketing-linked-direct-case-enabled=true")
+    fi
+    if [[ "${hr_shared_root_probe:-0}" == 1 ]]; then
+        hr_marketing_props+=("--$q.marketing-direct-source-enabled=true" "--$q.marketing-linked-direct-case-enabled=true"
+            "--marketing.publication.work-grant.enabled=true" "--marketing.image-evidence.key-id=hr-shared-root-media"
+            "--marketing.image-evidence.public-key=$(cat "$w/hr-shared-root-media.pub")")
+    fi
+    if [[ "${hr_dual_pending_probe:-0}" == 1 ]]; then
+        hr_auth_props+=("--$q.listing-scope-admission-enabled=true")
+        hr_listing_props+=("--$q.listing-collaboration-origin-enabled=true" "--$q.listing-linked-original-dual-pending-seller-enabled=true")
+    fi
+    hr_full_rpc HrHandoffEffectiveVisibilityRpc "$marketingrpc" handoff-hr-case-effective-visibility-isolated-v1 1.0
+    hr_customer_rpc=("$hr_rpc_arg"); hr_listing_rpc=("$hr_rpc_arg"); hr_agent_rpc=("$hr_rpc_arg")
+    hr_full_rpc HrHandoffAuthorityRpc "$authrpc" handoff-hr-case-authority-isolated-v1 1.0
+    hr_marketing_rpc=("$hr_rpc_arg")
+    hr_full_rpc HrHandoffCustomerOriginRpc "$customerrpc" handoff-hr-customer-origin-isolated-v1 1.0
+    hr_marketing_rpc+=("$hr_rpc_arg")
+    hr_full_rpc HrHandoffCustomerDomainRpc "$customerrpc" handoff-hr-customer-domain-isolated-v1 1.0
+    hr_marketing_rpc+=("$hr_rpc_arg")
+    hr_full_rpc HrHandoffListingVacantRpc "$listingrpc" isolated-hr-case-listing 1.0.0
+    hr_marketing_rpc+=("$hr_rpc_arg")
+    hr_full_rpc HrHandoffAgentExecutionRpc "$agentrpc" isolated-hr-case-agent 1.0.0
+    hr_marketing_rpc+=("$hr_rpc_arg")
+    hr_marketing_rpc+=("-Dcom.bkanent.common.rpc.ListingMasterRpcService=dubbo://[::1]:$listingrpc/com.bkanent.common.rpc.ListingMasterRpcService?serialization=fastjson2ctor"
+        "-Dcom.bkanent.common.rpc.AuthPermissionRpcService=dubbo://[::1]:$authrpc/com.bkanent.common.rpc.AuthPermissionRpcService?serialization=fastjson2ctor")
+}
+hr_full_rpc(){
+    local iface="com.bkanent.common.authz.$1"
+    hr_rpc_arg="-D$iface=dubbo://[::1]:$2/$iface?group=$3&version=$4&serialization=fastjson2ctor"
+}
+hr_full_jvm(){
+    local c="$w/hr-full-java"
+    "${java_local[@]}" -cp "$c/classes:$c/auth/BOOT-INF/classes:$c/marketing/BOOT-INF/classes:$c/auth/BOOT-INF/lib/*:$c/marketing/BOOT-INF/lib/*" com.bkanent.auth.authorization.PackagedHrFullFixture "$1" "$w"
+}
+hr_full_prepare_native(){
+    local c="$w/hr-full-java"
+    [[ "$mode" == --source-only && "$(sale_mysql_root -e 'SELECT @@bind_address')" == 127.0.0.1 && "$(sale_mysql_root -e 'SELECT @@version')" == 8.4.11 ]]
+    printf 'DISPOSABLE_FORMAL_HR_V1\n' > "$w/hr-full-isolated"
+    if [[ "${hr_completed_trade_probe:-0}" == 1 ]]; then printf '%s\n' 'ISOLATED_COMPLETED_TRADE_SOURCE_AND_CONTINUATION' > "$w/hr-completed-trade-continuation"; fi
+    if [[ "${hr_internal_case_mq_probe:-0}" == 1 ]]; then printf '%s\n' 'ISOLATED_ORIGINAL_DEPARTMENT_CASE_MQ' > "$w/hr-internal-case-mq"; fi
+    if [[ "${hr_internal_case_group_mq_probe:-0}" == 1 ]]; then printf '%s\n' 'ISOLATED_ORIGINAL_DEPARTMENT_GROUP_MQ' > "$w/hr-internal-case-group-mq"; fi
+    printf '%s\n' "$mysql_port" > "$w/hr-full-db-port"
+    printf '%s\n' "$gwport" > "$w/hr-full-gateway-port"
+    # 四库表必须由受管迁移创建；业务触发器和故障注入仍仅安装在本次独立回环库。
+    local db
+    for db in customer listing agent marketing; do
+        [[ "$(sale_mysql_root "bk_$db" < "$root/docker/mysql/checks/$db-hr-case-storage.sql")" == 1 ]]
+    done
+    [[ "$(sale_mysql_root bk_customer -e "SELECT COUNT(*) FROM information_schema.triggers WHERE trigger_schema='bk_customer' AND LEFT(trigger_name,9)='chr_life_'")" == 0 ]]
+    [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_private_scope_fence")" == 0 ]]
+    sed -n '/^CREATE TRIGGER /,$p' "$p/fixtures/customer-hr-lifecycle-coverage.sql" | sale_mysql_root bk_customer
+    echo HR_FORMAL_MANAGED_PASSIVE_STORAGE_WITH_NO_PRESET_RUNTIME_WRITES_OK
+    if [[ "$hr_linked_probe" == 1 ]]; then
+        printf 'DISPOSABLE_LINKED_STORE_SAVE_V1\n' > "$w/hr-full-linked"
+        if [[ "${hr_store_original_review_probe:-0}" == 1 ]]; then
+            printf '%s\n' 'ISOLATED_ORIGINAL_STORE_REVIEW_PENDING_AND_APPROVED' > "$w/hr-original-store-review"
+        fi
+        if [[ "$hr_combined_probe" == 1 ]]; then printf 'DISPOSABLE_HR_COMBINED_V1\n' > "$w/hr-full-combined"; fi
+        sale_mysql_root bk_listing <<'SQL'
+CREATE TRIGGER hr_test_linked_prepare_rollback BEFORE INSERT ON listing_hr_domain_prepare FOR EACH ROW
+ SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO=33927,MESSAGE_TEXT='isolated linked store draft prepare rollback';
+SQL
+    fi
+    # 仅建立合成角色与目录；必须通过实际 Auth 维护服务两人复核产生唯一专项授权。
+    sale_mysql_root bk_auth <<'SQL'
+DELETE FROM auth_org_membership WHERE user_id IN(103,105);
+UPDATE auth_org_membership SET org_id=81 WHERE user_id=101 AND org_id=50 AND is_primary=1;
+INSERT INTO auth_org_unit(id,org_code,org_name,org_type,parent_id,store_business_id) VALUES
+  (881,'HR_OLD_QA','合成原店','STORE',50,1881),(882,'HR_OTHER_QA','合成别店','STORE',50,1882);
+INSERT INTO auth_org_unit(id,org_code,org_name,org_type,parent_id) VALUES(891,'HR_REVIEW_QA','合成独立审部门','DEPARTMENT',50);
+INSERT INTO auth_role(id,role_code,role_name) VALUES (212,'HR_SCOPE_REVIEW_QA','合成专项授权审核'),(213,'HR_FINALIZE_QA','合成交接独立审核');
+INSERT INTO user_account(id,username,password_hash,display_name,role_code,tenant_code,business_admin)
+ SELECT 212,'pilot-hr-scope-review',password_hash,'合成授权审核','HR_SCOPE_REVIEW_QA',tenant_code,0 FROM user_account WHERE id=103
+ UNION ALL SELECT 213,'pilot-hr-custodian',password_hash,'合成业务审核','HR_FINALIZE_QA',tenant_code,0 FROM user_account WHERE id=103
+ UNION ALL SELECT 214,'pilot-hr-outsider',password_hash,'合成别店经纪','BROKER',tenant_code,0 FROM user_account WHERE id=103;
+INSERT INTO auth_user_authorization_state(user_id,status) VALUES (212,'ACTIVE'),(213,'ACTIVE'),(214,'ACTIVE');
+INSERT INTO auth_user_role(user_id,role_id) VALUES (212,212),(213,213),(214,13);
+INSERT INTO auth_org_membership(user_id,org_id,is_primary) VALUES (212,891,1),(213,891,1);
+INSERT INTO auth_user_business_identity VALUES(214,'BROKER',414);
+INSERT INTO auth_permission(permission_code,domain,operation) VALUES
+ ('auth.handoff.finalize.scope.configure','auth','handoff.finalize.scope.configure'),
+ ('auth.handoff.finalize.scope.review','auth','handoff.finalize.scope.review'),
+ ('marketing.handoff.finalize','marketing','handoff.finalize')
+ ON DUPLICATE KEY UPDATE permission_code=VALUES(permission_code);
+INSERT INTO auth_role_permission(role_id,permission_code) VALUES
+ (11,'auth.handoff.finalize.scope.configure'),(212,'auth.handoff.finalize.scope.review'),(213,'marketing.handoff.finalize')
+ ON DUPLICATE KEY UPDATE permission_code=VALUES(permission_code);
+INSERT INTO auth_role_permission(role_id,permission_code)
+ SELECT 13,permission_code FROM auth_permission WHERE permission_code='customer.delete.own'
+ ON DUPLICATE KEY UPDATE permission_code=VALUES(permission_code);
+SQL
+    if [[ "${hr_internal_case_mq_probe:-0}" == 1 ]]; then
+        sale_mysql_root bk_auth <<'SQL'
+INSERT INTO auth_org_unit(id,org_code,org_name,org_type,parent_id) VALUES (892,'HR_MQ_QA','合成原MQ办理部门','DEPARTMENT',50);
+INSERT INTO auth_role(id,role_code,role_name) VALUES (227,'HR_MQ_REVIEW_QA','合成图文审核'),(228,'HR_MQ_OPERATOR_QA','合成原MQ办理');
+INSERT INTO user_account(id,username,password_hash,display_name,role_code,tenant_code,business_admin)
+ SELECT 227,'pilot-case-mq-review',password_hash,'合成独立图文审核','HR_MQ_REVIEW_QA',tenant_code,0 FROM user_account WHERE id=103
+ UNION ALL SELECT 228,'pilot-case-mq-operator',password_hash,'合成原部门办理','HR_MQ_OPERATOR_QA',tenant_code,0 FROM user_account WHERE id=103;
+INSERT INTO auth_user_authorization_state(user_id,status) VALUES (227,'ACTIVE'),(228,'ACTIVE');
+INSERT INTO auth_user_role(user_id,role_id) VALUES (227,227),(228,228);
+INSERT INTO auth_org_membership(user_id,org_id,is_primary) VALUES (227,892,1),(228,892,1);
+INSERT INTO auth_role_permission(role_id,permission_code)
+ SELECT CASE permission_code WHEN 'marketing.campaign.publish' THEN 228 ELSE 227 END,permission_code
+ FROM auth_permission WHERE active=1 AND permission_code IN ('marketing.campaign.publish','marketing.campaign.rights.review');
+SQL
+        [[ "$(sale_mysql_root bk_auth -e 'SELECT COUNT(*) FROM auth_role_permission WHERE role_id IN (227,228)')" == 2 ]]
+        sale_mysql_root bk_marketing <<'SQL'
+DELIMITER //
+CREATE TRIGGER hr_test_original_case_ack_lost BEFORE UPDATE ON marketing_publication_delivery_attempt FOR EACH ROW
+BEGIN
+    IF NEW.status='ENQUEUED' AND OLD.status='CLAIMED' AND LEFT(OLD.task_id,23)='trade-case-internal-mq:' AND
+      EXISTS(SELECT 1 FROM marketing_hr_internal_case_mq_attempt q
+       JOIN marketing_hr_internal_case_mq_approval a ON a.decision_id=q.decision_id
+       JOIN marketing_hr_internal_case_mq_right r ON a.body_right_id=r.right_id
+       WHERE q.attempt_id=OLD.attempt_id AND r.evidence_ref='hr-mq-lost-original-body') THEN
+        SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO=33933,MESSAGE_TEXT='isolated colocated original ACK not persisted';
+    END IF;
+END//
+DELIMITER ;
+SQL
+    fi
+    if [[ "$hr_linked_probe" == 1 ]]; then
+        # 仅合成经纪使用目录既有的本人预约权限；不授跨人权限，不改变生产角色。
+        sale_mysql_root bk_auth <<'SQL'
+INSERT INTO auth_role_permission(role_id,permission_code)
+ SELECT 13,permission_code FROM auth_permission WHERE active=1 AND permission_code IN
+ ('listing.viewing.appointment.read.own','listing.viewing.appointment.cancel.own')
+ ON DUPLICATE KEY UPDATE permission_code=VALUES(permission_code);
+SQL
+    fi
+    if [[ "$hr_nonempty_probe" == 1 ]]; then
+        printf 'DISPOSABLE_FORMAL_APPOINTMENT_CASE_V1\n' > "$w/hr-full-nonempty"
+        sale_mysql_root bk_auth <<'SQL'
+-- 仅本轮普通合成经纪角色使用已经存在的本人动作，不授 listing.read.all。
+INSERT INTO auth_role_permission(role_id,permission_code)
+ SELECT 13,permission_code FROM auth_permission WHERE active=1 AND permission_code IN
+ ('customer.inquiry.read.own','customer.inquiry.write.own','customer.viewing.appointment.source.own',
+  'listing.viewing.appointment.write.own','listing.viewing.appointment.read.own','listing.viewing.appointment.cancel.own')
+ ON DUPLICATE KEY UPDATE permission_code=VALUES(permission_code);
+SQL
+        # 合成探针让真正的预约投影 INSERT 之后、整域准备回执 INSERT 之前失败。
+        sale_mysql_root bk_listing <<'SQL'
+CREATE TRIGGER hr_test_formal_prepare_rollback BEFORE INSERT ON listing_hr_domain_prepare FOR EACH ROW
+ SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO=33927,MESSAGE_TEXT='isolated formal handoff prepare rollback';
+SQL
+    fi
+    if [[ "$hr_combined_probe" == 1 ]]; then
+        sale_mysql_root bk_auth <<'SQL'
+-- 一次性夹具只复用目录已有的本人原动作，独立审核继续使用各自原专项。
+INSERT INTO auth_role_permission(role_id,permission_code)
+ SELECT 13,permission_code FROM auth_permission WHERE active=1 AND permission_code IN
+ ('customer.inquiry.read.own','customer.inquiry.write.own','customer.viewing.appointment.source.own',
+  'listing.viewing.appointment.write.own','listing.signing.write.own','listing.signing.precheck.own',
+  'customer.signing.identity.own','customer.identity.attest.own','customer.identity.read.own',
+  'listing.transfer.evidence.write.own')
+ ON DUPLICATE KEY UPDATE permission_code=VALUES(permission_code);
+SQL
+    fi
+    if [[ "$hr_station_rights_probe" == 1 ]]; then
+        printf 'DISPOSABLE_HR_STATION_RIGHTS_V1\n' > "$w/hr-full-station-rights"
+        if [[ "${hr_dual_pending_probe:-0}" == 1 ]]; then
+            printf 'DISPOSABLE_ORIGINAL_DUAL_PENDING_V1\n' > "$w/hr-original-dual-pending"
+        fi
+        if [[ "${hr_station_precommit_probe:-0}" == 1 ]]; then
+            printf 'DISPOSABLE_HR_STATION_PRECOMMIT_V1\n' > "$w/hr-station-precommit-negative"
+        fi
+        sale_mysql_root bk_auth <<'SQL'
+INSERT INTO user_account(id,username,password_hash,display_name,role_code,tenant_code,business_admin)
+ SELECT 215,'pilot-hr-upstream',password_hash,'合成原上游作者','BROKER',tenant_code,0 FROM user_account WHERE id=103
+ UNION ALL SELECT 216,'pilot-hr-grantee',password_hash,'合成确切受授人','BROKER',tenant_code,0 FROM user_account WHERE id=103;
+INSERT INTO auth_user_authorization_state(user_id,status) VALUES(215,'ACTIVE'),(216,'ACTIVE');
+INSERT INTO auth_user_role(user_id,role_id) VALUES (215,13),(216,13);
+INSERT INTO auth_user_business_identity VALUES(215,'BROKER',415),(216,'BROKER',416);
+SQL
+        # 唯一测试底图属于另一原作者，不以 SQL 补原经办人的素材或许可；随后实际站内发布、申请、批准和衍生均走签名业务路由。
+        local picture_root="c8cf9f8d-0d81-449c-ad4d-c3e65faa17c0" picture_hash
+        picture_hash="$(printf '同案隔离衍生底图' | sha256sum | cut -d' ' -f1)"
+        printf '%s %s\n' "$picture_root" "$picture_hash" > "$w/hr-station-root"
+        sale_mysql_root bk_marketing <<SQL
+INSERT INTO marketing_draft_image_batch(batch_id,owner_user_id) VALUES ('1bff7980-01af-4890-b5c9-a3889508d89a',215);
+INSERT INTO marketing_draft_image_success(batch_id,item_id,image_uuid,image_revision,image_hash)
+ VALUES ('1bff7980-01af-4890-b5c9-a3889508d89a','27ca6b97-9ec7-4308-b5c9-83d27312064d','$picture_root',1,'$picture_hash');
+SQL
+        sale_mysql_root bk_marketing <<'SQL'
+CREATE TRIGGER hr_test_committed_direct_once BEFORE UPDATE ON marketing_hr_direct_source_responsibility FOR EACH ROW
+ SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO=33928,MESSAGE_TEXT='isolated committed marketing member once';
+SQL
+    fi
+    if [[ "${hr_shared_root_probe:-0}" == 1 ]]; then
+        printf '%s\n' 'ISOLATED_SIGNED_HR_SHARED_ROOT' > "$w/hr-shared-root"
+        if [[ "${hr_multimember_probe:-0}" == 1 ]]; then printf '%s\n' 'ISOLATED_CASE_MULTIPLE_REAL_ASSETS' > "$w/hr-multimember"; fi
+        if [[ "${hr_multi_listings_probe:-0}" == 1 ]]; then printf '%s\n' 'ISOLATED_DISTINCT_ORIGINAL_ACTIVE_LISTINGS' > "$w/hr-multi-listings"; fi
+        if [[ "${hr_store_continuation_probe:-0}" == 1 ]]; then
+            printf '%s\n' 'ISOLATED_EXACT_STATION_CONTINUATION' > "$w/hr-store-continuation"
+            # 只在本一次性原生夹具给已存在本人审核权限；不添目录权限或正式角色。
+            sale_mysql_root bk_auth -e "INSERT INTO auth_role_permission(role_id,permission_code) SELECT 13,permission_code FROM auth_permission WHERE permission_code='marketing.draft.review.own' AND active=1 ON DUPLICATE KEY UPDATE permission_code=VALUES(permission_code)"
+            [[ "$(sale_mysql_root bk_auth -e "SELECT COUNT(*) FROM auth_user_role ur JOIN auth_role_permission rp ON rp.role_id=ur.role_id WHERE ur.user_id=105 AND rp.permission_code='marketing.draft.review.own'")" == 1 ]]
+        fi
+        printf '%s\n' "$(command -v "$java_bin")" > "$w/hr-root-java"
+        sale_mysql_root bk_auth <<'SQL'
+INSERT INTO user_account(id,username,password_hash,display_name,role_code,tenant_code,business_admin)
+ SELECT 216,'pilot-hr-grantee',password_hash,'合成确切受授人','BROKER',tenant_code,0 FROM user_account WHERE id=103;
+INSERT INTO auth_user_authorization_state(user_id,status) VALUES(216,'ACTIVE');
+INSERT INTO auth_user_role(user_id,role_id) VALUES (216,13);
+INSERT INTO auth_user_business_identity VALUES(216,'BROKER',416);
+SQL
+    fi
+    mkdir -p "$c/auth" "$c/marketing" "$c/classes"
+    (cd "$c/auth"; "$jar_bin" xf "$authjar" BOOT-INF/classes BOOT-INF/lib)
+    (cd "$c/marketing"; "$jar_bin" xf "$root/marketing-content-service/target/marketing-content-service-1.0.0-SNAPSHOT.jar" BOOT-INF/classes BOOT-INF/lib)
+    "${JAVA_HOME:+$JAVA_HOME/bin/}javac" -cp "$c/auth/BOOT-INF/classes:$c/marketing/BOOT-INF/classes:$c/auth/BOOT-INF/lib/*:$c/marketing/BOOT-INF/lib/*" -d "$c/classes" "$p/fixtures/PackagedHrFullFixture.java"
+    printf '%s\n' "$mysql_root_pw" > "$w/hr-full-mysql-setup-secret"
+    printf '%s\n' "$auth_app_pw" > "$w/hr-full-auth-db-secret"
+    hr_full_jvm marketing-ddl
+    sale_mysql_root -e "GRANT EXECUTE ON PROCEDURE bk_marketing.marketing_hr_private_scope_guard_read TO 'bk_sale_app'@'127.0.0.1'"
+    hr_full_jvm scope
+    rm -- "$w/hr-full-mysql-setup-secret" "$w/hr-full-auth-db-secret"
+}
+hr_full_immutable_source(){
+    if [[ "$hr_nonempty_probe" == 1 ]]; then
+        sale_mysql_root bk_customer -e 'SELECT profile_id,company_id,store_org_id,initial_owner_user_id,initial_broker_id,ingress_binding_sha256 FROM customer_profile_original_store ORDER BY profile_id'
+        sale_mysql_root bk_customer -e 'SELECT inquiry_id,company_id,current_store_org_id,actor_user_id,broker_id,receipt_digest FROM customer_inquiry_day_store_origin ORDER BY inquiry_id'
+        sale_mysql_root bk_listing -e 'SELECT appointment_id,listing_id,listing_version,actor_user_id,broker_id,inquiry_id,planned_ms,created_ms FROM listing_viewing_appointment ORDER BY appointment_id'
+        sale_mysql_root bk_listing -e 'SELECT id,owner_user_id,broker_id,version,status FROM listing_info ORDER BY id'
+    else
+        sale_mysql_root bk_customer -e 'SELECT id,owner_user_id,broker_id,deleted FROM customer_profile ORDER BY id'
+    fi
+    sale_mysql_root bk_marketing -e 'SELECT image_uuid,owner_user_id,content_hash FROM marketing_private_image_import ORDER BY image_uuid'
+}
+verify_packaged_formal_hr(){
+    python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" seed
+    if [[ "$hr_nonempty_probe" == 1 ]]; then
+        # 候选资产只从真实入口产生；旧见证表空也不写入兼容记录。
+        [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_viewing_appointment_day_store_origin')" == 1 ]]
+        [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_registration_day_store_origin')" == 1 ]]
+        [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_registration_store_origin')" == 0 ]]
+        echo "HR_FORMAL_NATIVE_APPOINTMENT_AND_CURRENT_LISTING_PROVENANCE_PRESENT_WITHOUT_LEGACY_ROW_OK"
+    fi
+    hr_full_immutable_source > "$w/hr-full-source.before"
+    hr_full_jvm trigger
+    local case_ref version snapshot
+    if [[ "$hr_nonempty_probe" == 1 ]]; then
+        python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" prepare-negative
+        case_ref="$(cat "$w/hr-full-one-case-ref")"
+        [[ "$case_ref" =~ ^[0-9a-f-]{36}$ ]]
+        grep -Fq '隔离 Listing 同案事务未落账 sqlState=45000 errno=33927' "$logs/listing.log"
+        [[ "$(sale_mysql_root bk_marketing -e "SELECT phase FROM marketing_hr_case_version WHERE case_ref='$case_ref'")" == APPROVED ]]
+        [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_case_domain_receipt WHERE case_ref='$case_ref' AND effect_name='EFFECTIVE'")" == 0 ]]
+        [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_case_domain_receipt WHERE case_ref='$case_ref' AND domain_name='CUSTOMER' AND effect_name='PREPARED_NO_EFFECT'")" == 1 ]]
+        [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_hr_appointment_handler WHERE case_ref='$case_ref'")" == 0 ]]
+        [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_hr_domain_prepare WHERE case_ref='$case_ref'")" == 0 ]]
+        [[ "$(sale_mysql_root bk_customer -e "SELECT COUNT(*) FROM customer_profile p JOIN customer_profile_original_store o ON p.id=o.profile_id WHERE p.deleted=0 AND p.owner_user_id=103 AND p.broker_id=401 AND o.initial_owner_user_id=103")" == 1 ]]
+        [[ "$(sale_mysql_root bk_customer -e "SELECT COUNT(*) FROM customer_listing_inquiry WHERE deleted=0 AND owner_user_id=103 AND broker_id=401")" == 1 ]]
+        diff -q "$w/hr-full-source.before" <(hr_full_immutable_source)
+        echo "HR_FORMAL_NATIVE_ACTIVE_LISTING_PREPARE_FAULT_ROLLBACK_ZERO_DOMAIN_EFFECT_OK"
+        local approval_sql initial_approval_sha
+        approval_sql="SELECT SHA2(auth_wire,256) FROM marketing_hr_case_user_action WHERE case_ref='$case_ref' AND action_name='INDEPENDENT_REVIEW'"
+        initial_approval_sha="$(sale_mysql_root bk_marketing -e "$approval_sql")"
+        [[ "$initial_approval_sha" =~ ^[0-9a-f]{64}$ ]]
+        sale_mysql_root bk_listing -e "DROP TRIGGER hr_test_formal_prepare_rollback"
+        python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" resume
+        [[ "$(sale_mysql_root bk_marketing -e "$approval_sql")" == "$initial_approval_sha" ]]
+    else
+        python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" warm
+    fi
+    case_ref="$(cat "$w/hr-full-one-case-ref")"
+    [[ "$case_ref" =~ ^[0-9a-f-]{36}$ ]]
+    version="$(python3 -c 'import json,sys; v=json.load(open(sys.argv[1]))["version"]; assert type(v) is int and v>0; print(v)' "$w/hr-full-data")"
+    [[ "$version" =~ ^[1-9][0-9]{0,17}$ ]]
+    snapshot="SELECT case_ref,version_no,domain_name,effect_name,receipt_id FROM marketing_hr_case_domain_receipt WHERE case_ref='$case_ref' AND version_no=$version ORDER BY domain_name,effect_name"
+    [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(DISTINCT domain_name) FROM marketing_hr_case_domain_receipt WHERE case_ref='$case_ref' AND version_no=$version AND effect_name='EFFECTIVE'")" == 4 ]]
+    [[ "$(sale_mysql_root bk_marketing -e "SELECT phase FROM marketing_hr_case_version WHERE case_ref='$case_ref' AND version_no=$version")" == COMPLETE ]]
+    diff -q "$w/hr-full-source.before" <(hr_full_immutable_source)
+    if [[ "$hr_nonempty_probe" == 1 ]]; then
+        [[ "$(sale_mysql_root bk_customer -e "SELECT COUNT(*) FROM customer_profile p JOIN customer_profile_original_store o ON p.id=o.profile_id WHERE p.deleted=0 AND p.owner_user_id=105 AND p.broker_id=403 AND o.initial_owner_user_id=103 AND o.store_org_id=881")" == 1 ]]
+        [[ "$(sale_mysql_root bk_customer -e "SELECT COUNT(*) FROM customer_listing_inquiry i JOIN customer_inquiry_day_store_origin o ON i.id=o.inquiry_id WHERE i.deleted=0 AND i.owner_user_id=105 AND i.broker_id=403 AND o.actor_user_id=103 AND o.current_store_org_id=881")" == 1 ]]
+        [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_hr_appointment_handler WHERE case_ref='$case_ref' AND version_no=$version AND original_actor=103 AND next_actor=105 AND next_broker=403 AND original_store=881 AND effect_id IS NOT NULL")" == 1 ]]
+    fi
+    [[ "$(sale_mysql_root bk_auth -e "SELECT COUNT(*) FROM auth_handoff_finalize_scope_grant WHERE reviewer_user_id=213 AND store_org_id=881")" == 1 ]]
+    sale_mysql_root bk_marketing -e "$snapshot" > "$w/hr-full-receipts.before"
+    stop_packaged_apps
+    kill "$redis_pid"
+    wait "$redis_pid" || true
+    redis_pid=
+    [[ ! -e "$w/dump.rdb" && ! -e "$w/appendonlydir" ]]
+    restart_sale_mysql
+    start_sale_redis cold
+    app_stage=-hr-formal-cold
+    local a
+    for a in auth customer listing marketing memory agent gateway; do launch_packaged_app "$a"; wait_frontend_mq_app_rpc "$a"; done
+    python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" cold
+    diff -q "$w/hr-full-receipts.before" <(sale_mysql_root bk_marketing -e "$snapshot")
+    diff -q "$w/hr-full-source.before" <(hr_full_immutable_source)
+    [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_publication_delivery_attempt')" == 0 ]]
+    [[ "$(sale_mysql_root bk_agent -e 'SELECT COUNT(*) FROM agent_supervised_publication_command')" == 0 ]]
+    if [[ "$hr_nonempty_probe" == 1 ]]; then
+        echo "HR_FORMAL_NATIVE_ACTIVE_ASSETS_CROSS_DOMAIN_COLD_RECEIPT_PARITY_OK"
+    else
+        echo "HR_FORMAL_NATIVE_ONE_PRIVATE_CROSS_DOMAIN_COLD_RECEIPT_PARITY_OK"
+    fi
+}
+hr_linked_immutable_source(){
+    sale_mysql_root -e "SELECT id,owner_user_id,broker_id,version,status FROM bk_listing.listing_info ORDER BY id"
+    sale_mysql_root -e "SELECT d.content_id,d.owner_user_id,d.current_revision,v.content_hash,o.initial_request_digest,o.continuation_digest
+        FROM bk_marketing.marketing_workflow_draft d JOIN bk_marketing.marketing_workflow_draft_revision v ON v.content_id=d.content_id
+        JOIN bk_marketing.marketing_hr_workflow_save_origin o ON o.content_id=d.content_id AND o.revision_no=v.revision_no ORDER BY d.content_id,v.revision_no"
+    sale_mysql_root -e "SELECT run_id,actor_id,active_request_id,HEX(SHA2(state_json,256)) FROM bk_agent.agent_supervised_draft_workflow ORDER BY run_id"
+    if [[ "${hr_store_original_review_probe:-0}" == 1 ]]; then
+        sale_mysql_root -e "SELECT review_task_id,step_kind,content_id,revision_no,content_hash,original_actor,company_id,original_store,original_broker,
+            request_digest,receipt_digest,authority_digest,approval_id,decision_approval_id,original_deadline,recorded_at
+            FROM bk_marketing.marketing_hr_workflow_review_origin WHERE original_actor=103 ORDER BY review_task_id,step_kind"
+        sale_mysql_root -e "SELECT approval_id,content_id,revision_no,owner_user_id,SHA2(confirmed_listing_snapshot_json,256),approved_at
+            FROM bk_marketing.marketing_workflow_draft_approval WHERE owner_user_id=103 ORDER BY approval_id"
+    fi
+    if [[ "${hr_completed_trade_probe:-0}" == 1 ]]; then
+        sale_mysql_root -e "SELECT completion_id,listing_id,signing_id,submission_id,actor_user_id,transferred_ms,confirmed_ms,HEX(request_hash)
+             FROM bk_listing.listing_transfer_completion ORDER BY completion_id"
+        sale_mysql_root -e "SELECT d.draft_id,d.current_revision,r.revision,HEX(r.content_digest),r.basis_ref FROM bk_marketing.marketing_trade_draft d
+             JOIN bk_marketing.marketing_trade_draft_revision r ON r.draft_id=d.draft_id AND r.revision=d.current_revision
+             WHERE d.actor_user_id=103 ORDER BY d.draft_id"
+    fi
+    if [[ "$hr_combined_probe" == 1 ]]; then
+        sale_mysql_root -e "SELECT image_uuid,owner_user_id,content_hash FROM bk_marketing.marketing_private_image_import ORDER BY image_uuid"
+        sale_mysql_root -e "SELECT listing_id,signing_id,submission_id,evidence_revision,actor_user_id,broker_id,HEX(content_digest) FROM bk_listing.listing_transfer_submission WHERE evidence_revision=1 ORDER BY signing_id,submission_id"
+        sale_mysql_root -e "SELECT return_id,signing_id,submission_id,actor_user_id,HEX(request_hash) FROM bk_listing.listing_transfer_return WHERE evidence_revision=1 ORDER BY signing_id,submission_id"
+        sale_mysql_root -e "SELECT appointment_id,listing_id,actor_user_id,broker_id,planned_ms FROM bk_listing.listing_viewing_appointment"
+        sale_mysql_root -e "SELECT profile_id,initial_owner_user_id,initial_broker_id,store_org_id,ingress_binding_sha256 FROM bk_customer.customer_profile_original_store ORDER BY profile_id"
+        sale_mysql_root -e "SELECT inquiry_id,actor_user_id,broker_id,current_store_org_id,receipt_digest FROM bk_customer.customer_inquiry_day_store_origin"
+        if [[ "${hr_shared_root_probe:-0}" == 1 ]]; then
+            sale_mysql_root -e "SELECT p.image_uuid,p.image_revision,p.image_hash,p.owner_user_id,o.source_digest FROM bk_marketing.marketing_draft_image_publication p JOIN bk_marketing.marketing_hr_image_origin o ON o.image_uuid=p.image_uuid WHERE o.author_user=103 ORDER BY p.image_uuid"
+            sale_mysql_root -e "SELECT image_uuid,image_revision,image_hash,owner_user_id,published_at FROM bk_marketing.marketing_draft_image_publication_history WHERE owner_user_id=103 ORDER BY image_uuid,image_revision"
+            sale_mysql_root -e "SELECT d.decision_id,d.decided_by,d.outcome,a.source_uuid,a.source_revision,a.source_hash FROM bk_marketing.marketing_derivative_decision d JOIN bk_marketing.marketing_derivative_application a ON a.application_id=d.application_id WHERE d.decided_by=103"
+            sale_mysql_root -e "SELECT grant_id,work_uuid,approver_user_id,grantee_user_id,channel,expires_at_ms FROM bk_marketing.marketing_publication_work_grant WHERE approver_user_id=103"
+        fi
+        if [[ "$hr_station_rights_probe" == 1 ]]; then
+            sale_mysql_root -e "SELECT signing_id,draft_id,hold_id,actor_user_id,broker_id,current_store_org_id,receipt_digest FROM bk_listing.listing_signing_single_submission_day_store_origin ORDER BY signing_id"
+            if [[ "${hr_dual_pending_probe:-0}" == 1 ]]; then
+                sale_mysql_root -e "SELECT c.collaboration_id,c.seller_user_id,c.seller_broker_id,c.buyer_user_id,c.buyer_broker_id,c.company_id,c.created_ms,c.expires_ms,o.signing_id,o.hold_id,o.declaration_digest,o.party_proof_digest,o.receipt_digest FROM bk_listing.listing_signing_collaboration c JOIN bk_listing.listing_signing_collab_registration_day_store_origin o ON o.collaboration_id=c.collaboration_id"
+                sale_mysql_root -e "SELECT collaboration_id,collaboration_version,side_name,actor_user_id,broker_id,original_store,confirmed_ms,party_digest,authority_digest FROM bk_listing.listing_hr_collaboration_side ORDER BY collaboration_id,side_name"
+            fi
+            sale_mysql_root -e "SELECT image_uuid,creator_id,source_uuid,source_revision,source_hash,direct_grant_id,content_hash FROM bk_marketing.marketing_root_derivative_draft WHERE creator_id=103"
+            sale_mysql_root -e "SELECT a.application_id,k.decided_by,k.requested_use FROM bk_marketing.marketing_derivative_application a JOIN (SELECT d.application_id,d.decided_by,a.requested_use FROM bk_marketing.marketing_derivative_decision d JOIN bk_marketing.marketing_derivative_application a ON a.application_id=d.application_id) k ON k.application_id=a.application_id WHERE a.requester_id IN (103,216) ORDER BY a.application_id"
+        fi
+    fi
+}
+hr_verify_exact_linked_listings(){
+    local ref="$1" version="$2" expected actual
+    expected="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); a,b=d["listing"],d["second_listing"]; assert type(a) is type(b) is int and a>0 and b>0 and a!=b; print(f"{a}:{b}")' "$w/hr-full-data")"
+    # 原始双端实际事务、确切本域成员回执及中央同版逐项相交；只返回两个合成挂牌编号，不读取私会话。
+    actual="$(sale_mysql_root -e "
+        SELECT GROUP_CONCAT(h.listing_id ORDER BY o.run_id SEPARATOR ':')
+        FROM bk_listing.listing_hr_registered_property_handler h
+        JOIN bk_listing.listing_hr_domain_effect x ON CAST(x.case_ref AS BINARY)=CAST(h.case_ref AS BINARY) AND x.version_no=h.version_no AND CAST(x.target_digest AS BINARY)=CAST(h.target_digest AS BINARY)
+        JOIN bk_listing.listing_hr_domain_effect_item li ON CAST(li.domain_effect AS BINARY)=CAST(x.domain_effect AS BINARY)
+             AND CAST(li.member_key AS BINARY)=CAST(CONCAT('REGISTERED_PROPERTY:',h.listing_id,':',h.property_ref,':',h.effect_id) AS BINARY)
+        JOIN bk_marketing.marketing_hr_case_domain_receipt l ON CAST(l.case_ref AS BINARY)=CAST(h.case_ref AS BINARY) AND l.version_no=h.version_no
+             AND l.domain_name='LISTING' AND l.effect_name='EFFECTIVE' AND CAST(l.receipt_id AS BINARY)=CAST(x.domain_effect AS BINARY)
+        JOIN bk_marketing.marketing_hr_workflow_save_origin o ON o.listing_id=h.listing_id AND o.author_user_id=h.original_actor AND o.store_org_id=h.original_store
+        JOIN bk_marketing.marketing_hr_workflow_save_handler m ON CAST(m.content_id AS BINARY)=CAST(o.content_id AS BINARY) AND m.revision_no=o.revision_no
+             AND CAST(m.case_ref AS BINARY)=CAST(h.case_ref AS BINARY) AND m.case_version=h.version_no AND m.effective_receipt IS NOT NULL AND m.receiver_user_id=h.next_actor
+        JOIN bk_agent.agent_hr_draft_original_scope a ON CAST(a.run_id AS BINARY)=CAST(o.run_id AS BINARY) AND CAST(a.request_id AS BINARY)=CAST(o.request_id AS BINARY) AND a.listing_id=h.listing_id
+             AND a.company_id=o.company_id AND a.original_store=h.original_store AND CAST(a.actor_id AS BINARY)=CAST(CAST(h.original_actor AS CHAR CHARACTER SET ascii) AS BINARY)
+        JOIN bk_agent.agent_hr_business_domain_items ai ON CAST(ai.original_run AS BINARY)=CAST(a.run_id AS BINARY) AND CAST(ai.original_request AS BINARY)=CAST(a.request_id AS BINARY)
+             AND CAST(ai.case_ref AS BINARY)=CAST(h.case_ref AS BINARY) AND ai.version_no=h.version_no AND ai.family='AGENT_RECOVERY_AND_OTHER_WORK'
+        WHERE h.case_ref='$ref' AND h.version_no=$version AND h.original_actor=103 AND h.original_store=881 AND h.next_actor=105
+          AND h.effect_id IS NOT NULL AND o.run_id IN ('hr-linked-store-draft','hr-linked-store-draft-second')
+        HAVING COUNT(*)=2 AND COUNT(DISTINCT h.listing_id)=2 AND COUNT(DISTINCT o.run_id)=2")"
+    [[ "$actual" == "$expected" ]]
+}
+hr_assert_internal_mq(){
+    if [[ "${hr_internal_case_mq_probe:-0}" == 0 ]]; then
+        [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_publication_delivery_attempt')" == 0 ]]
+        return
+    fi
+    [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_publication_delivery_attempt')" == 2 ]]
+    [[ "$(sale_mysql_root bk_marketing -e "SELECT GROUP_CONCAT(a.status ORDER BY a.status SEPARATOR ',') FROM marketing_hr_internal_case_mq_attempt q
+         JOIN marketing_hr_internal_case_mq_approval d ON q.decision_id=d.decision_id
+         JOIN marketing_hr_internal_case_mq_consent c ON c.packet_id=d.packet_id
+         JOIN marketing_publication_delivery_attempt a ON a.attempt_id=q.attempt_id AND a.receipt_id=q.receipt_id
+         WHERE c.company_id=50 AND c.author_user_id=103 AND c.original_store_id=881 AND c.department_id=892 AND c.operator_user_id=228 AND d.reviewer_id=227
+           AND a.actor_user_id=c.operator_user_id AND a.department_id=c.department_id AND a.snapshot_hash=q.facts_hash
+           AND a.external_id IS NULL AND a.platform='PUBLICATION_MQ' AND LEFT(a.task_id,23)='trade-case-internal-mq:'
+           AND (a.status='CLAIMED' AND a.attempt_version=2 AND a.recorded_at IS NULL OR a.status='ENQUEUED' AND a.attempt_version=3)")" == CLAIMED,ENQUEUED ]]
+    [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_campaign_account')" == 0 ]]
+    if [[ "${hr_internal_case_group_mq_probe:-0}" == 1 ]]; then
+        # 计算原稿物理全组记录，不先按原组号过滤，避免漏掉同稿意外追加的组。
+        [[ "$(sale_mysql_root bk_marketing -e "SELECT CONCAT(COUNT(*),':',COALESCE(SUM(
+             g.group_id=c.packet_id AND g.revision=c.draft_revision AND g.actor_user_id=c.author_user_id
+             AND CAST(LOWER(HEX(g.group_hash)) AS BINARY)=CAST(c.frozen_hash AS BINARY)),0))
+             FROM marketing_hr_internal_case_mq_consent c
+             JOIN marketing_trade_image_group_evidence g ON g.draft_id=c.draft_id
+             WHERE c.company_id=50 AND c.original_store_id=881 AND c.author_user_id=103 AND c.department_id=892
+               AND c.operator_user_id=228 AND c.group_reviewer_id=227")" == 1:1 ]]
+        printf '%s\n' 'HR_MQ_ORIGINAL_ORDER_GROUP_MYSQL_ONE_PHYSICAL_ORIGINAL_OK'
+    fi
+    "${mq_java[@]}" "$p/PackagedHrInternalCaseMqBrokerRead.java" "$namesrv" "$topic" "$w/hr-case-mq-proof.json"
+}
+
+verify_packaged_formal_linked_hr(){
+    python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" seed
+    local save_count="$((1+${hr_multimember_probe:-0}))" home_count="$((1+${hr_multi_listings_probe:-0}))"
+    local completed_count="${hr_completed_trade_probe:-0}"
+    local trade_draft_count="$((completed_count+2*${hr_internal_case_mq_probe:-0}))"
+    [[ "$(grep -c '^HR_LINKED_REAL_MARKETING_SAVE_RESPONSE_DROPPED_ONCE$' "$logs/agent.log")" == "$save_count" ]]
+    if [[ "$hr_combined_probe" == 1 ]]; then
+        [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_viewing_appointment')" == 1 ]]
+        if [[ "${hr_multimember_probe:-0}" == 1 ]]; then
+            # 第三方原生根图是同店独立上游，不能计入原经办人交接清单。
+            [[ "$(sale_mysql_root bk_listing -e "SELECT GROUP_CONCAT(CONCAT(actor_user_id,':',n) ORDER BY actor_user_id SEPARATOR ',') FROM (SELECT actor_user_id,COUNT(*) AS n FROM listing_registration_day_store_origin WHERE company_id=50 AND current_store_org_id=881 AND verified_at_epoch>0 GROUP BY actor_user_id) g")" == "103:$((4+home_count+completed_count)),105:1,216:1" ]]
+            [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_registration_day_store_origin')" == "$((6+home_count+completed_count))" ]]
+        else
+            [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_registration_day_store_origin')" == "$((3+hr_station_rights_probe))" ]]
+        fi
+        [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_signing_draft_day_store_origin')" == "$((1+hr_station_rights_probe-hr_dual_pending_probe+3*${hr_multimember_probe:-0}+completed_count))" ]]
+        [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_signing_single_submission_day_store_origin')" == "$((1+hr_station_rights_probe-hr_dual_pending_probe+3*${hr_multimember_probe:-0}+completed_count))" ]]
+        if [[ "${hr_dual_pending_probe:-0}" == 1 ]]; then
+            [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_signing_collab_registration_day_store_origin o JOIN listing_signing_collaboration c ON c.collaboration_id=o.collaboration_id JOIN listing_signing_registration r ON r.signing_id=o.signing_id JOIN listing_signing_primary_hold h ON h.signing_id=r.signing_id AND h.hold_id=o.hold_id WHERE r.registration_revision=1 AND r.status='PENDING_REVIEW' AND r.registered_ms<c.expires_ms AND c.seller_user_id=103 AND c.buyer_user_id=214 AND o.current_store_org_id=881")" == 1 ]]
+            [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_hr_collaboration_side WHERE (side_name='seller' AND actor_user_id=103 AND original_store=881) OR (side_name='buyer' AND actor_user_id=214 AND original_store=882)")" == 2 ]]
+            [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_hr_collaboration_registration_buyer')" == 0 ]]
+        fi
+        [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_transfer_first_day_store_origin')" == "$((save_count+completed_count))" ]]
+        [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_transfer_return')" == "$save_count" ]]
+        [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_private_import_origin WHERE original_author_id=103 AND original_store_id=881")" == "$((1+${hr_multimember_probe:-0}))" ]]
+    else
+        [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_viewing_appointment')" == 0 ]]
+    fi
+    [[ "$(sale_mysql_root bk_auth -e "SELECT COUNT(*) FROM auth_user_role u JOIN auth_role_permission p ON p.role_id=u.role_id WHERE u.user_id=105 AND p.permission_code IN ('listing.viewing.appointment.read.own','listing.viewing.appointment.cancel.own')")" == 2 ]]
+    [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_workflow_save_origin o JOIN marketing_workflow_draft d ON d.content_id=o.content_id AND d.current_revision=o.revision_no JOIN marketing_workflow_draft_receipt r ON r.task_id=o.task_id AND r.request_message_id=o.continuation_id WHERE o.author_user_id=103 AND o.store_org_id=881 AND o.company_id=50 AND o.content_hash REGEXP '^[0-9a-f]{64}$' AND r.request_hash=o.continuation_digest")" == "$save_count" ]]
+    if [[ "${hr_store_original_review_probe:-0}" == 1 ]]; then
+        [[ "$(sale_mysql_root bk_marketing -e "SELECT GROUP_CONCAT(CONCAT(step_kind,':',n) ORDER BY step_kind SEPARATOR ',') FROM (SELECT step_kind,COUNT(*) n FROM marketing_hr_workflow_review_origin WHERE original_actor=103 AND original_store=881 AND company_id=50 GROUP BY step_kind) t")" == APPROVED:1,DECISION:1,OPEN:2 ]]
+        [[ "$(sale_mysql_root bk_agent -e "SELECT GROUP_CONCAT(JSON_UNQUOTE(JSON_EXTRACT(w.state_json,'$.status')) ORDER BY w.run_id SEPARATOR ',') FROM agent_hr_draft_original_scope a JOIN agent_supervised_draft_command c ON c.run_id=a.run_id AND c.request_id=a.request_id JOIN agent_supervised_draft_workflow w ON w.run_id=a.run_id AND w.actor_id=a.actor_id WHERE a.actor_id='103' AND a.original_store=881 AND w.active_request_id IS NULL AND w.lease_token IS NULL AND JSON_UNQUOTE(JSON_EXTRACT(c.result_json,'$.status'))='SAVED'")" == WAITING_HUMAN,APPROVED ]]
+        echo HR_FORMAL_EXACT_ORIGINAL_WAITING_AND_APPROVED_SAME_STORE_DURABLE_SOURCES_OK
+    else
+    [[ "$(sale_mysql_root bk_agent -e "SELECT COUNT(*) FROM agent_hr_draft_original_scope a JOIN agent_supervised_draft_command c ON c.run_id=a.run_id AND c.request_id=a.request_id JOIN agent_supervised_draft_workflow w ON w.run_id=a.run_id AND w.active_request_id=a.request_id WHERE a.actor_id='103' AND a.original_store=881 AND c.result_json IS NULL AND JSON_UNQUOTE(JSON_EXTRACT(w.state_json,'$.status'))='RECOVERY_REQUIRED'")" == "$save_count" ]]
+    fi
+    [[ "$(sale_mysql_root bk_agent -e "SELECT COUNT(*) FROM agent_hr_scope_admission WHERE kind='SUPERVISED_DRAFT' AND entry_id IN ('hr-linked-store-draft','hr-linked-store-draft-second') AND actor_id=103 AND company_id=50 AND original_store=881 AND ingress_digest REGEXP '^[a-f0-9]{64}$'")" == "$save_count" ]]
+    [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_workflow_draft_save_lineage')" == 0 ]]
+    if [[ "$completed_count" == 1 ]]; then
+        [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_trade_draft_store_origin WHERE author_user_id=103 AND company_id=50 AND store_id=881")" == "$trade_draft_count" ]]
+        if [[ "${hr_internal_case_mq_probe:-0}" == 1 ]]; then
+            sale_mysql_root bk_marketing -e "DROP TRIGGER hr_test_original_case_ack_lost"
+            hr_assert_internal_mq
+        fi
+        [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_transfer_completion")" == 1 ]]
+    fi
+    hr_linked_immutable_source > "$w/linked.before"
+    hr_full_jvm trigger
+    python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" prepare-negative
+    local ref version original hash query a
+    ref="$(cat "$w/hr-full-one-case-ref")"; [[ "$ref" =~ ^[0-9a-f-]{36}$ ]]
+    version="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert type(d["version"]) is int and d["version"]>0; print(d["version"])' "$w/hr-full-data")"
+    [[ "$version" =~ ^[1-9][0-9]{0,17}$ ]]
+    grep -Fq '隔离 Listing 同案事务未落账 sqlState=45000 errno=33927' "$logs/listing.log"
+    [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_hr_registered_property_handler WHERE case_ref='$ref'")" == 0 ]]
+    [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_case_domain_receipt WHERE case_ref='$ref' AND version_no=$version AND effect_name='EFFECTIVE'")" == 0 ]]
+    diff -q "$w/linked.before" <(hr_linked_immutable_source)
+    original="SELECT SHA2(auth_wire,256) FROM marketing_hr_case_user_action WHERE case_ref='$ref' AND version_no=$version AND action_name='INDEPENDENT_REVIEW'"
+    hash="$(sale_mysql_root bk_marketing -e "$original")"; [[ "$hash" =~ ^[0-9a-f]{64}$ ]]
+    if [[ "$hr_combined_probe" == 1 ]]; then
+        [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_hr_appointment_handler WHERE case_ref='$ref'")" == 0 ]]
+        [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_hr_transfer_handler WHERE case_ref='$ref'")" == 0 ]]
+        [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_mixed_claim WHERE case_ref='$ref' AND domain_effect IS NOT NULL")" == 0 ]]
+    fi
+    echo HR_LINKED_NATIVE_EXACT_PREPARE_ROLLBACK_STILL_ZERO_EFFECT_OK
+    sale_mysql_root bk_listing -e "DROP TRIGGER hr_test_linked_prepare_rollback"
+    if [[ "${hr_station_precommit_probe:-0}" == 1 ]]; then
+        # 只在一次性原生库使第一次提交点失败，保留真实签收、独审和四个真实准备。
+        sale_mysql_root bk_marketing <<'SQL'
+DELIMITER //
+CREATE TRIGGER hr_test_precommit_abort BEFORE INSERT ON marketing_hr_case_user_action FOR EACH ROW
+BEGIN
+    IF NEW.action_name='ACTIVATE' THEN
+        SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO=33930,MESSAGE_TEXT='isolated precommit activation abort';
+    END IF;
+END//
+DELIMITER ;
+SQL
+        python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" activation-rollback
+        [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(DISTINCT domain_name) FROM marketing_hr_case_domain_receipt WHERE case_ref='$ref' AND version_no=$version AND effect_name='PREPARED_NO_EFFECT'")" == 4 ]]
+        [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_mixed_claim WHERE case_ref='$ref' AND version_no=$version AND direct_prepare IS NOT NULL AND domain_effect IS NULL")" == 1 ]]
+        sale_mysql_root bk_marketing -e "DROP TRIGGER hr_test_precommit_abort"
+        python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" revoke-before-commit
+        local zero_state="SELECT CONCAT(phase,':',(SELECT COUNT(*) FROM marketing_hr_case_user_action a WHERE a.case_ref=v.case_ref AND a.version_no=v.version_no AND a.action_name='ACTIVATE'),':',(SELECT COUNT(*) FROM marketing_hr_case_domain_receipt r WHERE r.case_ref=v.case_ref AND r.version_no=v.version_no AND r.effect_name='EFFECTIVE')) FROM marketing_hr_case_version v WHERE case_ref='$ref' AND version_no=$version"
+        [[ "$(sale_mysql_root bk_marketing -e "$zero_state")" == APPROVED:0:0 ]]
+        [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_derivative_root_revocation WHERE revoked_by=215")" == 1 ]]
+        [[ "$(sale_mysql_root bk_marketing -e "$original")" == "$hash" ]]
+        diff -q "$w/linked.before" <(hr_linked_immutable_source)
+        stop_packaged_apps
+        kill "$redis_pid"
+        wait "$redis_pid" || true
+        redis_pid=
+        [[ ! -e "$w/dump.rdb" && ! -e "$w/appendonlydir" ]]
+        restart_sale_mysql
+        start_sale_redis cold
+        app_stage=-hr-station-precommit-cold
+        for a in auth customer listing marketing memory agent gateway; do launch_packaged_app "$a"; wait_frontend_mq_app_rpc "$a"; done
+        python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" precommit-cold
+        [[ "$(sale_mysql_root bk_marketing -e "$zero_state")" == APPROVED:0:0 ]]
+        [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_derivative_root_revocation")" == 1 ]]
+        [[ "$(sale_mysql_root bk_marketing -e "$original")" == "$hash" ]]
+        diff -q "$w/linked.before" <(hr_linked_immutable_source)
+        echo HR_STATION_REAL_UPSTREAM_REVOKE_BEFORE_COMMIT_REPLAY_COLD_ZERO_EFFECT_OK
+        return
+    fi
+    if [[ "$hr_station_rights_probe" == 1 ]]; then
+        python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" committed-negative
+        [[ "$(sale_mysql_root bk_marketing -e "SELECT phase FROM marketing_hr_case_version WHERE case_ref='$ref' AND version_no=$version")" == APPLYING ]]
+        grep -Fq '隔离营销同案承诺成员未落账 sqlState=45000 errno=33928' "$logs/marketing.log"
+        [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_case_domain_receipt WHERE case_ref='$ref' AND version_no=$version AND effect_name='EFFECTIVE'")" == 2 ]]
+        [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_mixed_claim WHERE case_ref='$ref' AND version_no=$version AND direct_prepare IS NOT NULL AND domain_effect IS NULL")" == 1 ]]
+        python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" revoke-while-committed
+        [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_derivative_root_revocation WHERE revoked_by=215")" == 1 ]]
+        [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_direct_source_decision")" == 0 ]]
+        sale_mysql_root bk_marketing -e "DROP TRIGGER hr_test_committed_direct_once"
+    fi
+    python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" resume
+    [[ "$(sale_mysql_root bk_marketing -e "$original")" == "$hash" ]]
+    [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(DISTINCT domain_name) FROM marketing_hr_case_domain_receipt WHERE case_ref='$ref' AND version_no=$version AND effect_name='EFFECTIVE'")" == 4 ]]
+    [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_hr_registered_property_handler WHERE case_ref='$ref' AND version_no=$version AND original_actor=103 AND original_store=881 AND next_actor=105 AND effect_id IS NOT NULL")" == "$home_count" ]]
+    if [[ "$home_count" == 2 ]]; then hr_verify_exact_linked_listings "$ref" "$version"; fi
+    [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_workflow_save_handler WHERE case_ref='$ref' AND case_version=$version AND author_user_id=103 AND receiver_user_id=105 AND original_store=881 AND effective_receipt IS NOT NULL")" == "$save_count" ]]
+    [[ "$(sale_mysql_root bk_agent -e "SELECT COUNT(*) FROM agent_hr_business_domain_state s JOIN agent_hr_business_domain_items i ON s.case_ref=i.case_ref AND s.version_no=i.version_no WHERE s.case_ref='$ref' AND s.version_no=$version AND s.receiver_user=105 AND s.effect_receipt IS NOT NULL AND i.family='AGENT_RECOVERY_AND_OTHER_WORK'")" == "$save_count" ]]
+    query="SELECT domain_name,effect_name,receipt_id FROM marketing_hr_case_domain_receipt WHERE case_ref='$ref' AND version_no=$version ORDER BY domain_name,effect_name"
+    sale_mysql_root bk_marketing -e "$query" > "$w/linked.receipts"
+    if [[ "${hr_multimember_probe:-0}" == 1 ]]; then
+        local bundle_q="SELECT x.member_kind,x.member_id,x.member_version,x.member_prepare,x.member_effect FROM bk_marketing.marketing_hr_bundle_member x JOIN bk_marketing.marketing_hr_bundle_claim m ON m.case_ref=x.case_ref AND m.version_no=x.version_no JOIN bk_marketing.marketing_hr_case_domain_receipt d ON d.case_ref=m.case_ref AND d.version_no=m.version_no AND d.receipt_id=m.domain_effect AND d.domain_name='MARKETING' AND d.effect_name='EFFECTIVE' WHERE m.case_ref='$ref' AND m.version_no=$version AND x.member_effect IS NOT NULL ORDER BY x.member_kind,x.member_id"
+        sale_mysql_root -e "$bundle_q" > "$w/linked.bundle"
+        [[ "$(awk '$1=="PRIVATE_PNG"{p++} $1=="DIRECT_SOURCE"{d++} $1=="STORE_DRAFT"{s++} $1=="TRADE_DRAFT"{t++} END{print p ":" d ":" s ":" (t+0)}' "$w/linked.bundle")" == "2:$((4+${hr_internal_case_mq_probe:-0}+${hr_internal_case_group_mq_probe:-0})):2:$trade_draft_count" ]]
+        [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_direct_source_responsibility m JOIN marketing_hr_image_origin o ON o.image_uuid=m.image_uuid AND o.author_user=m.author_user AND o.company_id=m.company_id AND o.original_store=m.original_store WHERE m.case_ref='$ref' AND m.case_version=$version AND m.source_kind IN ('ORIGINAL_DRAFT','DERIVATIVE_DRAFT') AND m.author_user=103 AND m.manager_user=105 AND m.publication_id IS NULL AND m.effect_receipt IS NOT NULL")" == 2 ]]
+    fi
+    diff -q "$w/linked.before" <(hr_linked_immutable_source)
+    stop_packaged_apps
+    kill "$redis_pid"
+    wait "$redis_pid" || true
+    redis_pid=
+    [[ ! -e "$w/dump.rdb" && ! -e "$w/appendonlydir" ]]
+    restart_sale_mysql
+    start_sale_redis cold
+    app_stage=-hr-linked-cold
+    for a in auth customer listing marketing memory agent gateway; do
+        if [[ "$a" == customer && "${hr_shared_root_probe:-0}" == 1 ]]; then
+            # 只留本机合成请求的方法、路径、状态；不记录认证头、查询或正文。
+            launch_packaged_app "$a" --handoff.hr-rehearsal.customer-cold-visibility-diagnostic=true \
+                --server.tomcat.accesslog.enabled=true "--server.tomcat.accesslog.directory=$logs" \
+                --server.tomcat.accesslog.prefix=customer-hr-cold-business-access --server.tomcat.accesslog.file-date-format= \
+                "--server.tomcat.accesslog.pattern=%m %U %s" --server.tomcat.accesslog.buffered=false
+        else
+            launch_packaged_app "$a"
+        fi
+        wait_frontend_mq_app_rpc "$a"
+    done
+    BK_HR_SHARED_COLD_LOG="$logs/marketing$app_stage.log" \
+        BK_HR_SHARED_CUSTOMER_COLD_LOG="$logs/customer$app_stage.log" \
+        BK_HR_SHARED_CUSTOMER_COLD_ACCESS="$logs/customer-hr-cold-business-access.log" \
+        python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" cold
+    diff -q "$w/linked.receipts" <(sale_mysql_root bk_marketing -e "$query")
+    if [[ "$home_count" == 2 ]]; then hr_verify_exact_linked_listings "$ref" "$version"; fi
+    if [[ "${hr_multimember_probe:-0}" == 1 ]]; then
+        diff -q "$w/linked.bundle" <(sale_mysql_root -e "$bundle_q")
+    fi
+    diff -q "$w/linked.before" <(hr_linked_immutable_source)
+    [[ "$(sale_mysql_root bk_marketing -e "$original")" == "$hash" ]]
+    [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_workflow_draft_approval')" == "${hr_store_original_review_probe:-0}" ]]
+    hr_assert_internal_mq
+    [[ "$(sale_mysql_root bk_agent -e 'SELECT COUNT(*) FROM agent_supervised_publication_command')" == 0 ]]
+    if [[ "$hr_combined_probe" == 1 ]]; then
+        if [[ "${hr_multimember_probe:-0}" == 1 ]]; then
+            [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_mixed_claim WHERE case_ref='$ref' AND version_no=$version")" == 0 ]]
+        else
+            [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_mixed_claim m JOIN marketing_hr_case_domain_receipt d ON d.case_ref=m.case_ref AND d.version_no=m.version_no AND d.receipt_id=m.domain_effect AND d.domain_name='MARKETING' AND d.effect_name='EFFECTIVE' WHERE m.case_ref='$ref' AND m.version_no=$version AND m.image_effect<>m.draft_effect")" == 1 ]]
+        fi
+        python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" combined-actions
+        [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_transfer_correction_day_store_origin WHERE actor_user_id=105 AND current_store_org_id=881")" == "$save_count" ]]
+        [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_transfer_return WHERE evidence_revision=1')" == "$save_count" ]]
+        if [[ "${hr_multimember_probe:-0}" == 1 ]]; then
+            [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_hr_signing_followup WHERE case_ref='$ref' AND version_no=$version AND original_actor=103 AND next_actor=105 AND effect_id IS NOT NULL")" == 2 ]]
+            [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_hr_transfer_handler WHERE case_ref='$ref' AND version_no=$version AND original_actor=103 AND next_actor=105 AND effect_id IS NOT NULL")" == 2 ]]
+        fi
+        hr_assert_internal_mq
+        if [[ "$hr_station_rights_probe" == 1 ]]; then
+            [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_mixed_claim m JOIN marketing_hr_direct_source_responsibility h ON h.case_ref=m.case_ref AND h.case_version=m.version_no AND h.image_uuid=m.direct_uuid AND h.effect_receipt=m.direct_effect WHERE m.case_ref='$ref' AND m.version_no=$version AND h.author_user=103 AND h.manager_user=105")" == 1 ]]
+            [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_hr_signing_followup WHERE case_ref='$ref' AND version_no=$version AND original_actor=103 AND next_actor=105 AND effect_id IS NOT NULL")" == 1 ]]
+            [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_direct_source_decision WHERE decided_by=105")" == 1 ]]
+            [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_derivative_root_revocation WHERE revoked_by IN(105,215)")" == 2 ]]
+            if [[ "${hr_dual_pending_probe:-0}" == 1 ]]; then
+                [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_signing_collab_registration_day_store_origin o JOIN listing_signing_primary_hold h ON h.signing_id=o.signing_id AND h.hold_id=o.hold_id JOIN listing_signing_approval a ON a.signing_id=o.signing_id AND a.hold_id=h.hold_id JOIN listing_signing_registration r ON r.signing_id=o.signing_id JOIN listing_hr_signing_followup f ON f.signing_id=o.signing_id WHERE f.next_actor=105 AND f.original_actor=103 AND r.actor_user_id=103 AND a.actor_user_id=106 AND r.status='APPROVED'")" == 1 ]]
+                [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_hr_collaboration_buyer_decision')" == 0 ]]
+                echo HR_ORIGINAL_DUAL_REGISTERED_SELLER_ONLY_SAME_CASE_COLD_ACTUAL_INDEPENDENT_REVIEW_OK
+            fi
+            echo HR_STATION_RIGHTS_REAL_REVOKED_AFTER_COMMIT_NO_REVIVAL_AND_COLD_SIGNING_OK
+        fi
+        if [[ "${hr_shared_root_probe:-0}" == 1 ]]; then
+            [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_direct_source_responsibility WHERE case_ref='$ref' AND case_version=$version AND source_kind='ORIGINAL' AND source_revision=2 AND author_user=103 AND manager_user=105 AND effect_receipt IS NOT NULL")" == "$((1+${hr_multimember_probe:-0}))" ]]
+            [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_publication_work_grant_proof WHERE granted_by_user_id=103 AND revoked_by_user_id=105")" == 1 ]]
+            [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_publication_work_grant")" == 3 ]]
+            [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_derivative_root_revocation WHERE revoked_by=105")" == 2 ]]
+            hr_assert_internal_mq
+            [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_v2_publication_application")" == 0 ]]
+            diff -q "$w/linked.before" <(hr_linked_immutable_source)
+            echo HR_SHARED_BOTH_PERMISSION_PROOFS_ORIGINAL_PRESERVED_FOUR_EFFECTIVE_ZERO_CHANNEL_OK
+        fi
+        if [[ "${hr_multimember_probe:-0}" == 1 ]]; then echo HR_FORMAL_V2_ALL_JOINT_MEMBERS_AND_FOUR_RECEIPTS_COLD_OK; fi
+        if [[ "$home_count" == 2 ]]; then echo HR_FORMAL_TWO_ACTIVE_LISTINGS_DISTINCT_LINKED_STORE_PAIRS_AND_ORIGINALS_COLD_OK; fi
+        if [[ "${hr_store_continuation_probe:-0}" == 1 ]]; then
+            local old_store_agent
+            old_store_agent="SELECT run_id,actor_id,active_request_id,HEX(SHA2(state_json,256)) FROM agent_supervised_draft_workflow WHERE run_id IN ('hr-linked-store-draft','hr-linked-store-draft-second') ORDER BY run_id"
+            sale_mysql_root bk_agent -e "$old_store_agent" > "$w/hr-exact-old-store-runs.before"
+            python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" store-continuation
+            diff -q "$w/hr-exact-old-store-runs.before" <(sale_mysql_root bk_agent -e "$old_store_agent")
+            [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_workflow_draft_approval WHERE owner_user_id=105 AND revision_no=1")" == 1 ]]
+            [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_workflow_draft_approval WHERE owner_user_id<>105")" == "${hr_store_original_review_probe:-0}" ]]
+            hr_assert_internal_mq
+            [[ "$(sale_mysql_root bk_agent -e 'SELECT COUNT(*) FROM agent_supervised_publication_command')" == 0 ]]
+            echo HR_FORMAL_STORE_CONTINUATION_COLD_NEW_AUTHORED_APPROVAL_ZERO_CHANNEL_AND_OLD_RECEIPTS_OK
+            if [[ "${hr_store_original_review_probe:-0}" == 1 ]]; then
+                echo HR_FORMAL_ORIGINAL_WAITING_AND_APPROVED_COLD_NEW_BROKER_OWN_WORKFLOW_ZERO_EXTERNAL_OK
+            fi
+        fi
+        if [[ "$completed_count" == 1 ]]; then
+            [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_hr_completed_trade_receipt WHERE case_ref='$ref' AND version_no=$version AND effect_id IS NOT NULL")" == 1 ]]
+            [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_trade_draft_handler WHERE case_ref='$ref' AND case_version=$version AND receiver_user_id=105")" == "$trade_draft_count" ]]
+            python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" trade-continuation
+            [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_trade_draft_continuation WHERE case_ref='$ref' AND case_version=$version AND actor_id=105")" == 1 ]]
+            [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_transfer_completion")" == 1 ]]
+            hr_assert_internal_mq
+            echo HR_FORMAL_NATIVE_COMPLETED_TRADE_EXACT_ACTIVE_RECEIVER_NEW_DRAFT_AND_NO_EXTERNAL_OK
+        fi
+        echo HR_COMBINED_REAL_SUCCESSOR_NATIVE_COLD_ACTIONS_OK
+    else
+        echo HR_LINKED_NATIVE_STATION_NO_RESUME_NO_SEND_COLD_ORIGINAL_AND_FOUR_RECEIPTS_OK
+    fi
+}

@@ -14,9 +14,11 @@ final class ListingSigningAppointmentDisposition {
         this.jdbc = jdbc;
     }
 
+    static long nextCutoff(Instant approvedAt){
+        return approvedAt.atZone(BUSINESS_ZONE).toLocalDate().plusDays(1).atStartOfDay(BUSINESS_ZONE).toInstant().toEpochMilli();
+    }
     void cancelFromNextBusinessDay(long listingId, String approvalId, Instant approvedAt) {
-        long cutoff = approvedAt.atZone(BUSINESS_ZONE).toLocalDate().plusDays(1)
-                .atStartOfDay(BUSINESS_ZONE).toInstant().toEpochMilli();
+        long cutoff=nextCutoff(approvedAt);
         for (var source : ListingAppointmentLifecycleService.Source.values()) {
             cancel(source, listingId, approvalId, approvedAt.toEpochMilli(), cutoff);
         }

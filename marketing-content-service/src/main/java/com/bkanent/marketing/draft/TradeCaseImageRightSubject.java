@@ -18,6 +18,10 @@ public final class TradeCaseImageRightSubject {
     }
 
     public Subject lock(String draft, String packet, long revision, String expectedPreview) {
+        return lock(draft,packet,revision,expectedPreview,false);
+    }
+
+    public Subject lock(String draft,String packet,long revision,String expectedPreview,boolean internalOnly) {
         if (!TransactionSynchronizationManager.isActualTransactionActive()) throw new IllegalStateException("Case rights require a transaction");
         // 与内部去识别、换稿同序：先锁草稿头，再锁冻结包和现行素材。
         var head = jdbc.query("""
@@ -27,7 +31,7 @@ public final class TradeCaseImageRightSubject {
         // 同一成交稿换版仍使用原图、原文时，不得把已记录的内容风险当成已整改。
         var rows = jdbc.query("""
                 SELECT d.actor_user_id,v.source_system,v.source_id,v.listing_version,v.basis_ref,v.title,v.body,
-                  v.content_digest,p.preview_png,c.image_uuid,c.image_revision,c.image_hash,cf.confirmation_id
+                  v.content_digest,p.preview_png,c.image_uuid,c.image_revision,c.image_hash,cf.confirmation_id,cf.request_id
                 FROM marketing_trade_draft d
                 JOIN marketing_trade_draft_revision v
                   ON v.draft_id=d.draft_id AND v.actor_user_id=d.actor_user_id AND v.revision=d.current_revision
@@ -78,6 +82,9 @@ public final class TradeCaseImageRightSubject {
             long imageVersion = rs.getLong(11);
             String imageHash = rs.getString(12);
             String confirmation = rs.getString(13);
+            String originalCommand=rs.getString(14);
+            // 内部部门明确确认不进入旧渠道用权/首发流程；普通旧确认也不冒充具名内部任务。
+            if(originalCommand==null||internalOnly!=originalCommand.matches("hr-mq-internal:[a-f0-9]{64}"))return null;
             // 当前只接受经独立生成、完整标记并确认的图文；旧稿原件和不符的固定案例文案均不接。
             if (!basis.matches("transfer-completion:[a-f0-9]{64}") || preview == null || preview.length < 45
                     || preview.length > AiImageLabelService.MAX_PNG_BYTES

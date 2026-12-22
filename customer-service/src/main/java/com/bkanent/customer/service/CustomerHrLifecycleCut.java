@@ -1,0 +1,187 @@
+package com.bkanent.customer.service;
+
+import com.bkanent.common.authz.AuthzCanonicalHash;
+import com.bkanent.common.authz.HrHandoffCustomerOriginRpc.CaseSource;
+import java.nio.charset.StandardCharsets;
+import java.util.Objects;
+import org.springframework.jdbc.core.JdbcTemplate;
+
+/** 同一 Customer 快照的原属和寿命依据；未签全域、接手或写操作。 */
+final class CustomerHrLifecycleCut {
+    private static final int LIMIT=128, PER_ITEM=64;
+    private final JdbcTemplate jdbc;
+    CustomerHrLifecycleCut(JdbcTemplate jdbc) { this.jdbc=jdbc; }
+    static final Observation UNKNOWN=new Observation(false,null,null,0,0,0);
+    // 切片中最后一个能匹配的当前资产并不是全集。先按原经办及任何存续归属相关性枚举。
+    Observation read(CaseSource scope,String caseDigest,java.util.function.Supplier<String> exactActiveCut) {
+        return read(scope,caseDigest,exactActiveCut,null);
+    }
+    Observation read(CaseSource scope,String caseDigest,java.util.function.Supplier<String> exactActiveCut,Long requestedOldStore) {
+        if(requestedOldStore!=null&&requestedOldStore<1)return UNKNOWN;
+        long who=scope.outgoing();
+        var dangling=jdbc.queryForObject("""
+                SELECT CASE WHEN EXISTS(SELECT 1 FROM customer_profile WHERE owner_user_id IS NULL OR owner_user_id<=0)
+                     OR EXISTS(SELECT 1 FROM customer_listing_inquiry WHERE owner_user_id IS NULL OR owner_user_id<=0)
+                     OR EXISTS(SELECT 1 FROM customer_hr_lifecycle_event WHERE edge='REMOVED' AND (before_owner IS NULL OR before_owner<=0))
+                     THEN 1 ELSE 0 END
+                """,Integer.class);
+        // 不可归属的遗留资料不可用现经纪编号/门店猜一个人，也不可伪造与本案无关。
+        if (!Integer.valueOf(0).equals(dangling)) return UNKNOWN;
+        var relevant=jdbc.query("""
+                SELECT item_kind,resource_id FROM (
+                  SELECT 'PROFILE' AS item_kind,p.id AS resource_id FROM customer_profile p
+                   LEFT JOIN customer_profile_original_store o ON o.profile_id=p.id
+                   WHERE p.owner_user_id=? OR o.initial_owner_user_id=?
+                  UNION SELECT 'INQUIRY',i.id FROM customer_listing_inquiry i LEFT JOIN customer_inquiry_day_store_origin q ON q.inquiry_id=i.id
+                   LEFT JOIN customer_profile p ON p.id=i.customer_id LEFT JOIN customer_profile_original_store o ON o.profile_id=p.id
+                   WHERE i.owner_user_id=? OR q.actor_user_id=? OR p.owner_user_id=? OR o.initial_owner_user_id=?
+                  UNION SELECT item_kind,resource_id FROM customer_hr_creation_coverage WHERE operation_actor_id=? OR asset_owner_at_create=?
+                  UNION SELECT item_kind,resource_id FROM customer_hr_lifecycle_event WHERE before_owner=? OR after_owner=?
+                ) candidates ORDER BY item_kind,resource_id LIMIT 129
+                """,(r,n)->new Id(r.getString(1),r.getLong(2)),who,who,who,who,who,who,who,who,who,who);
+        if (relevant.isEmpty() || relevant.size()>LIMIT) return UNKNOWN; // 无可信原属时，不签整个 Customer 为空。
+        Long store=null; int profiles=0,inquiries=0,closed=0;
+        var seal=new StringBuilder("customer-hr-forward-lifecycle-v1\n").append(caseDigest);
+        for(var id:relevant) {
+            boolean profile="PROFILE".equals(id.kind());
+            if ((!profile && !"INQUIRY".equals(id.kind())) || id.value()<1) return UNKNOWN;
+            var anchor=source(id,scope);
+            if(anchor==null)return UNKNOWN;
+            boolean authoritativeOtherShop=requestedOldStore!=null&&!requestedOldStore.equals(anchor.store());
+            var current=physical(id);
+            // 物理删、当前负责人变化或遗留可疑资产都不能从集合中悄悄消失。
+            if (current==null || !Long.valueOf(who).equals(current.owner()) || !Long.valueOf(anchor.broker()).equals(current.broker())
+                    || !Long.valueOf(anchor.profile()).equals(current.profile())) return UNKNOWN;
+            var events=history(id);
+            if (events.isEmpty() || events.size()>PER_ITEM) return UNKNOWN;
+            if(authoritativeOtherShop){
+                // 只有自身真实首写、完整来源和仍准确的归属都已核，才可排除本案外店；普通未知仍占盘点。
+                var initial=events.get(0);var then=initial.after();
+                if(!"CREATED".equals(initial.edge())||!Snap.EMPTY.equals(initial.before())||!Integer.valueOf(0).equals(then.deleted())
+                    ||!Long.valueOf(who).equals(then.owner())||!Long.valueOf(anchor.broker()).equals(then.broker())
+                    ||!Long.valueOf(anchor.profile()).equals(then.profile())
+                    ||(profile?then.status()!=null:!"OPEN".equals(then.status())))return UNKNOWN;
+                continue;
+            }
+            if(store!=null&&!store.equals(anchor.store()))return UNKNOWN;
+            store=anchor.store();
+            Snap state=null; Long terminal=null; String closingBefore=null;
+            for(var event:events) {
+                var next=event.after();
+                if (!Long.valueOf(who).equals(next.owner()) || !Long.valueOf(anchor.broker()).equals(next.broker())
+                        || !Long.valueOf(anchor.profile()).equals(next.profile()) || next.deleted()==null) return UNKNOWN;
+                if (state==null) {
+                    if (!"CREATED".equals(event.edge()) || !event.before().equals(Snap.EMPTY) || next.deleted()!=0
+                            || (profile ? next.status()!=null : !"OPEN".equals(next.status()))) return UNKNOWN;
+                } else {
+                    if (!"CHANGED".equals(event.edge()) || !state.equals(event.before())) return UNKNOWN;
+                    if (profile) {
+                        if (next.status()!=null || (next.deleted()!=0 && next.deleted()!=1) || next.deleted()<state.deleted()) return UNKNOWN;
+                        if (state.deleted()==0 && next.deleted()==1) terminal=event.number();
+                    } else {
+                        if (next.deleted()!=0 || next.status()==null) return UNKNOWN;
+                        if (!next.status().equals(state.status())) {
+                            if (!(("OPEN".equals(state.status()) && ("FOLLOWING".equals(next.status()) || "CLOSED".equals(next.status())))
+                                    || ("FOLLOWING".equals(state.status()) && "CLOSED".equals(next.status())))) return UNKNOWN;
+                            if ("CLOSED".equals(next.status())) { terminal=event.number(); closingBefore=state.status(); }
+                        }
+                    }
+                }
+                state=next;
+            }
+            if (!current.equals(state)) return UNKNOWN;
+            seal.append('\n').append(id.kind()).append(':').append(id.value()).append(':').append(events.get(events.size()-1).number())
+                .append(':').append(anchor.originA()).append(':').append(anchor.originB());
+            boolean isClosed=profile?current.deleted()==1:"CLOSED".equals(current.status());
+            if (isClosed) {
+                if (terminal==null) return UNKNOWN;
+                var proof=terminal(id,anchor,scope,terminal,closingBefore);
+                if (proof==null) return UNKNOWN;
+                seal.append(':').append(terminal).append(':').append(proof); closed++;
+            } else if (profile) profiles++; else inquiries++;
+        }
+        // 当前内容版仍用现有真实 S/G 对账，不把触发器事件数量当成资产正文版本或允许公开它。
+        if (profiles+inquiries>0) {
+            var exact=exactActiveCut.get();
+            if(exact==null) return UNKNOWN;
+            seal.append('\n').append(exact);
+        }
+        return store==null?UNKNOWN:new Observation(true,store,sha(seal.toString()),profiles,inquiries,closed);
+    }
+
+    private Anchor source(Id id,CaseSource scope) {
+        var rows=jdbc.query("""
+                SELECT j.profile_id,j.company_id,j.original_store_id,j.operation_actor_id,j.asset_owner_at_create,
+                    j.ingress_digest,j.source_primary_digest,j.source_secondary_digest,
+                    p.profile_type,o.profile_type AS origin_type,p.deleted AS profile_deleted,
+                    o.company_id AS pc,o.store_org_id AS ps,o.initial_owner_user_id AS po,o.initial_broker_id AS pb,
+                    o.ingress_binding_sha256,o.signed_scope_sha256,
+                    i.customer_id,i.listing_id,q.listing_id AS qlisting,q.actor_user_id AS qa,q.broker_id AS qb,
+                    q.company_id AS qc,q.current_store_org_id AS qs,q.ingress_body_hash,q.command_digest,q.receipt_digest
+                  FROM customer_hr_creation_coverage j LEFT JOIN customer_profile p ON p.id=j.profile_id
+                  LEFT JOIN customer_profile_original_store o ON o.profile_id=j.profile_id
+                  LEFT JOIN customer_listing_inquiry i ON i.id=j.inquiry_id
+                  LEFT JOIN customer_inquiry_day_store_origin q ON q.inquiry_id=i.id
+                 WHERE j.item_kind=? AND j.resource_id=?
+                """,(r,n)->{
+            long store=r.getLong("original_store_id"),broker=r.getLong("pb"),profile=r.getLong("profile_id");
+            String primary=r.getString("source_primary_digest"),second=r.getString("source_secondary_digest"),ingress=r.getString("ingress_digest");
+            if (profile<=0 || store<=0 || broker<=0 || r.getLong("company_id")!=scope.company() || r.getLong("pc")!=scope.company()
+                    || r.getLong("operation_actor_id")!=scope.outgoing() || r.getLong("asset_owner_at_create")!=scope.outgoing()
+                    || r.getLong("po")!=scope.outgoing() || r.getLong("ps")!=store || !hash(ingress) || !hash(primary) || !hash(second)
+                    || !Objects.equals(r.getString("profile_type"),r.getString("origin_type"))) return null;
+            if ("PROFILE".equals(id.kind())) {
+                if(profile!=id.value() || !("CUSTOMER".equals(r.getString("profile_type")) || "OWNER".equals(r.getString("profile_type")))
+                        || !ingress.equals(r.getString("ingress_binding_sha256")) || !primary.equals(ingress)
+                        || !second.equals(r.getString("signed_scope_sha256"))) return null;
+            } else if (!"CUSTOMER".equals(r.getString("profile_type")) || profile!=r.getLong("customer_id")
+                    || r.getLong("listing_id")<1 || r.getLong("listing_id")!=r.getLong("qlisting")
+                    || r.getLong("qa")!=scope.outgoing() || r.getLong("qb")!=broker || r.getLong("qc")!=scope.company() || r.getLong("qs")!=store
+                    || !primary.equals(r.getString("command_digest")) || !second.equals(r.getString("receipt_digest"))
+                    || !ingress.equals(r.getString("ingress_body_hash"))) return null;
+            return new Anchor(store,broker,profile,primary,second);
+        },id.kind(),id.value());
+        return rows.size()==1?rows.get(0):null;
+    }
+
+    private Snap physical(Id id) {
+        String sql="PROFILE".equals(id.kind()) ? "SELECT id,owner_user_id,broker_id,deleted,NULL FROM customer_profile WHERE id=?"
+                : "SELECT customer_id,owner_user_id,broker_id,deleted,status FROM customer_listing_inquiry WHERE id=?";
+        var list=jdbc.query(sql,(r,n)->new Snap(r.getObject(1,Long.class),r.getObject(2,Long.class),r.getObject(3,Long.class),r.getObject(4,Integer.class),r.getString(5)),id.value());
+        return list.size()==1?list.get(0):null;
+    }
+    private java.util.List<Edge> history(Id id) {
+        return jdbc.query("""
+                SELECT event_id,edge,before_profile_id,before_owner,before_broker,before_deleted,before_status,
+                    after_profile_id,after_owner,after_broker,after_deleted,after_status
+                FROM customer_hr_lifecycle_event WHERE item_kind=? AND resource_id=? ORDER BY event_id LIMIT 65
+                """,(r,n)->new Edge(r.getLong(1),r.getString(2),new Snap(r.getObject(3,Long.class),r.getObject(4,Long.class),r.getObject(5,Long.class),r.getObject(6,Integer.class),r.getString(7)),
+                   new Snap(r.getObject(8,Long.class),r.getObject(9,Long.class),r.getObject(10,Long.class),r.getObject(11,Integer.class),r.getString(12))),id.kind(),id.value());
+    }
+    private String terminal(Id id,Anchor anchor,CaseSource scope,long event,String statusBefore) {
+        var rows=jdbc.query("""
+                SELECT ingress_body_digest,signed_scope_digest FROM customer_hr_lifecycle_terminal
+                WHERE event_id=? AND item_kind=? AND resource_id=? AND company_id=? AND original_store_id=? AND actor_user_id=? AND broker_id=?
+                """,(r,n)->new Proof(r.getString(1),r.getString(2)),event,id.kind(),id.value(),scope.company(),anchor.store(),scope.outgoing(),anchor.broker());
+        if (rows.size()!=1 || !hash(rows.get(0).body()) || !hash(rows.get(0).signed())) return null;
+        var proof=rows.get(0);
+        if (statusBefore!=null) {
+            var cross=jdbc.query("""
+                    SELECT s.status_before,s.status_after,s.action_code,s.ingress_body_sha256,s.signed_scope_sha256
+                    FROM customer_inquiry_status_origin s JOIN customer_listing_inquiry i ON i.id=s.inquiry_id AND i.listing_id=s.listing_id
+                    WHERE s.inquiry_id=? AND s.company_id=? AND s.actor_user_id=? AND s.responsible_broker_id=?
+                    """,(r,n)->statusBefore.equals(r.getString(1)) && "CLOSED".equals(r.getString(2)) && "OWNER_STATUS_UPDATE".equals(r.getString(3))
+                    && proof.body().equals(r.getString(4)) && proof.signed().equals(r.getString(5)),id.value(),scope.company(),scope.outgoing(),anchor.broker());
+            if (cross.stream().filter(Boolean::booleanValue).count()!=1) return null;
+        }
+        return sha(proof.body()+"\n"+proof.signed());
+    }
+    private static String sha(String x) { return AuthzCanonicalHash.bodyHash(x.getBytes(StandardCharsets.US_ASCII)); }
+    private static boolean hash(String x) { return x!=null && x.matches("[0-9a-f]{64}"); }
+    record Observation(boolean exactCurrentCustomerScope,Long originalStore,String scopeDigest,int ongoingProfiles,int ongoingInquiries,int provenClosed) { }
+    private record Id(String kind,long value) { }
+    private record Anchor(long store,long broker,long profile,String originA,String originB) { }
+    private record Snap(Long profile,Long owner,Long broker,Integer deleted,String status) { private static final Snap EMPTY=new Snap(null,null,null,null,null); }
+    private record Edge(long number,String edge,Snap before,Snap after) { }
+    private record Proof(String body,String signed) { }
+}

@@ -199,6 +199,14 @@ public class ListingManagementServiceImpl implements ListingManagementService {
         this.correctionHistory = correctionHistory;
     }
 
+    private com.bkanent.listing.service.ListingHrAppointmentParentFence hrParentFence;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindHrParentFence(com.bkanent.listing.service.ListingHrAppointmentParentFence gate){hrParentFence=gate;}
+
+    private com.bkanent.listing.service.ListingHrScopeAdmission hrIntake;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindHrScopeAdmission(com.bkanent.listing.service.ListingHrScopeAdmission actual){hrIntake=actual;}
+
     /**
      * 首次登记在事务外核实业主，提交时一并保存房源、历史、回执、素材和索引事件。
      */
@@ -230,10 +238,14 @@ public class ListingManagementServiceImpl implements ListingManagementService {
         var origin = storeProvenance == null ? null : storeProvenance.prepare();
         try {
             return registrationWrite.execute(tx -> {
+                var scope=hrIntake==null?null:hrIntake.original(actorUserId);
+                if(scope!=null)hrIntake.locks(actorUserId);
                 requireRegistrationProof(actorUserId, brokerId, proofExpiry);
                 var replay = replayRegistration(actorUserId, requestId, prepared.hash());
                 if (replay != null) return replay;
+                if(scope!=null)hrIntake.allowCreation(scope);
                 var detail = persistRegistration(request, actorUserId, brokerId, commandId, requestId, prepared.hash(), origin);
+                if(scope!=null)hrIntake.record(scope,com.bkanent.listing.service.ListingHrScopeAdmission.Kind.LISTING,Long.toString(detail.id()));
                 requireRegistrationProof(actorUserId, brokerId, proofExpiry);
                 return detail;
             });
@@ -412,6 +424,7 @@ public class ListingManagementServiceImpl implements ListingManagementService {
                 .set(ListingEntity::getVersion, next).set(ListingEntity::getUpdatedAt, LocalDateTime.now());
         if (entity.getVersion() == null) update.isNull(ListingEntity::getVersion);
         else update.eq(ListingEntity::getVersion, previous);
+        if(hrParentFence!=null)hrParentFence.requireUnreserved(id);
         if (!listingDomainService.update(null, update)) throw ListingDelistConflict.LISTING_VERSION_CONFLICT.failure();
         if (correction.certificate != null) privateInfo.saveCertificate(id, correction.certificate);
         String changeId = UUID.randomUUID().toString();
@@ -440,6 +453,7 @@ public class ListingManagementServiceImpl implements ListingManagementService {
         outbox.lock(listingId);
         ListingEntity entity = requireListing(listingId);
         requireOwner(entity, "listing.delete.own", "listing.delete.all");
+        if(hrParentFence!=null)hrParentFence.requireUnreserved(listingId);
         listingDomainService.removeById(listingId);
         outbox.publishCurrent(listingId);
         log.info("删除房源成功，listingId={}", listingId);
@@ -958,6 +972,7 @@ public class ListingManagementServiceImpl implements ListingManagementService {
         if (entity.getVersion() == null) update.isNull(ListingEntity::getVersion);
         else update.eq(ListingEntity::getVersion, oldVersion);
         entity.setVersion(oldVersion + 1L);
+        if(hrParentFence!=null)hrParentFence.requireUnreserved(entity.getId());
         if (!listingDomainService.update(entity, update)) throw ListingDelistConflict.LISTING_VERSION_CONFLICT.failure();
     }
 

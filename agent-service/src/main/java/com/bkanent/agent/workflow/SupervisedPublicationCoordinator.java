@@ -39,6 +39,9 @@ public final class SupervisedPublicationCoordinator {
     private final ObjectMapper json;
     private final SupervisedWorkflowTransport transport;
     private final Clock clock;
+    private AgentHrBusinessDomain hrBusinessReservation;
+    @Autowired(required=false)
+    void bindHrBusinessReservation(AgentHrBusinessDomain source){ hrBusinessReservation=source; }
     private final WorkflowContractRegistry contracts = new WorkflowContractRegistry();
 
     @Autowired
@@ -137,6 +140,7 @@ public final class SupervisedPublicationCoordinator {
         long now = clock.millis();
         State state = row.state();
         Command previous = store.command(run, request);
+        if(hrBusinessReservation!=null&&(previous==null||previous.response()==null)) hrBusinessReservation.requireUnreserved(run,true);
         JsonNode outbound;
         if (previous != null) {
             if (!hash.equals(previous.hash())) throw conflict("PUBLICATION_REQUEST_CONFLICT");

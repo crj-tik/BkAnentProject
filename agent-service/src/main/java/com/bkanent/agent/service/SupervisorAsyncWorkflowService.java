@@ -33,6 +33,9 @@ import java.util.concurrent.RejectedExecutionException;
 
 @Service
 public class SupervisorAsyncWorkflowService {
+    private com.bkanent.agent.workflow.AgentHrScopeAdmission hrAdmission;
+    @Autowired(required=false)
+    void bindHrScopeAdmission(com.bkanent.agent.workflow.AgentHrScopeAdmission scope){hrAdmission=scope;}
     private static final Logger LOGGER = LoggerFactory.getLogger(SupervisorAsyncWorkflowService.class);
     private static final String WAITING_USER_APPROVAL = "WAITING_USER_APPROVAL";
     private SupervisorDurableRunProjection durableRunProjection;
@@ -131,8 +134,12 @@ public class SupervisorAsyncWorkflowService {
         entity.setCancelRequested(0);
         entity.setAttemptCount(0);
         entity.setNextAttemptAtMs(System.currentTimeMillis());
-        if (ragCredentials != null) ragCredentials.capture(entity.getTaskId(), entity.getUserId());
-        agentAsyncWorkflowMapper.insert(entity);
+        java.util.function.Supplier<Integer> insert=()->{
+            if(ragCredentials!=null)ragCredentials.capture(entity.getTaskId(),entity.getUserId());
+            return agentAsyncWorkflowMapper.insert(entity);
+        };
+        if(hrAdmission==null)insert.get();
+        else hrAdmission.create(com.bkanent.agent.workflow.AgentHrScopeAdmission.Kind.ASYNC_WORKFLOW,asyncWorkflowId,entity.getUserId(),insert);
         publish(sessionId, taskId, "supervisor-agent", "supervisor.workflow_async.accepted", withGovernanceMetadata(Map.of(
                 "asyncWorkflowId", asyncWorkflowId,
                 "status", entity.getStatus(),

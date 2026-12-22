@@ -34,6 +34,8 @@ public class DraftImageCandidateLedger {
     private final Clock clock;
     private final String mediaKeyId;
     private final java.security.PublicKey mediaPublicKey;
+    private MarketingHrMediaOrigin hrMedia;
+    @Autowired(required=false) void bindHrMediaOrigin(MarketingHrMediaOrigin source){hrMedia=source;}
     private com.bkanent.marketing.campaign.PublicationWorkGrantService workGrants;
 
     @Autowired(required = false)
@@ -116,8 +118,13 @@ public class DraftImageCandidateLedger {
         if (batch == null || batch.owner() != owner || !Objects.equals(batch.association().listingId(), evidence.listingId())
                 || evidence.admittedAtMillis() < batch.createdAtMillis() || evidence.admittedAtMillis() > clock.millis()) throw conflict();
         var fact = evidence.image();
+        // 以现有批次锁下的成功记录为准；旧成功重放绝不补建来源。
+        boolean newForHr=hrMedia!=null&&!Boolean.TRUE.equals(jdbc.queryForObject(
+                "SELECT EXISTS(SELECT 1 FROM marketing_draft_image_success WHERE batch_id=? AND item_id=?)",
+                Boolean.class,evidence.batchId(),fact.itemId()));
         var result = recordSuccess(new WorkerSuccess(batchId, UUID.fromString(fact.itemId()), evidence.listingId(),
                 UUID.fromString(fact.imageUuid()), fact.version(), fact.sha256()), true);
+        if(newForHr)hrMedia.generated(owner,evidence);
         actor();
         return result;
     }
@@ -169,6 +176,7 @@ public class DraftImageCandidateLedger {
 
     private Association reserve(long owner, Association association) {
         var draft = association.draft();
+        boolean newForHr=hrMedia!=null&&lockBatch(association.batchId())==null;
         jdbc.update("""
                 INSERT INTO marketing_draft_image_batch
                 (batch_id,owner_user_id,listing_id,draft_content_id,draft_revision_no,draft_content_hash,created_at)
@@ -178,6 +186,7 @@ public class DraftImageCandidateLedger {
                 draft == null ? null : draft.contentHash(), java.sql.Timestamp.from(clock.instant()));
         Batch stored = lockBatch(association.batchId());
         if (stored == null || stored.owner() != owner || !stored.association().equals(association)) throw conflict();
+        if(newForHr)hrMedia.batch(owner,association);
         return stored.association();
     }
 

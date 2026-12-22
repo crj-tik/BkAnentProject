@@ -31,6 +31,9 @@ public class ListingAppointmentLifecycleService {
 
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transaction;
+    private ListingHrAppointmentResponsibility hrAppointments;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindHrAppointmentResponsibility(ListingHrAppointmentResponsibility scope) { hrAppointments=scope; }
 
     public ListingAppointmentLifecycleService(JdbcTemplate jdbc, PlatformTransactionManager manager) {
         this.jdbc = jdbc;
@@ -39,7 +42,8 @@ public class ListingAppointmentLifecycleService {
 
     public Current current(Source source, long listing, UUID appointment) {
         long broker = authorize(READ, listing);
-        Row row = find(source, listing, appointment, broker);
+        var adopted=hrAppointments!=null && hrAppointments.overrideActive(source,listing,appointment,AuthzRequestScope.actorId(),broker,false);
+        Row row = adopted ? findAdopted(source,listing,appointment,AuthzRequestScope.actorId(),broker) : find(source, listing, appointment, broker);
         return new Current(appointment.toString(), listing, source, row.status(), at(row.plannedMs()),
                 at(row.createdMs()), row.cancelledMs() == null ? null : at(row.cancelledMs()));
     }
@@ -155,11 +159,15 @@ public class ListingAppointmentLifecycleService {
             if (listingRows.size() != 1) throw denied();
             authorize(CANCEL, listing);
             requireListing(listingRows.get(0));
-            var appointments = jdbc.queryForList("SELECT appointment_id FROM " + source.table
-                            + " WHERE appointment_id=? AND listing_id=? AND actor_user_id=? AND broker_id=? FOR UPDATE",
-                    String.class, appointment.toString(), listing, actor, broker);
-            if (appointments.size() != 1) throw denied();
-            Row row = find(source, listing, appointment, broker);
+            var adopted=hrAppointments!=null && hrAppointments.overrideActive(source,listing,appointment,actor,broker,true);
+            var locked=adopted
+                    ? jdbc.queryForList("SELECT appointment_id FROM "+source.table+" WHERE appointment_id=? AND listing_id=? FOR UPDATE",
+                        String.class,appointment.toString(),listing)
+                    : jdbc.queryForList("SELECT appointment_id FROM " + source.table
+                        + " WHERE appointment_id=? AND listing_id=? AND actor_user_id=? AND broker_id=? FOR UPDATE",
+                        String.class,appointment.toString(),listing,actor,broker);
+            if (locked.size()!=1) throw denied();
+            Row row=adopted ? findAdopted(source,listing,appointment,actor,broker) : find(source,listing,appointment,broker);
             Journal prior = journal(actor, input.requestId(), false);
             if (prior != null) return replay(prior, source, listing, appointment, broker, hash);
             if (!"SCHEDULED".equals(row.status())) throw conflict();
@@ -201,6 +209,22 @@ public class ListingAppointmentLifecycleService {
         Row row = rows.get(0);
         requireListing(row.owner());
         return row;
+    }
+
+    private Row findAdopted(Source source,long listing,UUID appointment,long actualActor,long actualBroker) {
+        // 原预约和签约自动取消仍引用原人；手工业务取消回执只取这次真正办理人。
+        var found=jdbc.query("""
+                SELECT a.status,a.planned_ms,a.created_ms,l.owner_user_id,l.broker_id,COALESCE(c.cancelled_ms,sa.cancelled_ms)
+                FROM %s a JOIN listing_info l ON l.id=a.listing_id AND l.deleted=0
+                LEFT JOIN listing_viewing_appointment_cancellation c ON c.source_type=? AND c.appointment_id=a.appointment_id
+                  AND c.listing_id=a.listing_id AND c.actor_user_id=? AND c.broker_id=?
+                LEFT JOIN listing_signing_appointment_cancellation sa ON sa.source_type=? AND sa.appointment_id=a.appointment_id
+                  AND sa.listing_id=a.listing_id AND sa.appointment_actor_user_id=a.actor_user_id AND sa.broker_id=a.broker_id
+                WHERE a.listing_id=? AND a.appointment_id=?
+                """.formatted(source.table),(r,n)->new Row(r.getString(1),r.getLong(2),r.getLong(3),new ListingOwner(r.getObject(4,Long.class),r.getObject(5,Long.class)),
+                r.getObject(6,Long.class)),source.name(),actualActor,actualBroker,source.name(),listing,appointment.toString());
+        if (found.size()!=1) throw denied();
+        var row=found.get(0); requireListing(row.owner()); return row;
     }
 
     private Journal journal(long actor, String request, boolean locked) {

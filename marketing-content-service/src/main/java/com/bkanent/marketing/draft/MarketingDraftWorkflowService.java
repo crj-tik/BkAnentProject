@@ -64,6 +64,14 @@ public class MarketingDraftWorkflowService {
     private final ObjectMapper mapper;
     private final Clock clock;
     private final WorkflowContractRegistry contracts = new WorkflowContractRegistry();
+    private MarketingHrWorkflowSaveOrigin hrStoreSave;
+    @Autowired(required=false)
+    void bindHrStoreSave(MarketingHrWorkflowSaveOrigin origin){this.hrStoreSave=origin;}
+    @org.springframework.beans.factory.annotation.Value("${handoff.hr-rehearsal.store-continuation-enabled:false}")
+    private boolean hrStoreContinuation;
+    private MarketingHrWorkflowReviewOrigin hrStoreReview;
+    @Autowired(required=false)
+    void bindHrStoreReview(MarketingHrWorkflowReviewOrigin origin){this.hrStoreReview=origin;}
 
     @Autowired
     MarketingDraftWorkflowService(MarketingDraftJdbcStore store, DraftImageSelectionService images, ObjectMapper mapper,
@@ -96,6 +104,21 @@ public class MarketingDraftWorkflowService {
         String messageId = request.path("messageId").textValue();
         String workflowId = request.path("workflowId").textValue();
         boolean initial = "REQUEST".equals(request.path("kind").textValue());
+        var continuation=com.bkanent.common.authz.HrHandoffStoreContinuation.parse(workflowId);
+        if(continuation!=null){
+            if(!hrStoreContinuation||!actor.run().equals(workflowId)||(!SAVE.equals(action)&&!MarketingDraftWorkflowHandler.SUBMIT.equals(action)))
+                throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+            if(initial){
+                var p=request.path("payload");
+                if(SAVE.equals(action)&&(p.has("expectedDraft")||p.has("clearImages")
+                        ||!"legacy-local".equals(p.at("/listingRef/sourceSystem").textValue())
+                        ||!Long.toString(continuation.listing()).equals(p.at("/listingRef/sourceId").textValue())))
+                    throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+                if(!SAVE.equals(action)&&(!p.path("selectedAssets").isArray()||!p.path("selectedAssets").isEmpty()
+                        ||!store.originatedInRun(p.at("/draft/contentId").asText(),actor.owner(),actor.run(),actor.session())))
+                    throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+            }
+        }
         String taskId = initial ? messageId : request.path("payload").path("agentTaskId").textValue();
         if (taskId == null || messageId == null || workflowId == null) throw invalidCheckpoint();
         // The original, signed REQUEST envelope ID is stable across retries with fresh SDK task IDs.
@@ -183,6 +206,8 @@ public class MarketingDraftWorkflowService {
                 store.linkSaveReceipt(task, actor, messageId, result);
             }
         }
+        if(hrStoreSave!=null)hrStoreSave.record(task,request,result,next.stage(),initial);
+        if(hrStoreReview!=null)hrStoreReview.record(task,request,result,next.stage(),initial,now);
         reauthorize.run(); // expired proofs cannot commit a transition that acquired locks slowly
         return result;
     }
@@ -465,6 +490,8 @@ public class MarketingDraftWorkflowService {
         }
         JsonNode source = listingObservation(task, request, listingRef, CREATE_PURPOSE, now);
         if (source == null) return sourceFailure(request, result);
+        var handoff=com.bkanent.common.authz.HrHandoffStoreContinuation.parse(task.run());
+        if(handoff!=null&&!wireExactContinuation(handoff,listingRef,source))return draftUnavailable(result);
         String id = previous == null ? "mwd-" + UUID.randomUUID() : previous.id();
         long revision = previous == null ? 1 : Math.incrementExact(previous.version());
         if (previous == null) store.newDraft(id, task.owner());
@@ -535,6 +562,11 @@ public class MarketingDraftWorkflowService {
             return sourceFailure(request, result);
         }
         JsonNode original = draft.listingSnapshot();
+        var handoff=com.bkanent.common.authz.HrHandoffStoreContinuation.parse(task.run());
+        if(handoff!=null&&(!wireExactContinuation(handoff,listingRef,source)||!sameSource(original,source))){
+            releaseReview(draft);
+            return draftUnavailable(result);
+        }
         boolean priceChanged = !samePrice(original, source);
         // Only public facts available in this 1.0 snapshot participate; a same-price fingerprint change is ambiguous.
         if (!original.path("facts").equals(source.path("facts")) || (!priceChanged && !sameSource(original, source))) {
@@ -786,6 +818,13 @@ public class MarketingDraftWorkflowService {
     private static void putWireLong(ObjectNode node, String key, long value) {
         if (value <= Integer.MAX_VALUE) node.put(key, (int) value);
         else node.put(key, value);
+    }
+
+    private static boolean wireExactContinuation(com.bkanent.common.authz.HrHandoffStoreContinuation handoff,JsonNode ref,JsonNode source){
+        var listing=Long.toString(handoff.listing());
+        return "legacy-local".equals(ref.path("sourceSystem").textValue())&&listing.equals(ref.path("sourceId").textValue())
+                &&listing.equals(source.path("listingId").textValue())&&("listing-v"+handoff.listingVersion()).equals(source.path("listingVersion").textValue())
+                &&"ON_SALE".equals(source.path("listingStatus").textValue());
     }
 
     private ObjectNode projectSource(JsonNode ref, JsonNode source) {

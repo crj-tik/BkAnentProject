@@ -78,6 +78,23 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
         this.inquiryDomainService = inquiryDomainService;
     }
 
+    private com.bkanent.customer.service.CustomerHrCaseBusinessFence caseFence;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindHrCaseFence(com.bkanent.customer.service.CustomerHrCaseBusinessFence fence) { this.caseFence=fence; }
+
+    private com.bkanent.customer.service.CustomerHrCreationCoverage hrCreationCoverage;
+    private com.bkanent.customer.service.CustomerHrLifecycleCoverage hrLifecycleCoverage;
+
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    public void setHrLifecycleCoverage(com.bkanent.customer.service.CustomerHrLifecycleCoverage coverage) {
+        this.hrLifecycleCoverage=coverage;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    public void setHrCreationCoverage(com.bkanent.customer.service.CustomerHrCreationCoverage coverage) {
+        this.hrCreationCoverage=coverage;
+    }
+
     private CustomerProfileCreationOrigin profileCreationOrigin;
 
     @Autowired
@@ -92,12 +109,14 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
         validateProfileRequest(request);
         long brokerId = com.bkanent.common.authz.AuthzRequestScope.requireBrokerIdentity();
         requireSubmittedBroker(request.brokerId(), brokerId);
+        if(caseFence!=null)caseFence.checkProfileAdmission();
         CustomerEntity entity = new CustomerEntity();
         entity.setBrokerId(brokerId);
         entity.setOwnerUserId(com.bkanent.common.authz.AuthzRequestScope.actorId());
         applyProfile(entity, request);
         customerDomainService.save(entity);
         if (profileCreationOrigin != null) profileCreationOrigin.record(entity);
+        if (hrCreationCoverage != null) hrCreationCoverage.profile(entity.getId());
         log.info("新增客户档案成功，customerId={}，姓名={}", entity.getId(), entity.getName());
         return customerConverter.toProfile(entity);
     }
@@ -118,7 +137,8 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
     @Transactional(rollbackFor = Exception.class)
     public void deleteProfile(Long customerId) {
         requireCustomer(customerId, "customer.delete.own", "customer.delete.all");
-        customerDomainService.removeById(customerId);
+        boolean removed=customerDomainService.removeById(customerId);
+        if (removed && hrLifecycleCoverage!=null) hrLifecycleCoverage.profileDeleted(customerId);
         log.info("删除客户档案成功，customerId={}", customerId);
     }
 
@@ -140,6 +160,7 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
         if (request == null) request = new CustomerQueryRequest(null, null, null, null, null, null);
         return customerDomainService.searchProfiles(request, acrossOwners ? null : AuthzRequestScope.actorId(),
                 acrossOwners ? null : AuthzRequestScope.businessIdentity("BROKER")).stream()
+                .filter(c->caseFence==null || caseFence.visibleProfile(c.getId(),c.getOwnerUserId(),c.getBrokerId()))
                 .map(customerConverter::toProfile)
                 .toList();
     }
@@ -381,9 +402,16 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
     }
 
     private CustomerEntity loadCustomer(Long customerId) {
-        CustomerEntity customer = customerDomainService.getById(customerId);
+        boolean lock=caseFence!=null && org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()
+                && !org.springframework.transaction.support.TransactionSynchronizationManager.isCurrentTransactionReadOnly();
+        CustomerEntity customer = lock ? customerDomainService.getOne(new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<CustomerEntity>()
+                    .eq(CustomerEntity::getId,customerId).last("FOR UPDATE")) : customerDomainService.getById(customerId);
         if (customer == null) {
             throw new IllegalArgumentException("客户档案不存在: " + customerId);
+        }
+        if (caseFence!=null) {
+            if (lock) caseFence.requireProfileWrite(customer.getId(),customer.getOwnerUserId(),customer.getBrokerId());
+            else caseFence.profile(customer.getId(),customer.getOwnerUserId(),customer.getBrokerId());
         }
         return customer;
     }

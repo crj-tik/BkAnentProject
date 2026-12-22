@@ -37,6 +37,11 @@ public class RootDerivativeDraftService {
             new RootDerivativeGrantService.GrantRef(rs.getString(6), 1), rs.getString(7));
     private final JdbcTemplate jdbc;
     private final RootDerivativeGrantService grants;
+    private MarketingHrDirectSourceManagement nativePrivate;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindNativePrivate(MarketingHrDirectSourceManagement manager){nativePrivate=manager;}
+    private MarketingHrMediaOrigin hrMedia;
+    @org.springframework.beans.factory.annotation.Autowired(required=false) void bindHrMediaOrigin(MarketingHrMediaOrigin source){hrMedia=source;}
 
     public RootDerivativeDraftService(JdbcTemplate jdbc, RootDerivativeGrantService grants) {
         this.jdbc = jdbc;
@@ -58,13 +63,16 @@ public class RootDerivativeDraftService {
         grants.requireSourceUse(actor, source, grant, use);
         var stored = byRequest(actor, requestId);
         if (stored != null) return exact(stored, source, grant, use, hash);
+        Draft created;
         try {
-            return insert(actor, requestId, source, grant, use, hash, bytes);
+            created=insert(actor, requestId, source, grant, use, hash, bytes);
         } catch (DuplicateKeyException collision) {
             stored = byRequest(actor, requestId);
             if (stored == null) throw conflict();
             return exact(stored, source, grant, use, hash);
         }
+        if(hrMedia!=null)hrMedia.derivative(actor,requestId,created,null);
+        return created;
     }
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
@@ -79,10 +87,11 @@ public class RootDerivativeDraftService {
         var replay = byRequest(creator, requestId);
         if (replay != null) return exactRestoration(replay, original, replacementGrant, event.revocationRef());
 
+        if(nativePrivate!=null)nativePrivate.preventNativePrivateMutation(originalId);
         // This entry restores only a never-published private draft's stored v1, never a published work or private edit head.
         if (Boolean.TRUE.equals(jdbc.query("SELECT 1 FROM marketing_root_derivative_publication WHERE image_uuid=?",
                 (org.springframework.jdbc.core.ResultSetExtractor<Boolean>) rs -> rs.next(), originalId.toString()))) throw conflict();
-        byte[] bytes = png(originalId);
+        byte[] bytes = basePng(originalId,creator);
         if (bytes == null || !DraftImageLibraryService.sha256(bytes).equals(original.image().contentHash())) throw conflict();
         Draft restored;
         try {
@@ -97,6 +106,7 @@ public class RootDerivativeDraftService {
                 INSERT INTO marketing_derivative_draft_restoration(restored_uuid,original_uuid,prior_revocation_id)
                 VALUES (?,?,?)
                 """, restored.image().imageUuid().toString(), originalId.toString(), event.revocationRef());
+        if(hrMedia!=null)hrMedia.derivative(creator,requestId,restored,originalId);
         return new Restoration(restored, originalId, original.directGrant().grantId(), event.revocationRef());
     }
 
@@ -183,12 +193,20 @@ public class RootDerivativeDraftService {
 
     @Transactional(readOnly = true)
     public Draft get(UUID id) {
-        return owned(id, actor());
+        long actor=actor();
+        var delegated=privateEdition(id,actor,"");
+        return owned(id,delegated==null?actor:delegated.author());
     }
 
     @Transactional(readOnly = true)
     public byte[] png(UUID id) {
         long actor = actor();
+        var delegated=privateEdition(id,actor,"/image");
+        if(delegated!=null&&delegated.version()!=1)return null;
+        return basePng(id,delegated==null?actor:delegated.author());
+    }
+
+    byte[] basePng(UUID id,long actor) {
         var result = jdbc.query("SELECT png_bytes,content_hash FROM marketing_root_derivative_draft WHERE image_uuid=? AND creator_id=?",
                 (rs, row) -> {
                     var png = rs.getBytes(1);
@@ -228,6 +246,7 @@ public class RootDerivativeDraftService {
             AuthzRequestScope.requireOperation(WRITE);
             return new ImageRef(id, previous.revision(), hash);
         }
+        if(nativePrivate!=null)nativePrivate.preventNativePrivateMutation(id);
         var head = headOf(original.image());
         if (head.version() != version || !basedOn.equals(head.contentHash())) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
         AuthzRequestScope.requireOperation(WRITE);
@@ -241,7 +260,9 @@ public class RootDerivativeDraftService {
 
     @Transactional(readOnly = true)
     public ImageRef editHead(UUID id) {
-        var draft = owned(id, actor());
+        long actor=actor();
+        var delegated=privateEdition(id,actor,"/edit-head");
+        var draft=owned(id,delegated==null?actor:delegated.author());
         if (draft == null) return null;
         var head = headOf(draft.image());
         AuthzRequestScope.requireOperation(WRITE);
@@ -251,9 +272,14 @@ public class RootDerivativeDraftService {
     @Transactional(readOnly = true)
     public byte[] editPng(UUID id, long version, String hash) {
         long creator = actor();
+        var delegated=privateEdition(id,creator,"/editions/"+version+"/"+hash);
+        if(delegated!=null){
+            if(version!=delegated.version()||!delegated.hash().equals(hash))return null;
+            creator=delegated.author();
+        }
         var draft = owned(id, creator);
         if (draft == null || version < 1 || hash == null) return null;
-        if (version == 1) return draft.image().contentHash().equals(hash) ? png(id) : null;
+        if (version == 1) return draft.image().contentHash().equals(hash) ? basePng(id,creator) : null;
         var png = jdbc.query("""
                 SELECT e.png_bytes FROM marketing_root_derivative_edit e
                 JOIN marketing_root_derivative_draft d ON d.image_uuid=e.image_uuid AND d.creator_id=?
@@ -262,6 +288,14 @@ public class RootDerivativeDraftService {
                 creator, id.toString(), version, hash);
         AuthzRequestScope.requireOperation(WRITE);
         return png != null && png.length <= AuthzContract.MAX_BODY_BYTES && DraftImageLibraryService.sha256(png).equals(hash) ? png : null;
+    }
+
+    Draft ownForPublication(UUID id,long actor){return owned(id,actor);}
+    void fenceNativePrivateMutation(UUID id){if(nativePrivate!=null)nativePrivate.preventNativePrivateMutation(id);}
+
+    private MarketingHrDirectSourceManagement.PrivateEdition privateEdition(UUID id,long actor,String suffix){
+        return nativePrivate==null?null:nativePrivate.exactNativePrivate(id,actor,"DERIVATIVE_DRAFT",
+                "/marketing/draft-images/derivative-drafts/"+id+suffix);
     }
 
     private ImageRef headOf(ImageRef original) {

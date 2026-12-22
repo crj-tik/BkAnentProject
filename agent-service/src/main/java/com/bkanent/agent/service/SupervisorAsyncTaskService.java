@@ -35,6 +35,9 @@ import java.util.concurrent.RejectedExecutionException;
 
 @Service
 public class SupervisorAsyncTaskService {
+    private com.bkanent.agent.workflow.AgentHrScopeAdmission hrAdmission;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindHrScopeAdmission(com.bkanent.agent.workflow.AgentHrScopeAdmission scope){hrAdmission=scope;}
     private static final Logger LOGGER = LoggerFactory.getLogger(SupervisorAsyncTaskService.class);
     private static final String LOCAL_WORKFLOW = "LOCAL_WORKFLOW";
     private static final String WAITING_USER_APPROVAL = "WAITING_USER_APPROVAL";
@@ -230,8 +233,12 @@ public class SupervisorAsyncTaskService {
         entity.setOriginalRequestJson(writeJson(request));
         entity.setAttemptCount(0);
         entity.setNextAttemptAtMs(System.currentTimeMillis());
-        if (ragCredentials != null) ragCredentials.capture(entity.getTaskId(), entity.getUserId());
-        agentAsyncTaskMapper.insert(entity);
+        java.util.function.Supplier<Integer> insert=()->{
+            if(ragCredentials!=null)ragCredentials.capture(entity.getTaskId(),entity.getUserId());
+            return agentAsyncTaskMapper.insert(entity);
+        };
+        if(hrAdmission==null)insert.get();
+        else hrAdmission.create(com.bkanent.agent.workflow.AgentHrScopeAdmission.Kind.ASYNC_TASK,asyncTaskId,entity.getUserId(),insert);
         publish(sessionId, taskId, selectedAgentId, "supervisor.async.accepted", withGovernanceMetadata(Map.of(
                 "asyncTaskId", asyncTaskId,
                 "mode", mode,

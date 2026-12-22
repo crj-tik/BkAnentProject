@@ -232,13 +232,20 @@ public class TradeMarketingDraftController {
     public ResponseEntity<ApiResponse<TradeMarketingImageCandidateService.GroupConfirmationReceipt>> confirmImageGroupInternally(
             @PathVariable(name = "draftId") String id, @PathVariable(name = "groupId") String group,
             @RequestBody byte[] raw) {
-        var input = readGroupObject(raw, 7);
+        var input=readGroupObject(raw,7,"internalMq");
+        com.bkanent.marketing.campaign.MarketingHrInternalCaseMq.GroupRoute internal=null;
+        if(input.has("internalMq")){
+            var route=input.path("internalMq");
+            if(!route.isObject()||route.size()!=3)throw invalidGroupInput();
+            internal=new com.bkanent.marketing.campaign.MarketingHrInternalCaseMq.GroupRoute(groupLong(route,"departmentId"),
+                groupLong(route,"operatorUserId"),groupLong(route,"reviewerUserId"));
+        }
         var confirmation = input.path("humanReviewedDeidentification");
         // 人工确定的是整个图文组合，而不是任意一张或后端推断的默认决定。
         if (!confirmation.isBoolean() || !confirmation.booleanValue()) throw invalidGroupInput();
         var command = new TradeMarketingImageCandidateService.GroupConfirmationRequest(groupString(input, "requestId"),
                 groupString(input, "submissionId"), groupLong(input, "revision"), groupString(input, "contentDigest"),
-                groupString(input, "groupHash"), groupPreviewInput(input), true);
+                groupString(input, "groupHash"), groupPreviewInput(input), true,internal);
         return ResponseEntity.ok().cacheControl(CacheControl.noStore().cachePrivate())
                 .body(ApiResponse.ok(images.confirmImageGroupInternally(id, group, command)));
     }
@@ -302,7 +309,8 @@ public class TradeMarketingDraftController {
         return java.util.List.of(hashes.get(0).textValue(), hashes.get(1).textValue());
     }
 
-    private JsonNode readGroupObject(byte[] raw, int fields) {
+    private JsonNode readGroupObject(byte[] raw,int fields){return readGroupObject(raw,fields,null);}
+    private JsonNode readGroupObject(byte[] raw,int fields,String optional) {
         // 由原始 JSON 保留重复键判定，不折叠为最后一项。
         if (raw == null || raw.length == 0 || raw.length > 4096) throw invalidGroupInput();
         JsonNode input;
@@ -311,7 +319,7 @@ public class TradeMarketingDraftController {
         } catch (IOException invalid) {
             throw invalidGroupInput();
         }
-        if (input == null || !input.isObject() || input.size() != fields) throw invalidGroupInput();
+        if(input==null||!input.isObject()||input.size()!=fields+(optional!=null&&input.has(optional)?1:0))throw invalidGroupInput();
         return input;
     }
 

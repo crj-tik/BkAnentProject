@@ -104,6 +104,15 @@ class Fixture(BaseHTTPRequestHandler):
             self.reply("image/png", (root / "replacement-synthetic.png").read_bytes())
         elif route.path in finding_paths and not route.query and finding_paths[route.path].is_file():
             self.reply("image/png", finding_paths[route.path].read_bytes())
+        elif sys.argv[1] == "serve-hr-case-mq" and not route.query:
+            import re
+            uuid = r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}"
+            match = re.fullmatch(r"/case-fixtures/([1-9][0-9]{0,17}/"+uuid+"/"+uuid+r"/v1[.]png)", route.path)
+            if match and (root/"hr-case-mq-objects"/match[1]).is_file():
+                # 本轮图的确切对象键，只回读当前回环系统写过签名证明的合成图，禁止目录枚举或上传。
+                self.reply("image/png", (root/"hr-case-mq-objects"/match[1]).read_bytes())
+            else:
+                self.send_error(404)
         else:
             self.send_error(404)
 

@@ -43,6 +43,7 @@ public class ListingSigningReturnService {
             // 重试也要先核权限；首次退回只接受当前待审版本，保留原主位给经纪人补正。
             var previous = journal.replay(actor, RETURN, in.requestId(), hash);
             if (previous != null) return previous;
+            versions.requireSigningMutationOpen(listing,signing);
             String id = signing.toString();
             String hold = in.holdId().toString();
             journal.advance(listing, id, hold, expected, PENDING, CORRECTION);
@@ -61,7 +62,7 @@ public class ListingSigningReturnService {
 
     static boolean canReturnObject(ListingSigningCurrentVersionService versions, ListingSigningReturnScopeProperties scope,
                                    long listing, UUID signing, ListingSigningCurrentVersionService.LockedListing owner) {
-        if (!AuthzRequestScope.hasOperation(OPERATION)) return false;
+        if (!AuthzRequestScope.hasOperation(OPERATION) || versions.designatedFollowUp(listing,signing)) return false;
         if (versions.canReviewCompany(listing, signing)) return true;
         long actor = AuthzRequestScope.actorId();
         // 旧管理员仍需本动作的逐房授权，仍不能办理本人参与的双经纪签约。

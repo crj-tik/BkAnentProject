@@ -75,7 +75,7 @@ public final class ListingSnapshotWorkflowHandler implements A2aTerminalAction {
                 .put("sourceAgent", AGENT).put("targetAgent", "supervisor").put("action", ACTION)
                 .put("contractVersion", VERSION).put("sentAt", Instant.now().toString()).put("status", "SUCCEEDED");
         try {
-            var item = source.readWorkflowSnapshot(ref);
+            var item = source.readWorkflowSnapshot(ref,request.at("/payload/purpose").textValue(),request.path("workflowId").textValue());
             if (item.status() == ListingSourceStatus.NOT_ACCESSIBLE) {
                 result.putObject("payload").put("status", "UNAVAILABLE");
             } else {

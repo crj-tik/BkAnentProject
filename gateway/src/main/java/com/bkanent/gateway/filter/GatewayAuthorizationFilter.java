@@ -181,7 +181,7 @@ public class GatewayAuthorizationFilter {
         return value.regionMatches(true, 0, "Bearer ", 0, 7) ? value.substring(7).trim() : value;
     }
 
-    private ServerHttpRequest stripTrustedHeaders(ServerHttpRequest request) {
+    static ServerHttpRequest stripTrustedHeaders(ServerHttpRequest request) {
         return request.mutate().headers(headers -> {
             for (String name : List.copyOf(headers.keySet())) {
                 String lower = name.toLowerCase(Locale.ROOT);

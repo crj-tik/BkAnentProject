@@ -49,7 +49,8 @@ final class CustomerSignedHttpFixture {
                 now, now + 60, now + 300, identities, AuthzContract.ALGORITHM, "f", null), keys.getPrivate());
         var freshness = AuthzSignature.sign(new AuthzFreshness(u, 1, 0, AuthorizationStatus.ACTIVE, digest, now, now + 30, nonce,
                 AuthzContract.ALGORITHM, "f", null), keys.getPrivate());
-        var builder = "POST".equals(method) ? post(uri).contentType(MediaType.APPLICATION_JSON).content(bytes) : get(uri);
+        var builder = request(org.springframework.http.HttpMethod.valueOf(method),uri);
+        if (bytes.length!=0) builder.contentType(MediaType.APPLICATION_JSON).content(bytes);
         return builder.header("Authorization", "Bearer " + token)
                 .header(AuthzTransportHeaders.REQUEST_BINDING_HEADER, AuthzWireCodec.encodeBinding(binding))
                 .header(AuthzTransportHeaders.RESPONSE_HEADER, AuthzWireCodec.encodeResponse(new AuthzResponse(snapshot, auth, freshness)));

@@ -172,6 +172,12 @@ public class TradeMarketingImageCandidateService {
                 lockOwnerHead(id, actor);
                 var repeated = imageGroups.byRequest(actor, input.requestId());
                 if (repeated != null) return groupReplay(id, input, actor, repeated);
+                // 具名内部确认和原授权同事务写入；持原稿头锁做当前读，不能改同版原图顺序或追加并行图组。
+                if (internalCaseMq != null && !jdbc.queryForList("""
+                        SELECT confirmation_id FROM marketing_trade_image_group_confirmation
+                        WHERE draft_id=? AND revision=? AND actor_user_id=? AND request_id LIKE 'hr-mq-internal:%'
+                        FOR UPDATE
+                        """, String.class, id, input.revision(), actor).isEmpty()) throw conflict();
                 // 所有外部读取已完成；写锁按图片 UUID 顺序，与用户选图展示顺序无关。
                 for (var prepared : List.of(first, second).stream()
                         .sorted(java.util.Comparator.comparing(value -> value.candidate().imageUuid())).toList()) {
@@ -307,13 +313,21 @@ public class TradeMarketingImageCandidateService {
         }));
     }
 
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private com.bkanent.marketing.campaign.MarketingHrInternalCaseMq internalCaseMq;
+
     public GroupConfirmationReceipt confirmImageGroupInternally(String id, String groupId, GroupConfirmationRequest command) {
         long actor = TradeMarketingImageFindingService.reviewer();
         if (command == null || !command.humanReviewedDeidentification()
                 || !matches(command.requestId(), "[A-Za-z0-9._:-]{1,96}")) throw invalid();
-        return decideGroup(id, groupId, command.requestId(), command.submissionId(), command.revision(),
-                command.contentDigest(), command.groupHash(), command.previewSha256(), null, actor,
-                () -> ensureGroupReviewer(actor), drafts::checkCandidate, null).confirmation();
+        var route=command.internalMq();
+        if(command.requestId().startsWith("hr-mq-internal:")||route!=null&&internalCaseMq==null)throw denied();
+        String key=route==null?command.requestId():"hr-mq-internal:"+AuthzCanonicalHash.bodyHash(
+            (command.requestId()+"\n"+route.departmentId()+"\n"+route.operatorUserId()+"\n"+route.reviewerUserId())
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        var saved=decideGroup(id,groupId,key,command.submissionId(),command.revision(),command.contentDigest(),command.groupHash(),
+            command.previewSha256(),null,actor,()->ensureGroupReviewer(actor),drafts::checkCandidate,null,route).confirmation();
+        return route==null?saved:saved.withInternalReview("mgi-"+saved.confirmationId().substring(4));
     }
 
     public GroupFindingReceipt returnImageGroupInternally(String id, String groupId, GroupFindingRequest command) {
@@ -343,6 +357,12 @@ public class TradeMarketingImageCandidateService {
             String contentDigest, String groupHash, List<String> previews, TradeMarketingImageFindingService.FindingReason reason,
             long actor, Runnable authorize, java.util.function.Consumer<ListingMarketingCandidateCheckInput> check,
             TradeMarketingDraftService.SaleOrigin origin) {
+        return decideGroup(id,groupId,key,submissionId,revision,contentDigest,groupHash,previews,reason,actor,authorize,check,origin,null);
+    }
+    private GroupInternalDecision decideGroup(String id,String groupId,String key,String submissionId,long revision,
+            String contentDigest,String groupHash,List<String> previews,TradeMarketingImageFindingService.FindingReason reason,
+            long actor,Runnable authorize,java.util.function.Consumer<ListingMarketingCandidateCheckInput> check,
+            TradeMarketingDraftService.SaleOrigin origin,com.bkanent.marketing.campaign.MarketingHrInternalCaseMq.GroupRoute route) {
         authorize.run();
         if (revision < 1 || !matches(submissionId, "mgs-" + UUID_PATTERN) || !matches(contentDigest, "[a-f0-9]{64}")
                 || !matches(groupHash, "[a-f0-9]{64}") || previews == null || previews.size() != 2
@@ -370,6 +390,8 @@ public class TradeMarketingImageCandidateService {
                     return new GroupInternalDecision(null, groupFindingReplay(group, submitted, reason, saved, authorize));
                 }
                 var confirmed = groupSubmissions.insertConfirmation(actor, key, submitted, previews);
+                if(route!=null)internalCaseMq.recordGroupAuthor(new TradeCaseGroupRightSubject.Target(
+                    id,revision,groupId,groupHash,submissionId,confirmed.confirmationId()),route);
                 authorize.run();
                 return new GroupInternalDecision(confirmed, null);
             }));
@@ -506,7 +528,7 @@ public class TradeMarketingImageCandidateService {
 
     private TradeCaseGroupRightSubject.Subject currentSourceGroup(long actor, TradeCaseGroupRightSubject.Target target) {
         TradeMarketingDraftService.ensureActor(actor);
-        var subject = groupRightsSubject.lock(actor, target);
+        var subject = groupRightsSubject.lockOwnerSource(actor, target);
         // 非作者、退回、旧稿、错图版均不给出权威核验；没有通用角色代查能力。
         if (subject == null) throw denied();
         return subject;
@@ -1101,7 +1123,9 @@ public class TradeMarketingImageCandidateService {
     public record GroupFindingView(String groupId, boolean currentRevision, String state,
             @JsonInclude(JsonInclude.Include.NON_NULL) GroupFindingReceipt receipt, boolean publishable) { }
     public record GroupConfirmationRequest(String requestId, String submissionId, long revision, String contentDigest,
-                                           String groupHash, List<String> previewSha256, boolean humanReviewedDeidentification) {
+                                           String groupHash, List<String> previewSha256, boolean humanReviewedDeidentification,
+                                           com.bkanent.marketing.campaign.MarketingHrInternalCaseMq.GroupRoute internalMq) {
+        public GroupConfirmationRequest(String k,String s,long r,String c,String g,List<String> p,boolean ok){this(k,s,r,c,g,p,ok,null);}
         public GroupConfirmationRequest {
             if (previewSha256 != null) previewSha256 = java.util.Collections.unmodifiableList(
                     new java.util.ArrayList<>(previewSha256));
@@ -1109,7 +1133,16 @@ public class TradeMarketingImageCandidateService {
     }
     public record GroupConfirmationReceipt(String confirmationId, String submissionId, String groupId, String draftId,
                                            long revision, String groupHash, String contentDigest, List<String> previewSha256,
-                                           Instant confirmedAt, String status, boolean publishable) { }
+                                           Instant confirmedAt, String status, boolean publishable,
+                                           @JsonInclude(JsonInclude.Include.NON_NULL) String internalReviewRef) {
+        public GroupConfirmationReceipt(String i,String s,String g,String d,long r,String h,String c,List<String> p,Instant at,String state,boolean pub){
+            this(i,s,g,d,r,h,c,p,at,state,pub,null);
+        }
+        GroupConfirmationReceipt withInternalReview(String ref){
+            return new GroupConfirmationReceipt(confirmationId,submissionId,groupId,draftId,revision,groupHash,contentDigest,previewSha256,
+                confirmedAt,status,publishable,ref);
+        }
+    }
     public record GroupConfirmationView(String groupId, boolean currentRevision, String state,
             @JsonInclude(JsonInclude.Include.NON_NULL) GroupConfirmationReceipt receipt, boolean publishable) { }
     public record GroupReviewTask(String submissionId, String groupId, String draftId, long revision,

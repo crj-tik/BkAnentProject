@@ -1,6 +1,8 @@
 package com.bkanent.agent.workflow;
 
 import com.bkanent.agent.authorization.AgentAuthorizationScope;
+import com.bkanent.common.authz.HrHandoffCompletionEvidence;
+import com.bkanent.common.authz.HrHandoffCompletionEvidence.*;
 import com.bkanent.agent.authorization.AgentExecutionBindingCoordinator;
 import com.bkanent.agent.client.SupervisedWorkflowTransport;
 import com.bkanent.agent.orchestration.OrchestrationStore;
@@ -26,6 +28,7 @@ import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import static com.bkanent.agent.client.SupervisedWorkflowTransport.*;
 import static org.assertj.core.api.Assertions.*;
@@ -71,6 +74,445 @@ class SupervisedPublicationCoordinatorTest {
         hashes = new OrchestrationStore(jdbc, json);
         lane = restart(START);
         when(transport.publicationConfigured()).thenReturn(true);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+    void signedHrFollowUpPreservesRealOriginalClickConfirmationAndDeadline(boolean login) throws Exception {
+        var jdbc=new JdbcTemplate(database);
+        var file=java.nio.file.Path.of("scripts/verification/fixtures/agent-hr-publication-follow-up.sql");
+        if(!java.nio.file.Files.isRegularFile(file)) file=java.nio.file.Path.of("..").resolve(file);
+        jdbc.execute(java.nio.file.Files.readString(file).replace(" CHARACTER SET ascii COLLATE ascii_bin","").replace(" ENGINE=InnoDB", ""));
+        when(transport.exchangePublication(eq(DEPARTMENT),anyString(),anyString(),eq(SESSION),any())).thenAnswer(call->{
+            JsonNode wire=call.getArgument(4);
+            if("REQUEST".equals(wire.path("kind").asText())) return waitResult(wire,"hr-first",false,plan(DEPARTMENT));
+            return login?waitResult(wire,"hr-old-login",true,plan(DEPARTMENT)):receipt(wire,"OUTCOME_UNKNOWN");
+        });
+        var first=command("hr-prepare",prepare()); var acted=command("hr-original-click",decision("PUBLISH",first));
+        assertThat(acted.path("status").asText()).isEqualTo(login?"WAITING_LOGIN":"OUTCOME_UNKNOWN");
+        var old=store.command(RUN,"hr-original-click");
+        var key=java.security.KeyPairGenerator.getInstance("Ed25519"); var central=key.generateKeyPair();var auth=key.generateKeyPair();var agent=key.generateKeyPair();
+        var clock=Clock.fixed(START.plusSeconds(1),ZoneOffset.UTC);
+        var lane=new AgentHrPublicationFollowUp(jdbc,json,11,new Pin("central",central.getPublic()),new Pin("hr-auth",auth.getPublic()),clock);
+        var source=new com.bkanent.common.authz.HrHandoffCustomerOriginRpc.CaseSource(java.util.UUID.randomUUID(),11,42,43,"c".repeat(64));
+        var loc=new AgentHrPublicationFollowUp.Locator(DEPARTMENT,RUN,"hr-original-click");
+        var scratch=new Target(source,111,1,HASH);
+        var item=lane.observe(scratch,loc);
+        assertThat(item.planDeadline()).isEqualTo(START.plusSeconds(120).toEpochMilli());
+        assertThat(item.loginDeadline()).isEqualTo(login?START.plusSeconds(90).toEpochMilli():null);
+        var family=login?Family.AGENT_WAIT_LOGIN:Family.AGENT_UNKNOWN_RESULT;
+        var manifest=new java.util.ArrayList<String>();
+        manifest.add("HR_CASE_SET_V1:"+HrHandoffCompletionEvidence.caseKey(source,111));
+        for(var d:Domain.values()) {
+            manifest.add(d.name()+":"+HASH);
+            for(var f:Family.values()) if(f.domain()==d) {
+                manifest.add(f.name()+":"+HASH+":"+(f==family?1:0));
+                if(f==family) manifest.add(item.pointer()+":"+item.version());
+            }
+        }
+        String snapshot=String.join("\n",manifest);var finalTarget=new Target(source,111,1,HrHandoffCompletionEvidence.digest(snapshot));
+        var accept=hrTestSeal(Action.RECIPIENT_ACCEPT,finalTarget,java.util.UUID.randomUUID(),43,83,finalTarget.manifestDigest(),auth.getPrivate());
+        var review=hrTestSeal(Action.INDEPENDENT_REVIEW,finalTarget,java.util.UUID.randomUUID(),107,83,hrActionDigest(finalTarget,accept),auth.getPrivate());
+        String approved=hrActionDigest(finalTarget,review);
+        var prepared=java.util.Map.of(Domain.CUSTOMER,"e".repeat(64),Domain.LISTING,"d".repeat(64),Domain.MARKETING,"f".repeat(64),Domain.AGENT,"b".repeat(64));
+        String fence=HrHandoffCompletionEvidence.digest(approved+"\n"+String.join("\n",java.util.Arrays.stream(Domain.values()).map(prepared::get).toList()));
+        var internal=java.util.UUID.nameUUIDFromBytes(("activate:"+finalTarget.binding()+":"+review.request()).getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        var activated=hrTestSeal(Action.ACTIVATE,finalTarget,internal,107,83,fence,auth.getPrivate());
+        long now=clock.instant().getEpochSecond();
+        var uns=new AgentHrPublicationFollowUp.Order(finalTarget,loc,item,snapshot,approved,prepared,accept,review,activated,java.util.UUID.randomUUID(),now,now+8,"central",null);
+        var signed=new AgentHrPublicationFollowUp.Order(finalTarget,loc,item,snapshot,approved,prepared,accept,review,activated,uns.nonce(),now,now+8,"central",
+                hrSignature("bkanent:marketing-to-agent:hr-handoff:follow-up:v1",uns.bytes(),central.getPrivate()));
+        assertThatThrownBy(()->lane.applyCommitted(uns)).isInstanceOf(AuthzException.class);
+        var other=new AgentHrPublicationFollowUp(jdbc,json,11,new Pin("central",agent.getPublic()),new Pin("hr-auth",auth.getPublic()),clock);
+        assertThatThrownBy(()->other.applyCommitted(signed)).isInstanceOf(AuthzException.class);
+        jdbc.update("UPDATE agent_supervised_publication_workflow SET lease_until_ms=? WHERE run_id=?",START.plusSeconds(30).toEpochMilli(),RUN);
+        assertThatThrownBy(()->lane.applyCommitted(signed)).isInstanceOf(AuthzException.class);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_hr_publication_follow_up",Integer.class)).isZero();
+        jdbc.update("UPDATE agent_supervised_publication_workflow SET lease_until_ms=0 WHERE run_id=?",RUN);
+        assertThat(lane.applyCommitted(signed)).isEqualTo(signed.agreement());
+        assertThat(lane.applyCommitted(signed)).isEqualTo(signed.agreement());
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_hr_publication_follow_up",Integer.class)).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT receiver_user FROM agent_hr_publication_follow_up",Long.class)).isEqualTo(43L);
+        assertThat(jdbc.queryForObject("SELECT receiver_broker FROM agent_hr_publication_follow_up",Long.class)).isEqualTo(83L);
+        assertThat(jdbc.queryForObject("SELECT original_store FROM agent_hr_publication_follow_up",Long.class)).isEqualTo(111L);
+        assertThat(jdbc.queryForObject("SELECT original_department FROM agent_hr_publication_follow_up",Long.class)).isEqualTo(DEPARTMENT);
+        assertThat(jdbc.queryForObject("SELECT plan_deadline_ms FROM agent_hr_publication_follow_up",Long.class)).isEqualTo(item.planDeadline());
+        assertThat(jdbc.queryForObject("SELECT old_login_deadline_ms FROM agent_hr_publication_follow_up",Long.class)).isEqualTo(item.loginDeadline());
+        assertThat(store.command(RUN,"hr-original-click")).isEqualTo(old);
+        assertThat(read(ACTOR,DEPARTMENT)).isEqualTo(acted);
+        assertThat(read("43",DEPARTMENT)).isNull();
+        verify(transport,times(2)).exchangePublication(eq(DEPARTMENT),anyString(),anyString(),eq(SESSION),any());
+        System.out.println("HR_REAL_AGENT_ORIGINAL_CLICK_FOLLOW_UP_RECEIPT_NO_CHANNEL_OR_OLD_FACT_CHANGE_OK "+item.stage());
+    }
+
+    @Test
+    void hrAgentPhysicalAbsenceSignedOnlyAfterAllNativeFamiliesChecked() throws Exception {
+        var jdbc=new JdbcTemplate(database);
+        new org.springframework.jdbc.datasource.init.ResourceDatabasePopulator(
+                new org.springframework.core.io.ClassPathResource("workflow/supervised-draft-fixture.sql")).execute(database);
+        for(String name:List.of("agent-hr-managed-business-domain.sql","agent-hr-publication-follow-up.sql")){
+            var f=java.nio.file.Path.of("scripts/verification/fixtures",name);
+            if(!java.nio.file.Files.isRegularFile(f))f=java.nio.file.Path.of("..").resolve(f);
+            for(var sql:java.nio.file.Files.readString(f).replace(" ENGINE=InnoDB","").replace(" CHARACTER SET ascii COLLATE ascii_bin","").split(";\\s*\\n"))
+                if(!sql.isBlank())jdbc.execute(sql);
+        }
+        // 真实持久读的最小方言投影；不通过假 RPC 返回空。
+        jdbc.execute("CREATE TABLE agent_orchestration_run(run_id VARCHAR(128) PRIMARY KEY,user_id VARCHAR(128) NOT NULL)");
+        for(String name:List.of("agent_workflow_checkpoint","agent_workflow_approval_claim","agent_task_artifact"))
+            jdbc.execute("CREATE TABLE "+name+"(task_id VARCHAR(128))");
+        for(String name:List.of("agent_tool_invocation","agent_skill_snapshot"))
+            jdbc.execute("CREATE TABLE "+name+"(run_id VARCHAR(128))");
+        for(String name:List.of("agent_async_task","agent_async_workflow"))
+            jdbc.execute("CREATE TABLE "+name+"(user_id VARCHAR(128))");
+        jdbc.update("INSERT INTO agent_orchestration_run VALUES ('other-actor', '900')");
+        jdbc.update("INSERT INTO agent_workflow_checkpoint VALUES ('other-actor')");
+        var keys=java.security.KeyPairGenerator.getInstance("Ed25519");var central=keys.generateKeyPair();var local=keys.generateKeyPair();
+        var authentication=keys.generateKeyPair();var wrong=keys.generateKeyPair();
+        var market=new Pin("fixture-market",central.getPublic());var agent=new Pin("fixture-agent",local.getPublic());
+        var at=Clock.fixed(START.plusSeconds(1),ZoneOffset.UTC);
+        var domain=new AgentHrBusinessDomain(jdbc,json,11,market,new Pin("fixture-auth",authentication.getPublic()),at);
+        var off=AgentHrExecutionConfiguration.provider(domain,market,agent,local.getPrivate(),at,false);
+        var real=AgentHrExecutionConfiguration.provider(domain,market,agent,local.getPrivate(),at,true);
+        var exact=new com.bkanent.common.authz.HrHandoffCustomerOriginRpc.CaseSource(java.util.UUID.randomUUID(),11,42,43,HASH);
+        var t=new Target(exact,881,1,HASH);var n=java.util.UUID.randomUUID();
+        var q=com.bkanent.common.authz.HrHandoffAgentExecutionRpc.ScopeRequest.sign(
+            com.bkanent.common.authz.HrHandoffAgentExecutionRpc.Read.SOURCE,t,null,n,at.instant(),market,central.getPrivate());
+        assertThatThrownBy(()->off.source(q)).isInstanceOf(AuthzException.class);
+        var forged=com.bkanent.common.authz.HrHandoffAgentExecutionRpc.ScopeRequest.sign(
+            com.bkanent.common.authz.HrHandoffAgentExecutionRpc.Read.SOURCE,t,null,n,at.instant(),market,wrong.getPrivate());
+        assertThatThrownBy(()->real.source(forged)).isInstanceOf(AuthzException.class);
+        var result=real.source(q);
+        result.verify(Domain.AGENT,HrHandoffCompletionEvidence.caseKey(exact,881),n,agent,at.instant());
+        assertThat(result.cuts()).hasSize(3).allSatisfy(c->assertThat(c.items()).isEmpty());
+        var scope=com.bkanent.common.authz.HrHandoffAgentExecutionRpc.ScopeRequest.sign(
+            com.bkanent.common.authz.HrHandoffAgentExecutionRpc.Read.RIGHTS,t,result,java.util.UUID.randomUUID(),at.instant(),market,central.getPrivate());
+        assertThatThrownBy(()->real.source(scope)).isInstanceOf(AuthzException.class);
+        var right=real.rights(scope);
+        right.verify(t,result,agent,at.instant());
+        assertThat(right.departments()).isEmpty();
+        var wrongStore=new Target(exact,882,1,HASH);
+        var wrongProof=com.bkanent.common.authz.HrHandoffAgentExecutionRpc.ScopeRequest.sign(
+            com.bkanent.common.authz.HrHandoffAgentExecutionRpc.Read.RIGHTS,wrongStore,result,java.util.UUID.randomUUID(),at.instant(),market,central.getPrivate());
+        assertThatThrownBy(()->real.rights(wrongProof)).isInstanceOf(AuthzException.class);
+        jdbc.update("INSERT INTO agent_workflow_checkpoint VALUES ('legacy-without-canonical-run')");
+        assertThatThrownBy(()->real.source(q)).isInstanceOf(AuthzException.class);
+        assertThatThrownBy(()->real.rights(scope)).isInstanceOf(AuthzException.class);
+        jdbc.update("DELETE FROM agent_workflow_checkpoint WHERE task_id=?", "legacy-without-canonical-run");
+        jdbc.update("INSERT INTO agent_async_task VALUES (NULL)");
+        assertThatThrownBy(()->real.source(q)).isInstanceOf(AuthzException.class);
+        jdbc.update("DELETE FROM agent_async_task WHERE user_id IS NULL");
+        jdbc.update("INSERT INTO agent_orchestration_run VALUES ('late-original-actor',?)",ACTOR);
+        assertThatThrownBy(()->real.rights(scope)).isInstanceOf(AuthzException.class);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_hr_business_domain_state",Integer.class)).isZero();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_hr_business_domain_items",Integer.class)).isZero();
+        System.out.println("HR_AGENT_REAL_SCOPE_AND_RIGHT_SIGN_ONLY_NATIVE_ABSENCE_LEGACY_AND_LATE_WORK_UNKNOWN_OK");
+    }
+
+    @Test
+    void scopedPrepareFencesRealRootAndAsyncAdmissionsWithoutStoppingNewStoreOrSending() throws Exception {
+        var jdbc=new JdbcTemplate(database);jdbc.execute("SET MODE MySQL");
+        var pop=new org.springframework.jdbc.datasource.init.ResourceDatabasePopulator(
+             new org.springframework.core.io.ClassPathResource("workflow/supervised-draft-fixture.sql"),
+             new org.springframework.core.io.ClassPathResource("workflow/supervisor-durable-run-fixture.sql"));
+        pop.execute(database);
+        for(String name:List.of("agent-hr-managed-business-domain.sql","agent-hr-publication-follow-up.sql","agent-hr-scope-admission.sql")){
+            var f=java.nio.file.Path.of("../scripts/verification/fixtures",name);
+            for(var statement:java.nio.file.Files.readString(f).replace(" ENGINE=InnoDB","").replace(" CHARACTER SET ascii COLLATE ascii_bin","")
+                    .replace(",KEY ix_agent_hr_scope_actor(actor_id,company_id,original_store)","").split(";\\s*\\n"))
+                if(!statement.isBlank())jdbc.execute(statement);
+        }
+        for(String name:List.of("agent_workflow_approval_claim","agent_task_artifact"))jdbc.execute("CREATE TABLE "+name+"(task_id VARCHAR(128))");
+        for(String name:List.of("agent_tool_invocation","agent_skill_snapshot"))jdbc.execute("CREATE TABLE "+name+"(run_id VARCHAR(128))");
+        var base=java.nio.file.Files.readString(java.nio.file.Path.of("../sql/migrations/20261013_mysql_init_bootstrap.sql"));
+        var task=base.substring(base.indexOf("CREATE TABLE IF NOT EXISTS agent_async_task ("));
+        jdbc.execute(task.substring(0,task.indexOf(") ENGINE=InnoDB")+1).replaceAll(",\\s*KEY [^(]+\\([^)]*\\)",""));
+        var mybatis=new com.baomidou.mybatisplus.core.MybatisConfiguration();
+        var factory=new com.baomidou.mybatisplus.extension.spring.MybatisSqlSessionFactoryBean();
+        factory.setDataSource(database);factory.setConfiguration(mybatis);
+        var global=new com.baomidou.mybatisplus.core.config.GlobalConfig();
+        global.setMetaObjectHandler(new com.bkanent.agent.config.AgentMetaObjectHandler());
+        factory.setGlobalConfig(global);
+        var sessions=new org.mybatis.spring.SqlSessionTemplate(java.util.Objects.requireNonNull(factory.getObject()));
+        mybatis.addMapper(com.bkanent.agent.mapper.AgentAsyncTaskMapper.class);
+        mybatis.addMapper(com.bkanent.agent.mapper.AgentAsyncWorkflowMapper.class);
+        var g=mock(com.bkanent.agent.service.SupervisorGovernanceService.class);
+        when(g.extractGovernanceMetadata(org.mockito.ArgumentMatchers.<Map<String,Object>>any())).thenReturn(Map.of());
+        var stream=mock(com.bkanent.agent.stream.SessionStreamService.class);
+        var taskService=new com.bkanent.agent.service.SupervisorAsyncTaskService(null,null,null,stream,null,g,null,
+                sessions.getMapper(com.bkanent.agent.mapper.AgentAsyncTaskMapper.class),json,new com.bkanent.agent.config.DistributedAgentProperties(),null);
+        var workflowService=new com.bkanent.agent.service.SupervisorAsyncWorkflowService(null,stream,null,g,null,
+                sessions.getMapper(com.bkanent.agent.mapper.AgentAsyncWorkflowMapper.class),json,new com.bkanent.agent.config.DistributedAgentProperties(),null);
+        var drafts=new SupervisedDraftStore(jdbc,json,new DataSourceTransactionManager(database));
+        var clock=Clock.fixed(START.plusSeconds(1),ZoneOffset.UTC);
+        var gen=java.security.KeyPairGenerator.getInstance("Ed25519");var m=gen.generateKeyPair();var al=gen.generateKeyPair();var au=gen.generateKeyPair();
+        var market=new Pin("fixture-market",m.getPublic());var lp=new Pin("fixture-agent",al.getPublic());
+        var released=new java.util.concurrent.atomic.AtomicBoolean(false);
+        com.bkanent.common.authz.HrHandoffEffectiveVisibilityRpc release=q->{
+            q.verify(lp,clock.instant());
+            assertThat(q.use()).isEqualTo(com.bkanent.common.authz.HrHandoffEffectiveVisibilityRpc.Purpose.RELEASE_PREPARED);
+            return released.get()?com.bkanent.common.authz.HrHandoffEffectiveVisibilityRpc.Proof.sign(q,clock.instant(),market.id(),m.getPrivate()):null;
+        };
+        var guard=new AgentHrScopeAdmission(jdbc,11,release,market,lp,al.getPrivate(),clock);
+        for(var app:List.of(hashes,taskService,workflowService))org.springframework.test.util.ReflectionTestUtils.setField(app,"hrAdmission",guard);
+        drafts.bindHrScopeAdmission(guard);store.bindHrScopeAdmission(guard);
+        var local=new AgentHrBusinessDomain(jdbc,json,11,market,new Pin("hr-auth",au.getPublic()),clock);
+        local.bindScopedAdmission(guard);
+        var rpc=AgentHrExecutionConfiguration.provider(local,market,lp,al.getPrivate(),clock,true);
+        var exact=new com.bkanent.common.authz.HrHandoffCustomerOriginRpc.CaseSource(java.util.UUID.randomUUID(),11,42,43,HASH);
+        var probed=new Target(exact,881,1,HASH);
+        var nonce=java.util.UUID.randomUUID();
+        var inquiry=com.bkanent.common.authz.HrHandoffAgentExecutionRpc.ScopeRequest.sign(
+                com.bkanent.common.authz.HrHandoffAgentExecutionRpc.Read.SOURCE,probed,null,nonce,clock.instant(),market,m.getPrivate());
+        var s=rpc.source(inquiry);
+        var cut=new AgentHrBusinessDomain.Cut(List.of(),false);
+        var manifest=new java.util.ArrayList<String>();manifest.add("HR_CASE_SET_V1:"+HrHandoffCompletionEvidence.caseKey(exact,881));
+        manifest.add("AGENT:"+s.stableDigest());
+        for(var f:Family.values())if(f.domain()==Domain.AGENT)manifest.addAll(cut.familyLines(f,probed));
+        String text=String.join("\n",manifest);
+        var t=new Target(exact,881,1,HrHandoffCompletionEvidence.digest(text));
+        var a=hrTestSeal(Action.RECIPIENT_ACCEPT,t,java.util.UUID.randomUUID(),43,83,t.manifestDigest(),au.getPrivate());
+        var b=hrTestSeal(Action.INDEPENDENT_REVIEW,t,java.util.UUID.randomUUID(),107,83,hrActionDigest(t,a),au.getPrivate());
+        String approved=hrActionDigest(t,b);long at=clock.instant().getEpochSecond();
+        var prep=com.bkanent.common.authz.HrHandoffAgentExecutionRpc.sign(Effect.PREPARED_NO_EFFECT,t,text,approved,s.stableDigest(),
+                java.util.UUID.randomUUID(),at,at+8,a,b,null,Map.of(),market,m.getPrivate());
+        var receipt=rpc.apply(prep);var prepared=receipt.receiptId();
+        receipt.verify(Domain.AGENT,Effect.PREPARED_NO_EFFECT,t,approved,s.stableDigest(),prep.nonce(),lp,clock.instant());
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_hr_scope_reservation",Integer.class)).isOne();
+        java.util.function.Function<String,com.bkanent.agent.model.distributed.SupervisorTaskRequest> input=id->
+            new com.bkanent.agent.model.distributed.SupervisorTaskRequest(SESSION,ACTOR,id,"sandbox-trace","合成原案",Map.of(),"api",false);
+        try(var signed=storeIngress(au,881)){
+            assertThatThrownBy(()->hashes.register("old-blocked",input.apply("old-blocked"))).isInstanceOf(AuthzException.class);
+            assertThatThrownBy(()->taskService.submitTask(input.apply("old-task"))).isInstanceOf(AuthzException.class);
+            assertThatThrownBy(()->workflowService.submitWorkflow(input.apply("old-workflow"))).isInstanceOf(AuthzException.class);
+            assertThatThrownBy(()->drafts.register("old-draft",ACTOR,SESSION,clock.millis())).isInstanceOf(AuthzException.class);
+            assertThatThrownBy(()->store.register("old-pub",ACTOR,DEPARTMENT,SESSION)).isInstanceOf(AuthzException.class);
+        }
+        assertThatThrownBy(()->hashes.register("unknown-blocked",input.apply("unknown-blocked"))).isInstanceOf(AuthzException.class);
+        try(var signed=storeIngress(au,882)){
+            hashes.register("new-shop",input.apply("new-shop"));
+            hashes.register("new-shop",input.apply("new-shop"));
+            taskService.submitTask(input.apply("new-task"));
+            workflowService.submitWorkflow(input.apply("new-workflow"));
+            drafts.register("new-draft",ACTOR,SESSION,clock.millis());
+            store.register("new-pub",ACTOR,DEPARTMENT,SESSION);
+        }
+        assertThat(jdbc.queryForList("SELECT DISTINCT original_store FROM agent_hr_scope_admission",Long.class)).containsExactly(882L);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_hr_scope_admission",Integer.class)).isEqualTo(5);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_async_task",Integer.class)).isOne();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_async_workflow",Integer.class)).isOne();
+        assertThat(rpc.source(inquiry).stableDigest()).isEqualTo(s.stableDigest());
+        var preparedBy=Map.of(Domain.CUSTOMER,"e".repeat(64),Domain.LISTING,"d".repeat(64),Domain.MARKETING,"f".repeat(64),Domain.AGENT,prepared);
+        var f=HrHandoffCompletionEvidence.digest(approved+"\n"+String.join("\n",java.util.Arrays.stream(Domain.values()).map(preparedBy::get).toList()));
+        var activate=hrTestSeal(Action.ACTIVATE,t,com.bkanent.common.authz.HrHandoffAuthorityRpc.activationKey(t,b.request()),107,83,f,au.getPrivate());
+        var apply=com.bkanent.common.authz.HrHandoffAgentExecutionRpc.sign(Effect.EFFECTIVE,t,text,approved,s.stableDigest(),java.util.UUID.randomUUID(),at,at+8,
+                a,b,activate,preparedBy,market,m.getPrivate());
+        var effect=rpc.apply(apply);
+        effect.verify(Domain.AGENT,Effect.EFFECTIVE,t,approved,s.stableDigest(),apply.nonce(),lp,clock.instant());
+        assertThat(rpc.apply(apply).receiptId()).isEqualTo(effect.receiptId());
+        released.set(true);
+        try(var signed=storeIngress(au,881)){hashes.register("released-old",input.apply("released-old"));}
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_hr_scope_reservation",Integer.class)).isZero();
+        assertThatThrownBy(()->rpc.source(inquiry)).isInstanceOf(AuthzException.class);
+        assertThat(rpc.apply(apply).receiptId()).isEqualTo(effect.receiptId());
+        verifyNoInteractions(transport);
+        System.out.println("HR_AGENT_REAL_SQL_ROOT_ASYNC_AND_SUPERVISED_ADMISSIONS_SAME_SCOPE_PREPARE_ACTIVATE_NEW_STORE_UNTOUCHED_OK");
+    }
+
+    private static com.bkanent.common.authz.AuthzRequestScope.Scope storeIngress(java.security.KeyPair issuer,long store){
+        String name="fixture-ingress";long now=Instant.now().getEpochSecond();
+        String token="synthetic-agent-approval";var n=java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
+        var ids=Map.of("COMPANY",11L,"ORG_STORE",store,"BROKER",82L);
+        var actions=List.of("agent.workflow.invoke");String path="/agent/supervisor/workflows/async";
+        byte[] bytes="{}".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+        var b=new com.bkanent.common.authz.RequestBinding("gateway","agent-service","POST",path,path,List.of(),"scope-admission",null,null,
+                com.bkanent.common.authz.AuthzCanonicalHash.bodyHash(bytes),HASH,n,now,now+20);
+        var s=com.bkanent.common.authz.AuthzSignature.sign(new com.bkanent.common.authz.AuthorizationSnapshot(ACTOR,2,3,false,actions,null,ids,
+                com.bkanent.common.authz.AuthzContract.ALGORITHM,name,null),issuer.getPrivate());
+        var h=com.bkanent.common.authz.AuthzCanonicalHash.snapshotHash(s);
+        var c=com.bkanent.common.authz.AuthzSignature.sign(new AuthorizationContext(ACTOR,2,1,h,actions,"agent-service",b.requestId(),null,null,HASH,
+                com.bkanent.common.authz.AuthzCanonicalHash.resolveRequestHash(token,b),n,now,now+18,now+20,ids,
+                com.bkanent.common.authz.AuthzContract.ALGORITHM,name,null),issuer.getPrivate());
+        var f=com.bkanent.common.authz.AuthzSignature.sign(new com.bkanent.common.authz.AuthzFreshness(ACTOR,2,1,
+                com.bkanent.common.authz.AuthorizationStatus.ACTIVE,h,now,now+15,n,com.bkanent.common.authz.AuthzContract.ALGORITHM,name,null),issuer.getPrivate());
+        return com.bkanent.common.authz.AuthzRequestScope.verifyAndOpen(new com.bkanent.common.authz.AuthzResponse(s,c,f),b,token,
+                "agent-service","POST",path,null,bytes,Map.of(name,issuer.getPublic()),Instant.now());
+    }
+
+    @Test
+    void hrThreeManagedFamiliesPrepareAndApplyWithoutResumingAnyCommand() throws Exception {
+        var jdbc=new JdbcTemplate(database);
+        new org.springframework.jdbc.datasource.init.ResourceDatabasePopulator(
+                new org.springframework.core.io.ClassPathResource("workflow/supervised-draft-fixture.sql")).execute(database);
+        java.nio.file.Path ddl=java.nio.file.Path.of("../scripts/verification/fixtures/agent-hr-managed-business-domain.sql");
+        if(!java.nio.file.Files.isRegularFile(ddl))ddl=java.nio.file.Path.of("scripts/verification/fixtures/agent-hr-managed-business-domain.sql");
+        for(var statement:java.nio.file.Files.readString(ddl).replace(" ENGINE=InnoDB","").split(";\\s*\\n"))
+            if(!statement.isBlank())jdbc.execute(statement);
+        for(String name:List.of("agent_orchestration_run","agent_async_task","agent_async_workflow"))
+            jdbc.execute("CREATE TABLE "+name+" (user_id VARCHAR(128))");
+        when(transport.configured()).thenReturn(true);
+        String loginRun="hr-original-login",unknownRun="hr-original-uncertain",draftRun="hr-original-save",draftRequest=java.util.UUID.randomUUID().toString();
+        when(transport.exchangePublication(eq(DEPARTMENT),anyString(),anyString(),eq(SESSION),any())).thenAnswer(c->{
+            JsonNode w=c.getArgument(4);String r=w.path("workflowId").asText();
+            String part=loginRun.equals(r)?"wait":"unknown";
+            var p=plan(DEPARTMENT);((ObjectNode)p.path("ref")).put("planId","plan-"+part);
+            ((ObjectNode)p.at("/approvedDraft/draft/ref")).put("contentId","draft-"+part);
+            ObjectNode answer;
+            if("REQUEST".equals(w.path("kind").textValue())||loginRun.equals(r)){
+                boolean login=!"REQUEST".equals(w.path("kind").textValue());
+                answer=waitResult(w,"original-"+part+(login?"-login":"-initial"),login,p);
+                ((ObjectNode)answer.at("/payload/subject")).put("resourceId","plan-"+part);
+            }else{
+                answer=receipt(w,"OUTCOME_UNKNOWN");
+                ((ObjectNode)answer.path("payload")).put("attemptId","attempt-"+part).put("receiptId","receipt-"+part).set("plan",p.path("ref"));
+            }
+            return answer.put("workflowId",r);
+        });
+        var oldLogin=new java.util.concurrent.atomic.AtomicReference<JsonNode>();
+        for(String r:List.of(loginRun,unknownRun)){
+            var input=prepare();
+            ((ObjectNode)input.path("approvedDraft")).put("contentId",loginRun.equals(r)?"draft-wait":"draft-unknown");
+            var f=command(r,"prepare",input,ACTOR,DEPARTMENT,List.of(PUBLICATION_PREPARE));
+            var old=command(r,"publish",decision("PUBLISH",f),ACTOR,DEPARTMENT,List.of(PUBLICATION_PUBLISH));
+            assertThat(old.path("status").asText()).isEqualTo(loginRun.equals(r)?"WAITING_LOGIN":"OUTCOME_UNKNOWN");
+            if(loginRun.equals(r)) oldLogin.set(old);
+        }
+        var ds=new SupervisedDraftStore(jdbc,json,new DataSourceTransactionManager(database));
+        var nativeDraft=new SupervisedDraftCoordinator(ds,hashes,json,transport,mock(com.bkanent.agent.stream.SessionStreamService.class),
+                Clock.fixed(START,ZoneOffset.UTC));
+        nativeDraft.bindHrDraftBusinessOrigin(new AgentHrDraftBusinessOrigin(jdbc,json,11));
+        when(transport.exchange(anyString(),anyString(),anyString(),eq(SESSION),any())).thenAnswer(call -> {
+            String dest=call.getArgument(0);JsonNode w=call.getArgument(4);
+            var out=response(w,"initial");
+            out.put("workflowId",draftRun).put("sourceAgent",dest).put("action",w.path("action").asText());
+            if("listing-agent".equals(dest)) {
+                var p=out.put("status","SUCCEEDED").putObject("payload").put("status","AVAILABLE").putObject("snapshot")
+                    .put("listingId","21").put("listingVersion","v1").put("contentHash",HASH).put("listingStatus","ON_SALE")
+                    .put("askingPriceYuan","3000000").put("observedAt",START.toString());
+                p.putObject("facts").put("title","房源").put("layout","两居").put("areaSquareMetres","80");
+            }else if("REQUEST".equals(w.path("kind").textValue())){
+                out.put("status","WAITING_DOMAIN").putObject("payload").put("dependencyId",out.path("messageId").textValue())
+                    .put("targetAgent","listing-agent").put("action","listing.snapshot.read").put("contractVersion","1.0")
+                    .putObject("request").put("purpose","MARKETING_DRAFT_CREATE").set("listingRef",w.at("/payload/listingRef"));
+            }else throw new SupervisedWorkflowTransport.TransportException(); // 不调用营销最终动作，确切恢复留在同原稿步骤。
+            return out;
+        });
+        var key=java.security.KeyPairGenerator.getInstance("Ed25519");
+        var auth=key.generateKeyPair();var marketing=key.generateKeyPair();
+        var client=new com.bkanent.agent.authorization.LocalDraftBoundAuthorization(auth,ACTOR,SESSION,
+                List.of("listing.read","marketing.draft.write.own"),Map.of("COMPANY",11L,"ORG_STORE",881L,"BROKER",82L));
+        var create=(ObjectNode)json.readTree("""
+                {"type":"SAVE","title":"合成原稿","body":"合成正文","listingRef":{"sourceSystem":"legacy-local","sourceId":"21"}}
+                """);
+        String execution=hashes.hash(hashes.json(Map.of("kind","supervised-marketing-draft-command-v1","actor",ACTOR,
+                "runId",draftRun,"sessionId",SESSION,"requestId",draftRequest,"command",create)));
+        String authWireId=java.util.UUID.randomUUID().toString();
+        assertThat(authWireId).isNotEqualTo(draftRequest);
+        try(var ignored=client.open(draftRun,authWireId,execution)){
+            assertThatThrownBy(()->nativeDraft.command(ACTOR,draftRun,SESSION,java.util.UUID.randomUUID().toString(),create))
+                    .isInstanceOfSatisfying(AuthzException.class,e->assertThat(e.code()).isEqualTo(com.bkanent.common.authz.AuthzErrorCode.CONTEXT_CONFLICT));
+            assertThatThrownBy(()->nativeDraft.command(ACTOR,draftRun,SESSION,draftRequest,create.deepCopy().put("body","与签名不符的合成正文")))
+                    .isInstanceOfSatisfying(AuthzException.class,e->assertThat(e.code()).isEqualTo(com.bkanent.common.authz.AuthzErrorCode.CONTEXT_CONFLICT));
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_hr_draft_original_scope",Integer.class)).isZero();
+            assertThat(nativeDraft.command(ACTOR,draftRun,SESSION,draftRequest,create).path("status").asText()).isEqualTo("RECOVERY_REQUIRED");
+        }
+        assertThat(jdbc.queryForMap("SELECT original_store,original_broker,listing_id,request_id FROM agent_hr_draft_original_scope"))
+                .containsEntry("ORIGINAL_STORE",881L).containsEntry("ORIGINAL_BROKER",82L).containsEntry("LISTING_ID",21L)
+                .containsEntry("REQUEST_ID",draftRequest);
+        var root=new com.bkanent.common.authz.HrHandoffCustomerOriginRpc.CaseSource(java.util.UUID.randomUUID(),11,42,43,HASH);
+        var agent=new AgentHrBusinessDomain(jdbc,json,11,new Pin("fixture-market",marketing.getPublic()),new Pin("hr-auth",auth.getPublic()),Clock.fixed(START.plusSeconds(1),ZoneOffset.UTC));
+        var t0=new Target(root,881,1,HASH);
+        var cut=agent.observe(t0);
+        assertThat(cut.unknown()).isFalse();assertThat(cut.rows()).hasSize(3);
+        assertThat(cut.rows().stream().map(AgentHrBusinessDomain.Row::family)).containsExactlyInAnyOrder(Family.AGENT_WAIT_LOGIN,Family.AGENT_UNKNOWN_RESULT,Family.AGENT_RECOVERY_AND_OTHER_WORK);
+        assertThat(agent.observe(new Target(root,882,1,HASH)).unknown()).isTrue();
+        var oldDraft=jdbc.queryForList("SELECT * FROM agent_supervised_draft_command");
+        var oldPublication=jdbc.queryForList("SELECT * FROM agent_supervised_publication_command ORDER BY run_id,request_id");
+        long now=START.plusSeconds(1).getEpochSecond();
+        var sourceDigest=cut.source(t0);
+        var lines=new java.util.ArrayList<String>();lines.add("HR_CASE_SET_V1:"+HrHandoffCompletionEvidence.caseKey(root,881));
+        lines.add("AGENT:"+sourceDigest);for(var f:Family.values())if(f.domain()==Domain.AGENT)lines.addAll(cut.familyLines(f,t0));
+        String manifest=String.join("\n",lines);var t=new Target(root,881,1,HrHandoffCompletionEvidence.digest(manifest));
+        var a=hrTestSeal(Action.RECIPIENT_ACCEPT,t,java.util.UUID.randomUUID(),43,83,t.manifestDigest(),auth.getPrivate());
+        var b=hrTestSeal(Action.INDEPENDENT_REVIEW,t,java.util.UUID.randomUUID(),107,83,hrActionDigest(t,a),auth.getPrivate());
+        String approved=hrActionDigest(t,b);
+        var agentKey=java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var agentPin=new Pin("source-agent-real-provider",agentKey.getPublic());
+        var channel=AgentHrExecutionConfiguration.provider(agent,new Pin("fixture-market",marketing.getPublic()),agentPin,agentKey.getPrivate(),Clock.fixed(START.plusSeconds(1),ZoneOffset.UTC),false);
+        java.util.function.Function<com.bkanent.common.authz.HrHandoffAgentExecutionRpc.Order,com.bkanent.common.authz.HrHandoffAgentExecutionRpc.Order> sign=o->new com.bkanent.common.authz.HrHandoffAgentExecutionRpc.Order(
+                o.effect(),o.target(),o.manifest(),o.approved(),o.source(),o.nonce(),o.issued(),o.expires(),o.signer(),o.accept(),o.review(),
+                o.activation(),o.prepares(),com.bkanent.common.security.ServiceIdentityCrypto.encodeSignature(
+                       com.bkanent.common.security.ServiceIdentityCrypto.sign(o.purpose(),com.bkanent.common.authz.AuthzContract.ALGORITHM,o.bytes(),marketing.getPrivate())));
+        var prepare=sign.apply(new com.bkanent.common.authz.HrHandoffAgentExecutionRpc.Order(Effect.PREPARED_NO_EFFECT,t,manifest,approved,sourceDigest,
+                java.util.UUID.randomUUID(),now,now+8,"fixture-market",a,b,null,Map.of(),null));
+        jdbc.update("INSERT INTO agent_async_task VALUES (?)",ACTOR);
+        assertThat(agent.observe(t).unknown()).isTrue();
+        assertThatThrownBy(()->channel.apply(prepare)).isInstanceOf(AuthzException.class);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_hr_business_domain_state",Integer.class)).isZero();
+        jdbc.update("DELETE FROM agent_async_task WHERE user_id=?",ACTOR); // 撤除本用例刚插入的合成负例。
+        var prepareReceipt=channel.apply(prepare);
+        prepareReceipt.verify(Domain.AGENT,Effect.PREPARED_NO_EFFECT,t,approved,sourceDigest,prepare.nonce(),agentPin,START.plusSeconds(1));
+        var prepared=prepareReceipt.receiptId();assertThat(channel.apply(prepare).receiptId()).isEqualTo(prepared);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_hr_business_domain_state WHERE effect_receipt IS NULL",Integer.class)).isOne();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_hr_business_domain_items",Integer.class)).isEqualTo(3);
+        nativeDraft.bindHrBusinessReservation(agent);lane.bindHrBusinessReservation(agent);
+        assertThatThrownBy(()->command(loginRun,"no-channel-resume",decision("CHECK_LOGIN",oldLogin.get()),ACTOR,DEPARTMENT,List.of(PUBLICATION_PUBLISH)))
+                .isInstanceOf(AuthzException.class);
+        var resume=json.createObjectNode().put("type","RECOVER");
+        String re=hashes.hash(hashes.json(Map.of("kind","supervised-marketing-draft-command-v1","actor",ACTOR,
+                "runId",draftRun,"sessionId",SESSION,"requestId",draftRequest,"command",resume)));
+        try(var ignored=client.open(draftRun,draftRequest,re)){
+            assertThatThrownBy(()->nativeDraft.command(ACTOR,draftRun,SESSION,draftRequest,resume)).isInstanceOf(AuthzException.class);
+        }
+        var activatePrepared=Map.of(Domain.CUSTOMER,"e".repeat(64),Domain.LISTING,"d".repeat(64),
+                Domain.MARKETING,"f".repeat(64),Domain.AGENT,prepared);
+        String fence=HrHandoffCompletionEvidence.digest(approved+"\n"+String.join("\n",java.util.Arrays.stream(Domain.values()).map(activatePrepared::get).toList()));
+        var ia=java.util.UUID.nameUUIDFromBytes(("activate:"+t.binding()+":"+b.request()).getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        var act=hrTestSeal(Action.ACTIVATE,t,ia,107,83,fence,auth.getPrivate());
+        var commit=sign.apply(new com.bkanent.common.authz.HrHandoffAgentExecutionRpc.Order(Effect.EFFECTIVE,t,manifest,approved,sourceDigest,
+                java.util.UUID.randomUUID(),now,now+8,"fixture-market",a,b,act,activatePrepared,null));
+        long originalDeadline=cut.rows().stream().filter(r->r.login()!=null).findFirst().orElseThrow().login();
+        var later=Clock.fixed(java.time.Instant.ofEpochMilli(originalDeadline).plusSeconds(1),ZoneOffset.UTC);
+        var restarted=new AgentHrBusinessDomain(jdbc,json,11,new Pin("fixture-market",marketing.getPublic()),
+                new Pin("hr-auth",auth.getPublic()),later);
+        var recovery=AgentHrExecutionConfiguration.provider(restarted,new Pin("fixture-market",marketing.getPublic()),
+                agentPin,agentKey.getPrivate(),later,false);
+        assertThat(restarted.observe(t).unknown()).isTrue(); // 过期绝不再签新盘点/确认/续窗口。
+        assertThatThrownBy(()->recovery.apply(commit)).isInstanceOf(AuthzException.class); // 旧服务命令不能重放。
+        long issued=later.instant().getEpochSecond();
+        var resumed=sign.apply(new com.bkanent.common.authz.HrHandoffAgentExecutionRpc.Order(Effect.EFFECTIVE,t,manifest,approved,sourceDigest,
+                java.util.UUID.randomUUID(),issued,issued+8,"fixture-market",a,b,act,activatePrepared,null));
+        jdbc.update("INSERT INTO agent_async_task VALUES (?)",ACTOR);
+        assertThatThrownBy(()->recovery.apply(resumed)).isInstanceOf(AuthzException.class); // 实际范围不同仍拒。
+        assertThat(jdbc.queryForObject("SELECT effect_receipt FROM agent_hr_business_domain_state",String.class)).isNull();
+        jdbc.update("DELETE FROM agent_async_task WHERE user_id=?",ACTOR);
+        var commitReceipt=recovery.apply(resumed);
+        commitReceipt.verify(Domain.AGENT,Effect.EFFECTIVE,t,approved,sourceDigest,resumed.nonce(),agentPin,later.instant());
+        assertThat(jdbc.queryForObject("""
+            SELECT login_deadline_ms FROM agent_hr_business_domain_items WHERE family='AGENT_WAIT_LOGIN'
+            """,Long.class)).isEqualTo(originalDeadline);
+        assertThat(recovery.apply(resumed).receiptId()).isEqualTo(commitReceipt.receiptId());
+        System.out.println("HR_AGENT_RECOVERY_REUSES_COMMITTED_AUTH_AND_NATIVE_PREPARED_VERSION_WITHOUT_REVIVING_LOGIN_WINDOW_OK");
+        String receipt=commitReceipt.receiptId();assertThat(channel.apply(commit).receiptId()).isEqualTo(receipt);
+        assertThat(jdbc.queryForObject("SELECT effect_receipt FROM agent_hr_business_domain_state",String.class)).isEqualTo(receipt);
+        assertThat(jdbc.queryForList("SELECT * FROM agent_supervised_draft_command")).isEqualTo(oldDraft);
+        assertThat(jdbc.queryForList("SELECT * FROM agent_supervised_publication_command ORDER BY run_id,request_id")).isEqualTo(oldPublication);
+        verify(transport,times(4)).exchangePublication(eq(DEPARTMENT),anyString(),anyString(),eq(SESSION),any());
+        verify(transport,times(3)).exchange(anyString(),anyString(),anyString(),eq(SESSION),any());
+        System.out.println("HR_AGENT_THREE_LOCAL_REAL_COORDINATOR_ORIGINS_PREPARE_EFFECT_LEGACY_UNKNOWN_ZERO_RESUMES");
+    }
+
+    private static String hrActionDigest(Target t,UserSeal s) {
+        return HrHandoffCompletionEvidence.digest(s.action().name()+"\n"+t.binding()+"\n"+s.actor()+"\n"+s.request()+"\n"+s.previousStep());
+    }
+    private static UserSeal hrTestSeal(Action a,Target t,java.util.UUID request,long actor,long broker,String previous,java.security.PrivateKey key) {
+        long now=START.getEpochSecond();
+        var u=new UserSeal(a,t.binding(),request,actor,broker,HASH,previous,now,now+8,"hr-auth",null);
+        return new UserSeal(a,t.binding(),request,actor,broker,HASH,previous,now,now+8,"hr-auth",hrSignature(
+                "bkanent:hr-handoff:completion:v1:auth:"+HrHandoffCompletionEvidence.purposeToken(a),u.bytes(),key));
+    }
+    private static String hrSignature(String purpose,byte[] bytes,java.security.PrivateKey key) {
+        return com.bkanent.common.security.ServiceIdentityCrypto.encodeSignature(com.bkanent.common.security.ServiceIdentityCrypto.sign(
+                purpose,com.bkanent.common.authz.AuthzContract.ALGORITHM,bytes,key));
     }
 
     @Test

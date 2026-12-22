@@ -64,6 +64,16 @@ public class DraftImageLibraryService {
 
     private final JdbcTemplate jdbc;
     private final ObjectProvider<ReviewedImageArtifacts> generatedSource;
+    private MarketingHrPrivateImportManager caseImportManager;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindCaseImportManager(MarketingHrPrivateImportManager manager) { this.caseImportManager=manager; }
+    private MarketingHrDirectSourceManagement nativePrivate;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindNativePrivate(MarketingHrDirectSourceManagement manager){nativePrivate=manager;}
+    private MarketingHrPrivateImportOrigin hrPrivateImportOrigin;
+
+    @Autowired(required=false)
+    void bindHrPrivateImportOrigin(MarketingHrPrivateImportOrigin origin) { this.hrPrivateImportOrigin=origin; }
 
     public DraftImageLibraryService(JdbcTemplate jdbc) {
         this(jdbc, null);
@@ -108,12 +118,14 @@ public class DraftImageLibraryService {
                               (image_uuid,owner_user_id,owner_slot,request_id,request_hash,content_hash,png_bytes)
                             VALUES (?,?,?,?,?,?,?)
                             """, id.toString(), owner, slot, requestId, requestHash, digest, png);
-                    requireSameActor(owner);
-                    return privateImport(id, digest);
                 } catch (DuplicateKeyException collision) {
                     prior = importReceipt(owner, requestId, requestHash);
                     if (prior != null) return prior;
+                    continue;
                 }
+                if (hrPrivateImportOrigin!=null) hrPrivateImportOrigin.record(id,owner,requestId,requestHash,digest);
+                requireSameActor(owner);
+                return privateImport(id,digest);
             }
             throw conflict();
         } catch (DataAccessException unavailable) {
@@ -143,6 +155,11 @@ public class DraftImageLibraryService {
                     SELECT content_hash FROM marketing_private_image_import WHERE image_uuid=? AND owner_user_id=?
                     """, rs -> rs.next() ? privateImport(id, rs.getString(1)) : null, id.toString(), owner);
             requireSameActor(owner);
+            if (value!=null && caseImportManager!=null)caseImportManager.requireOriginalPrivateUse(id,owner);
+            if (value==null && caseImportManager!=null) {
+                var managed=caseImportManager.access(id,null);
+                if (managed!=null) return privateImport(id,managed.hash());
+            }
             return value;
         } catch (DataAccessException unavailable) {
             throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
@@ -162,9 +179,17 @@ public class DraftImageLibraryService {
                     """, rs -> rs.next() ? rs.getBytes(1) : null,
                     exact.imageUuid().toString(), owner, exact.contentHash());
             requireSameActor(owner);
+            if (png!=null && caseImportManager!=null)caseImportManager.requireOriginalPrivateUse(exact.imageUuid(),owner);
+            MarketingHrPrivateImportManager.Access delegated=null;
+            if (png==null && caseImportManager!=null) {
+                delegated=caseImportManager.access(exact.imageUuid(),exact.contentHash());
+                if (delegated!=null) png=jdbc.query("SELECT png_bytes FROM marketing_private_image_import WHERE image_uuid=? AND owner_user_id=? AND content_hash=?",
+                        rs->rs.next()?rs.getBytes(1):null,exact.imageUuid().toString(),delegated.author(),delegated.hash());
+            }
             if (png != null && (png.length > MAX_EDITION_BYTES || !exact.contentHash().equals(sha256(png)))) {
                 throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
             }
+            if (delegated!=null && !delegated.equals(caseImportManager.access(exact.imageUuid(),exact.contentHash()))) throw denied();
             return png;
         } catch (DataAccessException unavailable) {
             throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
@@ -187,6 +212,7 @@ public class DraftImageLibraryService {
         validate(expectedHead);
         var origin = requireOrigin(expectedHead.imageUuid(), reader.actor());
         requireHead(expectedHead, origin);
+        if(nativePrivate!=null)nativePrivate.preventNativePrivateMutation(origin.imageUuid());
         if (expectedHead.version() == Long.MAX_VALUE) throw conflict();
         // Authenticate and acquire the per-work origin lock before performing the bounded decode.
         if (png == null || png.length > MAX_EDITION_BYTES) throw invalid();
@@ -212,6 +238,7 @@ public class DraftImageLibraryService {
         validate(expectedHead);
         var origin = requireOrigin(expectedHead.imageUuid(), reader.actor());
         requireHead(expectedHead, origin);
+        if(nativePrivate!=null)nativePrivate.preventNativePrivateMutation(origin.imageUuid());
         var publication = publication(origin.imageUuid());
         reader();
         if (publication != null && publication.owner() != reader.actor()) throw denied();
@@ -369,7 +396,10 @@ public class DraftImageLibraryService {
     @Transactional
     public ImageRef authoringHead(UUID imageUuid) {
         var reader = reader();
-        var head = head(requireOrigin(imageUuid, reader.actor()));
+        var delegated=nativePrivate==null?null:nativePrivate.exactNativePrivate(imageUuid,reader.actor(),"ORIGINAL_DRAFT",
+                "/marketing/draft-images/library/"+imageUuid+"/draft");
+        var head = head(requireOrigin(imageUuid, delegated==null?reader.actor():delegated.author()));
+        if(delegated!=null&&(head.version()!=delegated.version()||!head.contentHash().equals(delegated.hash())))throw denied();
         reader();
         return head;
     }
@@ -378,7 +408,10 @@ public class DraftImageLibraryService {
     public byte[] authoringPng(ImageRef exact) {
         var reader = reader();
         validate(exact);
-        var head = head(requireOrigin(exact.imageUuid(), reader.actor()));
+        var delegated=nativePrivate==null?null:nativePrivate.exactNativePrivate(exact.imageUuid(),reader.actor(),"ORIGINAL_DRAFT",
+                "/marketing/draft-images/library/"+exact.imageUuid()+"/draft/versions/"+exact.version()+"/"+exact.contentHash());
+        var head = head(requireOrigin(exact.imageUuid(), delegated==null?reader.actor():delegated.author()));
+        if(delegated!=null&&(head.version()!=delegated.version()||!head.contentHash().equals(delegated.hash())))throw denied();
         var png = exact.equals(head) ? readPng(exact) : null;
         reader();
         return png;

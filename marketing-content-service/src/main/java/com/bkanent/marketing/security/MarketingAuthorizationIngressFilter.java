@@ -12,4 +12,10 @@ public class MarketingAuthorizationIngressFilter extends AuthzIngressFilter {
         super("/marketing", properties.getAudience(), properties.getMaxBodyBytes(),
                 properties.getAuthorityPublicKeys());
     }
+
+    @Override protected boolean shouldNotFilter(jakarta.servlet.http.HttpServletRequest request) {
+        // 精确服务路径由独立的 HR 验签控制器承接；关闭时没有路由，不授权任何用户动作。
+        return (request.getContextPath().isEmpty()
+                && com.bkanent.common.authz.HrHandoffIngress.PATH.equals(request.getRequestURI())) || super.shouldNotFilter(request);
+    }
 }

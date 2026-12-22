@@ -18,6 +18,58 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class ListingApplicationTransactionTest extends ListingApplicationH2Fixture {
+    @Test void hrFirstApplicationPersistsItsActualSignedOriginalStoreInThePostingTransaction() throws Exception {
+        firstDraft(); insert(12);jdbc.update("UPDATE listing_info SET status='PENDING_REVIEW' WHERE id=12");
+        com.bkanent.listing.service.ListingHrApplicationOriginFixture.attach(jdbc,applications);
+        jdbc.update("INSERT INTO listing_registration_store_origin VALUES (11,0,100,123,41,881,8,'hr-source',?,?,?,?)",
+                new byte[32],"8".repeat(64),"9".repeat(64),java.time.Instant.now().getEpochSecond());
+        String id;
+        try(var ignored=hrApplicationScope(11,881,"hr-new-application")){
+            id=call(submit(11,"hr-new-application",5)).accepted().path("applicationId").asText();
+        }
+        assertEquals(1,value("SELECT COUNT(*) FROM listing_hr_application_origin"));
+        String digest=com.bkanent.listing.service.ListingHrApplicationOriginFixture.observe(jdbc,11,id,881);
+        assertNotNull(digest);assertTrue(digest.matches("[0-9a-f]{64}"));
+        assertNull(com.bkanent.listing.service.ListingHrApplicationOriginFixture.observe(jdbc,11,id,882));
+        try(var ignored=hrApplicationScope(11,882,"hr-new-application")){
+            assertEquals(id,call(submit(11,"hr-new-application",5)).accepted().path("applicationId").asText());
+        }
+        assertEquals(digest,com.bkanent.listing.service.ListingHrApplicationOriginFixture.observe(jdbc,11,id,881));
+        try(var ignored=hrApplicationScope(12,881,"legacy-no-listing-origin")){
+            var unknown=call(submit(12,"legacy-no-listing-origin",5)).accepted().path("applicationId").asText();
+            assertNull(com.bkanent.listing.service.ListingHrApplicationOriginFixture.observe(jdbc,12,unknown,881));
+        }
+        assertEquals(1,value("SELECT COUNT(*) FROM listing_hr_application_origin"));
+        var isolated=new org.springframework.transaction.support.TransactionTemplate(tx.getTransactionManager());
+        isolated.executeWithoutResult(check->{
+            jdbc.update("UPDATE listing_application SET title='same-version unexpected change' WHERE application_id=?",id);
+            assertThrows(com.bkanent.common.authz.AuthzException.class,()->com.bkanent.listing.service.ListingHrApplicationOriginFixture.observe(jdbc,11,id,881));
+            check.setRollbackOnly();
+        });
+        assertEquals(digest,com.bkanent.listing.service.ListingHrApplicationOriginFixture.observe(jdbc,11,id,881));
+        System.out.println("HR_LISTING_NATIVE_APPLICATION_SIGNED_ORIGINAL_STORE_REPLAY_WRONG_AND_UNKNOWN_OK");
+    }
+    private static com.bkanent.common.authz.AuthzRequestScope.Scope hrApplicationScope(long listing,long store,String command) throws Exception {
+        var keys=java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        String path="/listings/"+listing+"/listing-applications",token="signed-isolated-application",key="hr-app-real-test";
+        var body=("{\"requestId\":\""+command+"\",\"expectedVersion\":5,\"expectedDelistRecordId\":null}")
+            .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        var ops=List.of(OWN,READ,"customer.read");
+        var ids=java.util.Map.of("COMPANY",100L,"BROKER",41L,"STORE",8L,"ORG_STORE",store);
+        var now=java.time.Instant.now();long at=now.getEpochSecond();var req=java.util.UUID.randomUUID().toString();
+        var nonce=java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
+        var b=new com.bkanent.common.authz.RequestBinding("gateway","listing-master-service","POST",path,path,List.of(),req,null,null,
+                com.bkanent.common.authz.AuthzCanonicalHash.bodyHash(body),"6".repeat(64),nonce,at,at+20);
+        var s=com.bkanent.common.authz.AuthzSignature.sign(new com.bkanent.common.authz.AuthorizationSnapshot("123",1,1,false,ops,null,ids,com.bkanent.common.authz.AuthzContract.ALGORITHM,key,null),keys.getPrivate());
+        String d=com.bkanent.common.authz.AuthzCanonicalHash.snapshotHash(s);
+        var c=com.bkanent.common.authz.AuthzSignature.sign(new com.bkanent.common.authz.AuthorizationContext("123",1,1,d,ops,"listing-master-service",req,null,null,
+                b.policyDigest(),com.bkanent.common.authz.AuthzCanonicalHash.resolveRequestHash(token,b),nonce,at,at+20,at+30,ids,com.bkanent.common.authz.AuthzContract.ALGORITHM,key,null),keys.getPrivate());
+        var f=com.bkanent.common.authz.AuthzSignature.sign(new com.bkanent.common.authz.AuthzFreshness("123",1,1,
+             com.bkanent.common.authz.AuthorizationStatus.ACTIVE,d,at,at+20,nonce,com.bkanent.common.authz.AuthzContract.ALGORITHM,key,null),keys.getPrivate());
+        return com.bkanent.common.authz.AuthzRequestScope.verifyAndOpen(new com.bkanent.common.authz.AuthzResponse(s,c,f),b,token,
+                "listing-master-service","POST",path,null,body,java.util.Map.of(key,keys.getPublic()),now);
+    }
+
     enum Mutation { EDIT, REBIND, NEW_DELIST, NEW_RESPONSIBLE_USER }
 
     @ParameterizedTest @EnumSource(Mutation.class)

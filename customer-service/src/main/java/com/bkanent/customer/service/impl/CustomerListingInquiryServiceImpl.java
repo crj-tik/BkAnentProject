@@ -85,6 +85,10 @@ public class CustomerListingInquiryServiceImpl implements CustomerListingInquiry
         this.verificationStore = verificationStore;
     }
 
+    private com.bkanent.customer.service.CustomerHrCaseBusinessFence caseFence;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindHrCaseFence(com.bkanent.customer.service.CustomerHrCaseBusinessFence fence) { this.caseFence=fence; }
+
     private com.bkanent.customer.service.CustomerInquiryDayStoreProvenance dayStoreOrigin;
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
@@ -93,6 +97,19 @@ public class CustomerListingInquiryServiceImpl implements CustomerListingInquiry
     }
 
     private com.bkanent.customer.service.CustomerInquiryStatusOrigin statusOrigin;
+
+    private com.bkanent.customer.service.CustomerHrCreationCoverage hrCreationCoverage;
+    private com.bkanent.customer.service.CustomerHrLifecycleCoverage hrLifecycleCoverage;
+
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    public void setHrLifecycleCoverage(com.bkanent.customer.service.CustomerHrLifecycleCoverage coverage) {
+        this.hrLifecycleCoverage=coverage;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    public void setHrCreationCoverage(com.bkanent.customer.service.CustomerHrCreationCoverage coverage) {
+        this.hrCreationCoverage=coverage;
+    }
 
     @org.springframework.beans.factory.annotation.Autowired
     public void setStatusOrigin(com.bkanent.customer.service.CustomerInquiryStatusOrigin source) {
@@ -103,6 +120,7 @@ public class CustomerListingInquiryServiceImpl implements CustomerListingInquiry
     @Transactional(rollbackFor = Exception.class)
     public CustomerInquiryResponse createInquiry(Long customerId, CustomerInquiryCreateRequest request) {
         requireCreateRequest(request);
+        if(caseFence!=null)caseFence.lockNativeAdmission(); // 准入次序先人后档案，与真实 PREPARE 一致。
         CustomerEntity customer = requireCustomer(customerId, "customer.inquiry.write.own", "customer.inquiry.write.all");
         long brokerId = AuthzRequestScope.requireBrokerIdentity();
         long actorId = AuthzRequestScope.actorId();
@@ -150,6 +168,7 @@ public class CustomerListingInquiryServiceImpl implements CustomerListingInquiry
                 return toResponse(persisted);
             }
         }
+        if(caseFence!=null)caseFence.checkInquiryAdmission(customerId);
         CustomerListingInquiryEntity entity = new CustomerListingInquiryEntity();
         entity.setCustomerId(customerId);
         entity.setListingId(request.listingId());
@@ -165,6 +184,7 @@ public class CustomerListingInquiryServiceImpl implements CustomerListingInquiry
         receiptStore.insert(actorId, CustomerInquiryCommandReceiptStore.CREATE_OPERATION,
                 request.requestId(), requestHash, entity.getId(), "COMPLETED");
         if (dayProof!=null) dayStore.recordInInquiry(dayProof,target,entity.getId(),actorId,brokerId,request.requestId());
+        if (hrCreationCoverage != null) hrCreationCoverage.inquiry(customerId,entity.getId(),request.requestId(),requestHash);
         log.info("登记买方房源咨询成功，customerId={}，inquiryId={}，listingId={}",
                 customerId, entity.getId(), request.listingId());
         CustomerInquiryResponse response = toResponse(entity);
@@ -177,8 +197,17 @@ public class CustomerListingInquiryServiceImpl implements CustomerListingInquiry
 
     @Override
     public List<CustomerInquiryResponse> listInquiries(Long customerId) {
-        requireCustomer(customerId, "customer.inquiry.read.own", "customer.inquiry.read.all");
+        var profile=requireCustomer(customerId, "customer.inquiry.read.own", "customer.inquiry.read.all");
         List<CustomerListingInquiryEntity> inquiries = inquiryDomainService.listByCustomer(customerId);
+        if (caseFence!=null) {
+            boolean handed=caseFence.profile(customerId,profile.getOwnerUserId(),profile.getBrokerId());
+            // 转交开放咨询不因此给接手人原人已关闭咨询；原有明确全域权限仍由原入口判断。
+            if (handed && !AuthzRequestScope.hasOperation("customer.inquiry.read.all")) {
+                inquiries=inquiries.stream().filter(i->java.util.Objects.equals(i.getOwnerUserId(),profile.getOwnerUserId())
+                        && java.util.Objects.equals(i.getBrokerId(),profile.getBrokerId())).toList();
+            }
+            inquiries=inquiries.stream().filter(i->caseFence.visibleInquiry(i.getId(),i.getOwnerUserId(),i.getBrokerId())).toList();
+        }
         Map<Long, List<CustomerInquiryComparisonEntity>> comparisonsByInquiry = comparisonDomainService
                 .listByInquiryIds(inquiries.stream().map(CustomerListingInquiryEntity::getId).toList())
                 .stream()
@@ -218,6 +247,7 @@ public class CustomerListingInquiryServiceImpl implements CustomerListingInquiry
             AuthzRequestScope.requireUserOrLegacyBrokerOwnership(inquiry.getOwnerUserId(), inquiry.getBrokerId(),
                     "customer.inquiry.write.own", "customer.inquiry.write.all");
         }
+        if (caseFence!=null) caseFence.requireInquiryWrite(inquiry.getId(),inquiry.getOwnerUserId(),inquiry.getBrokerId());
         String target = status.toUpperCase();
         String before = inquiry.getStatus();
         requireTransition(before, target);
@@ -226,6 +256,7 @@ public class CustomerListingInquiryServiceImpl implements CustomerListingInquiry
             throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
         }
         if (provenance != null) provenance.record(customer, inquiry, before);
+        if (hrLifecycleCoverage!=null && "CLOSED".equals(target)) hrLifecycleCoverage.inquiryClosed(inquiryId,before);
         log.info("更新咨询业务状态成功，inquiryId={}，status={}", inquiryId, target);
         return toResponse(inquiry);
     }
@@ -244,6 +275,11 @@ public class CustomerListingInquiryServiceImpl implements CustomerListingInquiry
             throw new IllegalArgumentException("咨询不存在: " + inquiryId);
         }
         requireCustomer(inquiry.getCustomerId(), "customer.inquiry.write.own", "customer.inquiry.write.all");
+        if (caseFence!=null) {
+            AuthzRequestScope.requireUserOrLegacyBrokerOwnership(inquiry.getOwnerUserId(),inquiry.getBrokerId(),
+                    "customer.inquiry.write.own","customer.inquiry.write.all");
+            caseFence.requireInquiryWrite(inquiry.getId(),inquiry.getOwnerUserId(),inquiry.getBrokerId());
+        }
         ListingComparisonReportVerifyResponse verified = comparisonReportVerifyClient.verify(reportId);
         if (verified == null || !ListingComparisonReportVerifyResponse.ACCESSIBLE.equals(verified.result())) {
             throw new IllegalArgumentException("对比报告不可关联: " + reportId);
@@ -369,12 +405,19 @@ public class CustomerListingInquiryServiceImpl implements CustomerListingInquiry
         } else {
             AuthzRequestScope.requireOperation(ownOperation);
         }
-        CustomerEntity customer = customerDomainService.getById(customerId);
+        boolean lock=caseFence!=null && TransactionSynchronizationManager.isActualTransactionActive()
+                && !TransactionSynchronizationManager.isCurrentTransactionReadOnly();
+        CustomerEntity customer = lock ? customerDomainService.getOne(new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<CustomerEntity>()
+                    .eq(CustomerEntity::getId,customerId).last("FOR UPDATE")) : customerDomainService.getById(customerId);
         if (customer == null) {
             throw new IllegalArgumentException("客户档案不存在: " + customerId);
         }
         AuthzRequestScope.requireUserOrLegacyBrokerOwnership(customer.getOwnerUserId(), customer.getBrokerId(),
                 ownOperation, businessWideOperation);
+        if (caseFence!=null) {
+            if (lock) caseFence.requireProfileWrite(customer.getId(),customer.getOwnerUserId(),customer.getBrokerId());
+            else caseFence.profile(customer.getId(),customer.getOwnerUserId(),customer.getBrokerId());
+        }
         return customer;
     }
 

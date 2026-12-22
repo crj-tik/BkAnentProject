@@ -29,11 +29,21 @@ public class ListingSigningCollaborationService {
     private static final long INVITATION_VERSION = 1;
     private final JdbcTemplate jdbc;
     private final TransactionTemplate tx;
+    private final TransactionTemplate hrRegistrationTx;
     private final ListingSigningBrokerPairClient auth;
     private final ListingSigningIdentityClient identities;
     private final Clock clock;
     private final boolean enabled;
     private ListingCollaborationRegistrationDayStoreProvenance registrationDayStore;
+    private ListingHrCollaborationOrigin hrOriginal;
+    private ListingHrCollaborationBuyer hrBuyer;
+    private ListingHrPendingSigning hrRegisteredPending;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindHrRegisteredPending(ListingHrPendingSigning handler){hrRegisteredPending=handler;}
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindHrCollaborationBuyer(ListingHrCollaborationBuyer candidate){hrBuyer=candidate;}
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindHrCollaborationOrigin(ListingHrCollaborationOrigin candidate){hrOriginal=candidate;}
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     public void setCollaborationRegistrationDayStore(ListingCollaborationRegistrationDayStoreProvenance source) {
@@ -50,11 +60,17 @@ public class ListingSigningCollaborationService {
                                       ListingSigningIdentityClient identities, boolean enabled, Clock clock) {
         this.jdbc = jdbc;
         this.tx = new TransactionTemplate(tx);
+        this.hrRegistrationTx=new TransactionTemplate(tx);
+        this.hrRegistrationTx.setIsolationLevel(org.springframework.transaction.TransactionDefinition.ISOLATION_SERIALIZABLE);
         this.auth = auth;
         this.identities = identities;
         this.enabled = enabled;
         this.clock = clock;
     }
+
+    private ListingHrScopeAdmission hrIntake;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindHrScopeAdmission(ListingHrScopeAdmission actual){hrIntake=actual;}
 
     public View invite(long listingId, Invite input) {
         var actor = actor();
@@ -68,8 +84,10 @@ public class ListingSigningCollaborationService {
         var before = listing(listingId, false);
         requireSeller(before, actor.user());
         if (!before.version().equals(input.expectedListingVersion())) throw conflict();
-        var pair = auth.check(new SigningBrokerPair.Request(listingId, before.version(), input.buyerUserId(), true));
+        var gate=hrIntake;
+        var pair = auth.check(new SigningBrokerPair.Request(listingId,before.version(),input.buyerUserId(),true,gate!=null));
         return Objects.requireNonNull(tx.execute(status -> {
+            if(gate!=null)gate.locks(actor.user(),input.buyerUserId());
             var current = listing(listingId, true);
             AuthzRequestScope.requireOperation(SigningBrokerPair.INVITE);
             requireSeller(current, actor.user());
@@ -81,6 +99,9 @@ public class ListingSigningCollaborationService {
                 requireCurrent(previous, current, pair);
                 return view(previous);
             }
+            var sellerScope=gate==null?null:gate.original(actor.user());
+            var buyerScope=gate==null?null:gate.buyer(input.buyerUserId(),pair);
+            if(gate!=null){gate.allowCreation(sellerScope);gate.allowCreation(buyerScope);}
             long created = clock.millis();
             var row = new Collaboration(UUID.randomUUID(), listingId, current.version(), current.sellerProfile(),
                     actor.user(), input.buyerUserId(), pair.sellerBrokerId(), pair.buyerBrokerId(),
@@ -95,6 +116,11 @@ public class ListingSigningCollaborationService {
                         row.sellerBroker(), row.buyerBroker(), row.company(), input.requestId(), row.created(), row.expires());
             } catch (DuplicateKeyException race) {
                 throw conflict();
+            }
+            if(gate!=null){
+                gate.record(sellerScope,ListingHrScopeAdmission.Kind.COLLAB_SELLER,row.id().toString());
+                gate.record(buyerScope,ListingHrScopeAdmission.Kind.COLLAB_BUYER,row.id().toString());
+                checkPair(pair,actor,true);
             }
             return view(row);
         }));
@@ -126,6 +152,7 @@ public class ListingSigningCollaborationService {
 
     public BuyerConfirmation confirmBuyer(long listingId, UUID id, BuyerInput input) {
         if (input == null || input.buyerProfileId() == null || input.buyerProfileId() <= 0) throw invalid();
+        if(hrBuyer!=null&&id!=null&&hrBuyer.exact(listingId,id,false)!=null)return confirmHrBuyer(listingId,id,input);
         return buyerReceipt(confirmSide(Side.BUYER, listingId, id, input.expectedCollaborationVersion(),
                 input.requestId(), input.buyerProfileId()));
     }
@@ -137,6 +164,7 @@ public class ListingSigningCollaborationService {
     }
 
     public BuyerConfirmation readBuyerConfirmation(long listingId, UUID id) {
+        if(hrBuyer!=null&&id!=null&&hrBuyer.exact(listingId,id,false)!=null)return readHrBuyer(listingId,id);
         return buyerReceipt(readSide(Side.BUYER, listingId, id));
     }
 
@@ -182,6 +210,8 @@ public class ListingSigningCollaborationService {
         if (rows.size() != 1) throw denied();
         var registration = rows.get(0);
         if (registration.signingId() == null) return java.util.Optional.empty();
+        if(hrRegisteredPending!=null&&"PENDING_REVIEW".equals(registration.status())
+                &&hrRegisteredPending.originalPendingViewMoved(listingId,UUID.fromString(registration.signingId()),actor.user()))throw denied();
         // 已解除的旧单可读真实取消状态；丢失主位却仍标为审批的矛盾数据不作为现行结果。
         if (registration.registrationRevision() <= 0 || registration.status() == null
                 || !java.util.Set.of("PENDING_REVIEW", "CORRECTION_REQUIRED", "APPROVED", "CANCELLED").contains(registration.status())
@@ -196,8 +226,12 @@ public class ListingSigningCollaborationService {
         var facts = ListingSigningRegistrationService.declarationFor(new ListingSigningRegistrationService.Submission(
                 input.requestId(), input.signedConfirmed(), input.signedAt(), input.declaredPriceYuan(), input.evidenceNote()),
                 "listing-signing-collaboration:v1", id + "\n" + input.expectedCollaborationVersion());
-        // 复核必须发生在本次写请求；另一次 GET 的成功状态不构成登记凭据。
+        // 只给确已交接的原卖方回读原登记回执。客户经办已转，不能以新写核验来决定旧回执是否存在。
+        var originalReplay=readAdoptedOriginalReceipt(listingId,id,input,facts);
+        if(originalReplay!=null)return originalReplay;
+        // 新登记仍必须在本次写请求复核；另一次 GET 的成功状态不构成登记凭据。
         var check = prepareRegistration(listingId, id, input.expectedCollaborationVersion(), true);
+        var registrationTx=check.hr()==null?tx:hrRegistrationTx;
         var source = registrationDayStore;
         UUID draftId = UUID.randomUUID();
         UUID signingId = UUID.randomUUID();
@@ -205,7 +239,7 @@ public class ListingSigningCollaborationService {
         ListingCollaborationRegistrationDayStoreReceipt.Target target = null;
         ListingCollaborationRegistrationDayStoreProvenance.Prepared prepared = null;
         if (source != null) {
-            var previous = tx.execute(status -> {
+            var previous = registrationTx.execute(status -> {
                 lockRegistration(check, true);
                 return replayOrAssertNew(check.row(), input.requestId(), facts.hash());
             });
@@ -216,7 +250,7 @@ public class ListingSigningCollaborationService {
         }
         var dayProof = prepared;
         var frozenTarget = target;
-        return Objects.requireNonNull(tx.execute(status -> {
+        return Objects.requireNonNull(registrationTx.execute(status -> {
             lockRegistration(check, true);
             var old = replayOrAssertNew(check.row(), input.requestId(), facts.hash());
             if (old != null) return old;
@@ -236,6 +270,7 @@ public class ListingSigningCollaborationService {
                         INSERT INTO listing_signing_collaboration_registration(collaboration_id,signing_id,collaboration_version)
                         VALUES (?,?,?)
                         """, id.toString(), signing.id(), INVITATION_VERSION);
+                if(check.hr()!=null)hrBuyer.persistRegistration(check.hr(),check.currentBuyer(),signing.id());
                 if (dayProof != null) {
                     source.recordInRegistration(dayProof, frozenTarget, row.seller(), row.sellerBroker(),
                             check.grant().receipt().companyId(), input.requestId());
@@ -250,6 +285,24 @@ public class ListingSigningCollaborationService {
                 throw conflict();
             }
         }));
+    }
+
+    private FormalReceipt readAdoptedOriginalReceipt(long listingId,UUID id,RegistrationInput input,ListingSigningRegistrationService.Facts facts){
+        var pending=hrRegisteredPending;
+        if(pending==null||!pending.handlesOriginalDual())return null;
+        var actor=actor();
+        var row=sideCollaboration(listingId,id,actor,Side.SELLER,false);
+        var recorded=registrationFor(row);
+        if(recorded==null||recorded.hash()==null||recorded.hash().length!=32
+                ||!pending.requireOriginalDualReceipt(listingId,UUID.fromString(recorded.signing()),id,actor.user(),actor.broker(),actor.company(),
+                   HexFormat.of().formatHex(recorded.hash())))return null;
+        if(clock.millis()>=row.expires())throw expired(); // 不延长原有本人重放窗；交接资格只核原登记时刻。
+        requireListingBinding(row,listing(listingId,false));
+        requireRegistrationCheck(true);
+        if(input.expectedCollaborationVersion()!=INVITATION_VERSION||!recorded.request().equals(input.requestId())
+                ||!MessageDigest.isEqual(recorded.hash(),facts.hash()))throw conflict();
+        // 只返回持久的原键与主位引用，完全不进入登记写事务或新客户核验。
+        return new FormalReceipt(id,listingId,recorded.signing(),recorded.hold(),INVITATION_VERSION,Instant.ofEpochMilli(recorded.at()),"PENDING_REVIEW");
     }
 
     private FormalReceipt replayOrAssertNew(Collaboration row, String request, byte[] hash) {
@@ -272,7 +325,8 @@ public class ListingSigningCollaborationService {
                 + row.listingVersion() + ":" + row.seller() + ":" + row.buyer() + ":" + row.sellerBroker() + ":"
                 + row.buyerBroker() + ":" + row.company() + ":" + row.created() + ":" + row.expires());
         String confirmations = hash("dual-registration-party-confirmations:v1\n" + confirmationDigest(checked.seller())
-                + "\n" + confirmationDigest(checked.buyer()));
+                + "\n" + confirmationDigest(checked.buyer())
+                +(checked.hr()==null?"":"\n"+ListingHrCollaborationBuyer.commitment(checked.hr(),checked.currentBuyer())));
         return new ListingCollaborationRegistrationDayStoreReceipt.Target(row.listing(), row.listingVersion(), row.id(),
                 INVITATION_VERSION, draft, signing, hold, invitation, HexFormat.of().formatHex(facts.hash()), confirmations);
     }
@@ -291,34 +345,47 @@ public class ListingSigningCollaborationService {
         requireRegistrationCheck(write);
         if (listingId <= 0 || id == null || expectedVersion <= 0) throw invalid();
         var row = sideCollaboration(listingId, id, actor, Side.SELLER, false);
+        // 接手时只能消费本案新买方确认，不能回退旧买方。
+        var hr=hrBuyer==null?null:hrBuyer.exact(listingId,id,false);
+        if(hr!=null)hrBuyer.requireVisible(hr);
         if (clock.millis() >= row.expires()) throw expired();
         if (expectedVersion != INVITATION_VERSION) throw conflict();
         var before = listing(listingId, false);
         requireListingBinding(row, before);
         var seller = confirmationFor(row, Side.SELLER);
-        var buyer = confirmationFor(row, Side.BUYER);
+        var currentBuyer=hr==null?null:hrBuyer.confirmation(hr);
+        var buyer=hr==null?confirmationFor(row,Side.BUYER):currentBuyer==null?null:
+                new Confirmed(currentBuyer.profile(),currentBuyer.attestation(),currentBuyer.rev(),currentBuyer.request(),currentBuyer.at());
         if (seller == null || buyer == null || seller.profile() != row.sellerProfile() || seller.profile() == buyer.profile()) {
             throw conflict();
         }
         // 对方和两个核验引用均从本笔存档取，不接受页面提交的档案或授权。
         var request = new SigningRegistrationQualification.Request(listingId, row.listingVersion(), id.toString(),
-                expectedVersion, row.buyer(), fact(seller), fact(buyer));
+                expectedVersion,hr==null?row.buyer():hr.receiver(),fact(seller),fact(buyer),hr==null?null:
+                new SigningRegistrationQualification.HrBuyerScope(hr.shop(),hr.target(),ListingHrCollaborationBuyer.commitment(hr,currentBuyer)));
         var grant = auth.checkRegistration(request);
         checkPair(grant.receipt(), actor, true);
-        requireCurrent(row, before, grant.receipt());
+        requireRegistrationPair(row,before,grant.receipt(),hr);
         long verifiedUntil = identities.verifyRegistrationQualification(request, grant);
-        return new RegistrationCheck(actor, row, buyer, seller, grant, verifiedUntil);
+        return new RegistrationCheck(actor, row, buyer, seller, grant, verifiedUntil,hr,currentBuyer);
     }
 
     private void lockRegistration(RegistrationCheck check, boolean write) {
         var row = check.row();
         var current = listing(row.listing(), true);
         var locked = sideCollaboration(row.listing(), row.id(), check.actor(), Side.SELLER, true);
+        var hr=hrBuyer==null?null:hrBuyer.exact(row.listing(),row.id(),true);
+        if(!Objects.equals(check.hr(),hr))throw conflict();
+        if(hr!=null){
+            hrBuyer.requireVisible(hr);
+            if(!Objects.equals(check.currentBuyer(),hrBuyer.confirmation(hr)))throw conflict();
+        }
         if (!locked.equals(row)) throw conflict();
         requireRegistrationCheck(write);
         checkPair(check.grant().receipt(), check.actor(), true);
-        requireCurrent(locked, current, check.grant().receipt());
-        if (!check.seller().equals(confirmationFor(row, Side.SELLER)) || !check.buyer().equals(confirmationFor(row, Side.BUYER))) {
+        requireRegistrationPair(locked,current,check.grant().receipt(),hr);
+        if (!check.seller().equals(confirmationFor(row, Side.SELLER))
+                ||hr==null&&!check.buyer().equals(confirmationFor(row, Side.BUYER))) {
             throw conflict();
         }
         if (Instant.now().getEpochSecond() >= check.verifiedUntil()) throw expired();
@@ -375,6 +442,8 @@ public class ListingSigningCollaborationService {
             } catch (DuplicateKeyException race) {
                 throw conflict();
             }
+            if(hrOriginal!=null)hrOriginal.record(row.listing(),row.id(),INVITATION_VERSION,side.column,
+                    scope.actor().user(),scope.actor().broker(),row.company(),scope.pair().signature(),requestId,now,proof);
             return result(row, side, now);
         }));
     }
@@ -394,6 +463,57 @@ public class ListingSigningCollaborationService {
         }));
     }
 
+    private BuyerConfirmation confirmHrBuyer(long listingId,UUID id,BuyerInput in){
+        if(in.expectedCollaborationVersion()==null||in.expectedCollaborationVersion()!=INVITATION_VERSION||in.requestId()==null
+                ||!in.requestId().matches("[A-Za-z0-9._:-]{1,96}"))throw invalid();
+        return hrBuyerWork(listingId,id,in);
+    }
+    private BuyerConfirmation readHrBuyer(long listingId,UUID id){return hrBuyerWork(listingId,id,null);}
+    private BuyerConfirmation hrBuyerWork(long listingId,UUID id,BuyerInput request){
+        var actor=actor();Side.BUYER.requireOperation();
+        var prior=hrBuyer.exact(listingId,id,false);
+        if(prior==null)throw conflict();
+        hrBuyer.requireEffective(prior,actor.user(),actor.broker(),actor.company());
+        var before=hrBuyer.raw(listingId,id);
+        var row=byExactCollaboration(listingId,id,false);
+        if(!before.matches(row.seller(),row.sellerBroker(),row.listingVersion(),row.expires()))throw conflict();
+        requireListingBinding(row,listing(listingId,false));
+        var grant=auth.check(new SigningBrokerPair.Request(listingId,row.listingVersion(),row.seller(),false));
+        checkPair(grant,actor,false);if(grant.sellerBrokerId()!=row.sellerBroker())throw denied();
+        var old=hrBuyer.confirmation(prior);
+        VerifiedSide fresh=request==null?old==null?null:verifySide(Side.BUYER,row,old.request(),old.profile()):
+                verifySide(Side.BUYER,row,request.requestId(),request.buyerProfileId());
+        return Objects.requireNonNull(tx.execute(status->{
+            var current=listing(listingId,true);var exact=byExactCollaboration(listingId,id,true);
+            var h=hrBuyer.exact(listingId,id,true);
+            if(!row.equals(exact)||!prior.equals(h))throw conflict();
+            Side.BUYER.requireOperation();checkPair(grant,actor,false);requireListingBinding(exact,current);
+            hrBuyer.requireEffective(h,actor.user(),actor.broker(),actor.company());
+            var got=hrBuyer.confirmation(h);
+            if(!Objects.equals(old,got))throw conflict();
+            if(request==null){
+                if(got==null)return buyerReceipt(result(row,Side.BUYER,null));
+                if(!got.matches(fresh.requireLiveFor(got.profile())))throw conflict();
+                return buyerReceipt(result(row,Side.BUYER,got.at()));
+            }
+            var proof=fresh.requireLiveFor(request.buyerProfileId());
+            if(got!=null){
+                if(!got.request().equals(request.requestId())||!got.matches(proof))throw conflict();
+                return buyerReceipt(result(row,Side.BUYER,got.at()));
+            }
+            if(proof.profileId()==row.sellerProfile())throw denied();
+            long at=clock.millis();
+            hrBuyer.record(h,proof,request.requestId(),at);
+            // 单侧的新本人动作不占主位、不写卖方事实、不触发登记，并沿用原协作截止。
+            hrBuyer.requireEffective(h,actor.user(),actor.broker(),actor.company());
+            return buyerReceipt(result(row,Side.BUYER,at));
+        }));
+    }
+    private Collaboration byExactCollaboration(long listingId,UUID id,boolean lock){
+        var rows=jdbc.query(SELECT+" WHERE collaboration_id=? AND listing_id=?"+(lock?" FOR UPDATE":""),
+            this::map,id.toString(),listingId);
+        if(rows.size()!=1)throw denied();return rows.get(0);
+    }
     private SideScope prepareSide(Side side, long listingId, UUID id, Long version, Long selectedBuyer) {
         var actor = actor();
         side.requireOperation();
@@ -470,6 +590,14 @@ public class ListingSigningCollaborationService {
 
     private static SellerConfirmation sellerReceipt(SideResult result) {
         return new SellerConfirmation(result.id(), result.listing(), INVITATION_VERSION, result.confirmed(), result.status());
+    }
+
+    private void requireRegistrationPair(Collaboration row,Listing current,SigningBrokerPair.Receipt pair,
+                                         ListingHrCollaborationBuyer.Slot hr) {
+        if(hr==null){requireCurrent(row,current,pair);return;}
+        if(clock.millis()>=row.expires())throw expired();
+        if(row.company()!=pair.companyId()||row.sellerBroker()!=pair.sellerBrokerId()||hr.newBroker()!=pair.buyerBrokerId())throw denied();
+        requireListingBinding(row,current);
     }
 
     private void requireCurrent(Collaboration row, Listing current, SigningBrokerPair.Receipt pair) {
@@ -561,7 +689,8 @@ public class ListingSigningCollaborationService {
                                 long registrationRevision, Instant registeredAt, String originalStatus) {}
     private record StoredRegistration(String signing, String hold, String request, byte[] hash, long at) {}
     private record RegistrationCheck(Actor actor, Collaboration row, Confirmed buyer, Confirmed seller,
-                                     SigningRegistrationQualification.Grant grant, long verifiedUntil) {}
+                                     SigningRegistrationQualification.Grant grant, long verifiedUntil,
+                                     ListingHrCollaborationBuyer.Slot hr,ListingHrCollaborationBuyer.Confirmation currentBuyer) {}
     public record SellerInput(Long expectedCollaborationVersion, String requestId) {
         @com.fasterxml.jackson.annotation.JsonAnySetter
         public void rejectExtra(String name, Object value) {

@@ -198,6 +198,10 @@ public class CustomerActualViewingService {
         return result;
     }
 
+    private com.bkanent.customer.service.CustomerHrCaseBusinessFence caseFence;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindHrCaseFence(com.bkanent.customer.service.CustomerHrCaseBusinessFence fence) { this.caseFence=fence; }
+
     private Source source(long buyer, long actor, long broker, long inquiry, boolean lock) {
         var sources = jdbc.query("""
                 SELECT listing_id,checked_listing_version,owner_user_id,broker_id,checked_at FROM customer_listing_inquiry
@@ -208,6 +212,10 @@ public class CustomerActualViewingService {
                         row.getObject(3, Long.class), row.getObject(4, Long.class), row.getObject(5, LocalDateTime.class)),
                 inquiry, buyer, actor, broker);
         if (sources.isEmpty() || sources.get(0).listingId() <= 0 || sources.get(0).version().isBlank()) throw denied();
+        if (caseFence!=null) {
+            if (lock) { caseFence.requireProfileWrite(buyer,actor,broker); caseFence.requireInquiryWrite(inquiry,actor,broker); }
+            else { caseFence.profile(buyer,actor,broker); caseFence.inquiry(inquiry,actor,broker); }
+        }
         return sources.get(0);
     }
 

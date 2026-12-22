@@ -37,6 +37,10 @@ public class ListingDelistService {
     private final ListingRagOutbox outbox;
     private final ListingDelistAuthorization authorization;
 
+    private ListingHrAppointmentParentFence hrParentFence;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindHrParentFence(ListingHrAppointmentParentFence gate){hrParentFence=gate;}
+
     public ListingDelistService(JdbcTemplate jdbc, ListingMapper listings, ListingStatusRecordMapper history,
                                 ListingCommandReceiptService receipts, ListingRagOutbox outbox,
                                 ListingDelistAuthorization authorization) {
@@ -86,6 +90,7 @@ public class ListingDelistService {
         }
         if (!request.expectedVersion().equals(listing.getVersion())) throw LISTING_VERSION_CONFLICT.failure();
         if (!"ON_SALE".equals(listing.getStatus())) throw LISTING_NOT_ON_SALE.failure();
+        if(hrParentFence!=null)hrParentFence.requireUnreserved(listingId);
         if (jdbc.update("""
                 UPDATE listing_info SET status='OFFLINE',version=version+1
                 WHERE id=? AND deleted=0 AND status='ON_SALE' AND version=?

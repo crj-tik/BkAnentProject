@@ -226,6 +226,98 @@ final class CustomerHandoffInquiryCase {
         } catch (DataAccessException | TransactionException invalid) { throw unavailable(); }
     }
 
+    /** HR 只读子集专用原件读取。沿用已在外层建立的真实同库快照，不借旧用户目的或新起事务。 */
+    static List<HrAssetItem> readHrOpenAssets(JdbcTemplate jdbc,long company,long actor,long originalStore,String caseDigest,
+            CustomerInquiryCommandReceiptStore receipts,boolean mysql) {
+        return readHrAssets(jdbc,company,actor,originalStore,caseDigest,receipts,false,false,mysql);
+    }
+    static List<HrAssetItem> readUsingProvenLifecycle(JdbcTemplate jdbc,long company,long actor,long originalStore,String caseDigest,
+            CustomerInquiryCommandReceiptStore receipts,boolean writing,boolean mysql) {
+        return readHrAssets(jdbc,company,actor,originalStore,caseDigest,receipts,writing,true,mysql);
+    }
+    private static List<HrAssetItem> readHrAssets(JdbcTemplate jdbc,long company,long actor,long originalStore,String caseDigest,
+            CustomerInquiryCommandReceiptStore receipts,boolean writing,boolean excludeTerminal,boolean mysql) {
+        if (company<1 || actor<1 || originalStore<1 || !digest(caseDigest) || receipts==null
+                || !org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()
+                || org.springframework.transaction.support.TransactionSynchronizationManager.isCurrentTransactionReadOnly()==writing
+                || !Integer.valueOf(java.sql.Connection.TRANSACTION_SERIALIZABLE).equals(
+                    org.springframework.transaction.support.TransactionSynchronizationManager.getCurrentTransactionIsolationLevel())
+                || !org.springframework.transaction.support.TransactionSynchronizationManager.hasResource(Objects.requireNonNull(jdbc.getDataSource())))
+            throw unavailable();
+        // 只有更强的同事务寿命查验保证逐项核真实收尾后，才允许不走活跃内容解码。
+        String terminal=excludeTerminal?(mysql?" AND (i.status IS NULL OR CAST(i.status AS BINARY)<>CAST('CLOSED' AS BINARY)) ":" AND (i.status IS NULL OR i.status<>'CLOSED') "):"";
+        var rows=jdbc.query("""
+                SELECT i.id,i.customer_id,i.listing_id,i.owner_user_id,i.broker_id,i.deleted,i.status,i.validation_state,
+                    i.checked_listing_version,i.inquiry_channel,i.inquiry_content,i.updated_at,i.checked_at,i.verification_generation,
+                    o.company_id AS inquiry_company,o.actor_user_id AS inquiry_actor,o.broker_id AS inquiry_broker,o.listing_id AS inquiry_listing,
+                    o.listing_version AS inquiry_version,o.business_date,o.command_digest,o.command_id,o.verified_at_epoch,
+                    o.current_store_org_id,o.attributed_store_org_id,o.operation_digest,o.ingress_body_hash,o.receipt_digest,
+                    p.profile_type,p.owner_user_id AS profile_owner,p.broker_id AS profile_broker,p.deleted AS profile_deleted,
+                    p.identity_revision AS profile_revision,a.profile_type AS origin_type,a.company_id AS asset_company,a.store_org_id AS asset_store,
+                    a.initial_owner_user_id,a.initial_broker_id,a.initial_identity_revision,a.created_ms,a.ingress_binding_sha256,a.signed_scope_sha256,
+                    r.operation,r.status AS receipt_status,r.request_id AS receipt_id,r.request_hash
+                FROM customer_listing_inquiry i
+                LEFT JOIN customer_inquiry_day_store_origin o ON o.inquiry_id=i.id
+                LEFT JOIN customer_profile p ON p.id=i.customer_id
+                LEFT JOIN customer_profile_original_store a ON a.profile_id=i.customer_id
+                LEFT JOIN customer_inquiry_command_receipt r ON r.inquiry_id=i.id AND r.actor_user_id=i.owner_user_id
+                    AND r.operation='customer.inquiry.create' AND r.request_id=o.command_id AND r.status='COMPLETED'
+                WHERE (i.deleted IS NULL OR i.deleted<>1)
+                  AND (i.owner_user_id=? OR o.actor_user_id=? OR p.owner_user_id=? OR a.initial_owner_user_id=?
+                    OR i.owner_user_id IS NULL OR i.owner_user_id<=0)
+                """+terminal+(excludeTerminal?" AND (a.store_org_id IS NULL OR a.store_org_id=?) ":"")+" ORDER BY i.id LIMIT 65"
+                ,(r,n)->{
+            long inquiry=r.getLong("id"),profile=r.getLong("customer_id"),listing=r.getLong("listing_id"),broker=r.getLong("broker_id");
+            long created=r.getLong("created_ms"),verified=r.getLong("verified_at_epoch");
+            var revision=r.getObject("profile_revision",Long.class); var initial=r.getObject("initial_identity_revision",Long.class);
+            var phase=r.getString("status"); var date=r.getObject("business_date",java.time.LocalDate.class);
+            var version=r.getString("checked_listing_version"); var command=r.getString("command_id");
+            var origin=r.getString("command_digest"); var ingress=r.getString("ingress_binding_sha256"); var scope=r.getString("signed_scope_sha256");
+            var request=r.getBytes("request_hash");
+            // 办理实店及业绩日店只是原咨询正本字段，不能充当客户资产原店。
+            if (inquiry<1 || profile<1 || listing<1 || broker<1 || r.getLong("owner_user_id")!=actor
+                    || !Integer.valueOf(0).equals(r.getObject("deleted",Integer.class)) || !Integer.valueOf(0).equals(r.getObject("profile_deleted",Integer.class))
+                    || r.getLong("inquiry_company")!=company || r.getLong("asset_company")!=company || r.getLong("asset_store")!=originalStore
+                    || r.getLong("inquiry_actor")!=actor || r.getLong("profile_owner")!=actor || r.getLong("initial_owner_user_id")!=actor
+                    || r.getLong("inquiry_broker")!=broker || r.getLong("profile_broker")!=broker || r.getLong("initial_broker_id")!=broker
+                    || r.getLong("inquiry_listing")!=listing || !"CUSTOMER".equals(r.getString("profile_type")) || !"CUSTOMER".equals(r.getString("origin_type"))
+                    || initial==null || initial<0 || revision==null || revision<initial || created<1 || verified<1 || created/1000>verified || date==null
+                    || r.getLong("current_store_org_id")<1 || r.getLong("attributed_store_org_id")<1
+                    || !digest(ingress) || !digest(scope) || !digest(origin) || !digest(r.getString("operation_digest"))
+                    || !digest(r.getString("ingress_body_hash")) || !digest(r.getString("receipt_digest"))
+                    || !"customer.inquiry.create".equals(r.getString("operation")) || !"COMPLETED".equals(r.getString("receipt_status"))
+                    || command==null || !command.equals(r.getString("receipt_id")) || request==null || request.length!=32
+                    || !origin.equals(java.util.HexFormat.of().formatHex(request))
+                    || !("OPEN".equals(phase) || "FOLLOWING".equals(phase) || "CLOSED".equals(phase))) return HrAssetRow.unknown();
+            var body=new com.bkanent.customer.model.CustomerInquiryCreateRequest(listing,
+                    r.getString("inquiry_channel"),r.getString("inquiry_content"),command);
+            if (!java.security.MessageDigest.isEqual(request,receipts.requestHash(profile,body))) return HrAssetRow.unknown();
+            // 这里只描述当前状态，不证明 CLOSED 的正式收尾；W 的独立业务证据未接入。
+            if ("CLOSED".equals(phase)) return new HrAssetRow(inquiry,null);
+            var generation=r.getObject("verification_generation",Long.class);
+            if (!"CONFIRMED".equals(r.getString("validation_state")) || version==null || !version.matches("0|[1-9][0-9]{0,18}")
+                    || !version.equals(r.getString("inquiry_version")) || generation==null || generation<0) return HrAssetRow.unknown();
+            var commitment=AuthzCanonicalHash.bodyHash(String.join("\n","hr-original-inquiry-asset-cut:v1",caseDigest,Long.toString(inquiry),
+                    Long.toString(profile),Long.toString(listing),Long.toString(broker),version,phase,date.toString(),origin,
+                    Long.toString(company),Long.toString(originalStore),Long.toString(initial),ingress,scope,
+                    r.getString("operation_digest"),r.getString("ingress_body_hash"),r.getString("receipt_digest"),Long.toString(generation),
+                    String.valueOf(r.getString("updated_at")),String.valueOf(r.getString("checked_at"))).getBytes(StandardCharsets.US_ASCII));
+            return new HrAssetRow(inquiry,new HrAssetItem(inquiry,commitment));
+        },excludeTerminal?new Object[]{actor,actor,actor,actor,originalStore}:new Object[]{actor,actor,actor,actor});
+        if(rows.size()>64) return null;
+        var distinct=new java.util.HashSet<Long>(); var result=new ArrayList<HrAssetItem>();
+        // 无来源或碰到不能解释的项，绝不把它排除以营造“空”。
+        for (var row:rows) {
+            if (row.id()<1 || !distinct.add(row.id())) return null;
+            if (row.item()!=null) result.add(row.item());
+        }
+        return List.copyOf(result);
+    }
+    record HrAssetItem(long id,String version) { }
+    private record HrAssetRow(long id,HrAssetItem item) {
+        static HrAssetRow unknown() { return new HrAssetRow(0,null); }
+    }
+
     private static boolean digest(String value) { return value!=null && value.matches("[0-9a-f]{64}"); }
     private record AssetReadScope(long company,long outgoing,long store,long mappingRevision,long assignmentVersion,long archiveVersion,
                                   String cutDigest,String domain) { }

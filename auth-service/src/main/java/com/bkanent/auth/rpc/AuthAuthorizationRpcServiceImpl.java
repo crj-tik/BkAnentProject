@@ -29,6 +29,24 @@ import java.util.stream.Collectors;
 @ConditionalOnProperty(prefix = "auth.authorization", name = "enabled", havingValue = "true")
 public class AuthAuthorizationRpcServiceImpl implements AuthAuthorizationRpcService {
     private static final String AUTH_AUDIENCE = "auth-service";
+    private boolean hrBuyerRegistration;
+    @Autowired
+    void configureHrBuyerRegistration(org.springframework.core.env.Environment e){
+        if(!e.getProperty("handoff.hr-rehearsal.listing-collaboration-buyer-registration-enabled",Boolean.class,false))return;
+        if(!e.acceptsProfiles(org.springframework.core.env.Profiles.of(HrHandoffIngress.PROFILE)))
+            throw new IllegalStateException("交接后首次双经纪登记仅限隔离环境");
+        HandoffIsolatedAdminSupport.requireLoopback(e);
+        hrBuyerRegistration=true;
+    }
+    private boolean hrScopeForInvite;
+    @Autowired
+    void configureHrScopeForInvite(org.springframework.core.env.Environment e){
+        if(!e.getProperty("handoff.hr-rehearsal.listing-scope-admission-enabled",Boolean.class,false))return;
+        if(!e.acceptsProfiles(org.springframework.core.env.Profiles.of(HrHandoffIngress.PROFILE)))
+            throw new IllegalStateException("双经纪原店围栏仅在隔离运行");
+        HandoffIsolatedAdminSupport.requireLoopback(e);
+        hrScopeForInvite=true;
+    }
     private final AuthTokenService tokens;
     private final AuthorizationRepository repository;
     private final AuthAuthorizationProperties properties;
@@ -510,7 +528,7 @@ public class AuthAuthorizationRpcServiceImpl implements AuthAuthorizationRpcServ
         return qualifiedBrokerPair(request.otherUserId(), request.sellerSide(), actor, proof,
                 AuthzRpcOperation.CHECK_SIGNING_BROKER_PAIR, SigningBrokerPair.hash(request, actor),
                 List.of(request.sellerSide() ? SigningBrokerPair.INVITE : SigningBrokerPair.RECEIVE),
-                List.of(request.sellerSide() ? SigningBrokerPair.RECEIVE : SigningBrokerPair.INVITE));
+                List.of(request.sellerSide() ? SigningBrokerPair.RECEIVE : SigningBrokerPair.INVITE),null,request.storeForInvite());
     }
 
     @Override
@@ -519,7 +537,7 @@ public class AuthAuthorizationRpcServiceImpl implements AuthAuthorizationRpcServ
         require(request != null && actor != null && proof != null, AuthzErrorCode.AUTHENTICATION_REQUIRED);
         return qualifiedBrokerPair(request.buyerUserId(), true, actor, proof, AuthzRpcOperation.CHECK_SIGNING_REGISTRATION_PAIR,
                 SigningRegistrationQualification.authHash(request, actor), SigningRegistrationQualification.SELLER_OPERATIONS,
-                SigningRegistrationQualification.BUYER_OPERATIONS);
+                SigningRegistrationQualification.BUYER_OPERATIONS,request.hrBuyerScope(),false);
     }
 
     @Override
@@ -529,11 +547,12 @@ public class AuthAuthorizationRpcServiceImpl implements AuthAuthorizationRpcServ
         // 正式补正复核使用独立用途和两侧当前的补正权限，不能复用首次登记许可。
         return qualifiedBrokerPair(request.buyerUserId(), true, actor, proof, AuthzRpcOperation.CHECK_SIGNING_CORRECTION_PAIR,
                 SigningRegistrationQualification.authHash(request, actor), SigningRegistrationQualification.CORRECTION_SELLER_OPERATIONS,
-                SigningRegistrationQualification.CORRECTION_BUYER_OPERATIONS);
+                SigningRegistrationQualification.CORRECTION_BUYER_OPERATIONS,null,false);
     }
 
     private SigningBrokerPair.Receipt qualifiedBrokerPair(long counterparty, boolean sellerSide, AuthzResponse actor,
-            CallerProof proof, AuthzRpcOperation operation, String hash, List<String> ownOperations, List<String> otherOperations) {
+            CallerProof proof, AuthzRpcOperation operation, String hash, List<String> ownOperations, List<String> otherOperations,
+            SigningRegistrationQualification.HrBuyerScope hrBuyer,boolean scopedInvite) {
         try {
             var now = clock.instant();
             var context = actor.context();
@@ -570,6 +589,21 @@ public class AuthAuthorizationRpcServiceImpl implements AuthAuthorizationRpcServ
                 require(company != null && company.equals(other.businessIdentities().get(AuthzContract.COMPANY_IDENTITY))
                         && ownBroker != null && otherBroker != null && !ownBroker.equals(otherBroker),
                         AuthzErrorCode.PERMISSION_DENIED);
+                if(hrBuyer!=null){
+                    // 在 Auth 同一把组织写锁下查在岗原店，不把昨天归因或原确认中的店作为当前店。
+                    require(hrBuyerRegistration && sellerSide && operation==AuthzRpcOperation.CHECK_SIGNING_REGISTRATION_PAIR
+                            && Long.valueOf(hrBuyer.originalStore()).equals(other.businessIdentities().get(AuthzContract.ORG_STORE_IDENTITY)),
+                            AuthzErrorCode.PERMISSION_DENIED);
+                    require(repository.hasUniqueCurrentStore(counterparty,company,hrBuyer.originalStore(),checkedAt),
+                            AuthzErrorCode.PERMISSION_DENIED);
+                }
+                Long inviteBuyerStore=null;
+                if(scopedInvite){
+                    require(hrScopeForInvite&&sellerSide&&operation==AuthzRpcOperation.CHECK_SIGNING_BROKER_PAIR,AuthzErrorCode.PERMISSION_DENIED);
+                    inviteBuyerStore=other.businessIdentities().get(AuthzContract.ORG_STORE_IDENTITY);
+                    require(inviteBuyerStore!=null&&repository.hasUniqueCurrentStore(counterparty,company,inviteBuyerStore,checkedAt),
+                            AuthzErrorCode.PERMISSION_DENIED);
+                }
                 long expiry = Math.min(proof.expiresAtEpochSecond(), AuthzDeadlines.effectiveDeadline(context,
                         actor.snapshot(), actor.freshness()));
                 if (deadline(own) != null) expiry = Math.min(expiry, deadline(own));
@@ -577,7 +611,7 @@ public class AuthAuthorizationRpcServiceImpl implements AuthAuthorizationRpcServ
                 require(clock.instant().getEpochSecond() < expiry, AuthzErrorCode.EXPIRED);
                 consume(proof, checkedAt);
                 return SigningBrokerPair.sign(company, sellerSide ? ownBroker : otherBroker,
-                        sellerSide ? otherBroker : ownBroker, expiry, properties.getResponseKeyId(), proof, signingKey);
+                        sellerSide ? otherBroker : ownBroker, expiry, properties.getResponseKeyId(), proof, signingKey,inviteBuyerStore);
             });
         } catch (AuthzException failure) {
             throw failure;

@@ -26,6 +26,28 @@ public class ListingSigningCurrentVersionService {
     private final TransactionTemplate transaction;
     private final ListingSigningReviewScopeProperties scope;
     private final ListingSigningReturnScopeProperties returnScope;
+    private ListingHrCollaborationBuyer hrBuyer;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindHrCollaborationBuyer(ListingHrCollaborationBuyer candidate){hrBuyer=candidate;}
+    private ListingHrPendingSigning hrFollowUp;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindHrPendingSigning(ListingHrPendingSigning value){hrFollowUp=value;}
+    private ListingHrUnsignedSigning hrUnsigned;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindHrUnsignedSigning(ListingHrUnsignedSigning actual){hrUnsigned=actual;}
+    private ListingHrReturnedSigning hrReturnedSigning;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindHrReturnedSigning(ListingHrReturnedSigning value){hrReturnedSigning=value;}
+    void requireSigningMutationOpen(long listing,UUID signing){
+        if(hrFollowUp!=null)hrFollowUp.requireMutationOpen(listing,signing);
+    }
+    boolean designatedFollowUp(long listing,UUID signing){
+        long actor=AuthzRequestScope.actorId();
+        var first=hrUnsigned==null?null:hrUnsigned.registered(listing,signing.toString());
+        if(first!=null&&(actor==first.original()||actor==first.receiver()))return true;
+        return hrFollowUp!=null&&hrFollowUp.designated(listing,signing,actor)
+                ||hrReturnedSigning!=null&&hrReturnedSigning.recipient(listing,signing,actor);
+    }
 
     public ListingSigningCurrentVersionService(JdbcTemplate jdbc, PlatformTransactionManager tx,
                                                ListingSigningReviewScopeProperties scope,
@@ -45,7 +67,11 @@ public class ListingSigningCurrentVersionService {
     }
 
     private Projection currentUnderListingLock(long listingId, UUID signingId) {
-        return readLocked(listingId, signingId, lockListing(listingId));
+        var owner=lockListing(listingId);
+        var follow=hrFollowUp==null?null:hrFollowUp.current(listingId,signingId);
+        if(follow!=null)return follow;
+        var adopted=hrReturnedSigning==null?null:hrReturnedSigning.forRead(listingId,signingId,AuthzRequestScope.actorId(),AuthzRequestScope.businessIdentity("BROKER"));
+        return readLocked(listingId,signingId,owner,adopted);
     }
 
     LockedListing lockListing(long listingId) {
@@ -80,9 +106,11 @@ public class ListingSigningCurrentVersionService {
 
     boolean isCollaborationParticipant(long listing, UUID signing) {
         long actor = AuthzRequestScope.actorId();
-        return Boolean.TRUE.equals(jdbc.queryForObject("SELECT EXISTS(" + COLLABORATION_PARTICIPANT + """
+        var sql="SELECT EXISTS(" + COLLABORATION_PARTICIPANT + """
                 WHERE interest.signing_id=? AND c.listing_id=? AND (c.seller_user_id=? OR c.buyer_user_id=?))
-                """, Boolean.class, signing.toString(), listing, actor, actor));
+                """;
+        return Boolean.TRUE.equals(jdbc.queryForObject(hrBuyer==null?sql:ListingHrCollaborationBuyer.reviewerScope(sql),
+                Boolean.class, signing.toString(), listing, actor, actor));
     }
 
     // 两个专项共用确切双侧归属过滤；调用方仍须各自核对本专项的公司和动作。
@@ -102,14 +130,18 @@ public class ListingSigningCurrentVersionService {
 
     boolean canReview(long listing, UUID signing, LockedListing owner) {
         // 本人办理入口仍可读本笔；专项路径不因兼任旧管理员而放开双经纪任一侧。
-        return canReviewCompany(listing, signing)
-                || canReviewLegacy(listing, owner) && !isCollaborationParticipant(listing, signing);
+        return !designatedFollowUp(listing,signing) && (canReviewCompany(listing, signing)
+                || canReviewLegacy(listing, owner) && !isCollaborationParticipant(listing, signing));
     }
 
     // 专项写操作先各自校验动作权限，再按冻结公司和当前归属核对确切签约。
+    private String queueScope(){
+        var sql=hrUnsigned==null?QUEUE_SCOPE:ListingHrUnsignedSigning.holdScope(QUEUE_SCOPE);
+        return hrBuyer==null?sql:ListingHrCollaborationBuyer.reviewerScope(sql);
+    }
     boolean canReviewCompany(long listing, UUID signing) {
         Long company = queueCompany();
-        return company != null && Boolean.TRUE.equals(jdbc.queryForObject("SELECT EXISTS(SELECT 1 " + QUEUE_SCOPE
+        return company != null && !designatedFollowUp(listing,signing) && Boolean.TRUE.equals(jdbc.queryForObject("SELECT EXISTS(SELECT 1 " + queueScope()
                 + " AND l.id=? AND r.signing_id=?)", Boolean.class, company, AuthzRequestScope.actorId(), AuthzRequestScope.actorId(), listing, signing.toString()));
     }
 
@@ -119,18 +151,30 @@ public class ListingSigningCurrentVersionService {
         if (limit < 1 || limit > 50) throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
         long actor = AuthzRequestScope.actorId();
         return transaction.execute(tx -> {
-            var args = new java.util.ArrayList<Object>(List.of(company, actor, actor));
-            String seek = "";
-            if (after != null) {
-                var anchor = jdbc.query("SELECT r.registered_ms " + QUEUE_SCOPE + " AND r.signing_id=?",
-                        (r, n) -> r.getLong(1), company, actor, actor, after.toString());
+            var args=new java.util.ArrayList<Object>(List.of(company,actor,actor));
+            String hideAdopted="";
+            if(hrFollowUp!=null){
+                hideAdopted+=" AND NOT EXISTS (SELECT 1 FROM listing_hr_signing_followup hp WHERE hp.signing_id=r.signing_id"
+                        +" AND hp.listing_id=l.id AND hp.next_actor=?)";
+                args.add(actor);
+            }
+            if(hrReturnedSigning!=null){
+                hideAdopted+=" AND NOT EXISTS (SELECT 1 FROM listing_hr_returned_signing_handler hr WHERE hr.signing_id=r.signing_id"
+                        +" AND hr.listing_id=l.id AND hr.next_actor=?)";
+                args.add(actor);
+            }
+            String seek="";
+            if(after!=null){
+                var anchorArgs=new java.util.ArrayList<>(args);anchorArgs.add(after.toString());
+                var anchor=jdbc.query("SELECT r.registered_ms "+queueScope()+hideAdopted+" AND r.signing_id=?",
+                        (r,n)->r.getLong(1),anchorArgs.toArray());
                 if (anchor.size() != 1) throw denied();
                 seek = " AND (r.registered_ms>? OR (r.registered_ms=? AND r.signing_id>?))";
                 args.addAll(List.of(anchor.get(0), anchor.get(0), after.toString()));
             }
             args.add(limit + 1);
             // 只列当前主位的待审登记；材料、证件与金额由既有受权详情另查。
-            var rows = jdbc.query("SELECT l.id,r.signing_id,r.registration_revision,r.registered_ms " + QUEUE_SCOPE
+            var rows=jdbc.query("SELECT l.id,r.signing_id,r.registration_revision,r.registered_ms "+queueScope()+hideAdopted
                     + """
                         AND r.status='PENDING_REVIEW' AND l.status='ON_SALE' AND EXISTS (
                             SELECT 1 FROM listing_signing_primary_hold h WHERE h.listing_id=l.id
@@ -146,7 +190,8 @@ public class ListingSigningCurrentVersionService {
     public record QueueItem(long listingId, String signingId, long registrationRevision, Instant registeredAt) { }
     public record QueuePage(List<QueueItem> items, String nextAfter) { }
 
-    Projection readLocked(long listingId, UUID signingId, LockedListing owner) {
+    Projection readLocked(long listingId, UUID signingId, LockedListing owner) {return readLocked(listingId,signingId,owner,null);}
+    private Projection readLocked(long listingId,UUID signingId,LockedListing owner,ListingHrReturnedSigning.Access adopted){
         long actor = AuthzRequestScope.actorId();
         Long broker = AuthzRequestScope.businessIdentity("BROKER");
         String id = signingId.toString();
@@ -160,7 +205,16 @@ public class ListingSigningCurrentVersionService {
         boolean own = AuthzRequestScope.hasOperation(ListingSigningRegistrationService.WRITE) && actor == row.actor()
                 && Objects.equals(broker, row.broker())
                 && (owner.user() != null ? owner.user().equals(actor) : Objects.equals(owner.broker(), broker));
-        if (!own && !canReview(listingId, signingId, owner)) throw denied();
+        if(adopted!=null){
+            if(!Objects.equals(owner.user(),adopted.original())||!Objects.equals(owner.broker(),adopted.originalBroker()))throw denied();
+            hrReturnedSigning.assertCurrent(listingId,signingId,adopted,row.revision()==2&&ListingSigningRevisionJournal.CORRECTION.equals(row.status()));
+        }else if(!own){
+            var bridge=hrUnsigned==null?null:hrUnsigned.registered(listingId,signingId.toString());
+            if(bridge!=null&&bridge.receiver()==actor&&AuthzRequestScope.hasOperation(ListingSigningRegistrationService.WRITE)){
+                if(broker==null||!Objects.equals(owner.user(),bridge.original())||!Objects.equals(owner.broker(),bridge.originalBroker())
+                        ||!Objects.equals(owner.seller(),row.seller())||hrUnsigned.active(listingId,signingId,actor,broker)==null)throw denied();
+            }else if(!canReview(listingId,signingId,owner))throw denied();
+        }
 
         // Select effective submitted facts, not the most recent event (return/cancel are not submissions).
         var versions = jdbc.query("""
@@ -223,8 +277,8 @@ public class ListingSigningCurrentVersionService {
                 && row.revision() > 0 && row.revision() < Long.MAX_VALUE
                 && ListingSigningReturnService.canReturnObject(this, returnScope, listingId, signingId, owner);
         return new Projection(listingId, id, row.hold(), active, row.status(), row.revision(), facts.revision(),
-                facts.listingVersion(), owner.version(), owner.status(), bindingCurrent, Instant.ofEpochMilli(facts.signedMs()),
-                facts.price(), facts.evidence(), returnReason, versionDigest, termination, cancellation, canReturn);
+                facts.listingVersion(),owner.version(),owner.status(),bindingCurrent,adopted==null?Instant.ofEpochMilli(facts.signedMs()):null,
+                adopted==null?facts.price():null,adopted==null?facts.evidence():null,returnReason,versionDigest,termination,cancellation,adopted==null&&canReturn);
     }
 
     private static Facts facts(java.sql.ResultSet r) throws java.sql.SQLException {

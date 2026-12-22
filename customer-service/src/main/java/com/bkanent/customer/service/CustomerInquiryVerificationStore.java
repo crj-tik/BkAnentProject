@@ -22,6 +22,9 @@ import org.springframework.transaction.support.TransactionTemplate;
 public final class CustomerInquiryVerificationStore {
     private final JdbcTemplate jdbc;
     private final TransactionTemplate writes;
+    private CustomerHrCaseBusinessFence caseFence;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindHrCaseFence(CustomerHrCaseBusinessFence fence){this.caseFence=fence;}
 
     public CustomerInquiryVerificationStore(JdbcTemplate jdbc, PlatformTransactionManager tx) {
         this.jdbc = jdbc;
@@ -37,6 +40,7 @@ public final class CustomerInquiryVerificationStore {
             if (row == null || row.closed() || !eligibleState.equals(row.validation())
                     || row.listingId() <= 0 || row.generation() == Long.MAX_VALUE) return null;
             authorize(row);
+            if(!availableForVerification(row))return null;
             if (jdbc.update("UPDATE customer_listing_inquiry SET verification_generation=?,updated_at=updated_at WHERE id=?",
                     row.generation()+1, inquiryId) != 1) throw new IllegalStateException("咨询复查代次无法更新");
             return row.next();
@@ -53,6 +57,7 @@ public final class CustomerInquiryVerificationStore {
             // 不同代次、业务状态、归属、咨询或核验版任意漂移，迟到回包不可写入。
             if (!claim.equals(current) || current.closed()) return false;
             authorize(current);
+            if(!availableForVerification(current))return false;
             if (Objects.equals(current.validation(),change.validation()) && Objects.equals(current.version(),change.version())
                     && Objects.equals(current.checkedAt(),change.checkedAt())) return false;
             boolean updated = jdbc.update("""
@@ -65,6 +70,16 @@ public final class CustomerInquiryVerificationStore {
         }));
     }
 
+    private boolean availableForVerification(Claim current) {
+        if(caseFence==null)return true;
+        try {caseFence.requireInquiryWrite(current.inquiryId(),current.owner(),current.broker());return true;}
+        catch(AuthzException deferred){
+            // 正在原件切换时不落旧异步代次；失败不清原业务结果，也不代读/加权。
+            if(deferred.code()==AuthzErrorCode.CONTEXT_CONFLICT || deferred.code()==AuthzErrorCode.PERMISSION_DENIED
+                    ||deferred.code()==AuthzErrorCode.EXPIRED)return false;
+            throw deferred;
+        }
+    }
     private void recordOwnPostCreate(Claim row, Change change, Observation observation) {
         // 只认创建后的原签动作降级；观察到的新版不是新确认。
         if (!AuthzRequestScope.present() || !"CONFIRMED".equals(row.validation())

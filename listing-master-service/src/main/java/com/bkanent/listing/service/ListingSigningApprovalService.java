@@ -31,6 +31,12 @@ public class ListingSigningApprovalService {
     private final ListingSigningRevisionJournal journal;
     private final ListingSigningAppointmentDisposition appointments;
     private final Clock clock;
+    private ListingHrAppointmentResponsibility hrAppointments;
+    private ListingHrRegisteredProperty hrRegisteredProperty;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindHrRegisteredProperty(ListingHrRegisteredProperty scope){hrRegisteredProperty=scope;}
+    @Autowired(required=false)
+    void bindHrSchedulingFence(ListingHrAppointmentResponsibility fence){hrAppointments=fence;}
 
     @Autowired
     public ListingSigningApprovalService(JdbcTemplate jdbc, PlatformTransactionManager tx,
@@ -78,6 +84,8 @@ public class ListingSigningApprovalService {
                                 r.getLong(5), r.getLong(6), Instant.ofEpochMilli(r.getLong(7)), APPROVED);
                     }, actor, in.requestId());
             if (!previous.isEmpty()) return previous.get(0);
+            // 同一房源锁下审完原回执再校交接准备；防已冻结的原待审件被并发改版。
+            versions.requireSigningMutationOpen(listing,signing);
             var current = versions.readLocked(listing, signing, currentListing);
             if (!ListingSigningRevisionJournal.PENDING.equals(current.status()) || !current.primaryHoldActive()
                     || !hold.equals(current.originalHoldId()) || current.registrationRevision() != expected
@@ -100,6 +108,13 @@ public class ListingSigningApprovalService {
                 throw ListingSigningRevisionJournal.conflict();
             }
             // 审批、预约状态和待通知证据同事务提交；重放已在前面返回。
+            if(hrRegisteredProperty!=null)hrRegisteredProperty.fence(listing);
+            if(hrAppointments!=null){
+                // 已进入同案准备的正式预约须在同一挂牌锁下等待确切中央决定；不延伸为普通停权。
+                hrAppointments.requireParentChange(listing);
+                long cutoff=ListingSigningAppointmentDisposition.nextCutoff(Instant.ofEpochMilli(now));
+                for(var kind:ListingAppointmentLifecycleService.Source.values())hrAppointments.requireSigningDispositionOpen(kind,listing,cutoff);
+            }
             appointments.cancelFromNextBusinessDay(listing, approval, Instant.ofEpochMilli(now));
             // 锁内提交前再核权限，撤权不应留下审批决定；获批不改挂牌主状态。
             authorize();

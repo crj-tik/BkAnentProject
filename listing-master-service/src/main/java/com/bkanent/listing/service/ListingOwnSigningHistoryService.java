@@ -20,6 +20,15 @@ public class ListingOwnSigningHistoryService {
             WHERE d.listing_id=? AND r.actor_user_id=? AND d.actor_user_id=? AND d.broker_id=?
             """;
 
+    private static final String HANDOFF_OWN="""
+            FROM listing_signing_registration r JOIN listing_signing_draft d ON d.draft_id=r.draft_id
+            JOIN listing_hr_unsigned_signing_submission b ON
+            """+ListingHrUnsignedSigning.MATCH_LINEAGE+"""
+            WHERE d.listing_id=? AND b.actual_actor=? AND b.actual_broker=? AND b.company_id=? AND b.original_store=?
+            """;
+    private ListingHrUnsignedSigning hrUnsigned;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindHrUnsignedSigning(ListingHrUnsignedSigning actual){hrUnsigned=actual;}
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transaction;
     private final ListingSigningCurrentVersionService versions;
@@ -40,13 +49,20 @@ public class ListingOwnSigningHistoryService {
         if (listingId <= 0 || limit < 1 || limit > 50) throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
         return Objects.requireNonNull(transaction.execute(tx -> {
             var owner = versions.lockListing(listingId);
-            if (!(owner.user() != null ? owner.user().equals(actor) : Objects.equals(owner.broker(), broker))) throw denied();
-            boolean transferAuthorized = AuthzRequestScope.hasOperation(ListingTransferEvidenceService.OPERATION);
-            var args = new ArrayList<Object>(List.of(listingId, actor, actor, broker));
-            String seek = "";
+            boolean ordinary=owner.user()!=null?owner.user().equals(actor):Objects.equals(owner.broker(),broker);
+            if(!ordinary&&hrUnsigned==null)throw denied();
+            boolean transferAuthorized=AuthzRequestScope.hasOperation(ListingTransferEvidenceService.OPERATION);
+            String filter=ordinary?OWN:HANDOFF_OWN;
+            var args=new ArrayList<Object>(ordinary?List.of(listingId,actor,actor,broker):List.of(listingId,actor,broker,
+                     identity("COMPANY"),identity("ORG_STORE")));
+            if(!ordinary){
+                var bound=jdbc.queryForList("SELECT r.signing_id "+filter+" LIMIT 1",String.class,args.toArray());
+                if(bound.size()!=1||hrUnsigned.active(listingId,UUID.fromString(bound.get(0)),actor,broker)==null)throw denied();
+            }
+            String seek="";
             if (after != null) {
-                var anchors = jdbc.query("SELECT r.registered_ms " + OWN + " AND r.signing_id=?",
-                        (rs, n) -> rs.getLong(1), listingId, actor, actor, broker, after.toString());
+                var anchorArgs=new ArrayList<>(args);anchorArgs.add(after.toString());
+                var anchors=jdbc.query("SELECT r.registered_ms "+filter+" AND r.signing_id=?",(rs,n)->rs.getLong(1),anchorArgs.toArray());
                 if (anchors.size() != 1) throw denied();
                 long registered = anchors.get(0);
                 seek = " AND (r.registered_ms<? OR (r.registered_ms=? AND r.signing_id<?))";
@@ -55,7 +71,7 @@ public class ListingOwnSigningHistoryService {
             args.add(limit + 1);
             var rows = jdbc.query("""
                     SELECT r.signing_id,r.status,r.registration_revision,d.seller_profile_id
-                    """ + OWN + seek + " ORDER BY r.registered_ms DESC,r.signing_id DESC LIMIT ?",
+                    """+filter+seek+" ORDER BY r.registered_ms DESC,r.signing_id DESC LIMIT ?",
                     (rs, n) -> new Row(rs.getString(1), rs.getString(2), rs.getLong(3), rs.getLong(4)), args.toArray());
             var items = rows.stream().limit(limit).map(row -> {
                 String progress = transferAuthorized && "APPROVED".equals(row.status()) && "ON_SALE".equals(owner.status())
@@ -69,6 +85,7 @@ public class ListingOwnSigningHistoryService {
         }));
     }
 
+    private static long identity(String key){var v=AuthzRequestScope.businessIdentity(key);if(v==null||v<1)throw denied();return v;}
     private static AuthzException denied() {
         return new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
     }

@@ -57,6 +57,14 @@ public final class SupervisedDraftCoordinator {
     private final SessionStreamService stream;
     private final Clock clock;
     private HandoffStoreSaveWitnessWorker storeSaveWorker;
+    private AgentHrDraftBusinessOrigin hrDraftBusiness;
+    private AgentHrBusinessDomain hrBusinessReservation;
+    @org.springframework.beans.factory.annotation.Value("${handoff.hr-rehearsal.store-continuation-enabled:false}")
+    private boolean hrStoreContinuation;
+    @Autowired(required=false)
+    void bindHrDraftBusinessOrigin(AgentHrDraftBusinessOrigin source){ hrDraftBusiness=source; }
+    @Autowired(required=false)
+    void bindHrBusinessReservation(AgentHrBusinessDomain source){ hrBusinessReservation=source; }
     @Autowired(required=false)
     void setStoreSaveWitnessWorker(HandoffStoreSaveWitnessWorker worker) { storeSaveWorker=worker; }
 
@@ -86,6 +94,17 @@ public final class SupervisedDraftCoordinator {
             throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
         }
         String type = checkCommand(command);
+        var continued=com.bkanent.common.authz.HrHandoffStoreContinuation.parse(runId);
+        if(continued!=null){
+            if(!hrStoreContinuation||!Set.of("SAVE","SUBMIT","DECIDE","RECOVER").contains(type))
+                throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+            if("SAVE".equals(type)&&(command.has("expectedDraft")||command.has("generatedDraft")||command.has("clearImages")
+                    ||!"legacy-local".equals(command.at("/listingRef/sourceSystem").textValue())
+                    ||!Long.toString(continued.listing()).equals(command.at("/listingRef/sourceId").textValue())))
+                throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+            if("SUBMIT".equals(type)&&(!command.path("selectedAssets").isArray()||!command.path("selectedAssets").isEmpty()))
+                throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        }
         String executionHash = canonical.hash(canonical.json(Map.of("kind", "supervised-marketing-draft-command-v1",
                 "actor", actor, "runId", runId, "sessionId", sessionId, "requestId", requestId, "command", command)));
         if (entry.executionBinding() == null || !executionHash.equals(entry.executionBinding().executionHash())) {
@@ -233,6 +252,7 @@ public final class SupervisedDraftCoordinator {
         require(actor, recover ? READ_LISTING : "DECIDE".equals(type) ? REVIEW : WRITE);
         long now = clock.millis();
         boolean firstSave = "SAVE".equals(type) && !input.has("expectedDraft");
+        if(hrBusinessReservation!=null)hrBusinessReservation.lockStoreDraftActor(actor);
         if (firstSave) store.register(run, actor, session, now);
         Row row = store.find(actor, run, true);
         if (row == null || !session.equals(row.session())) throw conflict("DRAFT_WORKFLOW_NOT_FOUND");
@@ -243,6 +263,7 @@ public final class SupervisedDraftCoordinator {
             throw conflict("DRAFT_NOT_IN_FLIGHT");
         }
         String operation = "DECIDE".equals(type) ? REVIEW : WRITE;
+        if(hrBusinessReservation!=null&&(receipt==null||receipt.result()==null)) hrBusinessReservation.requireUnreserved(run,false);
         if (receipt != null) {
             operation = receipt.operation();
             if (recover) requireRecoveryPermission(actor, operation);
@@ -257,6 +278,9 @@ public final class SupervisedDraftCoordinator {
             state = begin(row, request, input, type, firstSave);
             store.insertReceipt(run, request, hash, operation);
             recordNewCommandOrigin(row, request, operation, now);
+            if(hrDraftBusiness!=null&&firstSave&&!input.has("generatedDraft")
+                    &&!com.bkanent.common.authz.HrHandoffStoreContinuation.reserved(run))
+                hrDraftBusiness.admit(row,request,state,hash,identity(actor));
         }
         boolean refresh = isDraftImageAdjustment(state.root().path("action").textValue());
         if (!(refresh ? transport.marketingConfigured() : transport.configured())) {
@@ -265,7 +289,8 @@ public final class SupervisedDraftCoordinator {
         String token = UUID.randomUUID().toString();
         store.claim(row, request, state, token, now + LEASE_MS, now);
         // 原请求已存在、恢复或读回绝不从当前组织补造；只捕获陌生命令的已签 STORE 执行上下文。
-        var original=receipt==null && "SAVE".equals(type) && !input.has("generatedDraft") ? captureStoreSave(actor) : null;
+        var original=receipt==null && "SAVE".equals(type) && !input.has("generatedDraft")
+                && !com.bkanent.common.authz.HrHandoffStoreContinuation.reserved(run) ? captureStoreSave(actor) : null;
         return new Admission(new Row(run, actor, session, state, request), request, operation, token, null, original);
     }
 

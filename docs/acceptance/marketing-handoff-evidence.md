@@ -1,5 +1,16 @@
 # 营销交接：权威证据核对与启用条件
 
+## 4.7 首版隔离功能验收（2026-12-22）
+
+以当前 [4.7 清单与 6.5 边界](../../openspec/changes/align-listing-marketing-workflows/tasks.md) 为准。以下历史切片保留当时结论，不作为当前权限依据。正式业务发起方是获准签名的 HR 调用方；系统只承接离职或同公司调店的业务交接，不跟踪、等待或修改人员流程。首版不新增站内展示，不处理外部渠道。
+
+- **同案办结与真实接续。** 原生 R2 通过实际 Gateway/Auth 和七个业务 JVM。在原门店，对完整同版由唯一具名、在岗且有权的接手人本人确认，独立审核后核对 Customer、Listing、Marketing、Agent 四域的四张 `EFFECTIVE` 回执；故障注入后零提前生效，同一审核原键恢复，不重复落账。MySQL 8.4.11、Redis 和服务冷重启后，接手人从已有入口找回同案事项，用本人权限读取原私图、接续客户与问询、处理预约及房源待办、从原待审与已审工作继续本人新办理，并读取确切已成交原件。核对多件私图、原图与衍生用权、原稿版和原决定未被覆写；非接手人不得办理，原档、原门店、历史作者、原账号及会话不移交。此前另以仅一张从未使用、未共享私图的隔离案例验证可完成交接且私有范围不扩大。
+- **MQ 原键和有序双图。** 原门店作者本人确认确切稿版，由不同的独立审核人与原有权部门经办人各以本人身份办理。隔离 RocketMQ 5.3.1 专用主题物理核对恰好两个原消息键：双图真实 Broker ACK 为已入队；另一单图已发送但原 ACK 未能持久化，原键一直保留待核，不重发、不推定未发送、不延原截止。接手经纪人只读本案原键状态、不取得部门操作权。原双图同键回原回执、新键倒序返回 409，MySQL 同稿只有唯一原组，暖机与冷启对账均通过；不表示站内已展示或外部已发布。
+- **证据与启用边界。** [原生验证入口](../../scripts/verification/run-packaged-listing-source-rehearsal.sh) 以隔离回环执行，R2 业务树 `1a248978d06219a1834c79df79b2e8b4cb3a2ad2`，279 个受管迁移，退出码 0。关键标记：`HR_LINKED_NATIVE_EXACT_PREPARE_ROLLBACK_STILL_ZERO_EFFECT_OK`、`HR_FORMAL_V2_ALL_JOINT_MEMBERS_AND_FOUR_RECEIPTS_COLD_OK`、`HR_MQ_ORIGINAL_ORDER_GROUP_REAL_HTTP_REPLAY_AND_REORDER_DENIED_OK`、`HR_MQ_ORIGINAL_ORDER_GROUP_MYSQL_ONE_PHYSICAL_ORIGINAL_OK`、`HR_STATION_LOOPBACK_BROKER_EXACT_TWO_ORIGINAL_KEYS_IMAGE_AND_NO_REQUEUE_OK`、`HR_COMBINED_REAL_SUCCESSOR_NATIVE_COLD_ACTIONS_OK`。R2 启动日志 SHA-256：`658ae10332b3cf7e150a09e112cdafa0c6ff10fd4d8948d0f8aeff47149e8eba`。独立默认关闭验收使用 277 个迁移，正常业务可写、两个签名 HR 入口拒绝，四库 64 张交接表均无记录；最终 279 迁移仅另验受管空结构，未冒称重跑完整默认关闭场景。
+- **仍未覆盖，不作为已办事项。** 资料或站内处置来源缺证保留待核，不计为空或已处置。真实站内展示的非空次日撤权交接归 6.5，原截止不因交接延长；本次未验证实际展示撤回，也未调用外部渠道。验收不等于上线；保留[默认关闭与回环保护](marketing-hr-managed-storage.md)，未验证非回环启用、目标切换与回退，不勾 5.2 或 6.9。
+
+## 早期权威证据与接入分析（历史记录）
+
 涉及营销 3.1、3.8、4.7。按[单人交接设计](../../openspec/changes/align-customer-matching-boundaries/design.md)应由有权管理员正式指定同一名在岗经纪人，逐域承接，不是把原经办人的登录、会话或权限交给另一个人。已确认由有权管理员在站内登记正式指派，并另行核实在岗，不依赖外部人事系统。本文记录最小接入契约；已有未挂载入口的内部证据台账，不能据此授予真实账号权限或开启代办。
 
 | 事实 | 仓库已有 | 正式交接缺什么 |

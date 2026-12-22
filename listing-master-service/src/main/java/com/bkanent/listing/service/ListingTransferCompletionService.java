@@ -27,6 +27,9 @@ public class ListingTransferCompletionService {
     public static final String TERMINATE = "listing.transfer.terminate";
     private static final String COMPLETED = "TRANSFER_COMPLETED";
     private final JdbcTemplate jdbc;
+    private ListingHrReturnedTransfer hrReturned;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindHrReturnedTransfer(ListingHrReturnedTransfer actual) { hrReturned=actual; }
     private final TransactionTemplate transaction;
     private final ListingSigningCurrentVersionService versions;
     private final ListingTransferEvidenceService evidence;
@@ -113,6 +116,7 @@ public class ListingTransferCompletionService {
                 if (companyReview && !queue.canReviewApproved(listing, signing)) throw denied();
                 return previous.get(0);
             }
+            if(hrReturned!=null)hrReturned.requireIndependentMutationOpen(listing,id);
             // 新确认必须是同笔待审材料，批准、主位、版本和摘要逐项匹配。
             if (companyReview && !queue.canReadPending(listing, signing)) throw conflict();
             var current = evidence.currentUnderListingLock(listing, id);
@@ -167,6 +171,7 @@ public class ListingTransferCompletionService {
                 if (companyReview && !queue.canReviewApproved(listing, signing)) throw denied();
                 return previous.get(0);
             }
+            if(hrReturned!=null)hrReturned.requireIndependentMutationOpen(listing,id);
             // 退回只作用于当前待审材料，必须匹配该笔签约、主位、材料版本和摘要。
             if (companyReview && !queue.canReadPending(listing, signing)) throw conflict();
             var current = evidence.currentUnderListingLock(listing, id);
@@ -228,6 +233,8 @@ public class ListingTransferCompletionService {
                 return receipts.get(0);
             }
             if (companyReplay) throw conflict();
+            // 已存在的合法同键回执先返回；首次终止与正式交接对同一主位的准备围栏互斥。
+            if(hrReturned!=null)hrReturned.requireIndependentMutationOpen(listing,id);
 
             // 首次只终止尚未办结且仍占用原主位的签约，批准和修订必须完全匹配。
             var active = evidence.currentUnderListingLock(listing, id);
@@ -282,7 +289,9 @@ public class ListingTransferCompletionService {
     }
 
     private long authorizeLegacy(long listing, UUID signing, ListingSigningCurrentVersionService.LockedListing owner) {
-        long actor = reviewer();
+        long actor=reviewer();
+        if(versions.designatedFollowUp(listing,signing))throw denied();
+        if (hrReturned!=null) hrReturned.excludeActualReviewer(listing,signing.toString(),actor);
         boolean allowed = scope.getGrants().stream().anyMatch(g -> g.reviewerUserId() == actor && g.listingId() == listing
                 && g.signingId().equals(signing)
                 && (owner.user() != null ? owner.user().equals(g.expectedOwnerUserId())

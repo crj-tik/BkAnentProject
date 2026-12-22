@@ -36,6 +36,10 @@ public class CustomerIdentityAttestationService {
     private final JdbcTemplate jdbc;
     private final byte[] key;
 
+    private com.bkanent.customer.service.CustomerHrCaseBusinessFence caseFence;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindHrCaseFence(com.bkanent.customer.service.CustomerHrCaseBusinessFence fence) { this.caseFence=fence; }
+
     public CustomerIdentityAttestationService(JdbcTemplate jdbc,
             @Value("${customer.identity.lookup-key-base64:}") String encodedKey) {
         this.jdbc = jdbc;
@@ -251,6 +255,10 @@ public class CustomerIdentityAttestationService {
                 """ + (lock ? " FOR UPDATE" : ""), (r, n) ->
                 new Profile(r.getString(1), r.getString(2), r.getLong(3)), id, actor, broker);
         if (rows.isEmpty()) throw denied();
+        if (caseFence!=null) {
+            if (lock) caseFence.requireProfileWrite(id,actor,broker);
+            else caseFence.profile(id,actor,broker);
+        }
         return rows.get(0);
     }
 
