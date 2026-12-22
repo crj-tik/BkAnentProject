@@ -6,6 +6,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.Instant;
+import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import javax.sql.DataSource;
@@ -17,6 +18,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 /** All external values are JDBC parameters; table/column names are fixed control-schema names. */
 public final class JdbcRagIndexRepository {
+    static final int VISIBILITY_BATCH_SIZE = 100;
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transaction;
 
@@ -45,6 +47,18 @@ public final class JdbcRagIndexRepository {
     Optional<LedgerDocument> document(String space, String id) {
         return jdbc.query("SELECT * FROM rag_document_state WHERE space_id=? AND document_id=?",
                 DOCUMENT_MAPPER, space, id).stream().findFirst();
+    }
+
+    List<LedgerDocument> documents(String space, List<String> ids) {
+        if (ids.isEmpty()) return List.of();
+        if (ids.size() > VISIBILITY_BATCH_SIZE) throw new IllegalArgumentException("账本读取超出单批上限");
+        // 只有占位符数量随批次改变，空间和文档标识始终按参数绑定。
+        String placeholders = String.join(",", Collections.nCopies(ids.size(), "?"));
+        return jdbc.query("SELECT * FROM rag_document_state WHERE space_id=? AND document_id IN ("
+                + placeholders + ")", statement -> {
+            statement.setString(1, space);
+            for (int i = 0; i < ids.size(); i++) statement.setString(i + 2, ids.get(i));
+        }, DOCUMENT_MAPPER);
     }
 
     Optional<EventRow> event(String eventId) {

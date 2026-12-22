@@ -143,6 +143,16 @@ final class RagReplayFixture implements AutoCloseable, RagSpaceRegistry {
                 """, Long.class);
     }
 
+    static RagSearchRequest modeRequest(RagSearchRequest q, RagSearchMode mode, RagFailurePolicy failure) {
+        boolean ranked = mode.name().endsWith("_RERANK");
+        boolean keyword = !mode.name().startsWith("VECTOR");
+        boolean vector = !mode.name().startsWith("KEYWORD");
+        var recall = new RagRecallOptions(keyword && vector, keyword && vector ? null
+                : keyword ? RagRecallMode.KEYWORD : RagRecallMode.VECTOR, keyword ? 100 : null, vector ? 100 : null);
+        return new RagSearchRequest(1, q.requestId(), q.spaceId(), q.query(), q.filters(), recall,
+                q.fusion(), ranked, ranked ? 100 : null, 5, failure).normalized();
+    }
+
     List<RecallHit> recall(RagRecallMode mode, String query, List<RagFilter> filters, int limit) {
         // 刻意使用相反的路内顺序，只用小区文本匹配与原过滤，禁止按标准答案决定召回或次序。
         List<RecallHit> selected = new ArrayList<>();

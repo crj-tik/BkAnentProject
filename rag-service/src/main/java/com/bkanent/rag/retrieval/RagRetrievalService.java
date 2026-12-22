@@ -34,7 +34,7 @@ public class RagRetrievalService {
     private final Recall keyword;
     private final Recall vector;
     private final Rerank rerank;
-    private final BiPredicate<String, RagCandidate> visible;
+    private final RagHitVisibility visibility;
     private final CandidateAuthorizer candidateAuthorizer;
     private final ThreadPoolExecutor workers;
     private final RrfFusion fusion = new RrfFusion();
@@ -43,9 +43,10 @@ public class RagRetrievalService {
     public RagRetrievalService(RagSpaceRegistry registry, ElasticsearchProjectionStore keyword,
             SpringAiMilvusDocumentStore vector, BgeRerankService rerank, RagIndexService ledger,
             CandidateAuthorizer candidateAuthorizer,
-            @Value("${rag.execution.max-concurrency:8}") int concurrency) {
+            @Value("${rag.execution.max-concurrency:8}") int concurrency,
+            @Value("${rag.execution.listing-ledger:single}") String listingLedger) {
         this(registry, keyword::search, (s, q, f, n, d) -> vector.search(s, q, f, n), rerank::rerank,
-                ledger::visible, candidateAuthorizer, concurrency);
+                new RagHitVisibility(ledger, listingLedger), candidateAuthorizer, concurrency);
     }
 
     public RagRetrievalService(RagSpaceRegistry registry, Recall keyword, Recall vector,
@@ -56,8 +57,13 @@ public class RagRetrievalService {
     public RagRetrievalService(RagSpaceRegistry registry, Recall keyword, Recall vector,
             Rerank rerank, BiPredicate<String, RagCandidate> visible, CandidateAuthorizer candidateAuthorizer,
             int concurrency) {
+        this(registry, keyword, vector, rerank, new RagHitVisibility(visible), candidateAuthorizer, concurrency);
+    }
+
+    RagRetrievalService(RagSpaceRegistry registry, Recall keyword, Recall vector,
+            Rerank rerank, RagHitVisibility visibility, CandidateAuthorizer candidateAuthorizer, int concurrency) {
         this.registry = registry; this.keyword = keyword; this.vector = vector;
-        this.rerank = rerank; this.visible = visible; this.candidateAuthorizer = candidateAuthorizer;
+        this.rerank = rerank; this.visibility = visibility; this.candidateAuthorizer = candidateAuthorizer;
         if (concurrency < 2 || concurrency > 64) throw new RagException(RagErrorCode.INVALID_ARGUMENT, "maxConcurrency");
         workers = new ThreadPoolExecutor(concurrency, concurrency, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(concurrency),
                 task -> { Thread thread = new Thread(task, "rag-retrieval"); thread.setDaemon(true); return thread; },
@@ -105,11 +111,17 @@ public class RagRetrievalService {
             StageResult<List<RecallHit>> vectorResult = useVector ? await(v, RagStage.VECTOR, recallDeadline) : null;
             List<RecallHit> rawKeywords = result(keywordResult, normalized.failurePolicy(), failures, stats);
             List<RecallHit> rawVectors = result(vectorResult, normalized.failurePolicy(), failures, stats);
-            StageResult<List<List<RecallHit>>> checked = await(submit(RagStage.LEDGER, deadline,
-                    () -> List.of(authorized(space, rawKeywords), authorized(space, rawVectors))), RagStage.LEDGER, deadline);
+            var checked = await(submit(RagStage.LEDGER, deadline, () -> {
+                try {
+                    return visibility.check(space, normalized, rawKeywords, rawVectors);
+                } catch (RuntimeException failure) {
+                    // 账本不可用时整次拒绝，禁止按普通召回故障重试或降级。
+                    throw new LedgerFailure();
+                }
+            }), RagStage.LEDGER, deadline);
             if (checked.failure != null) throw classify(checked.failure);
-            List<RecallHit> keywords = checked.value.get(0);
-            List<RecallHit> vectors = checked.value.get(1);
+            List<RecallHit> keywords = checked.value.keywords();
+            List<RecallHit> vectors = checked.value.vectors();
             if (keywordResult != null && keywordResult.failure == null) stats.add(new RagStageStats(RagStage.KEYWORD, keywords.size(), keywordResult.elapsed));
             if (vectorResult != null && vectorResult.failure == null) stats.add(new RagStageStats(RagStage.VECTOR, vectors.size(), vectorResult.elapsed));
             boolean effectiveKeyword = useKeyword && keywordResult.failure == null;
@@ -174,15 +186,6 @@ public class RagRetrievalService {
         Set<String> requested = references.stream().map(RagCandidateReference::documentId).collect(java.util.stream.Collectors.toSet());
         if (!requested.containsAll(permitted)) throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE, "memoryAuthorization");
         return candidates.stream().filter(candidate -> permitted.contains(candidate.documentId())).toList();
-    }
-
-    private List<RecallHit> authorized(RagSpaceDefinition space, List<RecallHit> hits) {
-        List<RecallHit> current = new ArrayList<>();
-        for (RecallHit hit : hits) {
-            try { if (visible.test(space.spaceId(), hit.candidate())) current.add(hit); }
-            catch (RuntimeException failure) { throw new LedgerFailure(); }
-        }
-        return List.copyOf(current);
     }
 
     private <T> Future<StageResult<T>> submit(RagStage stage, long deadline, Callable<T> action) {

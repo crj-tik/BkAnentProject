@@ -309,6 +309,57 @@ class RagIndexLifecycleTest {
     }
 
     @Test
+    void batchChecksEveryVersionAndRefreshesAfterDeletion() {
+        var old = upsert("first", "listing:1", 1, "old");
+        var latest = upsert("second", old.documentId(), 2, "latest");
+        service.submit(old);
+        worker.runBatch(10);
+        service.submit(latest);
+        vector.fail = true;
+        worker.runBatch(10);
+        var hits = List.of(candidate(old), candidate(latest), candidate(latest, 2, old.contentHash(), "v1"),
+                candidate(latest, 2, null, "v1"), candidate(latest, 2, latest.contentHash(), "other"),
+                candidate(latest), candidate(upsert("missing", "listing:2", 1, "unknown")));
+        assertFalse(service.visibleBatch(old.spaceId(), hits).contains(true));
+        vector.fail = false;
+        clock.advance(2);
+        worker.runBatch(10);
+        var observed = service.visibleBatch(old.spaceId(), hits);
+        assertEquals(List.of(false, true, false, false, false, true, false), observed);
+        assertEquals(hits.stream().map(c -> service.visible(old.spaceId(), c)).toList(), observed);
+        assertFalse(service.visibleBatch("another.space", hits).contains(true));
+        service.submit(deletion("withdraw", old.documentId(), 3));
+        assertFalse(service.visibleBatch(old.spaceId(), hits).contains(true));
+        worker.runBatch(10);
+        assertFalse(service.visibleBatch(old.spaceId(), hits).contains(true));
+    }
+
+    @Test
+    void batchCountsUniqueKeysAcrossRoutesAndSkipsEmptyPools() {
+        jdbc.execute("SET QUERY_STATISTICS TRUE");
+        var e = upsert("single", "listing:1", 1, "current");
+        service.submit(e);
+        worker.runBatch(10);
+        assertEquals(List.of(), service.visibleBatch(e.spaceId(), List.of()));
+        assertEquals(0L, batchReads());
+        var hits = new ArrayList<RagCandidate>();
+        for (int i = 1; i <= 201; i++) {
+            var c = candidate(upsert("row" + i, "listing:" + i, 1, "current"));
+            hits.add(c);
+            hits.add(c);
+        }
+        assertEquals(2L, service.visibleBatch(e.spaceId(), hits).stream().filter(Boolean::booleanValue).count());
+        assertEquals(3L, batchReads());
+    }
+
+    private long batchReads() {
+        return jdbc.queryForObject("""
+                SELECT COALESCE(SUM(EXECUTION_COUNT),0) FROM INFORMATION_SCHEMA.QUERY_STATISTICS
+                WHERE SQL_STATEMENT LIKE 'SELECT * FROM rag_document_state WHERE space_id=? AND document_id IN (%'
+                """, Long.class);
+    }
+
+    @Test
     void visibilityAndSubmissionFailClosedWhenLedgerUnavailable() {
         RagIndexEvent e = upsert("e1", "listing:1", 1, "latest");
         service.submit(e); worker.runBatch(10);
@@ -316,6 +367,8 @@ class RagIndexLifecycleTest {
         RagException failure = assertThrows(RagException.class, () -> service.visible(e.spaceId(), candidate(e)));
         assertEquals(RagErrorCode.DEPENDENCY_UNAVAILABLE, failure.code());
         assertEquals("ledger", failure.field());
+        assertEquals(RagErrorCode.DEPENDENCY_UNAVAILABLE, assertThrows(RagException.class,
+                () -> service.visibleBatch(e.spaceId(), List.of(candidate(e)))).code());
         assertThrows(RagException.class, () -> service.submit(upsert("e2", "listing:1", 2, "new")));
     }
 

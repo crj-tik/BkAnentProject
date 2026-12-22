@@ -3,6 +3,9 @@ package com.bkanent.rag.index;
 import com.bkanent.common.rag.*;
 import java.time.Clock;
 import java.time.Instant;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import org.springframework.dao.DataAccessException;
@@ -119,14 +122,38 @@ public final class RagIndexService {
     public boolean visible(String spaceId, RagCandidate candidate) {
         IndexPayloadCodec.identifier(spaceId, 128, "spaceId");
         if (candidate == null) { return false; }
-        return database(() -> repository.document(spaceId, candidate.documentId()).map(d -> {
-            RagValue hash = candidate.metadata() == null ? null : candidate.metadata().get("contentHash");
-            return d.state == RagIndexState.APPLIED && !d.tombstone && d.revision > 0
-                    && d.keywordRevision == d.revision && d.vectorRevision == d.revision
-                    && candidate.projectionVersion() == d.revision
-                    && Objects.equals(candidate.schemaVersion(), d.schemaVersion)
-                    && hash != null && hash.type() == RagValueType.STRING && Objects.equals(hash.scalar(), d.hash);
-        }).orElse(false));
+        return database(() -> repository.document(spaceId, candidate.documentId())
+                .map(d -> matches(d, candidate)).orElse(false));
+    }
+
+    /** 同一授权空间内只合并读键。返回值按输入位置对应命中，同文档的旧版不能借新版通过。 */
+    public List<Boolean> visibleBatch(String spaceId, List<RagCandidate> candidates) {
+        IndexPayloadCodec.identifier(spaceId, 128, "spaceId");
+        var hits = List.copyOf(candidates);
+        var keys = hits.stream().map(RagCandidate::documentId).distinct().toList();
+        return database(() -> {
+            Map<String, LedgerDocument> rows = new HashMap<>();
+            int size = JdbcRagIndexRepository.VISIBILITY_BATCH_SIZE;
+            for (int start = 0; start < keys.size(); start += size) {
+                if (Thread.currentThread().isInterrupted()) throw new RagException(RagErrorCode.TIMEOUT);
+                var batch = keys.subList(start, Math.min(keys.size(), start + size));
+                for (var row : repository.documents(spaceId, batch)) {
+                    if (!spaceId.equals(row.spaceId) || rows.putIfAbsent(row.documentId, row) != null) {
+                        throw ledgerUnavailable();
+                    }
+                }
+            }
+            return hits.stream().map(hit -> matches(rows.get(hit.documentId()), hit)).toList();
+        });
+    }
+
+    private static boolean matches(LedgerDocument d, RagCandidate candidate) {
+        RagValue hash = candidate.metadata() == null ? null : candidate.metadata().get("contentHash");
+        return d != null && d.state == RagIndexState.APPLIED && !d.tombstone && d.revision > 0
+                && d.keywordRevision == d.revision && d.vectorRevision == d.revision
+                && candidate.projectionVersion() == d.revision
+                && Objects.equals(candidate.schemaVersion(), d.schemaVersion)
+                && hash != null && hash.type() == RagValueType.STRING && Objects.equals(hash.scalar(), d.hash);
     }
 
     private JdbcRagIndexRepository.EventRow selected(String space, String eventId, String documentId) {

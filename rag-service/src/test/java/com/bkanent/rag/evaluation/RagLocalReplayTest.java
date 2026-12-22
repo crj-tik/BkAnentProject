@@ -144,13 +144,7 @@ class RagLocalReplayTest {
     private RagSearchRequest request(RagSearchMode mode, RagFailurePolicy failure) {
         var q = queries.stream().filter(item -> item.request().requestId().equals("dev-same-11"))
                 .findFirst().orElseThrow().request();
-        boolean ranked = mode.name().endsWith("_RERANK");
-        boolean keyword = !mode.name().startsWith("VECTOR");
-        boolean vector = !mode.name().startsWith("KEYWORD");
-        var recall = new RagRecallOptions(keyword && vector, keyword && vector ? null
-                : keyword ? RagRecallMode.KEYWORD : RagRecallMode.VECTOR, keyword ? 100 : null, vector ? 100 : null);
-        return new RagSearchRequest(1, q.requestId(), q.spaceId(), q.query(), q.filters(), recall,
-                q.fusion(), ranked, ranked ? 100 : null, 5, failure).normalized();
+        return RagReplayFixture.modeRequest(q, mode, failure);
     }
 
     @ParameterizedTest
