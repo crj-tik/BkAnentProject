@@ -34,6 +34,12 @@ public class DraftImageCandidateLedger {
     private final Clock clock;
     private final String mediaKeyId;
     private final java.security.PublicKey mediaPublicKey;
+    private com.bkanent.marketing.campaign.PublicationWorkGrantService workGrants;
+
+    @Autowired(required = false)
+    void usePublicationWorkGrants(com.bkanent.marketing.campaign.PublicationWorkGrantService workGrants) {
+        this.workGrants = workGrants;
+    }
 
     @Autowired
     DraftImageCandidateLedger(JdbcTemplate jdbc, MarketingDraftJdbcStore drafts,
@@ -111,7 +117,7 @@ public class DraftImageCandidateLedger {
                 || evidence.admittedAtMillis() < batch.createdAtMillis() || evidence.admittedAtMillis() > clock.millis()) throw conflict();
         var fact = evidence.image();
         var result = recordSuccess(new WorkerSuccess(batchId, UUID.fromString(fact.itemId()), evidence.listingId(),
-                UUID.fromString(fact.imageUuid()), fact.version(), fact.sha256()));
+                UUID.fromString(fact.imageUuid()), fact.version(), fact.sha256()), true);
         actor();
         return result;
     }
@@ -119,6 +125,10 @@ public class DraftImageCandidateLedger {
     /** Internal producer seam only. Pass accepted worker evidence, never user input or a legacy URL callback. */
     @Transactional
     Candidate recordSuccess(WorkerSuccess evidence) {
+        return recordSuccess(evidence, false);
+    }
+
+    private Candidate recordSuccess(WorkerSuccess evidence, boolean verifiedAdmission) {
         if (evidence == null || evidence.itemId() == null || evidence.imageUuid() == null
                 || evidence.imageRevision() <= 0 || !validHash(evidence.imageHash())) throw invalid();
         requireBatchId(evidence.batchId());
@@ -148,6 +158,11 @@ public class DraftImageCandidateLedger {
         } catch (DuplicateKeyException duplicateImage) {
             // A generated work belongs to one logical item, not to a second batch/item even at a different version.
             throw conflict();
+        }
+        if (verifiedAdmission && workGrants != null) {
+            // 只在真实验签首次记账时登记作品，不为旧成功或回放补建权属。
+            workGrants.rememberAcceptedOriginal(evidence.batchId(), evidence.itemId(), evidence.imageUuid(),
+                    evidence.imageHash(), batch.owner());
         }
         return verified;
     }

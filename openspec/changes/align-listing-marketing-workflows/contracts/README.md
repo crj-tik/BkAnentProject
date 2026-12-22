@@ -191,6 +191,8 @@ Supervisor 在原运行内接受 `SUBMIT_WITH_LICENSED_IMAGES`。请求包含确
 - 站内结果不能写 `EXTERNAL_NOTICE_SENT`；站外结果不能写 `WITHDRAWN_ON_SITE`，通知成功须带原通知回执，不得据此生成外部下架事实。
 - `PlannedV2*` 均未被现有 `x-actions` 引用；新增定义不改变已注册根的形状或依赖指纹。
 
+**6.2 默认关闭的隔离 HTTP 合同**：前缀 `/marketing/draft-images/library/{workUuid}/publication-grants`。`PUT /requests/{requestId}` 以 `granteeUserId`（字符串）、`channel`（首版仅 `XIAOHONGSHU`）、可选 `expiresAt` 和 `purposeNote` 授予许可，返回 `grantId`。`PUT /{grantId}/revocation` 由当前管理人撤回；`GET /{grantId}?channel=XIAOHONGSHU` 只给确切受授人查当前有效许可证据。仅接已可信登记的前向原图，复用签名 `marketing.draft.write.own`，不产生图库可见、稿件批准、发布申请或投递。回放授予只返回原号，不表示许可有效。
+
 ### 现行与历史结构验收记录（不代替上述新口径）
 
 | 校验层 | 正反例与责任 |

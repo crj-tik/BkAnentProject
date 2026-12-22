@@ -2092,6 +2092,138 @@ class DraftImageLibraryTest {
         }
     }
 
+    @Test
+    void signedForwardWorkGrantSurvivesRealSameUuidUpgradeAndRevocationDoesNotChangeHistory() throws Exception {
+        jdbc.execute("ALTER TABLE marketing_draft_image_batch ADD COLUMN draft_revision_no BIGINT");
+        jdbc.execute("ALTER TABLE marketing_draft_image_batch ADD COLUMN draft_content_hash CHAR(64)");
+        jdbc.execute("ALTER TABLE marketing_draft_image_batch ADD COLUMN created_at TIMESTAMP");
+        new ResourceDatabasePopulator(new org.springframework.core.io.ClassPathResource(
+                "campaign/publication-work-grant-fixture.sql")).execute(source);
+        Path path = Path.of("sql/migrations/20261222_marketing_publication_work_grant_authority.sql");
+        if (!Files.isRegularFile(path)) path = Path.of("..").resolve(path);
+        // 测试只投影 MySQL 字符集/存储引擎声明；仍执行实际增量的键、外键和约束。
+        String ddl = Files.readString(path).replace(" CHARACTER SET ascii COLLATE ascii_bin", "")
+                .replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin", "");
+        new ResourceDatabasePopulator(new org.springframework.core.io.ByteArrayResource(
+                ddl.getBytes(StandardCharsets.UTF_8))).execute(source);
+
+        var media = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var manager = new DataSourceTransactionManager(source);
+        var attrs = new AnnotationTransactionAttributeSource();
+        var grantProxy = new ProxyFactory(new com.bkanent.marketing.campaign.PublicationWorkGrantService(jdbc));
+        grantProxy.addAdvice(new TransactionInterceptor(manager, attrs));
+        var grants = (com.bkanent.marketing.campaign.PublicationWorkGrantService) grantProxy.getProxy();
+        var drafts = new MarketingDraftJdbcStore(jdbc, json);
+        var ledger = new DraftImageCandidateLedger(jdbc, drafts, java.time.Clock.systemUTC(), "media-work", media.getPublic());
+        ledger.usePublicationWorkGrants(grants);
+        var ledgerProxy = new ProxyFactory(ledger);
+        ledgerProxy.addAdvice(new TransactionInterceptor(manager, attrs));
+        var filters = new AuthzIngressFilter("/marketing", SERVICE, AuthzContract.MAX_BODY_BYTES,
+                Map.of(KEY, ServiceIdentityCrypto.encodePublicKey(authority.getPublic())));
+        mvc = MockMvcBuilders.standaloneSetup(new DraftImageLibraryController(library),
+                new DraftImageController((DraftImageCandidateLedger) ledgerProxy.getProxy(), null, null),
+                new com.bkanent.marketing.campaign.PublicationWorkGrantController(grants))
+                .setControllerAdvice(new com.bkanent.common.authz.AuthzRestExceptionHandler()).addFilters(filters).build();
+        String batch = responseText(call("POST", "/marketing/draft-images/batches", OWNER, STORE, List.of(WRITE),
+                MediaType.APPLICATION_JSON, json.writeValueAsBytes(Map.of("listingId", 21))), "/data/batchId");
+        byte[] original = png(0x8a8811);
+        var image = new ImageRef(UUID.randomUUID(), 1, hash(original));
+        var fact = new com.bkanent.common.model.MediaImageFact(UUID.randomUUID().toString(), image.imageUuid().toString(),
+                1, image.contentHash());
+        var worker = new com.bkanent.common.model.MediaImageEvidence(batch, Long.toString(OWNER), 21,
+                Instant.now().toEpochMilli(), fact, "media-work", null).sign(media.getPrivate());
+        byte[] workerWire = json.writeValueAsBytes(worker);
+        for (int i = 0; i < 2; i++) call("POST", "/marketing/draft-images/evidence", OWNER, STORE, List.of(WRITE),
+                MediaType.APPLICATION_JSON, workerWire).andExpect(status().isOk());
+        assertThat(count("marketing_publication_original_authority")).isOne();
+        when(generatedSource.readSource(image)).thenReturn(original);
+
+        String imagePath = BASE + "/" + image.imageUuid();
+        String root = imagePath + "/publication-grants";
+        String request = root + "/requests/" + UUID.randomUUID();
+        var input = json.createObjectNode().put("granteeUserId", Long.toString(MEMBER)).put("channel", "XIAOHONGSHU")
+                .put("purposeNote", "仅留一段用途说明").putNull("expiresAt");
+        grantRequest(request, OWNER, STORE, input).andExpect(status().isForbidden());
+        publish(imagePath, image, OWNER).andExpect(status().isOk());
+        grantRequest(request, MEMBER, STORE, input.deepCopy().put("granteeUserId", "9")).andExpect(status().isForbidden());
+        grantRequest(request, OWNER, OTHER_COMPANY, input).andExpect(status().isForbidden());
+        grantRequest(request, OWNER, LEGACY_ONLY, input).andExpect(status().isForbidden());
+        call("PUT", request, OWNER, STORE, List.of(), MediaType.APPLICATION_JSON, json.writeValueAsBytes(input))
+                .andExpect(status().isForbidden());
+        grantRequest(request, OWNER, STORE, input.deepCopy().put("channel", "ON_SITE")).andExpect(status().isBadRequest());
+        grantRequest(request, OWNER, STORE, input.deepCopy().put("granteeUserId", Long.toString(OWNER)))
+                .andExpect(status().isBadRequest());
+        String evergreen = responseText(grantRequest(request, OWNER, STORE, input), "/data/grantId");
+        assertThat(responseText(grantRequest(request, OWNER, STORE, input), "/data/grantId")).isEqualTo(evergreen);
+        grantRequest(request, OWNER, STORE, input.deepCopy().put("purposeNote", "不能覆盖既有请求"))
+                .andExpect(status().isConflict());
+        String read = root + "/" + evergreen + "?channel=XIAOHONGSHU";
+        get(read, MEMBER, STORE).andExpect(status().isOk()).andExpect(jsonPath("$.data.grantId").value(evergreen))
+                .andExpect(jsonPath("$.data.expiresAt").doesNotExist());
+        get(read, 9L, STORE).andExpect(status().isForbidden());
+        get(read, MEMBER, OTHER_COMPANY).andExpect(status().isForbidden());
+        get(root + "/" + evergreen + "?channel=ON_SITE", MEMBER, STORE).andExpect(status().isForbidden());
+        get(imagePath, MEMBER, STORE).andExpect(status().isNotFound()); // 营销授权不改变图库可见性。
+
+        byte[] edited = png(0x3da991);
+        var v2 = new ImageRef(image.imageUuid(), 2, hash(edited));
+        save(imagePath, image, edited, OWNER).andExpect(status().isOk());
+        publish(imagePath, v2, OWNER).andExpect(status().isOk());
+        get(exact(imagePath, v2), OWNER, STORE).andExpect(content().bytes(edited));
+        for (int i = 0; i < 2; i++) get(read, MEMBER, STORE).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.workUuid").value(image.imageUuid().toString()));
+        assertThat(count("marketing_publication_work_grant")).isOne();
+        assertThat(jdbc.queryForObject("""
+                SELECT image_hash FROM marketing_draft_image_publication_history WHERE image_uuid=? AND image_revision=1
+                """, String.class, image.imageUuid().toString())).isEqualTo(image.contentHash());
+
+        var expiry = Instant.now().plusSeconds(120).truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+        String finite = responseText(grantRequest(root + "/requests/" + UUID.randomUUID(), OWNER, STORE,
+                input.deepCopy().put("expiresAt", expiry.toString())), "/data/grantId");
+        var workLedger = new com.bkanent.marketing.campaign.PublicationWorkGrantLedger(jdbc);
+        assertThat(workLedger.findActive(UUID.fromString(finite), 11, MEMBER, image.imageUuid(),
+                "XIAOHONGSHU", expiry.minusMillis(1))).isPresent();
+        assertThat(workLedger.findActive(UUID.fromString(finite), 11, MEMBER, image.imageUuid(),
+                "XIAOHONGSHU", expiry)).isEmpty();
+        grantRequest(root + "/requests/" + UUID.randomUUID(), OWNER, STORE,
+                input.deepCopy().put("expiresAt", "2000-01-01T00:00:00Z")).andExpect(status().isBadRequest());
+
+        String legacyPath = BASE + "/" + first.imageUuid();
+        publish(legacyPath, first, OWNER).andExpect(status().isOk());
+        grantRequest(legacyPath + "/publication-grants/requests/" + UUID.randomUUID(), OWNER, STORE, input)
+                .andExpect(status().isForbidden());
+        var issued = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+        UUID old = workLedger.recordApproval(new com.bkanent.marketing.campaign.PublicationWorkGrantLedger.Approval(
+                11, OWNER, MEMBER, image.imageUuid(), "XIAOHONGSHU", issued, issued, null, "不可迁移的旧行"));
+        get(root + "/" + old + "?channel=XIAOHONGSHU", MEMBER, STORE).andExpect(status().isForbidden());
+        revokeWorkGrant(root + "/" + old + "/revocation", OWNER).andExpect(status().isForbidden());
+        get(legacyPath + "/publication-grants/" + evergreen + "?channel=XIAOHONGSHU", MEMBER, STORE)
+                .andExpect(status().isForbidden());
+
+        String retract = root + "/" + evergreen + "/revocation";
+        revokeWorkGrant(retract, MEMBER).andExpect(status().isForbidden());
+        String receipt = revokeWorkGrant(retract, OWNER).andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        revokeWorkGrant(retract, OWNER).andExpect(status().isOk()).andExpect(content().json(receipt));
+        assertThat(responseText(grantRequest(request, OWNER, STORE, input), "/data/grantId")).isEqualTo(evergreen);
+        get(read, MEMBER, STORE).andExpect(status().isForbidden());
+        get(root + "/" + finite + "?channel=XIAOHONGSHU", MEMBER, STORE).andExpect(status().isOk());
+        assertThat(count("marketing_publication_work_grant_proof")).isEqualTo(2);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_work_grant WHERE grant_id=? AND revoked_at_ms IS NULL",
+                Integer.class, old.toString())).isOne();
+        assertThat(jdbc.queryForObject("SELECT revoked_by_user_id FROM marketing_publication_work_grant_proof WHERE grant_id=?",
+                Long.class, evergreen)).isEqualTo(OWNER);
+        System.out.println("SIGNED_FORWARD_WORK_GRANT_REAL_V2_REPEAT_USER_CHANNEL_REVOKE_LEGACY_UNCHANGED_OK");
+    }
+
+    private ResultActions grantRequest(String path, long actor, Map<String, Long> identities,
+                                       com.fasterxml.jackson.databind.JsonNode input) throws Exception {
+        return call("PUT", path, actor, identities, List.of(WRITE), MediaType.APPLICATION_JSON, json.writeValueAsBytes(input));
+    }
+
+    private ResultActions revokeWorkGrant(String path, long actor) throws Exception {
+        return call("PUT", path, actor, STORE, List.of(WRITE), MediaType.APPLICATION_JSON, EMPTY);
+    }
+
     private ImageRef seed(ImageRef ref, long owner) {
         var batch = UUID.randomUUID().toString();
         jdbc.update("INSERT INTO marketing_draft_image_batch(batch_id,owner_user_id,listing_id) VALUES (?,?,?)", batch, owner, 21);
