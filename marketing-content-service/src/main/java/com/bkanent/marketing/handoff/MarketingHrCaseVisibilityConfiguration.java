@@ -19,7 +19,8 @@ class MarketingHrCaseVisibilityConfiguration {
     ServiceBean<HrHandoffEffectiveVisibilityRpc> hrCaseVisibility(JdbcTemplate jdbc,Environment env,ApplicationContext ctx,
             MarketingHrCaseWorkflow.Bindings bindings,MarketingHrCaseWorkflow workflow) {
         HandoffIsolatedAdminSupport.requireLoopback(env);
-        var ledger=new MarketingHrCaseLedger(jdbc,env.getRequiredProperty("handoff.hr-rehearsal.company-id",Long.class));
+        var ledger=new MarketingHrCaseLedger(jdbc,env.getRequiredProperty("handoff.hr-rehearsal.company-id",Long.class),null,
+                env.getProperty(HrHandoffStoreDraftJoin.REVIEW_SWITCH,Boolean.class,false));
         var service=new ServiceBean<HrHandoffEffectiveVisibilityRpc>(ctx);
         service.setInterface(HrHandoffEffectiveVisibilityRpc.class);
         service.setRef(provider(ledger,bindings,workflow,Clock.systemUTC(),

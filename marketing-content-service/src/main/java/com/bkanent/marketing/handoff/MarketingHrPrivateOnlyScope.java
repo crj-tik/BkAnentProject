@@ -174,6 +174,9 @@ final class MarketingHrPrivateOnlyScope {
                 var tasks=java.util.stream.Stream.concat(siteCut.tasks().stream(),drafts.stream()
                         .flatMap(x->java.util.stream.Stream.of(x.task(),x.reviewTask())).filter(Objects::nonNull)).distinct().toList();
                 if(outside(root.table(),actor,"task_id",who,tasks))throw unknown();
+            }else if(root.table().equals("marketing_draft_image_selection")
+                    &&drafts.stream().anyMatch(x->x.pending()!=null&&!x.pending().selected().isEmpty())){
+                // 上述原稿双端证据已在同一事务逐件核完所有物理选择；只保留为原待审证据，不转移使用权。
             }else if(!siteCut.apps().isEmpty()&&root.table().equals("marketing_v2_publication_application")){
                 if(outside(root.table(),actor,"application_id",who,siteCut.apps()))throw unknown();
             }else if(!siteCut.grants().isEmpty()&&root.table().equals("marketing_publication_work_grant")&&"grantee_user_id".equals(actor)){

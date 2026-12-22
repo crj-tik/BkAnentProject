@@ -1,6 +1,7 @@
 package com.bkanent.common.authz;
 
 import com.bkanent.common.authz.HrHandoffCompletionEvidence.*;
+import com.fasterxml.jackson.databind.JsonNode;
 import java.util.List;
 
 /** 只关联原站内 STORE SAVE 两端实际原证，不把作品、会话或渠道权限带入交接。 */
@@ -13,6 +14,27 @@ public final class HrHandoffStoreDraftJoin {
                 HrHandoffCompletionEvidence.caseKey(t.source(),t.originalStore()),Long.toString(listing),run,request,root,continuation,initial,resumed));
     }
     public static final String REVIEW_SWITCH="handoff.hr-rehearsal.linked-store-review-case-enabled";
+    public static final String IMAGE_REVIEW="marketing.draft.submit-with-images";
+
+    /** 只认原 SAVE v1 与真实首次送审冻结版；不从后来挑选或相近快照倒推原件。 */
+    public static boolean exactFirstReview(String action,JsonNode original,JsonNode requested,JsonNode frozen){
+        var base=original.path("ref");var submitted=requested.path("draft");var finalRef=frozen.path("ref");
+        var selected=requested.path("selectedAssets");var attached=frozen.path("assetRefs");
+        if(!base.isObject()||!base.equals(submitted)||!exactRevision(base,1)||!original.path("assetRefs").isArray()
+                ||!original.path("assetRefs").isEmpty()||!selected.isArray()||!attached.isArray())return false;
+        if("marketing.draft.submit".equals(action))return selected.isEmpty()&&original.equals(frozen);
+        if(!IMAGE_REVIEW.equals(action)||!exactRevision(finalRef,2)||selected.isEmpty()||!selected.equals(attached)
+                ||!base.path("contentId").equals(finalRef.path("contentId"))
+                ||!original.path("title").equals(frozen.path("title"))||!original.path("body").equals(frozen.path("body"))
+                ||!original.path("listingSnapshot").isObject()||!original.path("listingSnapshot").equals(frozen.path("listingSnapshot"))
+                ||!hash(frozen.path("assetHash").textValue()))return false;
+        return true;
+    }
+    private static boolean exactRevision(JsonNode ref,long n){
+        var v=ref.path("revision");
+        return v.isIntegralNumber()&&v.canConvertToLong()&&v.longValue()==n
+                &&id(ref.path("contentId").textValue())&&hash(ref.path("contentHash").textValue());
+    }
     /** 把原送审/决定/落账的双端回执承诺接在已有 SAVE 之后；不输出旧挑战、会话或实际内容。 */
     public record ReviewStep(String kind,String request,String receipt) {
         public ReviewStep {

@@ -173,19 +173,18 @@ final class AgentHrDraftBusinessOrigin {
         var listing=exactHop(s,"REQUEST","listing.snapshot.read","SUCCEEDED",x.run());
         var terminal=exactHop(s,"RESUME_DOMAIN",SupervisedDraftCoordinator.SAVE,"SUCCEEDED",x.run());
         var open=exactHop(opened,"REQUEST",SupervisedDraftCoordinator.SUBMIT,"WAITING_HUMAN",x.run());
+        if(open==null&&pending)open=exactHop(opened,"REQUEST",SupervisedDraftCoordinator.SUBMIT_IMAGES,"WAITING_HUMAN",x.run());
         if(start==null||listing==null||terminal==null||open==null)return null;
-        var draft=state.draft();var ref=draft.path("ref");
+        var draft=state.draft();var original=save.view().path("draft");
         if(!root(start.request(),x.run(),save.request())||!saved.rootHash().equals(hash(start.request()))
                 ||!"legacy-local".equals(start.request().at("/payload/listingRef/sourceSystem").textValue())
                 ||saved.listing()!=positive(start.request().at("/payload/listingRef/sourceId").textValue())
                 ||!links(start.request(),terminal.request(),listing.request(),listing.result())
                 ||!start.result().path("messageId").equals(terminal.request().path("inReplyTo"))
-                ||!terminal.result().path("payload").equals(draft)||!save.view().path("draft").equals(draft)
-                ||!submit.view().path("draft").equals(draft)||!draft.path("assetRefs").isArray()||!draft.path("assetRefs").isEmpty()
-                ||ref.path("revision").longValue()!=1||!valid(ref.path("contentHash").textValue())
+                ||!terminal.result().path("payload").equals(original)||!submit.view().path("draft").equals(draft)
+                ||!HrHandoffStoreDraftJoin.exactFirstReview(open.request().path("action").textValue(),
+                    original,open.request().path("payload"),draft)
                 ||!submit.request().equals(open.request().path("idempotencyKey").textValue())
-                ||!ref.equals(open.request().at("/payload/draft"))||!open.request().at("/payload/selectedAssets").isArray()
-                ||!open.request().at("/payload/selectedAssets").isEmpty()
                 ||!"marketing.review-draft".equals(open.result().at("/payload/humanAction").textValue())
                 ||!draft.equals(open.result().at("/payload/view/draft")))return null;
         long deadline=java.time.Instant.parse(open.result().at("/payload/expiresAt").textValue()).toEpochMilli();
@@ -227,10 +226,10 @@ final class AgentHrDraftBusinessOrigin {
             steps.add(reviewStep("DECISION",human));steps.add(reviewStep("APPROVED",finish));
         }
         // 原始 SAVE 仍是同一个历史索引；送审原步骤只作为同案版本的证据，不当成可续跑会话。
-        String original=HrHandoffStoreDraftJoin.bound(t,saved.listing(),x.run(),saved.request(),
+        String savedPair=HrHandoffStoreDraftJoin.bound(t,saved.listing(),x.run(),saved.request(),
                 start.request().path("messageId").textValue(),terminal.request().path("messageId").textValue(),
                 MarketingReturnLineage.requestHash(start.request()),MarketingReturnLineage.requestHash(terminal.request()));
-        String pair=HrHandoffStoreDraftJoin.reviewPair(original,deadline,steps);
+        String pair=HrHandoffStoreDraftJoin.reviewPair(savedPair,deadline,steps);
         String key=digest("agent-hr-draft-lease-bound:v1\n"+HrHandoffCompletionEvidence.caseKey(t.source(),t.originalStore())+"\n"+x.run()+"\n"+saved.request());
         String version=digest(key+"\n"+pair+"\n"+saved.broker()+(linkedApplication==null?"":"\n"+linkedApplication));
         return new Recovery(x.run(),saved.request(),new Item(key,version),

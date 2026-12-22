@@ -4761,3 +4761,11 @@
 **边界**　仅本人在同一原公司、原店查看已拒绝衍生申请时返回已验证的原父出版引用；新用途须新申请并引用原拒绝，同源、同父、确切版和摘要重新核验。旧回执不写新待办，拒绝理由不进管理人详情或 SSE。短提示不是长连接即时撤权通知，也不是发现、读取或使用任意衍生成品的权限。
 
 **位置与关联**　`RootDerivativeGrantService`、`DerivativeStudioRefresh`、`AgentPrincipalExceptionHandler` 和 [1.3 隔离验收](acceptance/marketing-studio-domain-approvals.md)；复用 LR-547、4.7 的正式交接和既有 KI-283 本人审批恢复，本轮不引入新角色或领域路由。
+
+## LR-549 结构化草稿与原待审分开，正式接手只读原冻结版
+
+**结论**　营销结构化产物只提供本人同会话确切正文；用户明确保存至原 Campaign 后仍无待审，房源快照由 Listing 权威来源取得。选择确切素材版本也不送审，只有明确送审才冻结图文版、带标图与原期限，发起人读本人现行待审。
+
+**边界**　首送图文仅将确切 SAVE v1 至 OPEN v2 纳入既有正式四域交接。原选人、实际选择行、冻结 PNG、原有序清单与签名回执均须匹配，否则保持待核。现接手人从既有工作台按已知案号及版本看原待审摘要，不共享正文、图、会话或旧挑战，不重置期限、不获图片使用或发布权；不得从其他稿件、改稿或未知历史倒推同案。
+
+**位置与关联**　`HrHandoffStoreDraftJoin`、`MarketingHrFirstImageSelections`、`MarketingHrCaseLedger`、2920 受管迁移及[3.1 完整隔离验收](acceptance/marketing-studio-structured-draft-review.md)。复用 4.7 四域实际有效收据及 LR-548 的已有 Studio 边界，不增角色、公开业务路由或外部渠道。

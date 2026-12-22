@@ -12,7 +12,8 @@ CREATE TABLE marketing_hr_workflow_review_origin(
  FOREIGN KEY(content_id,revision_no) REFERENCES marketing_workflow_draft_revision(content_id,revision_no),
  FOREIGN KEY(review_task_id,request_message_id) REFERENCES marketing_workflow_draft_receipt(task_id,request_message_id),
  FOREIGN KEY(approval_id) REFERENCES marketing_workflow_draft_approval(approval_id),
- CHECK(original_actor>0 AND company_id>0 AND original_store>0 AND original_broker>0 AND revision_no=1),
+ CHECK(original_actor>0 AND company_id>0 AND original_store>0 AND original_broker>0
+       AND (revision_no=1 OR (revision_no=2 AND step_kind='OPEN'))),
  CHECK(recorded_at<original_deadline AND ((step_kind='OPEN' AND approval_id IS NULL AND decision_approval_id IS NULL)
        OR (step_kind='DECISION' AND approval_id IS NULL AND decision_approval_id IS NOT NULL)
        OR (step_kind='APPROVED' AND approval_id IS NOT NULL AND decision_approval_id IS NULL)))

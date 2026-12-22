@@ -280,8 +280,7 @@ class MarketingDraftWorkflowTest {
         }
     }
 
-    @Test
-    void signedOriginalStoreReviewOriginsAreAtomicAndCannotBeManufacturedByReplayOrStoreDrift() throws Exception {
+    private void originalStoreReviewFixture() throws Exception {
         clock.now=Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
         new ResourceDatabasePopulator(migration("20261026_a2a_task_authorization.sql")).execute(jdbc.getDataSource());
         for(var name:List.of("marketing-hr-workflow-save-origin.sql","marketing-hr-workflow-review-origin.sql")){
@@ -297,6 +296,64 @@ class MarketingDraftWorkflowTest {
                 .withProperty("handoff.hr-rehearsal.company-id","11");
         service.bindHrStoreSave(new MarketingHrWorkflowSaveOrigin(jdbc,env));
         service.bindHrStoreReview(new MarketingHrWorkflowReviewOrigin(jdbc,env));
+    }
+
+    @Test
+    void signedFirstStoreImageReviewRecordsTheFrozenEditionAndNotTheSaveOrSelections() throws Exception {
+        originalStoreReviewFixture();
+        var signed=new NativeSignedMarketingDispatch();
+        long actorId=51L;
+        String actor=Long.toString(actorId),run="hr-store-first-exact-image-review";
+        var save=saveRequest(null).put("workflowId",run);
+        var started=signedStoreReviewStep(signed,save,actor,WRITE,881);
+        var original=signedStoreReviewStep(signed,source(save,started,available("21","v1","100","2BR")).put("workflowId",run),
+                actor,WRITE,881).path("payload");
+        var ref=original.path("ref");
+        var one=privatePublication(actorId);
+        var two=privatePublication(actorId);
+        try(var permission=mockStatic(AuthzRequestScope.class);var auth=mockStatic(VerifiedDomainAuthorization.class)){
+            auth.when(VerifiedDomainAuthorization::requireActorId).thenReturn(actorId);
+            tx.executeWithoutResult(st->{
+                var draft=new DraftRef(ref.path("contentId").asText(),ref.path("revision").asLong(),ref.path("contentHash").asText());
+                selection.select(draft,one);
+                selection.select(draft,two);
+            });
+        }
+        String query="SELECT COUNT(*) FROM marketing_hr_workflow_review_origin";
+        assertThat(jdbc.queryForObject(query,Long.class)).isZero();
+        var wrong=imageSubmit(ref,one,new ImageRef(two.imageUuid(),two.version(),"1".repeat(64))).put("workflowId",run);
+        assertThat(signedStoreReviewStep(signed,wrong,actor,WRITE,881).path("status").asText()).isEqualTo("FAILED");
+        assertThat(jdbc.queryForObject(query,Long.class)).isZero();
+        var command=imageSubmit(ref,one,two).put("workflowId",run);
+        var wait=signedStoreReviewStep(signed,command,actor,WRITE,881);
+        assertThat(wait.path("status").asText()).isEqualTo("WAITING_HUMAN");
+        var frozen=wait.at("/payload/view/draft");var edition=frozen.path("ref");
+        assertThat(frozen.path("assetRefs")).isEqualTo(command.at("/payload/selectedAssets"));
+        assertThat(frozen.path("listingSnapshot")).isEqualTo(original.path("listingSnapshot"));
+        assertThat(frozen.path("body")).isEqualTo(original.path("body"));
+        assertThat(edition.path("revision").asLong()).isEqualTo(2L);
+        var task=command.path("messageId").asText();
+        assertThat(jdbc.queryForObject("""
+            SELECT COUNT(*) FROM marketing_hr_workflow_review_origin e
+            JOIN marketing_hr_workflow_save_origin s ON s.task_id=e.save_task_id AND s.content_id=e.content_id
+            JOIN marketing_workflow_draft_receipt r ON r.task_id=e.review_task_id AND r.request_message_id=e.request_message_id
+              AND r.request_hash=e.request_digest
+            WHERE e.review_task_id=? AND e.step_kind='OPEN' AND e.revision_no=2 AND s.revision_no=1
+              AND e.content_hash=? AND e.original_store=881 AND e.original_actor=51
+              AND e.original_deadline=? AND e.decision_approval_id IS NULL AND e.approval_id IS NULL
+            """,Long.class,task,edition.path("contentHash").asText(),
+                java.sql.Timestamp.from(Instant.parse(wait.at("/payload/expiresAt").asText())))).isOne();
+        assertThat(signedStoreReviewStep(signed,command,actor,WRITE,881)).isEqualTo(wait);
+        assertThat(jdbc.queryForObject(query,Long.class)).isOne();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_reviewed_image_artifact WHERE content_id=? AND draft_revision=2",
+                Long.class,edition.path("contentId").asText())).isEqualTo(2);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_attempt",Long.class)).isZero();
+        System.out.println("HR_SIGNED_STORE_FIRST_IMAGE_EXACT_V2_WITH_REAL_ORDERED_ASSET_LEDGER_OK");
+    }
+
+    @Test
+    void signedOriginalStoreReviewOriginsAreAtomicAndCannotBeManufacturedByReplayOrStoreDrift() throws Exception {
+        originalStoreReviewFixture();
         var signed=new NativeSignedMarketingDispatch();
         String archive="SELECT step_kind,content_id,revision_no,content_hash,original_actor,company_id,original_store,"
                 +"original_broker,original_deadline,approval_id,decision_approval_id FROM marketing_hr_workflow_review_origin "

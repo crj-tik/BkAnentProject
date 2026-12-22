@@ -88,6 +88,9 @@ hr_multimember_probe="${BK_HANDOFF_HR_MULTIMEMBER_NATIVE:-0}"
 hr_multi_listings_probe="${BK_HANDOFF_HR_MULTI_LISTINGS_NATIVE:-0}"
 hr_store_continuation_probe="${BK_HANDOFF_HR_STORE_CONTINUATION_NATIVE:-0}"
 hr_store_original_review_probe="${BK_HANDOFF_HR_ORIGINAL_STORE_REVIEW_NATIVE:-0}"
+hr_store_first_image_probe="${BK_HANDOFF_HR_STORE_FIRST_IMAGE_REVIEW_NATIVE:-0}"
+[[ "$hr_store_first_image_probe" == 0 || ( "$hr_store_first_image_probe" == 1 && "$hr_store_original_review_probe" == 1
+    && "$hr_complete_probe" == 1 && "$mode" == --source-only && "$application_v2_probe" == 0 ) ]] || exit 64
 hr_completed_trade_probe="${BK_HANDOFF_HR_COMPLETED_TRADE_NATIVE:-0}"
 hr_internal_case_mq_probe="${BK_HANDOFF_HR_INTERNAL_CASE_MQ_NATIVE:-0}"
 hr_internal_case_group_mq_probe="${BK_HANDOFF_HR_INTERNAL_CASE_GROUP_MQ_NATIVE:-0}"
@@ -401,7 +404,7 @@ stop_site_native(){
 stop() {
     local original=$? pid
     if [[ "${hr_site_display_probe:-0}" == 1 || "${application_v2_loss_probe:-0}" == 1 || "${derivative_site_probe:-0}" == 1 ||
-          "${hr_derivative_manager_probe:-0}" == 1 ]]; then stop_site_native "$original"; fi
+          "${hr_derivative_manager_probe:-0}" == 1 || "${hr_store_first_image_probe:-0}" == 1 ]]; then stop_site_native "$original"; fi
     for pid in "${app_pids[@]}" "${pids[@]}" ${redis_pid:-} ${broker:-} ${ns:-} ${sale_mysql_pid:-}; do kill "$pid" 2>/dev/null || true; done
     wait 2>/dev/null || true
     rm -rf -- "$w"
@@ -1409,9 +1412,9 @@ fi
 
 image_props=()
 image_java=()
-if [[ "$mode" != --source-only || "$hr_internal_case_mq_probe" == 1 || "$application_v2_probe" == 1 || "$hr_site_display_probe" == 1 ]]; then
+if [[ "$mode" != --source-only || "$hr_internal_case_mq_probe" == 1 || "$application_v2_probe" == 1 || "$hr_site_display_probe" == 1 || "$hr_store_first_image_probe" == 1 ]]; then
     font_default=/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc
-    if [[ "$application_v2_probe" == 1 || "$hr_site_display_probe" == 1 ]]; then font_default="$root/marketing-content-service/src/test/resources/imagelabel/MarketingLabelFixture.ttf"; fi
+    if [[ "$application_v2_probe" == 1 || "$hr_site_display_probe" == 1 || "$hr_store_first_image_probe" == 1 ]]; then font_default="$root/marketing-content-service/src/test/resources/imagelabel/MarketingLabelFixture.ttf"; fi
     font="$(realpath "${BK_REHEARSAL_CJK_FONT:-$font_default}")"
     [[ -r "$font" && "$font" =~ ^/[A-Za-z0-9/_.-]+$ ]]
     openssl req -x509 -newkey rsa:2048 -nodes -keyout "$w/image.key" -out "$w/image.pem" -days 1 \

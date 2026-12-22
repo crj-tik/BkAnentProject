@@ -117,6 +117,10 @@ hr_full_prepare_native(){
         printf 'DISPOSABLE_LINKED_STORE_SAVE_V1\n' > "$w/hr-full-linked"
         if [[ "${hr_store_original_review_probe:-0}" == 1 ]]; then
             printf '%s\n' 'ISOLATED_ORIGINAL_STORE_REVIEW_PENDING_AND_APPROVED' > "$w/hr-original-store-review"
+            if [[ "${hr_store_first_image_probe:-0}" == 1 ]]; then
+                : > "$w/hr-store-first-image-review"
+                printf '%s\n' "$memoryport" > "$w/hr-formal-first-image-memory-port"
+            fi
         fi
         if [[ "$hr_combined_probe" == 1 ]]; then printf 'DISPOSABLE_HR_COMBINED_V1\n' > "$w/hr-full-combined"; fi
         sale_mysql_root bk_listing <<'SQL'
@@ -405,6 +409,10 @@ hr_linked_immutable_source(){
         original_marketing="WHERE NOT (o.run_id='formal-studio-domain-run' AND o.author_user_id=105)"
         original_agent="WHERE NOT (run_id='formal-studio-domain-run' AND actor_id='105')"
     fi
+    if [[ "${hr_store_first_image_probe:-0}" == 1 ]]; then
+        original_marketing="WHERE NOT (o.author_user_id=105 AND o.run_id IN ('formal-first-image-generated-owner','formal-first-image-generated-save'))"
+        original_agent="WHERE NOT (actor_id='105' AND run_id IN ('formal-first-image-generated-owner','formal-first-image-generated-save'))"
+    fi
     sale_mysql_root -e "SELECT d.content_id,d.owner_user_id,d.current_revision,v.content_hash,o.initial_request_digest,o.continuation_digest
         FROM bk_marketing.marketing_workflow_draft d JOIN bk_marketing.marketing_workflow_draft_revision v ON v.content_id=d.content_id
         JOIN bk_marketing.marketing_hr_workflow_save_origin o ON o.content_id=d.content_id AND o.revision_no=v.revision_no
@@ -642,7 +650,34 @@ verify_packaged_formal_linked_hr(){
         [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_viewing_appointment')" == 0 ]]
     fi
     [[ "$(sale_mysql_root bk_auth -e "SELECT COUNT(*) FROM auth_user_role u JOIN auth_role_permission p ON p.role_id=u.role_id WHERE u.user_id=105 AND p.permission_code IN ('listing.viewing.appointment.read.own','listing.viewing.appointment.cancel.own')")" == 2 ]]
-    [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_workflow_save_origin o JOIN marketing_workflow_draft d ON d.content_id=o.content_id AND d.current_revision=o.revision_no JOIN marketing_workflow_draft_receipt r ON r.task_id=o.task_id AND r.request_message_id=o.continuation_id WHERE o.author_user_id=103 AND o.store_org_id=881 AND o.company_id=50 AND o.content_hash REGEXP '^[0-9a-f]{64}$' AND r.request_hash=o.continuation_digest")" == "$save_count" ]]
+    local frozen_image_case=""
+    if [[ "${hr_store_first_image_probe:-0}" == 1 ]]; then
+        frozen_image_case=" OR (o.revision_no=1 AND d.current_revision=2 AND EXISTS(
+            SELECT 1 FROM marketing_hr_workflow_review_origin e WHERE e.save_task_id=o.task_id
+              AND e.content_id=o.content_id AND e.revision_no=2 AND e.step_kind='OPEN'))"
+    fi
+    [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_workflow_save_origin o JOIN marketing_workflow_draft d ON d.content_id=o.content_id AND (d.current_revision=o.revision_no $frozen_image_case) JOIN marketing_workflow_draft_receipt r ON r.task_id=o.task_id AND r.request_message_id=o.continuation_id WHERE o.author_user_id=103 AND o.store_org_id=881 AND o.company_id=50 AND o.content_hash REGEXP '^[0-9a-f]{64}$' AND r.request_hash=o.continuation_digest")" == "$save_count" ]]
+    local first_image_sql=""
+    if [[ "${hr_store_first_image_probe:-0}" == 1 ]]; then
+        first_image_sql="SELECT e.content_id,e.content_hash,e.original_deadline,a.image_uuid,a.image_version,a.source_hash,a.rendered_hash
+            FROM marketing_hr_workflow_review_origin e
+            JOIN marketing_hr_workflow_save_origin o ON o.task_id=e.save_task_id AND o.content_id=e.content_id
+              AND o.revision_no=1 AND o.author_user_id=e.original_actor AND o.store_org_id=e.original_store
+            JOIN marketing_workflow_draft d ON d.content_id=e.content_id AND d.current_revision=e.revision_no
+              AND d.active_review_task_id=e.review_task_id AND d.review_expires_at=e.original_deadline
+            JOIN marketing_workflow_draft_revision v ON v.content_id=e.content_id AND v.revision_no=e.revision_no
+              AND v.content_hash=e.content_hash
+            JOIN marketing_workflow_draft_receipt r ON r.task_id=e.review_task_id AND r.request_message_id=e.request_message_id
+              AND r.request_hash=e.request_digest
+            JOIN marketing_reviewed_image_artifact a ON a.content_id=v.content_id AND a.draft_revision=v.revision_no
+              AND CAST(a.rendered_hash AS BINARY)=CAST(SHA2(a.png_bytes,256) AS BINARY)
+            WHERE e.original_actor=103 AND e.original_store=881 AND e.company_id=50 AND e.step_kind='OPEN'
+              AND e.revision_no=2 ORDER BY e.content_id,a.image_uuid"
+        sale_mysql_root bk_marketing -e "$first_image_sql" > "$w/first-image.before"
+        [[ "$(wc -l < "$w/first-image.before")" == 1 ]]
+        [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_publication_delivery_attempt')" == 0 ]]
+        echo STUDIO_V2_FIRST_IMAGE_NATIVE_PHYSICAL_EXACT_REVIEW_PNG_ZERO_DELIVERY_OK
+    fi
     if [[ "${hr_store_original_review_probe:-0}" == 1 ]]; then
         [[ "$(sale_mysql_root bk_marketing -e "SELECT GROUP_CONCAT(CONCAT(step_kind,':',n) ORDER BY step_kind SEPARATOR ',') FROM (SELECT step_kind,COUNT(*) n FROM marketing_hr_workflow_review_origin WHERE original_actor=103 AND original_store=881 AND company_id=50 GROUP BY step_kind) t")" == APPROVED:1,DECISION:1,OPEN:2 ]]
         [[ "$(sale_mysql_root bk_agent -e "SELECT GROUP_CONCAT(JSON_UNQUOTE(JSON_EXTRACT(w.state_json,'$.status')) ORDER BY w.run_id SEPARATOR ',') FROM agent_hr_draft_original_scope a JOIN agent_supervised_draft_command c ON c.run_id=a.run_id AND c.request_id=a.request_id JOIN agent_supervised_draft_workflow w ON w.run_id=a.run_id AND w.actor_id=a.actor_id WHERE a.actor_id='103' AND a.original_store=881 AND w.active_request_id IS NULL AND w.lease_token IS NULL AND JSON_UNQUOTE(JSON_EXTRACT(c.result_json,'$.status'))='SAVED'")" == WAITING_HUMAN,APPROVED ]]
@@ -864,6 +899,45 @@ PY
                 AND h.case_ref='$ref' AND h.case_version=$version AND h.author_user=103 AND h.manager_user=105
             WHERE a.requester_id=216")"
     fi
+    local generated_sql=""
+    if [[ -n "$first_image_sql" ]]; then
+        python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" generated-warm-material
+        local artifact
+        artifact="$(cat "$w/first-image-model-artifact-id")"
+        [[ "$artifact" =~ ^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$ ]]
+        # 外部模型不在本轮；只把已由实际 Memory 接收的合成产物 ID 放入模型完结检查点。
+        # 不写用户/权限/会话归属，不写营销业务稿或原交接证据；原案已 COMPLETE。
+        sale_mysql_root bk_agent <<SQL
+INSERT INTO agent_workflow_checkpoint(task_id,session_id,trace_id,workflow_status,selected_agent_id,snapshot_json)
+ SELECT 'formal-first-image-model-output',s.session_id,'formal-first-image-model-output-trace','COMPLETED','marketing-agent',
+        JSON_OBJECT('sessionId',s.session_id,'taskId','formal-first-image-model-output','traceId','formal-first-image-model-output-trace',
+          'userId',s.user_id,'userMessage','隔离合成营销代理输出','workflowStatus','COMPLETED','selectedAgentId','marketing-agent',
+          'sharedContext',JSON_OBJECT(),'handoffHistory',JSON_ARRAY(),'artifactIds',JSON_ARRAY('$artifact'))
+ FROM bk_memory.session_shared_memory s
+ WHERE s.session_id='formal-first-image-generated-session' AND s.user_id='105' AND s.deleted=0
+  AND EXISTS(SELECT 1 FROM bk_memory.task_artifact_memory a WHERE a.artifact_id='$artifact'
+     AND a.session_id=s.session_id AND a.task_id='formal-first-image-model-output' AND a.agent_id='marketing-agent' AND a.version_no=1 AND a.deleted=0)
+  AND EXISTS(SELECT 1 FROM bk_marketing.marketing_hr_case_version v
+     WHERE v.case_ref='$ref' AND v.version_no=$version AND v.phase='COMPLETE');
+SQL
+        [[ "$(sale_mysql_root bk_agent -e "SELECT COUNT(*) FROM agent_workflow_checkpoint WHERE task_id='formal-first-image-model-output'")" == 1 ]]
+        python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" generated-warm-save
+        generated_sql="SELECT d.content_id,d.current_revision,d.owner_user_id,d.active_review_task_id,v.content_hash,
+             SHA2(JSON_UNQUOTE(JSON_EXTRACT(v.draft_json,'$.body')),256),SHA2(v.listing_snapshot_json,256),r.request_hash
+            FROM marketing_hr_workflow_save_origin o
+            JOIN marketing_workflow_draft d ON d.content_id=o.content_id AND d.owner_user_id=o.author_user_id
+              AND d.current_revision=o.revision_no
+            JOIN marketing_workflow_draft_revision v ON v.content_id=d.content_id AND v.revision_no=d.current_revision
+              AND v.content_hash=o.content_hash
+            JOIN marketing_workflow_draft_receipt r ON r.task_id=o.task_id AND r.request_message_id=o.continuation_id
+              AND r.request_hash=o.continuation_digest
+            JOIN bk_memory.task_artifact_memory a ON a.artifact_id='$artifact' AND a.agent_id='marketing-agent'
+              AND CAST(JSON_UNQUOTE(JSON_EXTRACT(a.content_json,'$.draftText')) AS BINARY)=CAST(JSON_UNQUOTE(JSON_EXTRACT(v.draft_json,'$.body')) AS BINARY)
+            WHERE o.run_id='formal-first-image-generated-save' AND o.author_user_id=105 AND o.revision_no=1
+              AND d.active_review_task_id IS NULL"
+        sale_mysql_root bk_marketing -e "$generated_sql" > "$w/generated-draft.before"
+        [[ "$(wc -l < "$w/generated-draft.before")" == 1 ]]
+    fi
     stop_packaged_apps
     kill "$redis_pid"
     wait "$redis_pid" || true
@@ -902,6 +976,16 @@ PY
         echo HR_V2_SITE_NATIVE_COLD_MYSQL_AND_FOUR_DOMAIN_ORIGINAL_HISTORY_OK
     fi
     hr_assert_internal_mq
+    if [[ -n "$first_image_sql" ]]; then
+        diff -q "$w/first-image.before" <(sale_mysql_root bk_marketing -e "$first_image_sql")
+        [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_v2_publication_queue_attempt')" == 0 ]]
+        [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_publication_delivery_attempt')" == 0 ]]
+        echo STUDIO_V2_FIRST_IMAGE_NATIVE_COLD_PHYSICAL_ORIGINAL_VERSION_HASH_DEADLINE_OK
+        [[ -n "$generated_sql" ]]
+        python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" generated-cold-replay
+        diff -q "$w/generated-draft.before" <(sale_mysql_root bk_marketing -e "$generated_sql")
+        echo STUDIO_V2_GENERATED_NATIVE_COLD_PHYSICAL_ONE_SAVE_NO_REVIEW_OK
+    fi
     if [[ "${hr_studio_domain_probe:-0}" == 1 ]]; then
         diff -q "$w/studio-approval-events.before" <(sale_mysql_root bk_agent -e "$studio_audit_sql")
         diff -q "$w/studio-approval-commands.before" <(sale_mysql_root bk_agent -e "$studio_command_sql")

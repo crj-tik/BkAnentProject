@@ -447,7 +447,8 @@ class MarketingHrCaseWorkflowConfiguration {
             ObjectProvider<MarketingHrCaseWorkflow.Bindings> authoritativeBindings,
             ObjectProvider<com.bkanent.marketing.campaign.MarketingHrInternalCaseMq> internalMq) {
         if (!"127.0.0.1".equals(env.getProperty("server.address"))) throw new IllegalStateException("正式交接候选只允许显式隔离回环");
-        return new MarketingHrCaseWorkflow(new MarketingHrCaseLedger(jdbc,env.getRequiredProperty("handoff.hr-rehearsal.company-id",Long.class),internalMq.getIfAvailable()),
+        return new MarketingHrCaseWorkflow(new MarketingHrCaseLedger(jdbc,env.getRequiredProperty("handoff.hr-rehearsal.company-id",Long.class),internalMq.getIfAvailable(),
+                        env.getProperty(HrHandoffStoreDraftJoin.REVIEW_SWITCH,Boolean.class,false)),
                 customer,authoritativeBindings.getIfAvailable(),Clock.systemUTC(),env.getProperty(MarketingHrWorkflowSaveResponsibility.SWITCH,Boolean.class,false),
                 env.getProperty(HrHandoffStoreContinuation.SWITCH,Boolean.class,false),
                 env.getProperty("handoff.hr-rehearsal.marketing-completed-trade-case-enabled",Boolean.class,false));

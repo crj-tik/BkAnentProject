@@ -18,7 +18,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import static com.bkanent.marketing.draft.MarketingDraftJdbcStore.Stage;
 import static com.bkanent.marketing.draft.MarketingDraftWorkflowHandler.*;
 
-/** 只记录真实 STORE 本人纯文字流程，不替代正式交接或把旧审核交给新会话。 */
+/** 记录真实 STORE 本人原审，含首次冻结图文待审；不把旧审核交给新会话。 */
 @Component
 @Profile(HrHandoffIngress.PROFILE)
 @ConditionalOnProperty(name={HrHandoffIngress.SWITCH,MarketingHrWorkflowReviewOrigin.SWITCH,
@@ -31,6 +31,12 @@ final class MarketingHrWorkflowReviewOrigin {
     private record Scope(long actor,long company,long store,long broker,String authority) { }
     private record Bound(String saveTask,String content,long rev,String hash,String reviewTask,Instant until) { }
     private record Event(String result,String approval) { }
+    private record Saved(String task,String original,String hash,String frozen) { }
+    private final com.fasterxml.jackson.databind.ObjectMapper json=new com.fasterxml.jackson.databind.ObjectMapper();
+    private JsonNode parse(String wire){
+        try{return json.readTree(wire);}
+        catch(com.fasterxml.jackson.core.JsonProcessingException bad){throw conflict();}
+    }
 
     MarketingHrWorkflowReviewOrigin(JdbcTemplate j,Environment env){
         HandoffIsolatedAdminSupport.requireLoopback(env);
@@ -39,7 +45,9 @@ final class MarketingHrWorkflowReviewOrigin {
     }
 
     void record(MarketingDraftJdbcStore.Task task,JsonNode request,JsonNode result,Stage next,boolean initial,Instant now) {
-        if(!SUBMIT.equals(task.action()))return;
+        boolean image=SUBMIT_WITH_IMAGES.equals(task.action());
+        if(!SUBMIT.equals(task.action())&&!image)return;
+        if(image&&(!initial||next!=Stage.REVIEW))return; // 首次图文只证明原待审，不签新变体或已办历史。
         var stage=task.stage();
         var transition=initial&&next==Stage.REVIEW?OPEN:
                 stage==Stage.REVIEW&&next==Stage.REVIEW_SOURCE?"APPROVE".equals(request.at("/payload/decision").textValue())?DECISION:null:
@@ -49,34 +57,39 @@ final class MarketingHrWorkflowReviewOrigin {
         if(scope==null)return;
         requireTransaction();
         var root=task.initial();
-        if(!root.at("/payload/selectedAssets").isArray()||!root.at("/payload/selectedAssets").isEmpty())return;
         var ref=root.at("/payload/draft");var content=ref.path("contentId").textValue();
-        var version=ref.path("revision").longValue();var hash=ref.path("contentHash").textValue();
-        if(content==null||!content.matches("mwd-[a-f0-9-]{36}")||version!=1||!hash(hash))return;
-        var saves=jdbc.queryForList("""
-              SELECT s.task_id FROM marketing_hr_workflow_save_origin s
+        var hash=ref.path("contentHash").textValue();
+        if(content==null||!content.matches("mwd-[a-f0-9-]{36}")||ref.path("revision").longValue()!=1||!hash(hash))return;
+        long version=image?2:1;
+        var saves=jdbc.query("""
+              SELECT s.task_id,r.draft_json,f.content_hash,f.draft_json FROM marketing_hr_workflow_save_origin s
               JOIN marketing_workflow_draft d ON d.content_id=s.content_id AND d.owner_user_id=s.author_user_id
-                    AND d.current_revision=s.revision_no
+                    AND d.current_revision=?
               JOIN marketing_workflow_draft_revision r ON r.content_id=s.content_id AND r.revision_no=s.revision_no
                     AND r.content_hash=s.content_hash
-              WHERE s.content_id=? AND s.revision_no=? AND s.content_hash=? AND s.run_id=?
+              JOIN marketing_workflow_draft_revision f ON f.content_id=d.content_id AND f.revision_no=d.current_revision
+              WHERE s.content_id=? AND s.revision_no=1 AND s.content_hash=? AND s.run_id=?
                     AND s.author_user_id=? AND s.company_id=? AND s.store_org_id=? AND s.author_broker_id=?
                     AND s.continuation_id IS NOT NULL AND s.finish_authority_digest IS NOT NULL
-              """,String.class,content,version,hash,task.run(),scope.actor(),scope.company(),scope.store(),scope.broker());
+              """,(r,n)->new Saved(r.getString(1),r.getString(2),r.getString(3),r.getString(4)),version,
+                content,hash,task.run(),scope.actor(),scope.company(),scope.store(),scope.broker());
         if(saves.size()!=1)return; // 旧档或 STORE 变更不补写；真实业务仍走原权限。
+        var save=saves.get(0);
+        if(!hash(save.hash()))throw conflict();
         var message=request.path("messageId").textValue();var outcome=result.path("messageId").textValue();
         if(!id(message)||!id(outcome)||!message.equals(result.path("inReplyTo").textValue())
                 ||!task.run().equals(request.path("workflowId").textValue())||!task.run().equals(result.path("workflowId").textValue())
-                ||!SUBMIT.equals(result.path("action").textValue()))throw conflict();
+                ||!task.action().equals(request.path("action").textValue())||!task.action().equals(result.path("action").textValue()))throw conflict();
 
         if(OPEN.equals(transition)){
             var waiting=result.at("/payload/view/draft");
             if(!task.id().equals(message)||!"WAITING_HUMAN".equals(result.path("status").textValue())
                     ||!"marketing.review-draft".equals(result.at("/payload/humanAction").textValue())
-                    ||!ref.equals(waiting.path("ref"))||!waiting.path("assetRefs").isArray()||!waiting.path("assetRefs").isEmpty())throw conflict();
+                    ||!save.hash().equals(waiting.at("/ref/contentHash").textValue())||!waiting.equals(parse(save.frozen()))
+                    ||!HrHandoffStoreDraftJoin.exactFirstReview(task.action(),parse(save.original()),root.path("payload"),waiting))throw conflict();
             var deadline=Instant.parse(result.at("/payload/expiresAt").textValue());
             if(!deadline.isAfter(now)||!activeMatch(content,version,task.id(),deadline))throw conflict();
-            insert(new Bound(saves.get(0),content,version,hash,task.id(),deadline),scope,transition,message,outcome,request,result,null,now);
+            insert(new Bound(save.task(),content,version,save.hash(),task.id(),deadline),scope,transition,message,outcome,request,result,null,now);
             return;
         }
         var opened=jdbc.query("""
@@ -84,9 +97,9 @@ final class MarketingHrWorkflowReviewOrigin {
               WHERE review_task_id=? AND step_kind='OPEN' AND save_task_id=? AND content_id=?
                 AND revision_no=? AND content_hash=? AND original_actor=? AND company_id=? AND original_store=? AND original_broker=?
              """,(r,n)->java.util.Map.entry(r.getTimestamp(1).toInstant(),r.getString(2)),
-                task.id(),saves.get(0),content,version,hash,scope.actor(),scope.company(),scope.store(),scope.broker());
+                task.id(),save.task(),content,version,hash,scope.actor(),scope.company(),scope.store(),scope.broker());
         if(opened.size()!=1)return; // 不把一次其它身份/旧原始决定的成功解释为合格交接证。
-        var bound=new Bound(saves.get(0),content,version,hash,task.id(),opened.get(0).getKey());
+        var bound=new Bound(save.task(),content,version,hash,task.id(),opened.get(0).getKey());
         if(!bound.until().isAfter(now))return; // 未办和已批准都只认原截止，绝无续期。
         if(DECISION.equals(transition)){
             var approval=request.at("/payload/approvalId").textValue();

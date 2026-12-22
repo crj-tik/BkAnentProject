@@ -29,6 +29,8 @@ store_continuation=(w/'hr-store-continuation').is_file()
 assert not store_continuation or multi_listings
 original_store_review=(w/'hr-original-store-review').is_file()
 assert not original_store_review or store_continuation
+first_image_review=(w/'hr-store-first-image-review').is_file()
+assert not first_image_review or (original_store_review and multi and shared)
 completed_trade=(w/'hr-completed-trade-continuation').is_file()
 assert not completed_trade or original_store_review
 site_display=(w/'hr-site-display').is_file()
@@ -527,22 +529,58 @@ def seed_completed_trade(old,buyer):
     assert draft['status']=='DRAFT' and draft['revision']==1 and not draft['publishable']
     return {'id':draft['draftId'],'candidate':candidate,'completion_id':completion['completionId']}
 
-def settle_original_review(path,old,origin,approved):
+def large_fixture_png(red=0x45):
+    import struct,zlib
+    def chunk(kind,value):
+        data=kind+value
+        return struct.pack('>I',len(value))+data+struct.pack('>I',zlib.crc32(data))
+    rows=(b'\x00'+bytes((red,0x13,0x91))*512)*256
+    return b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',512,256,8,2,0,0,0))+chunk(b'IDAT',zlib.compress(rows))+chunk(b'IEND',b'')
+
+def settle_original_review(path,old,origin,approved,asset=None):
     # 真 SAVE 已落账且只丢回包；由原人按原键恢复后，用既有独立站内命令取得待审/批准。
     saved=call('POST',path,old,{'sessionId':origin['sessionId'],'requestId':origin['requestId'],'type':'RECOVER'})
     assert saved['status']=='SAVED' and saved['draft']['ref']['revision']==1
     suffix='approved' if approved else 'pending'
-    waiting=call('POST',path,old,{'sessionId':origin['sessionId'],'requestId':'hr-original-submit-'+suffix,'type':'SUBMIT',
-                                'draft':saved['draft']['ref'],'selectedAssets':[]})
+    if asset:
+        queue='/agent/studio/v1/marketing-draft-approvals'
+        def no_wait():return not any(x['runId']==run for x in call('GET',queue,old)['items'])
+        assert no_wait() and saved['draft']['assetRefs']==[]
+        call('POST','/marketing/draft-images/selections',old,{'draft':saved['draft']['ref'],
+              'image':{'imageUuid':asset['assetId'],'version':asset['version'],'contentHash':asset['contentHash']}})
+        assert no_wait() # 选材不等于送审
+    submission={'sessionId':origin['sessionId'],'requestId':'hr-original-submit-'+suffix,
+                'type':'SUBMIT_WITH_IMAGES' if asset else 'SUBMIT',
+                'draft':saved['draft']['ref'],'selectedAssets':[asset] if asset else []}
+    waiting=call('POST',path,old,submission)
     assert waiting['status']=='WAITING_HUMAN'
     uri='/agent/studio/v1/marketing-draft-approvals/'+waiting['approvalId']
     view=call('GET',uri,old)
+    image_review=None
+    if asset:
+        assert call('POST',path,old,submission)==waiting
+        assert [x['approvalId'] for x in call('GET',queue,old)['items'] if x['runId']==run]==[waiting['approvalId']]
+        cold_ref=waiting['draft']['ref']; original=saved['draft']
+        assert cold_ref['contentId']==original['ref']['contentId'] and cold_ref['revision']==2
+        assert cold_ref['contentHash']!=original['ref']['contentHash']
+        assert waiting['draft']['listingSnapshot']==original['listingSnapshot'] and waiting['draft']['body']==origin['body']
+        assert view['view']['draft']['ref']==cold_ref and view['view']['draft']['assetRefs']==[asset]
+        preview=(f"/marketing/draft-images/drafts/{cold_ref['contentId']}/reviews/"
+                 f"{cold_ref['revision']}/{cold_ref['contentHash']}/images/{asset['assetId']}")
+        status,rendered=raw('GET',preview,old)
+        assert status==200 and rendered.startswith(b'\x89PNG\r\n\x1a\n')
+        rendered_hash=hashlib.sha256(rendered).hexdigest()
+        assert rendered_hash!=asset['contentHash']
+        assert raw('GET',preview,login(recipient_login))[0] in (403,404)
+        image_review={'revision':cold_ref,'asset':asset,'preview':preview,'previewHash':rendered_hash,
+                      'listingRef':origin['listingRef'],'approval':waiting['approvalId']}
+        print('STUDIO_V2_FIRST_IMAGE_NATIVE_SELECTION_EXPLICIT_REVIEW_AND_EXACT_FROZEN_PNG_OK',flush=True)
     decision={'sessionId':origin['sessionId'],'requestId':'hr-original-decide-'+suffix,'type':'DECIDE',
               'approvalId':waiting['approvalId'],'subject':view['subject'],'decision':'APPROVE','answers':{}}
     if approved:
         result=call('POST',path,old,decision)
         assert result['status']=='APPROVED' and result['draft']==waiting['draft']
-    return {'decision':decision,'expires':view['expiresAt'],'ref':saved['draft']['ref']}
+    return {'decision':decision,'expires':view['expiresAt'],'ref':saved['draft']['ref'],'imageReview':image_review}
 
 def site_approve(path,session,draft,actor,label):
     pending=call('POST',path,actor,{'sessionId':session,'requestId':label+'-submit','type':'SUBMIT',
@@ -652,7 +690,7 @@ if phase=='seed':
     assert result['status']=='RECOVERY_REQUIRED' and result['failure']['code']=='DRAFT_TRANSPORT_UNKNOWN'
     assert call('GET',command_route.removesuffix('/commands'),old)['recoveryRequestId']==request
     call('GET',command_route.removesuffix('/commands'),login(recipient_login),expect=404)
-    orig_wait=settle_original_review(command_route,old,run_data,False) if original_store_review else None
+    orig_wait=settle_original_review(command_route,old,run_data,False) if original_store_review and not first_image_review else None
     orig_approved=None
     second_listing=lid
     if multi_listings:
@@ -677,7 +715,10 @@ if phase=='seed':
     if completed_trade:side['completed_trade']=seed_completed_trade(old,side['buyer'])
     if internal_case_mq:side['internal_case_mq']=mq_probe['seed'](w,call,raw,login,old,side['completed_trade'])
     if station:seed_station_rights(old,login(recipient_login),side)
-    if shared:side.update(shared_probe['seed_shared_root'](w,call,old,login('pilot-hr-grantee'),lid,png))
+    if shared:side.update(shared_probe['seed_shared_root'](w,call,old,login('pilot-hr-grantee'),lid,large_fixture_png if first_image_review else png))
+    if first_image_review:
+        chosen={'assetId':side['root'],'version':2,'contentHash':side['root_v2']}
+        orig_wait=settle_original_review(command_route,old,run_data,False,chosen)
     if multi:
         upstream=login('pilot-hr-grantee')
         upstream_owner=call('POST','/customers',upstream,{'profileType':'OWNER','name':'另一合成原作者挂牌资料','mobile':'00000000064'})
@@ -702,7 +743,8 @@ if phase=='seed':
     print('HR_LINKED_ORIGINAL_AUTH_GATEWAY_SAVE_LISTING_AND_RECOVERY_REQUIRED_OK',flush=True)
 else:
     assert phase in ('prepare-negative','resume','cold','combined-actions','committed-negative','revoke-while-committed',
-                     'activation-rollback','revoke-before-commit','precommit-cold','store-continuation','trade-continuation')
+                     'activation-rollback','revoke-before-commit','precommit-cold','store-continuation','trade-continuation',
+                     'generated-warm-material','generated-warm-save','generated-cold-replay')
     old=login(old_login);receiver=login(recipient_login);reviewer=login('pilot-hr-custodian');outsider=login('pilot-hr-outsider')
     case=str(uuid.UUID((w/'hr-full-one-case-ref').read_text()))
     data=json.loads((w/'hr-full-data').read_text());versions=f'/marketing/handoff/cases/{case}/versions/'
@@ -711,7 +753,62 @@ else:
             raw_body=(str(key)+'\n'+(manifest or data['manifest'])+'\n').encode('ascii'),mime='text/plain')
     def read(version,token,status=200):
         return call('GET',versions+str(version)+'/participant-list?handoff=hr',token,expect=status)
-    if phase=='trade-continuation':
+    if phase.startswith('generated-'):
+        assert first_image_review and read(data['version'],receiver)['state']=='COMPLETE'
+        # 真实接手人已持同案涉及的自有挂牌；不取旧人的私有模型工作、会话或批准。
+        session='formal-first-image-generated-session'
+        source_task='formal-first-image-model-output'
+        trace='formal-first-image-model-output-trace'
+        case_listing={'sourceSystem':'legacy-local','sourceId':str(data['vhome'])}
+        content='合成营销代理正文，真实原稿应从已核准产物取回'
+        out=w/'first-image-generated'
+        if phase=='generated-warm-material':
+            claim='/agent/supervisor/marketing-draft-runs/formal-first-image-generated-owner/commands'
+            saved=call('POST',claim,receiver,{'type':'SAVE','sessionId':session,'requestId':'native-claim-own-session',
+                'listingRef':case_listing,'title':'真实本人会话的常规入口','body':'独立隔离账号自有会话'})
+            assert saved['status']=='SAVED' and saved['sessionId']==session
+            # 仅替代模型输出：本轮隔离 Memory 正常写入接口仍通过真实 Auth 和既有 session owner 约束。
+            from urllib import request as local_http
+            mem=(w/'hr-formal-first-image-memory-port').read_text().strip()
+            assert mem.isdecimal() and 1024<int(mem)<65536
+            url=f'http://127.0.0.1:{mem}/internal/memory/artifacts'
+            payload={'taskId':source_task,'sessionId':session,'agentId':'marketing-agent','artifactType':'copy_draft','version':1,
+                        'traceId':trace,'content':{'draftText':content,'listingId':9999999,'publishStatus':'PUBLISHED'}}
+            artifact_request=local_http.Request(url,json.dumps(payload,ensure_ascii=False).encode('utf-8'),
+                  {'Authorization':'Bearer '+receiver,'X-Memory-Owner':'105','Content-Type':'application/json'},method='POST')
+            with local_http.build_opener(local_http.ProxyHandler({})).open(artifact_request,timeout=16) as response:
+                material=json.load(response)
+            assert material['success'] is True and material['data']['content']['draftText']==content
+            meta=material['data']['meta']
+            assert meta['taskId']==source_task and meta['sessionId']==session and meta['version']==1
+            proof=str(uuid.UUID(meta['artifactId']))
+            (w/'first-image-model-artifact-id').write_text(proof+'\n')
+        elif phase=='generated-warm-save':
+            rows=call('GET','/agent/supervisor/workflows/artifacts?taskId='+source_task,receiver)
+            actual,=rows
+            assert actual['artifactId']==(w/'first-image-model-artifact-id').read_text().strip()
+            assert actual['taskId']==source_task and actual['sessionId']==session and actual['agentId']=='marketing-agent'
+            assert actual['artifactType']=='copy_draft' and actual['versionNo']==1
+            assert json.loads(actual['contentJson'])['draftText']==content
+            dest='/agent/supervisor/marketing-draft-runs/formal-first-image-generated-save/commands'
+            body={'type':'SAVE','sessionId':session,'requestId':'native-accept-model-output','title':'本人核准的合成营销稿',
+                  'listingRef':case_listing,
+                  'generatedDraft':{'taskId':source_task,'artifactId':actual['artifactId'],'version':actual['versionNo']}}
+            call('POST',dest,receiver,{**body,'generatedDraft':{**body['generatedDraft'],'version':2}},expect=404)
+            call('POST',dest,outsider,body,expect=404)
+            result=call('POST',dest,receiver,body)
+            assert result['status']=='SAVED' and result['draft']['body']==content and result['draft']['assetRefs']==[]
+            assert result['draft']['listingSnapshot']['listingRef']==case_listing and 'approvalId' not in result
+            assert call('POST',dest,receiver,body)==result
+            out.write_text(json.dumps({'dest':dest,'body':body,'result':result}))
+            print('STUDIO_V2_GENERATED_NATIVE_REAL_OWN_ARTIFACT_GATEWAY_SAVE_NO_TASK_OK',flush=True)
+        else:
+            prior=json.loads(out.read_text())
+            assert call('POST',prior['dest'],receiver,prior['body'])==prior['result']
+            assert call('GET',prior['dest'].removesuffix('/commands'),receiver)['draft']==prior['result']['draft']
+            call('GET',prior['dest'].removesuffix('/commands'),outsider,expect=404)
+            print('STUDIO_V2_GENERATED_NATIVE_COLD_SAME_BODY_SOURCE_AND_SAVE_RECEIPT_OK',flush=True)
+    elif phase=='trade-continuation':
         assert completed_trade
         plan=call('GET',versions+str(data['version'])+'/participant-list?handoff=hr&view=work',receiver)
         links=[x for x in plan['stationResources'] if x['kind']=='TRADE_DRAFT_CONTINUE']
@@ -953,6 +1050,22 @@ else:
             uri='/agent/studio/v1/marketing-draft-approvals/'+wait['decision']['approvalId']
             call('GET',uri,receiver,expect=404)
             assert call('GET',uri,old)['expiresAt']==wait['expires']
+            if first_image_review and phase in ('resume','cold'):
+                image=wait['imageReview']
+                secure=versions+str(data['version'])+'/participant-list?handoff=hr&view=work'
+                ws=call('GET',secure,receiver)
+                expected={'originalReview':{'status':'WAITING_HUMAN','originalDeadline':wait['expires'],
+                            'originalRevision':2,'canDecide':False},'listingRef':image['listingRef']}
+                rows=[r for r in ws['stationResources'] if r['kind']=='STORE_DRAFT_CONTINUE' and r.get('input')]
+                assert len(rows)==1 and rows[0]['input']==expected
+                assert any(r['itemRef']==rows[0]['itemRef'] and r['family']=='MARKETING_DRAFTS' for r in ws['items'])
+                assert image['approval'] not in json.dumps(rows) and image['asset']['assetId'] not in json.dumps(rows)
+                assert raw('GET',image['preview'],receiver)[0] in (403,404)
+                code,original_png=raw('GET',image['preview'],old)
+                assert code==200 and hashlib.sha256(original_png).hexdigest()==image['previewHash']
+                call('GET',secure,outsider,expect=403)
+                call('POST',command_route,receiver,wait['decision'],expect=404)
+                print('STUDIO_V2_FIRST_IMAGE_NATIVE_EXACT_CURRENT_RECIPIENT_'+phase.upper()+'_NO_OLD_SESSION_OK',flush=True)
             item=call('POST',command_route,old,wait['decision'],expect=409)
             assert item['code']=='CONTEXT_CONFLICT'
             print('HR_FORMAL_ORIGINAL_PENDING_NOT_REUSED_APPROVED_EXACT_HISTORY_'+phase.upper()+'_OK',flush=True)

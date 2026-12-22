@@ -22,10 +22,15 @@ final class MarketingHrCaseLedger {
     private final long company;
     private final TransactionTemplate tx;
     private final com.bkanent.marketing.campaign.MarketingHrInternalCaseMq mq;
+    private final boolean storeReview;
     MarketingHrCaseLedger(JdbcTemplate jdbc,long company){this(jdbc,company,null);}
     MarketingHrCaseLedger(JdbcTemplate jdbc,long company,com.bkanent.marketing.campaign.MarketingHrInternalCaseMq mq) {
+        this(jdbc,company,mq,false);
+    }
+    MarketingHrCaseLedger(JdbcTemplate jdbc,long company,com.bkanent.marketing.campaign.MarketingHrInternalCaseMq mq,boolean storeReview) {
         if (company<=0) throw denied();
         this.mq=mq;
+        this.storeReview=storeReview;
         this.jdbc=Objects.requireNonNull(jdbc); this.company=company;
         tx=new TransactionTemplate(new DataSourceTransactionManager(Objects.requireNonNull(jdbc.getDataSource())));
         tx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
@@ -205,13 +210,13 @@ final class MarketingHrCaseLedger {
                    AND o.author_user_id=h.author_user_id AND o.store_org_id=h.original_store AND o.company_id=?
                JOIN marketing_workflow_draft_revision r ON r.content_id=h.content_id AND r.revision_no=h.revision_no
                    AND r.content_hash=o.content_hash
-               JOIN marketing_workflow_draft d ON d.content_id=r.content_id AND d.current_revision=r.revision_no
-                   AND d.owner_user_id=h.author_user_id
+               JOIN marketing_workflow_draft d ON d.content_id=r.content_id AND d.owner_user_id=h.author_user_id
+                  AND (d.current_revision=r.revision_no OR (? AND r.revision_no=1 AND d.current_revision=2))
               WHERE h.case_ref=? AND h.case_version=? AND h.target_digest=? AND h.original_store=?
                 AND h.author_user_id=? AND h.receiver_user_id=? AND h.receiver_broker_id=? AND h.effective_receipt IS NOT NULL
               ORDER BY h.content_id LIMIT 65
              """,(r,n)->new StoreRead(r.getString(1),r.getLong(2),r.getString(3),r.getString(4),r.getString(5)),
-               t.source().company(),t.source().caseRef().toString(),t.version(),t.binding(),t.originalStore(),t.source().outgoing(),actor,broker);
+               t.source().company(),storeReview,t.source().caseRef().toString(),t.version(),t.binding(),t.originalStore(),t.source().outgoing(),actor,broker);
     }
     private static long originalListingVersion(StoreRead x){
         try {
@@ -259,6 +264,7 @@ final class MarketingHrCaseLedger {
             var matches=continuedStoreSources(t,actor,broker);
             if(matches.size()>64)throw conflict();
             var links=new java.util.TreeMap<String,MarketingHrCaseWorkflow.StationResource>();
+            var reviewed=storeReview?verifiedStoreMembers(t,matches):java.util.Map.<String,MarketingHrWorkflowSaveResponsibility.Draft>of();
             for(var match:matches){
                 requireStoreMember(t,match,four.get(Domain.MARKETING));
                 var row=archived.stream().filter(i->i.family()==Family.MARKETING_DRAFTS&&i.versionDigest().equals(match.sourceVersion())).toList();
@@ -268,10 +274,33 @@ final class MarketingHrCaseLedger {
                         UUID.fromString(match.content().substring(4)),suffix);
                 var alias=row.get(0).itemRef();
                 var path="/agent/supervisor/marketing-draft-runs/"+run.run()+"/commands";
-                if(links.put(alias,new MarketingHrCaseWorkflow.StationResource(alias,"STORE_DRAFT_CONTINUE",path))!=null)throw conflict();
+                var member=reviewed.get(match.content());
+                var pending=member==null?null:member.pending();
+                // 只给原已冻结还有效的类型化提示，原会话、挑战、正文和图片均不能沿此读口传递。
+                var input=pending!=null&&pending.deadline().isAfter(java.time.Instant.now())?java.util.Map.<String,Object>of(
+                        "originalReview",java.util.Map.of("status","WAITING_HUMAN","originalDeadline",pending.deadline().toString(),
+                                "originalRevision",pending.revision(),"canDecide",false),
+                        "listingRef",java.util.Map.of("sourceSystem","legacy-local","sourceId",Long.toString(match.listing()))):null;
+                if(links.put(alias,new MarketingHrCaseWorkflow.StationResource(alias,"STORE_DRAFT_CONTINUE",path,input))!=null)throw conflict();
             }
             return java.util.List.copyOf(links.values());
         });
+    }
+    private java.util.Map<String,MarketingHrWorkflowSaveResponsibility.Draft> verifiedStoreMembers(Target t,java.util.List<StoreRead> matches){
+        if(matches.isEmpty())return java.util.Map.of();
+        var b=new MarketingHrBundleReceipt(jdbc);
+        boolean withTrade=b.present(t)&&b.entries(t,false).stream().anyMatch(e->e.member().kind()==MarketingHrBundleReceipt.Kind.TRADE_DRAFT);
+        // 复用原域同一份双链验据，不另发签名/授权；本 ledger 已持 SERIALIZABLE 锁。
+        var checked=new MarketingHrWorkflowSaveResponsibility(jdbc,new com.fasterxml.jackson.databind.ObjectMapper(),null,
+                java.time.Clock.systemUTC(),true).observeCommitted(t,withTrade);
+        if(checked.size()!=matches.size())throw conflict();
+        var byContent=new java.util.HashMap<String,MarketingHrWorkflowSaveResponsibility.Draft>();
+        for(var member:checked)if(byContent.put(member.content(),member)!=null)throw conflict();
+        for(var match:matches){
+            var member=byContent.get(match.content());
+            if(member==null||!member.item().versionDigest().equals(match.sourceVersion()))throw conflict();
+        }
+        return java.util.Map.copyOf(byContent);
     }
     private record TradeWork(String id,long revision,String source,String version,String basis,String digest,String domain,String memberVersion,
                              long originalBroker,String originalAuth) { }
