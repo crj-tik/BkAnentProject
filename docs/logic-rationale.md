@@ -4833,3 +4833,11 @@
 **根因**　两个网关使用相同的路径，但硅基流动接收 `image_size`，从 `images[0].url` 返回临时地址。沿用旧网关的聊天密钥会将凭据发给另一家供应商。下载失联也不能推断本次生成未计费。
 
 **位置与关联**　`SiliconFlowImageGenerationClient`、`docker-compose.yml`、`nacos/media-worker-service.yaml`、[硅基流动生图接口](https://api-docs.siliconflow.cn/docs/api/images-generations-post)。关联 LR-174、LR-540、KI-426。
+
+## LR-558 T05 先比完整证据，再解释前五名次变化
+
+**结论**　离线复核按文档出现次序逐个配对，留存因素按集合比较。每道题的全部差异类别必须与 Java 计分器一致。仅在重排全池的文档、修订、正文摘要和留存因素相同时，按两轮原分检查前五名次倒置或出入前五的候选对。
+
+**根因**　用文档和修订组成的键适合比较同版原分，但会把修订变化误计为换人，也无法发现同版证据变化。只看最终五条又会丢掉被挤出候选在另一轮的原分。保留全池比较才能区分严格反超和同分换位，不能由此推断模型内部原因。
+
+**位置与关联**　[复核脚本](../scripts/verification/r01-t05-audit.py)、`RagOfflineScore.compareHits`、[开发基线诊断](rag-t05-dev-r01-report.md)。关联 LR-554、KI-425、KI-427。

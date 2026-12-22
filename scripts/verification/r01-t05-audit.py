@@ -1,6 +1,6 @@
 """离线诊断原版 A 正常双路两轮的差异。只输出聚合统计，不能代替开发或正式准入。"""
 import argparse
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from hashlib import sha256
 import json
 import math
@@ -38,6 +38,49 @@ def compare(left, right, field):
     scores = {k: r[field] for k, r in zip(a, left)}
     delta = [abs(scores[k] - r[field]) for k, r in zip(b, right) if k in scores]
     return ("membership" if set(a) != set(b) else "order" if a != b else "same"), max(delta, default=0)
+
+
+def hit_drift(first, second):
+    # 与 RagOfflineScore.compareHits 一致。按文档出现顺序配对，修订改变不等于换人。
+    remaining = defaultdict(deque)
+    for hit in second:
+        remaining[hit["documentId"]].append(hit)
+    drift = set()
+    for a in first:
+        matches = remaining[a["documentId"]]
+        if not matches:
+            drift.add("CANDIDATES")
+            continue
+        b = matches.popleft()
+        if a["revision"] != b["revision"]:
+            drift.add("REVISION")
+        if a["contentHash"] != b["contentHash"]:
+            drift.add("CONTENT_HASH")
+        if set(a["retained"]) != set(b["retained"]):
+            drift.add("EVIDENCE")
+    if len(first) != len(second):
+        drift.add("CANDIDATES")
+    elif "CANDIDATES" not in drift and any(a["documentId"] != b["documentId"] for a, b in zip(first, second)):
+        drift.add("RANK_ORDER")
+    return drift
+
+
+def return_change(first, second, pool_drift):
+    # 仅在完整重排池的文档、修订和证据相同时解释前五变动。换人时必须查前五以外的原分。
+    if pool_drift - {"RANK_ORDER"}:
+        return "poolChanged"
+    a, b = ids(first)[:5], ids(second)[:5]
+    left = {k: r["rawRerank"] for k, r in zip(ids(first), first)}
+    right = {k: r["rawRerank"] for k, r in zip(ids(second), second)}
+    if set(a) != set(b):
+        kind = "membership"
+        pairs = [(x, y) for x in set(a) - set(b) for y in set(b) - set(a)]
+    else:
+        kind = "order"
+        pairs = [(x, y) for i, x in enumerate(a) for y in a[i + 1:] if b.index(x) > b.index(y)]
+    require(pairs, "NO_POSITION_CHANGE")
+    ties = sum(left[x] == left[y] or right[x] == right[y] for x, y in pairs)
+    return kind + ("Tie" if ties == len(pairs) else "Mixed" if ties else "Crossing")
 
 
 def model_evidence(obs, schema):
@@ -185,7 +228,7 @@ def compare_models(stats, schema, x, y, changes):
         group = "poolPresenceChanged"
     elif a["rerankRequests"] != b["rerankRequests"]:
         group = "requestChanged"
-    elif x["observed"]["input"] != y["observed"]["input"]:
+    elif hit_drift(x["observed"]["input"], y["observed"]["input"]):
         group = "sameRequestDifferentEvidence"
     else:
         group = "sameRequestSameEvidence"
@@ -209,8 +252,7 @@ def verify_trace(trace):
     require(set(ids(fused)) == set(ids(ranked)) and len(fused) == len(ranked), "POOL")
     for pool, evidence in [(fused, obs["input"]), (ranked, obs["output"])]:
         require(ids(pool) == [(h["documentId"], h["revision"]) for h in evidence], "EVIDENCE")
-    require(sorted(obs["input"], key=lambda h: h["documentId"]) ==
-            sorted(obs["output"], key=lambda h: h["documentId"]), "RERANK_EVIDENCE")
+    require(not (hit_drift(obs["input"], obs["output"]) - {"RANK_ORDER"}), "RERANK_EVIDENCE")
     # 已过账本的候选集合取实际重排输入，不用答案标注推断授权。仅复核通过后的名次、原分和融合。
     totals = defaultdict(float)
     allowed = set(ids(fused))
@@ -271,7 +313,7 @@ def audit(root, mode):
                 obs = t["observed"]
                 pool = {"RECALL": obs["input"], "RERANK": obs["output"], "RETURN": obs["output"][:5]}[stage]
                 require(t["requestId"] == outcome["requestId"] and outcome["error"] is None
-                        and outcome["hits"] == pool, "TRACE_MISMATCH")
+                        and outcome["claimedComplete"] is None and outcome["hits"] == pool, "TRACE_MISMATCH")
         require(len(run_ids) == 1 and not runs & run_ids, "REUSED_RUN")
         runs.update(run_ids)
         for t in traces:
@@ -288,10 +330,23 @@ def audit(root, mode):
     max_delta = defaultdict(float)
     same_input = Counter()
     changed = {s: {} for s in STAGES}
+    return_changes = defaultdict(Counter)
     for x, y in zip(*rounds):
         require(x["requestId"] == y["requestId"], "QUESTION_ORDER")
         left, right = verify_trace(x), verify_trace(y)
-        identical = x["observed"]["input"] == y["observed"]["input"] and bool(left["RECALL"])
+        before, after = x["observed"], y["observed"]
+        differences = {
+            "RECALL": hit_drift(before["input"], after["input"]),
+            "RERANK": hit_drift(before["output"], after["output"]),
+            "RETURN": hit_drift(before["output"][:5], after["output"][:5]),
+        }
+        for stage, reasons in differences.items():
+            if reasons:
+                changed[stage][x["requestId"]] = reasons
+        identical = not differences["RECALL"] and bool(left["RECALL"])
+        if differences["RETURN"] & {"CANDIDATES", "RANK_ORDER"}:
+            cause = return_change(left["RERANK"], right["RERANK"], differences["RERANK"])
+            return_changes["sameInput" if identical else "changedInput"][cause] += 1
         if identical:
             same_input["questions"] += 1
         changes = {s: compare(left[s], right[s], field) for s, field in SCORES.items()}
@@ -304,20 +359,31 @@ def audit(root, mode):
             drift[stage][kind] += 1
             drift[stage]["score"] += int(delta > 0)
             max_delta[stage] = max(max_delta[stage], delta)
-            if stage in STAGES and kind != "same":
-                changed[stage][x["requestId"]] = ["RANK_ORDER" if kind == "order" else "CANDIDATES"]
             if identical and stage == "RERANK":
                 same_input["score"] += int(delta > 0)
                 same_input["rank"] += int(kind != "same")
             if identical and stage == "RETURN":
                 same_input["return"] += int(kind != "same")
+    summary = {}
     for stage in STAGES:
         repeat = read(root / f"{mode}-{stage}-repeat.json")
         require(repeat["count"] == 120 and all(repeat[k] == 0 for k in (
                 "firstFailures", "secondFailures", "firstViolations", "secondViolations")), "UNHEALTHY")
-        require(changed[stage] == repeat["differences"], "REPEAT_MISMATCH")
+        recorded, expected = repeat["differences"], changed[stage]
+        require(expected.keys() == recorded.keys() and all(
+            isinstance(recorded[k], list) and len(recorded[k]) == len(v) and set(recorded[k]) == v
+            for k, v in expected.items()), "REPEAT_MISMATCH")
+        reasons = Counter(reason for row in expected.values() for reason in sorted(row))
+        summary[stage] = dict(questions=len(expected), reasons=reasons)
     return dict(mode=mode, traces=len(wire), checks=checks, drift=drift, maxDelta=max_delta,
-                sameRerankInput=same_input, modelEvidence=models, millis={k: timing(v) for k, v in times.items()})
+                repeatDifferences=summary,
+                returnChanges=return_changes, sameRerankInput=same_input, modelEvidence=models,
+                millis={k: timing(v) for k, v in times.items()})
+
+
+def exit_code(report):
+    # 即使有序 ID 和原分未变，正文或留存证据变化也必须阻止放行。
+    return 2 if any(report["repeatDifferences"][stage]["questions"] for stage in STAGES) else 0
 
 
 if __name__ == "__main__":
@@ -327,6 +393,4 @@ if __name__ == "__main__":
     options = parser.parse_args()
     report = audit(options.reports, options.mode)
     print(json.dumps(report, indent=2))
-    # 诊断能重现差异也不能放行。
-    if any(report["drift"][stage]["same"] != 120 for stage in STAGES):
-        raise SystemExit(2)
+    raise SystemExit(exit_code(report))

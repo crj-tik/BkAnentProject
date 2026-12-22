@@ -58,7 +58,7 @@ class T05AuditTest(unittest.TestCase):
         a, b = dict(id="a", revision=1), dict(id="b", revision=1)
         # 两路前两名相反，RRF 同分按 ID 排序；过期命中不占有效排名。
         score = 1 / 61 + 1 / 62
-        hits = [dict(documentId=doc, revision=1, contentHash=doc) for doc in ("a", "b")]
+        hits = [dict(documentId=doc, revision=1, contentHash=doc, retained=["x", "y"]) for doc in ("a", "b")]
         ranked = [b | dict(rawRerank=.8, relevance=.8), a | dict(rawRerank=.6, relevance=.6)]
         self.trace = dict(requested="HYBRID_RERANK", effective="HYBRID_RERANK", strategy="rrf-v1", error=None,
                           ranks=deepcopy(ranked), observed=dict(
@@ -83,6 +83,83 @@ class T05AuditTest(unittest.TestCase):
             change(trace)
             with self.subTest(code=code), self.assertRaisesRegex(ValueError, code):
                 audit["verify_trace"](trace)
+
+    def test_java_drift_categories_cover_off_page_evidence_and_repeated_documents(self):
+        diff = audit["hit_drift"]
+        pool = [dict(documentId=str(i), revision=1, contentHash="a", retained=["x", "y"]) for i in range(6)]
+        changed = pool[:5] + [pool[5] | dict(revision=2, contentHash="b", retained=["x"])]
+        self.assertEqual({"REVISION", "CONTENT_HASH", "EVIDENCE"}, diff(pool, changed))
+        self.assertEqual({"RANK_ORDER", "REVISION", "CONTENT_HASH", "EVIDENCE"}, diff(pool, changed[::-1]))
+        self.assertEqual({"CANDIDATES", "REVISION", "CONTENT_HASH", "EVIDENCE"}, diff(pool, changed[1:]))
+        self.assertEqual(set(), diff(pool, [row | dict(retained=["y", "x"]) for row in pool]))
+        # 同一文档的两个修订按出现顺序逐个配对，不能覆盖前一个。
+        twice = [pool[0], pool[0] | dict(revision=2)]
+        self.assertEqual({"REVISION"}, diff(twice, twice[::-1]))
+
+    def test_return_change_separates_score_crossings_ties_and_changed_pools(self):
+        explain = audit["return_change"]
+        pool = [dict(id=str(i), revision=1, rawRerank=(9-i)/10) for i in range(6)]
+        other = deepcopy(pool)
+        other[5]["rawRerank"] = .55
+        other[4], other[5] = other[5], other[4]
+        self.assertEqual("membershipCrossing", explain(pool, other, set()))
+        self.assertEqual("poolChanged", explain(pool, other, {"REVISION"}))
+        self.assertEqual("poolChanged", explain(pool, other, {"EVIDENCE"}))
+        pool[5]["rawRerank"] = .5
+        self.assertEqual("membershipTie", explain(pool, other, set()))
+        self.assertEqual("orderCrossing", explain(pool[:5], [pool[1] | dict(rawRerank=.95), pool[0]] + pool[2:5], set()))
+        self.assertEqual("orderTie", explain(pool[1:], other[1:], set()))
+        self.assertEqual("membershipMixed", explain(
+            pool + [dict(id="6", revision=1, rawRerank=.3)],
+            pool[:3] + [other[4] | dict(rawRerank=.8), dict(id="6", revision=1, rawRerank=.7)] + pool[3:5],
+            set()))
+
+    def test_evidence_only_drift_blocks_cli_even_with_identical_ranks(self):
+        root = Path("reports")
+        loaded = dict(documents=120, keywords=110, vectors=110, applied=100, tombstones=10, lag=5, stale=5)
+        settings = dict(base=audit["BASE"], watermark=sha256(json.dumps(loaded).encode()).hexdigest())
+        data = {root / "conditions.json": settings, root / "loaded.json": loaded}
+        conditions = sha256(json.dumps(settings).encode()).hexdigest() + "-legacy"
+        for i in (1, 2):
+            folder = root / f"legacy-{i}"
+            data[folder / "watermarks.json"] = [loaded, loaded]
+            traces = [deepcopy(self.trace) | dict(requestId=str(j), rpcRequestId=f"{i}-{j}",
+                      elapsedNanos=10, stages=[]) for j in range(120)]
+            data[folder / "traces.json"] = traces
+            for t in traces:
+                t["observed"]["visibilityNanos"] = 1
+            if i == 2:
+                for key in ("input", "output"):
+                    for row in traces[0]["observed"][key]:
+                        row.update(retained=["x"], contentHash="changed")
+                    for row in traces[1]["observed"][key]:
+                        row["retained"].reverse()
+            for stage in audit["STAGES"]:
+                field = "input" if stage == "RECALL" else "output"
+                outcomes = [dict(requestId=t["requestId"], hits=t["observed"][field], error=None,
+                                 claimedComplete=None) for t in traces]
+                data[folder / f"{stage}.json"] = dict(runId=str(i), sourceSha=audit["BASE"], stage=stage,
+                    strategy="A", dataset=audit["DEV"], k=5, conditions=conditions, outcomes=outcomes)
+                data[root / f"legacy-{stage}-repeat.json"] = dict(count=120, firstFailures=0, secondFailures=0,
+                    firstViolations=0, secondViolations=0, differences={"0": ["EVIDENCE", "CONTENT_HASH"]})
+        with patch.object(Path, "read_bytes", lambda path: json.dumps(data[path]).encode()):
+            report = audit["audit"](root, "legacy")
+            self.assertEqual(120, report["drift"]["RETURN"]["same"])
+            self.assertEqual(119, report["sameRerankInput"]["questions"])
+            self.assertEqual(dict(questions=1, reasons={"CONTENT_HASH": 1, "EVIDENCE": 1}),
+                             report["repeatDifferences"]["RETURN"])
+            self.assertEqual({}, report["returnChanges"])
+            self.assertEqual(2, audit["exit_code"](report))
+            for bad in ({}, {"0": ["EVIDENCE"]}, {"0": ["EVIDENCE", "CONTENT_HASH", "EVIDENCE"]}):
+                data[root / "legacy-RETURN-repeat.json"]["differences"] = bad
+                with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "REPEAT_MISMATCH"):
+                    audit["audit"](root, "legacy")
+            for stage in audit["STAGES"]:
+                data[root / f"legacy-{stage}-repeat.json"]["differences"] = {}
+            for field in ("input", "output"):
+                for row in traces[0]["observed"][field]:
+                    row.update(retained=["y", "x"], contentHash=row["documentId"])
+            self.assertEqual(0, audit["exit_code"](audit["audit"](root, "legacy")))
 
     def test_score_drift_is_by_candidate_not_position(self):
         a, b = self.trace["ranks"]
