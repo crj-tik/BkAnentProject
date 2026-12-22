@@ -2,7 +2,7 @@
 
 适用范围：本机轻量开发栈。默认项目为 `bk-rag-dev`，新卷重建时按根 `.env` 中的 `COMPOSE_PROJECT_NAME` 选用隔离的项目和卷，单独使用[轻量 Compose](../docker-compose.rag-dev.yml)，服务定义继承自[主 Compose](../docker-compose.yml)。默认包括 MySQL、Nacos、Elasticsearch、Milvus 及其专用 etcd、MinIO，另有一次性任务 `config-init`；`rag` 档加入 `rag-service`。下文是模板约定，不是本机资源存在性、权限生效或模型可用性的记录。
 
-r01 扩展环境的业务 MinIO、RocketMQ、只读 MCP、宿主 Redis TLS 及实际连接方式单列于 [开发基础设施清单](r01-dev-infrastructure.md)。不要把下面的**轻量模板默认值**当成所有附属组件的实际地址。
+本机已有的 `bk-rag-dev-r01` 使用[统一编排](../docker-compose.r01.yml)，包含 Auth、Redis、业务 MinIO、RocketMQ、只读 MCP 和工作台。原卷与实际连接方式见[开发基础设施清单](r01-dev-infrastructure.md)。以下轻量模板只适用于独立引导。
 
 ## 重建时哪些要填
 

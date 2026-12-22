@@ -4785,3 +4785,11 @@
 **根因**　Compose 的 `host_ip` 选择本地监听地址，不限制来源。ES 在 r01 无内置认证，物理 WLAN 并非专用交换机；默认入站拒绝可能有例外。另一方面，应用出站白名单只管自身，不能保护 LAN 上其他客户端。规则只约束源地址，并不区分合法本机开发程序和同机其他进程。
 
 **位置与关联**　`docker/dev-infra/r01-es-localhost.yml`、`scripts/local/r01-es-localhost-firewall.ps1`、`scripts/local/r01-es-localhost-publish.py`。关联 LR-34、KI-420。
+
+## LR-552 已开通的 r01 统一容器归属，保留原网和卷的历史归属
+
+**结论**　统一项目继承已验证的定义，以明确的外部资源名接回原网和 12 个卷。服务身份按当前项目、工作树和服务标签核验，数据按实际挂载点及原卷名核验。日常 `config-init` 只比对 Auth、RAG 在线模板。转发器由可选档管理，撤销只移除两个转发服务。
+
+**根因**　更名后自动分配卷会出现空库、空缓存，按新项目前缀推算旧卷会误拒正确实例。原卷已开户，重复初始化可能改变身份或覆盖未经复核的配置。整项目清理还会误停提供者。工作台回放在 H2 读取原迁移，只需单文件只读挂载。真实 MySQL 验收另由一次性进程持受限口令，模型凭据只交给 RAG。
+
+**位置与关联**　`docker-compose.r01.yml`、`scripts/deploy/publish-nacos.py`、`scripts/verification/r01-workbench.py`、`scripts/verification/host-dubbo/bridge.py`。关联 LR-545、LR-547 至 LR-550、KI-421 至 KI-423。

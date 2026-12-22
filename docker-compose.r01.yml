@@ -1,0 +1,228 @@
+# 仅接管已开通的 r01。缺卷或缺网直接失败，禁止隐式创建空资源。
+name: bk-rag-dev-r01
+
+x-daemon: &daemon
+  restart: unless-stopped
+
+services:
+  mysql:
+    extends: {file: docker-compose.rag-dev.yml, service: mysql}
+    <<: *daemon
+    stop_grace_period: 1m
+
+  nacos:
+    extends: {file: docker-compose.rag-dev.yml, service: nacos}
+    <<: *daemon
+
+  config-init:
+    extends: {file: docker-compose.rag-dev.yml, service: config-init}
+    # 已有卷只校验在线模板。开户、改密和配置发布都不随日常重启执行。
+    restart: "no"
+    entrypoint: [python, /scripts/publish-nacos.py, --check-only]
+    environment: !override
+      NACOS_NAMESPACE: BK-AGENT
+      NACOS_CONFIG_GROUP: DEFAULT_GROUP
+      NACOS_CONFIG_DATA_IDS: auth-service.yaml rag-service.yaml
+      NACOS_AUTH_ENABLE: "false"
+
+  elasticsearch:
+    extends: {file: docker-compose.rag-dev.yml, service: elasticsearch}
+    <<: *daemon
+    stop_grace_period: 1m
+
+  milvus-etcd:
+    extends: {file: docker-compose.rag-dev.yml, service: milvus-etcd}
+    <<: *daemon
+
+  milvus-minio:
+    extends: {file: docker-compose.rag-dev.yml, service: milvus-minio}
+    <<: *daemon
+
+  milvus:
+    extends: {file: docker-compose.rag-dev.yml, service: milvus}
+    <<: *daemon
+    # 单机没有第二个 QueryNode 接收通道。仅限该节点的等待，不卸载集合或改动数据节点（KI-423）。
+    environment:
+      QUERYNODE_GRACEFULSTOPTIMEOUT: "15"
+    stop_grace_period: 1m
+
+  redis:
+    <<: *daemon
+    image: ${REDIS_IMAGE:?}
+    command: [redis-server, --appendonly, 'yes', --aclfile, /run/r01-acl/users.acl, --port, '0', --tls-port, '6380', --tls-cert-file, /run/auth/server.crt, --tls-key-file, /run/auth/server.key, --tls-ca-cert-file, /run/auth/ca.crt, --tls-auth-clients, 'no']
+    environment:
+      REDISCLI_AUTH: ${RAG_LOCAL_REDIS_PASSWORD:?}
+    volumes:
+      - redis-data:/data
+      - {type: bind, source: ./.secrets/dev-infra-r01-redis/acl, target: /run/r01-acl, bind: {create_host_path: false}}
+      - {type: bind, source: ./.secrets/rag-auth-r01/tls/server.crt, target: /run/auth/server.crt, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: ./.secrets/rag-auth-r01/tls/server.key, target: /run/auth/server.key, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: ./.secrets/rag-auth-r01/tls/ca.crt, target: /run/auth/ca.crt, read_only: true, bind: {create_host_path: false}}
+    healthcheck:
+      test: [CMD, redis-cli, --tls, --cacert, /run/auth/ca.crt, -h, redis, -p, '6380', --user, auth-revocation, ping]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    ports: ['127.0.0.1:6380:6380']
+    mem_limit: 192m
+    networks: [bk]
+
+  auth-service:
+    <<: *daemon
+    stop_grace_period: 45s
+    pull_policy: never
+    image: bk-anent-services:${APP_VERSION:?}
+    env_file: [./.secrets/service-identities/public-keys.env]
+    environment:
+      SPRING_PROFILES_ACTIVE: distributed
+      SERVICE_ARTIFACT: auth-service-1.0.0-SNAPSHOT.jar
+      JAVA_OPTS: -Xms96m -Xmx384m -XX:ActiveProcessorCount=2
+      JAVA_TOOL_OPTIONS: -Djavax.net.ssl.trustStore=/run/secrets/redis-truststore.jks -Djavax.net.ssl.trustStorePassword=${R01_REDIS_TRUSTSTORE_PASSWORD:?} -Djavax.net.ssl.trustStoreType=JKS
+      NACOS_SERVER: nacos:8848
+      NACOS_NAMESPACE: ${NACOS_NAMESPACE:-BK-AGENT}
+      SPRING_CLOUD_NACOS_USERNAME: ${NACOS_CLIENT_USERNAME:-}
+      SPRING_CLOUD_NACOS_PASSWORD: ${NACOS_CLIENT_PASSWORD:-}
+      MYSQL_HOST: mysql
+      MYSQL_PORT: '3306'
+      MYSQL_DB_AUTH: bk_auth
+      # 保留原 Auth 数据库身份，不能借用 Agent 宿主账号或 RAG 控制表账号。
+      MYSQL_USER: root
+      MYSQL_PASSWORD: ${MYSQL_ROOT_PASSWORD:?}
+      REDIS_HOST: redis
+      REDIS_PORT: '6380'
+      REDIS_PASSWORD: ${RAG_LOCAL_REDIS_PASSWORD:?}
+      SPRING_DATA_REDIS_USERNAME: auth-revocation
+      SPRING_DATA_REDIS_SSL_ENABLED: 'true'
+      AUTH_AUTHORIZATION_ENABLED: ${AUTH_AUTHORIZATION_ENABLED:-false}
+      AUTH_AUTHORIZATION_REDIS_ENABLED: ${AUTH_AUTHORIZATION_REDIS_ENABLED:-false}
+      AUTH_TOKEN_SECRET: ${AUTH_TOKEN_SECRET:?}
+      SERVICE_IDENTITY_PRIVATE_KEY_FILE: /run/secrets/service-identity.pem
+      AUTH_SERVICE_IDENTITY_KEY_ID: ${AUTH_SERVICE_IDENTITY_KEY_ID:-auth-service-current}
+      RAG_AUTH_RPC_SECRET: ${RAG_AUTH_RPC_SECRET:?}
+      LISTING_RAG_RPC_SECRET: ${LISTING_RAG_RPC_SECRET:?}
+      MEMORY_RAG_RPC_SECRET: ${MEMORY_RAG_RPC_SECRET:?}
+      AGENT_RAG_RPC_SECRET: ${AGENT_RAG_RPC_SECRET:?}
+      AUTH_RAG_RPC_RESPONSE_KEY_ID: ${AUTH_RAG_RPC_RESPONSE_KEY_ID:-auth-current}
+      AUTH_RAG_RPC_RESPONSE_SECRET: ${AUTH_RAG_RPC_RESPONSE_SECRET:?}
+      SERVICE_READINESS_MODE: distributed
+      SERVICE_READINESS_REQUIRED_DEPENDENCIES: nacos,database,redis
+    volumes:
+      - {type: bind, source: ./.secrets/service-identities/auth-service/private-key.pem, target: /run/secrets/service-identity.pem, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: ./.secrets/rag-auth-r01/tls/truststore.jks, target: /run/secrets/redis-truststore.jks, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: ./auth-service/target/auth-service-1.0.0-SNAPSHOT.jar, target: /app/auth-service-1.0.0-SNAPSHOT.jar, read_only: true, bind: {create_host_path: false}}
+    ports: ['127.0.0.1:9101:9101']
+    depends_on:
+      config-init: {condition: service_completed_successfully}
+      mysql: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    healthcheck:
+      test: [CMD-SHELL, 'curl --fail --silent http://127.0.0.1:9101/actuator/health/readiness | grep -q UP']
+      interval: 5s
+      timeout: 3s
+      retries: 36
+      start_period: 25s
+    mem_limit: 768m
+    networks: [bk]
+
+  rag-service:
+    extends: {file: docker-compose.rag-dev.yml, service: rag-service}
+    <<: *daemon
+    stop_grace_period: 45s
+    profiles: !reset []
+    pull_policy: never
+    depends_on:
+      auth-service: {condition: service_healthy}
+
+  minio:
+    extends: {file: docker/dev-infra/minio.yml, service: minio}
+
+  minio-init:
+    extends: {file: docker/dev-infra/minio.yml, service: minio-init}
+    restart: "no"
+    # 旧片段原按仓库根解析；extends 的相对路径基准在片段目录。
+    env_file: !override
+      - {path: ./.secrets/dev-infra-r01-minio/updates.env, required: false}
+    volumes: !override
+      - {type: bind, source: ./docker/dev-infra/minio-init.sh, target: /opt/minio-init.sh, read_only: true, bind: {create_host_path: false}}
+    depends_on:
+      minio: {condition: service_healthy}
+
+  rocketmq-namesrv:
+    extends: {file: docker/dev-infra/rocketmq.yml, service: rocketmq-namesrv}
+    <<: *daemon
+    stop_grace_period: 30s
+    pre_stop:
+      - command: [sh, mqshutdown, namesrv]
+
+  rocketmq-store-init:
+    extends: {file: docker/dev-infra/rocketmq.yml, service: rocketmq-store-init}
+    restart: "no"
+
+  rocketmq-broker:
+    extends: {file: docker/dev-infra/rocketmq.yml, service: rocketmq-broker}
+    <<: *daemon
+    # 镜像的 PID 1 是启动脚本，需先通知 Broker JVM 关闭存储。
+    pre_stop:
+      - command: [sh, mqshutdown, broker]
+    stop_grace_period: 1m
+    volumes:
+      - {type: bind, source: ./docker/dev-infra/rocketmq-broker.conf, target: /home/rocketmq/r01-rocketmq-broker.conf, read_only: true, bind: {create_host_path: false}}
+
+  mysql-mcp:
+    extends: {file: docker/dev-infra/mysql-mcp.yml, service: mysql-mcp}
+    build:
+      context: ./mysql-mcp
+    networks: !override [bk]
+    environment:
+      MYSQL_HOST: mysql
+    depends_on:
+      mysql: {condition: service_healthy}
+
+  mysql-mcp-init:
+    extends: {file: docker/dev-infra/mysql-mcp.yml, service: mysql-mcp-init}
+    networks: !override [bk]
+    environment:
+      MYSQL_HOST: mysql
+    depends_on:
+      mysql: {condition: service_healthy}
+
+  volume-init:
+    extends: {file: docker/dev-infra/rag-workbench.yml, service: volume-init}
+    restart: "no"
+
+  rag-workbench:
+    extends: {file: docker/dev-infra/rag-workbench.yml, service: rag-workbench}
+    healthcheck:
+      test: [CMD-SHELL, 'test -s sql/migrations/20261012_rag_control.sql && test -r build-rag.sh && test -w /home/ubuntu/.m2 && test -w common/target && test -w rag-service/target']
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  auth-forward:
+    extends: {file: scripts/verification/host-dubbo/compose.yaml, service: auth-forward}
+    profiles: [host-dubbo]
+    depends_on:
+      auth-service: {condition: service_healthy}
+
+  rag-forward:
+    extends: {file: scripts/verification/host-dubbo/compose.yaml, service: rag-forward}
+    profiles: [host-dubbo]
+    depends_on:
+      rag-service: {condition: service_healthy}
+
+networks:
+  bk: {external: true, name: bk-rag-dev-r01_bk}
+
+volumes:
+  mysql-data: {external: true, name: bk-rag-dev-r01_mysql-data}
+  nacos-data: {external: true, name: bk-rag-dev-r01_nacos-data}
+  elasticsearch-data: {external: true, name: bk-rag-dev-r01_elasticsearch-data}
+  milvus-etcd-data: {external: true, name: bk-rag-dev-r01_milvus-etcd-data}
+  milvus-minio-data: {external: true, name: bk-rag-dev-r01_milvus-minio-data}
+  milvus-data: {external: true, name: bk-rag-dev-r01_milvus-data}
+  redis-data: {external: true, name: bk-rag-auth-r01_redis-data}
+  minio-data: {external: true, name: bk-rag-infra-r01_minio-data}
+  rocketmq-broker-data: {external: true, name: bk-rag-infra-r01_rocketmq-broker-data}
+  maven-cache: {external: true, name: bk-rag-workbench-r01_maven-cache}
+  common-target: {external: true, name: bk-rag-workbench-r01_common-target}
+  rag-target: {external: true, name: bk-rag-workbench-r01_rag-target}

@@ -3379,7 +3379,17 @@ Auth、Gateway Docker readiness 均为健康；运行容器实际装载的 Auth/
 - **对照与恢复条件**：同一 r01 RAG 镜像和网络命名空间中，生产 HC4 对 `listing.knowledge` 的 HEAD/mapping 返回 200；生产 `search` 对随机合成标识返回 0 条，无写入、无模型出站。要关闭此项，原专用私网路线需精确绑定和 `/32` 并在 Windows 使用 `scripts/verification/host-es.ps1 -WindowsLive` 验证；不得借共享 WSL 或放宽回环策略。关联 LR-34。
 - **2026-12-22 仅本机来源的 WLAN 方案**：用户允许使用当前无线网卡的精确 IPv4，但不授权其他设备访问。已增加防火墙门禁和带条件的双地址发布入口（见 LR-551）。本机非管理员检查返回 `MISSING_NONSELF_RULE`，真实发布入口在变更前拒绝，Docker 及 Windows 均仍只监听回环；33 个索引 UUID 未变。未实测 WLAN 入口的本机 HTTP/HC4 正例及其他设备拒绝，**保持 OPEN**。
 
-## KI-421 [OPEN·RAG Docker 开发工作台] 契约回放缺少只读迁移 SQL 输入
+## KI-421 [已修·本提交] 契约回放缺少只读迁移 SQL 输入
 
 - **复现**：2026-12-22，在默认 `rag-workbench` 内离线运行 `RagBusinessContractTest,RagLocalReplayTest,RagMemoryReplayTest,RagOfflineScoreTest,RrfFusionTest` 并打包。前三个测试类初始化报 `NoSuchFileException: ../sql/migrations/20261012_rag_control.sql`。`RagReplayFixture` 从仓库原迁移取表定义，在测试自己的 H2 中建表；工作台只挂载源码和 Nacos 模板，没有挂载这份文件。不是 ES 网络故障，也不需要启动真实 MySQL 才能跑这些测试。
-- **对照与修复条件**：同一开发网络、构建卷和源码，在一次性工作台容器中仅将 `sql/migrations/20261012_rag_control.sql` 按原路径只读挂到 `/workspace/sql/migrations/20261012_rag_control.sql`，相同命令 68/68 通过、打包成功，生产 ES 客户端在 `listing.knowledge` 完成 mapping 和合成零命中查询。未运行迁移、未写 ES、未调用模型。仅验证了临时补挂；默认编排补上这一个只读文件并通过相同回归后再关闭，不要复制 DDL 或挂载整个仓库。见[工作台编排](../docker/dev-infra/rag-workbench.yml)、[回放夹具](../rag-service/src/test/java/com/bkanent/rag/evaluation/RagReplayFixture.java)。
+- **修复与复验**　2026-12-22 将原先一次性对照验证的单文件只读挂载纳入[默认工作台](../docker/dev-infra/rag-workbench.yml)，源缺失拒绝创建。统一项目内无参数运行 `sh build-rag.sh` 实测以上五类共 68 项，失败、错误、跳过各 0，打包成功。生产 HC4 的 `listing.knowledge` mapping 与只读合成零命中检索通过。未对开发库执行迁移、未写 ES 或调用模型。见[回放夹具](../rag-service/src/test/java/com/bkanent/rag/evaluation/RagReplayFixture.java)、LR-552。
+
+## KI-422 [已修·本提交] 从 pwsh 7 发起 Redis 身份复核误报凭据目录权限异常
+
+- **复现**　2026-12-22 目录已关闭继承且仅含本机用户、SYSTEM 和管理员，Windows PowerShell 仍因继承 pwsh 的模块路径无法加载安全模块，`Get-Acl` 未执行。
+- **修复**　`scripts/verification/host-redis/r01_acl.py` 只对子进程移除继承的 `PSModulePath`，沿用原 DACL、ACL 冷加载和授权矩阵检查，并核对统一项目及 Redis 原卷。只读复验通过。
+
+## KI-423 [部分修复·r01 停机] 单节点 Milvus 等待通道迁移后退出码为 1
+
+- **复现**　2026-12-22 整组停机，两个应用的关闭钩子超过默认等待。RocketMQ 的启动 shell 未将信号传给 Java。Milvus 2.4.17 单机模式中，QueryNode 等待 66 个通道迁移，无其他节点接收。首轮上述五个容器均超时退出 137。
+- **处理与边界**　应用延长退出宽限，RocketMQ 在 `pre_stop` 使用镜像自带的 `mqshutdown`。复测四个 JVM 收到 TERM 后退出 143。Milvus 仅限制 QueryNode 的等待，不释放集合或修改持久数据。[节点迁移等待](https://github.com/milvus-io/milvus/blob/v2.4.17/internal/querynodev2/server.go#L375-L430)与[组件停止](https://github.com/milvus-io/milvus/blob/v2.4.17/cmd/components/query_node.go#L63-L67)共用时限，[超时处理](https://github.com/milvus-io/milvus/blob/v2.4.17/cmd/components/util.go#L14-L21)会以 1 退出。保留此限制，不将其标为正常退出。恢复后按集合 ID、索引 UUID 和迁移账本复核。关联 LR-552。

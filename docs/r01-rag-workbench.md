@@ -4,17 +4,18 @@ r01 上日常 RAG 开发和 ES 联调使用 `rag-workbench`。它与已运行的
 
 ## 进入工作台
 
-仓库根目录执行，PowerShell、Git Bash 都可用。前置条件是 r01 基础栈及其 `bk-rag-dev-r01_bk` 网络已存在；不要随手创建另一张同名网络来代替。
+仓库根目录执行，PowerShell、Git Bash 都可用。前置条件是[统一项目](r01-dev-infrastructure.md)的本机文件、原网络与原卷均在。工作台由 `bk-rag-dev-r01` 直接管理，不再单独启动旧工作台项目。
 
 ```sh
-docker compose --env-file docker/dev-infra/rag-workbench.env -p bk-rag-workbench-r01 -f docker/dev-infra/rag-workbench.yml up -d rag-workbench
-docker exec -it bk-rag-workbench-r01-rag-workbench-1 sh
+docker compose up -d --wait
+docker compose ps -a
+docker compose exec rag-workbench sh
 ```
 
 现在位于容器的 `/workspace`：
 
 ```sh
-# 首次或修改 common 后：先安装父 POM 和 common，再测试并打包 rag-service。
+# 使用已有缓存离线安装父 POM、common，再跑五类契约测试并打包 rag-service。
 sh build-rag.sh
 # 用刚构建的 JAR 运行生产 HC4/schema/关键词检索检查（无需模型 Key）。
 sh scripts/verification/rag-workbench-es.sh
@@ -22,14 +23,21 @@ sh scripts/verification/rag-workbench-es.sh
 mvn -f rag-service/pom.xml -Dtest=RrfFusionTest test
 ```
 
-开发 AI 可从宿主**直接执行容器命令**，不必进入交互式 shell：
+也可以从宿主直接复测。第二条在宿主调度工作台内的一次性进程，需要 Python 3。
 
 ```sh
-docker exec bk-rag-workbench-r01-rag-workbench-1 sh build-rag.sh
-docker exec bk-rag-workbench-r01-rag-workbench-1 sh scripts/verification/rag-workbench-es.sh
+docker compose exec -T rag-workbench sh build-rag.sh
+python -I -B scripts/verification/r01-workbench.py
+docker compose exec -T rag-workbench sh scripts/verification/rag-workbench-es.sh
 ```
 
-工作台使用仓库固定的 Maven 3.9.9 / JDK 17 镜像；`common/src`、`rag-service/src` 双向映射，容器中修改即修改当前工作树，注意不要覆盖并行会话的代码。POM、Maven settings、RAG Nacos 模板和 ES 验证入口只读。两个模块的 `target/` 和 Maven 缓存位于本工作台独有的 Docker 卷，不覆盖宿主 `target/` 或现有服务。首次构建需要从配置的 Maven 仓库取得依赖；此工作台只挂了两个模块，不用于跑全仓 reactor。
+工作台使用固定的 Maven 3.9.9 / JDK 17 镜像。`common/src`、`rag-service/src` 双向映射，容器中修改即修改当前工作树。POM、Maven settings、RAG Nacos 模板和验证入口只读。两个模块的 `target/` 和 Maven 缓存使用原 Docker 卷，不覆盖宿主产物。依赖变化时可显式传 Maven 参数，例如 `sh build-rag.sh -Dtest=RrfFusionTest package`，这只复测融合单测。不要用工作台跑全仓 reactor。
+
+仓库原件 `sql/migrations/20261012_rag_control.sql` 只读挂在 `/workspace/sql/migrations/20261012_rag_control.sql`。缺失会阻止创建工作台。回放夹具用该文件在测试进程的 H2 建表，不对开发 MySQL 执行迁移。
+
+### 默认契约测试
+
+2026-12-22 在统一项目执行无参数 `sh build-rag.sh`，选择器为 `-Dtest=RagBusinessContractTest,RagLocalReplayTest,RagMemoryReplayTest,RagOfflineScoreTest,RrfFusionTest`，目标为 `package`。Surefire 依次为 18、23、11、13、3 项，合计 **68 项，失败 0，错误 0，跳过 0**，Spring Boot 打包成功。复测以当次控制台汇总和对应的 `rag-service/target/surefire-reports` 为准。单独跑 `RrfFusionTest` 仅 3 项。未执行 T05-DEV 真双路或两轮回放。
 
 ## 容器中的地址
 
@@ -45,6 +53,8 @@ docker exec bk-rag-workbench-r01-rag-workbench-1 sh scripts/verification/rag-wor
 
 ## ES 检查到底验证什么
 
+`r01-workbench.py` 先检查工作台和 MySQL 的服务别名、项目、网络、工作目录与卷。在工作台用 HTTP 回读 Nacos 模板，按模板比对 33 个 ES 索引与 33 个 Milvus 集合，并检查 etcd、两个 MinIO、Auth/RAG 就绪与 MCP 匿名拒绝。仅 JDBC 进程从标准输入取得 `rag_runtime` 口令，要求 TLS、两张控制表可读、授权集合准确，且拒绝读取迁移账本。管理员核对账本另在 MySQL 内执行。
+
 验证脚本只访问固定的 `elasticsearch:9200` 和受管模板中的 `listing.knowledge`，使用实际 RAG ES HC4 客户端、映射校验和 `ElasticsearchProjectionStore.search`。产品头、索引和 mapping 应匹配；以合成标识做关键词查询，不读取或展示实际业务正文。记录 `artifact=workspace-target` 表示运行的是容器当前源码构建的制品；零命中是查询成功，不是召回质量、混合检索或 T05 验收。此路径不启动第二个 RAG provider，不触发 embedding/rerank、建索引或回填。
 
 这是**开发容器内**的联通，不是 KI-420 的 Windows 原生连接修复。ES 保持原宿主发布 `127.0.0.1:9200`，无需对局域网开放。Docker 私网中的 ES 本身未启用用户鉴权；只让可信开发容器加入，不能把这个只读检查误当成对整个 ES 的写权限隔离。
@@ -52,7 +62,8 @@ docker exec bk-rag-workbench-r01-rag-workbench-1 sh scripts/verification/rag-wor
 ## 停止
 
 ```sh
-docker compose --env-file docker/dev-infra/rag-workbench.env -p bk-rag-workbench-r01 -f docker/dev-infra/rag-workbench.yml stop
+docker compose stop rag-workbench
+docker compose up -d --wait rag-workbench
 ```
 
-需要释放 workbench 容器时，用同一命令的 `down`，不要加 `-v`；保留开发缓存与制品。要撤掉 r01 核心网络，先停并移除使用该外部网络的工作台；日常开发不用停止 ES、MySQL 或其他服务。
+以上只操作工作台。整组停止用 `docker compose stop`。保留网络、缓存与制品，不执行项目级清理。

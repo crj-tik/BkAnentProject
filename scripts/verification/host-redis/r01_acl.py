@@ -13,7 +13,7 @@ import tempfile
 from contextlib import ExitStack
 
 ROOT = Path(__file__).resolve().parents[3]
-BOX = 'bk-rag-auth-r01-redis-1'
+BOX = 'bk-rag-dev-r01-redis-1'
 VAULT = ROOT / '.secrets/host-jvm-redis'
 OUTPUT = VAULT / 'updates.env'
 ACL = ROOT / '.secrets/dev-infra-r01-redis/acl/users.acl'
@@ -74,7 +74,13 @@ def binding():
     state = json.loads(docker('inspect', BOX))[0]
     cmd = state['Config']['Cmd']
     mount = next(m for m in state['Mounts'] if m['Destination'] == '/run/r01-acl')
-    require(state['Config']['Labels'].get('com.docker.compose.project') == 'bk-rag-auth-r01'
+    labels = state['Config']['Labels']
+    require(labels.get('com.docker.compose.project') == 'bk-rag-dev-r01'
+            and labels.get('com.docker.compose.service') == 'redis'
+            and Path(labels['com.docker.compose.project.working_dir']).resolve() == ROOT
+            and set(state['NetworkSettings']['Networks']) == {'bk-rag-dev-r01_bk'}
+            and any(m['Destination'] == '/data' and m.get('Name') == 'bk-rag-auth-r01_redis-data'
+                    for m in state['Mounts'])
             and state['NetworkSettings']['Ports']['6380/tcp'] == [{'HostIp': '127.0.0.1', 'HostPort': '6380'}]
             and cmd[cmd.index('--aclfile') + 1] == '/run/r01-acl/users.acl'
             and cmd[cmd.index('--port') + 1] == '0' and mount['Type'] == 'bind'
@@ -161,8 +167,10 @@ foreach ($item in @($p, (Join-Path $p 'updates.env'))) {
   if (!$writer) {throw 'missing owner write access'}
 }
 '''
+    # Windows PowerShell 5.1 必须加载自身的安全模块，避免继承 pwsh 7 的模块搜索路径。
+    env = {k: v for k, v in os.environ.items() if k.upper() != 'PSMODULEPATH'}
     p = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', script],
-                       env={**os.environ, 'R01_VAULT': str(VAULT), 'R01_APPLY': str(int(apply))}, capture_output=True)
+                       env={**env, 'R01_VAULT': str(VAULT), 'R01_APPLY': str(int(apply))}, capture_output=True)
     require(p.returncode == 0, 'credential vault missing or DACL not restricted to owner/SYSTEM/Administrators')
 
 

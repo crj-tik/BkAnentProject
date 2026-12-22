@@ -1,6 +1,4 @@
-# 在仓库根目录执行，显式 -p 不受根 .env 的 COMPOSE_PROJECT_NAME 影响：
-# docker compose --env-file docker/dev-infra/rag-workbench.env -p bk-rag-workbench-r01 -f docker/dev-infra/rag-workbench.yml up -d rag-workbench
-# docker exec bk-rag-workbench-r01-rag-workbench-1 sh build-rag.sh
+# r01 由根编排继承此定义。不要单独启动另一个工作台占用同一组构建卷。
 name: bk-rag-workbench-r01
 
 # 与根 Dockerfile 的构建镜像一致，不使用宿主 Maven 安装、settings 或缓存。
@@ -53,8 +51,11 @@ services:
       - {type: bind, source: ../../.mvn-settings.xml, target: /workspace/.mvn-settings.xml, read_only: true, bind: {create_host_path: false}}
       - {type: bind, source: ./rag-workbench-build.sh, target: /workspace/build-rag.sh, read_only: true, bind: {create_host_path: false}}
       - {type: bind, source: ../../nacos/rag-service.yaml, target: /workspace/nacos/rag-service.yaml, read_only: true, bind: {create_host_path: false}}
+      # KI-421：H2 回放从这份原迁移取表定义；不给工作台挂整个迁移目录，也不在 MySQL 执行。
+      - {type: bind, source: ../../sql/migrations/20261012_rag_control.sql, target: /workspace/sql/migrations/20261012_rag_control.sql, read_only: true, bind: {create_host_path: false}}
       - {type: bind, source: ../../scripts/verification/host-es/HostEsProbe.java, target: /workspace/scripts/verification/host-es/HostEsProbe.java, read_only: true, bind: {create_host_path: false}}
       - {type: bind, source: ../../scripts/verification/rag-workbench-es.sh, target: /workspace/scripts/verification/rag-workbench-es.sh, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: ../../scripts/verification/R01ControlProbe.java, target: /workspace/scripts/verification/R01ControlProbe.java, read_only: true, bind: {create_host_path: false}}
     networks: [bk]
 
 networks:

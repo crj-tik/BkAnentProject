@@ -47,11 +47,23 @@ class RagWorkbenchComposeTest(unittest.TestCase):
             'pom.xml', '.mvn-settings.xml', 'common/pom.xml', 'common/src', 'rag-service/pom.xml', 'rag-service/src',
             'docker/dev-infra/rag-workbench-build.sh', 'nacos/rag-service.yaml',
             'scripts/verification/rag-workbench-es.sh', 'scripts/verification/host-es/HostEsProbe.java',
+            'scripts/verification/R01ControlProbe.java', 'sql/migrations/20261012_rag_control.sql',
         }
         bound = {Path(v['source']).resolve().relative_to(ROOT).as_posix(): v for v in self.dev['volumes']
                  if v['type'] == 'bind'}
         self.assertEqual(approved, set(bound))
+        sql = 'sql/migrations/20261012_rag_control.sql'
+        self.assertEqual('/workspace/' + sql, bound[sql]['target'])
+        self.assertTrue(bound[sql]['read_only'])
+        self.assertFalse(bound[sql]['bind']['create_host_path'])
+        self.assertTrue((ROOT / sql).is_file())
+        self.assertEqual(len(self.dev['volumes']), len(approved) + 3)
         self.assertEqual({'common/src', 'rag-service/src'}, {k for k, v in bound.items() if not v.get('read_only')})
+
+    def test_default_contract_suite_and_package(self):
+        script = (ROOT / 'docker/dev-infra/rag-workbench-build.sh').read_text(encoding='utf-8')
+        self.assertIn('-Dtest=RagBusinessContractTest,RagLocalReplayTest,RagMemoryReplayTest,'
+                      'RagOfflineScoreTest,RrfFusionTest package', script)
 
     def test_tools_and_build_outputs_are_separate_from_the_host(self):
         pinned = next(l.partition('=')[2] for l in (ROOT/'Dockerfile').read_text(encoding='utf-8').splitlines()

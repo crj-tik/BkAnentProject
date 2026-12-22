@@ -54,7 +54,8 @@ class FakeOpener:
 
 
 class PublishNacosTest(unittest.TestCase):
-    def run_publish(self, auth_enabled, opener, include_credentials=False, data_id="memory-service.yaml"):
+    def run_publish(self, auth_enabled, opener, include_credentials=False, data_id="memory-service.yaml",
+                    check_only=False):
         with tempfile.TemporaryDirectory() as temp_dir:
             service_name = data_id.removesuffix(".yaml")
             content = f"spring:\n  application:\n    name: {service_name}\n"
@@ -72,8 +73,18 @@ class PublishNacosTest(unittest.TestCase):
             with patch.dict(os.environ, environment, clear=True), \
                     patch.object(publish_nacos.urllib.request, "build_opener", return_value=opener), \
                     contextlib.redirect_stdout(output):
-                publish_nacos.main()
+                publish_nacos.main(check_only=check_only)
             return output.getvalue()
+
+    def test_check_existing_never_publishes_even_on_drift(self):
+        for body in ("spring:\n  application:\n    name: memory-service\n", "unreviewed"):
+            opener = FakeOpener(body)
+            if body == "unreviewed":
+                with self.assertRaises(ValueError):
+                    self.run_publish("false", opener, check_only=True)
+            else:
+                self.assertIn("Verified existing", self.run_publish("false", opener, check_only=True))
+            self.assertEqual(["GET"], [call[1] for call in opener.calls])
 
     def test_auth_disabled_publishes_only_allowlisted_config_without_login(self):
         content = "spring:\n  application:\n    name: memory-service\n"

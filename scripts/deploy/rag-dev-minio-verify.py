@@ -1,4 +1,5 @@
 """仅校验本机 r01 独立业务 MinIO；通过标准库对回环 S3 请求签名。"""
+import argparse
 import hashlib
 import hmac
 import http.client
@@ -14,7 +15,7 @@ from xml.etree import ElementTree
 
 ROOT = Path(__file__).resolve().parents[2]
 COMPOSE = ['docker', 'compose', '--project-directory', '.', '--env-file', '.env', '-p',
-           'bk-rag-infra-r01', '-f', 'docker/dev-infra/minio.yml']
+           'bk-rag-dev-r01', '-f', 'docker-compose.r01.yml']
 PIN = 'minio/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e'
 
 
@@ -65,7 +66,7 @@ def denied(reply, why):
     require(status == 403 and ElementTree.fromstring(body).findtext('Code') == 'AccessDenied', why)
 
 
-def verify():
+def verify(read_only=False):
     # 不回显 compose config；使用实际插值及根 .env 的优先顺序，不另写解析器或传递含密 argv。
     cfg = json.loads(capture(COMPOSE + ['config', '--format', 'json', 'minio', 'minio-init']))
     server = cfg['services']['minio']
@@ -78,6 +79,10 @@ def verify():
     cid = capture(COMPOSE + ['ps', '-q', 'minio']).decode().strip()
     require(len(cid) in (12, 64), 'expected exactly one running MinIO service')
     live, = json.loads(capture(['docker', 'inspect', cid]))
+    labels = live['Config']['Labels']
+    require(labels['com.docker.compose.project'] == 'bk-rag-dev-r01'
+            and labels['com.docker.compose.service'] == 'minio'
+            and Path(labels['com.docker.compose.project.working_dir']).resolve() == ROOT, 'unexpected MinIO owner')
     require(live['Config']['Image'] == server['image'] == PIN and live['State']['Health']['Status'] == 'healthy',
             'unexpected server image or health')
     require(live['HostConfig']['PortBindings'] == {
@@ -88,6 +93,9 @@ def verify():
     require('bk-rag-dev-r01_bk' in live['NetworkSettings']['Networks'], 'unexpected network')
     require(request('GET', '/minio/health/ready')[0] == request('GET', '/', port=19001)[0] == 200, 'loopback API/console')
     require(request('HEAD', f'/{bucket}', app)[0] == 200, 'application bucket HEAD')
+    if read_only:
+        print('PASS: original business volume, loopback API/console and scoped application bucket HEAD.')
+        return
     status, versioning, _ = request('GET', f'/{bucket}', root, query='versioning=')
     require(status == 200 and ElementTree.fromstring(versioning).find('{*}Status') is None,
             'cannot safely clean up a versioned bucket; no probe written')
@@ -123,8 +131,10 @@ def verify():
 
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--read-only', action='store_true', help='只核对归属、健康和应用身份的桶访问')
     try:
-        verify()
+        verify(parser.parse_args().read_only)
     except RuntimeError as exc:
         sys.exit(f'MinIO acceptance failed: {exc}')
     except Exception as exc:

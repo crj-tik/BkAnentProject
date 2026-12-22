@@ -1,4 +1,4 @@
-name: bk-host-dubbo-r01
+# 由根编排的 host-dubbo 档继承。只有 bridge.py 核实提供者后才传入目标 ID。
 x-forward: &forward
   image: busybox@sha256:fd7dc98638c8e305f4dc34e979f1c0fdfdcaeb0fbf8fcff77ae834b6da3d7e6e
   pull_policy: never
@@ -12,17 +12,25 @@ x-forward: &forward
   networks: [bk]
   volumes: ['./forward.sh:/forward.sh:ro']
   entrypoint: [/bin/sh, /forward.sh, listen]
+  healthcheck:
+    test: [CMD, /bin/sh, /forward.sh, check]
+    interval: 10s
+    timeout: 4s
+    retries: 3
+    start_period: 5s
 services:
   auth-forward:
     <<: *forward
     environment:
-      TARGET_ID: ${AUTH_TARGET_ID:?Run bridge.py up}
+      TARGET_ID: ${AUTH_TARGET_ID:-}
+      TARGET_SERVICE: auth-service
       RPC_PORT: '20881'
     ports: ['127.0.0.1:21881:20881']
   rag-forward:
     <<: *forward
     environment:
-      TARGET_ID: ${RAG_TARGET_ID:?Run bridge.py up}
+      TARGET_ID: ${RAG_TARGET_ID:-}
+      TARGET_SERVICE: rag-service
       RPC_PORT: '20898'
     ports: ['127.0.0.1:21898:20898']
 networks:

@@ -10,8 +10,9 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[2]
-COMPOSE = ["docker", "compose", "--project-directory", ".", "--env-file", ".env", "-p", "bk-rag-infra-r01",
-           "-f", "docker/dev-infra/mysql-mcp.yml"]
+PROJECT = "bk-rag-dev-r01"
+COMPOSE = ["docker", "compose", "--project-directory", ".", "--env-file", ".env", "-p", PROJECT,
+           "-f", "docker-compose.r01.yml"]
 
 
 def require(condition, message):
@@ -85,7 +86,7 @@ def main():
     parser.add_argument("--verify-only", action="store_true")
     args = parser.parse_args()
     require(Path.cwd().resolve() == ROOT, "Run from the repository root")
-    # 凭据与构建配置只取根 .env；其他 infra 服务既不是依赖，也不能作为孤儿清理。
+    # 凭据与构建配置只取根 .env，验证入口不能清理同项目的其它服务。
     env = {k: v for k, v in os.environ.items() if not k.startswith("MYSQL_MCP_")
            and k not in {"APP_VERSION", "MYSQL_ROOT_PASSWORD"}}
     env.update(COMPOSE_IGNORE_ORPHANS="true", COMPOSE_REMOVE_ORPHANS="false")
@@ -101,17 +102,43 @@ def main():
     settings = service["environment"]
     require(len(settings["MYSQL_MCP_TOKEN"].encode()) >= 32, "MCP token must be at least 32 bytes")
     # 先核对现有 MySQL 的 Compose 归属和网络，再允许 init 使用 root 凭据。
-    target = subprocess.check_output(["docker", "inspect", "--type", "container", "--format",
-                                      '{{index .Config.Labels "com.docker.compose.project"}} '
-                                      '{{index .Config.Labels "com.docker.compose.service"}} '
-                                      '{{.State.Status}} {{range $n, $_ := .NetworkSettings.Networks}}{{$n}} {{end}}',
-                                      settings["MYSQL_HOST"]], text=True).split()
-    require(target[:3] == ["bk-rag-dev-r01", "mysql", "running"] and model["networks"]["dev"]["name"] in target[3:],
-            "Expected running r01 MySQL on the external development network")
+    network = PROJECT + "_bk"
+    require(settings["MYSQL_HOST"] == "mysql" and model["networks"]["bk"]["name"] == network,
+            "Unexpected MCP database route")
+
+    def running(name):
+        cid = compose("ps", "-q", name, capture=True).stdout.decode().strip()
+        require(re.fullmatch("[a-f0-9]{12,64}", cid), "Expected a unique running " + name)
+        live, = json.loads(subprocess.check_output(["docker", "inspect", "--type", "container", cid]))
+        labels = live["Config"]["Labels"]
+        require(labels["com.docker.compose.project"] == PROJECT and labels["com.docker.compose.service"] == name
+                and Path(labels["com.docker.compose.project.working_dir"]).resolve() == ROOT
+                and live["State"]["Health"]["Status"] == "healthy"
+                and set(live["NetworkSettings"]["Networks"]) == {network}, "Unexpected r01 identity: " + name)
+        return live
+
+    target = running("mysql")
+    require(any(m["Destination"] == "/var/lib/mysql" and m.get("Name") == PROJECT + "_mysql-data"
+                for m in target["Mounts"]), "Expected original r01 MySQL volume")
+    # MYSQL_HOST 改用服务别名，必须排除旧容器仍在同网宣告 mysql 的情况。
+    net, = json.loads(subprocess.check_output(["docker", "network", "inspect", network]))
+    require(net["Labels"]["com.docker.compose.project"] == PROJECT
+            and net["Labels"]["com.docker.compose.network"] == "bk", "Unexpected r01 network owner")
+    addresses = subprocess.check_output([
+        "docker", "inspect", "--type", "container", "--format",
+        '[{{json .Id}},{{json (index .NetworkSettings.Networks "bk-rag-dev-r01_bk").Aliases}}]',
+        *net["Containers"],
+    ]).splitlines()
+    require([cid for cid, aliases in map(json.loads, addresses) if "mysql" in (aliases or [])] == [target["Id"]],
+            "Missing or ambiguous r01 MySQL alias")
     if not args.verify_only:
         compose("build", "mysql-mcp")
         compose("run", "--rm", "--no-deps", "-T", "mysql-mcp-init")
         compose("up", "-d", "--no-deps", "--no-build", "--wait", "--wait-timeout", "90", "mysql-mcp")
+    mcp = running("mysql-mcp")
+    require(mcp["NetworkSettings"]["Ports"]["8000/tcp"] == [{"HostIp": "127.0.0.1", "HostPort": "18081"}]
+            and "MYSQL_HOST=mysql" in mcp["Config"]["Env"] and "MYSQL_USER=mcp_ro" in mcp["Config"]["Env"],
+            "Unexpected MCP listener or database identity")
     verify(settings)
 
 

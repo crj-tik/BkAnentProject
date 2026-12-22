@@ -14,7 +14,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 PROJECT = 'bk-rag-dev-r01'
 PIPE = 'npipe:////./pipe/dockerDesktopLinuxEngine'
-BASE = 'docker-compose.rag-dev.yml'
+BASE = 'docker-compose.r01.yml'
 OVERLAY = 'docker/dev-infra/r01-es-localhost.yml'
 NAME = PROJECT + '-elasticsearch-1'
 VOLUME = PROJECT + '_elasticsearch-data'

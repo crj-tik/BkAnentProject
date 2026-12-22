@@ -121,9 +121,25 @@ mvn -pl auth-service "-Dspring-boot.run.profiles=distributed" spring-boot:run
 
 ### Docker 开发部署
 
-#### RAG 轻量开发
+#### 已开通的 r01 开发环境
 
-**日常 RAG 开发使用 [r01 Docker 开发工作台](docs/r01-rag-workbench.md)**：源码随工作区同步，Java、Maven、单测和 ES 只读检索都在接入 `bk-rag-dev-r01_bk` 的容器执行，不依赖 IDEA 或 Windows 原生 JVM。下面的首次引导针对尚未建立的轻量基础栈；已有 r01 不必重建。
+本工作树根目录的本地 `.env` 选择 `COMPOSE_PROJECT_NAME=bk-rag-dev-r01` 和 `COMPOSE_FILE=docker-compose.r01.yml`。[统一入口](docker-compose.r01.yml) 管理 14 个常驻服务和 3 个启动任务，直接接回原网络和 12 个原卷。仅发布到 Windows 回环地址，容器通过服务名访问。
+
+```sh
+docker compose up -d --wait
+docker compose ps -a
+docker compose logs --tail 80 rag-service auth-service config-init
+docker compose exec -T rag-workbench sh build-rag.sh
+python -I -B scripts/verification/r01-workbench.py
+docker compose exec -T rag-workbench sh scripts/verification/rag-workbench-es.sh
+docker compose stop
+```
+
+日常开发见[工作台与契约测试](docs/r01-rag-workbench.md)。原卷归属、可选宿主 Dubbo 转发、核验及回退见[基础设施说明](docs/r01-dev-infrastructure.md)。工作台打包不替换已部署的 RAG。环境和离线契约通过后，T05-DEV 仍需另行授权、真双路和两轮回放。
+
+#### 新工作树的轻量 RAG 首次引导
+
+以下命令仅适用于另行隔离的新项目。不要在已选择 r01 的工作树执行首次引导或覆盖其 `.env`。
 
 在独立工作树中单独使用 [docker-compose.rag-dev.yml](docker-compose.rag-dev.yml)，要求 Compose 支持 `!reset` 和 `!override`。默认项目名为 `bk-rag-dev`。新卷重建后以根 `.env` 的 `COMPOSE_PROJECT_NAME` 为准，不要用旧项目名操作新卷。账号、配置项、服务间签名和 33 个空间的对应关系见[开发凭据与空间清单](docs/rag-dev-credential-map.md)。Docker 网络需空出 `172.24.0.0/24`，该地址段在 RAG 的 Elasticsearch 访问白名单内。所有宿主端口只绑定回环地址，退出 Docker 后不会自动启动。
 
@@ -156,10 +172,6 @@ docker compose -f docker-compose.rag-dev.yml --profile rag stop
   ```
 
 - [就绪检查](http://127.0.0.1:9018/actuator/health/readiness) 只验证基础状态，不证明密钥有效或两个模型都有额度。此栈不含 Auth、Memory 等业务服务，不自动建索引或执行模型探测，完整联验见 [RAG 部署与迁移](docs/linux-deployment-init.md)。
-
-#### r01 开发基础组件
-
-已有 r01 轻量 RAG 时，不要再启动整个 `full` 来补中间件。业务 MinIO、RocketMQ、只读 MySQL MCP 可加入原私网；现有 MySQL、Nacos、ES、Milvus、Auth/Redis 保持原卷和账号。入口、密码键、权限和本机启停方式见 [r01 开发基础组件](docs/r01-dev-infrastructure.md)。建空间时的 `132` 是一次性本地出站预算，**不是硅基流动账户余额**；普通 RAG 不读取历史建空间账本。
 
 #### 通用开发环境
 

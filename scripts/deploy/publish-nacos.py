@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Publish selected development templates; shared transport for the guarded r01 synchronizer."""
+import argparse
 import hashlib
 import http.client
 import json
@@ -124,7 +125,7 @@ class Nacos:
             time.sleep(1)
 
 
-def main():
+def main(check_only=False):
     ids = selected_ids(os.environ.get("NACOS_NAMESPACE", ""), os.environ.get("NACOS_CONFIG_GROUP", GROUP),
                        os.environ.get("NACOS_CONFIG_DATA_IDS", ""))
     auth = os.environ.get("NACOS_AUTH_ENABLE", "")
@@ -136,13 +137,22 @@ def main():
     if auth == "true":
         api.config_token = api.login(os.environ.get("NACOS_ADMIN_USERNAME", ""), os.environ.get("NACOS_ADMIN_PASSWORD", ""))
     for name, content in contents.items():
+        if check_only:
+            # 已开通的开发卷只比对前像。缺失或漂移交给受控同步处理，重启不得覆盖。
+            actual = api.read(name)
+            if actual is None or normalize(actual) != normalize(content):
+                raise ValueError("Missing or different Nacos template")
+            print("Verified existing template", NAMESPACE, GROUP, name)
+            continue
         api.publish(name, content)
         print("Verified publication", NAMESPACE, GROUP, name, "sha256=" + hashlib.sha256(content).hexdigest())
 
 
 if __name__ == "__main__":
     try:
-        main()
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--check-only", action="store_true")
+        main(parser.parse_args().check_only)
     except (ValueError, OSError, http.client.HTTPException) as exc:
         print("Nacos publication failed:", type(exc).__name__, "(response/credentials withheld)")
         raise SystemExit(1)

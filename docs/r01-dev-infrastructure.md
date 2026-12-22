@@ -1,6 +1,69 @@
 # r01 本机开发基础设施
 
-这里按**实际客户端应使用的身份**列配置。`bk-rag-dev-r01` 保存数据和 RAG，`bk-rag-auth-r01` 提供本地 Auth/Redis，`bk-rag-infra-r01` 补足对象存储、消息和只读工具。三者使用同一私网 `bk-rag-dev-r01_bk`，不复用其他工作树的卷。没有启动 Gateway、Agent 等整套业务 JVM，也不以中间件验收代替业务联测。
+本工作树使用[统一 Compose](../docker-compose.r01.yml)。唯一项目为 `bk-rag-dev-r01`，沿用原网 `bk-rag-dev-r01_bk`。14 个常驻服务各用一个容器，均有健康检查并按 `unless-stopped` 重启。宿主端口只绑定 `127.0.0.1`，不发布到 Windows WLAN。未启动 Gateway、Agent 等整套业务 JVM。
+
+## 日常启停与只读复验
+
+在仓库根目录执行。使用支持 `extends`、`!override`、`!reset`、`pre_stop` 和 `--wait` 的 Docker Compose（本机实测 v5.5.1）。本地受限 `.env` 设置以下两项。终端若设置了同名变量，先清除覆盖。
+
+```dotenv
+COMPOSE_PROJECT_NAME=bk-rag-dev-r01
+COMPOSE_FILE=docker-compose.r01.yml
+```
+
+```sh
+docker compose config -q
+docker compose up -d --wait
+docker compose ps -a
+docker compose logs --tail 80 config-init auth-service rag-service
+docker compose logs -f --tail 50 mysql-mcp
+```
+
+`config-init` 只回读并比对已有的 Auth、RAG 模板，缺失或不一致时阻止应用启动。`volume-init` 和 `rocketmq-store-init` 分别处理构建卷与 Broker 卷根目录权限。三项成功后均应显示 `Exited (0)`。开户任务 `minio-init`、`mysql-mcp-init` 仅显式运行，不要对整组启用 `init`。不打印带密的 `docker compose config`，也不要导出完整 inspect 环境。
+
+```sh
+python -I -B scripts/deploy/r01-nacos-sync.py check
+python -I -B scripts/verification/r01-workbench.py
+python -I -B scripts/deploy/rag-dev-mcp.py --verify-only
+python -I -B scripts/deploy/rag-dev-minio-verify.py --read-only
+python -I -B scripts/verification/host-redis/r01_acl.py
+docker compose exec -T rocketmq-broker sh mqadmin clusterList -n rocketmq-namesrv:9876
+docker compose exec -T rag-workbench sh build-rag.sh
+docker compose exec -T rag-workbench sh scripts/verification/rag-workbench-es.sh
+```
+
+停机前结束工作台构建、宿主调试进程。若已启用转发，先执行 `python -I scripts/verification/host-dubbo/bridge.py down`。下列命令保留数据与缓存。Docker 引擎重启不会自动重跑一次性任务，依赖异常时从根目录再执行 `up` 并检查健康状态。
+
+```sh
+docker compose stop
+docker compose ps -a
+docker compose up -d --wait
+docker compose ls -a
+```
+
+**停机判读**　主动停机时 JVM 可显示 143。单机 Milvus 2.4.17 在已有通道无法转移时，QueryNode 等待 15 秒后可能退出 1（KI-423）。不要清卷、卸载集合或把它当成初始化任务成功。再次启动后须核对健康、集合和索引。三个一次性任务仍须全部退出 0。
+
+## 原卷接管和回退
+
+这份编排只用于已开通的 r01。原网络和 12 个卷都声明为外部资源。空机或名称不匹配时应停止，不要创建同名空卷。项目归属查容器标签，历史卷仍保留原来的 Compose 标签。
+
+| 服务 | 原卷全名 |
+|---|---|
+| MySQL、Nacos、ES | `bk-rag-dev-r01_mysql-data`、`bk-rag-dev-r01_nacos-data`、`bk-rag-dev-r01_elasticsearch-data` |
+| Milvus、etcd、专用 MinIO | `bk-rag-dev-r01_milvus-data`、`bk-rag-dev-r01_milvus-etcd-data`、`bk-rag-dev-r01_milvus-minio-data` |
+| Redis | `bk-rag-auth-r01_redis-data` |
+| 业务 MinIO、Broker | `bk-rag-infra-r01_minio-data`、`bk-rag-infra-r01_rocketmq-broker-data` |
+| 工作台 Maven 缓存、两个构建目录 | `bk-rag-workbench-r01_maven-cache`、`bk-rag-workbench-r01_common-target`、`bk-rag-workbench-r01_rag-target` |
+
+保留已核对的 `APP_VERSION` 和本地应用镜像、MCP 镜像、`auth-service/target/auth-service-1.0.0-SNAPSHOT.jar`、服务身份文件、原 TLS 文件与 ACL。Auth 沿用原本机 MySQL 管理身份，未新建或扩权；仅 Auth 与 Redis 使用 `RAG_LOCAL_REDIS_PASSWORD`，来源为原受限 `.secrets/rag-auth-r01/redis.env`。Auth 的 `R01_REDIS_TRUSTSTORE_PASSWORD` 沿用原 JKS 口令。勿将宿主 Redis 普通账号、授权读写账号互换。工作台不读取这些文件。
+
+1. 切换前以当前用户、SYSTEM 和管理员可读的本地目录备份 `.env`、旧编排、转发映射、TLS、ACL 和本机账号文件。核对容器 ID、项目与服务标签、工作目录、镜像、网络 ID、卷名、创建时间、挂载点和端口。记录 ES 集群及索引 UUID、Milvus 集合 ID、控制表行数和各库 `bk_schema_migration` 的版本、摘要与时间。账本由 MySQL 内的管理进程核对，工作台只验受限身份。
+2. 依次停旧转发、工作台、应用及附属服务；确认端口和网络别名已释放。切换根 `.env` 后统一启动。核对全部资源前后相同，再按先前核实的 ID 移除已退出的旧项目容器，不带卷参数。不可让同一卷同时挂到新旧写入者。不要执行 `down -v`、清卷、重新开户或重跑初始化清单。
+3. **失败回退**　先停转发和统一项目，检查 `docker compose ps -a` 以及网络无活动端点。按服务名用 `docker compose rm -f` 仅移除接管的已停附属容器，保留六个核心卷和原网。还原受限备份的 `.env` 和原编排，按原项目名与配置文件恢复核心、Auth/Redis、基础设施和工作台。已保留的旧容器可按原 ID 启动，已移除的用备份定义和原卷重建。转发映射按恢复后的提供者重新生成。复核同一组 ID、账本、授权和健康状态，若有差异先停写排查。配置备份不包含业务数据。
+
+2026-12-22 切换及停启复核覆盖 33 个受管 ES 索引、1 个营销索引、33 个 Milvus 集合、10 库 267 条迁移记录（其中 `bk_rag` 2 条），两张 RAG 控制表均为 0 行。原网络和卷未变。工作台测试明细见[契约记录](r01-rag-workbench.md#默认契约测试)。本轮未灌数、未调用模型，T05-DEV 未执行。
+
+本机 MCP 的旧容器镜像 ID 与同版本本地标签当前指向的 ID 不同。切换前在无网络、只读的临时容器比对五个 Python 文件的 SHA-256，均与旧容器相同。统一项目使用现有本地标签，复核匿名拒绝、认证查询与写语句拒绝。未重建镜像或重置账号。
 
 ## 地址和账号
 
@@ -10,7 +73,7 @@
 |---|---|---|
 | MySQL | `127.0.0.1:3306` / `mysql:3306` | 本机数据库管理 `MYSQL_USER=root`，`MYSQL_PASSWORD` 与 `MYSQL_ROOT_PASSWORD` 一致。**不是给新应用分发的共享凭据**。RAG 用 `RAG_MYSQL_USER/PASSWORD`（`rag_runtime`）；平台应用及来源只读视图分别用 `PLATFORM_OPERATIONS_DB_USER/PASSWORD`、`PLATFORM_OPERATIONS_SOURCE_DB_USER/PASSWORD`。使用现有受管库和表，不重跑空卷迁移。 |
 | Nacos | API `127.0.0.1:8848`，控制台 [localhost:18080](http://127.0.0.1:18080) / `nacos:8848` | 管理员 `NACOS_ADMIN_USERNAME/PASSWORD`，A2A `NACOS_USERNAME/PASSWORD`；目标是已存在的 `BK-AGENT / DEFAULT_GROUP`。客户端鉴权未开启时 `NACOS_CLIENT_*` 留空，不借用管理账号。 |
-| Redis | 宿主只用 TLS `127.0.0.1:6380`；容器经 `redis:6380` 和其挂载的 CA | 宿主普通应用用 `REDIS_USERNAME/PASSWORD`、`REDIS_TLS_CA_CERT`，当前仅获 `rag:dev:*` 测试键空间。根文件的 `SPRING_DATA_REDIS_*` 和 PEM trust bundle 用于宿主 Spring 客户端，**不应原样注入容器**。`REDIS_ADMIN_USER/PASSWORD` 仅运维；`authz-writer`、`agent-authz-reader` 分别用 `AUTHZ_REDIS_WRITER_PASSWORD`、`AUTHZ_REDIS_READER_PASSWORD`。附属 Auth 保留自己用于令牌撤销的连接，`REDIS_EXPOSED_PORT=6379` 是主模板选项，不代表本机已经开放明文端口。 |
+| Redis | 宿主只用 TLS `127.0.0.1:6380`；容器经 `redis:6380` 和其挂载的 CA | 宿主普通应用用 `REDIS_USERNAME/PASSWORD`、`REDIS_TLS_CA_CERT`，当前仅获 `rag:dev:*` 测试键空间。根文件的 `SPRING_DATA_REDIS_*` 和 PEM trust bundle 用于宿主 Spring 客户端，**不应原样注入容器**。`REDIS_ADMIN_USER/PASSWORD` 仅运维；`authz-writer`、`agent-authz-reader` 分别用 `AUTHZ_REDIS_WRITER_PASSWORD`、`AUTHZ_REDIS_READER_PASSWORD`。Auth 保留自己用于令牌撤销的连接，`REDIS_EXPOSED_PORT=6379` 是主模板选项，不代表本机已经开放明文端口。 |
 | 业务 MinIO | API [localhost:19000](http://127.0.0.1:19000)，控制台 [localhost:19001](http://127.0.0.1:19001) / `minio:9000` | 运维用 `MINIO_ROOT_USER/PASSWORD`；业务用 `MINIO_ACCESS_KEY/SECRET_KEY`，桶是 `MINIO_BUCKET`（默认 `generated-assets`）。权限限定目标桶及媒体产物路径，不含 IAM 管理；私有对象 URL 不是匿名授权。不同业务若使用同样受限的产物契约，可复用应用身份，不复用 root。 |
 | RocketMQ | `127.0.0.1:9876` / `rocketmq-namesrv:9876`，Broker 公告 `rocketmq-broker:10911` | 当前无账号密码。客户端从 NameServer 拿到 Broker 服务名后须能解析它；Docker 网络内直接可用，宿主 Java 客户端使用下文的进程级名称映射，不修改全局 hosts。仅注册了 NameServer 不等于能收发。 |
 | Elasticsearch | [localhost:9200](http://127.0.0.1:9200) / `elasticsearch:9200` | 本机回环开发模式不启用内置用户认证。营销索引 `marketing_content` 与 33 个受管 RAG 索引分别核对；单节点有未分配副本时可能为 `yellow`，不应因此删除索引或改动检索 schema。 |
@@ -20,10 +83,10 @@
 
 ## Nacos 全量服务模板同步
 
-在 [Nacos 控制台](http://127.0.0.1:18080) 选择 namespace ID `BK-AGENT`，进入配置列表并筛选 `DEFAULT_GROUP`。12 个 Data ID 与各服务的启动导入一一对应，见[模板表](../nacos/README.md#当前配置)。例如 RAG 的密码在 `.env` 的 `RAG_MYSQL_PASSWORD`，控制台应显示 `${RAG_MYSQL_PASSWORD:}`，**不应显示密码原值**。MySQL MCP、RocketMQ、MinIO 等容器本身用自己的编排，不会向 Nacos 导入服务 YAML。
+在 [Nacos 控制台](http://127.0.0.1:18080) 选择 namespace ID `BK-AGENT`，进入配置列表并筛选 `DEFAULT_GROUP`。12 个 Data ID 与各服务的启动导入一一对应，见[模板表](../nacos/README.md#当前配置)。例如 RAG 的密码在 `.env` 的 `RAG_MYSQL_PASSWORD`，控制台应显示 `${RAG_MYSQL_PASSWORD:}`，**不应显示密码原值**。MySQL MCP、RocketMQ、MinIO 由同一项目管理，不会向 Nacos 导入服务 YAML。
 
-- **只改密码/连接变量：**更新本机受限配置，只让实际消费该变量的进程重新取得环境。若模板没有变化，不需要重新发布。Auth Redis 撤销用户继续从专用附属栈读取；宿主 `rag:dev:*`、授权 writer/reader 和存储管理员都不能替代它。
-- **改 YAML：**从仓库根用 r01 专用同步工具，只发布根 `.env` 中明确选择的 12 项。先检查差异，来源未知的在线变更不覆盖。轻量栈默认的单项 `config-init` 仍然只处理 RAG；它不是全量同步命令。
+- **只改密码/连接变量：**更新本机受限配置，只让实际消费该变量的进程重新取得环境。若模板没有变化，不需要重新发布。Auth Redis 撤销用户继续使用原有的专用身份；宿主 `rag:dev:*`、授权 writer/reader 和存储管理员都不能替代它。
+- **改 YAML：**从仓库根用 r01 专用同步工具，只发布根 `.env` 中明确选择的 12 项。先检查差异，来源未知的在线变更不覆盖。统一栈的 `config-init` 只检查 Auth 和 RAG，不能用来发布。
 - **验证分两层：**12 项逐字回读相同表示配置中心已同步。运行中的 Auth 和 RAG 另验客户端快照、实际业务认证/数据源与 readiness；未启动的 10 个业务服务只能确认静态配置接线，不能据此认定已通过业务联测。r01 没有向未启动服务预授权 Redis 排名写入、限流或数据库读写的额外权限。
 
 在本工作树根目录用 Windows Python（带 PyYAML）和 Docker Desktop 执行。**日常只读检查**不需要管理员交互，也不打印配置正文：
@@ -44,7 +107,7 @@ python -I scripts/deploy/r01-nacos-sync.py check
 
 带可信基线的检查返回 2 表示有可应用的差异；返回 1 则按输出审查阻断/错误项。同步按 Data ID 独立写入，不是十二项事务，失败后先回读，不删除配置或强行覆盖新版本。不要填写 `public`，也不要用 `envsubst` 展开凭据。
 
-**尚未启动的 JVM：**另有 [r01 环境覆盖](../docker/dev-infra/service-env.r01.yml)，与主 `docker-compose.yml` 合并可检查指定业务的私网地址、TLS 公证书挂载和按服务注入的变量。当前 `DEV_APP_MYSQL_USER/PASSWORD` 只属于 **Agent 宿主开发**，不能交给其他业务 JVM。其他通用业务域不继承它、不回退宿主 root；RAG、平台经营和运行中的附属 Auth 继续使用各自的接线。Agent、平台的业务 Redis 各用自己的一对凭据。不要用这套组合启动整套 `full` 或重复启动 Auth；已有 Auth、RAG 的日常命令如下。
+**尚未启动的 JVM：**另有 [r01 环境覆盖](../docker/dev-infra/service-env.r01.yml)，与主 `docker-compose.yml` 合并可检查指定业务的私网地址、TLS 公证书挂载和按服务注入的变量。当前 `DEV_APP_MYSQL_USER/PASSWORD` 只属于 **Agent 宿主开发**，不能交给其他业务 JVM。其他通用业务域不继承它、不回退宿主 root；RAG、平台经营和运行中的Auth 继续使用各自的接线。Agent、平台的业务 Redis 各用自己的一对凭据。不要用这套组合启动整套 `full` 或重复启动 Auth；已有 Auth、RAG 的日常命令如下。
 
 ## Windows 宿主 JVM 联调
 
@@ -67,11 +130,17 @@ python -I -B scripts/verification/host-redis/verify.py
 powershell.exe -NoProfile -File scripts/verification/host-es.ps1 -ContainerControl
 ```
 
-`bridge.py up` 创建两个只发布回环端口的转发容器，核对注册实例与当前容器身份，写本机受限映射。它不把提供者注册成静态清单。Auth 或 RAG provider 重建后先重新 `up`，再重启宿主引用。手工启动业务 JVM 时，使用包含最新 `common` 的制品、`BK_HOST_DUBBO_ENABLED=true`、`BK_HOST_DUBBO_MAP=<工作树绝对路径>/.secrets/host-jvm-r01/dubbo-map.properties` 和 JVM 参数 `-Ddubbo.application.migration.step=FORCE_INTERFACE`；不要传接口直连 `url`。`bridge.py down` 只移除转发器，不触碰 Auth/RAG 卷；完整回退或停止核心栈前先停宿主调试 JVM 和转发器。
+`bridge.py up` 在统一项目的 `host-dubbo` 档中按需创建两个只发布回环端口的转发容器，核对注册实例与当前容器身份，写本机受限映射。它不把提供者注册成静态清单。Auth 或 RAG provider 重建后先重新 `up`，再重启宿主引用。手工启动业务 JVM 时，使用包含最新 `common` 的制品、`BK_HOST_DUBBO_ENABLED=true`、`BK_HOST_DUBBO_MAP=<工作树绝对路径>/.secrets/host-jvm-r01/dubbo-map.properties` 和 JVM 参数 `-Ddubbo.application.migration.step=FORCE_INTERFACE`；不要传接口直连 `url`。`bridge.py down` 只移除转发器，不触碰 Auth/RAG 卷；完整回退或停止核心栈前先停宿主调试 JVM 和转发器。
 
 Agent 数据库只复核本项时，使用 `bash scripts/deploy/run-init-manifest.sh --mode r01-host-agent --container bk-rag-dev-r01-mysql-1`；预览加 `--dry-run`。不要使用全局 `upgrade` 重演历史。凭据来源受限，不提交真实值。
 
-### 使用电脑当前的 WLAN IP 访问 ES（仅本机来源）
+### Windows 网络边界
+
+r01 统一入口不启用 WLAN 覆盖文件。工作台只走 Docker 私网。`KI-420` 保持 OPEN。
+
+<details>
+<summary>独立的历史 WLAN 试验说明，日常 r01 不执行</summary>
+
 
 普通宿主客户端默认使用 `http://127.0.0.1:9200`，工作台用 `http://elasticsearch:9200`。只有确实要通过电脑自身 IPv4（而非回环）访问的开发程序才做以下操作。此模式**不需要新建网卡**，不需要变更系统 hosts、DNS 或路由。请勿直接把 `127.0.0.1` 改成 `0.0.0.0`，也不要直接 `up` 端口覆盖文件：当前 ES 无内置用户认证。
 
@@ -98,31 +167,17 @@ curl.exe --noproxy '*' -I "http://${ip}:9200/"
 
 **撤销顺序不能反过来。** 用同一个 `$ip`（换址时为上次发布的旧 IP）先执行 `python -I scripts/local/r01-es-localhost-publish.py down --address $ip`；确认原回环绑定恢复且没有残留的非回环映射之后，再在管理员 PowerShell 执行 `.\scripts\local\r01-es-localhost-firewall.ps1 -Action Remove -Address $ip`。不删除卷，不更改 Nacos。不要同时运行基础栈重建和上述命令。
 
-## 日常启停（仓库根目录，Git Bash）
+</details>
+
+## 另行授权的初始化与写入烟测
+
+**仅在首次开通或核查变更时运行初始化入口：**业务 MinIO 先 `powershell.exe -NoProfile -File scripts/deploy/rag-dev-minio-prepare.ps1`，再在服务健康后 `docker compose --profile init run --rm --no-deps minio-init`；不会用随机值接管同名旧身份。`python -I scripts/deploy/rag-dev-minio-verify.py` 可复测应用上传、下载、匿名/越权拒绝，并仅清理本次测试对象。MCP 首次运行 `python -I scripts/deploy/rag-dev-mcp.py`，以后可用 `--verify-only` 复测认证/查询。Redis 沿用统一项目的原卷和受限 CA/账户，不用主栈另起一套 `redis` 或对未知服务执行权限重置脚本。
+
+**消息烟测：**当前 r01 已建专用 `bk_rag_r01_dev_test`（1 个读队列、1 个写队列）及 `bk_rag_r01_dev_test_cg`。只有重新创建空 Broker 卷时才需补这两项，先用 `mqadmin clusterList` 确认目标为本机 `bk-rag-r01` / `broker-r01`。只有已获准为新卷补建测试资源时才在仓库根目录执行下列命令。
 
 ```bash
-# 使用三个显式项目名，避免根 .env 的 COMPOSE_PROJECT_NAME 误选数据卷。
-core=(docker compose --project-directory . --env-file .env -p bk-rag-dev-r01 -f docker-compose.rag-dev.yml --profile rag)
-auth=(docker compose --project-directory . --env-file .env --env-file .secrets/rag-auth-r01/redis.env -p bk-rag-auth-r01 -f .secrets/rag-auth-r01/compose.yaml)
-infra=(docker compose --project-directory . --env-file .env -p bk-rag-infra-r01 -f docker/dev-infra/minio.yml -f docker/dev-infra/rocketmq.yml -f docker/dev-infra/mysql-mcp.yml)
-"${core[@]}" ps -a; "${auth[@]}" ps -a; "${infra[@]}" ps -a
-
-# 已开通过的环境恢复顺序（保留卷，复用原口令）。
-"${core[@]}" up -d --no-build --wait --wait-timeout 540
-"${auth[@]}" up -d --no-build --wait
-"${infra[@]}" up -d --no-build --wait minio rocketmq-namesrv rocketmq-broker mysql-mcp
-
-# 停服务不删资源；不要用 down -v 或 --remove-orphans。
-"${infra[@]}" stop; "${auth[@]}" stop; "${core[@]}" stop
-```
-
-**仅在首次开通或核查变更时运行初始化入口：**业务 MinIO 先 `powershell.exe -NoProfile -File scripts/deploy/rag-dev-minio-prepare.ps1`，再在服务健康后 `"${infra[@]}" --profile init run --rm --no-deps minio-init`；不会用随机值接管同名旧身份。`python -I scripts/deploy/rag-dev-minio-verify.py` 可复测应用上传、下载、匿名/越权拒绝，并仅清理本次测试对象。MCP 首次运行 `python -I scripts/deploy/rag-dev-mcp.py`，以后可用 `--verify-only` 复测认证/查询。Redis 使用现有 Auth 附属项目和受限 CA/账户，不用主栈另起一套 `redis` 或对未知服务执行权限重置脚本。
-
-**消息烟测：**当前 r01 已建专用 `bk_rag_r01_dev_test`（1 个读队列、1 个写队列）及 `bk_rag_r01_dev_test_cg`。只有重新创建空 Broker 卷时才需补这两项，先用 `mqadmin clusterList` 确认目标为本机 `bk-rag-r01` / `broker-r01`。在仓库根目录、使用上面的 `infra` 命令数组：
-
-```bash
-"${infra[@]}" exec -T rocketmq-broker sh -c 'sh "$ROCKETMQ_HOME/bin/mqadmin" updateTopic -n rocketmq-namesrv:9876 -c bk-rag-r01 -t bk_rag_r01_dev_test -r 1 -w 1'
-"${infra[@]}" exec -T rocketmq-broker sh -c 'sh "$ROCKETMQ_HOME/bin/mqadmin" updateSubGroup -n rocketmq-namesrv:9876 -c bk-rag-r01 -g bk_rag_r01_dev_test_cg'
+docker compose exec -T rocketmq-broker sh -c 'sh "$ROCKETMQ_HOME/bin/mqadmin" updateTopic -n rocketmq-namesrv:9876 -c bk-rag-r01 -t bk_rag_r01_dev_test -r 1 -w 1'
+docker compose exec -T rocketmq-broker sh -c 'sh "$ROCKETMQ_HOME/bin/mqadmin" updateSubGroup -n rocketmq-namesrv:9876 -c bk-rag-r01 -g bk_rag_r01_dev_test_cg'
 ```
 
 当前验收未在业务主题生产或消费消息。Broker 不自动建主题/组；以后启动 Agent/Notification 时需先准备 `bk-agent-session-stream`、`agent-service-session-stream` 和 `notification-service-workflow-events`；启动 Media 时需准备 `media_generate_task` 和 `media-worker-consumer-group`。这些不是烟测资源，也未算作本次业务联验。

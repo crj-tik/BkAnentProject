@@ -1,5 +1,5 @@
 #!/bin/sh
-# 在 r01 工作台内重跑：docker exec bk-rag-workbench-r01-rag-workbench-1 sh /workspace/scripts/verification/rag-workbench-es.sh
+# 在 r01 工作台内重跑：docker compose exec -T rag-workbench sh scripts/verification/rag-workbench-es.sh
 set -eu
 fail() { printf '%s\n' "$1" >&2; exit 1; }
 [ "$#" -eq 0 ] || fail 'No target, query or other arguments are accepted.'

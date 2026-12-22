@@ -16,9 +16,12 @@ ROOT, require = acl['ROOT'], acl['require']
 
 
 def auth_http():
-    binding = json.loads(acl['docker']('inspect', '--format', '{{json .NetworkSettings.Ports}}',
-                                      'bk-rag-auth-r01-auth-service-1'))
-    require(binding.get('9101/tcp') == [{'HostIp': '127.0.0.1', 'HostPort': '9101'}],
+    auth, = json.loads(acl['docker']('inspect', 'bk-rag-dev-r01-auth-service-1'))
+    labels = auth['Config']['Labels']
+    require(labels['com.docker.compose.project'] == 'bk-rag-dev-r01'
+            and labels['com.docker.compose.service'] == 'auth-service'
+            and Path(labels['com.docker.compose.project.working_dir']).resolve() == ROOT
+            and auth['NetworkSettings']['Ports'].get('9101/tcp') == [{'HostIp': '127.0.0.1', 'HostPort': '9101'}],
             'refusing to send credentials to an unverified Auth endpoint')
     cfg = acl['envfile'](ROOT / '.secrets/rag-auth-r01/account.env')
     def request(method, path, *, body=None, token=None):

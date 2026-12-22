@@ -5,7 +5,10 @@ mode=${1:-container}
 case "$mode" in container|host) ;; *) printf 'Usage: bash docker/dev-infra/rocketmq-smoke.sh [container|host]\n' >&2; exit 2 ;; esac
 src=docker/dev-infra/rocketmq-smoke.java
 test -f "$src"
-dc=(docker compose --project-directory . --env-file .env -p bk-rag-infra-r01 -f docker/dev-infra/rocketmq.yml)
+dc=(docker compose --project-directory . --env-file .env -p bk-rag-dev-r01 -f docker-compose.r01.yml)
+# 避免将烟测消息发到接错数据卷的 Broker。
+broker=$("${dc[@]}" ps -q rocketmq-broker)
+[[ $(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}:{{index .Config.Labels "com.docker.compose.service"}}:{{range .Mounts}}{{if eq .Destination "/home/rocketmq/store"}}{{.Name}}{{end}}{{end}}' "$broker") == bk-rag-dev-r01:rocketmq-broker:bk-rag-infra-r01_rocketmq-broker-data ]]
 if [[ $mode == container ]]; then
   "${dc[@]}" exec -T rocketmq-namesrv sh -ec '
     d=$(mktemp -d /tmp/r01-rocketmq.XXXXXX); trap '\''rm -r "$d"'\'' EXIT

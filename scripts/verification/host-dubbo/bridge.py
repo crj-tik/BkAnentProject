@@ -12,11 +12,13 @@ import urllib.request
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 MAP = ROOT / '.secrets/host-jvm-r01/dubbo-map.properties'
-NETWORK = 'bk-rag-dev-r01_bk'
+PROJECT = 'bk-rag-dev-r01'
+NETWORK = PROJECT + '_bk'
+FORWARDS = ('auth-forward', 'rag-forward')
 SERVICES = {
-    'auth-service': ('bk-rag-auth-r01', 20881, 21881,
+    'auth-service': (PROJECT, 20881, 21881,
                      ('AuthPermissionRpcService', 'A2aBeaconRpcService', 'RagPrincipalRpcService')),
-    'rag-service': ('bk-rag-dev-r01', 20898, 21898,
+    'rag-service': (PROJECT, 20898, 21898,
                     ('RagIndexRpcService', 'RagSpaceAdminRpcService', 'RagRetrievalRpcService', 'MemoryRagRetrievalRpcService')),
 }
 
@@ -26,12 +28,21 @@ def docker(*args, env=None):
 
 
 def compose(*args, ids=None):
-    return docker('compose', '--env-file', os.devnull, '-p', 'bk-host-dubbo-r01', '-f', str(HERE / 'compose.yaml'), *args,
-                  env={**os.environ, 'AUTH_TARGET_ID': 'unused', 'RAG_TARGET_ID': 'unused', **(ids or {})})
+    return docker('compose', '--project-directory', str(ROOT), '--env-file', str(ROOT / '.env'),
+                  '-p', PROJECT, '-f', str(ROOT / 'docker-compose.r01.yml'), '--profile', 'host-dubbo', *args,
+                  env={**os.environ, 'COMPOSE_REMOVE_ORPHANS': 'false', **(ids or {})})
 
 
 def field(container, template):
     return docker('inspect', '--format', template, container)
+
+
+def check_owner(cid, service):
+    labels = json.loads(field(cid, '{{json .Config.Labels}}'))
+    if (labels['com.docker.compose.project'] != PROJECT or labels['com.docker.compose.service'] != service
+            or Path(labels['com.docker.compose.project.working_dir']).resolve() != ROOT
+            or set(json.loads(field(cid, '{{json .NetworkSettings.Networks}}'))) != {NETWORK}):
+        raise ValueError('unexpected r01 identity: ' + service)
 
 
 def registry(service):
@@ -49,6 +60,7 @@ def identities():
                            '--filter', f'label=com.docker.compose.service={app}')
         if not re.fullmatch('[a-f0-9]{64}', container):
             raise ValueError('missing or ambiguous Compose provider: ' + app)
+        check_owner(container, app)
         ip = field(container, '{{(index .NetworkSettings.Networks "' + NETWORK + '").IPAddress}}')
         ids[app.split('-')[0].upper() + '_TARGET_ID'] = container[:12]
         lines.append(f'{app}={ip}')
@@ -69,6 +81,9 @@ def verify_ports():
     for app, (_, rpc, published, _) in SERVICES.items():
         forward = app.split('-')[0] + '-forward'
         cid = compose('ps', '-q', forward)
+        check_owner(cid, forward)
+        if field(cid, '{{.State.Health.Status}}') != 'healthy':
+            raise ValueError('unhealthy forward: ' + forward)
         ports = json.loads(field(cid, '{{json .NetworkSettings.Ports}}'))
         if ports != {f'{rpc}/tcp': [{'HostIp': '127.0.0.1', 'HostPort': str(published)}]}:
             raise ValueError('unexpected published ports: ' + forward)
@@ -78,14 +93,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['up', 'check', 'down'])
     action = parser.parse_args().action
+    for forward in FORWARDS:
+        existing = compose('ps', '-aq', forward)
+        if existing:
+            check_owner(existing, forward)
     if action == 'down':
-        compose('down')
+        # 转发器与数据服务同属一个项目，绝不能在此执行整个项目的 down。
+        compose('rm', '-s', '-f', *FORWARDS)
         MAP.unlink(missing_ok=True)
         return
     ids, lines = identities()
     expected = '\n'.join(lines) + '\n'
     if action == 'up':
-        compose('up', '-d', '--no-build', '--pull', 'never', ids=ids)
+        compose('up', '-d', '--no-deps', '--no-build', '--pull', 'never', '--wait', '--wait-timeout', '45',
+                *FORWARDS, ids=ids)
     verify_ports()
     for key, target in ids.items():
         cid = compose('ps', '-q', key.split('_')[0].lower() + '-forward')
