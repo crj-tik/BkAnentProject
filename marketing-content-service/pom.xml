@@ -101,6 +101,55 @@
                 </dependency>
             </dependencies>
         </profile>
+        <profile>
+            <id>ci-marketing-handoff-loopback</id>
+            <activation>
+                <property>
+                    <name>bk.ci.marketing-handoff-loopback</name>
+                    <value>true</value>
+                </property>
+            </activation>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <executions>
+                            <execution>
+                                <id>default-test</id>
+                                <configuration>
+                                    <excludes>
+                                        <exclude>**/*$*</exclude>
+                                        <exclude>**/HrHandoffRegistrationControllerTest.java</exclude>
+                                        <exclude>**/DraftImageLibraryTest.java</exclude>
+                                        <exclude>**/MarketingDraftWorkflowTest.java</exclude>
+                                    </excludes>
+                                </configuration>
+                            </execution>
+                            <execution>
+                                <id>ci-marketing-handoff-loopback-tests</id>
+                                <phase>test</phase>
+                                <goals>
+                                    <goal>test</goal>
+                                </goals>
+                                <configuration>
+                                    <!-- 只给需要隔离交接守卫的 Marketing 测试进程设置回环；不传给其他模块或演练。 -->
+                                    <forkCount>1</forkCount>
+                                    <includes>
+                                        <include>**/HrHandoffRegistrationControllerTest.java</include>
+                                        <include>**/DraftImageLibraryTest.java</include>
+                                        <include>**/MarketingDraftWorkflowTest.java</include>
+                                    </includes>
+                                    <environmentVariables>
+                                        <DUBBO_IP_TO_BIND>127.0.0.1</DUBBO_IP_TO_BIND>
+                                    </environmentVariables>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
     </profiles>
     <build>
         <plugins>
