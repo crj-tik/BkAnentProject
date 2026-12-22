@@ -74,6 +74,8 @@ class TradeMarketingDraftHttpTest {
     private static final List<String> REVIEW_OPS = List.of("listing.read", "marketing.draft.write.own", "marketing.draft.review.own");
     private final ObjectMapper json = new ObjectMapper();
     private final ListingBusinessSourceRpcService listings = mock(ListingBusinessSourceRpcService.class);
+    // 区分冻结稿的原房源/材料读取与新领取所需的去敏成交状态检查。
+    private final ListingBusinessSourceRpcService tradeStatusListings = mock(ListingBusinessSourceRpcService.class);
     private KeyPair authority;
     private KeyPair mediaAuthority;
     private LocalJourneyReviewedImages previewFixture;
@@ -181,8 +183,22 @@ class TradeMarketingDraftHttpTest {
         groupRights = publication;
         publicationInventory = new PublicationVerificationQuery(new PublicationTargetHistory(jdbc), publication);
         registeredCaseRights = new RocketMqPublicationConfiguration().registeredCaseRightsVerifier(publication);
+        var tradeSource=new TradeCaseListingStatusClient(jdbc);
+        ReflectionTestUtils.setField(tradeSource,"listings",tradeStatusListings);
+        ReflectionTestUtils.setField(tradeSource,"keyId","test-marketing");
+        ReflectionTestUtils.setField(tradeSource,"secret","test-only-case-status-signing-material-32");
+        // 本夹具验证真实本地原件、HTTP 授权和跨域调用边界；Listing 权威结论在原生跨进程另验。
+        when(tradeStatusListings.tradeCaseStatus(any(),any())).thenAnswer(call->{
+            com.bkanent.common.rag.ListingTradeCaseStatusCheck exact=call.getArgument(0);
+            RagAuthEnvelope envelope=call.getArgument(1);
+            assertEquals(com.bkanent.common.rag.RagActorMode.SERVICE,envelope.actorMode());
+            RagRequestSigner.verify(envelope,RagCanonicalHash.requestHash(exact),"listing-master-service",RagOperation.GET_STATUS,
+                    exact.requestId(),null,new RagSigningKey("test-marketing","marketing-content-service",null,
+                    Set.of(RagOperation.GET_STATUS),"test-only-case-status-signing-material-32".getBytes(StandardCharsets.UTF_8)),Instant.now());
+            return new com.bkanent.common.rag.ListingTradeCaseStatusCheck.Status("ACTIVE",null,System.currentTimeMillis());
+        });
         caseQueueWorkflow = new CasePublicationQueueWorkflow(publication,new DepartmentPublicationDeliveryLedger(jdbc),manager,
-                caseProbes.getBeanProvider(RocketMqPublicationQueue.class),caseProbes.getBeanProvider(CasePublicationQueueWorkflow.RightsVerifier.class));
+                caseProbes.getBeanProvider(RocketMqPublicationQueue.class),caseProbes.getBeanProvider(CasePublicationQueueWorkflow.RightsVerifier.class),tradeSource);
         mvc = MockMvcBuilders.standaloneSetup(new TradeMarketingDraftController(service, new TradeMarketingDraftRecoveryService(jdbc),
                 imageService, findingService, json),
                 new DraftImageController(ledger, null, null), new DraftImageLibraryController(new DraftImageLibraryService(jdbc)),
@@ -3577,7 +3593,7 @@ class TradeMarketingDraftHttpTest {
         var authorIds=Map.of("BROKER",41L,AuthzContract.COMPANY_IDENTITY,11L,AuthzContract.ORG_STORE_IDENTITY,111L);
         String enqueue=CASE_MQ.replace("/channels/7/","/channels/"+DEPARTMENT+"/");
         String revoke=CASE_BODY.replace("/channels/7/","/channels/"+DEPARTMENT+"/");
-        for(int i=0;i<3;i++){
+        for(int i=0;i<4;i++){
             String key="role-split-case-"+i;
             var draft=saved(hrTradePost(body(key+"-save",null,0,"COMPLETED_CASE","listing-v6"),"42",111,41));
             var packet=freezeForFinding(draft,key);var target=replacementTarget(packet);
@@ -3612,6 +3628,13 @@ class TradeMarketingDraftHttpTest {
             var wrongVersion=cmd.deepCopy();
             ((com.fasterxml.jackson.databind.node.ObjectNode)wrongVersion.path("target")).put("revision",2);
             mvc.perform(caseSigned(HttpMethod.POST,enqueue,wrongVersion.toString(),"4242",PUBLISH,DEPARTMENT)).andExpect(status().isForbidden());
+            if(i==3){
+                // 合法原部门及逐项终审已齐，但老 Provider 不支持确切成交状态：不领取、不入队。
+                doThrow(new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE)).when(tradeStatusListings).tradeCaseStatus(any(),any());
+                mvc.perform(caseSigned(HttpMethod.POST,enqueue,cmd.toString(),"4242",PUBLISH,DEPARTMENT))
+                    .andExpect(status().isServiceUnavailable()).andExpect(jsonPath("$.code").value("AUTHORIZATION_UNAVAILABLE"));
+                continue;
+            }
             if(i==2){
                 mvc.perform(caseSigned(HttpMethod.POST,revoke+"/"+body+"/revoke","","777",RIGHT_REVIEW,DEPARTMENT))
                     .andExpect(status().isOk());
@@ -3632,8 +3655,11 @@ class TradeMarketingDraftHttpTest {
             assertEquals(lease.messageKey(),originalRead.path("queueMessageKey").asText());
             assertFalse(originalRead.path("originalDeadline").isMissingNode());
             mvc.perform(caseSigned(HttpMethod.GET,read,"","5252",PUBLISH,DEPARTMENT)).andExpect(status().isNotFound());
+            doThrow(new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE)).when(tradeStatusListings).tradeCaseStatus(any(),any());
             var same=mvc.perform(caseSigned(HttpMethod.POST,enqueue,cmd.toString(),"4242",PUBLISH,DEPARTMENT))
                 .andExpect(status().is(i==0?409:200)).andReturn().getResponse();
+            doReturn(new com.bkanent.common.rag.ListingTradeCaseStatusCheck.Status("ACTIVE",null,System.currentTimeMillis()))
+                .when(tradeStatusListings).tradeCaseStatus(any(),any());
             assertEquals(received,json.readTree(same.getContentAsByteArray()).path("data"));
             assertEquals(lease,station.readOriginal(11,111,42,lease.messageKey()).orElseThrow());
         }
@@ -4075,6 +4101,7 @@ class TradeMarketingDraftHttpTest {
         if (extended && !useLogin && !useResend) {
             checkCaseMqUnknown(first, owner);
         }
+        int tradeStatusReadsAfterSend=mockingDetails(tradeStatusListings).getInvocations().size();
         if (extended) {
             casePreparation(CASE_PREP.replace("/7/", "/8/"), preparation, owner, 403);
             casePreparation(CASE_PREP, preparation.deepCopy().put("expectedBindingVersion", 2), owner, 409);
@@ -4164,6 +4191,8 @@ class TradeMarketingDraftHttpTest {
         assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_right WHERE purpose='TRADE_COMPLETED_CASE' AND revoked_at IS NULL", Long.class));
         assertEquals(listingCallsAtReview, mockingDetails(listings).getInvocations().size(),
                 "已冻结案例的渠道素材授权与撤回不再读取房源或过户材料");
+        assertEquals(tradeStatusReadsAfterSend,mockingDetails(tradeStatusListings).getInvocations().size(),
+                "撤回、被拒的后续动作不得再读取确切成交状态");
     }
 
     private PublicationVerificationQuery.CasePage checkUnconfirmedCaseInventory(String owner, JsonNode packet,
@@ -4212,6 +4241,7 @@ class TradeMarketingDraftHttpTest {
                 }));
         caseProbes.addBean("registeredCaseRightsVerifier", registeredCaseRights);
         var command = first.deepCopy().put("requestId", "case-mq-lost-ack");
+        int priorStatusReads=mockingDetails(tradeStatusListings).getInvocations().size();
         JsonNode previous = null;
         for (int n = 0; n < 2; n++) {
             var response = mvc.perform(caseSigned(HttpMethod.POST, CASE_MQ, command.toString(), owner, PUBLISH, DEPARTMENT))
@@ -4281,6 +4311,21 @@ class TradeMarketingDraftHttpTest {
                 """, Long.parseLong(owner));
         assertEquals(rowsBefore, jdbc.queryForList("SELECT * FROM marketing_publication_delivery_attempt"));
         assertEquals(1, invocations.get());
+        var calls=mockingDetails(tradeStatusListings).getInvocations().stream().skip(priorStatusReads).toList();
+        assertEquals(2,calls.size(),"新占用和首发前各核一次；旧回执重放、换键和只读均不再核");
+        var source=jdbc.queryForMap("""
+            SELECT source_id,listing_version,basis_ref FROM marketing_trade_draft_revision
+            WHERE draft_id=? AND revision=? AND actor_user_id=?
+            """,command.at("/target/draftId").asText(),command.at("/target/revision").asLong(),actor);
+        for(var call:calls){
+            assertEquals("tradeCaseStatus",call.getMethod().getName());
+            com.bkanent.common.rag.ListingTradeCaseStatusCheck exact=call.getArgument(0);
+            assertEquals(11L,exact.company());
+            assertEquals(actor,exact.author());
+            assertEquals(Long.parseLong(source.get("source_id").toString()),exact.listing());
+            assertEquals("listing-v"+exact.listingVersion(),source.get("listing_version"));
+            assertEquals(source.get("basis_ref"),exact.basisRef());
+        }
         assertEquals("OUTCOME_UNKNOWN", jdbc.queryForObject("SELECT status FROM marketing_publication_delivery_attempt", String.class));
     }
 

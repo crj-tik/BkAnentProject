@@ -33,18 +33,20 @@ public class CasePublicationQueueWorkflow {
     private final TransactionTemplate tx;
     private final ObjectProvider<RocketMqPublicationQueue> queues;
     private final ObjectProvider<RightsVerifier> verifiers;
+    private final TradeCaseListingStatusClient tradeCaseSource;
     private MarketingHrStationMqOrigin stationOrigin;
     @org.springframework.beans.factory.annotation.Autowired(required=false)
     void bindStationOrigin(MarketingHrStationMqOrigin origin){stationOrigin=origin;}
 
     public CasePublicationQueueWorkflow(DepartmentPublicationAuthority authority, DepartmentPublicationDeliveryLedger ledger,
             PlatformTransactionManager manager, ObjectProvider<RocketMqPublicationQueue> queues,
-            ObjectProvider<RightsVerifier> verifiers) {
+            ObjectProvider<RightsVerifier> verifiers,TradeCaseListingStatusClient tradeCaseSource) {
         this.authority = authority;
         this.ledger = ledger;
         this.tx = new TransactionTemplate(manager);
         this.queues = queues;
         this.verifiers = verifiers;
+        this.tradeCaseSource = java.util.Objects.requireNonNull(tradeCaseSource);
     }
 
     @org.springframework.beans.factory.annotation.Autowired(required=false)
@@ -80,6 +82,7 @@ public class CasePublicationQueueWorkflow {
 
         return dispatch(key, facts, original, lockTarget, current -> {
             CaseFirstSendWorkflow.requireCurrentVerification(current.identity(), evidence);
+            requireTradeSource(current.identity().owner(),current.identity().draftId(),current.revision());
             return Math.min(evidence.expiresAtEpochSecond(), current.rightsExpire());
         }, queue::enqueueCase);
     }
@@ -107,6 +110,7 @@ public class CasePublicationQueueWorkflow {
         }
         final long verifiedUntil = deadline;
         return dispatch(key, facts, original, lockTarget, current -> {
+            requireTradeSource(current.owner(),current.ref().draftId(),current.ref().revision());
             long end = Math.min(verifiedUntil, current.rightsExpire());
             if (Instant.now().getEpochSecond() >= end) throw forbidden();
             return end;
@@ -126,7 +130,11 @@ public class CasePublicationQueueWorkflow {
         var prior=ledger.find(key).orElse(null);
         if(prior!=null)return checkedReceipt(prior,facts);
         var queue=requireQueue();
-        return dispatch(key,facts,orig,locked,MarketingHrInternalCaseMq.Admission::expiry,queue::enqueueInternalCase,
+        return dispatch(key,facts,orig,locked,current->{
+            var source=current.consent();
+            requireTradeSource(source.author(),source.draft(),source.revision());
+            return current.expiry();
+        },queue::enqueueInternalCase,
                 (attempt,current,until)->internalCaseMq.recordAttempt(attempt,current,until));
     }
 
@@ -144,8 +152,19 @@ public class CasePublicationQueueWorkflow {
         var prior=ledger.find(key).orElse(null);
         if(prior!=null)return checkedReceipt(prior,facts);
         var queue=requireQueue();
-        return dispatch(key,facts,o,locked,MarketingHrInternalCaseMq.GroupAdmission::expiry,queue::enqueueInternalGroup,
+        return dispatch(key,facts,o,locked,current->{
+            var source=current.consent();
+            requireTradeSource(source.author(),source.draft(),source.revision());
+            return current.expiry();
+        },queue::enqueueInternalGroup,
                 (attempt,current,until)->internalCaseMq.recordGroupAttempt(attempt,current,until));
+    }
+
+    private void requireTradeSource(long author,String draft,long revision){
+        Long company=AuthzRequestScope.requireCurrent().context().companyId();
+        if(company==null)throw forbidden();
+        // 入口先返回确切旧键回执；只有新的占用和实际首次投递重新核成交有效性。
+        tradeCaseSource.requireActive(company,author,draft,revision);
     }
 
     static Key firstSendKey(long account, String draft) {

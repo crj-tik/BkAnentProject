@@ -11,11 +11,13 @@ import org.apache.rocketmq.client.consumer.PullStatus;
 /** 只读本轮本机测试主题；不消费落点、不签发回执、不补投。 */
 class PackagedHrInternalCaseMqBrokerRead {
     public static void main(String[] args) throws Exception {
-        require(args.length==3&&NetworkInterface.networkInterfaces().allMatch(n->"lo".equals(n.getName()))
+        boolean voidCheck=args.length==4&&"completed-trade-void".equals(args[3]);
+        final int originalCount=voidCheck?1:2;
+        require((args.length==3||voidCheck)&&NetworkInterface.networkInterfaces().allMatch(n->"lo".equals(n.getName()))
                 &&args[0].matches("127[.]0[.]0[.]1:[0-9]{4,5}")
                 &&args[1].matches("bk-marketing-publication-it-case-[A-Za-z0-9_-]{1,65}"));
         var proof=JSON.parseArray(Files.readString(Path.of(args[2])));
-        require(proof.size()==2);
+        require(proof.size()==originalCount);
         Map<String,JSONObject> expected=new HashMap<>();
         for(int i=0;i<proof.size();i++){
             var item=proof.getJSONObject(i);
@@ -29,8 +31,8 @@ class PackagedHrInternalCaseMqBrokerRead {
         try{
             var queues=consumer.fetchSubscribeMessageQueues(args[1]);require(queues.size()==1);
             var queue=queues.iterator().next();
-            require(consumer.minOffset(queue)==0&&consumer.maxOffset(queue)==2);
-            for(int offset=0;offset<2;offset++){
+            require(consumer.minOffset(queue)==0&&consumer.maxOffset(queue)==originalCount);
+            for(int offset=0;offset<originalCount;offset++){
                 var parsed=consumer.pull(queue,"*",offset,1,3000);
                 require(parsed.getPullStatus()==PullStatus.FOUND&&parsed.getMsgFoundList().size()==1&&parsed.getNextBeginOffset()==offset+1);
                 var msg=parsed.getMsgFoundList().get(0);var body=JSON.parseObject(new String(msg.getBody(),StandardCharsets.UTF_8));
@@ -58,7 +60,8 @@ class PackagedHrInternalCaseMqBrokerRead {
                       &&bound.getString("imageId").equals(image.getString("assetId"))&&bound.getString("imageHash").equals(image.getString("contentHash")));
             }
             require(expected.isEmpty());
-            System.out.println("HR_STATION_LOOPBACK_BROKER_EXACT_TWO_ORIGINAL_KEYS_IMAGE_AND_NO_REQUEUE_OK");
+            System.out.println(voidCheck?"TRADE_VOID_NATIVE_EXACT_ONE_ORIGINAL_BROKER_ACK_NO_RESEND_OK":
+                    "HR_STATION_LOOPBACK_BROKER_EXACT_TWO_ORIGINAL_KEYS_IMAGE_AND_NO_REQUEUE_OK");
         }finally{consumer.shutdown();}
     }
     private static void require(boolean ok){if(!ok)throw new IllegalStateException("本轮隔离 MQ 物理消息与原回执不符");}

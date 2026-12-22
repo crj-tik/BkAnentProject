@@ -95,6 +95,9 @@ hr_completed_trade_probe="${BK_HANDOFF_HR_COMPLETED_TRADE_NATIVE:-0}"
 hr_internal_case_mq_probe="${BK_HANDOFF_HR_INTERNAL_CASE_MQ_NATIVE:-0}"
 hr_internal_case_group_mq_probe="${BK_HANDOFF_HR_INTERNAL_CASE_GROUP_MQ_NATIVE:-0}"
 hr_site_display_probe="${BK_HANDOFF_HR_SITE_DISPLAY_NATIVE:-0}"
+hr_trade_void_probe="${BK_COMPLETED_TRADE_VOID_NATIVE:-0}"
+[[ "$hr_trade_void_probe" == 0 || ( "$hr_trade_void_probe" == 1 && "$hr_internal_case_group_mq_probe" == 1
+    && "$hr_site_display_probe" == 0 && "$application_v2_probe" == 0 && "$mode" == --source-only ) ]] || exit 64
 [[ "$hr_site_display_probe" == 0 || ( "$hr_site_display_probe" == 1 && "$hr_store_original_review_probe" == 1 &&
     "$hr_complete_probe" == 1 && "$hr_internal_case_mq_probe" == 0 && "$hr_completed_trade_probe" == 0 &&
     "$hr_legacy_work_grant_probe" == 0 && "$application_v2_probe" == 0 && "$mode" == --source-only ) ]] || exit 64
@@ -184,7 +187,7 @@ derivative_site_probe="${BK_DERIVATIVE_SITE_G1_G2_NATIVE:-0}"
 # 本单隔离登记复用真实目录、建档及咨询归属；跳过原登记日专项入口。
 if [[ "$handoff_admin_probe" == 1 ]]; then registration_day_probe=1; inquiry_day_probe=1; fi
 # 月内联验不启动营销、Broker 或第三方通道；只复用站内通知应用。
-if [[ "$viewing_inbox_chain" == 1 || "$derivative_inbox" == 1 ]]; then appointment_inbox=1; fi
+if [[ "$viewing_inbox_chain" == 1 || "$derivative_inbox" == 1 || "$hr_trade_void_probe" == 1 ]]; then appointment_inbox=1; fi
 appointment_probe="${BK_CASE_APPOINTMENT_PROBE:-0}"
 case_alternatives="${BK_CASE_ALTERNATIVES_PROBE:-0}"
 case_selection="${BK_CASE_SELECTION_PROBE:-0}"
@@ -404,7 +407,8 @@ stop_site_native(){
 stop() {
     local original=$? pid
     if [[ "${hr_site_display_probe:-0}" == 1 || "${application_v2_loss_probe:-0}" == 1 || "${derivative_site_probe:-0}" == 1 ||
-          "${hr_derivative_manager_probe:-0}" == 1 || "${hr_store_first_image_probe:-0}" == 1 ]]; then stop_site_native "$original"; fi
+          "${hr_derivative_manager_probe:-0}" == 1 || "${hr_store_first_image_probe:-0}" == 1 ||
+          "${hr_trade_void_probe:-0}" == 1 ]]; then stop_site_native "$original"; fi
     for pid in "${app_pids[@]}" "${pids[@]}" ${redis_pid:-} ${broker:-} ${ns:-} ${sale_mysql_pid:-}; do kill "$pid" 2>/dev/null || true; done
     wait 2>/dev/null || true
     rm -rf -- "$w"
@@ -449,6 +453,7 @@ if [[ "$transfer_first_day_probe" == 1 || "$transfer_correction_day_probe" == 1 
 if [[ "$transfer_correction_day_probe" == 1 ]]; then key_types+=(listing-transfer-correction-store); fi
 if [[ "$appointment_inbox" == 1 ]]; then key_types+=(notification listing-notice); fi
 if [[ "$derivative_inbox" == 1 ]]; then key_types+=(marketing-derivative); fi
+if [[ "$hr_trade_void_probe" == 1 ]]; then key_types+=(marketing-trade-void); fi
 if "$live_sale"; then key_types+=(agent marketing); fi
 if [[ "$hr_shared_root_probe" == 1 ]]; then key_types+=(hr-shared-root-media); fi
 if [[ "$application_v2_probe" == 1 ]]; then key_types+=(application-v2-media); fi
@@ -617,10 +622,11 @@ notification_audience=
 notification_gateway_audience=
 notification_gateway_route=
 inbox_listing_yaml=
-notice_rpc_args=()
+notice_rpc_args=(); trade_void_notice_rpc=()
 if [[ "$appointment_inbox" == 1 ]]; then
     source "$p/packaged-appointment-inbox-runtime.sh"
     prepare_appointment_inbox
+    if [[ "$hr_trade_void_probe" == 1 ]]; then trade_void_notice_rpc=("${notice_rpc_args[@]}"); fi
 fi
 derivative_marketing_yaml=
 derivative_marketing_rpcs=()
@@ -1196,6 +1202,11 @@ case_appointment_rpcs=()
 inquiry_rpc=com.bkanent.common.rpc.ListingInquiryVerifyRpcService
 if [[ "$appointment_probe" == 1 || "$case_selection" == 1 || "$appointment_inbox" == 1 ]]; then
     unused+=("-D$inquiry_rpc=dubbo://[::1]:$listingrpc/$inquiry_rpc?serialization=fastjson2ctor")
+    if [[ "$hr_trade_void_probe" == 1 ]]; then
+        # 本轮用原站内收件箱启动通知，同时保留合案 Customer 原咨询归属的既有签名 Auth 直连。
+        auth_rpc=com.bkanent.common.authz.AuthAuthorizationRpcService
+        unused+=("-D$auth_rpc=dubbo://[::1]:$authrpc/$auth_rpc?serialization=fastjson2ctor")
+    fi
     for service in ListingViewingAppointmentRpcService ListingTemporaryAppointmentRpcService; do
         endpoint="com.bkanent.common.rpc.$service"
         case_appointment_rpcs+=("-D$endpoint=dubbo://[::1]:$customerrpc/$endpoint?serialization=fastjson2ctor")
@@ -1383,7 +1394,7 @@ if [[ "$registration_day_probe" == 1 && "$handoff_admin_probe" == 0 ]]; then
     fi
     exit 0
 fi
-if [[ "$appointment_inbox" == 1 && "$derivative_inbox" == 0 ]]; then
+if [[ "$appointment_inbox" == 1 && "$derivative_inbox" == 0 && "$hr_trade_void_probe" == 0 ]]; then
     boot_packaged_gateway
     if [[ "$exact_viewing_anomaly" == 1 ]]; then
         source "$p/packaged-viewing-anomaly-native.sh"
@@ -1546,10 +1557,15 @@ YML
 mapfile -t unused < <(names ListingMasterRpcService AuthPermissionRpcService MediaWorkerRpcService MemoryRpcService MemoryV2RpcService NotificationRpcService)
 name=com.bkanent.common.rpc.ListingBusinessSourceRpcService
 boot marketing-content-service marketing "$marketingdb" "$marketingport" "$marketingrpc" "${unused[@]}" "${beacon_override[@]}" "${derivative_marketing_rpcs[@]}" "${participant_market_rpcs[@]}" "${isolated_marketing_rpcs[@]}" \
-  "${hr_marketing_rpc[@]}" "${image_java[@]}" "-D$name=dubbo://[::1]:$listingrpc/$name?serialization=fastjson2ctor" "${image_props[@]}" "${isolated_marketing_args[@]}" "${hr_marketing_props[@]}"
+  "${hr_marketing_rpc[@]}" "${trade_void_notice_rpc[@]}" "${image_java[@]}" "-D$name=dubbo://[::1]:$listingrpc/$name?serialization=fastjson2ctor" "${image_props[@]}" "${isolated_marketing_args[@]}" "${hr_marketing_props[@]}"
 if [[ "$hr_complete_probe" == 1 ]]; then
     boot_live_sale_agent_and_memory "${hr_agent_rpc[@]}" "${hr_agent_props[@]}"
     boot_packaged_gateway
+    if [[ "$hr_trade_void_probe" == 1 ]]; then
+        source "$p/packaged-completed-trade-void-runtime.sh"
+        verify_packaged_completed_trade_void > >(tee -a "$logs/result.log")
+        exit 0
+    fi
     if [[ "$hr_linked_probe" == 1 ]]; then verify_packaged_formal_linked_hr > >(tee -a "$logs/result.log"); else verify_packaged_formal_hr > >(tee -a "$logs/result.log"); fi
     exit 0
 fi

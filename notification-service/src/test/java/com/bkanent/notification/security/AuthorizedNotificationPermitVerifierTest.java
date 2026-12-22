@@ -85,6 +85,33 @@ class AuthorizedNotificationPermitVerifierTest {
     }
 
     @Test
+    void tradeVoidRequiresSeparateOnSiteScopeAndExactRecipient() throws Exception {
+        var keys=KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var p=new NotificationAuthorizationProperties();
+        p.setMarketingRightsLossEnabled(true);
+        var key="marketing-content-service-current";
+        p.setTrustedSystemCallers(Map.of(key,trustedCaller("marketing-content-service",ServiceIdentityCrypto.encodePublicKey(keys.getPublic()))));
+        var v=new AuthorizedNotificationPermitVerifier(p);
+        var title=AuthorizedNotificationPermit.TRADE_CASE_VOID_TITLE;
+        var body=AuthorizedNotificationPermit.TRADE_CASE_VOID_CONTENT;
+        var scene=AuthorizedNotificationPermit.TRADE_CASE_VOID_SCENE;
+        String trace="marketing-trade-case-void:892:22222222-2222-2222-2222-222222222222:42";
+        var cmd=new AuthorizedNotificationPermit("marketing-content-service",key,AuthorizedNotificationPermit.TRADE_CASE_VOID_OPERATION,
+                42L,scene,title,body,trace,MARKETING_ISSUED,MARKETING_ISSUED+30,
+                AuthorizedNotificationPermitSignature.payloadHash(scene,title,body),null);
+        var signed=AuthorizedNotificationPermitSignature.sign(cmd,keys.getPrivate());
+        assertRejected(v,signed);
+        p.setTradeCaseVoidEnabled(true);
+        assertDoesNotThrow(()->v.verify(signed,MARKETING_NOW));
+        assertThat(signed.matchesMarketingRightsLossScope()).isFalse();
+        assertThat(signed.matchesTradeCaseVoidScope()).isTrue();
+        assertThat(signed.tradeCaseVoidDepartment()).isEqualTo(892);
+        assertThatThrownBy(()->new AuthorizedNotificationPermit("marketing-content-service",key,cmd.operationCode(),
+                43L,scene,title,body,trace,cmd.issuedAtEpochSecond(),cmd.expiresAtEpochSecond(),cmd.payloadHash(),cmd.signature()))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void rejectsMarketingContentAndExpiryTamperingAndCrossCapabilityFields() throws Exception {
         var pair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var properties = new NotificationAuthorizationProperties();

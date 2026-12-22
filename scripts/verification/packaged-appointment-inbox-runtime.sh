@@ -33,6 +33,13 @@ PY
         caller-service: marketing-content-service
         public-key: $(cat "$w/marketing-derivative.pub")"
     fi
+    if [[ "${hr_trade_void_probe:-0}" == 1 ]]; then
+        inbox_listing_yaml=""
+        derivative_notice_yaml="    trade-case-void-enabled: true"
+        derivative_caller_yaml="      marketing-trade-void-rehearsal:
+        caller-service: marketing-content-service
+        public-key: $(cat "$w/marketing-trade-void.pub")"
+    fi
     local inbox_pw
     inbox_pw="$(openssl rand -hex 32)"
     sale_mysql_root <<SQL
@@ -84,10 +91,12 @@ YML
 }
 
 boot_appointment_inbox() {
-    local auth_endpoint=com.bkanent.common.rpc.AuthPermissionRpcService
+    local auth_endpoint=com.bkanent.common.rpc.AuthPermissionRpcService permission_query=""
+    # 与该原权限服务已实际导出的编码一致；不改站内签名校验或 Auth 合同。
+    if [[ "${hr_trade_void_probe:-0}" == 1 ]]; then permission_query="?serialization=fastjson2"; fi
     mapfile -t inbox_unused < <(names A2aBeaconRpcService MediaWorkerRpcService MemoryRpcService MemoryV2RpcService)
     boot notification-service notification "$notificationdb" "$notificationport" "$notificationrpc" "${inbox_unused[@]}" \
-        "-D$auth_endpoint=dubbo://[::1]:$authrpc/$auth_endpoint"
+        "-D$auth_endpoint=dubbo://[::1]:$authrpc/$auth_endpoint$permission_query"
 }
 
 read_appointment_inbox_join() {

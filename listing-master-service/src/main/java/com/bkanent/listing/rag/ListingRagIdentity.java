@@ -170,6 +170,19 @@ public class ListingRagIdentity {
                 authorization, authorityKeys, "listing.read", "listing.read.all");
     }
 
+    public void verifyTradeCaseStatus(ListingTradeCaseStatusCheck request,RagAuthEnvelope envelope) {
+        if(request==null||envelope==null||envelope.actorMode()!=RagActorMode.SERVICE
+                ||!ListingAcceptedPublicationCheck.MARKETING.equals(envelope.callerService()))
+            throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
+        var caller=properties.getTrustedCallers().get(envelope.keyId());
+        if(caller==null||!ListingAcceptedPublicationCheck.MARKETING.equals(caller.getCallerService()))
+            throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
+        // 仅此处准许 Marketing 系统精确核原成交状态；既不发送原凭证也不开房源读取权限。
+        RagRequestSigner.verify(envelope,RagCanonicalHash.requestHash(request),SERVICE,RagOperation.GET_STATUS,
+                request.requestId(),null,new RagSigningKey(envelope.keyId(),caller.getCallerService(),null,
+                        Set.of(RagOperation.GET_STATUS),bytes(caller.getSecret())),Instant.now());
+    }
+
     public com.bkanent.common.authz.AuthzRequestScope.Scope openAcceptedPublicationSource(
             ListingAcceptedPublicationCheck request,RagAuthEnvelope envelope,com.bkanent.common.authz.AuthzResponse authorization,
             com.bkanent.common.authz.RequestBinding ingress,java.util.Map<String,java.security.PublicKey> authorityKeys) {

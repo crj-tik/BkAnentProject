@@ -39,6 +39,8 @@ public final class AcceptedPublicationSiteDisplay {
     private final SiteDisplayGrantContinuity rights;
     private final Clock clock=Clock.systemUTC();
     private String headCursor="",lossCursor="";
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private TradeCaseSiteDisplay completedCases;
 
     public AcceptedPublicationSiteDisplay(JdbcTemplate jdbc,ObjectMapper json,PlatformTransactionManager manager,
             PublicationApplicationV2 applications,AcceptedPublicationListingSource listings,ReviewedImageArtifacts images){
@@ -64,6 +66,8 @@ public final class AcceptedPublicationSiteDisplay {
             if(n==null||!n.isObject()||n.size()!=1||!n.path("confirm").isBoolean()||!n.path("confirm").booleanValue())throw invalid();
         }catch(java.io.IOException malformed){throw invalid();}
         return ok(transact(()->{
+            if(completedCases!=null&&completedCases.handles(app.toString()))
+                return completedCases.show(app.toString(),command,payload,actor,path);
             var accepted=ledger.readAccepted(app,actor.company());
             var p=accepted.value().evidence();
             if(!operator(p,actor))throw denied();
@@ -118,6 +122,7 @@ public final class AcceptedPublicationSiteDisplay {
         var id=uuid(rawApp).toString();
         return ok(transact(()->{
             var path=ROOT+id+"/site-display";
+            if(completedCases!=null&&completedCases.handles(id))return completedCases.read(id,path);
             var read=allowed(id,path);
             var prior=get(id);
             if(prior.isEmpty())return new View(id,null,"NOT_DISPLAYED",read.canConfirm()&&origin(read.accepted()).isPresent(),null,null,List.of());
@@ -133,6 +138,7 @@ public final class AcceptedPublicationSiteDisplay {
         uuid(app);uuid(display);uuid(image);
         var path=ROOT+app+"/site-display/"+display+"/images/"+image;
         var result=transact(()->{
+            if(completedCases!=null&&completedCases.handles(app))return completedCases.pixels(app,display,image,path);
             var read=allowed(app,path);
             var d=get(app);
             if(d.isEmpty()||!d.get().id().equals(display))return Optional.<byte[]>empty();

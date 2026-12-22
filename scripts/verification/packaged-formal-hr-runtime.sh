@@ -41,6 +41,15 @@ hr_full_scope_args(){
     if [[ "${hr_internal_case_mq_probe:-0}" == 1 ]]; then
         hr_marketing_props+=(--marketing.hr-internal-case-mq.enabled=true)
     fi
+    if [[ "${hr_trade_void_probe:-0}" == 1 ]]; then
+        hr_listing_props+=(--listing.transfer-review.void-enabled=true)
+        hr_marketing_props+=(--marketing.publication.application-v2-site.enabled=true
+            --marketing.publication.application-v2.enabled=true
+            --marketing.publication.completed-case-site.enabled=true
+            --marketing.publication.completed-case-site.notice-interval-ms=1000
+            --marketing.publication.completed-case-site.notice-key-id=marketing-trade-void-rehearsal
+            "--marketing.publication.completed-case-site.notice-private-key-file=$w/marketing-trade-void.pem")
+    fi
     if [[ "${hr_store_original_review_probe:-0}" == 1 ]]; then
         hr_marketing_props+=("--$q.workflow-review-origin-enabled=true" "--$q.linked-store-review-case-enabled=true")
         hr_agent_props+=("--$q.linked-store-review-case-enabled=true")
@@ -83,8 +92,11 @@ hr_full_scope_args(){
     hr_marketing_rpc+=("$hr_rpc_arg")
     hr_full_rpc HrHandoffAgentExecutionRpc "$agentrpc" isolated-hr-case-agent 1.0.0
     hr_marketing_rpc+=("$hr_rpc_arg")
+    local permission_wire=fastjson2ctor
+    # AuthPermission 是既有普通 fastjson2 服务；独立 AuthAuthorization 等合同仍使用 ctor。
+    if [[ "${hr_trade_void_probe:-0}" == 1 ]]; then permission_wire=fastjson2; fi
     hr_marketing_rpc+=("-Dcom.bkanent.common.rpc.ListingMasterRpcService=dubbo://[::1]:$listingrpc/com.bkanent.common.rpc.ListingMasterRpcService?serialization=fastjson2ctor"
-        "-Dcom.bkanent.common.rpc.AuthPermissionRpcService=dubbo://[::1]:$authrpc/com.bkanent.common.rpc.AuthPermissionRpcService?serialization=fastjson2ctor")
+        "-Dcom.bkanent.common.rpc.AuthPermissionRpcService=dubbo://[::1]:$authrpc/com.bkanent.common.rpc.AuthPermissionRpcService?serialization=$permission_wire")
 }
 hr_full_rpc(){
     local iface="com.bkanent.common.authz.$1"
@@ -185,6 +197,22 @@ BEGIN
 END//
 DELIMITER ;
 SQL
+    fi
+    if [[ "${hr_trade_void_probe:-0}" == 1 ]]; then
+        printf '%s\n' ISOLATED_COMPLETED_TRADE_VOID_ONLY > "$w/hr-completed-trade-void"
+        sale_mysql_root bk_auth <<'SQL'
+INSERT INTO auth_role(id,role_code,role_name) VALUES (229,'TRADE_VOID_REVIEW_QA','合成独立作废审核');
+INSERT INTO user_account(id,username,password_hash,display_name,role_code,tenant_code,business_admin)
+ SELECT 229,'pilot-trade-void-review',password_hash,'合成独立作废审核','TRADE_VOID_REVIEW_QA',tenant_code,0 FROM user_account WHERE id=103;
+INSERT INTO auth_user_authorization_state(user_id,status) VALUES (229,'ACTIVE');
+INSERT INTO auth_user_role(user_id,role_id) VALUES (229,229);
+INSERT INTO auth_org_membership(user_id,org_id,is_primary) VALUES (229,891,1);
+INSERT INTO auth_role_permission(role_id,permission_code)
+ SELECT 11,permission_code FROM auth_permission WHERE active=1 AND permission_code='listing.transfer.void.initiate'
+ UNION ALL SELECT 229,permission_code FROM auth_permission WHERE active=1 AND permission_code='listing.transfer.void.confirm'
+ UNION ALL SELECT 228,permission_code FROM auth_permission WHERE active=1 AND permission_code='notification.message.read.own';
+SQL
+        [[ "$(sale_mysql_root bk_auth -e "SELECT GROUP_CONCAT(CONCAT(role_id,':',permission_code) ORDER BY role_id) FROM auth_role_permission WHERE permission_code LIKE 'listing.transfer.void.%'")" == '11:listing.transfer.void.initiate,229:listing.transfer.void.confirm' ]]
     fi
     if [[ "${hr_site_display_probe:-0}" == 1 ]]; then
         : > "$w/hr-site-display"

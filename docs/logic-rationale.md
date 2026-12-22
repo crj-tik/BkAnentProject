@@ -4769,3 +4769,11 @@
 **边界**　首送图文仅将确切 SAVE v1 至 OPEN v2 纳入既有正式四域交接。原选人、实际选择行、冻结 PNG、原有序清单与签名回执均须匹配，否则保持待核。现接手人从既有工作台按已知案号及版本看原待审摘要，不共享正文、图、会话或旧挑战，不重置期限、不获图片使用或发布权；不得从其他稿件、改稿或未知历史倒推同案。
 
 **位置与关联**　`HrHandoffStoreDraftJoin`、`MarketingHrFirstImageSelections`、`MarketingHrCaseLedger`、2920 受管迁移及[3.1 完整隔离验收](acceptance/marketing-studio-structured-draft-review.md)。复用 4.7 四域实际有效收据及 LR-548 的已有 Studio 边界，不增角色、公开业务路由或外部渠道。
+
+## LR-550 原成交作废、新案例准入、历史展示与独立许可分账
+
+**结论**　原办结后作废只追加管理员发起与另一名有专项权限者的确认。确认阻断新成功案例和真实首次使用；已存在的站内展示只通知原发布人，不代替逐项许可的独立撤回，也不改原成交、审批、展示、投递记录。
+
+**根因与边界**　原成交与审批证明业务出处，不等于材料权利；内部 MQ ACK 只证明入队，不证明已有站内展示。新增展示只认确切去识别后的原终审、原版本及逐项授权，原通知绑定此真实展示及原部门的具名发布人。首次入队占用和首发前均核 Listing 当前原成交，失败即拒；历史只读和原入队回执不被作废重写。原源检查与 Broker 发送不是同一事务，已经开始的原请求或迟到回执仍按原键保留，不能自动补投或当外发。
+
+**位置与关联**　`ListingCompletedTransferVoidLedger`、`ListingTradeCaseStatus`、`CasePublicationQueueWorkflow`、`TradeCaseSiteDisplay`、`TradeCaseVoidNotices`、2930/2940 受管迁移及[6.6 隔离验收](acceptance/marketing-completed-trade-void.md)。独立失权沿原 LR-542 至 LR-545 边界；默认不开新写口，不向生产角色默认授予权限。

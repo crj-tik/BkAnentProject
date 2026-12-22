@@ -61,6 +61,7 @@ public interface ListingMapper extends BaseMapper<ListingEntity> {
             <choose>
                 <when test="completed">
                     AND l.status IN ('ON_SALE','SOLD')
+                    AND NOT EXISTS (SELECT 1 FROM listing_transfer_void_confirmation invalidated WHERE invalidated.completion_id=c.completion_id)
                     AND NOT EXISTS (SELECT 1 FROM listing_transfer_submission newer
                                     WHERE newer.signing_id=r.signing_id AND newer.evidence_revision &gt; c.evidence_revision)
                     AND NOT EXISTS (SELECT 1 FROM listing_transfer_return t

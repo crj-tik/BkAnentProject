@@ -38,7 +38,7 @@ public final class RagCanonicalHash {
             RagCandidateAuthorizationRequest.class, A2aBeaconBinding.class, ListingSubmissionOwnerVerifyRequest.class,
             ListingApprovalOwnerCheckRequest.class, ListingOwnerBindingVerifyRequest.class, ListingRegistrationOwnerVerifyRequest.class, ListingSigningIdentityRequest.class, ListingSigningBuyerRequest.class, ListingSigningSellerRequest.class, ListingSigningCorrectionIdentityRequest.class, ListingViewingAppointmentRequest.class,
             ListingViewingAppointmentEligibilityRequest.class,
-            ListingActualViewingCheckRequest.class, ListingDirectActualViewingCheckRequest.class, ListingTemporaryAppointmentRequest.class, ListingAppointmentHistoryRequest.class, ListingDirectInquiryVerifyRequest.class, ListingAcceptedPublicationCheck.class);
+            ListingActualViewingCheckRequest.class, ListingDirectActualViewingCheckRequest.class, ListingTemporaryAppointmentRequest.class, ListingAppointmentHistoryRequest.class, ListingDirectInquiryVerifyRequest.class, ListingAcceptedPublicationCheck.class, ListingTradeCaseStatusCheck.class);
     private static final Set<Class<?>> BUSINESS = Set.of(RagSearchRequest.class, RagRecallOptions.class,
             RagFusionOptions.class, RagFilter.class, RagValue.class, RagDocument.class, RagIndexEvent.class,
             RagStatusRequest.class, RagInspectRequest.class, RagProvisionRequest.class, RagReplayRequest.class,
@@ -66,6 +66,10 @@ public final class RagCanonicalHash {
     public static String requestHash(Object request) {
         RagContract.require(request != null && REQUESTS.contains(request.getClass()), "request");
         if (request instanceof RagSearchRequest search) request = search.normalized();
+        if (request instanceof ListingTradeCaseStatusCheck check) {
+            return hash(encode("rag.listing-trade-case-status.v1", List.of(check.requestId(),check.company(),
+                    check.author(),check.listing(),check.listingVersion(),check.basisRef()),false));
+        }
         if (request instanceof ListingAcceptedPublicationCheck check) {
             return hash(encode(check.version()==2?"rag.listing-accepted-site-display-check.v1":"rag.listing-accepted-publication-check.v1",
                     List.of(check.version(),check.requestId(),

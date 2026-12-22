@@ -14,6 +14,8 @@ def seed(w,call,raw,login,author,source):
     reviewer=login('pilot-case-mq-review')
     lid=int(source['candidate']['listingRef']['sourceId'])
     use_group=(w/'hr-internal-case-group-mq').is_file()
+    trade_void=(w/'hr-completed-trade-void').is_file()
+    assert not trade_void or use_group
     # 本轮合成媒体生成员仅签名实际本地 HTTPS 对象；营销真实 API 登记并发布原作者的 V1 图。
     def chunk(label,payload):
         record=label+payload
@@ -45,7 +47,7 @@ def seed(w,call,raw,login,author,source):
         draft=call('POST',store,author,{'requestId':key+'-save','expectedRevision':0,'candidate':source['candidate']})
         root=store+'/'+draft['draftId']
         if use_group and which=='ack':
-            output.append(group_accepted(call,raw,login,author,officer,reviewer,draft,root,dest,dept,operator,[(image,sha),second]))
+            output.append(group_accepted(call,raw,login,author,officer,reviewer,draft,root,dest,dept,operator,[(image,sha),second],trade_void))
             continue
         nom=call('POST',root+'/image-candidates',author,{'requestId':key+'-candidate','revision':draft['revision'],
               'contentDigest':draft['contentDigest'],'marketingUse':'COMPLETED_CASE','imageUuid':image,'imageVersion':1,'imageHash':sha})
@@ -77,6 +79,11 @@ def seed(w,call,raw,login,author,source):
         for wrong in (author,reviewer,login('pilot-buyer')):
             call('POST',post,wrong,cmd,expect=403)
         call('POST',dest+'/trade-cases/first-send',officer,cmd,expect=400)
+        if trade_void:
+            # 原单图已真终审但从未申请投递或展示；不造已完成入队证。
+            output.append({'draftId':draft['draftId'],'decision':terminal['decisionId'],'post':post,
+                'input':cmd,'read':'/marketing/publication/trade-cases/'+draft['draftId']+'/revisions/1/queue-receipt'})
+            continue
         response=call('POST',post,officer,cmd,expect=200 if which=='ack' else 500)
         read='/marketing/publication/trade-cases/'+draft['draftId']+'/revisions/1/queue-receipt'
         original=call('GET',read,officer)
@@ -92,11 +99,12 @@ def seed(w,call,raw,login,author,source):
         output.append({'draftId':draft['draftId'],'receiptId':original['receiptId'],'messageKey':original['queueMessageKey'],
             'status':expect,'deadline':original['originalDeadline'],'decision':terminal['decisionId'],'department':str(dept),
             'read':read,'post':post,'input':cmd,'preview':preview_hash,'imageId':image,'imageHash':sha})
-    (w/'hr-case-mq-proof.json').write_text(json.dumps(output))
+    (w/'hr-case-mq-proof.json').write_text(json.dumps(output if not trade_void else [x for x in output if 'messageKey' in x]))
+    if trade_void:return output
     print('HR_MQ_REAL_INDEPENDENT_REVIEW_DEPT_ACK_AND_LOST_ORIGINAL_STATUS_SEED_OK',flush=True)
     return output
 
-def group_accepted(call,raw,login,author,officer,reviewer,draft,root,dest,dept,operator,pair):
+def group_accepted(call,raw,login,author,officer,reviewer,draft,root,dest,dept,operator,pair,trade_void=False):
     # 同一原稿真正整组确认、独立阅览、Listing 实时源记录及三个现行用权；第一第二图不可调序。
     c=draft['contentDigest'];v=draft['revision']; selected=[]
     for pos,(img,source) in enumerate(pair,1):
@@ -162,6 +170,7 @@ def group_accepted(call,raw,login,author,officer,reviewer,draft,root,dest,dept,o
     assert call('POST',post,officer,accept)==sent and call('GET',read,officer)==prior
     return {'draftId':draft['draftId'],'receiptId':prior['receiptId'],'messageKey':prior['queueMessageKey'],'status':prior['status'],
         'deadline':prior['originalDeadline'],'decision':decision['decisionId'],'department':str(dept),'read':read,'post':post,'input':accept,
+        **({'siteRightIds':parts} if trade_void else {}),
         'groupRef':{k:target[k] for k in ('draftId','revision','groupId','groupHash','confirmationId')},
         'orderedImages':[{'position':p,'assetId':x['imageUuid'],'version':x['imageVersion'],'contentHash':x['imageHash'],
                           'previewSha256':x['previewSha256']} for p,x in enumerate(selected,1)]}

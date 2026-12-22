@@ -118,6 +118,17 @@ public class ListingBusinessSourceRpcServiceImpl implements ListingBusinessSourc
         }
     }
 
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.bkanent.listing.service.ListingTradeCaseStatus tradeStatus;
+
+    @Override
+    public com.bkanent.common.rag.ListingTradeCaseStatusCheck.Status tradeCaseStatus(
+            com.bkanent.common.rag.ListingTradeCaseStatusCheck request,RagAuthEnvelope authentication) {
+        identity.verifyTradeCaseStatus(request,authentication);
+        if(tradeStatus==null)throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+        return tradeStatus.exact(request);
+    }
+
     @Override
     public boolean checkAcceptedPublication(com.bkanent.common.rag.ListingAcceptedPublicationCheck request,
             RagAuthEnvelope authentication,AuthzResponse authorization,com.bkanent.common.authz.RequestBinding ingress) {

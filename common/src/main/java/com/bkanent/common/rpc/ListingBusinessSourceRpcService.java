@@ -30,6 +30,10 @@ public interface ListingBusinessSourceRpcService {
             RagAuthEnvelope authentication,AuthzResponse authorization,com.bkanent.common.authz.RequestBinding ingress) {
         throw new com.bkanent.common.rag.RagException(com.bkanent.common.rag.RagErrorCode.DEPENDENCY_UNAVAILABLE);
     }
+    default com.bkanent.common.rag.ListingTradeCaseStatusCheck.Status tradeCaseStatus(
+            com.bkanent.common.rag.ListingTradeCaseStatusCheck request,RagAuthEnvelope authentication) {
+        throw new com.bkanent.common.rag.RagException(com.bkanent.common.rag.RagErrorCode.DEPENDENCY_UNAVAILABLE);
+    }
     ListingBusinessResponse<ListingSnapshotCheckItem> check(
             RagAuthorizedListingBusinessCheckRequest request, RagAuthEnvelope authentication, AuthzResponse authorization);
 }

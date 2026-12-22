@@ -548,6 +548,115 @@ public final class MarketingHrInternalCaseMq {
         });
     }
 
+    private record SiteLock(String packet,String draft,boolean group) { }
+    record SiteApproval(Consent consent,Decision decision) { }
+    record SiteMaterial(String asset,long version,String originalHash,String pngHash,int position) { }
+    record SiteEvidence(String title,String body,String contentDigest,List<SiteMaterial> pictures) { }
+
+    SiteApproval siteApproval(String decision){
+        var origin=one(jdbc.query("""
+            SELECT d.packet_id,c.draft_id,d.second_image_right_id FROM marketing_hr_internal_case_mq_approval d
+            JOIN marketing_hr_internal_case_mq_consent c ON c.packet_id=d.packet_id WHERE d.decision_id=?
+            """,(r,n)->new SiteLock(r.getString(1),r.getString(2),r.getString(3)!=null),decision));
+        // 原单图流程先锁稿头；双图原审查先锁 consent。历史读保留同锁序，不要求历史稿仍是当前版。
+        if(!origin.group())one(jdbc.queryForList("SELECT draft_id FROM marketing_trade_draft WHERE draft_id=? FOR UPDATE",
+                String.class,origin.draft()));
+        var c=readConsent(origin.packet(),true);var d=one(decisions(origin.packet()));
+        if(!d.id().equals(decision)||d.reviewer()==c.author()||!sha(d.digest()))throw denied();
+        return new SiteApproval(c,d);
+    }
+    void requireSitePublisher(SiteApproval a){
+        var c=a.consent();var who=departmentScope(PUBLISH,c.department());
+        if(who.actor()!=c.operator()||who.company()!=c.company())throw denied();
+    }
+    SiteEvidence proveNewSite(SiteApproval a,String command){
+        var c=a.consent();var d=a.decision();
+        requireSitePublisher(a);
+        if(d.second()==null){
+            lockForQueue(c.department(),new CaseFirstSendWorkflow.Command(1,d.id(),
+                    new CaseImageTarget(c.draft(),c.packet(),c.revision(),c.preview()),command,true,true));
+        }else{
+            var t=groupByHandoff("mgi-"+c.confirmation().substring(4));
+            lockForGroupQueue(c.department(),new CasePublicationQueueWorkflow.GroupCommand(1,d.id(),t,command,true));
+        }
+        // 重用同一原终审的逐项授权检验，但这里不创建任何投递占用或 ACK。
+        return siteEvidence(a);
+    }
+
+    SiteEvidence siteEvidence(SiteApproval a){
+        var c=a.consent();var d=a.decision();
+        var copy=one(jdbc.query("""
+            SELECT title,body,content_digest FROM marketing_trade_draft_revision
+              WHERE draft_id=? AND revision=? AND actor_user_id=? AND marketing_use='COMPLETED_CASE'
+            """,(r,n)->new SiteEvidence(r.getString(1),r.getString(2),HexFormat.of().formatHex(r.getBytes(3)),List.of()),
+            c.draft(),c.revision(),c.author()));
+        List<SiteMaterial> items;
+        if(d.second()==null){
+            items=jdbc.query("""
+                SELECT x.image_uuid,x.image_revision,x.image_hash,p.preview_hash
+                FROM marketing_trade_image_review_packet p
+                JOIN marketing_trade_image_candidate x ON x.candidate_id=p.candidate_id AND x.draft_id=p.draft_id
+                    AND x.revision=p.revision AND x.actor_user_id=p.actor_user_id
+                JOIN marketing_trade_image_internal_confirmation f ON f.packet_id=p.packet_id
+                    AND f.preview_hash=p.preview_hash AND f.actor_user_id=p.actor_user_id
+                WHERE p.packet_id=? AND p.draft_id=? AND p.revision=? AND p.actor_user_id=? AND f.confirmation_id=?
+                """,(r,n)->siteMaterial(r,1,1),c.packet(),c.draft(),c.revision(),c.author(),c.confirmation());
+            if(items.size()!=1||!items.get(0).pngHash().equals(c.preview()))throw conflict();
+        }else{
+            items=one(jdbc.query("""
+                SELECT x.image_uuid,x.image_revision,x.image_hash,g.preview_a_hash,
+                       y.image_uuid,y.image_revision,y.image_hash,g.preview_b_hash,g.group_hash
+                FROM marketing_trade_image_group_evidence g
+                JOIN marketing_trade_image_candidate x ON x.candidate_id=g.candidate_a_id AND x.draft_id=g.draft_id
+                    AND x.revision=g.revision AND x.actor_user_id=g.actor_user_id
+                JOIN marketing_trade_image_candidate y ON y.candidate_id=g.candidate_b_id AND y.draft_id=g.draft_id
+                    AND y.revision=g.revision AND y.actor_user_id=g.actor_user_id
+                JOIN marketing_trade_image_group_confirmation f ON f.group_id=g.group_id AND f.group_hash=g.group_hash
+                    AND f.actor_user_id=g.actor_user_id
+                WHERE g.group_id=? AND g.draft_id=? AND g.revision=? AND g.actor_user_id=? AND f.confirmation_id=?
+                """,(r,n)->{
+                    if(!HexFormat.of().formatHex(r.getBytes(9)).equals(c.frozen()))throw conflict();
+                    return List.of(siteMaterial(r,1,1),siteMaterial(r,5,2));
+                },c.packet(),c.draft(),c.revision(),c.author(),c.confirmation()));
+        }
+        if(items.stream().map(SiteMaterial::asset).distinct().count()!=items.size())throw conflict();
+        return new SiteEvidence(copy.title(),copy.body(),copy.contentDigest(),items);
+    }
+    private static SiteMaterial siteMaterial(java.sql.ResultSet r,int col,int position)throws java.sql.SQLException{
+        var id=r.getString(col);var version=r.getLong(col+1);var original=r.getString(col+2);
+        var png=HexFormat.of().formatHex(r.getBytes(col+3));
+        if(!uuid(id)||version<1||!sha(original)||original.equals(png))throw conflict();
+        return new SiteMaterial(id,version,original,png,position);
+    }
+
+    boolean hasSiteRight(SiteApproval a,SiteEvidence proof,int pos){
+        var c=a.consent();var d=a.decision();var id=pos==0?d.body():pos==1?d.image():d.second();
+        if(!uuid(id))return false;
+        String hash;
+        if(pos==0)hash=proof.contentDigest();
+        else if(d.second()==null)hash=proof.pictures().get(0).originalHash();
+        else{
+            var material=proof.pictures().get(pos-1);
+            String column=pos==1?"candidate_a_id":"candidate_b_id";
+            var candidate=one(jdbc.queryForList("SELECT "+column+" FROM marketing_trade_image_group_evidence WHERE group_id=?",
+                    String.class,c.packet()));
+            hash=DepartmentPublicationAuthority.frozenGroupImagePart(c.frozen(),pos,candidate,material.asset(),
+                    material.version(),material.originalHash(),material.pngHash());
+        }
+        var right=rightOptional(id).orElseThrow(MarketingHrInternalCaseMq::conflict);
+        return usable(right,c,partLabel(pos),hash)&&(d.second()==null||right.reviewer()==d.reviewer());
+    }
+
+    byte[] siteImage(SiteApproval a,SiteMaterial m){
+        var c=a.consent();
+        String sql=a.decision().second()==null
+                ?"SELECT preview_png FROM marketing_trade_image_review_packet WHERE packet_id=? AND draft_id=? AND revision=? AND actor_user_id=?"
+                :"SELECT preview_"+(m.position()==1?"a":"b")+"_png FROM marketing_trade_image_group_evidence WHERE group_id=? AND draft_id=? AND revision=? AND actor_user_id=?";
+        byte[] png=one(jdbc.query(sql,(r,n)->r.getBytes(1),c.packet(),c.draft(),c.revision(),c.author()));
+        if(png==null||png.length<45||!AuthzCanonicalHash.bodyHash(png).equals(m.pngHash()))throw conflict();
+        return png;
+    }
+
     private List<Decision> decisions(String packet){
         return jdbc.query("""
             SELECT decision_id,packet_id,reviewer_id,body_right_id,image_right_id,target_digest,

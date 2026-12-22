@@ -68,13 +68,17 @@ public final class ListingMybatisH2Fixture implements AutoCloseable {
         privateInfoMapper = session.getMapper(ListingPrivateInfoMapper.class);
     }
 
+    void clearMapperSessionCache() {
+        session.clearCache();
+    }
+
     public static void applyTradeMarketingMigrations(javax.sql.DataSource dataSource, java.nio.file.Path root) {
         // 真实迁移包含候选排除的相反决定表；两处签名 HTTP 夹具使用同一结构。
         for (String migration : java.util.List.of(
                 "20261209_listing_primary_signing", "20261209_listing_signing_approval",
                 "20261209_listing_signing_cancellation", "20261209_listing_transfer_submission",
                 "20261209_listing_transfer_completion", "20261210_listing_transfer_return",
-                "20261210_listing_transfer_termination")) {
+                "20261210_listing_transfer_termination", "20261216_listing_completed_transfer_void")) {
             var path = root.resolve("sql/migrations/" + migration + ".sql");
             new org.springframework.jdbc.datasource.init.ResourceDatabasePopulator(
                     new org.springframework.core.io.FileSystemResource(path)).execute(dataSource);

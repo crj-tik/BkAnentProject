@@ -527,7 +527,9 @@ def seed_completed_trade(old,buyer):
                'marketingUse':'COMPLETED_CASE','expectedListingVersion':'listing-v'+str(v),'expectedBasisRef':basis}
     draft=call('POST','/marketing/drafts/v2/trade',old,{'requestId':'hr-completed-trade-private-original','expectedRevision':0,'candidate':candidate})
     assert draft['status']=='DRAFT' and draft['revision']==1 and not draft['publishable']
-    return {'id':draft['draftId'],'candidate':candidate,'completion_id':completion['completionId']}
+    return {'id':draft['draftId'],'candidate':candidate,'completion_id':completion['completionId'],
+            **({'completion_path':regpath+'/transfer-review/completion','completion':completion}
+               if (w/'hr-completed-trade-void').is_file() else {})}
 
 def large_fixture_png(red=0x45):
     import struct,zlib
@@ -667,7 +669,13 @@ def site_positive(data,receiver,old,outsider,versions,phase):
         assert evidence['state']=='WITHDRAWN' and evidence['originalCutoffEpochMs']==cutoff
         print('HR_V2_SITE_COLD_EXACT_AFFECTED_UNRELATED_AND_ORIGINAL_CUTOFF_OK',flush=True)
 
-if phase=='seed':
+if phase in ('trade-void-warm','trade-void-cold'):
+    import runpy
+    from pathlib import Path
+    runpy.run_path(str(Path(__file__).with_name('packaged-completed-trade-void-probe.py')),init_globals={
+        'phase':phase,'w':w,'call':call,'raw':raw,'login':login,'mq_probe':mq_probe,
+        'seed_completed_trade':seed_completed_trade,'synthetic_document':synthetic_document})
+elif phase=='seed':
     seed=login('pilot-admin')
     people=((103,881),(105,881),(214,882))+(((215,881),(216,881)) if station else (((216,881),) if shared else ()))
     for person,shop in people:

@@ -18,6 +18,12 @@ public record AuthorizedNotificationPermit(
         String payloadHash,
         String signature) implements Serializable {
 
+    public static final String TRADE_CASE_VOID_OPERATION = "notification.message.send.marketing-trade-case-void";
+    public static final String TRADE_CASE_VOID_SCENE = "MARKETING_TRADE_CASE_VOID";
+    public static final String TRADE_CASE_VOID_TITLE = "已展示成交案例的原交易已作废";
+    public static final String TRADE_CASE_VOID_CONTENT = "原交易已确认作废。原站内展示和历史记录仍保留，不得新增成功案例。";
+    public static final String TRADE_CASE_VOID_PREFIX = "marketing-trade-case-void:";
+
     public static final String CUSTOMER_ENTRUST_REMINDER_OPERATION = "notification.message.send.entrust-reminder";
     public static final String CUSTOMER_ENTRUST_EXPIRING_SCENE = "CUSTOMER_ENTRUST_EXPIRING";
     public static final String MARKETING_RIGHTS_LOSS_OPERATION = "notification.message.send.marketing-rights-loss";
@@ -48,6 +54,7 @@ public record AuthorizedNotificationPermit(
 
     // Canonical UUID and recipient spellings keep one key per notice and recipient.
     private static final String NOTICE_RECIPIENT_SUFFIX = "[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}:([1-9][0-9]{0,18})";
+    private static final Pattern TRADE_CASE_VOID_KEY = Pattern.compile(TRADE_CASE_VOID_PREFIX+"[1-9][0-9]{0,18}:"+NOTICE_RECIPIENT_SUFFIX);
     private static final Pattern IMAGE_UPDATE_KEY = Pattern.compile(MARKETING_IMAGE_UPDATE_IDEMPOTENCY_PREFIX
             + NOTICE_RECIPIENT_SUFFIX);
     private static final Pattern LIBRARY_SHARE_WITHDRAWAL_KEY = Pattern.compile(
@@ -73,6 +80,7 @@ public record AuthorizedNotificationPermit(
                                 idempotencyKey, recipientUserId)
                         || derivativeWithdrawalScope(callerService, operationCode, sceneCode, idempotencyKey,
                                 recipientUserId, title, content)
+                        || tradeCaseVoidScope(callerService,operationCode,sceneCode,idempotencyKey,recipientUserId,title,content)
                         || listingAppointmentCancellationScope(callerService, operationCode, sceneCode, idempotencyKey,
                                 recipientUserId, title, content))
                 || issuedAtEpochSecond <= 0 || expiresAtEpochSecond <= issuedAtEpochSecond
@@ -88,7 +96,31 @@ public record AuthorizedNotificationPermit(
                 || matchesMarketingImageUpdateScope()
                 || matchesMarketingLibraryShareWithdrawalScope()
                 || matchesDerivativeWithdrawalScope()
-                || matchesListingAppointmentCancellationScope();
+                || matchesListingAppointmentCancellationScope()
+                || matchesTradeCaseVoidScope();
+    }
+
+    public boolean matchesTradeCaseVoidScope(){
+        return tradeCaseVoidScope(callerService,operationCode,sceneCode,idempotencyKey,recipientUserId,title,content);
+    }
+
+    private static boolean tradeCaseVoidScope(String caller,String operation,String scene,String key,long recipient,
+                                             String title,String content){
+        return "marketing-content-service".equals(caller)&&TRADE_CASE_VOID_OPERATION.equals(operation)
+                &&TRADE_CASE_VOID_SCENE.equals(scene)&&TRADE_CASE_VOID_TITLE.equals(title)&&TRADE_CASE_VOID_CONTENT.equals(content)
+                &&matchesNoticeRecipient(TRADE_CASE_VOID_KEY,key,recipient)&&tradeCaseVoidDepartment(key)>0;
+    }
+
+    public long tradeCaseVoidDepartment(){
+        return matchesTradeCaseVoidScope()?tradeCaseVoidDepartment(idempotencyKey):0;
+    }
+
+    private static long tradeCaseVoidDepartment(String key){
+        int start=TRADE_CASE_VOID_PREFIX.length();
+        int end=key.indexOf(':',start);
+        if(end<=start)return 0;
+        try{return Long.parseLong(key.substring(start,end));}
+        catch(NumberFormatException invalid){return 0;}
     }
 
     public boolean matchesMarketingImageUpdateScope() {

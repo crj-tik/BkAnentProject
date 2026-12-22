@@ -17,7 +17,7 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.function.Supplier;
 
-/** 办结后作废的隔离领域核心；不注册服务，也不提供默认授权器。 */
+/** 办结后作废只追加决定；不提供默认授权器。 */
 final class ListingCompletedTransferVoidLedger {
     enum Action {
         INITIATE("listing.transfer.void.initiate"), CONFIRM("listing.transfer.void.confirm");
@@ -25,7 +25,9 @@ final class ListingCompletedTransferVoidLedger {
         Action(String operation) { this.operation = operation; }
     }
 
-    enum Status { PENDING_REVIEW, VOID_CONFIRMED }
+    enum Status { NOT_PROPOSED, PENDING_REVIEW, VOID_CONFIRMED }
+
+    record View(String completionDigest, UUID proposalId, String proposalDigest, Status status) { }
 
     record Command(Action action, long listingId, UUID signingId, UUID completionId, UUID proposalId,
                    String completionDigest, String proposalDigest, String key) { }
@@ -60,6 +62,26 @@ final class ListingCompletedTransferVoidLedger {
         this.listing = Objects.requireNonNull(listing);
         this.authority = Objects.requireNonNull(authority);
         this.clock = Objects.requireNonNull(clock);
+    }
+
+    View inspect(Action action, long listingId, UUID signingId, UUID completionId) {
+        requireEnabled();
+        // 查询不伪造业务提案，只复用同一授权和原成交锁。
+        var scope = new Command(action, listingId, signingId, completionId, null, "0".repeat(64), null, "inspect");
+        var grant = current(scope);
+        return locked(scope, grant, () -> {
+            var source = loadSource(scope, grant.company());
+            var rows = proposals(completionId);
+            if (rows.isEmpty()) return new View(source.digest(), null, null, Status.NOT_PROPOSED);
+            var saved = rows.get(0);
+            verifyProposal(scope, source, grant.company(), saved);
+            int confirmed = jdbc.queryForObject("""
+                    SELECT COUNT(*) FROM listing_transfer_void_confirmation
+                    WHERE proposal_id=? AND completion_id=? AND proposer_user_id=? AND reviewer_user_id<>?
+                    """, Integer.class, saved.id().toString(), completionId.toString(), saved.proposer(), saved.proposer());
+            return new View(source.digest(), saved.id(), saved.digest(),
+                    confirmed == 1 ? Status.VOID_CONFIRMED : Status.PENDING_REVIEW);
+        });
     }
 
     Receipt initiate(Command command) {
@@ -160,6 +182,12 @@ final class ListingCompletedTransferVoidLedger {
     }
 
     private Source exactSource(Command command, long company) {
+        var source = loadSource(command, company);
+        if (!source.digest().equals(command.completionDigest())) throw conflict();
+        return source;
+    }
+
+    private Source loadSource(Command command, long company) {
         // 公司与版本来自原成交链；历史缺据不使用当前经纪人或门店补推。
         var rows = jdbc.query("""
                 SELECT r.registered_company_id, c.approval_id, c.hold_id, c.submission_id,
@@ -188,7 +216,6 @@ final class ListingCompletedTransferVoidLedger {
                 Long.toString(row.getLong(6)), hex(row.getBytes(7)), Long.toString(row.getLong(8)), Long.toString(row.getLong(9))), row.getLong(9)),
                 command.completionId().toString(), command.listingId(), command.signingId().toString(), company);
         if (rows.size() != 1) throw denied();
-        if (!rows.get(0).digest().equals(command.completionDigest())) throw conflict();
         return rows.get(0);
     }
 

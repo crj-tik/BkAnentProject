@@ -16,6 +16,9 @@ public class NotificationAuthorizationProperties extends AuthzIngressProperties 
     private boolean marketingImageUpdateEnabled;
     private boolean marketingLibraryShareWithdrawalEnabled;
     private boolean derivativeWithdrawalEnabled;
+    private boolean tradeCaseVoidEnabled;
+    public boolean isTradeCaseVoidEnabled(){return tradeCaseVoidEnabled;}
+    public void setTradeCaseVoidEnabled(boolean enabled){tradeCaseVoidEnabled=enabled;}
     private boolean listingAppointmentCancellationEnabled;
 
     public NotificationAuthorizationProperties() {

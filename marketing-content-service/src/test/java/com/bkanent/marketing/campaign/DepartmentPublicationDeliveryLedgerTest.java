@@ -200,7 +200,8 @@ class DepartmentPublicationDeliveryLedgerTest {
         var noQueue = new StaticListableBeanFactory();
         var queue = new CasePublicationQueueWorkflow(authority, ledger, manager,
                 noQueue.getBeanProvider(RocketMqPublicationQueue.class),
-                noQueue.getBeanProvider(CasePublicationQueueWorkflow.RightsVerifier.class));
+                noQueue.getBeanProvider(CasePublicationQueueWorkflow.RightsVerifier.class),
+                new TradeCaseListingStatusClient(jdbc));
         var freshGroup = new CasePublicationQueueWorkflow.GroupCommand(1, groupRequest.decisionId(), group, "new-group", true);
         var freshSingle = new CaseFirstSendWorkflow.Command(1, singleRequest.decisionId(), single, "new-single", true);
         assertThat(assertThrows(CampaignDomainException.class, () -> queue.enqueueGroup(7, freshGroup)).code())

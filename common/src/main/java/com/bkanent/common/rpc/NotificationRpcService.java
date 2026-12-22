@@ -11,6 +11,11 @@ public interface NotificationRpcService {
                 com.bkanent.common.authz.AuthzErrorCode.AUTHENTICATION_REQUIRED);
     }
 
+    /** 真站内成交展示作废提醒，重放仅返回原本人通知编号。 */
+    default Long sendAuthorizedTradeCaseVoid(AuthorizedNotificationPermit permit) {
+        throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.AUTHENTICATION_REQUIRED);
+    }
+
     /** 原发布人失权通知的站内持久回执，不代表站外已下架。 */
     default Long sendAuthorizedPublicationLossReceipt(AuthorizedNotificationPermit permit) {
         throw new com.bkanent.common.authz.AuthzException(

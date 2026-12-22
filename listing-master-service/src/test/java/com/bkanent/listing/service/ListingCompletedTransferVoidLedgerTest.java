@@ -123,7 +123,11 @@ class ListingCompletedTransferVoidLedgerTest {
             var original = f.oldCutoff();
             var administrator = f.actor(21, true);
             var reviewer = f.actor(22, false);
+            assertEquals(new View(basis(50), null, null, Status.NOT_PROPOSED),
+                    administrator.inspect(Action.INITIATE, 42, SIGN, COMPLETE));
             var proposal = administrator.initiate(initiate("apply", basis(50)));
+            assertEquals(new View(basis(50), proposal.id(), proposal.proposalDigest(), Status.PENDING_REVIEW),
+                    reviewer.inspect(Action.CONFIRM, 42, SIGN, COMPLETE));
             assertEquals(Status.PENDING_REVIEW, proposal.status());
             assertEquals(proposal, administrator.initiate(initiate("apply", basis(50))));
             assertEquals(0, f.decisions());
@@ -144,6 +148,8 @@ class ListingCompletedTransferVoidLedgerTest {
             var decision = reviewer.confirm(confirm(proposal, "approve"));
             assertEquals(Status.VOID_CONFIRMED, decision.status());
             assertEquals(decision, reviewer.confirm(confirm(proposal, "approve")));
+            assertEquals(new View(basis(50), proposal.id(), proposal.proposalDigest(), Status.VOID_CONFIRMED),
+                    reviewer.inspect(Action.CONFIRM, 42, SIGN, COMPLETE));
             assertEquals(proposal, administrator.initiate(initiate("apply", basis(50))));
             assertEquals(original, f.oldCutoff());
             assertEquals("SOLD", f.jdbc.queryForObject("SELECT status FROM listing_info WHERE id=42", String.class));
@@ -214,6 +220,35 @@ class ListingCompletedTransferVoidLedgerTest {
             } finally {
                 pool.shutdownNow();
             }
+        }
+    }
+
+    @Test void actualCandidateAndScopedTradeBasisExcludeOnlyConfirmedVoid() {
+        try (var f = new Fixture()) {
+            f.jdbc.update("INSERT INTO listing_signing_primary_hold(listing_id,hold_id,signing_id,held_ms) VALUES(42,?,?,1)",
+                    HOLD.toString(),SIGN.toString());
+            var current = new ListingTradeCaseStatus(f.jdbc,f.listing,f.tx);
+            var fact = com.bkanent.common.listing.ListingCompletedTransferBasis.of(42,50,COMPLETE.toString(),6);
+            var q = new com.bkanent.common.rag.ListingTradeCaseStatusCheck(id(9).toString(),50,11,42,50,fact);
+            assertEquals("ACTIVE",current.exact(q).state());
+            assertEquals(1,f.schema.listingMapper.selectTradeMarketingCandidates(true,null,2,11L,101L,42L,
+                    java.util.Set.of(),java.util.Set.of()).size());
+            var p = f.actor(21,true).initiate(initiate("propose",basis(50)));
+            assertEquals("ACTIVE",current.exact(q).state());
+            var receipt=f.actor(22,false).confirm(confirm(p,"review"));
+            var status=current.exact(q);
+            assertEquals("VOID",status.state());
+            assertEquals(receipt.id().toString(),status.confirmationId());
+            assertEquals(receipt.recordedMs(),status.recordedMs());
+            assertEquals("UNKNOWN",current.exact(new com.bkanent.common.rag.ListingTradeCaseStatusCheck(
+                    id(10).toString(),50,12,42,50,fact)).state());
+            assertEquals("UNKNOWN",current.exact(new com.bkanent.common.rag.ListingTradeCaseStatusCheck(
+                    id(11).toString(),50,11,42,51,fact)).state());
+            // 新真实请求不沿用这只测试 SqlSession 缓存的作废前查询；保留原参数验证同一精确来源。
+            f.schema.clearMapperSessionCache();
+            assertTrue(f.schema.listingMapper.selectTradeMarketingCandidates(true,null,2,11L,101L,42L,
+                    java.util.Set.of(),java.util.Set.of()).isEmpty());
+            assertEquals(8L,f.oldCutoff().get("CONFIRMED_MS"));
         }
     }
 
