@@ -23,6 +23,20 @@ INSERT INTO bk_auth.auth_user_authorization_state(user_id,status) VALUES(190,'AC
 INSERT INTO bk_auth.auth_user_role(user_id,role_id) VALUES(190,13);
 INSERT INTO bk_auth.auth_org_membership(user_id,org_id,is_primary) VALUES(190,81,1);
 INSERT INTO bk_auth.auth_user_business_identity VALUES(190,'BROKER',490);
+SQL
+    if [[ "${derivative_site_probe:-0}" == 1 ]]; then
+        # 整案根图会走签名 Media 与真实出版；这里只准备另一个隔离兄弟分支人员。
+        sale_mysql_root <<'SQL'
+INSERT INTO bk_auth.user_account(id,username,password_hash,display_name,role_code,tenant_code,business_admin)
+SELECT 191,'pilot-derivative-g2',password_hash,'隔离未受撤回的兄弟分支','BROKER',tenant_code,0 FROM bk_auth.user_account WHERE id=105;
+INSERT INTO bk_auth.auth_user_authorization_state(user_id,status) VALUES(191,'ACTIVE');
+INSERT INTO bk_auth.auth_user_role(user_id,role_id) VALUES(191,13);
+INSERT INTO bk_auth.auth_org_membership(user_id,org_id,is_primary) VALUES(191,81,1);
+INSERT INTO bk_auth.auth_user_business_identity VALUES(191,'BROKER',491);
+SQL
+        return
+    fi
+    sale_mysql_root <<SQL
 INSERT INTO bk_marketing.marketing_draft_image_batch(batch_id,owner_user_id)
 VALUES ('1bff7980-01af-4890-b5c9-a3889508d89a',103);
 INSERT INTO bk_marketing.marketing_draft_image_success(batch_id,item_id,image_uuid,image_revision,image_hash)

@@ -165,6 +165,9 @@ else
 fi
 [[ "$derivative_inbox" == 0 || ( "$derivative_inbox" == 1 && "$mode" == --source-only
     && "$viewing_inbox_chain" == 0 && "$appointment_inbox" == 0 && "$registration_day_probe" == 0 ) ]] || exit 64
+derivative_site_probe="${BK_DERIVATIVE_SITE_G1_G2_NATIVE:-0}"
+[[ "$derivative_site_probe" == 0 || ( "$derivative_site_probe" == 1 && "$derivative_inbox" == 1
+    && "$external_loss_inbox" == 0 && "$application_v2_probe" == 1 && "$application_v2_queue_probe" == 0 ) ]] || exit 64
 [[ "$independent_text_probe" == 0 || ( "$independent_text_probe" == 1 && "$mode" == --source-only
     && "$registration_day_probe" == 0 && "$viewing_inbox_chain" == 0 && "$derivative_inbox" == 0 && "$appointment_inbox" == 0 ) ]] || exit 64
 [[ ( ( "$registration_day_probe" == 1 || "$viewing_inbox_chain" == 1 || "$derivative_inbox" == 1 || "$independent_text_probe" == 1 || "$store_save_probe" == 1 ) && "${BK_LISTING_ORIGIN_LOCAL_TCP:-0}" == 1 )
@@ -391,7 +394,7 @@ stop_site_native(){
 }
 stop() {
     local original=$? pid
-    if [[ "${hr_site_display_probe:-0}" == 1 || "${application_v2_loss_probe:-0}" == 1 ]]; then stop_site_native "$original"; fi
+    if [[ "${hr_site_display_probe:-0}" == 1 || "${application_v2_loss_probe:-0}" == 1 || "${derivative_site_probe:-0}" == 1 ]]; then stop_site_native "$original"; fi
     for pid in "${app_pids[@]}" "${pids[@]}" ${redis_pid:-} ${broker:-} ${ns:-} ${sale_mysql_pid:-}; do kill "$pid" 2>/dev/null || true; done
     wait 2>/dev/null || true
     rm -rf -- "$w"
@@ -1570,7 +1573,7 @@ if [[ "$independent_text_probe" == 1 ]]; then
     exit 0
 fi
 if "$live_sale"; then boot_live_sale_agent_and_memory; fi
-if [[ "$derivative_inbox" == 1 ]]; then
+if [[ "$derivative_inbox" == 1 && "$derivative_site_probe" == 0 ]]; then
     boot_packaged_gateway
     if [[ "$external_loss_inbox" == 1 ]]; then verify_external_loss_inbox
     else verify_derivative_inbox; fi
@@ -1593,7 +1596,14 @@ if [[ "$application_v2_probe" == 1 ]]; then
         v2_queue_props+=(--marketing.publication.application-v2-site.enabled=true
                          --marketing.publication.application-v2-loss-read.enabled=true)
     fi
-    for service in auth customer listing marketing memory agent gateway; do wait_frontend_mq_app_rpc "$service"; done
+    v2_apps=(auth customer listing marketing memory agent gateway)
+    if [[ "$derivative_site_probe" == 1 ]]; then
+        : > "$w/application-v2-derivative-site-probe"
+        v2_apps=(auth notification customer listing marketing memory agent gateway)
+        v2_queue_props+=(--marketing.publication.application-v2-site.enabled=true
+            --marketing.publication.application-v2-loss-read.enabled=true --marketing.publication.derivative-site.enabled=true)
+    fi
+    for service in "${v2_apps[@]}"; do wait_frontend_mq_app_rpc "$service"; done
     target=$(python3 -c 'import uuid;print(uuid.uuid4())')
     mkdir -m 700 "$w/application-v2-media-classes"
     "${JAVA_HOME:+$JAVA_HOME/bin/}javac" -cp "$cp" -d "$w/application-v2-media-classes" "$p/fixtures/PackagedV2ApplicationMedia.java"
@@ -1619,7 +1629,7 @@ SQL
     epoch="$(sale_mysql_root bk_auth -e 'SELECT credential_epoch FROM auth_user_authorization_state WHERE user_id=228')"
     [[ "$epoch" =~ ^[1-9][0-9]*$ ]]
     sale_mysql_root bk_marketing -e "INSERT INTO marketing_independent_text_department_target VALUES ('$target',50,892,1,1); INSERT INTO marketing_independent_text_department_grant VALUES ('$target',228,1,1,$epoch,1)"
-    if [[ "$application_v2_loss_probe" == 1 ]]; then
+    if [[ "$application_v2_loss_probe" == 1 || "$derivative_site_probe" == 1 ]]; then
         local_loss_control_target=$(python3 -c 'import uuid;print(uuid.uuid4())')
         printf '%s\n' "$local_loss_control_target" > "$w/application-v2-loss-control-target"
         # 每公司每部门只能有一个站内目标；对照目标使用另一真实部门和具名操作者。
@@ -1645,7 +1655,7 @@ SQL
     [[ "$(sale_mysql_root bk_marketing -e "SELECT CONCAT((SELECT COUNT(*) FROM marketing_application_body_work),':',(SELECT COUNT(*) FROM marketing_application_target_binding),':',(SELECT COUNT(*) FROM marketing_v2_publication_application),':',(SELECT COUNT(*) FROM marketing_application_body_fingerprint))")" == 0:0:0:0 ]]
     stop_packaged_apps
     app_stage=-application-v2-warm
-    for service in auth customer listing marketing memory agent gateway; do
+    for service in "${v2_apps[@]}"; do
         case "$service" in
             marketing) launch_packaged_app "$service" --marketing.publication.application-v2.enabled=true --marketing.publication.work-grant.enabled=true "${v2_queue_props[@]}" \
                 --marketing.image-evidence.key-id=application-v2-media "--marketing.image-evidence.public-key=$(cat "$w/application-v2-media.pub")" ;;
@@ -1761,6 +1771,35 @@ SQL
             v2_application_loss_snapshot > "$w/application-v2-loss.before"
         fi
         echo PUBLICATION_V2_QUEUE_NATIVE_PHYSICAL_LATE_ACK_AND_TRUE_ORIGINAL_LOSS_CORRELATION_OK | tee -a "$logs/result.log"
+    elif [[ "$derivative_site_probe" == 1 ]]; then
+        # 不沿用纯申请的示例计数。确切核对两笔实际展示、一次独立权失效和两个站内原收件。
+        [[ "$(sale_mysql_root bk_marketing -e "SELECT CONCAT((SELECT COUNT(*) FROM marketing_v2_publication_site_display),':',
+            (SELECT COUNT(*) FROM marketing_v2_publication_site_material),':',
+            (SELECT COUNT(*) FROM marketing_v2_publication_site_loss WHERE withdrawn_ms>=loss_ms AND cutoff_ms=loss_ms),':',
+            (SELECT COUNT(*) FROM marketing_v2_publication_queue_attempt))")" == 2:4:1:0 ]]
+        for _ in $(seq 1 40); do
+            derivative_inbox_join > "$w/derivative-notice.before"
+            [[ "$(wc -l < "$w/derivative-notice.before" | tr -d '[:space:]')" == 2 ]] && break
+            sleep .25
+        done
+        [[ "$(wc -l < "$w/derivative-notice.before" | tr -d '[:space:]')" == 2 ]]
+        [[ "$(sale_mysql_root -e 'SELECT COUNT(*) FROM bk_notification.notification_record')" == 2 ]]
+        derivative_site_snapshot() {
+            sale_mysql_root bk_marketing -e "
+              SELECT image_uuid,creator_id,source_uuid,source_revision,source_hash,direct_grant_id,content_hash
+                FROM marketing_root_derivative_draft ORDER BY image_uuid;
+              SELECT publication_id,image_uuid,content_hash,SHA2(png_bytes,256),published_at
+                FROM marketing_root_derivative_publication ORDER BY image_uuid;
+              SELECT draft_content_id,draft_revision_no,image_uuid,selected_image_revision,selected_image_hash,selected_by
+                FROM marketing_draft_derivative_selection ORDER BY draft_content_id,draft_revision_no,image_uuid;
+              SELECT display_id,application_id,approval_id,publisher_id,shown_at_ms
+                FROM marketing_v2_publication_site_display ORDER BY display_id;
+              SELECT display_id,position_no,loss_grant_id,loss_ms,cutoff_ms,withdrawn_ms
+                FROM marketing_v2_publication_site_loss ORDER BY display_id,position_no;
+              SELECT COUNT(*) FROM marketing_v2_publication_queue_attempt;"
+        }
+        derivative_site_snapshot > "$w/derivative-site.before"
+        echo DERIVATIVE_G1_NATIVE_PHYSICAL_TWO_SITE_TARGETS_AND_TWO_STATION_NOTICES_OK | tee -a "$logs/result.log"
     else
         [[ "$(sale_mysql_root bk_marketing -e "SELECT CONCAT(SUM(state='ACCEPTED'),':',SUM(state='RETURNED_TO_DRAFT'),':',SUM(state='PENDING')) FROM marketing_v2_publication_application")" == 6:6:0 ]]
     fi
@@ -1771,7 +1810,7 @@ SQL
     restart_sale_mysql
     start_sale_redis cold
     app_stage=-application-v2-cold
-    for service in auth customer listing marketing memory agent gateway; do
+    for service in "${v2_apps[@]}"; do
         case "$service" in
             marketing) launch_packaged_app "$service" --marketing.publication.application-v2.enabled=true --marketing.publication.work-grant.enabled=true "${v2_queue_props[@]}" \
                 --marketing.image-evidence.key-id=application-v2-media "--marketing.image-evidence.public-key=$(cat "$w/application-v2-media.pub")" ;;
@@ -1801,6 +1840,11 @@ SQL
         diff -q <(grep '^MQ_COLD_SNAPSHOT ' "$w/application-v2-queue.broker-before") \
             <(grep '^MQ_COLD_SNAPSHOT ' "$w/application-v2-queue.broker-after")
         echo PUBLICATION_V2_QUEUE_NATIVE_COLD_MYSQL_EXACT_AND_BROKER_NO_DUPLICATE_OK | tee -a "$logs/result.log"
+    elif [[ "$derivative_site_probe" == 1 ]]; then
+        diff -q "$w/derivative-notice.before" <(derivative_inbox_join)
+        diff -q "$w/derivative-site.before" <(derivative_site_snapshot)
+        [[ "$(sale_mysql_root -e 'SELECT COUNT(*) FROM bk_notification.notification_record')" == 2 ]]
+        echo DERIVATIVE_G1_NATIVE_COLD_ACTUAL_SITE_AND_ORIGINAL_STATION_RECEIPTS_OK | tee -a "$logs/result.log"
     else
         echo PUBLICATION_APPLICATION_V2_NATIVE_COLD_EXACT_RECEIPTS_AND_ZERO_DELIVERY_OK | tee -a "$logs/result.log"
     fi

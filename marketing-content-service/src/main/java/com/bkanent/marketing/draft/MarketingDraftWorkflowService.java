@@ -410,7 +410,7 @@ public class MarketingDraftWorkflowService {
         if (licensed == null) {
             if (store.activeLicensedReview(contentId, revision, owner) != null) return null;
             try {
-                var current = images.lockLatestVisible(refs, owner);
+                var current = images.lockLatestReviewVisible(refs, owner);
                 state = current.equals(refs) ? ReviewImageState.CURRENT : ReviewImageState.UPDATE_AVAILABLE;
             } catch (AuthzException unavailable) {
                 if (unavailable.code() != AuthzErrorCode.PERMISSION_DENIED
@@ -566,7 +566,7 @@ public class MarketingDraftWorkflowService {
         var draft = activeDraft(task);
         if (draft == null) return draftUnavailable(result);
         if (task.stage() == Stage.REVIEW && SUBMIT_WITH_IMAGES.equals(task.action())
-                && !images.lockCurrentPublications(imageRefs(draft.view().path("assetRefs")), task.owner())) {
+                && !images.lockCurrentReviewPublications(imageRefs(draft.view().path("assetRefs")), task.owner())) {
             // 旧图版或共享权限变更后，不能记录旧决定，也不能触发后续房源复核。
             releaseReview(draft);
             return imageSelectionChanged(result);
@@ -648,7 +648,7 @@ public class MarketingDraftWorkflowService {
                 releaseReview(draft);
                 return imageUseNotVerified(result);
             }
-            if (!licensed && !images.lockCurrentPublications(refs, task.owner())) {
+            if (!licensed && !images.lockCurrentReviewPublications(refs, task.owner())) {
                 releaseReview(draft);
                 return imageSelectionChanged(result);
             }

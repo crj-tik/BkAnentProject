@@ -27,6 +27,12 @@ target=(w/'application-v2-target').read_text().strip()
 queue_mode=(w/'application-v2-queue-probe').is_file()
 loss_mode=(w/'application-v2-loss-probe').is_file()
 restore_mode=(w/'application-v2-site-restore-probe').is_file()
+derivative_site_mode=(w/'application-v2-derivative-site-probe').is_file()
+
+def derivative_suite(mode,**extra):
+    runpy.run_path(str(here/'packaged-derivative-marketing-site-probe.py'),init_globals={
+        'mode':mode,'port':port,'w':w,'target':target,'call':call,'login':login,
+        'pictured':pictured,'operator':operator,'broker':broker,**extra})
 
 def site_path(app):
     return '/marketing/publication/v2/applications/'+app
@@ -233,6 +239,9 @@ if queue_mode and stage in ('queue-not-sent','queue-fresh-retry','queue-unknown'
                 exact_recovery(site['recovery'],site,broker,operator)
                 print('PUBLICATION_V2_SITE_RESTORE_NATIVE_COLD_REAL_NEW_PNG_OLD_DISPLAY_STILL_HIDDEN_OK',flush=True)
     sys.exit(0)
+if stage=='cold' and derivative_site_mode:
+    derivative_suite('cold')
+    sys.exit(0)
 if stage=='cold':
     for uri,body,expected in json.loads((w/'application-v2-replays.json').read_text()):
         assert call(uri,body,broker)==expected
@@ -292,12 +301,13 @@ def approve(path,session,ref,suffix,assets=None,who=None):
     return approved['draft']['ref']
 
 replays=[]
-def apply(path,session,ref,suffix,state):
+def apply(path,session,ref,suffix,state,who=None,site_target=None):
+    who=who or broker
     body={'sessionId':session,'requestId':session+'-request-'+suffix,'type':'APPLY_PUBLICATION',
-        'draft':ref,'channel':'XIAOHONGSHU','targetRef':target}
-    result=call(path+'/commands',body,broker)
+        'draft':ref,'channel':'XIAOHONGSHU','targetRef':site_target or target}
+    result=call(path+'/commands',body,who)
     assert result['publicationApplication']['state']==state
-    assert call(path+'/commands',body,broker)==result
+    assert call(path+'/commands',body,who)==result
     replays.append((path+'/commands',body,result))
     return result
 
@@ -347,6 +357,11 @@ def material(channel_actor,actor_number,color,on_first_publish=None):
     call(lib+'/publish',{'version':2,'contentHash':digest},channel_actor)
     if actor_number!=103:call(lib+'/scope',{'scope':'STORE'},channel_actor,method='PUT')
     return {'assetId':image,'version':2,'contentHash':digest},lib
+
+if derivative_site_mode:
+    derivative_suite('warm',material=material,png=png,run=run,approve=approve,apply=apply,
+                     artist=artist,reviewer=reviewer,admin=admin,listing_ref=listing_ref)
+    sys.exit(0)
 
 if queue_mode:
     # 原版本两张确切图使用两个真实许可；先受理，再分别真实撤回、到期，之后部门按原申请确认。

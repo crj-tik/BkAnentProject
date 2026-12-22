@@ -4737,3 +4737,11 @@
 **根因**　申请需要当时的权利，而恢复展示还需要本人做出新的确认，两者不是一件事。单靠新受理时间无法证明本人重新确认；用真实原展示失权时点和当前稿版的本人确认时间比较，也不因处置扫描尚未写入而绕过新确认。原截止不变，不能为恢复动作新发 MQ。
 
 **位置与关联**　`AcceptedPublicationSiteDisplay.requireFreshConfirmation`、`SiteDisplayReconfirmationTest`、[4.6 隔离验收](acceptance/marketing-site-reconfirmation.md)；关联 LR-542/543/544。仅已有的站内展示能力，权限与外部状态不变。
+
+## LR-546 衍生创作失权与站内营销展示采用各自的原许可
+
+**结论**　撤 G1 按许可依赖暂停全部后代的新制作、选用、审核继续和首次发布，不暂停 G2，不删除旧稿、原作者或原来源。确有独立有效发布权的原站内展示继续，只有该目标最后的发布权失效才即时撤回；不把根许可、图库共享或 MQ 回执推定为展示权。
+
+**根因**　旧营销选材只认原图图库外键，不能拿衍生成品假充原图。新增类型明确的衍生选用关系，保留原图原外键，绑定同一稿版与已发布不可变衍生成品。已有本人待审复核沿其确切 REVIEW 签名重核当前链，不能凭审核权新选图、送审或发起申请。既有独立许可与真实展示的历史仍由原站内失权规则处理；既有通知只给真实受影响的成品收件人。
+
+**位置与关联**　`DerivativeMarketingAssets`、`DraftImageSelectionService`、`ReviewedImageArtifacts`、2910 受管迁移和[4.10 隔离验收](acceptance/marketing-derivative-branch-withdrawal.md)；关联 LR-542/543/544/545。默认关闭，无旧数据补写、新角色或外部渠道。

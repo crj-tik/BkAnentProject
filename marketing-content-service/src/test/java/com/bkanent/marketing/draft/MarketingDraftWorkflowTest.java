@@ -472,6 +472,38 @@ class MarketingDraftWorkflowTest {
         System.out.println("SIGNED_V2_APPLICATION_REAL_DRAFT_AND_APPROVAL_ATOMIC_RETURN_WITH_NO_DISPATCH_OK");
     }
 
+    @Test
+    void signedExistingReviewChecksDerivativeWithoutGrantingNewWritesOrSkippingLineage() throws Exception {
+        jdbc.execute("CREATE TABLE marketing_root_derivative_draft(image_uuid VARCHAR(36) NOT NULL PRIMARY KEY)");
+        UUID image=UUID.randomUUID();
+        jdbc.update("INSERT INTO marketing_root_derivative_draft(image_uuid) VALUES(?)", image.toString());
+        var key=java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var lineage=mock(RootDerivativeGrantService.class);
+        var proof=new RootDerivativeGrantService.DistinctWorkAuthor(UUID.randomUUID(),SOURCE_HASH,17L,Instant.now());
+        when(lineage.lockDistinctWorkAuthor(image,11L,true)).thenReturn(proof);
+        var asset=new DerivativeMarketingAssets(jdbc,lineage);
+        try(var ignored=publicationApplicationIngress(key,17,8,REVIEW,"/marketing/test-derivative-review")) {
+            assertThat(asset.eligibleForReview(image,17,11L)).isEqualTo(proof);
+            assertThatThrownBy(()->asset.eligibleForReview(image,18,11L))
+                    .isInstanceOf(com.bkanent.common.authz.AuthzException.class)
+                    .extracting(e->((com.bkanent.common.authz.AuthzException)e).code())
+                    .isEqualTo(com.bkanent.common.authz.AuthzErrorCode.PERMISSION_DENIED);
+            assertThatThrownBy(()->asset.eligible(image,17,11L))
+                    .isInstanceOf(com.bkanent.common.authz.AuthzException.class)
+                    .extracting(e->((com.bkanent.common.authz.AuthzException)e).code())
+                    .isEqualTo(com.bkanent.common.authz.AuthzErrorCode.PERMISSION_DENIED);
+            when(lineage.lockDistinctWorkAuthor(image,11L,true)).thenThrow(new com.bkanent.common.authz.AuthzException(
+                    com.bkanent.common.authz.AuthzErrorCode.PERMISSION_DENIED));
+            assertThat(asset.eligibleForReview(image,17,11L)).isNull();
+        }
+        try(var ignored=publicationApplicationIngress(key,17,8,WRITE,"/marketing/test-derivative-write")) {
+            assertThatThrownBy(()->asset.eligibleForReview(image,17,11L))
+                    .isInstanceOf(com.bkanent.common.authz.AuthzException.class)
+                    .extracting(e->((com.bkanent.common.authz.AuthzException)e).code())
+                    .isEqualTo(com.bkanent.common.authz.AuthzErrorCode.PERMISSION_DENIED);
+        }
+    }
+
     private com.bkanent.common.authz.AuthzRequestScope.Scope publicationApplicationIngress(
             java.security.KeyPair key,long actor,long department,String op,String path) {
         var now=Instant.now();

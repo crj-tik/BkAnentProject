@@ -22,6 +22,9 @@ public class ReviewedImageArtifacts {
     private final Source source;
     private final AiImageLabelService labeler;
     private final org.springframework.beans.factory.ObjectProvider<DraftImageLibraryService> library;
+    private DerivativeMarketingAssets derivative;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void useDerivativeAssets(DerivativeMarketingAssets assets) { derivative=assets; }
 
     @org.springframework.beans.factory.annotation.Autowired
     public ReviewedImageArtifacts(JdbcTemplate jdbc, org.springframework.beans.factory.ObjectProvider<DraftImageLibraryService> library,
@@ -89,6 +92,8 @@ public class ReviewedImageArtifacts {
 
     /** Callers must first lock and verify current publication and reader scope. */
     byte[] readSource(ImageRef image) throws IOException {
+        // 审核只取已经授权选用的已发布正本，不读取衍生私稿或猜测同 UUID 的其他来源。
+        if(derivative!=null&&derivative.known(image.imageUuid()))return derivative.frozenPng(image);
         if (image.version() > 1) {
             var libraryService = library == null ? null : library.getIfAvailable();
             var edited = libraryService == null ? null : libraryService.readEdited(image);
@@ -178,7 +183,8 @@ public class ReviewedImageArtifacts {
         return Boolean.TRUE.equals(jdbc.query("""
                 SELECT 1 FROM marketing_draft_image_publication WHERE image_uuid=? AND image_revision=? AND image_hash=? FOR UPDATE
                 """, (org.springframework.jdbc.core.ResultSetExtractor<Boolean>) rs -> rs.next(),
-                image.imageUuid().toString(), image.version(), image.contentHash()));
+                image.imageUuid().toString(), image.version(), image.contentHash()))
+                ||derivative!=null&&derivative.known(image.imageUuid())&&derivative.exactFrozen(image);
     }
 
     public byte[] read(String draftId, long revision, ImageRef image) {

@@ -515,6 +515,12 @@ public class RootDerivativeGrantService {
         requireTransaction();
         var visible=AuthzRequestScope.requireCurrent().context();
         if(!Long.valueOf(company).equals(visible.companyId()))throw denied();
+        return lockDistinctWorkAuthor(work,company,false);
+    }
+
+    /** 营销新用图由已验证原人/公司调用；不可借历史作者位跳过当前创作许可链。 */
+    DistinctWorkAuthor lockDistinctWorkAuthor(UUID work,long company,boolean requireActiveLineage) {
+        requireTransaction();
         var parent=publishedParent(work,null);
         if(parent==null)return null;
         var path=lineage(parent);
@@ -539,8 +545,8 @@ public class RootDerivativeGrantService {
                 ||hr.author()!=parent.manager()||!Objects.equals(hr.producer(),hr.actualRequest())||!parent.hash().equals(hr.hash())
                 ||!validOriginHash(hr.ingress())||!validOriginHash(hr.scope())||!validOriginHash(hr.source())))throw denied();
         if(old==null&&hr==null)return null;
-        // 祖先站内创作许可撤回不会撤销本件独立发布许可；仅复核先前真实有效的来源链。
-        verifyLineage(path,false);
+        // 新选与新申请要求整链有效；已存在的独立营销使用仅核先前真实的作品来源。
+        verifyLineage(path,requireActiveLineage);
         for(var edge:path.edges()) {
             var revoked=revocation(edge.grant().toString());
             if(revoked!=null&&revoked.effectiveAt().isBefore(parent.publishedAt()))throw conflict();

@@ -2,6 +2,7 @@ package com.bkanent.marketing.campaign;
 
 import com.bkanent.common.authz.AuthzCanonicalHash;
 import com.bkanent.common.authz.AuthzErrorCode;
+import com.bkanent.marketing.draft.DerivativeMarketingAssets;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzRequestScope;
 import com.bkanent.common.model.ApiResponse;
@@ -42,6 +43,9 @@ public class PublicationApplicationV2 {
     private final Clock clock=Clock.systemUTC();
     @org.springframework.beans.factory.annotation.Value("${marketing.publication.application-v2-site.enabled:false}")
     private boolean siteOriginEnabled;
+    private DerivativeMarketingAssets derivative;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void useDerivativeAssets(DerivativeMarketingAssets assets) { derivative=assets; }
 
     public PublicationApplicationV2(JdbcTemplate jdbc) {
         this.jdbc=jdbc;
@@ -93,6 +97,10 @@ public class PublicationApplicationV2 {
             if(!image.path("version").isIntegralNumber()||!image.path("version").canConvertToLong()||version<=0
                     ||!digest.matches("[a-f0-9]{64}"))throw conflict();
             var media=media(company,id);
+            if(media==null&&derivative!=null){
+                var proof=derivative.eligible(id,owner,company);
+                if(proof!=null)media=new Media(proof.author(),1,proof.hash(),null,1);
+            }
             boolean exact=media!=null&&media.author()>0&&media.revision()==version&&digest.equals(media.hash());
             boolean available=exact&&live&&(media.listing()==null||Long.toString(media.listing()).equals(listing));
             var origin=exact&&media.listing()!=null&&live

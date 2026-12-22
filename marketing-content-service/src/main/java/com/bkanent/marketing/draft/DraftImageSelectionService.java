@@ -27,6 +27,9 @@ public class DraftImageSelectionService {
     private final JdbcTemplate jdbc;
     private final MarketingDraftJdbcStore drafts;
     private final DraftImageLibraryService library;
+    private DerivativeMarketingAssets derivative;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void useDerivativeAssets(DerivativeMarketingAssets assets) { derivative=assets; }
 
     DraftImageSelectionService(JdbcTemplate jdbc, MarketingDraftJdbcStore drafts) {
         this(jdbc, drafts, null);
@@ -66,16 +69,17 @@ public class DraftImageSelectionService {
         validate(image);
         var draft = editable(reference, actor);
         if (!image.equals(readable(image.imageUuid(), actor))) throw denied();
+        String table=selectionTable(image);
         jdbc.update("""
-                INSERT INTO marketing_draft_image_selection
+                INSERT INTO %s
                     (draft_content_id,draft_revision_no,image_uuid,selected_image_revision,selected_image_hash,selected_by)
                 VALUES (?,?,?,?,?,?) ON DUPLICATE KEY UPDATE
                     selected_image_revision=VALUES(selected_image_revision), selected_image_hash=VALUES(selected_image_hash)
-                """, draft.id(), draft.version(), image.imageUuid().toString(), image.version(), image.contentHash(), actor);
+                """.formatted(table), draft.id(), draft.version(), image.imageUuid().toString(), image.version(), image.contentHash(), actor);
         var saved = jdbc.query("""
-                SELECT selected_image_revision,selected_image_hash FROM marketing_draft_image_selection
+                SELECT selected_image_revision,selected_image_hash FROM %s
                 WHERE draft_content_id=? AND draft_revision_no=? AND image_uuid=? AND selected_by=? FOR UPDATE
-                """, (rs, row) -> new ImageRef(image.imageUuid(), rs.getLong(1), rs.getString(2)),
+                """.formatted(table), (rs, row) -> new ImageRef(image.imageUuid(), rs.getLong(1), rs.getString(2)),
                 draft.id(), draft.version(), image.imageUuid().toString(), actor).stream().findFirst().orElseThrow(DraftImageSelectionService::denied);
         if (!saved.equals(image)) throw stale();
         actor();
@@ -123,12 +127,31 @@ public class DraftImageSelectionService {
     }
 
     List<ImageRef> lockStoredSelections(String draftId, long revision, long owner) {
+        var original=lockSelectionsFrom("marketing_draft_image_selection",draftId,revision,owner);
+        if(derivative==null)return original;
+        var all=new java.util.ArrayList<>(original);
+        var current=lockSelectionsFrom("marketing_draft_derivative_selection",draftId,revision,owner);
+        var UUIDs=original.stream().map(ImageRef::imageUuid).collect(Collectors.toSet());
+        if(current.stream().anyMatch(ref->!UUIDs.add(ref.imageUuid())))throw stale();
+        all.addAll(current);
+        all.sort(Comparator.comparing(ref -> ref.imageUuid().toString()));
+        return all;
+    }
+
+    private List<ImageRef> lockSelectionsFrom(String table,String draftId,long revision,long owner){
         return jdbc.query("""
                 SELECT image_uuid,selected_image_revision,selected_image_hash
-                FROM marketing_draft_image_selection
+                FROM %s
                 WHERE draft_content_id=? AND draft_revision_no=? AND selected_by=? ORDER BY image_uuid FOR UPDATE
-                """, (rs, n) -> new ImageRef(UUID.fromString(rs.getString(1)), rs.getLong(2), rs.getString(3)),
-                draftId, revision, owner);
+                """.formatted(table),(rs,n)->new ImageRef(UUID.fromString(rs.getString(1)),rs.getLong(2),rs.getString(3)),
+                draftId,revision,owner);
+    }
+
+    private String selectionTable(ImageRef image) {
+        // 原图继续使用原 FK；历史复制只留原引用，不恢复已撤回的用权。
+        if(derivative==null||!derivative.known(image.imageUuid()))return "marketing_draft_image_selection";
+        if(!derivative.exactFrozen(image))throw stale();
+        return "marketing_draft_derivative_selection";
     }
 
     /**
@@ -170,19 +193,20 @@ public class DraftImageSelectionService {
             source = previous;
         }
         for (var image : selected) {
+            String table=selectionTable(image);
             int copied = jdbc.update("""
-                    INSERT INTO marketing_draft_image_selection
+                    INSERT INTO %s
                         (draft_content_id,draft_revision_no,image_uuid,selected_image_revision,selected_image_hash,selected_by,selected_at)
-                    SELECT draft_content_id,?,image_uuid,?,?,selected_by,selected_at FROM marketing_draft_image_selection
+                    SELECT draft_content_id,?,image_uuid,?,?,selected_by,selected_at FROM %s
                     WHERE draft_content_id=? AND draft_revision_no=? AND image_uuid=? AND selected_by=?
-                    """, successor, image.version(), image.contentHash(), working.contentId(), source, image.imageUuid().toString(), owner);
+                    """.formatted(table,table), successor, image.version(), image.contentHash(), working.contentId(), source, image.imageUuid().toString(), owner);
             if (copied == 0) {
                 // New contributors already passed current library access. They have no historical selection time.
                 jdbc.update("""
-                        INSERT INTO marketing_draft_image_selection
+                        INSERT INTO %s
                             (draft_content_id,draft_revision_no,image_uuid,selected_image_revision,selected_image_hash,selected_by)
                         VALUES (?,?,?,?,?,?)
-                        """, working.contentId(), successor, image.imageUuid().toString(), image.version(), image.contentHash(), owner);
+                        """.formatted(table), working.contentId(), successor, image.imageUuid().toString(), image.version(), image.contentHash(), owner);
             }
         }
     }
@@ -191,21 +215,29 @@ public class DraftImageSelectionService {
         // Only selection refs are copied. Library access and external-use rights are not transferred.
         for (var image : images) {
             jdbc.update("""
-                    INSERT INTO marketing_draft_image_selection
+                    INSERT INTO %s
                         (draft_content_id,draft_revision_no,image_uuid,selected_image_revision,selected_image_hash,selected_by)
                     VALUES (?,?,?,?,?,?)
-                    """, successor.contentId(), successor.revision(), image.imageUuid().toString(), image.version(),
+                    """.formatted(selectionTable(image)), successor.contentId(), successor.revision(), image.imageUuid().toString(), image.version(),
                     image.contentHash(), owner);
         }
     }
 
     List<ImageRef> lockLatestVisible(List<ImageRef> previous, long owner) {
+        return lockLatestVisible(previous,owner,false);
+    }
+
+    List<ImageRef> lockLatestReviewVisible(List<ImageRef> previous,long owner) {
+        return lockLatestVisible(previous,owner,true);
+    }
+
+    private List<ImageRef> lockLatestVisible(List<ImageRef> previous,long owner,boolean review) {
         if (previous.isEmpty() || previous.size() > 9
                 || previous.stream().map(ImageRef::imageUuid).distinct().count() != previous.size()) throw stale();
         var current = new HashMap<UUID, ImageRef>();
         for (var image : previous.stream().sorted(Comparator.comparing(ref -> ref.imageUuid().toString())).toList()) {
             validate(image);
-            var visible = readable(image.imageUuid(), owner);
+            var visible = readable(image.imageUuid(),owner,review);
             if (visible == null) throw denied();
             if (visible.version() < image.version() || visible.version() == image.version() && !visible.equals(image)) throw stale();
             current.put(image.imageUuid(), visible);
@@ -214,8 +246,16 @@ public class DraftImageSelectionService {
     }
 
     boolean lockCurrentPublications(List<ImageRef> images, long owner) {
+        return lockCurrentPublications(images,owner,false);
+    }
+
+    boolean lockCurrentReviewPublications(List<ImageRef> images,long owner) {
+        return lockCurrentPublications(images,owner,true);
+    }
+
+    private boolean lockCurrentPublications(List<ImageRef> images,long owner,boolean review) {
         return !images.isEmpty() && images.stream().sorted(Comparator.comparing(ref -> ref.imageUuid().toString()))
-                .allMatch(image -> image.equals(readable(image.imageUuid(), owner)));
+                .allMatch(image -> image.equals(readable(image.imageUuid(),owner,review)));
     }
 
     private MarketingDraftJdbcStore.Draft editable(DraftRef ref, long owner) {
@@ -229,12 +269,20 @@ public class DraftImageSelectionService {
     }
 
     private ImageRef readable(UUID imageUuid, long actor) {
+        return readable(imageUuid,actor,false);
+    }
+
+    private ImageRef readable(UUID imageUuid,long actor,boolean review) {
         // Owner-only path remains available for existing signed requests without new organization claims.
         if (library == null) return published(imageUuid, actor);
         var context = VerifiedDomainAuthorization.requireVerifiedContext().context();
         if (!Long.toString(actor).equals(context.actorId())) throw denied();
-        return library.lockReadable(imageUuid, actor, context.businessIdentities().get("COMPANY"),
+        var ordinary=library.lockReadable(imageUuid, actor, context.businessIdentities().get("COMPANY"),
                 context.businessIdentities().get("ORG_STORE"));
+        if(ordinary!=null||derivative==null)return ordinary;
+        var use=review?derivative.eligibleForReview(imageUuid,actor,context.companyId())
+                :derivative.eligible(imageUuid,actor,context.companyId());
+        return use==null?null:new ImageRef(imageUuid,1,use.hash());
     }
 
     private void requirePublished(ImageRef image, long actor) {
