@@ -37,6 +37,9 @@ jobs:
         run: ./scripts/local/check-credentials.ps1
 
       - name: Compile, test, and package all modules
+        # 隔离交接测试自行指定 HTTP 回环；此步骤只补足测试 JVM 所需的 Dubbo 回环环境。
+        env:
+          DUBBO_IP_TO_BIND: "127.0.0.1"
         run: mvn -B -s .mvn-settings.xml clean package
 
       - name: Rehearse signing, transfer, and Marketing together
