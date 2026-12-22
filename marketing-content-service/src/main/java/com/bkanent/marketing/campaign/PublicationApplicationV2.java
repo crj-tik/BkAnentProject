@@ -145,7 +145,7 @@ public class PublicationApplicationV2 {
         return payload;
     }
 
-    private Target appTarget(long company,String target) {
+    Target appTarget(long company,String target) {
         var row=jdbc.query("""
             SELECT b.department_id,b.target_version,b.grant_version,b.confirmed_by,b.credential_epoch
             FROM marketing_application_target_binding b JOIN marketing_independent_text_department_target t

@@ -21,8 +21,9 @@ class MarketingMqRecoveryProbe {
     public static void main(String[] args) throws Exception {
         boolean physicalProof = args.length == 5 && "--onsale-proof".equals(args[2]);
         boolean onsale = physicalProof || args.length == 4 && "--onsale".equals(args[2]);
+        boolean applicationV2 = args.length == 4 && "--application-v2-queue".equals(args[2]);
         boolean sameHouse = args.length == 5 && "--same-house".equals(args[2]);
-        if ((args.length != 2 && args.length != 3 && !onsale && !sameHouse) || !args[0].matches("127[.]0[.]0[.]1:[0-9]{4,5}")
+        if ((args.length != 2 && args.length != 3 && !onsale && !sameHouse && !applicationV2) || !args[0].matches("127[.]0[.]0[.]1:[0-9]{4,5}")
                 || !args[1].matches("bk-marketing-publication-it-[A-Za-z0-9_-]{1,65}")) {
             throw new IllegalArgumentException("仅支持隔离回环和专用测试主题");
         }
@@ -43,6 +44,18 @@ class MarketingMqRecoveryProbe {
             if (empty) {
                 require(from == 0 && to == 0, "首发前专用主题必须为空");
                 System.out.println("PACKAGED_CASE_MQ_EMPTY_OK");
+                return;
+            }
+            if (applicationV2) {
+                require(from == 0 && to == 3, "6.4 独占主题只允许三条确切实际投递");
+                var record = JSON.parseObject(Files.readString(Path.of(args[3])));
+                String first = verifyV2Application(consumer,queue,args[1],0,record.getJSONObject("enqueued"),true);
+                String second = verifyV2Application(consumer,queue,args[1],1,record.getJSONObject("freshRetry"),true);
+                String third = verifyV2Application(consumer,queue,args[1],2,record.getJSONObject("unknown"),false);
+                require(Set.of(first,second,third).size()==3 && consumer.maxOffset(queue)==to
+                        && !Set.of(first,second,third).contains(record.getJSONObject("notSent").getJSONObject("receipt").getString("messageKey")),
+                        "不得缺失、混合或重复原消息；真实未发原键不能出现在 Broker");
+                System.out.println("PUBLICATION_V2_QUEUE_BROKER_THREE_PHYSICAL_MESSAGES_AND_NO_NOT_SENT_KEY_OK");
                 return;
             }
             if (sameHouse) {
@@ -133,6 +146,54 @@ class MarketingMqRecoveryProbe {
         } finally {
             consumer.shutdown();
         }
+    }
+
+    private static String verifyV2Application(DefaultMQPullConsumer consumer,MessageQueue queue,String topic,long offset,
+                                               JSONObject expected,boolean known) throws Exception {
+        var msg=readAt(consumer,queue,offset);
+        var wire=JSON.parseObject(new String(msg.getBody(),StandardCharsets.UTF_8));
+        var r=expected.getJSONObject("receipt");var app=expected.getJSONObject("application");
+        String key=r.getString("messageKey"), receipt=r.getString("receiptId");
+        var realAck=r.getJSONObject("brokerAck");
+        require(wire.keySet().equals(Set.of("schemaVersion","type","messageKey","receiptId","applicationId",
+                "applicationVersion","acceptedSha256","approvalId","companyId","departmentId","applicantUserId",
+                "operatorUserId","targetId","targetVersion","channel","draft","source","images"))
+                && wire.getIntValue("schemaVersion")==2 && "INTERNAL_V2_APPLICATION_REQUESTED".equals(wire.getString("type"))
+                && wire.getString("type").equals(msg.getTags()) && topic.equals(msg.getTopic()) && msg.getQueueOffset()==offset
+                && msg.getQueueId()==queue.getQueueId() && msg.getKeys().equals(key) && key.matches(UUID_TEXT)
+                && key.equals(wire.getString("messageKey")) && receipt.equals(wire.getString("receiptId"))
+                && app.getString("applicationId").equals(wire.getString("applicationId"))
+                && app.getLongValue("applicationVersion")==wire.getLongValue("applicationVersion")
+                && app.getJSONObject("draft").equals(wire.getJSONObject("draft"))
+                && app.getJSONObject("targetEvidence").getLongValue("targetVersion")==wire.getLongValue("targetVersion")
+                && app.getString("targetRef").equals(wire.getString("targetId"))
+                && app.getString("channel").equals(wire.getString("channel"))
+                && app.getString("applicantUserId").equals(wire.getString("applicantUserId"))
+                && "228".equals(wire.getString("operatorUserId")) && "892".equals(wire.getString("departmentId"))
+                && "50".equals(wire.getString("companyId")) && !r.getBooleanValue("externalPublished")
+                && (known?("ENQUEUED".equals(r.getString("status"))&&realAck!=null
+                       && topic.equals(realAck.getString("topic"))&&queue.getBrokerName().equals(realAck.getString("broker"))
+                       && msg.getQueueId()==realAck.getIntValue("queue")&&offset==realAck.getLongValue("offset")
+                       && msg.getProperty(org.apache.rocketmq.common.message.MessageConst.PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX)
+                              .equals(realAck.getString("id")))
+                    :("QUEUE_OUTCOME_UNKNOWN".equals(r.getString("status"))&&realAck==null)),
+                "原版本、部门、真实回执或 Broker 原键不一致");
+        var src=app.getJSONObject("sourceEvidence");var observedSrc=wire.getJSONObject("source");
+        require(src.getString("listingId").equals(observedSrc.getString("listingId"))
+                && src.getString("version").equals(observedSrc.getString("listingVersion"))
+                && src.getString("digest").equals(observedSrc.getString("contentHash")),"业务原锚漂移");
+        var materials=app.getJSONArray("materials");var imgs=wire.getJSONArray("images");
+        require(imgs.size()==materials.size()-1&&imgs.size()==(offset==0?2:0),"不得丢件或添件");
+        for(int i=0;i<imgs.size();i++){
+            var image=imgs.getJSONObject(i);var authorized=materials.getJSONObject(i+1);
+            require(image.keySet().equals(Set.of("assetId","version","contentHash","reviewedSha256"))
+                    && image.getString("assetId").equals(authorized.getString("materialId"))
+                    && image.getLongValue("version")==authorized.getLongValue("version")
+                    && image.getString("contentHash").equals(authorized.getString("contentHash"))
+                    && image.getString("reviewedSha256").matches("[a-f0-9]{64}"),"审核冻结图版或顺序不一致");
+        }
+        printSnapshot(topic,queue,0,3,msg,key,receipt);
+        return key;
     }
 
     private static void verifyOnSale(String topic, MessageQueue queue, long offset,

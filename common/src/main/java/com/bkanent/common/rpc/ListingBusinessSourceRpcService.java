@@ -25,6 +25,11 @@ public interface ListingBusinessSourceRpcService {
     ListingMarketingCandidatePage marketingCandidates(RagContextAuthorizedMarketingCandidatesRequest request, RagAuthEnvelope authentication);
     ListingMarketingCandidatePage.Item checkMarketingCandidate(RagContextAuthorizedMarketingCandidateCheckRequest request,
                                                              RagAuthEnvelope authentication);
+    /** 仅 Marketing 原受理件发送前的精确验证；旧制品不支持时拒绝而非回退读接口。 */
+    default boolean checkAcceptedPublication(com.bkanent.common.rag.ListingAcceptedPublicationCheck request,
+            RagAuthEnvelope authentication,AuthzResponse authorization,com.bkanent.common.authz.RequestBinding ingress) {
+        throw new com.bkanent.common.rag.RagException(com.bkanent.common.rag.RagErrorCode.DEPENDENCY_UNAVAILABLE);
+    }
     ListingBusinessResponse<ListingSnapshotCheckItem> check(
             RagAuthorizedListingBusinessCheckRequest request, RagAuthEnvelope authentication, AuthzResponse authorization);
 }

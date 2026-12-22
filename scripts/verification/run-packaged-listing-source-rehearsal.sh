@@ -7,6 +7,8 @@ umask 077
 store_save_probe="${BK_STORE_SAVE_BASELINE_PROBE:-0}"
 application_v2_probe="${BK_PUBLICATION_APPLICATION_V2_NATIVE:-0}"
 [[ "$application_v2_probe" == 0 || ( "$application_v2_probe" == 1 && "$mode" == --source-only && "$store_save_probe" == 1 ) ]] || exit 64
+application_v2_queue_probe="${BK_PUBLICATION_APPLICATION_V2_QUEUE_NATIVE:-0}"
+[[ "$application_v2_queue_probe" == 0 || ( "$application_v2_queue_probe" == 1 && "$application_v2_probe" == 1 ) ]] || exit 64
 store_save_witness_probe="${BK_HANDOFF_STORE_SAVE_WITNESS_PROBE:-0}"
 [[ "$store_save_witness_probe" == 0 || ( "$store_save_witness_probe" == 1 && "$store_save_probe" == 1 ) ]] || exit 64
 [[ "$store_save_probe" == 0 || ( "$store_save_probe" == 1 && "$mode" == --source-only ) ]] || exit 64
@@ -1372,7 +1374,7 @@ if [[ "$mode" != --source-only || "$hr_internal_case_mq_probe" == 1 || "$applica
                   "--marketing.reviewed-images.secret-key=$(openssl rand -hex 32)"
                   "--marketing.reviewed-images.font-file=$font" )
 fi
-if ! "$case_mq" && [[ "$mode" == --case-mq || "$mode" == --actual-sale-mq || "$hr_internal_case_mq_probe" == 1 ]]; then
+if ! "$case_mq" && [[ "$mode" == --case-mq || "$mode" == --actual-sale-mq || "$hr_internal_case_mq_probe" == 1 || "$application_v2_queue_probe" == 1 ]]; then
     # 仅显式模式连接本轮新建的回环 Broker；默认用权模式无队列写入。
     source "$p/marketing-case-loopback-broker.sh"
     start_case_loopback_broker
@@ -1532,6 +1534,12 @@ if [[ -z "${BK_ONSALE_FRONTEND_DIR:-}" ]]; then boot_packaged_gateway; fi
 if [[ "$application_v2_probe" == 1 ]]; then
     # 单栈：先使用默认制品，再用同一隔离库按开关串行重启，无外部渠道。
     [[ "$live_sale" == true && "$(sale_mysql_root -e 'SELECT @@bind_address')" == 127.0.0.1 ]]
+    v2_queue_props=()
+    if [[ "$application_v2_queue_probe" == 1 ]]; then
+        [[ "$case_mq" == true && "$namesrv" =~ ^127[.]0[.]0[.]1:[0-9]+$ ]]
+        : > "$w/application-v2-queue-probe"
+        v2_queue_props=(--marketing.publication.application-v2-queue.enabled=true)
+    fi
     for service in auth customer listing marketing memory agent gateway; do wait_frontend_mq_app_rpc "$service"; done
     target=$(python3 -c 'import uuid;print(uuid.uuid4())')
     mkdir -m 700 "$w/application-v2-media-classes"
@@ -1559,12 +1567,16 @@ SQL
     [[ "$epoch" =~ ^[1-9][0-9]*$ ]]
     sale_mysql_root bk_marketing -e "INSERT INTO marketing_independent_text_department_target VALUES ('$target',50,892,1,1); INSERT INTO marketing_independent_text_department_grant VALUES ('$target',228,1,1,$epoch,1)"
     python3 "$p/packaged-publication-application-v2-probe.py" "$gwport" "$w" disabled | tee -a "$logs/result.log"
+    if [[ "$application_v2_queue_probe" == 1 ]]; then
+        [[ "$(sale_mysql_root bk_marketing -e 'SELECT CONCAT((SELECT COUNT(*) FROM marketing_v2_publication_queue_attempt),":",(SELECT COUNT(*) FROM marketing_v2_publication_queue_grant))')" == 0:0 ]]
+        "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" --empty | tee -a "$logs/result.log"
+    fi
     [[ "$(sale_mysql_root bk_marketing -e "SELECT CONCAT((SELECT COUNT(*) FROM marketing_application_body_work),':',(SELECT COUNT(*) FROM marketing_application_target_binding),':',(SELECT COUNT(*) FROM marketing_v2_publication_application),':',(SELECT COUNT(*) FROM marketing_application_body_fingerprint))")" == 0:0:0:0 ]]
     stop_packaged_apps
     app_stage=-application-v2-warm
     for service in auth customer listing marketing memory agent gateway; do
         case "$service" in
-            marketing) launch_packaged_app "$service" --marketing.publication.application-v2.enabled=true --marketing.publication.work-grant.enabled=true \
+            marketing) launch_packaged_app "$service" --marketing.publication.application-v2.enabled=true --marketing.publication.work-grant.enabled=true "${v2_queue_props[@]}" \
                 --marketing.image-evidence.key-id=application-v2-media "--marketing.image-evidence.public-key=$(cat "$w/application-v2-media.pub")" ;;
             agent) launch_packaged_app "$service" --marketing.publication.application-v2.enabled=true ;;
             *) launch_packaged_app "$service" ;;
@@ -1581,7 +1593,59 @@ SQL
          SELECT content_id,revision_no,approval_id FROM marketing_workflow_draft_approval ORDER BY content_id,revision_no;
          SELECT COUNT(*) FROM marketing_publication_workflow; SELECT COUNT(*) FROM marketing_publication_delivery_attempt;'
     }
-    [[ "$(sale_mysql_root bk_marketing -e "SELECT CONCAT(SUM(state='ACCEPTED'),':',SUM(state='RETURNED_TO_DRAFT'),':',SUM(state='PENDING')) FROM marketing_v2_publication_application")" == 6:6:0 ]]
+    v2_application_queue_snapshot() {
+        sale_mysql_root bk_marketing -e '
+            SELECT a.application_id,a.message_key,a.receipt_id,a.state,a.operator_user_id,a.applicant_user_id,
+                   a.target_id,a.sequence_no,a.acceptance_sha256,a.claimed_ms,a.expires_ms,a.finished_ms,a.broker_topic,
+                   a.broker_name,a.broker_message_id,a.broker_queue_id,a.broker_offset
+              FROM marketing_v2_publication_queue_attempt a ORDER BY a.application_id;
+            SELECT message_key,material_uuid,material_version,grant_id,expires_ms
+              FROM marketing_v2_publication_queue_grant ORDER BY message_key,material_uuid;
+            SELECT application_id,message_key,receipt_id,material_uuid,material_version,grant_id,event_kind,event_ms,acknowledged_ms
+              FROM marketing_v2_publication_queued_grant_loss ORDER BY message_key,event_kind,grant_id;'
+    }
+    if [[ "$application_v2_queue_probe" == 1 ]]; then
+        [[ "$(sale_mysql_root bk_marketing -e "
+          SELECT CONCAT(SUM(state='ACCEPTED'),':',SUM(state='RETURNED_TO_DRAFT'),':',SUM(state='PENDING'))
+            FROM marketing_v2_publication_application")" == 4:1:0 ]]
+        IFS= read -r not_sent_app < "$w/application-v2-queue-not-sent"
+        [[ "$not_sent_app" =~ ^[0-9a-f-]{36}$ ]]
+        # 受控领取期限在首个事务完成之前已过，确认在运输前明确 NOT_SENT，绝不人为伪造回执。
+        sale_mysql_root bk_marketing -e "CREATE TRIGGER fixture_v2_before_send_expiry BEFORE INSERT ON marketing_v2_publication_queue_attempt
+            FOR EACH ROW SET NEW.expires_ms=IF(NEW.application_id='$not_sent_app',NEW.claimed_ms+1+SLEEP(0.05),NEW.expires_ms)"
+        python3 "$p/packaged-publication-application-v2-probe.py" "$gwport" "$w" queue-not-sent | tee -a "$logs/result.log"
+        sale_mysql_root bk_marketing -e 'DROP TRIGGER fixture_v2_before_send_expiry'
+        python3 "$p/packaged-publication-application-v2-probe.py" "$gwport" "$w" queue-fresh-retry | tee -a "$logs/result.log"
+        IFS= read -r unknown_app < "$w/application-v2-queue-unknown"
+        [[ "$unknown_app" =~ ^[0-9a-f-]{36}$ ]]
+        # 隔离故障只丢本案 ACK 落库。Broker 按真实网络原键接收；异常不得假装未知未发。
+        sale_mysql_root bk_marketing -e "CREATE TRIGGER fixture_drop_v2_original_ack BEFORE UPDATE ON marketing_v2_publication_queue_attempt
+            FOR EACH ROW SET NEW.state=IF(NEW.application_id='$unknown_app' AND NEW.state='ENQUEUED',NULL,NEW.state)"
+        python3 "$p/packaged-publication-application-v2-probe.py" "$gwport" "$w" queue-unknown | tee -a "$logs/result.log"
+        sale_mysql_root bk_marketing -e 'DROP TRIGGER fixture_drop_v2_original_ack'
+        [[ "$(sale_mysql_root bk_marketing -e "
+          SELECT CONCAT(SUM(a.state='ENQUEUED' AND a.broker_topic IS NOT NULL AND a.broker_offset IN (0,1)),':',
+                        SUM(a.state='CLAIMED' AND a.application_id='$unknown_app' AND a.broker_offset IS NULL AND a.finished_ms IS NULL),':',
+                        SUM(a.state='NOT_SENT' AND a.application_id='$not_sent_app' AND a.broker_offset IS NULL AND a.finished_ms IS NOT NULL),':',
+                        SUM(a.operator_user_id=228 AND a.applicant_user_id=103),':',
+                        SUM(BINARY a.acceptance_sha256=BINARY SHA2(b.outcome_json,256)),':',COUNT(DISTINCT a.message_key),':',
+                        SUM(a.sequence_no=2 AND a.broker_offset=1 AND previous.application_id='$not_sent_app'
+                            AND previous.sequence_no=1 AND a.logical_key=previous.logical_key))
+            FROM marketing_v2_publication_queue_attempt a JOIN marketing_v2_publication_application b
+              ON b.application_id=a.application_id AND b.state='ACCEPTED'
+              LEFT JOIN marketing_v2_publication_queue_attempt previous ON previous.message_key=a.predecessor_key")" == 2:1:1:4:4:4:1 ]]
+        [[ "$(sale_mysql_root bk_marketing -e "
+          SELECT CONCAT(SUM(v.event_kind='REVOKED'),':',SUM(v.event_kind='EXPIRED'),':',
+                        SUM(v.event_ms<=v.acknowledged_ms),':',COUNT(DISTINCT v.message_key),':',COUNT(DISTINCT v.grant_id))
+            FROM marketing_v2_publication_queued_grant_loss v")" == 1:1:2:1:2 ]]
+        [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_v2_publication_queue_grant')" == 2 ]]
+        "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" --application-v2-queue \
+            "$w/application-v2-queue-requests.json" | tee "$w/application-v2-queue.broker-before" | tee -a "$logs/result.log"
+        v2_application_queue_snapshot > "$w/application-v2-queue.before"
+        echo PUBLICATION_V2_QUEUE_NATIVE_PHYSICAL_LATE_ACK_AND_TRUE_ORIGINAL_LOSS_CORRELATION_OK | tee -a "$logs/result.log"
+    else
+        [[ "$(sale_mysql_root bk_marketing -e "SELECT CONCAT(SUM(state='ACCEPTED'),':',SUM(state='RETURNED_TO_DRAFT'),':',SUM(state='PENDING')) FROM marketing_v2_publication_application")" == 6:6:0 ]]
+    fi
     [[ "$(sale_mysql_root bk_marketing -e 'SELECT CONCAT((SELECT COUNT(*) FROM marketing_publication_workflow),":",(SELECT COUNT(*) FROM marketing_publication_delivery_attempt))')" == 0:0 ]]
     application_snapshot > "$w/application-v2.before"
     stop_packaged_apps
@@ -1591,7 +1655,7 @@ SQL
     app_stage=-application-v2-cold
     for service in auth customer listing marketing memory agent gateway; do
         case "$service" in
-            marketing) launch_packaged_app "$service" --marketing.publication.application-v2.enabled=true --marketing.publication.work-grant.enabled=true \
+            marketing) launch_packaged_app "$service" --marketing.publication.application-v2.enabled=true --marketing.publication.work-grant.enabled=true "${v2_queue_props[@]}" \
                 --marketing.image-evidence.key-id=application-v2-media "--marketing.image-evidence.public-key=$(cat "$w/application-v2-media.pub")" ;;
             agent) launch_packaged_app "$service" --marketing.publication.application-v2.enabled=true ;;
             *) launch_packaged_app "$service" ;;
@@ -1600,7 +1664,20 @@ SQL
     done
     python3 "$p/packaged-publication-application-v2-probe.py" "$gwport" "$w" cold | tee -a "$logs/result.log"
     diff -q "$w/application-v2.before" <(application_snapshot)
-    echo PUBLICATION_APPLICATION_V2_NATIVE_COLD_EXACT_RECEIPTS_AND_ZERO_DELIVERY_OK | tee -a "$logs/result.log"
+    if [[ "$application_v2_queue_probe" == 1 ]]; then
+        diff -q "$w/application-v2-queue.before" <(v2_application_queue_snapshot)
+        "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" --application-v2-queue \
+            "$w/application-v2-queue-requests.json" | tee "$w/application-v2-queue.broker-after" | tee -a "$logs/result.log"
+        # Broker 客户端诊断时间不属于验收证据；三条物理记录仍须逐字比较所有原字段。
+        for v2_broker_phase in before after; do
+            [[ "$(grep -c '^MQ_COLD_SNAPSHOT ' "$w/application-v2-queue.broker-$v2_broker_phase")" == 3 ]]
+        done
+        diff -q <(grep '^MQ_COLD_SNAPSHOT ' "$w/application-v2-queue.broker-before") \
+            <(grep '^MQ_COLD_SNAPSHOT ' "$w/application-v2-queue.broker-after")
+        echo PUBLICATION_V2_QUEUE_NATIVE_COLD_MYSQL_EXACT_AND_BROKER_NO_DUPLICATE_OK | tee -a "$logs/result.log"
+    else
+        echo PUBLICATION_APPLICATION_V2_NATIVE_COLD_EXACT_RECEIPTS_AND_ZERO_DELIVERY_OK | tee -a "$logs/result.log"
+    fi
     exit 0
 fi
 

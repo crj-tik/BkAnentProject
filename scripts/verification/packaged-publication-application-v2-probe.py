@@ -1,5 +1,6 @@
 """仅由原生回环单栈执行。业务草稿、审核、授权和申请均走真实 Gateway；不触发 MQ。"""
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
 import http.client
 import json
 import pathlib
@@ -23,6 +24,7 @@ finally:
     sys.argv=argv
 call,login=fixture['call'],fixture['login']
 target=(w/'application-v2-target').read_text().strip()
+queue_mode=(w/'application-v2-queue-probe').is_file()
 
 def readiness(path, expected, valid, token=None):
     deadline=time.monotonic()+36
@@ -47,6 +49,21 @@ def auth_up(value):
     data=value.get('data') or {}
     return value.get('success') is True and data.get('service')=='auth-service' and data.get('status')=='UP'
 
+def queue_uri(application, command):
+    return '/marketing/publication/v2/applications/'+application+'/queue-confirmations/'+command
+
+def queue_call(uri, actor, codes, body=None):
+    # 验收要同时检查真实 HTTP 状态和原回执；未知不能经通用 helper 被误读为成功。
+    conn=http.client.HTTPConnection('127.0.0.1',int(port),timeout=20)
+    try:
+        conn.request('PUT',uri,json.dumps(body or {'confirm':True}).encode(),{'Authorization':'Bearer '+actor,'Content-Type':'application/json'})
+        response=conn.getresponse()
+        reply=json.loads(response.read())
+        assert response.status in codes,('队列 HTTP 状态',response.status,reply.get('code'))
+        return response.status,reply
+    finally:
+        conn.close()
+
 readiness('/auth/health',200,auth_up)
 broker=login('pilot-agent')
 operator=login('pilot-application-v2-operator')
@@ -55,7 +72,62 @@ readiness('/agent/supervisor/marketing-draft-runs/application-v2-isolated-no-suc
           lambda data:data.get('code')=='DRAFT_WORKFLOW_NOT_FOUND',broker)
 if stage=='disabled':
     call(route,{'confirm':True},operator,method='PUT',expected=404)
+    if queue_mode:
+        queue_call(queue_uri(str(uuid.uuid4()),str(uuid.uuid4())),operator,{404})
+        print('PUBLICATION_V2_QUEUE_NATIVE_DEFAULT_OFF_NO_WRITE_OK',flush=True)
     print('PUBLICATION_APPLICATION_V2_NATIVE_DEFAULT_OFF_OK',flush=True)
+    sys.exit(0)
+if queue_mode and stage in ('queue-not-sent','queue-fresh-retry','queue-unknown','cold'):
+    records=json.loads((w/'application-v2-queue-requests.json').read_text())
+    if stage=='queue-not-sent':
+        item=records['notSent']
+        _,result=queue_call(item['route'],operator,{409})
+        assert result.get('code')=='NOT_SENT' and result['data']['brokerAck'] is None
+        assert result['data']['externalPublished'] is False
+        item['receipt']=result['data']
+        (w/'application-v2-queue-requests.json').write_text(json.dumps(records,ensure_ascii=False))
+        print('PUBLICATION_V2_QUEUE_NATIVE_VERIFIED_BEFORE_TRANSPORT_NOT_SENT_OK',flush=True)
+    elif stage=='queue-fresh-retry':
+        item=records['notSent']
+        _,repeated=queue_call(item['route'],operator,{409})
+        assert repeated.get('code')=='NOT_SENT' and repeated['data']==item['receipt']
+        _,forbidden=queue_call(queue_uri(item['application']['applicationId'],str(uuid.uuid4())),operator,{409})
+        assert forbidden.get('code')=='CONTEXT_CONFLICT' and forbidden.get('data') is None
+        # 相同确切图文也必须用原经纪人重新走完整申请；不存在运营方代原人续签。
+        orig=item['application']; run=item['run']; session=item['session']
+        result=call(run+'/commands',{'sessionId':session,'requestId':session+'-new-authorized-retry',
+          'type':'APPLY_PUBLICATION','draft':orig['draft'],'channel':orig['channel'],'targetRef':orig['targetRef']},broker)
+        assert result['publicationApplication']['state']=='ACCEPTED'
+        fresh=result['publicationApplication']['accepted']
+        assert fresh['applicationId']!=orig['applicationId'] and fresh['draft']==orig['draft']
+        uri=queue_uri(fresh['applicationId'],str(uuid.uuid4()))
+        prior={'confirm':True,'priorAttemptId':item['receipt']['messageKey']}
+        _,wrong=queue_call(uri,operator,{409},{'confirm':True,'priorAttemptId':str(uuid.uuid4())})
+        assert wrong.get('code')=='CONTEXT_CONFLICT' and wrong.get('data') is None
+        _,ack=queue_call(uri,operator,{200},prior)
+        assert ack['data']['brokerAck']['offset']==1 and ack['data']['messageKey']!=item['receipt']['messageKey']
+        records['freshRetry']={'route':uri,'application':fresh,'receipt':ack['data'],'body':prior}
+        (w/'application-v2-queue-requests.json').write_text(json.dumps(records,ensure_ascii=False))
+        print('PUBLICATION_V2_QUEUE_NATIVE_FRESH_AUTHORIZATION_REQUIRED_FOR_REAL_NOT_SENT_RETRY_OK',flush=True)
+    elif stage=='queue-unknown':
+        _,result=queue_call(records['unknown']['route'],operator,{409})
+        assert result.get('success') is False and result.get('code')=='QUEUE_OUTCOME_UNKNOWN'
+        assert result['data']['applicationId']==records['unknown']['application']['applicationId']
+        assert result['data']['brokerAck'] is None and result['data']['externalPublished'] is False
+        records['unknown']['receipt']=result['data']
+        assert queue_call(records['unknown']['route'],operator,{409})==(409,result)
+        wrong_command=queue_uri(records['unknown']['application']['applicationId'],str(uuid.uuid4()))
+        _,wrong=queue_call(wrong_command,operator,{409})
+        assert wrong.get('code')=='CONTEXT_CONFLICT' and wrong.get('data') is None
+        (w/'application-v2-queue-requests.json').write_text(json.dumps(records,ensure_ascii=False))
+        print('PUBLICATION_V2_QUEUE_NATIVE_LOST_ORIGINAL_ACK_UNKNOWN_NO_REPEAT_OK',flush=True)
+    else:
+        for kind,code in (('enqueued',200),('freshRetry',200),('notSent',409),('unknown',409)):
+            item=records[kind]
+            _,replay=queue_call(item['route'],operator,{code},item.get('body'))
+            assert replay.get('success') is (code==200) and replay['data']==item['receipt']
+        queue_call(records['enqueued']['route'],broker,{403})
+        print('PUBLICATION_V2_QUEUE_NATIVE_COLD_ORIGINAL_RECEIPTS_AND_NO_ROLE_INHERITANCE_OK',flush=True)
     sys.exit(0)
 if stage=='cold':
     for uri,body,expected in json.loads((w/'application-v2-replays.json').read_text()):
@@ -125,22 +197,6 @@ def apply(path,session,ref,suffix,state):
     replays.append((path+'/commands',body,result))
     return result
 
-work,session,ref=run('app-v2-own-written',{'kind':'OWN_WRITTEN'})
-accepted=apply(work,session,approve(work,session,ref,'initial'),'original','ACCEPTED')
-assert accepted['publicationApplication']['accepted']['applicantUserId']=='103'
-assert accepted['publicationApplication']['accepted']['authorizations'][0]['kind']=='OWN_CREATION'
-legacy,legacy_session,legacy_ref=run('app-v2-unknown-body',body='隔离无签名正文来源')
-failed=apply(legacy,legacy_session,approve(legacy,legacy_session,legacy_ref,'initial'),'unknown','RETURNED_TO_DRAFT')
-assert failed['status']=='SAVED' and failed['draft']['ref']['revision']==legacy_ref['revision']+1
-# 原始回草稿的重复键不能装入不同修订。保留原审批，用户以同真实入口明确重新提交。
-correction=call(legacy+'/commands',{'sessionId':legacy_session,'requestId':'app-v2-new-real-authored-v3','type':'SAVE',
-    'listingRef':listing_ref,'title':'隔离申请稿','body':'隔离实际本人新写正文','expectedDraft':failed['draft']['ref'],
-    'bodyAuthority':{'kind':'OWN_WRITTEN'},'clearImages':True},broker)
-assert correction['status']=='SAVED' and correction['draft']['ref']['revision']==legacy_ref['revision']+2
-new=approve(legacy,legacy_session,correction['draft']['ref'],'corrected')
-apply(legacy,legacy_session,new,'corrected','ACCEPTED')
-wrong,wrong_session,wrong_ref=run('app-v2-unknown-second',body='第二份隔离无签名正文来源')
-apply(wrong,wrong_session,approve(wrong,wrong_session,wrong_ref,'initial'),'unknown','RETURNED_TO_DRAFT')
 def png(red):
     def chunk(kind,content):
         data=kind+content
@@ -187,6 +243,100 @@ def material(channel_actor,actor_number,color):
     if actor_number!=103:call(lib+'/scope',{'scope':'STORE'},channel_actor,method='PUT')
     return {'assetId':image,'version':2,'contentHash':digest},lib
 
+if queue_mode:
+    # 原版本两张确切图使用两个真实许可；先受理，再分别真实撤回、到期，之后部门按原申请确认。
+    first,first_library=material(artist,105,0x41)
+    second,second_library=material(artist,105,0x51)
+    queue_path,queue_session,queue_ref=run('app-v2-queue-two-images',{'kind':'OWN_WRITTEN'},'原件确切两图正文')
+    for exact in (first,second):
+        call(images+'/selections',{'draft':queue_ref,'image':{'imageUuid':exact['assetId'],'version':exact['version'],
+              'contentHash':exact['contentHash']}},broker)
+    bound=approve(queue_path,queue_session,queue_ref,'queue-original',[first,second])
+    revoke=call(first_library+'/publication-grants/requests/'+str(uuid.uuid4()),
+      {'granteeUserId':'103','channel':'XIAOHONGSHU','expiresAt':None},artist,method='PUT')['grantId']
+    expiry=datetime.now(timezone.utc)+timedelta(seconds=17)
+    expiring=call(second_library+'/publication-grants/requests/'+str(uuid.uuid4()),
+     {'granteeUserId':'103','channel':'XIAOHONGSHU','expiresAt':expiry.isoformat(timespec='milliseconds').replace('+00:00','Z')},
+     artist,method='PUT')['grantId']
+    first_application=apply(queue_path,queue_session,bound,'queue-original','ACCEPTED')['publicationApplication']['accepted']
+    evidence=first_application
+    assert evidence['applicantUserId']=='103' and [x['materialId'] for x in evidence['materials'][1:]]==[first['assetId'],second['assetId']]
+    assert [x['grant']['grantId'] for x in evidence['authorizations'] if x['kind']=='USER_GRANT']==[revoke,expiring]
+    call(first_library+'/publication-grants/'+revoke+'/revocation',token=artist,method='PUT')
+    time.sleep(max(0,(expiry-datetime.now(timezone.utc)).total_seconds()+.10))
+    records={}
+    enqueued=queue_uri(first_application['applicationId'],str(uuid.uuid4()))
+    for forbidden in (broker,artist,reviewer):
+        queue_call(enqueued,forbidden,{403})
+    # 两个到达同一个原动作，最多一个握手。并发响应允许明确原键待核，完成后必须重放同一真回执。
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        attempts=list(executor.map(lambda _:queue_call(enqueued,operator,{200,409}),range(2)))
+    got=[r['data'] for code,r in attempts if code==200]
+    assert got and all(r==got[0] for r in got)
+    _,exact=queue_call(enqueued,operator,{200})
+    receipt=exact['data']
+    assert exact.get('success') is True and receipt==got[0] and receipt['externalPublished'] is False
+    assert receipt['status']=='ENQUEUED' and receipt['brokerAck'] is not None and receipt['brokerAck']['offset']==0
+    for code,r in attempts:
+        if code==409:
+            assert r.get('code')=='QUEUE_OUTCOME_UNKNOWN' and r['data']['messageKey']==receipt['messageKey']
+    _,wrong=queue_call(queue_uri(first_application['applicationId'],str(uuid.uuid4())),operator,{409})
+    assert wrong.get('code')=='CONTEXT_CONFLICT' and wrong.get('data') is None
+    # 新申请不可继承冻结授权；只在原入队试验完成后触发，避免先编辑原审批版。
+    returned=apply(queue_path,queue_session,bound,'queue-new-rights-required','RETURNED_TO_DRAFT')
+    assert set(returned['publicationApplication']['unauthorizedMaterialIds'])=={first['assetId'],second['assetId']}
+    assert returned['draft']['ref']['revision']>bound['revision']
+    records['enqueued']={'route':enqueued,'application':first_application,'receipt':receipt,'revoke':revoke,'expire':expiring}
+    # 同次实验先证明一次确切未进入运输的站内尝试，再用真实新受理按原链恢复。
+    retry_path,retry_session,retry_ref=run('app-v2-queue-safely-not-sent',{'kind':'OWN_WRITTEN'},'未发送需要新申请的合成正文')
+    retry_version=approve(retry_path,retry_session,retry_ref,'queue-not-sent')
+    refused_application=apply(retry_path,retry_session,retry_version,'queue-not-sent','ACCEPTED')['publicationApplication']['accepted']
+    records['notSent']={'route':queue_uri(refused_application['applicationId'],str(uuid.uuid4())),
+                       'application':refused_application,'run':retry_path,'session':retry_session}
+    # 下一原键无图；以真实 Broker 已落盘而应用回执事务失败的故障进行确认。
+    unknown_path,unknown_session,unknown_ref=run('app-v2-queue-lost-ack',{'kind':'OWN_WRITTEN'},'原键回执故障合成正文')
+    unknown_version=approve(unknown_path,unknown_session,unknown_ref,'queue-unknown')
+    unknown_application=apply(unknown_path,unknown_session,unknown_version,'queue-unknown','ACCEPTED')['publicationApplication']['accepted']
+    records['unknown']={'route':queue_uri(unknown_application['applicationId'],str(uuid.uuid4())),'application':unknown_application}
+    # 另一个真实挂牌先取得已受理原件，再由原挂牌人按真实业务入口换版本。
+    other=call('/listings',{'ownerCustomerId':int(owner['id']),'requestId':'app-v2-queue-drift-listing','title':'合成版本漂移挂牌',
+       'address':'合成地址','communityName':'合成小区','districtCode':'440106','layout':'3室2厅','area':100,'totalPrice':100},broker)
+    p='/listings/'+str(other['id'])
+    opened2=call(p+'/listing-applications',{'requestId':'app-v2-drift-submit','expectedVersion':int(other['version'])},broker)
+    listing_approved=call(p+'/listing-applications/'+opened2['applicationId']+'/review',
+         {'requestId':'app-v2-drift-approved','expectedSubmittedVersion':int(other['version']),'decision':'APPROVE'},reviewer)
+    assert listing_approved['listingStatus']=='ON_SALE'
+    drift_path,drift_session,drift_ref=run('app-v2-queue-drift',{'kind':'OWN_WRITTEN'},'待派发实际挂牌变版核验',
+       source={'sourceSystem':'legacy-local','sourceId':str(other['id'])})
+    drift_ver=approve(drift_path,drift_session,drift_ref,'queue-drift')
+    drift=apply(drift_path,drift_session,drift_ver,'queue-drift','ACCEPTED')['publicationApplication']['accepted']
+    v=int(listing_approved['resultingVersion'])
+    updated=call(p,{'expectedVersion':v,'askingPriceYuan':9900000},broker,method='PUT')
+    assert int(updated['version'])==v+1
+    _,rejected=queue_call(queue_uri(drift['applicationId'],str(uuid.uuid4())),operator,{409})
+    assert rejected.get('code')=='CONTEXT_CONFLICT' and rejected.get('data') is None
+    (w/'application-v2-queue-requests.json').write_text(json.dumps(records,ensure_ascii=False))
+    (w/'application-v2-queue-unknown').write_text(unknown_application['applicationId']+'\n')
+    (w/'application-v2-queue-not-sent').write_text(refused_application['applicationId']+'\n')
+    print('PUBLICATION_V2_QUEUE_NATIVE_ACCEPTED_AFTER_REAL_LOSS_FRESH_SCOPE_AND_LISTING_DRIFT_OK',flush=True)
+    sys.exit(0)
+
+work,session,ref=run('app-v2-own-written',{'kind':'OWN_WRITTEN'})
+accepted=apply(work,session,approve(work,session,ref,'initial'),'original','ACCEPTED')
+assert accepted['publicationApplication']['accepted']['applicantUserId']=='103'
+assert accepted['publicationApplication']['accepted']['authorizations'][0]['kind']=='OWN_CREATION'
+legacy,legacy_session,legacy_ref=run('app-v2-unknown-body',body='隔离无签名正文来源')
+failed=apply(legacy,legacy_session,approve(legacy,legacy_session,legacy_ref,'initial'),'unknown','RETURNED_TO_DRAFT')
+assert failed['status']=='SAVED' and failed['draft']['ref']['revision']==legacy_ref['revision']+1
+# 原始回草稿的重复键不能装入不同修订。保留原审批，用户以同真实入口明确重新提交。
+correction=call(legacy+'/commands',{'sessionId':legacy_session,'requestId':'app-v2-new-real-authored-v3','type':'SAVE',
+    'listingRef':listing_ref,'title':'隔离申请稿','body':'隔离实际本人新写正文','expectedDraft':failed['draft']['ref'],
+    'bodyAuthority':{'kind':'OWN_WRITTEN'},'clearImages':True},broker)
+assert correction['status']=='SAVED' and correction['draft']['ref']['revision']==legacy_ref['revision']+2
+new=approve(legacy,legacy_session,correction['draft']['ref'],'corrected')
+apply(legacy,legacy_session,new,'corrected','ACCEPTED')
+wrong,wrong_session,wrong_ref=run('app-v2-unknown-second',body='第二份隔离无签名正文来源')
+apply(wrong,wrong_session,approve(wrong,wrong_session,wrong_ref,'initial'),'unknown','RETURNED_TO_DRAFT')
 primary,_=material(broker,103,0x25)
 foreign,foreign_lib=material(artist,105,0x35)
 assert call(foreign_lib,token=broker)['imageUuid']==foreign['assetId']

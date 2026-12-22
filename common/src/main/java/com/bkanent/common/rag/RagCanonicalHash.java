@@ -38,7 +38,7 @@ public final class RagCanonicalHash {
             RagCandidateAuthorizationRequest.class, A2aBeaconBinding.class, ListingSubmissionOwnerVerifyRequest.class,
             ListingApprovalOwnerCheckRequest.class, ListingOwnerBindingVerifyRequest.class, ListingRegistrationOwnerVerifyRequest.class, ListingSigningIdentityRequest.class, ListingSigningBuyerRequest.class, ListingSigningSellerRequest.class, ListingSigningCorrectionIdentityRequest.class, ListingViewingAppointmentRequest.class,
             ListingViewingAppointmentEligibilityRequest.class,
-            ListingActualViewingCheckRequest.class, ListingDirectActualViewingCheckRequest.class, ListingTemporaryAppointmentRequest.class, ListingAppointmentHistoryRequest.class, ListingDirectInquiryVerifyRequest.class);
+            ListingActualViewingCheckRequest.class, ListingDirectActualViewingCheckRequest.class, ListingTemporaryAppointmentRequest.class, ListingAppointmentHistoryRequest.class, ListingDirectInquiryVerifyRequest.class, ListingAcceptedPublicationCheck.class);
     private static final Set<Class<?>> BUSINESS = Set.of(RagSearchRequest.class, RagRecallOptions.class,
             RagFusionOptions.class, RagFilter.class, RagValue.class, RagDocument.class, RagIndexEvent.class,
             RagStatusRequest.class, RagInspectRequest.class, RagProvisionRequest.class, RagReplayRequest.class,
@@ -66,6 +66,12 @@ public final class RagCanonicalHash {
     public static String requestHash(Object request) {
         RagContract.require(request != null && REQUESTS.contains(request.getClass()), "request");
         if (request instanceof RagSearchRequest search) request = search.normalized();
+        if (request instanceof ListingAcceptedPublicationCheck check) {
+            return hash(encode("rag.listing-accepted-publication-check.v1",List.of(check.version(),check.requestId(),
+                    check.applicationId(),check.commandId(),check.company(),check.department(),check.issuer(),
+                    check.applicant(),check.listing(),check.listingVersion(),check.sourceHash(),check.authorizationEvidenceHash(),
+                    check.ingressHash(),check.credentialDigest()),false));
+        }
         if (request instanceof ListingDirectInquiryVerifyRequest inquiry) {
             return hash(encode("rag.listing-direct-inquiry-verify.v1", List.of(inquiry.contractVersion(),
                     inquiry.requestId(), inquiry.listingId(), inquiry.authorizationEvidenceHash()), false));

@@ -117,6 +117,26 @@ final class PublicationApplicationLedger {
         }));
     }
 
+    /** 只给当前投递边界读已封存的真实申请，不用历史授权重做受理，更不把退回件重开。 */
+    StoredAcceptance readAccepted(UUID id,long company) {
+        return jdbc.query("""
+                SELECT applicant_user_id,checked_at_ms,outcome_json FROM marketing_v2_publication_application
+                WHERE application_id=? AND company_id=? AND state='ACCEPTED'
+                """,(rs,n)->{
+                    String raw=rs.getString(3);
+                    var value=decode(raw,Accepted.class);
+                    var proof=value.evidence();
+                    if(!id.equals(value.applicationId())||value.applicationVersion()!=1||proof==null
+                            ||proof.source()==null||proof.targetEvidence()==null||proof.scope().companyId()!=company
+                            ||proof.scope().applicantUserId()!=rs.getLong(1)||proof.checkedAt().toEpochMilli()!=rs.getLong(2))
+                        throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.PERMISSION_DENIED);
+                    return new StoredAcceptance(value,java.util.HexFormat.of().formatHex(digest(raw)));
+                },id.toString(),company).stream().findFirst().orElseThrow(()->new com.bkanent.common.authz.AuthzException(
+                        com.bkanent.common.authz.AuthzErrorCode.PERMISSION_DENIED));
+    }
+
+    record StoredAcceptance(Accepted value,String digest) { }
+
     private Map<UUID,List<PublicationWorkGrantLedger.GrantEvidence>> readAndLockGrants(Reviewed review,
                                                 Map<UUID,UUID> references,boolean resolveImages) {
         var scope=review.scope();

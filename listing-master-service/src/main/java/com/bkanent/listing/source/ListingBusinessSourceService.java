@@ -101,6 +101,15 @@ public class ListingBusinessSourceService {
         return hrContinuation.read(continued,purpose,original->local.readContinuationSnapshot(ref,original,continued.listingVersion()));
     }
 
+    /** 同原在售快照规则，只比原用户和确切版，永不向部门返回挂牌正文。 */
+    public boolean matchesAcceptedPublication(long applicant,long listing,long version,String hash) {
+        if(!(source instanceof LegacyLocalListingSourceAdapter local))throw ListingBusinessApiException.dependencyUnavailable();
+        var ref=new ListingRef("legacy-local",Long.toString(listing));
+        var item=call(()->local.readWorkflowSnapshot(ref,new ListingAccessScope(applicant,null,false)));
+        return item.status()==ListingSourceStatus.CURRENT&&item.snapshot()!=null
+                &&("listing-v"+version).equals(item.snapshot().revision())&&hash.equals(item.snapshot().contentHash());
+    }
+
     public ListingMarketingCandidatePage.Item checkWorkflowTradeSource(ListingMarketingCandidateCheckInput input) {
         if (input == null || !Set.of("SHOWCASE", "COMPLETED_CASE").contains(input.marketingUse())) {
             throw ListingBusinessApiException.invalidArgument();

@@ -188,6 +188,26 @@ final class RocketMqPublicationQueue implements VerifiedPublicationPort.Queue {
         return send(msg,"INTERNAL_CASE_GROUP_MQ_REQUESTED",attempt.attemptId(),deadline);
     }
 
+    AcceptedPublicationQueue.BrokerAck enqueueAcceptedApplication(JsonNode packet,String key,Instant deadline) {
+        // 沿用零 SDK 重试的专用投递器，只发站内投递引用；不套旧账号/登录流程。
+        long remaining=Math.min(3000,Duration.between(clock.instant(),deadline).toMillis());
+        if(remaining<1)return null;
+        try {
+            var result=sender.send(new Message(topic,"INTERNAL_V2_APPLICATION_REQUESTED",key,
+                    packet.toString().getBytes(StandardCharsets.UTF_8)),remaining);
+            if(result==null||result.getSendStatus()!=SendStatus.SEND_OK||result.getMessageQueue()==null
+                    ||!topic.equals(result.getMessageQueue().getTopic())||result.getMsgId()==null
+                    ||!result.getMsgId().matches("[A-Za-z0-9_-]{1,128}")
+                    ||result.getMessageQueue().getBrokerName()==null
+                    ||!result.getMessageQueue().getBrokerName().matches("[A-Za-z0-9_-]{1,128}")
+                    ||result.getMessageQueue().getQueueId()<0||result.getQueueOffset()<0)return null;
+            // ACK 可以晚于素材失权或本地领取期限；同一真实发送凭证只对原键记一次，不再次发。
+            return new AcceptedPublicationQueue.BrokerAck(topic,result.getMessageQueue().getBrokerName(),result.getMsgId(),
+                    result.getMessageQueue().getQueueId(),result.getQueueOffset());
+        }catch(InterruptedException interrupted){Thread.currentThread().interrupt();return null;}
+        catch(Exception unavailable){return null;}
+    }
+
     private VerifiedPublicationPort.DeliveryStatus send(JsonNode request, String tag, String key, Instant deadline) {
         var message = new Message(topic, tag, key, request.toString().getBytes(StandardCharsets.UTF_8));
         long budget = Math.min(3000, Duration.between(clock.instant(), deadline).toMillis());

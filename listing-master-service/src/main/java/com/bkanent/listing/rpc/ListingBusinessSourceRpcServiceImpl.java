@@ -119,6 +119,18 @@ public class ListingBusinessSourceRpcServiceImpl implements ListingBusinessSourc
     }
 
     @Override
+    public boolean checkAcceptedPublication(com.bkanent.common.rag.ListingAcceptedPublicationCheck request,
+            RagAuthEnvelope authentication,AuthzResponse authorization,com.bkanent.common.authz.RequestBinding ingress) {
+        try(var ignored=identity.openAcceptedPublicationSource(request,authentication,authorization,ingress,
+                authorizationProperties.decodedAuthorityPublicKeys())){
+            boolean matched=source.matchesAcceptedPublication(request.applicant(),request.listing(),
+                    request.listingVersion(),request.sourceHash());
+            com.bkanent.common.authz.AuthzRequestScope.requireOperation(com.bkanent.common.rag.ListingAcceptedPublicationCheck.OPERATION);
+            return matched;
+        }
+    }
+
+    @Override
     public ListingBusinessResponse<ListingSnapshotCheckItem> check(
             RagAuthorizedListingBusinessCheckRequest request, RagAuthEnvelope authentication,
             AuthzResponse authorization) {

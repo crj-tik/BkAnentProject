@@ -170,6 +170,28 @@ public class ListingRagIdentity {
                 authorization, authorityKeys, "listing.read", "listing.read.all");
     }
 
+    public com.bkanent.common.authz.AuthzRequestScope.Scope openAcceptedPublicationSource(
+            ListingAcceptedPublicationCheck request,RagAuthEnvelope envelope,com.bkanent.common.authz.AuthzResponse authorization,
+            com.bkanent.common.authz.RequestBinding ingress,java.util.Map<String,java.security.PublicKey> authorityKeys) {
+        if(request==null||envelope==null||authorization==null||ingress==null
+                ||!ListingAcceptedPublicationCheck.MARKETING.equals(envelope.callerService())
+                ||!"gateway".equals(ingress.callerService())||!"PUT".equals(ingress.method())||!ingress.query().isEmpty())
+            throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
+        var c=authorization.context();
+        var path=ListingAcceptedPublicationCheck.path(request.applicationId(),request.commandId());
+        // 原具名操作的网关签名与服务签名均绑定同一申请及命令；不从旧申请重放原作者会话。
+        if(!path.equals(ingress.originalPath())||!path.equals(ingress.targetPath())||ingress.runId()!=null||ingress.sessionId()!=null
+                ||!ListingAcceptedPublicationCheck.MARKETING.equals(ingress.audience())
+                ||!request.ingressHash().equals(com.bkanent.common.authz.AuthzCanonicalHash.requestBindingHash(ingress))
+                ||!c.requestHash().equals(com.bkanent.common.authz.AuthzCanonicalHash.resolveRequestHashFromDigest(request.credentialDigest(),ingress))
+                ||!c.requestId().equals(ingress.requestId())||!c.nonce().equals(ingress.nonce())
+                ||!Long.valueOf(request.company()).equals(c.companyId())||!Long.valueOf(request.department()).equals(c.departmentId())
+                ||!Long.toString(request.issuer()).equals(c.actorId()))
+            throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
+        return openAuthorizedOperationScope(request,request.requestId(),request.authorizationEvidenceHash(),envelope,authorization,
+                authorityKeys,ListingAcceptedPublicationCheck.OPERATION,ListingAcceptedPublicationCheck.OPERATION);
+    }
+
     /** Only Customer may forward its ingress evidence for this time check; neither A2A nor sell-side ownership. */
     public com.bkanent.common.authz.AuthzRequestScope.Scope openActualViewingScope(
             ListingActualViewingCheckRequest request, RagAuthEnvelope envelope,
