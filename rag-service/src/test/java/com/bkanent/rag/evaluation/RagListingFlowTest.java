@@ -57,21 +57,35 @@ class RagListingFlowTest {
              var original = context(fixture, null, null);
              var batched = context(fixture, "batch-v1", null);
              var scheduled = context(fixture, "batch-v1", "fixed-v1");
+             var expanded = context(fixture, "batch-v1", "factors-v1");
              var unknown = context(fixture, "typo", "fixed-v1")) {
-            verifyModelChain(fixture, homes, queries.stream().filter(q -> q.requestId().equals("dev-single-1"))
-                    .findFirst().orElseThrow());
+            var single = queries.stream().filter(q -> q.requestId().equals("dev-single-1")).findFirst().orElseThrow();
+            verifyModelChain(fixture, homes, single, "fixed-v1", List.of(single.query()), List.of(100));
+            String place = sample.query().substring(1, sample.query().indexOf("同一套房"));
+            verifyModelChain(fixture, homes, sample, "factors-v1",
+                    List.of(sample.query(), place + " 交通", place + " 学区", place + " 装修"), List.of(45, 15, 15, 15));
             for (boolean versioned : List.of(false, true)) {
                 var reference = client(fixture, original, versioned);
                 var selected = client(fixture, batched, versioned);
                 var fixed = client(fixture, scheduled, versioned);
+                var factors = client(fixture, expanded, versioned);
                 var fallback = client(fixture, unknown, versioned);
                 long singleReads = 0, batchReads = 0, scheduledReads = 0;
-                int nonempty = 0;
+                int nonempty = 0, same = 0, independent = 0;
                 for (var query : queries) {
                     var before = run(fixture, reference, query);
                     var after = run(fixture, selected, query);
                     var dispatched = run(fixture, fixed, query);
                     assertEquals(after, dispatched, query.requestId());
+                    var planned = run(fixture, factors, query);
+                    if (query.requestId().startsWith("dev-same-") || query.requestId().startsWith("dev-independent-")) {
+                        assertEquals("listing-factors-v1", planned.strategy(), query.requestId());
+                        if (query.requestId().startsWith("dev-same-")) same++;
+                        else independent++;
+                        assertTrue(planned.reads() <= 1);
+                    } else {
+                        assertEquals(dispatched, planned, query.requestId());
+                    }
                     scheduledReads += dispatched.reads();
                     // 对照的是同一组模拟返回下的业务等价性，不设检索分数或相关性门槛。
                     assertEquals(before.candidates(), after.candidates(), query.requestId());
@@ -82,6 +96,10 @@ class RagListingFlowTest {
                 }
                 assertTrue(nonempty > 0 && nonempty < queries.size());
                 assertTrue(batchReads > 0 && batchReads < singleReads);
+                assertEquals(20, same);
+                assertEquals(20, independent);
+                System.out.printf("LOCAL_FACTORS versioned=%s queries=%d same=%d independent=%d%n",
+                        versioned, queries.size(), same, independent);
                 int modes = 0;
                 for (var mode : RagSearchMode.values()) {
                     for (var policy : RagFailurePolicy.values()) {
@@ -93,6 +111,9 @@ class RagListingFlowTest {
                         assertEquals(before, run(fixture, fallback, request));
                         assertEquals(before.candidates(), after.candidates());
                         boolean eligible = mode == RagSearchMode.HYBRID_RERANK && policy == RagFailurePolicy.STRICT;
+                        var result = run(fixture, factors, request);
+                        if (eligible) assertEquals("listing-factors-v1", result.strategy());
+                        else assertEquals(before, result);
                         assertEquals(eligible ? 1 : before.reads(), after.reads());
                         modes++;
                     }
@@ -104,9 +125,10 @@ class RagListingFlowTest {
         }
     }
 
-    private void verifyModelChain(RagReplayFixture fixture, Listing[] homes, RagSearchRequest query) throws Exception {
-        var model = new RagVectorFlowFixture(fixture, homes, query);
-        try (var ctx = context(fixture, "batch-v1", "fixed-v1", model.store())) {
+    private void verifyModelChain(RagReplayFixture fixture, Listing[] homes, RagSearchRequest query, String dispatch,
+                                  List<String> inputs, List<Integer> limits) throws Exception {
+        var model = new RagVectorFlowFixture(fixture, homes, query, inputs, limits);
+        try (var ctx = context(fixture, "batch-v1", dispatch, model.store())) {
             for (boolean versioned : List.of(false, true)) {
                 var result = run(fixture, client(fixture, ctx, versioned), query);
                 var hit = result.candidates().stream().filter(c -> c.documentId().equals(model.documentId()))
@@ -125,7 +147,7 @@ class RagListingFlowTest {
         return caller.client(fixture, fixture.ledger, context.getBean(RagRetrievalService.class), versioned, 7);
     }
 
-    private record Result(List<RagCandidate> candidates, long reads) { }
+    private record Result(List<RagCandidate> candidates, long reads, String strategy) { }
 
     private Result run(RagReplayFixture fixture, RagBaselineClient client, RagSearchRequest q) {
         var request = new RagSearchRequest(1, UUID.randomUUID().toString(), SPACE, q.query(), q.filters(), q.recall(),
@@ -150,7 +172,7 @@ class RagListingFlowTest {
             assertEquals(request.semanticRerank(), c.rawRerankScore() != null);
             assertEquals(request.semanticRerank() ? SILICONFLOW_PROFILE.scoringVersion() : "rrf-v1", c.scoringVersion());
         }
-        return new Result(pool, fixture.ledgerReads() - reads);
+        return new Result(pool, fixture.ledgerReads() - reads, response.strategyVersion());
     }
 
     private AnnotationConfigApplicationContext context(RagReplayFixture fixture, String mode, String dispatch) {

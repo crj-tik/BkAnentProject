@@ -7,7 +7,7 @@
 在仓库根目录使用 Java 17 和已缓存 Maven 依赖运行。用例自行生成开发组，使用独立 H2 内存库，不读取真实凭据，不启动 Docker，不调用外部模型。
 
 ```powershell
-mvn -o -B -ntp -gs .mvn-settings.xml -s .mvn-settings.xml -pl rag-service -am "-Dsurefire.failIfNoSpecifiedTests=false" "-Dtest=RagListingFlowTest,RagHitVisibilityTest,RagIndexLifecycleTest,RagRetrievalServiceTest,RagListingBudgetTest,RagListingDispatcherTest,RagFixedListingFlowTest,RagRpcBoundaryTest,RagAccessControlTest,SpringAiMilvusDocumentStoreTest" test
+mvn -o -B -ntp -gs .mvn-settings.xml -s .mvn-settings.xml -pl rag-service -am "-Dsurefire.failIfNoSpecifiedTests=false" "-Dtest=RagListing*Test,RagHitVisibilityTest,RagIndexLifecycleTest,RagRetrievalServiceTest,RagFixedListingFlowTest,RagRpcBoundaryTest,RagAccessControlTest,SpringAiMilvusDocumentStoreTest" test
 ```
 
 [RagListingFlowTest](../rag-service/src/test/java/com/bkanent/rag/evaluation/RagListingFlowTest.java) 经过进程内签名和序列化、RAG RPC 提供者、权限与过滤校验、双路召回、账本检查、RRF 融合、可选重排、截断和公开字段过滤。使用真实重排客户端，HTTP 响应由内存模拟。测试只打印分组计数，不生成真实基线报告。
@@ -19,7 +19,7 @@ mvn -o -B -ntp -gs .mvn-settings.xml -s .mvn-settings.xml -pl rag-service -am "-
 
 查询次数来自 H2 的 SQL 执行统计，每行只计算 120 题的可见性检查，不含模式组合。两路用合成投影匹配小区及请求过滤，排名使用受控响应。原路径、仅批读、固定调度加批读在相同输入下返回相同候选、原分和顺序。空池不发重排。每种授权另核对六种检索模式和两种失败策略的组合。
 
-**模型适配器单题核对**　两种授权另各取一次 `dev-single-1`。使用 [RagVectorFlowFixture](../rag-service/src/test/java/com/bkanent/rag/evaluation/RagVectorFlowFixture.java) 在 HTTP 边界返回合成向量，在 Milvus SDK 边界返回一条合成投影。真实 Spring AI 客户端解析响应，逐维核对传给 SDK 的 1,024 个数值，以及集合、候选数和过滤表达式。返回的同一套房源须同时带关键词分、向量分、融合分和重排原分。未连接真实数据库、搜索引擎、模型、业务 JVM 或执行领域回查，不据此评估精度和线上性能。
+**模型适配器核对**　两种授权各取一次 `dev-single-1` 和 `dev-same-11`，分别验证单句和三因素首轮。[RagVectorFlowFixture](../rag-service/src/test/java/com/bkanent/rag/evaluation/RagVectorFlowFixture.java) 在 HTTP 边界为每次调用返回首维不同的合成向量，在 Milvus SDK 边界返回一条合成投影。真实 Spring AI 客户端解析响应，逐维核对传给 SDK 的 1,024 个数值，以及分支文本、集合、候选数和过滤表达式。返回的同一套房源须同时带关键词分、向量分、融合分和重排原分。未连接真实数据库、搜索引擎、模型、业务 JVM 或执行领域回查，不据此评估精度和线上性能。
 
 ## 开关和回退
 
@@ -30,6 +30,7 @@ mvn -o -B -ntp -gs .mvn-settings.xml -s .mvn-settings.xml -pl rag-service -am "-
 | 缺省或未知 | 任意 | 原调度、逐条账本 |
 | `batch-v1` | 缺省、`legacy` 或未知 | 原调度、批读账本 |
 | `batch-v1` | `fixed-v1` | 共享时限的原句双路调度、批读账本 |
+| `batch-v1` | `factors-v1` | 满足拆分条件时执行多因素首轮，其余执行原句固定计划 |
 
 `rag.execution.listing-ledger` 缺省为 `single`。仅显式的 `batch-v1` 对 `listing.knowledge` 严格双路加重排请求生效。单路、不重排、允许降级、需要私有许可或其他空间继续逐条核对。开关按服务实例初始化，未修改 Nacos 或任何运行中实例。恢复缺省配置即可在下次初始化时切回逐条读取。
 
@@ -43,7 +44,24 @@ mvn -o -B -ntp -gs .mvn-settings.xml -s .mvn-settings.xml -pl rag-service -am "-
 - 每路及重排遇瞬时依赖不可用时最多重试一次，排队和重试不续期。账本失败不重试。一路失败时取消另一路，后端未退出前继续占用名额。向量化完成后再次检查取消状态，过期结果不交给 Milvus。
 - 开启检索服务 DEBUG 日志时可按 `listingDispatch=fixed-v1` 查阅两路限额、尝试和命中数、账本查询数、重排条数、文本字节、排队与剩余时间、取消和拒绝次数。不记录问题、文档、身份或异常正文。这里统计应用层适配器尝试，无法据此推算 SDK 内部重试、真实网络流量或费用。
 
-本次仅联调原句固定计划。没有改动中文扩展、因素拆分、补检、评分或候选排序。T05-DEV 仍未通过，T13 和 T17 的前置条件没有变化。
+## 多因素首轮
+
+本地实例显式选择 `batch-v1` 和 `factors-v1`。开发组两种授权各跑 120 题，各有 20 题同一房源、20 题独立目标实际分解，另外 80 题的候选、分数、顺序、策略和批读次数与固定计划一致。每种授权的 12 种模式组合中，只有严格双路加重排允许拆分。
+
+| 输入示例 | 两路分别执行的计划 | 证据归属 |
+|---|---|---|
+| 找云庭同一套房的交通、学区和装修说明 | 原句 45，云庭 交通、云庭 学区、云庭 装修各 15，留 10 | 同一文档、同一有效修订 |
+| 分别查甲小区的交通、乙小区的装修 | 原句 60，甲小区 交通、乙小区 装修各 20 | 按各自的房源标题匹配，允许不同文档 |
+| 天河、800 万内、150 平以上 | 原句 100 | 保留原过滤，不从文本新增硬条件 |
+
+表中每路原额度均为 100。两路额度不同则分别向下取整，余数归原句。三因素计划会先缩减预留以保证两路可用名额之和不低于 `candidateLimit`。每支至少一个名额，工作池至少三个线程，剩余召回窗口每批至少一毫秒。这些是本地拆分的最低条件，不能据此推断线上容量。超出三个必要因素、歧义、否定、跨域、仅有偏好或资源不足时走原句。失败后不重跑整题。
+
+1. [查询理解](../rag-service/src/main/java/com/bkanent/rag/retrieval/RagListingQuery.java) 保留原词位置和数字单位，限定交通、学区、装修三类资料。只用原词和至多一个类别词，不推断地域别名。每个分支继承已核实的强制条件和全部请求过滤。
+2. [查询计划](../rag-service/src/main/java/com/bkanent/rag/retrieval/RagListingPlan.java) 先原句、后必要因素。每批两路最多同时执行两个任务，共用截止时间和累计字节上限。所有命中一起送账本，逐条验证后按原句优先和因素轮转归并。每路同一文档只占一个名次，重复版本冲突终止请求。
+3. 两路按原权重 RRF 融合，最多取 `rerankCandidates` 条交给原句重排，再按 `candidateLimit` 截断。实际分解返回 `listing-factors-v1`，原句保持 `rrf-v1`。候选评分版本、原分和公开字段规则不变。
+4. [证据检查](../rag-service/src/main/java/com/bkanent/rag/retrieval/RagListingEvidence.java) 只认房源投影首行的可归属资料。标题按对象全名或“对象·楼栋”匹配。缺失、反驳、冲突和仅描述出现分别计数。分别核对复核后的召回池与截断后的公开候选，覆盖不影响排序。DEBUG 可查 `listingIntent`、`listingBranch`、`listingEvidence` 和 `listingDispatch` 的分类与汇总，日志不含原文、身份或文档 ID。
+
+没有启用补检、效果调参、外部调用或部署。本地联调不替代 T05-DEV、T05-LIVE、T13 或 T17 的正式对照。
 
 ## 后续接入自部署模型
 

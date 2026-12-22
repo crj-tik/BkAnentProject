@@ -30,19 +30,23 @@ public final class RrfFusion {
             RagCandidate c = hit.candidate();
             boolean first = seen.add(c.documentId());
             Accumulator a = merged.computeIfAbsent(c.documentId(), id -> new Accumulator(hit));
-            // A ledger-filtered stream must never contain two versions of the same identity.
-            if (a.hit.candidate().projectionVersion() != c.projectionVersion()
-                    || !Objects.equals(a.hit.contentHash(), hit.contentHash())
-                    || !Objects.equals(a.hit.candidate().schemaVersion(), c.schemaVersion())
-                    || !Objects.equals(a.hit.candidate().content(), c.content())) {
-                throw new RagException(RagErrorCode.INDEX_CONFLICT);
-            }
+            requireCompatible(a.hit, hit);
             if (!first) continue;
             rank++;
             a.sources.add(source);
             a.score += weight / (k + (double) rank);
             if (source == RagRecallMode.KEYWORD) a.keyword = c.keywordScore();
             else a.vector = c.vectorScore();
+        }
+    }
+
+    static void requireCompatible(RecallHit first, RecallHit next) {
+        // 同一 ID 在分支内、分支间和两路之间都不能出现互相矛盾的有效版本。
+        var a = first.candidate();
+        var b = next.candidate();
+        if (a.projectionVersion() != b.projectionVersion() || !Objects.equals(first.contentHash(), next.contentHash())
+                || !Objects.equals(a.schemaVersion(), b.schemaVersion()) || !Objects.equals(a.content(), b.content())) {
+            throw new RagException(RagErrorCode.INDEX_CONFLICT);
         }
     }
 

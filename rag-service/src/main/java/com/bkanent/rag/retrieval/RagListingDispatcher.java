@@ -8,7 +8,7 @@ import com.bkanent.rag.security.http.RagHttpDeadline;
 import java.util.List;
 import java.util.concurrent.*;
 
-/** 固定原句计划。调用线程负责协调，工作池内的任务绝不等待同池的其他任务。 */
+/** 按计划逐批调度双路。调用线程负责协调，工作池内的任务绝不等待同池的其他任务。 */
 final class RagListingDispatcher {
     record Timed<T>(T value, long millis) { }
     record Recall(Timed<List<RecallHit>> keywords, Timed<List<RecallHit>> vectors) { }

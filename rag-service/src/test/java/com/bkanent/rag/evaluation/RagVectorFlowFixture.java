@@ -25,11 +25,12 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static com.bkanent.rag.evaluation.RagDataset.*;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
-import static org.springframework.test.web.client.ExpectedCount.twice;
+import static org.springframework.test.web.client.ExpectedCount.once;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess;
 
@@ -39,22 +40,30 @@ final class RagVectorFlowFixture {
     private final SpringAiMilvusDocumentStore store;
     private final MockRestServiceServer http;
     private final String documentId;
+    private final int calls;
 
-    RagVectorFlowFixture(RagReplayFixture fixture, Listing[] homes, RagSearchRequest query) throws IOException {
+    RagVectorFlowFixture(RagReplayFixture fixture, Listing[] homes, RagSearchRequest query,
+                         List<String> inputs, List<Integer> limits) throws IOException {
+        assertEquals(inputs.size(), limits.size());
+        calls = inputs.size() * 2;
         var space = fixture.require(SPACE);
         var schema = space.vectorSchema();
         var builder = RestClient.builder();
         http = MockRestServiceServer.bindTo(builder).build();
         float[] embedding = new float[schema.dimension()];
-        embedding[0] = 0.25f;
         embedding[embedding.length - 1] = -0.5f;
-        var response = Map.of("object", "list", "model", schema.modelVersion(), "data",
-                List.of(Map.of("index", 0, "object", "embedding", "embedding", embedding)));
-        http.expect(twice(), requestTo("https://api.siliconflow.cn/v1/embeddings")).andExpect(request -> {
-            var payload = JSON.readTree(((MockClientHttpRequest) request).getBodyAsBytes());
-            assertEquals(schema.modelVersion(), payload.required("model").asText());
-            assertEquals(List.of(query.query()), JSON.convertValue(payload.required("input"), List.class));
-        }).andRespond(withSuccess(JSON.writeValueAsBytes(response), MediaType.APPLICATION_JSON));
+        // 两种授权依序运行。每次返回不同的首维，检测分支之间误用同一向量。
+        for (int i = 0; i < calls; i++) {
+            String input = inputs.get(i % inputs.size());
+            embedding[0] = (i + 1) / 16f;
+            var response = Map.of("object", "list", "model", schema.modelVersion(), "data",
+                    List.of(Map.of("index", 0, "object", "embedding", "embedding", embedding)));
+            http.expect(once(), requestTo("https://api.siliconflow.cn/v1/embeddings")).andExpect(request -> {
+                var payload = JSON.readTree(((MockClientHttpRequest) request).getBodyAsBytes());
+                assertEquals(schema.modelVersion(), payload.required("model").asText());
+                assertEquals(List.of(input), JSON.convertValue(payload.required("input"), List.class));
+            }).andRespond(withSuccess(JSON.writeValueAsBytes(response), MediaType.APPLICATION_JSON));
+        }
         var api = OpenAiApi.builder().baseUrl("https://api.siliconflow.cn")
                 .apiKey(UUID.randomUUID().toString()).restClientBuilder(builder).build();
         var model = new OpenAiEmbeddingModel(api, MetadataMode.NONE, OpenAiEmbeddingOptions.builder()
@@ -78,15 +87,18 @@ final class RagVectorFlowFixture {
                 .addFieldsData(FieldData.newBuilder().setFieldName(schema.metadataField()).setType(DataType.JSON)
                         .setScalars(ScalarField.newBuilder().setJsonData(JSONArray.newBuilder()
                                 .addData(ByteString.copyFrom(JSON.writeValueAsBytes(metadata))))));
+        var callsMade = new AtomicInteger();
         when(client.search(any(SearchParam.class))).thenAnswer(call -> {
+            int index = callsMade.getAndIncrement();
             SearchParam param = call.getArgument(0);
             assertEquals(schema.collection(), param.getCollectionName());
-            assertEquals(query.recall().vectorCandidates(), param.getTopK());
+            assertEquals(limits.get(index % limits.size()), param.getTopK());
             assertTrue(param.getExpr().contains("active"));
             assertEquals(1, param.getVectors().size());
             var values = (List<?>) param.getVectors().get(0);
             assertEquals(embedding.length, values.size());
-            for (int i = 0; i < embedding.length; i++) assertEquals(embedding[i], values.get(i));
+            assertEquals((index + 1) / 16f, values.get(0));
+            for (int i = 1; i < embedding.length; i++) assertEquals(embedding[i], values.get(i));
             return R.success(SearchResults.newBuilder().setStatus(Status.getDefaultInstance()).setResults(result).build());
         });
     }
@@ -101,6 +113,6 @@ final class RagVectorFlowFixture {
 
     void verify() {
         http.verify();
-        org.mockito.Mockito.verify(client, times(2)).search(any(SearchParam.class));
+        org.mockito.Mockito.verify(client, times(calls)).search(any(SearchParam.class));
     }
 }

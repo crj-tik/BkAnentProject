@@ -45,6 +45,26 @@ class RagListingBudgetTest {
     }
 
     @Test
+    void newBranchResetsOnlyRouteRetryAndDebitsEvenEmptyBatches() {
+        budget.reserveBranch(1, 1);
+        budget.begin(RagStage.KEYWORD, budget.recall(), now.get());
+        budget.begin(RagStage.KEYWORD, budget.recall(), now.get());
+        assertThrows(RagException.class, () -> budget.reserveBranch(1, 1));
+        assertThrows(RagException.class, () -> budget.acceptRecall(2, 1, 50));
+        budget.acceptRecall(1, 1, 240);
+        budget.reserveBranch(1, 1);
+        budget.begin(RagStage.KEYWORD, budget.recall(), now.get());
+        assertThrows(RagException.class, () -> budget.acceptRecall(1, 1, 61));
+        budget.acceptRecall(0, 0, 0);
+        assertEquals(3, budget.stats().keywordAttempts());
+        assertEquals(2, budget.stats().reservedKeywords());
+        assertEquals(1, budget.stats().keywordHits());
+        assertEquals(240, budget.stats().recallBytes());
+        assertThrows(RagException.class, () -> budget.reserveBranch(1, 1));
+        assertThrows(RagException.class, () -> budget.acceptRecall(0, 0, 0));
+    }
+
+    @Test
     void earlierUpstreamOrAuthorizationDeadlineStopsFurtherReadsAndRanking() {
         now.set(98 * MS);
         assertEquals(110 * MS, budget.prepareRerank(1, 10));

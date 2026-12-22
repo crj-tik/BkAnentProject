@@ -4856,4 +4856,12 @@
 
 **根因**　顺序等待关键词路可能推迟处理向量路的失败。任务被标记为取消时，底层驱动仍可能占用线程，甚至继续返回向量。过早归还名额会使并发统计失真。按完成顺序收取两路结果、按固定路别送入原融合器，既能及时终止，又不以响应快慢决定排序。授权、排队和重试耗时计入同一请求，避免重新计算超时后扩大可用时间。
 
-**位置与关联**　`RagAccessControl.authorizeSearch`、`RagRetrievalRpcServiceImpl`、`RagListingBudget`、`RagListingDispatcher`、`RagRetrievalService.fixed`、`RagHttpDeadline`、`DimensionCheckedEmbeddingModel`。参见[固定调度的验证范围](rag-listing-functional-flow.md#固定调度的验证范围)、LR-559、KI-428。
+**位置与关联**　`RagAccessControl.authorizeSearch`、`RagRetrievalRpcServiceImpl`、`RagListingBudget`、`RagListingDispatcher`、`RagRetrievalService.listing`、`RagHttpDeadline`、`DimensionCheckedEmbeddingModel`。参见[固定调度的验证范围](rag-listing-functional-flow.md#固定调度的验证范围)、LR-559、KI-428。
+
+## LR-561 多因素首轮共享原请求额度，逐命中复核后才轮转归并
+
+**结论**　仅为显式启用的房源严格双路重排请求生成原句和至多三个必要因素分支。按路预扣配额，所有分支继承同一个授权时间窗及过滤列表。分支串行、路内并发。逐命中复核后，每路先保留原句名次，再按因素顺序轮转。用原句重排一次，按最终输出重新核对证据。只有实际拆分才报告新策略版本。
+
+**根因**　不同查询的原分不可相加，同一文档在多个分支出现也只能为每路投一票。若按 ID 提前去重，旧版本可能抢占有效命中。若把多个房源的资料拼在一起，同一套房的要求会被误判为完整。独立目标须按自己的对象取证，重排或截断会让初查证据从返回池消失。证据统计只用于定位这些差异，不能改写分数。
+
+**位置与关联**　`RagListingQuery`、`RagListingPlan`、`RagListingBudget`、`RagHitVisibility.checkedBranches`、`RagListingMerge`、`RagListingEvidence`、`RagRetrievalService.listing`。参见[多因素首轮](rag-listing-functional-flow.md#多因素首轮)、LR-559、LR-560、KI-425。

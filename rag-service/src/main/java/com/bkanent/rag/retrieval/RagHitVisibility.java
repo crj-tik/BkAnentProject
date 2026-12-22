@@ -47,10 +47,25 @@ final class RagHitVisibility {
 
     Routes checkedBatch(RagSpaceDefinition space, List<RecallHit> keywords, List<RecallHit> vectors,
                         Runnable beforeRead) {
-        var candidates = Stream.concat(keywords.stream(), vectors.stream()).map(RecallHit::candidate).toList();
+        return checkedBranches(space, List.of(new Routes(keywords, vectors)), beforeRead).get(0);
+    }
+
+    List<Routes> checkedBranches(RagSpaceDefinition space, List<Routes> branches, Runnable beforeRead) {
+        var candidates = branches.stream().flatMap(b -> Stream.concat(b.keywords().stream(), b.vectors().stream()))
+                .map(RecallHit::candidate).toList();
         var allowed = beforeRead == null ? batch.visibleBatch(space.spaceId(), candidates)
                 : batch.visibleBatch(space.spaceId(), candidates, beforeRead);
-        return new Routes(retain(keywords, allowed, 0), retain(vectors, allowed, keywords.size()));
+        // 只在账本内部合并读取键。按原下标还原分支，防止同 ID 的旧版借用新版许可。
+        int offset = 0;
+        var result = new ArrayList<Routes>();
+        for (var branch : branches) {
+            var keywords = retain(branch.keywords(), allowed, offset);
+            offset += branch.keywords().size();
+            var vectors = retain(branch.vectors(), allowed, offset);
+            offset += branch.vectors().size();
+            result.add(new Routes(keywords, vectors));
+        }
+        return List.copyOf(result);
     }
 
     private List<RecallHit> authorized(String spaceId, List<RecallHit> hits) {

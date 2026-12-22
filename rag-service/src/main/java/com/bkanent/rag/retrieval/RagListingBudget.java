@@ -11,7 +11,8 @@ import java.util.function.LongSupplier;
 
 /** 一次房源请求共享的单调时钟、候选额度与适配器调用计数。 */
 final class RagListingBudget {
-    record Stats(int keywordLimit, int vectorLimit, int keywordAttempts, int vectorAttempts,
+    record Stats(int keywordLimit, int vectorLimit, int reservedKeywords, int reservedVectors,
+                 int keywordAttempts, int vectorAttempts,
                  int keywordHits, int vectorHits, int ledgerReads, int rerankAttempts, int rerankCount,
                  long recallBytes, long rerankBytes, long queuedNanos, long remainingNanos, int cancelled, int rejected) { }
 
@@ -24,6 +25,13 @@ final class RagListingBudget {
     private final int vectors;
     private final int rerank;
     private final EnumMap<RagStage, Integer> attempts = new EnumMap<>(RagStage.class);
+    private final EnumMap<RagStage, Integer> branchAttempts = new EnumMap<>(RagStage.class);
+    private int branches;
+    private int reservedKeywords;
+    private int reservedVectors;
+    private int branchKeywords;
+    private int branchVectors;
+    private boolean pending;
     private int keywordHits;
     private int vectorHits;
     private int ledgerReads;
@@ -65,24 +73,47 @@ final class RagListingBudget {
         return remaining;
     }
 
+    synchronized void reserveBranch(int k, int v) {
+        remaining(recall);
+        // 前一批双路均返回才可开下一批，未命中也不退回已派发额度。
+        if (pending || branches >= 4 || k < 1 || v < 1 || k > keywords - reservedKeywords
+                || v > vectors - reservedVectors) {
+            throw new RagException(RagErrorCode.INVALID_ARGUMENT, "recallPlan");
+        }
+        branches++;
+        pending = true;
+        branchKeywords = k;
+        branchVectors = v;
+        reservedKeywords += k;
+        reservedVectors += v;
+        branchAttempts.clear();
+    }
+
     synchronized void begin(RagStage stage, long deadline, long enqueued) {
         remaining(deadline);
-        int used = attempts.getOrDefault(stage, 0);
-        // 固定原句计划每路一次逻辑调用，瞬时依赖故障仅可再试一次，账本不重试。
+        boolean route = stage == RagStage.KEYWORD || stage == RagStage.VECTOR;
+        int used = (route ? branchAttempts : attempts).getOrDefault(stage, 0);
+        // 各分支每路和整次重排分别只允许一次瞬时重试，账本不重试。
         if (used >= (stage == RagStage.LEDGER ? 1 : 2)) throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
         if (used == 0) queuedNanos += Math.max(0, clock.getAsLong() - enqueued);
-        attempts.put(stage, used + 1);
+        if (route) branchAttempts.put(stage, used + 1);
+        attempts.merge(stage, 1, Integer::sum);
     }
 
     synchronized void acceptRecall(int keywordCount, int vectorCount, long bytes) {
         remaining(recall);
-        keywordHits = keywordCount;
-        vectorHits = vectorCount;
-        recallBytes = bytes;
-        if (keywordCount > keywords || vectorCount > vectors) {
+        if (keywordCount < 0 || vectorCount < 0 || keywordCount > keywords - keywordHits
+                || vectorCount > vectors - vectorHits
+                || branches > 0 && (!pending || keywordCount > branchKeywords || vectorCount > branchVectors)) {
             throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE, "recallCount");
         }
-        if (bytes > limits.maxRecallUtf8Bytes()) throw new RagException(RagErrorCode.INVALID_ARGUMENT, "recallTextBudget");
+        if (bytes < 0 || bytes > limits.maxRecallUtf8Bytes() - recallBytes) {
+            throw new RagException(RagErrorCode.INVALID_ARGUMENT, "recallTextBudget");
+        }
+        keywordHits += keywordCount;
+        vectorHits += vectorCount;
+        recallBytes += bytes;
+        pending = false;
     }
 
     synchronized void beforeRead() {
@@ -104,7 +135,7 @@ final class RagListingBudget {
     synchronized void rejected() { rejected++; }
 
     synchronized Stats stats() {
-        return new Stats(keywords, vectors, attempts.getOrDefault(RagStage.KEYWORD, 0),
+        return new Stats(keywords, vectors, reservedKeywords, reservedVectors, attempts.getOrDefault(RagStage.KEYWORD, 0),
                 attempts.getOrDefault(RagStage.VECTOR, 0), keywordHits, vectorHits, ledgerReads,
                 attempts.getOrDefault(RagStage.RERANK, 0), rerankCount, recallBytes, rerankBytes, queuedNanos,
                 Math.max(0, overall - clock.getAsLong()), cancelled, rejected);
