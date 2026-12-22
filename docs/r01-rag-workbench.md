@@ -86,7 +86,7 @@ docker compose up -d --wait rag-workbench
 
 ### 逐题模型证据
 
-下次获准实跑时，`conditions.json` 用 `modelEvidence=sha256-f32be-milvus-v2` 声明格式。每题轨迹的 `observed.modelEvidence` 保存三组按调用次序排列的 SHA-256 摘要，关联本题的请求号及 RPC 编号。只在评测代码采集，不额外发请求。摘要留在本机。
+从[第二次实测](rag-t05-dev-r01-replay02.md)起，`conditions.json` 用 `modelEvidence=sha256-f32be-milvus-v2` 声明格式。每题轨迹的 `observed.modelEvidence` 保存三组按调用次序排列的 SHA-256 摘要，关联本题的请求号及 RPC 编号。只在评测代码采集，不额外发请求。摘要留在本机。
 
 | 字段 | 取值位置 | 比较含义 |
 |---|---|---|
@@ -96,7 +96,7 @@ docker compose up -d --wait rag-workbench
 
 模型总尝试数仍含探针和索引，逐题摘要排除这两类调用。手工复核用 `python -I -B scripts/verification/r01-t05-audit.py <reports目录> legacy`，版本化授权使用 `versioned`。仅对无重试的正常双路样本做归因统计，遇到证据缺失、次数不符或无法识别的格式会中止。历史轨迹未声明且未采集时，结果为 `modelEvidence: null`。旧版 `sha256-f32be-v1` 只有逐题摘要，不补写逐调用或 SDK 状态。
 
-复算报告中，`embedding` 分列请求变化、相同请求向量变化、相同请求向量相同三组的路内分数和排序变化。`rerank` 区分请求变化、空池状态变化、请求相同但证据不同以及二者均相同。两轮都为空池的题不进入重排统计。摘要仅辅助定位观察到差异的环节，不能证明供应商内部原因，也不替代 `RagOfflineScore --repeat` 的逐题全池核对。原始差异与停止条件见 [KI-425](rag-t05-dev-r01-report.md)。
+复算报告中，`embedding` 分列请求变化、相同请求向量变化、相同请求向量相同三组的路内分数和排序变化。`rerank` 区分请求变化、空池状态变化、请求相同但证据不同以及二者均相同。两轮都为空池的题不进入重排统计。摘要仅辅助定位观察到差异的环节，不能证明供应商内部原因，也不替代 `RagOfflineScore --repeat` 的逐题全池核对。KI-425 的[首次实测](rag-t05-dev-r01-report.md)早于摘要采集功能，查看[第二次实测](rag-t05-dev-r01-replay02.md)可按调用编号核对向量、Milvus 结果及重排原分。
 
 ### 每次请求、响应和 Milvus 查询的关联
 
