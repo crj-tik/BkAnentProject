@@ -36,6 +36,8 @@ def workbench():
                                                   *net["Containers"]).splitlines()]
     for service, target, volume in (
         ("mysql", "/var/lib/mysql", "bk-rag-dev-r01_mysql-data"),
+        ("elasticsearch", "/usr/share/elasticsearch/data", "bk-rag-dev-r01_elasticsearch-data"),
+        ("milvus", "/var/lib/milvus", "bk-rag-dev-r01_milvus-data"),
         ("rag-workbench", "/home/ubuntu/.m2", "bk-rag-workbench-r01_maven-cache"),
     ):
         matches = [(key, labels, mounts) for key, labels, mounts, networks in members

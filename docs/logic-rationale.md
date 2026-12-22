@@ -4793,3 +4793,11 @@
 **根因**　更名后自动分配卷会出现空库、空缓存，按新项目前缀推算旧卷会误拒正确实例。原卷已开户，重复初始化可能改变身份或覆盖未经复核的配置。整项目清理还会误停提供者。工作台回放在 H2 读取原迁移，只需单文件只读挂载。真实 MySQL 验收另由一次性进程持受限口令，模型凭据只交给 RAG。
 
 **位置与关联**　`docker-compose.r01.yml`、`scripts/deploy/publish-nacos.py`、`scripts/verification/r01-workbench.py`、`scripts/verification/host-dubbo/bridge.py`。关联 LR-545、LR-547 至 LR-550、KI-421 至 KI-423。
+
+## LR-553 开发基线把原版源码、测试工具和外发窗口分开核实
+
+**结论**　r01 的 T05-DEV 在工作台新目录离线编译 `b2b838bb` 的 POM、common 和 RAG 生产源码，读取同版 Nacos 模板和迁移，只叠加评测测试源与业务契约。实跑工具固定到获准的干净提交。通过原版 RPC 实现验签、执行和复核，使用进程内临时身份及原序列化扩展。显式运行单条 worker，单路滞后仅在五条二版向量删除之前拒绝写入，双路旧版只提交不派发。不开定时补偿。
+
+**根因**　当前分支的宿主适配和运维探针与 A 已有差异，给当前进程填 A 的 SHA 会错标制品。Milvus 写入先删旧向量，若等到模型失败才阻断就无法保留 2/1。预检只读核对结构和水位；调用 `requireReady` 会触发两个外部模型。获准后仅允许已审计 dev 输入和固定诊断样本，重排正文仅限可见房源。模型请求在 Spring HTTP 拦截器发送前登记，失败不退还，按独立窗口限时限次。记录是客户端尝试数，不推断供应商结算。
+
+**位置与关联**　[工作台入口](../scripts/verification/r01-t05.py)、`RagDevBaseline`、`RagDevModels`、`RagDevRun`、`RagDevCapture`、`RagBaselineFlow`。关联 LR-539 至 LR-541、LR-544、LR-546、LR-552、KI-424。

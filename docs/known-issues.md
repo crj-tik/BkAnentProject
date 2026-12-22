@@ -3393,3 +3393,8 @@ Auth、Gateway Docker readiness 均为健康；运行容器实际装载的 Auth/
 
 - **复现**　2026-12-22 整组停机，两个应用的关闭钩子超过默认等待。RocketMQ 的启动 shell 未将信号传给 Java。Milvus 2.4.17 单机模式中，QueryNode 等待 66 个通道迁移，无其他节点接收。首轮上述五个容器均超时退出 137。
 - **处理与边界**　应用延长退出宽限，RocketMQ 在 `pre_stop` 使用镜像自带的 `mqshutdown`。复测四个 JVM 收到 TERM 后退出 143。Milvus 仅限制 QueryNode 的等待，不释放集合或修改持久数据。[节点迁移等待](https://github.com/milvus-io/milvus/blob/v2.4.17/internal/querynodev2/server.go#L375-L430)与[组件停止](https://github.com/milvus-io/milvus/blob/v2.4.17/cmd/components/query_node.go#L63-L67)共用时限，[超时处理](https://github.com/milvus-io/milvus/blob/v2.4.17/cmd/components/util.go#L14-L21)会以 1 退出。保留此限制，不将其标为正常退出。恢复后按集合 ID、索引 UUID 和迁移账本复核。关联 LR-552。
+
+## KI-424 [LIMIT·工作台] 只挂载 RAG 源码的工作台不能独立做跨服务部署配置回归
+
+- **复现**　2026-12-22 在默认工作台执行 `mvn -o -f rag-service/pom.xml package`，493 项中 `RagVersionedDeploymentConfigurationTest` 报缺少 `/workspace/rag-service/docker-compose.yml`。该单测从 Maven 多模块根目录读取主 Compose，另需 Agent、Listing、Memory 和 RAG 的两层配置。工作台只挂载受限输入，单模块启动的根目录也不同。
+- **复测入口**　在宿主仓库根目录用 `mvn -o -gs .mvn-settings.xml -s .mvn-settings.xml -pl rag-service -am package` 做完整模块回归，保留原断言。工作台继续运行默认契约套件或独立的 T05 评测，不挂载其他业务目录。关联 LR-552、LR-553。

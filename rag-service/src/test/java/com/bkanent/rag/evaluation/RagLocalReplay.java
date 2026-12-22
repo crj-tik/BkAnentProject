@@ -93,7 +93,7 @@ final class RagLocalReplay {
         return false;
     }
 
-    private static Hit evidence(Query query, RagCandidate actual, RagCandidate original) {
+    static Hit evidence(Query query, RagCandidate actual, RagCandidate original) {
         if (original == null || actual.projectionVersion() != original.projectionVersion()
                 || !actual.content().equals(original.content())) {
             throw new IllegalStateException("公开候选与采集版本不一致");
