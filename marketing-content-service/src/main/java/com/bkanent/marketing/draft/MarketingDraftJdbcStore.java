@@ -190,6 +190,21 @@ class MarketingDraftJdbcStore {
                 """, String.class, draft.id(), draft.version()).isEmpty();
     }
 
+    JsonNode confirmedForApplication(Draft draft, Task task) {
+        // 申请人、原会话和真实终审必须一致；仅有旧审批 ID 或客户端提交的快照不构成证据。
+        var rows=jdbc.query("""
+                SELECT a.confirmed_listing_snapshot_json
+                FROM marketing_workflow_draft_approval a
+                JOIN marketing_workflow_draft_task t ON t.task_id=a.task_id
+                WHERE a.content_id=? AND a.revision_no=? AND a.owner_user_id=?
+                  AND t.owner_user_id=? AND t.run_id=? AND t.session_id=? AND t.stage='DONE'
+                  AND t.action_name IN ('marketing.draft.submit','marketing.draft.submit-with-images',
+                    'marketing.draft.submit-with-licensed-images')
+                """,(rs,n)->read(rs.getString(1)),draft.id(),draft.version(),task.owner(),
+                task.owner(),task.run(),task.session());
+        return rows.size()==1?rows.get(0):null;
+    }
+
     void approval(Task task, Draft draft, String approvalId, JsonNode confirmedSnapshot, Instant now) {
         jdbc.update("""
                 INSERT INTO marketing_workflow_draft_approval

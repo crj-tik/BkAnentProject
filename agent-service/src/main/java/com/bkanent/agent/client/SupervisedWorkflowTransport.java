@@ -444,7 +444,8 @@ public class SupervisedWorkflowTransport {
                     || TRADE_CONVERSION_SUBMIT.equals(action) || TRADE_CONVERSION_IMAGE_SUBMIT.equals(action)
                     || TRADE_CONVERSION_GROUP_SUBMIT.equals(action)) && WRITE.equals(operation);
             boolean decide = "REQUEST".equals(kind) && isTradeReviewDecision(action) && REVIEW.equals(operation);
-            if (save || submit || refresh || tradeRead || showcase || decide) return new Route(marketingUri, "marketing-content-service");
+            boolean apply = "marketing.publication.apply-v2".equals(action) && !"RESUME_HUMAN".equals(kind) && WRITE.equals(operation);
+            if (save || submit || refresh || tradeRead || showcase || decide || apply) return new Route(marketingUri, "marketing-content-service");
         }
         throw new IllegalArgumentException("Unsupported supervised workflow operation");
     }

@@ -20,6 +20,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.Comparator;
+import java.util.ArrayList;
+import java.util.function.Supplier;
 
 import static com.bkanent.marketing.campaign.PublicationApplicationAuthorization.*;
 
@@ -38,6 +41,16 @@ final class PublicationApplicationLedger {
     }
 
     Result accept(Input input, Reviewed reviewed, Map<UUID, UUID> grantReferences) {
+        return accept(input,reviewed,grantReferences,false,()->null);
+    }
+
+    Result acceptVerified(Input input,Reviewed reviewed,Map<UUID,UUID> bodyReferences,Supplier<Draft> returnToWorking) {
+        if(reviewed.targetEvidence()==null)throw new IllegalArgumentException("缺少受签站内目标");
+        return accept(input,reviewed,bodyReferences,true,returnToWorking);
+    }
+
+    private Result accept(Input input, Reviewed reviewed, Map<UUID, UUID> grantReferences,
+                          boolean resolveImages,Supplier<Draft> returnToWorking) {
         Objects.requireNonNull(input);
         Objects.requireNonNull(reviewed);
         var references = Map.copyOf(grantReferences);
@@ -75,9 +88,15 @@ final class PublicationApplicationLedger {
             if (!"PENDING".equals(row.state()) || !applicationId.equals(row.applicationId())) {
                 throw new IllegalStateException("申请占位没有归属当前事务");
             }
-            var current = readAndLockGrants(reviewed, references);
-            // 所有候选授权锁定后再取时间，防止等待锁期间到期或撤权还被写成通过。
+            var locked = readAndLockGrants(reviewed,references,resolveImages);
+            // 最后一把许可锁取得后才读时间；在当前同一事务筛掉刚到期或任何撤回的许可。
             var now = clock.instant().truncatedTo(ChronoUnit.MILLIS);
+            var current=new HashMap<UUID,PublicationWorkGrantLedger.GrantEvidence>();
+            locked.forEach((id,grants)->grants.stream().filter(grant->!now.isBefore(grant.validFrom())
+                    &&(grant.expiresAt()==null||now.isBefore(grant.expiresAt())))
+                    .max(Comparator.comparing(PublicationWorkGrantLedger.GrantEvidence::expiresAt,
+                            Comparator.nullsLast(Comparator.naturalOrder())))
+                    .ifPresent(grant->current.put(id,grant)));
             var decision = evaluate(input, reviewed, new GrantSnapshot(scope, now, current));
             Result result;
             String state;
@@ -85,7 +104,7 @@ final class PublicationApplicationLedger {
                 result = new Accepted(applicationId, 1, complete);
                 state = "ACCEPTED";
             } else {
-                result = new Returned(((ReturnedToDraft) decision).unauthorizedMaterialIds());
+                result = new Returned(((ReturnedToDraft) decision).unauthorizedMaterialIds(),returnToWorking.get());
                 state = "RETURNED_TO_DRAFT";
             }
             if (jdbc.update("""
@@ -98,36 +117,37 @@ final class PublicationApplicationLedger {
         }));
     }
 
-    private Map<UUID, PublicationWorkGrantLedger.GrantEvidence> readAndLockGrants(Reviewed review,
-                                                                                  Map<UUID, UUID> references) {
-        var scope = review.scope();
-        var result = new HashMap<UUID, PublicationWorkGrantLedger.GrantEvidence>();
-        // 固定顺序加锁；不为额外引用或本人自用的独立作品读取无关授权。
-        var materials = review.materials().stream()
-                .filter(item -> item.creatorUserId() != scope.applicantUserId()
-                        || item.origin().kind() != OriginKind.INDEPENDENT_CREATION)
-                .map(Material::workUuid).distinct().filter(references::containsKey)
-                .sorted((a, b) -> {
-                    int byGrantId = references.get(a).compareTo(references.get(b));
-                    return byGrantId == 0 ? a.compareTo(b) : byGrantId;
-                }).toList();
-        for (var work : materials) {
-            var id = references.get(work);
-            jdbc.query("""
-                    SELECT grant_version, granted_at_ms, valid_from_ms, expires_at_ms, revoked_at_ms
-                    FROM marketing_publication_work_grant
-                    WHERE grant_id=? AND company_id=? AND grantee_user_id=? AND work_uuid=? AND channel=?
-                    FOR UPDATE
-                    """, rs -> {
-                        if (rs.getObject("revoked_at_ms", Long.class) == null) {
-                            Long expiry = rs.getObject("expires_at_ms", Long.class);
-                            result.put(work, new PublicationWorkGrantLedger.GrantEvidence(id, rs.getLong("grant_version"),
-                                    scope.applicantUserId(), work, scope.channel(),
-                                    Instant.ofEpochMilli(rs.getLong("granted_at_ms")),
-                                    Instant.ofEpochMilli(rs.getLong("valid_from_ms")),
-                                    expiry == null ? null : Instant.ofEpochMilli(expiry)));
-                        }
-                    }, id.toString(), scope.companyId(), scope.applicantUserId(), work.toString(), scope.channel());
+    private Map<UUID,List<PublicationWorkGrantLedger.GrantEvidence>> readAndLockGrants(Reviewed review,
+                                                Map<UUID,UUID> references,boolean resolveImages) {
+        var scope=review.scope();
+        var result=new HashMap<UUID,List<PublicationWorkGrantLedger.GrantEvidence>>();
+        // 作品、许可主键固定排序；无证旧行、错受授人、渠道、作品及已撤回行均不能作为有效许可。
+        for(var item:review.materials().stream().sorted(Comparator.comparing(Material::workUuid)).toList()) {
+            var work=item.workUuid();var exact=references.get(work);
+            if(review.unproved().contains(work)||(item.creatorUserId()==scope.applicantUserId()
+                    &&item.origin().kind()==OriginKind.INDEPENDENT_CREATION))continue;
+            if(exact==null&&(!resolveImages||item.slot()==Slot.BODY))continue;
+            var params=new ArrayList<Object>(List.of(scope.companyId(),scope.applicantUserId(),work.toString(),scope.channel()));
+            String predicate=exact==null?"":" AND g.grant_id=?";
+            if(exact!=null)params.add(exact.toString());
+            if(resolveImages&&item.slot()==Slot.BODY) {
+                // 另一个人的正文只能用所引用作品确切正文版本的许可，不拿同 UUID 图片或模糊正文顶替。
+                predicate+=" AND p.grant_source_ref=? AND p.granted_by_user_id=?";params.add("body:"+item.contentHash());params.add(item.creatorUserId());
+            } else if(resolveImages) predicate+=" AND p.grant_source_ref NOT LIKE 'body:%'";
+            result.put(work,jdbc.query("""
+                SELECT g.grant_id,g.grant_version,g.granted_at_ms,g.valid_from_ms,g.expires_at_ms
+                FROM marketing_publication_work_grant g JOIN marketing_publication_work_grant_proof p
+                  ON p.grant_id=g.grant_id AND p.company_id=g.company_id AND p.granted_by_user_id=g.approver_user_id
+                WHERE g.company_id=? AND g.grantee_user_id=? AND g.work_uuid=? AND g.channel=?
+                  AND g.revoked_at_ms IS NULL AND p.revoked_at_ms IS NULL
+                  AND p.grant_authority_version>0 AND CHAR_LENGTH(TRIM(p.grant_source_ref))>0
+                """+predicate+" ORDER BY g.grant_id FOR UPDATE",(rs,n)->{
+                    Long expiry=rs.getObject("expires_at_ms",Long.class);
+                    return new PublicationWorkGrantLedger.GrantEvidence(UUID.fromString(rs.getString("grant_id")),
+                            rs.getLong("grant_version"),scope.applicantUserId(),work,scope.channel(),
+                            Instant.ofEpochMilli(rs.getLong("granted_at_ms")),Instant.ofEpochMilli(rs.getLong("valid_from_ms")),
+                            expiry==null?null:Instant.ofEpochMilli(expiry));
+                },params.toArray()));
         }
         return result;
     }
@@ -168,6 +188,7 @@ final class PublicationApplicationLedger {
     record Accepted(UUID applicationId, long applicationVersion, ReadyForAtomicAcceptance evidence) implements Result {
     }
 
-    record Returned(List<UUID> unauthorizedMaterialIds) implements Result {
+    record Returned(List<UUID> unauthorizedMaterialIds,Draft workingDraft) implements Result {
+        Returned(List<UUID> ids){this(ids,null);}
     }
 }

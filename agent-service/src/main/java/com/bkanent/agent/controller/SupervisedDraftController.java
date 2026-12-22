@@ -49,6 +49,8 @@ public class SupervisedDraftController {
     private final SupervisorGovernanceService governance;
     private final SupervisorWorkflowQueryService queries;
     private final ObjectReader commands;
+    @org.springframework.beans.factory.annotation.Value("${marketing.publication.application-v2.enabled:false}")
+    private boolean v2Application;
 
     public SupervisedDraftController(SupervisedDraftCoordinator drafts, AgentExecutionBindingCoordinator execution,
                                      SupervisorSessionOwnershipService ownership, SupervisorGovernanceService governance,
@@ -73,7 +75,7 @@ public class SupervisedDraftController {
                 && command.type() != SupervisedDraftHttp.Type.REPLACE_IMAGES;
         if (needsListing) require(entry, "listing.read");
         String operation = switch (command.type()) {
-            case SAVE, SUBMIT, SUBMIT_WITH_IMAGES, SUBMIT_WITH_LICENSED_IMAGES, REFRESH_IMAGES, REPLACE_IMAGES -> WRITE;
+            case SAVE, SUBMIT, SUBMIT_WITH_IMAGES, SUBMIT_WITH_LICENSED_IMAGES, REFRESH_IMAGES, REPLACE_IMAGES, APPLY_PUBLICATION -> WRITE;
             case DECIDE -> REVIEW;
             case RECOVER -> requireDraftPermission(entry);
         };
@@ -98,6 +100,7 @@ public class SupervisedDraftController {
             if (operation == null) return failure(409, "DRAFT_NOT_IN_FLIGHT");
         }
         var input = command.input();
+        if (input.has("bodyAuthority") && !v2Application) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
         if (generated) {
             ownership.assertOwned(command.sessionId(), actor);
             var source = input.path("generatedDraft");
@@ -106,7 +109,21 @@ public class SupervisedDraftController {
             requireGeneratedRead(entry);
             if (copy.isEmpty()) return failure(404, "DRAFT_GENERATED_SOURCE_NOT_FOUND");
             input = input.deepCopy().put("body", copy.get());
+            if (v2Application) {
+                // 只有核过本人、同会话、实生成产物的原 SAVE 才写可信来源；不转发会话或产物正文之外的内容。
+                var sourceId = source.path("taskId").textValue()+"\\n"+source.path("artifactId").textValue()
+                        +"\\n"+source.path("version").intValue();
+                input.putObject("bodyProvenance").put("kind","AGENT_GENERATED")
+                        .put("generationVersion",source.path("version").intValue()).put("sourceSha256",bodyHash(sourceId));
+            }
+        } else if (input.has("bodyAuthority")) {
+            input = input.deepCopy();
+            var declared = (com.fasterxml.jackson.databind.node.ObjectNode)input.remove("bodyAuthority");
+            input.set("bodyProvenance",declared);
         }
+        if (input.has("bodyProvenance"))
+            ((com.fasterxml.jackson.databind.node.ObjectNode)input.path("bodyProvenance"))
+                    .put("bodySha256",bodyHash(input.path("body").textValue()));
         execution.bindSupervisedDraft(actor, runId, command.sessionId(), command.requestId(), input, operation);
         entry.requireRunAssociation();
         var bound = entry.session().context();
@@ -122,6 +139,10 @@ public class SupervisedDraftController {
         JsonNode result = drafts.command(actor, runId, command.sessionId(), command.requestId(), input);
         require(entry, operation);
         return ok(SupervisedDraftHttp.runView(result));
+    }
+
+    private static String bodyHash(String value) {
+        return com.bkanent.common.authz.AuthzCanonicalHash.bodyHash(value.getBytes(java.nio.charset.StandardCharsets.UTF_8));
     }
 
     @GetMapping(RUNS)

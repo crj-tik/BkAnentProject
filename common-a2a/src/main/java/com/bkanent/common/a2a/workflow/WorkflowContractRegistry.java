@@ -27,6 +27,7 @@ public final class WorkflowContractRegistry {
     private static final Key SUBMIT_LICENSED_IMAGE_DRAFT =
             new Key("marketing-agent", "marketing.draft.submit-with-licensed-images", VERSION);
     private static final Key SNAPSHOT = new Key("listing-agent", "listing.snapshot.read", VERSION);
+    private static final Key PUBLICATION_APPLICATION = new Key("marketing-agent", "marketing.publication.apply-v2", VERSION);
     private static final Key TRADE_SOURCE = new Key("listing-agent", "listing.marketing.trade-source.check", VERSION);
     private static final Key CASE_ALTERNATIVES = new Key("listing-agent", "listing.marketing.case-alternatives.read", VERSION);
     private static final Key TRADE_DRAFT_SOURCE = new Key("marketing-agent", "marketing.trade-draft.source.read", VERSION);
@@ -44,7 +45,8 @@ public final class WorkflowContractRegistry {
     private static final Key TRADE_SALE_GROUP_PENDING = new Key("marketing-agent", "marketing.trade-draft.sale-conversions.read-with-group-pending", VERSION);
     private static final Key TRADE_SALE_CONVERSIONS = new Key("marketing-agent", "marketing.trade-draft.sale-conversions.read", VERSION);
     private static final Map<Key, Key> DEPENDENCIES = Map.of(DRAFT, SNAPSHOT, SAVE_DRAFT, SNAPSHOT,
-            SUBMIT_DRAFT, SNAPSHOT, SUBMIT_IMAGE_DRAFT, SNAPSHOT, SUBMIT_LICENSED_IMAGE_DRAFT, SNAPSHOT);
+            SUBMIT_DRAFT, SNAPSHOT, SUBMIT_IMAGE_DRAFT, SNAPSHOT, SUBMIT_LICENSED_IMAGE_DRAFT, SNAPSHOT,
+            PUBLICATION_APPLICATION, SNAPSHOT);
 
     private final JsonSchema envelope;
     private final Map<Key, Action> actions;

@@ -118,7 +118,7 @@ class SupervisedDraftHttpBoundaryTest {
 
     @Test
     void signedGeneratedSaveResolvesOnlyOwnedArtifactTextAndBindsExactSource() throws Exception {
-        var f = new Fixture();
+        var f = new Fixture(true);
         f.ownsSession();
         String body = """
                 {"type":"SAVE","sessionId":"session-1","requestId":"save-1",
@@ -137,6 +137,12 @@ class SupervisedDraftHttpBoundaryTest {
                             "42", "run-1", "session-1", "save-1", input));
                     assertThat(input.path("body").textValue()).isEqualTo("生成正文");
                     assertThat(input.at("/generatedDraft/artifactId").textValue()).isEqualTo("generated-id");
+                    assertThat(input.at("/bodyProvenance/kind").textValue()).isEqualTo("AGENT_GENERATED");
+                    assertThat(input.at("/bodyProvenance/generationVersion").asInt()).isEqualTo(1);
+                    assertThat(input.at("/bodyProvenance/bodySha256").textValue())
+                            .isEqualTo(com.bkanent.common.authz.AuthzCanonicalHash.bodyHash(
+                                    "生成正文".getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+                    assertThat(input.at("/bodyProvenance/sourceSha256").textValue()).matches("[a-f0-9]{64}");
                     assertThat(input.at("/listingRef/sourceId").textValue()).isEqualTo("21");
                     return f.json.createObjectNode().put("status", "SAVED");
                 });
@@ -147,6 +153,9 @@ class SupervisedDraftHttpBoundaryTest {
                 .andExpect(status().isNotFound()).andExpect(jsonPath("$.code").value("DRAFT_GENERATED_SOURCE_NOT_FOUND"));
         f.command(body.replace("\"title\":\"Draft\"", "\"title\":\"Draft\",\"body\":\"假正文\""), "42", List.of(WRITE))
                 .andExpect(status().isBadRequest());
+        var forged=(com.fasterxml.jackson.databind.node.ObjectNode)f.json.readTree(body);
+        forged.putObject("bodyProvenance").put("kind","AGENT_GENERATED");
+        f.command(forged.toString(),"42",List.of(WRITE)).andExpect(status().isBadRequest());
         verify(f.drafts, times(1)).command(anyString(), anyString(), anyString(), anyString(), any());
         verify(f.queries, never()).savedMarketingCopy(eq("43"), anyString(), anyString(), anyString(), anyInt());
     }
@@ -500,7 +509,9 @@ class SupervisedDraftHttpBoundaryTest {
         long revision;
         boolean wrongBoundRun;
 
-        Fixture() throws Exception {
+        Fixture() throws Exception { this(false); }
+
+        Fixture(boolean v2Application) throws Exception {
             var props = new AgentAuthorizationProperties();
             props.setEnabled(true);
             props.setKeyId("agent-key");
@@ -547,6 +558,7 @@ class SupervisedDraftHttpBoundaryTest {
                     null, null, null, null, null, null, stream, null, null, null, principal, ownership);
             var draftController = new SupervisedDraftController(drafts, execution, ownership,
                     mock(com.bkanent.agent.service.SupervisorGovernanceService.class), json, queries);
+            org.springframework.test.util.ReflectionTestUtils.setField(draftController,"v2Application",v2Application);
             var tradeController = new SupervisedTradeSourceController(tradeTransport, execution, ownership,
                     mock(com.bkanent.agent.service.SupervisorGovernanceService.class), json);
             mvc = MockMvcBuilders.standaloneSetup(oldController, draftController, tradeController)

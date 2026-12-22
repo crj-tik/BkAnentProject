@@ -5,6 +5,8 @@ mode="${1:---source-only}"
 cd "$(dirname "$0")/../.."
 umask 077
 store_save_probe="${BK_STORE_SAVE_BASELINE_PROBE:-0}"
+application_v2_probe="${BK_PUBLICATION_APPLICATION_V2_NATIVE:-0}"
+[[ "$application_v2_probe" == 0 || ( "$application_v2_probe" == 1 && "$mode" == --source-only && "$store_save_probe" == 1 ) ]] || exit 64
 store_save_witness_probe="${BK_HANDOFF_STORE_SAVE_WITNESS_PROBE:-0}"
 [[ "$store_save_witness_probe" == 0 || ( "$store_save_witness_probe" == 1 && "$store_save_probe" == 1 ) ]] || exit 64
 [[ "$store_save_probe" == 0 || ( "$store_save_probe" == 1 && "$mode" == --source-only ) ]] || exit 64
@@ -293,7 +295,7 @@ wait_frontend_mq_app_rpc() {
         customer) port="$customerrpc" ;;
         listing) port="$listingrpc" ;;
         notification) port="$notificationrpc" ;;
-        gateway) [[ "$appointment_inbox" == 1 ]] || return 0; port="$gwport" ;;
+        gateway) [[ "$appointment_inbox" == 1 || "$application_v2_probe" == 1 ]] || return 0; port="$gwport" ;;
         marketing) port="$marketingrpc" ;;
         memory) port="$memoryrpc" ;;
         agent) port="$agentrpc" ;;
@@ -387,6 +389,7 @@ if [[ "$appointment_inbox" == 1 ]]; then key_types+=(notification listing-notice
 if [[ "$derivative_inbox" == 1 ]]; then key_types+=(marketing-derivative); fi
 if "$live_sale"; then key_types+=(agent marketing); fi
 if [[ "$hr_shared_root_probe" == 1 ]]; then key_types+=(hr-shared-root-media); fi
+if [[ "$application_v2_probe" == 1 ]]; then key_types+=(application-v2-media); fi
 for type in "${key_types[@]}"; do
     openssl genpkey -algorithm ED25519 -out "$w/$type.pem"
     openssl pkey -in "$w/$type.pem" -pubout -outform DER | base64 -w0 > "$w/$type.pub"
@@ -1347,8 +1350,10 @@ fi
 
 image_props=()
 image_java=()
-if [[ "$mode" != --source-only || "$hr_internal_case_mq_probe" == 1 ]]; then
-    font="$(realpath "${BK_REHEARSAL_CJK_FONT:-/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc}")"
+if [[ "$mode" != --source-only || "$hr_internal_case_mq_probe" == 1 || "$application_v2_probe" == 1 ]]; then
+    font_default=/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc
+    if [[ "$application_v2_probe" == 1 ]]; then font_default="$root/marketing-content-service/src/test/resources/imagelabel/MarketingLabelFixture.ttf"; fi
+    font="$(realpath "${BK_REHEARSAL_CJK_FONT:-$font_default}")"
     [[ -r "$font" && "$font" =~ ^/[A-Za-z0-9/_.-]+$ ]]
     openssl req -x509 -newkey rsa:2048 -nodes -keyout "$w/image.key" -out "$w/image.pem" -days 1 \
       -subj /CN=127.0.0.1 -addext subjectAltName=IP:127.0.0.1 > "$logs/image-cert.log" 2>&1
@@ -1523,6 +1528,81 @@ if [[ "$derivative_inbox" == 1 ]]; then
     exit 0
 fi
 if [[ -z "${BK_ONSALE_FRONTEND_DIR:-}" ]]; then boot_packaged_gateway; fi
+
+if [[ "$application_v2_probe" == 1 ]]; then
+    # 单栈：先使用默认制品，再用同一隔离库按开关串行重启，无外部渠道。
+    [[ "$live_sale" == true && "$(sale_mysql_root -e 'SELECT @@bind_address')" == 127.0.0.1 ]]
+    for service in auth customer listing marketing memory agent gateway; do wait_frontend_mq_app_rpc "$service"; done
+    target=$(python3 -c 'import uuid;print(uuid.uuid4())')
+    mkdir -m 700 "$w/application-v2-media-classes"
+    "${JAVA_HOME:+$JAVA_HOME/bin/}javac" -cp "$cp" -d "$w/application-v2-media-classes" "$p/fixtures/PackagedV2ApplicationMedia.java"
+    printf '%s\n' "$java_bin" "$w/application-v2-media-classes:$cp" > "$w/application-v2-media-argv"
+    printf '%s\n' "$target" > "$w/application-v2-target"
+    sale_mysql_root bk_auth <<'SQL'
+INSERT INTO auth_org_unit(id,org_code,org_name,org_type,parent_id) VALUES (892,'APP_V2_TEST','合成申请目标部门','DEPARTMENT',50);
+INSERT INTO auth_org_unit(id,org_code,org_name,org_type,parent_id,store_business_id)
+ VALUES (881,'APP_V2_STORE_TEST','合成申请原店','STORE',50,1881);
+INSERT INTO auth_role_permission(role_id,permission_code)
+ SELECT 13,permission_code FROM auth_permission WHERE permission_code='marketing.draft.review.own' AND active=1
+ ON DUPLICATE KEY UPDATE permission_code=VALUES(permission_code);
+INSERT INTO auth_role(id,role_code,role_name) VALUES (228,'APP_V2_OPERATOR_TEST','合成目标确认人');
+INSERT INTO user_account(id,username,password_hash,display_name,role_code,tenant_code,business_admin)
+ SELECT 228,'pilot-application-v2-operator',password_hash,'合成目标确认人','APP_V2_OPERATOR_TEST',tenant_code,0 FROM user_account WHERE id=103;
+INSERT INTO auth_user_authorization_state(user_id,status) VALUES (228,'ACTIVE');
+INSERT INTO auth_user_role(user_id,role_id) VALUES (228,228);
+INSERT INTO auth_org_membership(user_id,org_id,is_primary) VALUES (228,892,1);
+INSERT INTO auth_role_permission(role_id,permission_code)
+ SELECT 228,permission_code FROM auth_permission WHERE active=1 AND permission_code='marketing.campaign.publish';
+SQL
+    [[ "$(sale_mysql_root bk_auth -e 'SELECT COUNT(*) FROM auth_role_permission WHERE role_id=228')" == 1 ]]
+    epoch="$(sale_mysql_root bk_auth -e 'SELECT credential_epoch FROM auth_user_authorization_state WHERE user_id=228')"
+    [[ "$epoch" =~ ^[1-9][0-9]*$ ]]
+    sale_mysql_root bk_marketing -e "INSERT INTO marketing_independent_text_department_target VALUES ('$target',50,892,1,1); INSERT INTO marketing_independent_text_department_grant VALUES ('$target',228,1,1,$epoch,1)"
+    python3 "$p/packaged-publication-application-v2-probe.py" "$gwport" "$w" disabled | tee -a "$logs/result.log"
+    [[ "$(sale_mysql_root bk_marketing -e "SELECT CONCAT((SELECT COUNT(*) FROM marketing_application_body_work),':',(SELECT COUNT(*) FROM marketing_application_target_binding),':',(SELECT COUNT(*) FROM marketing_v2_publication_application),':',(SELECT COUNT(*) FROM marketing_application_body_fingerprint))")" == 0:0:0:0 ]]
+    stop_packaged_apps
+    app_stage=-application-v2-warm
+    for service in auth customer listing marketing memory agent gateway; do
+        case "$service" in
+            marketing) launch_packaged_app "$service" --marketing.publication.application-v2.enabled=true --marketing.publication.work-grant.enabled=true \
+                --marketing.image-evidence.key-id=application-v2-media "--marketing.image-evidence.public-key=$(cat "$w/application-v2-media.pub")" ;;
+            agent) launch_packaged_app "$service" --marketing.publication.application-v2.enabled=true ;;
+            *) launch_packaged_app "$service" ;;
+        esac
+        wait_frontend_mq_app_rpc "$service"
+    done
+    python3 "$p/packaged-publication-application-v2-probe.py" "$gwport" "$w" warm | tee -a "$logs/result.log"
+    application_snapshot() {
+        sale_mysql_root bk_marketing -e '
+         SELECT application_id,state,checked_at_ms,SHA2(outcome_json,256) FROM marketing_v2_publication_application ORDER BY application_id;
+         SELECT draft_id,draft_revision,owner_user_id,evidence_kind,body_work_id,body_sha256,recorded_ms
+           FROM marketing_application_body_link ORDER BY draft_id,draft_revision;
+         SELECT company_id,body_sha256 FROM marketing_application_body_fingerprint ORDER BY company_id,body_sha256;
+         SELECT content_id,revision_no,approval_id FROM marketing_workflow_draft_approval ORDER BY content_id,revision_no;
+         SELECT COUNT(*) FROM marketing_publication_workflow; SELECT COUNT(*) FROM marketing_publication_delivery_attempt;'
+    }
+    [[ "$(sale_mysql_root bk_marketing -e "SELECT CONCAT(SUM(state='ACCEPTED'),':',SUM(state='RETURNED_TO_DRAFT'),':',SUM(state='PENDING')) FROM marketing_v2_publication_application")" == 6:6:0 ]]
+    [[ "$(sale_mysql_root bk_marketing -e 'SELECT CONCAT((SELECT COUNT(*) FROM marketing_publication_workflow),":",(SELECT COUNT(*) FROM marketing_publication_delivery_attempt))')" == 0:0 ]]
+    application_snapshot > "$w/application-v2.before"
+    stop_packaged_apps
+    kill "$redis_pid"; wait "$redis_pid" || true; redis_pid=
+    restart_sale_mysql
+    start_sale_redis cold
+    app_stage=-application-v2-cold
+    for service in auth customer listing marketing memory agent gateway; do
+        case "$service" in
+            marketing) launch_packaged_app "$service" --marketing.publication.application-v2.enabled=true --marketing.publication.work-grant.enabled=true \
+                --marketing.image-evidence.key-id=application-v2-media "--marketing.image-evidence.public-key=$(cat "$w/application-v2-media.pub")" ;;
+            agent) launch_packaged_app "$service" --marketing.publication.application-v2.enabled=true ;;
+            *) launch_packaged_app "$service" ;;
+        esac
+        wait_frontend_mq_app_rpc "$service"
+    done
+    python3 "$p/packaged-publication-application-v2-probe.py" "$gwport" "$w" cold | tee -a "$logs/result.log"
+    diff -q "$w/application-v2.before" <(application_snapshot)
+    echo PUBLICATION_APPLICATION_V2_NATIVE_COLD_EXACT_RECEIPTS_AND_ZERO_DELIVERY_OK | tee -a "$logs/result.log"
+    exit 0
+fi
 
 if [[ "$store_save_probe" == 1 ]]; then
     # 只准备合成门店目录；用真实 Gateway 创建在岗成员，不预插稿、回执或原属。

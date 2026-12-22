@@ -53,7 +53,15 @@ class PublicationApplicationLedgerTest {
                     .addScript("classpath:campaign/publication-work-grant-fixture.sql")
                     .addScript("classpath:campaign/publication-application-ledger-fixture.sql").build();
             db = h2;
-            new JdbcTemplate(db).execute("SET MODE MySQL");
+            var fixture=new JdbcTemplate(db);
+            fixture.execute("SET MODE MySQL");
+            fixture.execute("""
+                CREATE TABLE marketing_publication_work_grant_proof (
+                  grant_id CHAR(36) PRIMARY KEY, company_id BIGINT NOT NULL, granted_by_user_id BIGINT NOT NULL,
+                  request_uuid CHAR(36) NOT NULL, grant_authority_version BIGINT NOT NULL, grant_source_ref VARCHAR(80) NOT NULL,
+                  revoked_at_ms BIGINT
+                )
+                """);
         } else {
             // 只接受验证脚本提供的独立回环数据库，不访问用户或部署环境。
             if (!nativeUrl.startsWith("jdbc:mysql://127.0.0.1:") || !nativeUrl.contains("/bk_marketing?")) {
@@ -150,8 +158,13 @@ class PublicationApplicationLedgerTest {
     }
 
     private UUID grant(Material material, Instant expiry) {
-        return grants.recordApproval(new PublicationWorkGrantLedger.Approval(31, 19, 12, material.workUuid(),
+        var grant=grants.recordApproval(new PublicationWorkGrantLedger.Approval(31, 19, 12, material.workUuid(),
                 CHANNEL, AT.minusSeconds(1), AT.minusSeconds(1), expiry, null));
+        jdbc.update("""
+            INSERT INTO marketing_publication_work_grant_proof(grant_id,company_id,granted_by_user_id,
+                request_uuid,grant_authority_version,grant_source_ref) VALUES(?,31,19,?,1,'verified-fixture')
+            """,grant.toString(),UUID.randomUUID().toString());
+        return grant;
     }
 
     private static final class TestClock extends Clock {

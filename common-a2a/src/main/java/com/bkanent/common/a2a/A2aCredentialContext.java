@@ -52,6 +52,7 @@ public final class A2aCredentialContext {
         }
         public boolean versioned() { return authorizationContext != null; }
         public AuthorizationContext authorizationContext() { return authorizationContext; }
+        public String verifiedCallerService() { verify(); return binding.callerService(); }
         public AuthzFreshness freshness() { return freshness; }
         /** Returns the exact operation bound to this signed dispatch, not another permission in the run. */
         public String requireDelegatedOperation() {

@@ -24,6 +24,7 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
     static final String AGENT = "marketing-agent";
     static final String VERSION = "1.0";
     static final String SAVE = "marketing.draft.save";
+    static final String APPLY_PUBLICATION = "marketing.publication.apply-v2";
     static final String SUBMIT = "marketing.draft.submit";
     static final String SUBMIT_WITH_IMAGES = "marketing.draft.submit-with-images";
     static final String SUBMIT_WITH_LICENSED_IMAGES = "marketing.draft.submit-with-licensed-images";
@@ -397,7 +398,8 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
         String kind = request.path("kind").asText();
         boolean submit = SUBMIT.equals(action) || SUBMIT_WITH_IMAGES.equals(action) || SUBMIT_WITH_LICENSED_IMAGES.equals(action);
         boolean refresh = (REFRESH_IMAGES.equals(action) || REPLACE_IMAGES.equals(action)) && "REQUEST".equals(kind);
-        if ((!SAVE.equals(action) && !submit && !refresh) || !VERSION.equals(request.path("contractVersion").asText())
+        boolean application=APPLY_PUBLICATION.equals(action);
+        if ((!SAVE.equals(action) && !submit && !refresh && !application) || !VERSION.equals(request.path("contractVersion").asText())
                 || !("REQUEST".equals(kind) || "RESUME_DOMAIN".equals(kind)
                 || (submit && "RESUME_HUMAN".equals(kind)))) throw invalidRequest();
         String operation = submit && !"REQUEST".equals(kind) ? REVIEW : WRITE;
@@ -409,6 +411,9 @@ public class MarketingDraftWorkflowHandler implements A2aTerminalAction {
         };
         reauthorize.run();
         var auth = lease.authorizationContext();
+        if (application && !"agent-service".equals(lease.verifiedCallerService())) {
+            throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        }
         // The signed parent is addressed to agent-service; the verified binding, not the parent, is addressed to Marketing.
         if (auth.runId() == null || auth.sessionId() == null) {
             throw new A2aInputException("PERMISSION_DENIED", "Marketing workflow is not authorized");

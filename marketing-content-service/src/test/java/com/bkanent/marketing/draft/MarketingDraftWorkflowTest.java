@@ -376,6 +376,127 @@ class MarketingDraftWorkflowTest {
                 actual->tx.execute(st->handler.handle(context(actual))));
     }
 
+    @Test
+    void signedPublicationApplicationCommitsAllOrReturnsEditableDraftWithoutInventingAuthority() throws Exception {
+        clock.now=Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+        boolean memory=System.getenv("BK_SAVE_LINEAGE_MYSQL_PORT")==null;
+        if(memory) new ResourceDatabasePopulator(migration("20261026_a2a_task_authorization.sql"),
+                migration("20261214_marketing_publication_work_grant.sql"),
+                new org.springframework.core.io.ClassPathResource("campaign/publication-application-ledger-fixture.sql"),
+                applicationV2TargetFixture(),
+                migration("20261222_marketing_publication_work_grant_authority.sql"),
+                migration("20261222_marketing_application_body_origin.sql")).execute(jdbc.getDataSource());
+        var app=new com.bkanent.marketing.campaign.PublicationApplicationV2(jdbc);
+        service.bindPublicationApplication(app);
+        service.bindPublicationBodyOrigin(new MarketingPublicationBodyOrigin(jdbc));
+        var signed=new NativeSignedMarketingDispatch();
+        String target=UUID.randomUUID().toString();
+        // 只种现有授权目录；以真实签名原请求显式绑定新用途，不能用伪造申请成功行。
+        jdbc.update("INSERT INTO marketing_independent_text_department_target VALUES(?,11,8,1,1)",target);
+        jdbc.update("INSERT INTO marketing_independent_text_department_grant VALUES(?,52,1,1,1,1)",target);
+        String targetPath="/marketing/publication/channels/8/v2-application-targets/"+target+"/confirmation";
+        var authorityKey=java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var controller=new com.bkanent.marketing.campaign.PublicationApplicationAuthorityController(app);
+        try(var ignored=publicationApplicationIngress(authorityKey,53,8,"marketing.campaign.publish",targetPath)) {
+            assertThatThrownBy(()->tx.executeWithoutResult(st->controller.confirmTarget(8,target,json.createObjectNode().put("confirm",true))))
+                    .isInstanceOf(com.bkanent.common.authz.AuthzException.class);
+        }
+        try(var ignored=publicationApplicationIngress(authorityKey,52,8,"marketing.campaign.publish",targetPath)) {
+            tx.executeWithoutResult(st->controller.confirmTarget(8,target,json.createObjectNode().put("confirm",true)));
+        }
+
+        String run="workflow";
+        var root=saveRequest(null).put("workflowId",run);
+        ((ObjectNode)root.path("payload")).putObject("bodyProvenance").put("kind","OWN_WRITTEN")
+                .put("bodySha256",MarketingPublicationBodyOrigin.hash(root.at("/payload/body").textValue()));
+        var actual=available("21","listing-v1","100","2BR");
+        var saved=signedStoreReviewStep(signed,source(root,signedStoreReviewStep(signed,root,"51",WRITE,881),actual),"51",WRITE,881);
+        var exact=saved.at("/payload/ref");
+        var submission=submit(exact).put("workflowId",run);
+        var waiting=signedStoreReviewStep(signed,submission,"51",WRITE,881);
+        var approval=human(submission,waiting,"APPROVE",json.createObjectNode());
+        var verified=signedStoreReviewStep(signed,approval,"51",REVIEW,881);
+        assertThat(signedStoreReviewStep(signed,source(submission,verified,actual),"51",REVIEW,881).path("status").textValue())
+                .isEqualTo("SUCCEEDED");
+        String action=MarketingDraftWorkflowHandler.APPLY_PUBLICATION;
+        var application=request(action).put("workflowId",run);
+        application.putObject("payload").put("requestId",application.path("idempotencyKey").textValue())
+                .put("channel","XIAOHONGSHU").put("targetRef",target).set("draft",exact);
+        var check=signedStoreReviewStep(signed,application,"51",WRITE,881);
+        var actualCommand=source(application,check,actual);
+        var accepted=signedStoreReviewStep(signed,actualCommand,"51",WRITE,881);
+        assertThat(accepted.at("/payload/state").textValue()).isEqualTo("ACCEPTED");
+        assertThat(accepted.at("/payload/accepted/authorizations/0/kind").textValue()).isEqualTo("OWN_CREATION");
+        assertThat(accepted.at("/payload/accepted/sourceEvidence/version").textValue()).isEqualTo("listing-v1");
+        var played=signedStoreReviewStep(signed,actualCommand,"51",WRITE,881);
+        assertThat(json.writeValueAsString(played)).isEqualTo(json.writeValueAsString(accepted));
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_v2_publication_application WHERE company_id=11 AND applicant_user_id=51 AND state='ACCEPTED' AND application_id=?",Long.class,
+                accepted.at("/payload/accepted/applicationId").textValue())).isEqualTo(1L);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_workflow_draft_audit WHERE task_id=? AND event_kind='LISTING_OBSERVATION'",Long.class,
+                application.path("messageId").textValue())).isEqualTo(1L);
+
+        var declared=saveRequest(null).put("workflowId","application-v2-tested-other-author");
+        ((ObjectNode)declared.path("payload")).putObject("bodyProvenance").put("kind","OWN_WRITTEN")
+                .put("bodySha256",MarketingPublicationBodyOrigin.hash(declared.at("/payload/body").textValue()));
+        var offered=signedStoreReviewStep(signed,declared,"54",WRITE,881);
+        var secondPass=source(declared,offered,actual).put("workflowId",declared.path("workflowId").textValue());
+        var noAuthorship=signedStoreReviewStep(signed,secondPass,"54",WRITE,881).at("/payload/ref");
+        assertThat(noAuthorship.isObject()).isTrue();
+        assertThat(jdbc.queryForObject("""
+           SELECT evidence_kind FROM marketing_application_body_link WHERE draft_id=? AND owner_user_id=54
+           """,String.class,noAuthorship.path("contentId").textValue())).isEqualTo("UNKNOWN");
+        assertThat(jdbc.queryForObject("""
+           SELECT COUNT(*) FROM marketing_application_body_work WHERE company_id=11 AND body_sha256=? AND author_user_id=54
+           """,Long.class,MarketingPublicationBodyOrigin.hash(declared.at("/payload/body").textValue()))).isZero();
+
+        var drift=request(action).put("workflowId",run);
+        drift.putObject("payload").put("requestId",drift.path("idempotencyKey").textValue()).put("channel","XIAOHONGSHU")
+                .put("targetRef",target).set("draft",exact);
+        var denied=signedStoreReviewStep(signed,source(drift,signedStoreReviewStep(signed,drift,"51",WRITE,881),
+                available("21","listing-v2","110","2BR")),"51",WRITE,881);
+        assertThat(denied.at("/payload/state").textValue()).isEqualTo("RETURNED_TO_DRAFT");
+        assertThat(denied.at("/payload/accepted").isMissingNode()).isTrue();
+        var working=denied.at("/payload/workingDraft/ref");
+        assertThat(working.path("revision").longValue()).isEqualTo(2);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_workflow_draft_approval WHERE content_id=?",Long.class,
+                exact.path("contentId").textValue())).isEqualTo(1L);
+        var clear=saveRequest(working).put("workflowId",run);
+        ((ObjectNode)clear.path("payload")).put("clearImages",true);
+        var reworked=signedStoreReviewStep(signed,source(clear,signedStoreReviewStep(signed,clear,"51",WRITE,881),actual),
+                "51",WRITE,881);
+        assertThat(reworked.at("/payload/ref/revision").longValue()).isEqualTo(3);
+        assertThat(reworked.at("/payload/assetRefs").isEmpty()).isTrue();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_application_body_work WHERE confirmed_save_id=?",
+                Long.class,root.path("messageId").textValue())).isEqualTo(1L);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_attempt",Long.class)).isZero();
+        System.out.println("SIGNED_V2_APPLICATION_REAL_DRAFT_AND_APPROVAL_ATOMIC_RETURN_WITH_NO_DISPATCH_OK");
+    }
+
+    private com.bkanent.common.authz.AuthzRequestScope.Scope publicationApplicationIngress(
+            java.security.KeyPair key,long actor,long department,String op,String path) {
+        var now=Instant.now();
+        long issued=now.getEpochSecond();
+        String id=Long.toString(actor),audience="marketing-content-service",keyId="application-fixture",token="synthetic-application-token";
+        String nonce=java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(new java.security.SecureRandom().generateSeed(32));
+        byte[] body="{\"confirm\":true}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        String hash=com.bkanent.common.authz.AuthzCanonicalHash.bodyHash(body);
+        var ids=Map.of(AuthzContract.COMPANY_IDENTITY,11L,AuthzContract.DEPARTMENT_IDENTITY,department);
+        var binding=new com.bkanent.common.authz.RequestBinding("gateway",audience,"PUT",path,path,List.of(),
+                UUID.randomUUID().toString(),null,null,hash,hash,nonce,issued,issued+60);
+        var ops=List.of(op);
+        var snapshot=com.bkanent.common.authz.AuthzSignature.sign(new com.bkanent.common.authz.AuthorizationSnapshot(
+                id,1,1,false,com.bkanent.common.authz.AuthzOperationPolicy.requiredPermissions(ops),null,ids,"Ed25519",keyId,null),
+                key.getPrivate());
+        String policy=com.bkanent.common.authz.AuthzCanonicalHash.snapshotHash(snapshot);
+        var context=com.bkanent.common.authz.AuthzSignature.sign(new AuthorizationContext(id,1,1,policy,ops,audience,binding.requestId(),
+                null,null,hash,com.bkanent.common.authz.AuthzCanonicalHash.resolveRequestHash(token,binding),nonce,issued,issued+60,
+                issued+120,ids,"Ed25519",keyId,null),key.getPrivate());
+        var fresh=com.bkanent.common.authz.AuthzSignature.sign(new com.bkanent.common.authz.AuthzFreshness(id,1,1,
+                com.bkanent.common.authz.AuthorizationStatus.ACTIVE,policy,issued,issued+30,nonce,"Ed25519",keyId,null),key.getPrivate());
+        return com.bkanent.common.authz.AuthzRequestScope.verifyAndOpen(new com.bkanent.common.authz.AuthzResponse(snapshot,context,fresh),
+                binding,token,audience,"PUT",path,null,body,Map.of(keyId,key.getPublic()),now);
+    }
+
     private void preparePendingImageReview(Path dir) throws Exception {
         var signed=new NativeSignedMarketingDispatch();
         var root=saveRequest(null);
@@ -2418,6 +2539,13 @@ class MarketingDraftWorkflowTest {
         jdbc.update("UPDATE marketing_draft_image_publication SET image_revision=?,image_hash=? WHERE image_uuid=?",
                 newer.version(), newer.contentHash(), newer.imageUuid().toString());
         return newer;
+    }
+
+    private static org.springframework.core.io.ByteArrayResource applicationV2TargetFixture() throws java.io.IOException {
+        var sql=Files.readString(migration("20261216_marketing_independent_text_department_application.sql").getFile().toPath());
+        var end=sql.indexOf("CREATE TABLE IF NOT EXISTS marketing_independent_text_department_application (");
+        if(end<0)throw new IllegalStateException("找不到原目标目录 DDL 边界");
+        return new org.springframework.core.io.ByteArrayResource(sql.substring(0,end).getBytes(java.nio.charset.StandardCharsets.UTF_8));
     }
 
     private static FileSystemResource migration(String name) {

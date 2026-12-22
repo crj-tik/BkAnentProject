@@ -72,6 +72,14 @@ public class MarketingDraftWorkflowService {
     private MarketingHrWorkflowReviewOrigin hrStoreReview;
     @Autowired(required=false)
     void bindHrStoreReview(MarketingHrWorkflowReviewOrigin origin){this.hrStoreReview=origin;}
+    private MarketingPublicationBodyOrigin publicationBodyOrigin;
+    @Autowired(required=false)
+    void bindPublicationBodyOrigin(MarketingPublicationBodyOrigin origin){this.publicationBodyOrigin=origin;}
+    private com.bkanent.marketing.campaign.PublicationApplicationV2 publicationApplication;
+    @Autowired(required=false)
+    void bindPublicationApplication(com.bkanent.marketing.campaign.PublicationApplicationV2 application) {
+        this.publicationApplication=application;
+    }
 
     @Autowired
     MarketingDraftWorkflowService(MarketingDraftJdbcStore store, DraftImageSelectionService images, ObjectMapper mapper,
@@ -152,10 +160,13 @@ public class MarketingDraftWorkflowService {
         Transition next;
         try {
             next = switch (task.stage()) {
-                case INITIAL -> start(task, result);
+                case INITIAL -> start(task, result, actor);
                 case SAVE_SOURCE -> sourceForSave(task, request, result, now);
                 case REVIEW, PRICE -> decide(task, request, result, now, actor);
-                case REVIEW_SOURCE, PRICE_SOURCE -> sourceForReview(task, request, result, now, actor);
+                case REVIEW_SOURCE, PRICE_SOURCE -> task.stage()==Stage.REVIEW_SOURCE
+                        && MarketingDraftWorkflowHandler.APPLY_PUBLICATION.equals(task.action())
+                        ? sourceForApplication(task,request,result,now,actor,reauthorize)
+                        : sourceForReview(task,request,result,now,actor);
                 case DONE -> throw invalidCheckpoint();
             };
         } catch (DuplicateKeyException duplicate) {
@@ -422,8 +433,18 @@ public class MarketingDraftWorkflowService {
     public enum ReviewImageState { CURRENT, UPDATE_AVAILABLE, UNAVAILABLE }
     private record OpenImageReview(List<ImageRef> images, Instant expiresAt, ReviewImageState state) { }
 
-    private Transition start(MarketingDraftJdbcStore.Task task, ObjectNode result) {
+    private Transition start(MarketingDraftJdbcStore.Task task, ObjectNode result, Actor actor) {
         JsonNode input = task.initial().path("payload");
+        if (MarketingDraftWorkflowHandler.APPLY_PUBLICATION.equals(task.action())) {
+            if (publicationApplication==null || actor.company()==null || actor.company()<=0)
+                throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+            if (!task.initial().path("idempotencyKey").equals(input.path("requestId"))) throw invalidCheckpoint();
+            var approved=exactDraft(input.path("draft"),task.owner());
+            if (approved==null||store.confirmedForApplication(approved,task)==null) return draftUnavailable(result);
+            // 复用已受管的房源复核阶段；实际分支仍由签名动作决定，不重开旧审核。
+            return waitForSource(result,Stage.REVIEW_SOURCE,approved.view().at("/listingSnapshot/listingRef"),
+                    CONFIRM_PURPOSE,mapper.createObjectNode());
+        }
         if (SAVE.equals(task.action())) {
             if (input.has("expectedDraft")) {
                 var previous = exactDraft(input.path("expectedDraft"), task.owner());
@@ -480,6 +501,34 @@ public class MarketingDraftWorkflowService {
         return fail(result, "DRAFT_IMAGE_COPY_MISREPRESENTED", "AI imagery cannot describe itself as actual property evidence", "NONE");
     }
 
+    private Transition sourceForApplication(MarketingDraftJdbcStore.Task task, JsonNode request, ObjectNode result,
+                                             Instant now, Actor actor, Runnable reauthorize) {
+        if (publicationApplication==null || actor.company()==null || actor.company()<=0)
+            throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        var input=task.initial().path("payload");
+        var approved=exactDraft(input.path("draft"),task.owner());
+        var confirmed=approved==null?null:store.confirmedForApplication(approved,task);
+        if (confirmed==null) return draftUnavailable(result);
+        var listingRef=approved.view().at("/listingSnapshot/listingRef");
+        var source=listingObservation(task,request,listingRef,CONFIRM_PURPOSE,now);
+        reauthorize.run();
+        // 审批只认原稿原版的业务资料；新观察不能用相近挂牌、版本或摘要替换。
+        var payload=publicationApplication.apply(actor.company(),task.owner(),input.path("requestId").textValue(),
+                input.path("channel").textValue(),input.path("targetRef").textValue(),approved.view(),
+                source==null?mapper.createObjectNode():source,source!=null&&sameSource(confirmed,source),()->{
+                    var copy=approved.view().deepCopy();
+                    ((ObjectNode)copy).remove("ref");
+                    long revision=Math.incrementExact(approved.version());
+                    var working=persistRevision(approved.id(),revision,(ObjectNode)copy,approved.listingSnapshot(),now);
+                    // 拷贝的是旧清单引用，绝不授予其中任何图的浏览或使用许可。
+                    images.saveRefreshSelections(new DraftRef(approved.id(),revision,working.at("/ref/contentHash").textValue()),
+                            task.owner(),imageRefs(approved.view().path("assetRefs")));
+                    return working;
+                });
+        result.put("status","SUCCEEDED").set("payload",payload);
+        return done();
+    }
+
     private Transition sourceForSave(MarketingDraftJdbcStore.Task task, JsonNode request, ObjectNode result, Instant now) {
         JsonNode input = task.initial().path("payload");
         JsonNode listingRef = input.path("listingRef");
@@ -496,6 +545,11 @@ public class MarketingDraftWorkflowService {
         long revision = previous == null ? 1 : Math.incrementExact(previous.version());
         if (previous == null) store.newDraft(id, task.owner());
         JsonNode draft = newRevision(id, revision, input, listingRef, source, now);
+        if (input.has("bodyProvenance") && publicationBodyOrigin == null)
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        boolean unchangedExplicitClear=previous!=null&&!input.has("bodyProvenance")
+                &&canRestartImageDraft(task,previous,input)&&previous.view().path("body").equals(draft.path("body"));
+        if (publicationBodyOrigin != null && !unchangedExplicitClear) publicationBodyOrigin.recordSave(task,draft,now);
         result.put("status", "SUCCEEDED").set("payload", draft);
         return done();
     }
@@ -618,6 +672,7 @@ public class MarketingDraftWorkflowService {
         JsonNode choice = task.state().path("priceDecision");
         if ("UPDATE_DRAFT_PRICE".equals(choice.path("decision").textValue())) {
             JsonNode revision = newRevision(draft.id(), Math.incrementExact(draft.version()), choice.path("answers"), listingRef, source, now);
+            if (publicationBodyOrigin != null) publicationBodyOrigin.recordUnprovenEdit(task,revision,now);
             return reviewWait(task, result, revision, now);
         }
         ObjectNode retained = mapper.createObjectNode();

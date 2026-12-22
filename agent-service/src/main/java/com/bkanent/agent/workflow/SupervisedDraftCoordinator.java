@@ -41,6 +41,9 @@ public final class SupervisedDraftCoordinator {
     static final String LISTING = "listing-agent";
     static final String SAVE = "marketing.draft.save";
     static final String SUBMIT = "marketing.draft.submit";
+    private static final String APPLY_PUBLICATION = "marketing.publication.apply-v2";
+    @org.springframework.beans.factory.annotation.Value("${marketing.publication.application-v2.enabled:false}")
+    private boolean publicationApplicationV2;
     static final String SUBMIT_IMAGES = "marketing.draft.submit-with-images";
     static final String SNAPSHOT = "listing.snapshot.read";
     static final String WRITE = "marketing.draft.write.own";
@@ -359,7 +362,11 @@ public final class SupervisedDraftCoordinator {
         if (input.path("reopenForReview").asBoolean() && !"APPROVED".equals(old.status())) {
             throw conflict("DRAFT_NOT_EDITABLE");
         }
-        if ((!refresh && "APPROVED".equals(old.status())) || (submit && "WAITING_HUMAN".equals(old.status())
+        boolean application = "APPLY_PUBLICATION".equals(type);
+        if (application && (!publicationApplicationV2 || !"APPROVED".equals(old.status()))) {
+            throw conflict("DRAFT_NOT_EDITABLE");
+        }
+        if ((!refresh && !application && "APPROVED".equals(old.status())) || (submit && "WAITING_HUMAN".equals(old.status())
                 && old.expiresMs() != null && old.expiresMs() > clock.millis())) {
             throw conflict("DRAFT_NOT_EDITABLE");
         }
@@ -373,12 +380,14 @@ public final class SupervisedDraftCoordinator {
             case "SUBMIT_WITH_LICENSED_IMAGES" -> DRAFT_SUBMIT_LICENSED_IMAGES;
             case "REFRESH_IMAGES" -> DRAFT_REFRESH_IMAGES;
             case "REPLACE_IMAGES" -> DRAFT_REPLACE_IMAGES;
+            case "APPLY_PUBLICATION" -> APPLY_PUBLICATION;
             default -> SUBMIT;
         };
         var dispatch = envelope(row.run(), MARKETING, action, "REQUEST").put("idempotencyKey", requestId);
         var payload = ((ObjectNode) input).deepCopy();
         // 确切产物输入用于本地签名与幂等，领域仍走原 SAVE 契约并重新从房源取事实。
         payload.remove(java.util.List.of("type", "generatedDraft"));
+        if (application) payload.put("requestId", requestId);
         dispatch.set("payload", payload);
         contracts.validateRequest(MARKETING, action, VERSION, dispatch);
         return running(old.draft(), dispatch, contracts.fingerprint(MARKETING, action, VERSION),
@@ -444,6 +453,9 @@ public final class SupervisedDraftCoordinator {
                 saveStep(row, request, token, state, accepted);
                 continue;
             }
+            if (APPLY_PUBLICATION.equals(state.root().path("action").asText()) && "SUCCEEDED".equals(status)) {
+                return finishPublication(row, request, token, state, payload, accepted);
+            }
             State result = outcome(state, response);
             if (result.failure() != null && "DRAFT_RESULT_INVALID".equals(result.failure().path("code").asText())
                     && !"FAILED".equals(status)) return uncertain(row, request, token, state, "DRAFT_RESULT_INVALID");
@@ -453,6 +465,26 @@ public final class SupervisedDraftCoordinator {
             return completed;
         }
         return uncertain(row, request, token, state, "DRAFT_DEPENDENCY_LIMIT");
+    }
+
+    private JsonNode finishPublication(Row row,String request,String token,State running,JsonNode result,Exchange exchange) {
+        var original=running.draft();
+        var application=running.root().path("payload");
+        var state=result.path("state").textValue();
+        if ("ACCEPTED".equals(state) && original.path("ref").equals(result.at("/accepted/draft"))
+                && application.path("channel").equals(result.at("/accepted/channel"))
+                && application.path("targetRef").equals(result.at("/accepted/targetRef"))
+                && row.actor().equals(result.at("/accepted/applicantUserId").textValue())) {
+            return finish(row,request,token,new State("APPROVED",original,null,null,null,null,null,null,null,null),exchange,result);
+        }
+        var working=result.path("workingDraft");
+        // 回草稿只产生可编辑的新版本，不得静默删素材、修改正文或覆盖此前审核。
+        if ("RETURNED_TO_DRAFT".equals(state) && nextRevision(original.path("ref"),working.path("ref"))
+                && matchesCopy(original,working) && original.path("assetRefs").equals(working.path("assetRefs"))
+                && original.path("listingSnapshot").equals(working.path("listingSnapshot"))) {
+            return finish(row,request,token,new State("SAVED",working,null,null,null,null,null,null,null,null),exchange,result);
+        }
+        return uncertain(row, request, token, running, "DRAFT_RESULT_INVALID");
     }
 
     private boolean validDependency(State state, JsonNode payload) {
@@ -698,6 +730,10 @@ public final class SupervisedDraftCoordinator {
     }
 
     private JsonNode finish(Row row, String request, String token, State state, Exchange exchange) {
+        return finish(row,request,token,state,exchange,null);
+    }
+
+    private JsonNode finish(Row row, String request, String token, State state, Exchange exchange,JsonNode application) {
         requireAnyDraftPermission(row.actor());
         if (state.failure() instanceof ObjectNode failure && failure.path("showcaseCommand").isObject()) {
             var choice = (ObjectNode) failure.path("showcaseCommand");
@@ -705,6 +741,7 @@ public final class SupervisedDraftCoordinator {
                     .put("sourceRequestId", request);
         }
         JsonNode result = runView(row, state);
+        if (application != null) ((ObjectNode) result).set("publicationApplication",application);
         store.finish(row.run(), request, token, state, result, exchange, clock.millis());
         boolean waiting = "WAITING_HUMAN".equals(state.status());
         try {
@@ -812,11 +849,12 @@ public final class SupervisedDraftCoordinator {
         if (command == null || !command.isObject()) throw new IllegalArgumentException("INVALID_DRAFT_COMMAND");
         String type = command.path("type").asText();
         Set<String> fields = switch (type) {
-            case "SAVE" -> Set.of("type", "listingRef", "title", "body", "generatedDraft", "expectedDraft", "clearImages");
+            case "SAVE" -> Set.of("type", "listingRef", "title", "body", "generatedDraft", "expectedDraft", "clearImages", "bodyProvenance");
             case "SUBMIT", "SUBMIT_WITH_IMAGES" -> Set.of("type", "draft", "selectedAssets");
             case "SUBMIT_WITH_LICENSED_IMAGES" -> Set.of("type", "draft", "selectedAssets", "publicationTarget");
             case "REFRESH_IMAGES" -> Set.of("type", "draft", "reopenForReview");
             case "REPLACE_IMAGES" -> Set.of("type", "draft", "replacementAssets");
+            case "APPLY_PUBLICATION" -> Set.of("type", "draft", "channel", "targetRef");
             case "DECIDE" -> Set.of("type", "approvalId", "subject", "decision", "answers");
             case "RECOVER" -> Set.of("type");
             default -> throw new IllegalArgumentException("INVALID_DRAFT_COMMAND");

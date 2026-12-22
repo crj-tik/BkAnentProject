@@ -16,10 +16,10 @@ final class SupervisedDraftHttp {
         boolean startsRun() { return type == Type.SAVE && !input.has("expectedDraft"); }
     }
 
-    enum Type { SAVE, SUBMIT, SUBMIT_WITH_IMAGES, SUBMIT_WITH_LICENSED_IMAGES, REFRESH_IMAGES, REPLACE_IMAGES, DECIDE, RECOVER }
+    enum Type { SAVE, SUBMIT, SUBMIT_WITH_IMAGES, SUBMIT_WITH_LICENSED_IMAGES, REFRESH_IMAGES, REPLACE_IMAGES, APPLY_PUBLICATION, DECIDE, RECOVER }
 
     static JsonNode runView(JsonNode run) {
-        return project(run, "runId", "sessionId", "status", "draft", "failure", "approvalId", "recoveryRequestId");
+        return project(run, "runId", "sessionId", "status", "draft", "failure", "approvalId", "recoveryRequestId", "publicationApplication");
     }
 
     static JsonNode recentRun(JsonNode run) {
@@ -52,11 +52,12 @@ final class SupervisedDraftHttp {
         if (typeValue == null) throw invalid();
         Type type = Type.valueOf(typeValue);
         Set<String> fields = switch (type) {
-            case SAVE -> Set.of("listingRef", "title", "body", "generatedDraft", "expectedDraft", "clearImages");
+            case SAVE -> Set.of("listingRef", "title", "body", "generatedDraft", "expectedDraft", "clearImages", "bodyAuthority");
             case SUBMIT, SUBMIT_WITH_IMAGES -> Set.of("draft", "selectedAssets");
             case SUBMIT_WITH_LICENSED_IMAGES -> Set.of("draft", "selectedAssets", "publicationTarget");
             case REFRESH_IMAGES -> Set.of("draft", "reopenForReview");
             case REPLACE_IMAGES -> Set.of("draft", "replacementAssets");
+            case APPLY_PUBLICATION -> Set.of("draft", "channel", "targetRef");
             case DECIDE -> Set.of("approvalId", "subject", "decision", "answers");
             case RECOVER -> Set.of();
         };
@@ -67,7 +68,7 @@ final class SupervisedDraftHttp {
                 text(body.path("title"), 200);
                 if (body.has("generatedDraft")) {
                     // 生成结果只可作为新稿输入；禁止同时传手填正文或借它覆盖已有修订。
-                    if (body.has("body") || body.has("expectedDraft") || body.has("clearImages")) throw invalid();
+                    if (body.has("body") || body.has("expectedDraft") || body.has("clearImages") || body.has("bodyAuthority")) throw invalid();
                     var source = body.path("generatedDraft");
                     fieldNames(source, Set.of("taskId", "artifactId", "version"), Set.of());
                     id(source.path("taskId").textValue());
@@ -76,6 +77,20 @@ final class SupervisedDraftHttp {
                     if (!version.isIntegralNumber() || !version.canConvertToInt() || version.intValue() < 1) throw invalid();
                 } else {
                     text(body.path("body"), 10_000);
+                    if (body.has("bodyAuthority")) {
+                        var declaration = body.path("bodyAuthority");
+                        var kind = declaration.path("kind").textValue();
+                        if ("OWN_WRITTEN".equals(kind)) fieldNames(declaration, Set.of("kind"), Set.of());
+                        else if ("LICENSED".equals(kind)) {
+                            fieldNames(declaration, Set.of("kind","bodyWorkUuid","grantId","bodyVersion"), Set.of());
+                            for (var key : Set.of("bodyWorkUuid","grantId")) {
+                                var value = declaration.path(key).textValue();
+                                if (value == null || !java.util.UUID.fromString(value).toString().equals(value)) throw invalid();
+                            }
+                            var edition = declaration.path("bodyVersion");
+                            if (!edition.isIntegralNumber() || !edition.canConvertToLong() || edition.longValue() != 1) throw invalid();
+                        } else throw invalid();
+                    }
                 }
                 if (body.has("expectedDraft")) ref(body.path("expectedDraft"));
                 if (body.has("clearImages") && (!body.has("expectedDraft")
@@ -98,6 +113,12 @@ final class SupervisedDraftHttp {
                 if (type == Type.REPLACE_IMAGES) imageRefs(body.path("replacementAssets"));
                 if (body.has("reopenForReview") && (!body.path("reopenForReview").isBoolean()
                         || !body.path("reopenForReview").booleanValue())) throw invalid();
+            }
+            case APPLY_PUBLICATION -> {
+                ref(body.path("draft"));
+                var target = body.path("targetRef").textValue();
+                if (!"XIAOHONGSHU".equals(body.path("channel").textValue()) || target == null
+                        || !java.util.UUID.fromString(target).toString().equals(target)) throw invalid();
             }
             case DECIDE -> decision(body);
             case RECOVER -> { }

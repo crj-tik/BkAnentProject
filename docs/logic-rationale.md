@@ -4705,3 +4705,11 @@
 **根因**　托管 API 没有旧治理协议的 revision、artifact、原始 logit 和截断证明。沿用旧评分标识会让消费者误信此前的阈值验证。发送前核对固定 HTTPS 接口、模型、协议、评分版本与密钥。响应模型若存在必须匹配。保留旧协议适配和校验供独立回退，不自动切换到其他供应商。
 
 **位置与关联**　`BgeRerankService.siliconFlow`、`RerankValidator`、`SiliconFlowRerankTest`、`nacos/rag-service.yaml`、[重排验收](linux-deployment-init.md#siliconflow-rerank)。关联 LR-31、LR-43、LR-84、LR-540。
+
+## LR-542 原子申请认真实正文源，失权回可编辑新稿
+
+**结论**　签名本人确认保存真实 Agent 产物时才登记生成正文来源；明确自作的正文保留原作者凭证，已知他人同摘要原件不能凭声明变成本人创作。经确认引用的他人正文另核确切许可；业务资料与每张图片独立核验。部门确认的是指定站内目标，不取得稿件作者、审批或外部发布权。
+
+**根因**　原稿批准、图库共享和正文原作各自不等于全部素材可发；在锁定许可后取服务端核验时间，任何一项失败不形成部分受理。退回追加可编辑版本而不自动删图、不改原审核，旧请求固定原结果；清除无权项或重新获权后按新稿、审批和新请求再申请。
+
+**位置与关联**　`SupervisedDraftController`、`MarketingPublicationBodyOrigin`、`PublicationApplicationV2`、`PublicationApplicationLedger`，2230 与 2880 受管迁移；[6.3 独立验收](acceptance/marketing-publication-application-v2.md)。衔接 LR-454/457/458、KI-405。默认关闭；受理不创建发布计划、不投递或撤回展示。

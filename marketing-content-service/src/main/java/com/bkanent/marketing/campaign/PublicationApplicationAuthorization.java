@@ -34,7 +34,11 @@ final class PublicationApplicationAuthorization {
         var missing = new LinkedHashSet<UUID>();
         var warnings = new LinkedHashSet<ExpiryWarning>();
         for (Material material : reviewed.materials()) {
-            // 仅已确认的本人独立创作走自用路径；业务提取、外部上传或他人作品不借此跳过。
+            if (reviewed.unproved().contains(material.workUuid())) {
+                missing.add(material.workUuid());
+                continue;
+            }
+            // 本人正文权与业务来源证分别核；外部上传或他人作品不借此跳过。
             if (material.origin().kind() == OriginKind.INDEPENDENT_CREATION
                     && material.creatorUserId() == scope.applicantUserId()) {
                 allowed.add(new Authorization(material, null));
@@ -56,7 +60,8 @@ final class PublicationApplicationAuthorization {
         if (!missing.isEmpty()) {
             return new ReturnedToDraft(List.copyOf(missing));
         }
-        return new ReadyForAtomicAcceptance(input, scope, checkedAt, List.copyOf(allowed), List.copyOf(warnings));
+        return new ReadyForAtomicAcceptance(input, scope, checkedAt, List.copyOf(allowed), List.copyOf(warnings),
+                reviewed.source(),reviewed.targetEvidence());
     }
 
     private static boolean matches(PublicationWorkGrantLedger.GrantEvidence grant, Material material,
@@ -123,11 +128,19 @@ final class PublicationApplicationAuthorization {
         }
     }
 
-    record Reviewed(Scope scope, Draft draft, List<Material> materials) {
+    record BusinessSource(String listingId,String version,String digest) { }
+    record TargetEvidence(long department,long targetVersion,long grantVersion,long confirmedBy) { }
+    record Reviewed(Scope scope, Draft draft, List<Material> materials, List<UUID> unproved,
+                    BusinessSource source,TargetEvidence targetEvidence) {
+        Reviewed(Scope scope,Draft draft,List<Material> materials){this(scope,draft,materials,List.of(),null,null);}
         Reviewed {
             Objects.requireNonNull(scope);
             Objects.requireNonNull(draft);
             materials = List.copyOf(materials);
+            unproved = List.copyOf(unproved);
+            var ids=materials.stream().map(Material::workUuid).collect(java.util.stream.Collectors.toSet());
+            if(ids.size()!=materials.size()||!ids.containsAll(unproved))
+                throw new IllegalArgumentException("申请素材必须完整且唯一");
             if (materials.stream().filter(item -> item.slot() == Slot.BODY).count() != 1) {
                 throw new IllegalArgumentException("已审清单必须包含一份确切正文");
             }
@@ -147,7 +160,8 @@ final class PublicationApplicationAuthorization {
     }
 
     record ReadyForAtomicAcceptance(Input input, Scope scope, Instant checkedAt,
-                                    List<Authorization> authorizations, List<ExpiryWarning> warnings) implements Decision {
+                                    List<Authorization> authorizations, List<ExpiryWarning> warnings,
+                                    BusinessSource source,TargetEvidence targetEvidence) implements Decision {
     }
 
     record ReturnedToDraft(List<UUID> unauthorizedMaterialIds) implements Decision {

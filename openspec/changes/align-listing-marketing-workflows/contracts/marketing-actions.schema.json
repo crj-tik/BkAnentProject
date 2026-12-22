@@ -128,6 +128,11 @@
       "request": { "$ref": "#/$defs/DraftReplaceImagesInput" },
       "result": { "$ref": "#/$defs/DraftRevision" }
     },
+    "marketing.publication.apply-v2": {
+      "contractVersion":"1.0",
+      "request":{"$ref":"#/$defs/PlannedV2PublicationApplicationInput"},
+      "result":{"$ref":"#/$defs/V2ApplicationWorkflowResult"}
+    },
     "marketing.publish.prepare": {
       "contractVersion": "1.0",
       "request": {
@@ -1057,7 +1062,20 @@
         "title": { "$ref": "#/$defs/DraftTitle" },
         "body": { "$ref": "#/$defs/DraftBody" },
         "expectedDraft": { "$ref": "#/$defs/DraftRevisionRef" },
-        "clearImages": { "const": true }
+        "clearImages": { "const": true },
+        "bodyProvenance": {
+          "description": "只接 Auth 绑定的 Agent 服务在真实本人 SAVE 内派生的正文来源；客户端不能直接提交此字段。",
+          "oneOf": [
+            {"type":"object","additionalProperties":false,"required":["kind","bodySha256","sourceSha256","generationVersion"],
+             "properties":{"kind":{"const":"AGENT_GENERATED"},"bodySha256":{"pattern":"^[a-f0-9]{64}$","type":"string"},
+               "sourceSha256":{"pattern":"^[a-f0-9]{64}$","type":"string"},"generationVersion":{"type":"integer","minimum":1,"maximum":2147483647}}},
+            {"type":"object","additionalProperties":false,"required":["kind","bodySha256"],
+             "properties":{"kind":{"const":"OWN_WRITTEN"},"bodySha256":{"pattern":"^[a-f0-9]{64}$","type":"string"}}},
+            {"type":"object","additionalProperties":false,"required":["kind","bodySha256","bodyWorkUuid","grantId","bodyVersion"],
+             "properties":{"kind":{"const":"LICENSED"},"bodySha256":{"pattern":"^[a-f0-9]{64}$","type":"string"},
+               "bodyWorkUuid":{"pattern":"^[a-f0-9-]{36}$","type":"string"},"grantId":{"pattern":"^[a-f0-9-]{36}$","type":"string"},"bodyVersion":{"const":1}}}
+          ]
+        }
       },
       "dependentRequired": { "clearImages": ["expectedDraft"] },
       "additionalProperties": false
@@ -1782,8 +1800,9 @@
         }
       }
     },
+    "V2ApplicationWorkflowResult": {"oneOf":[{"type":"object","additionalProperties":false,"required":["state","accepted"],"properties":{"state":{"const":"ACCEPTED"},"accepted":{"type":"object","additionalProperties":false,"required":["applicationId","applicationVersion","applicantUserId","draft","materials","channel","targetRef","acceptedAt","authorizations","expiryWarnings","sourceEvidence","targetEvidence"],"properties":{"applicationId":{"$ref":"#/$defs/Id"},"applicationVersion":{"$ref":"#/$defs/Version"},"applicantUserId":{"$ref":"#/$defs/Id"},"draft":{"$ref":"#/$defs/DraftRevisionRef"},"materials":{"type":"array","minItems":1,"maxItems":10,"items":{"type":"object","required":["slot","materialId","version","contentHash","creatorUserId","origin"]}},"channel":{"const":"XIAOHONGSHU"},"targetRef":{"$ref":"#/$defs/Id"},"acceptedAt":{"$ref":"#/$defs/Timestamp"},"authorizations":{"type":"array","minItems":1,"maxItems":10,"items":{"type":"object","required":["materialId","kind","checkedAt"]}},"expiryWarnings":{"type":"array","maxItems":10,"items":{"type":"object","required":["grantId","materialId","expiresAt"]}},"sourceEvidence":{"type":"object","required":["listingId","version","digest"]},"targetEvidence":{"type":"object","required":["department","targetVersion","grantVersion","confirmedBy"]}}}}},{"type":"object","additionalProperties":false,"required":["state","unauthorizedMaterialIds","workingDraft"],"properties":{"state":{"const":"RETURNED_TO_DRAFT"},"unauthorizedMaterialIds":{"type":"array","minItems":1,"maxItems":10,"uniqueItems":true,"items":{"$ref":"#/$defs/Id"}},"workingDraft":{"$ref":"#/$defs/DraftRevision"}}}]},
     "PlannedV2PublicationApplicationInput": {
-      "description": "规划 v2，未注册到 x-actions，当前不可执行。只接收业务引用，用户身份取可信上下文；不接受申请人自报已获权、审核通过或任意 MQ 目的地。",
+      "description": "仅申请受理（默认关闭）。只接收业务引用，申请人取签名上下文；不接收客户端提供的授权、审核、外部账号或投递信息。",
       "type": "object",
       "additionalProperties": false,
       "required": [
