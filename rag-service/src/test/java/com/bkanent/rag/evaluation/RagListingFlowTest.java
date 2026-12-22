@@ -54,20 +54,25 @@ class RagListingFlowTest {
         assertEquals(120, queries.size());
         var sample = queries.stream().filter(q -> q.requestId().equals("dev-same-11")).findFirst().orElseThrow();
         try (var fixture = new RagReplayFixture(root);
-             var original = context(fixture, null);
-             var batched = context(fixture, "batch-v1");
-             var unknown = context(fixture, "typo")) {
+             var original = context(fixture, null, null);
+             var batched = context(fixture, "batch-v1", null);
+             var scheduled = context(fixture, "batch-v1", "fixed-v1");
+             var unknown = context(fixture, "typo", "fixed-v1")) {
             verifyModelChain(fixture, homes, queries.stream().filter(q -> q.requestId().equals("dev-single-1"))
                     .findFirst().orElseThrow());
             for (boolean versioned : List.of(false, true)) {
                 var reference = client(fixture, original, versioned);
                 var selected = client(fixture, batched, versioned);
+                var fixed = client(fixture, scheduled, versioned);
                 var fallback = client(fixture, unknown, versioned);
-                long singleReads = 0, batchReads = 0;
+                long singleReads = 0, batchReads = 0, scheduledReads = 0;
                 int nonempty = 0;
                 for (var query : queries) {
                     var before = run(fixture, reference, query);
                     var after = run(fixture, selected, query);
+                    var dispatched = run(fixture, fixed, query);
+                    assertEquals(after, dispatched, query.requestId());
+                    scheduledReads += dispatched.reads();
                     // 对照的是同一组模拟返回下的业务等价性，不设检索分数或相关性门槛。
                     assertEquals(before.candidates(), after.candidates(), query.requestId());
                     assertEquals(before.reads() == 0 ? 0 : 1, after.reads(), query.requestId());
@@ -83,6 +88,7 @@ class RagListingFlowTest {
                         var request = RagReplayFixture.modeRequest(sample, mode, policy);
                         var before = run(fixture, reference, request);
                         var after = run(fixture, selected, request);
+                        assertEquals(after, run(fixture, fixed, request));
                         assertFalse(after.candidates().isEmpty());
                         assertEquals(before, run(fixture, fallback, request));
                         assertEquals(before.candidates(), after.candidates());
@@ -92,15 +98,15 @@ class RagListingFlowTest {
                     }
                 }
                 assertEquals(12, modes);
-                System.out.printf("LOCAL_FIXTURE versioned=%s queries=%d nonempty=%d modes=%d singleReads=%d batchReads=%d%n",
-                        versioned, queries.size(), nonempty, modes, singleReads, batchReads);
+                System.out.printf("LOCAL_FIXTURE versioned=%s queries=%d nonempty=%d modes=%d singleReads=%d batchReads=%d fixedReads=%d%n",
+                        versioned, queries.size(), nonempty, modes, singleReads, batchReads, scheduledReads);
             }
         }
     }
 
     private void verifyModelChain(RagReplayFixture fixture, Listing[] homes, RagSearchRequest query) throws Exception {
         var model = new RagVectorFlowFixture(fixture, homes, query);
-        try (var ctx = context(fixture, "batch-v1", model.store())) {
+        try (var ctx = context(fixture, "batch-v1", "fixed-v1", model.store())) {
             for (boolean versioned : List.of(false, true)) {
                 var result = run(fixture, client(fixture, ctx, versioned), query);
                 var hit = result.candidates().stream().filter(c -> c.documentId().equals(model.documentId()))
@@ -147,19 +153,20 @@ class RagListingFlowTest {
         return new Result(pool, fixture.ledgerReads() - reads);
     }
 
-    private AnnotationConfigApplicationContext context(RagReplayFixture fixture, String mode) {
+    private AnnotationConfigApplicationContext context(RagReplayFixture fixture, String mode, String dispatch) {
         var milvus = mock(SpringAiMilvusDocumentStore.class);
         when(milvus.search(any(), anyString(), anyList(), anyInt())).thenAnswer(call ->
                 fixture.recall(RagRecallMode.VECTOR, call.getArgument(1), call.getArgument(2), call.getArgument(3)));
-        return context(fixture, mode, milvus);
+        return context(fixture, mode, dispatch, milvus);
     }
 
-    private AnnotationConfigApplicationContext context(RagReplayFixture fixture, String mode,
+    private AnnotationConfigApplicationContext context(RagReplayFixture fixture, String mode, String dispatch,
                                                        SpringAiMilvusDocumentStore milvus) {
         var ctx = new AnnotationConfigApplicationContext();
         // 不继承宿主环境的策略开关或服务地址，缺省分支直接验证构造器默认值。
         var environment = new MockEnvironment();
         if (mode != null) environment.setProperty("rag.execution.listing-ledger", mode);
+        if (dispatch != null) environment.setProperty("rag.execution.listing-dispatch", dispatch);
         ctx.setEnvironment(environment);
         var es = mock(ElasticsearchProjectionStore.class);
         when(es.search(any(), anyString(), anyList(), anyInt(), any())).thenAnswer(call ->

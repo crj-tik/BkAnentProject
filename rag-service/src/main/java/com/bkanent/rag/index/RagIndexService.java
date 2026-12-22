@@ -128,6 +128,10 @@ public final class RagIndexService {
 
     /** 同一授权空间内只合并读键。返回值按输入位置对应命中，同文档的旧版不能借新版通过。 */
     public List<Boolean> visibleBatch(String spaceId, List<RagCandidate> candidates) {
+        return visibleBatch(spaceId, candidates, () -> { });
+    }
+
+    public List<Boolean> visibleBatch(String spaceId, List<RagCandidate> candidates, Runnable beforeRead) {
         IndexPayloadCodec.identifier(spaceId, 128, "spaceId");
         var hits = List.copyOf(candidates);
         var keys = hits.stream().map(RagCandidate::documentId).distinct().toList();
@@ -137,6 +141,7 @@ public final class RagIndexService {
             for (int start = 0; start < keys.size(); start += size) {
                 if (Thread.currentThread().isInterrupted()) throw new RagException(RagErrorCode.TIMEOUT);
                 var batch = keys.subList(start, Math.min(keys.size(), start + size));
+                beforeRead.run();
                 for (var row : repository.documents(spaceId, batch)) {
                     if (!spaceId.equals(row.spaceId) || rows.putIfAbsent(row.documentId, row) != null) {
                         throw ledgerUnavailable();

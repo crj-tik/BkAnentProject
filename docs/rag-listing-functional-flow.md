@@ -7,25 +7,43 @@
 在仓库根目录使用 Java 17 和已缓存 Maven 依赖运行。用例自行生成开发组，使用独立 H2 内存库，不读取真实凭据，不启动 Docker，不调用外部模型。
 
 ```powershell
-mvn -o -B -ntp -gs .mvn-settings.xml -s .mvn-settings.xml -pl rag-service -am "-Dsurefire.failIfNoSpecifiedTests=false" "-Dtest=RagListingFlowTest,RagHitVisibilityTest,RagIndexLifecycleTest,RagRetrievalServiceTest" test
+mvn -o -B -ntp -gs .mvn-settings.xml -s .mvn-settings.xml -pl rag-service -am "-Dsurefire.failIfNoSpecifiedTests=false" "-Dtest=RagListingFlowTest,RagHitVisibilityTest,RagIndexLifecycleTest,RagRetrievalServiceTest,RagListingBudgetTest,RagListingDispatcherTest,RagFixedListingFlowTest,RagRpcBoundaryTest,RagAccessControlTest,SpringAiMilvusDocumentStoreTest" test
 ```
 
 [RagListingFlowTest](../rag-service/src/test/java/com/bkanent/rag/evaluation/RagListingFlowTest.java) 经过进程内签名和序列化、RAG RPC 提供者、权限与过滤校验、双路召回、账本检查、RRF 融合、可选重排、截断和公开字段过滤。使用真实重排客户端，HTTP 响应由内存模拟。测试只打印分组计数，不生成真实基线报告。
 
-| 授权 | 开发题 | 非空 / 空池 | 健康模式组合 | 原路径账本查询 | 批读路径账本查询 |
-|---|---:|---:|---:|---:|---:|
-| 旧授权 | 120 | 100 / 20 | 12 | 1,114 | 110 |
-| 版本化授权 | 120 | 100 / 20 | 12 | 1,114 | 110 |
+| 授权 | 开发题 | 非空 / 空池 | 健康模式组合 | 原路径账本查询 | 仅批读 | 固定调度加批读 |
+|---|---:|---:|---:|---:|---:|---:|
+| 旧授权 | 120 | 100 / 20 | 12 | 1,114 | 110 | 110 |
+| 版本化授权 | 120 | 100 / 20 | 12 | 1,114 | 110 | 110 |
 
-查询次数来自 H2 的 SQL 执行统计，每行只计算 120 题的可见性检查，不含模式组合。两路用合成投影匹配小区及请求过滤，排名使用受控响应。逐条与批量查询在相同输入下返回相同候选、原分和顺序。空池不发重排。每种授权另核对六种检索模式和两种失败策略的组合，未配置或错误配置走逐条路径。
+查询次数来自 H2 的 SQL 执行统计，每行只计算 120 题的可见性检查，不含模式组合。两路用合成投影匹配小区及请求过滤，排名使用受控响应。原路径、仅批读、固定调度加批读在相同输入下返回相同候选、原分和顺序。空池不发重排。每种授权另核对六种检索模式和两种失败策略的组合。
 
 **模型适配器单题核对**　两种授权另各取一次 `dev-single-1`。使用 [RagVectorFlowFixture](../rag-service/src/test/java/com/bkanent/rag/evaluation/RagVectorFlowFixture.java) 在 HTTP 边界返回合成向量，在 Milvus SDK 边界返回一条合成投影。真实 Spring AI 客户端解析响应，逐维核对传给 SDK 的 1,024 个数值，以及集合、候选数和过滤表达式。返回的同一套房源须同时带关键词分、向量分、融合分和重排原分。未连接真实数据库、搜索引擎、模型、业务 JVM 或执行领域回查，不据此评估精度和线上性能。
 
 ## 开关和回退
 
+两个配置项相互独立，在请求通过授权、空间就绪、过滤与数量校验后选择执行路径。本轮只在测试进程设置，未发布环境配置。
+
+| `rag.execution.listing-ledger` | `rag.execution.listing-dispatch` | 已签名房源 STRICT 双路加重排请求 |
+|---|---|---|
+| 缺省或未知 | 任意 | 原调度、逐条账本 |
+| `batch-v1` | 缺省、`legacy` 或未知 | 原调度、批读账本 |
+| `batch-v1` | `fixed-v1` | 共享时限的原句双路调度、批读账本 |
+
 `rag.execution.listing-ledger` 缺省为 `single`。仅显式的 `batch-v1` 对 `listing.knowledge` 严格双路加重排请求生效。单路、不重排、允许降级、需要私有许可或其他空间继续逐条核对。开关按服务实例初始化，未修改 Nacos 或任何运行中实例。恢复缺省配置即可在下次初始化时切回逐条读取。
 
 同一请求按空间和文档 ID 去重读取，每批最多 100 个键。按原始路别和位置逐项比对应用状态、删除标记、两路修订、模式版本和内容摘要。空池不查库，缺行剔除，批读故障终止整次请求，不重试逐条读取。另测 201 个不同键、402 条命中只发出三次查询，以及旧版、半应用、撤回、摘要错配与数据库不可用。
+
+## 固定调度的验证范围
+
+检索入口在鉴权开始时记录时间，签名检查后取凭证、授权范围、主体和证明的最短有效期。固定调度还服从已有上游时间窗和空间时限。两路各用原查询与同一组不可变过滤条件，共用召回截止点。账本检查后执行原权重 RRF 和一次逻辑重排，再按请求条数截断。返回前仍复验当前身份与强制条件。
+
+- 每个请求最多两个在途召回任务。试点任务共享原线程池，留一个线程的容量给其他请求。池大小为 2 时，两路依次执行。队列或名额已满时返回依赖不可用。
+- 每路及重排遇瞬时依赖不可用时最多重试一次，排队和重试不续期。账本失败不重试。一路失败时取消另一路，后端未退出前继续占用名额。向量化完成后再次检查取消状态，过期结果不交给 Milvus。
+- 开启检索服务 DEBUG 日志时可按 `listingDispatch=fixed-v1` 查阅两路限额、尝试和命中数、账本查询数、重排条数、文本字节、排队与剩余时间、取消和拒绝次数。不记录问题、文档、身份或异常正文。这里统计应用层适配器尝试，无法据此推算 SDK 内部重试、真实网络流量或费用。
+
+本次仅联调原句固定计划。没有改动中文扩展、因素拆分、补检、评分或候选排序。T05-DEV 仍未通过，T13 和 T17 的前置条件没有变化。
 
 ## 后续接入自部署模型
 

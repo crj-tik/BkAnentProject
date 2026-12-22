@@ -4849,3 +4849,11 @@
 **根因**　外部双模型同请求仍可能返回不同数值，固定响应可以验证接线与权限，不能说明真实排名可复现。两路同一文档可能分别命中新旧版本，复用文档级放行结论会让旧正文进入重排。批量读取后按位置核实每条候选，保持原有过滤、融合和许可顺序。
 
 **位置与关联**　`JdbcRagIndexRepository.documents`、`RagIndexService.visibleBatch`、`RagHitVisibility`、`RagRetrievalService`、[房源功能联调](rag-listing-functional-flow.md)。关联 LR-539、LR-544、LR-553、KI-425。
+
+## LR-560 固定调度共享授权时间窗，取消后按实际退出释放名额
+
+**结论**　已签名的房源严格双路加重排请求同时启用批读和固定调度时，用鉴权开始时间及最短有效期约束两路原句检索。归并前逐命中复核，返回前独立复查授权。共享池至少保留一个线程的容量给未入选请求。失败时取消其他任务，只有确认排队任务已移除或工作线程退出才释放名额。
+
+**根因**　顺序等待关键词路可能推迟处理向量路的失败。任务被标记为取消时，底层驱动仍可能占用线程，甚至继续返回向量。过早归还名额会使并发统计失真。按完成顺序收取两路结果、按固定路别送入原融合器，既能及时终止，又不以响应快慢决定排序。授权、排队和重试耗时计入同一请求，避免重新计算超时后扩大可用时间。
+
+**位置与关联**　`RagAccessControl.authorizeSearch`、`RagRetrievalRpcServiceImpl`、`RagListingBudget`、`RagListingDispatcher`、`RagRetrievalService.fixed`、`RagHttpDeadline`、`DimensionCheckedEmbeddingModel`。参见[固定调度的验证范围](rag-listing-functional-flow.md#固定调度的验证范围)、LR-559、KI-428。

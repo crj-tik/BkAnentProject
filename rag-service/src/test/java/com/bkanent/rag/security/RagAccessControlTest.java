@@ -473,6 +473,20 @@ class RagAccessControlTest {
         denied(() -> unknownAccess.search(unknownRequest, envelope(unknownRequest, RagOperation.SEARCH,
                 "unknown-req", RagActorMode.USER, "consumer-current", null), null, unknownScope), RagErrorCode.FORBIDDEN);
     }
+    @Test void signedScopeCanShortenButNeverExtendTheSearchWindow() {
+        var request = RagSearchRequest.defaults("req", "listing.knowledge", "query");
+        var scope = RagScopeSigner.sign(new RagAuthorizationScope(1, "listing-current", "listing-master-service",
+                "listing", request.spaceId(), "7", RagOperation.SEARCH, RagCanonicalHash.requestHash(request),
+                "listing-v2", NOW.getEpochSecond(), NOW.plusSeconds(2).getEpochSecond(), null, List.of(),
+                true, true, null), RagSecurityProperties.bytes(OWNER_SECRET));
+        var decision = listingAccess("BROKER").authorizeSearch(request,
+                envelope(request, RagOperation.SEARCH, "req", RagActorMode.USER, "consumer-current"), credentials, scope);
+        long duration = Duration.ofSeconds(2).toNanos();
+        assertThat(decision.expiresNanos()).isBetween(decision.startedNanos() + duration, System.nanoTime() + duration);
+        assertThat(decision.filters()).containsExactly(new RagFilter("active", RagFilterOperator.EQ, RagValue.bool(true)));
+        assertThat(decision.toString()).doesNotContain("active", "listing.knowledge");
+    }
+
     @Test void administratorBusinessScopeStillRestrictsCandidatesToActiveListings() {
         var request = RagSearchRequest.defaults("req", "listing.knowledge", "query");
         assertThat(listingAccess("ADMIN").search(request,

@@ -118,7 +118,7 @@ java -cp "$cp_eval" com.bkanent.rag.evaluation.RagDatasetAudit "$root/data"
 
 2026-12-22 在 r01 进行了两次独立的原版 A 实测，每次均在旧授权下执行两轮，实际调用 ES、Milvus、MySQL 及硅基流动双模型。[首次实测](../../../docs/rag-t05-dev-r01-report.md)前五有 9 题差异，当时尚未采集查询向量摘要。[第二次实测](../../../docs/rag-t05-dev-r01-replay02.md)前五有 12 题差异，逐次日志确认两个模型都出现同请求不同输出。向量和参数相同的 27 题未观察到 Milvus 结果变化。两次均未通过全池有序比较。保留各自水位和轨迹，等待模型可复现条件。下方离线回放不能覆盖实测失败。关联 KI-425。
 
-**2026-12-22 本地功能联调**　[房源调用链](../../../docs/rag-listing-functional-flow.md)独立验证 T09、T11 的账本读取与默认回退，未更改原版 A、`RagDevRun` 或计分器。该结果不计入任一真实门槛。后续自部署模型须单独登记条件，原云端轨迹仅作历史证据。
+**2026-12-22 本地功能联调**　[房源调用链](../../../docs/rag-listing-functional-flow.md)先独立验证 T09 批读和 T11 默认回退，再接入 T10 共享时限与取消、T11 脱敏统计及 T15 原句固定调度。未更改原版 A、`RagDevRun` 或计分器。该结果不计入任一真实门槛。后续自部署模型须单独登记条件，原云端轨迹仅作历史证据。
 
 [计分器](../../../rag-service/src/test/java/com/bkanent/rag/evaluation/RagOfflineScore.java)只接受上述固定开发组。先核对文件及合成水位，再依据现存证据打分。计分器不能作为 ES、Milvus、账本或模型的运行证明。下列命令接收受控环境导出的有序候选轨迹，沿用上节类路径，报告文件必须不存在。
 

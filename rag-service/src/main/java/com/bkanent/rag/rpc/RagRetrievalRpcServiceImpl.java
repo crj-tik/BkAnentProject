@@ -19,9 +19,10 @@ public class RagRetrievalRpcServiceImpl implements RagRetrievalRpcService {
     @Override public RagSearchResponse search(RagSearchRequest request, RagAuthEnvelope authentication,
             RagCredentialContext credentials, RagAuthorizationScope scope) {
         if (request == null) throw new RagException(RagErrorCode.INVALID_ARGUMENT, "request");
-        var mandatory = access.search(request, authentication, credentials, scope);
-        RagSearchResponse response = retrieval.search(request, mandatory);
-        if (!mandatory.equals(access.search(request, authentication, credentials, scope))) {
+        var authorized = access.authorizeSearch(request, authentication, credentials, scope);
+        RagSearchResponse response = retrieval.searchAuthorized(request, authorized);
+        // 返回前仍独立复验身份和范围，调用时限不能替代当前权限。
+        if (!authorized.filters().equals(access.search(request, authentication, credentials, scope))) {
             throw new RagException(RagErrorCode.FORBIDDEN);
         }
         return response;

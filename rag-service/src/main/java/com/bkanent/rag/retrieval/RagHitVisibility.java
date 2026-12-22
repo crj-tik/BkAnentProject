@@ -30,7 +30,7 @@ final class RagHitVisibility {
         this.batch = "batch-v1".equals(mode) ? ledger : null;
     }
 
-    private boolean useBatch(RagSpaceDefinition space, RagSearchRequest request) {
+    boolean useBatch(RagSpaceDefinition space, RagSearchRequest request) {
         return batch != null && "listing.knowledge".equals(space.spaceId())
                 && space.spaceId().equals(request.spaceId()) && !space.candidateAuthorizationRequired()
                 && request.failurePolicy() == RagFailurePolicy.STRICT
@@ -42,8 +42,14 @@ final class RagHitVisibility {
         if (!useBatch(space, request)) {
             return new Routes(authorized(space.spaceId(), keywords), authorized(space.spaceId(), vectors));
         }
+        return checkedBatch(space, keywords, vectors, null);
+    }
+
+    Routes checkedBatch(RagSpaceDefinition space, List<RecallHit> keywords, List<RecallHit> vectors,
+                        Runnable beforeRead) {
         var candidates = Stream.concat(keywords.stream(), vectors.stream()).map(RecallHit::candidate).toList();
-        var allowed = batch.visibleBatch(space.spaceId(), candidates);
+        var allowed = beforeRead == null ? batch.visibleBatch(space.spaceId(), candidates)
+                : batch.visibleBatch(space.spaceId(), candidates, beforeRead);
         return new Routes(retain(keywords, allowed, 0), retain(vectors, allowed, keywords.size()));
     }
 

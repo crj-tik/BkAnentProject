@@ -7,12 +7,20 @@ import java.time.Duration;
 
 /** Absolute monotonic deadline. Open per stage; propagate explicitly to executor workers. */
 public final class RagHttpDeadline implements AutoCloseable {
-    private static final ThreadLocal<Long> CURRENT = new ThreadLocal<>();
-    private final Long previous;
+    private static final ThreadLocal<RagHttpDeadline> CURRENT = new ThreadLocal<>();
+    private final RagHttpDeadline previous;
+    private final long deadline;
+    private final Runnable guard;
 
     private RagHttpDeadline(long deadline) {
+        this(deadline, null);
+    }
+
+    private RagHttpDeadline(long deadline, Runnable guard) {
         previous = CURRENT.get();
-        CURRENT.set(previous == null ? deadline : Math.min(previous, deadline));
+        this.deadline = previous == null ? deadline : Math.min(previous.deadline, deadline);
+        this.guard = guard;
+        CURRENT.set(this);
     }
 
     public static RagHttpDeadline open(Duration budget) {
@@ -26,10 +34,22 @@ public final class RagHttpDeadline implements AutoCloseable {
         return new RagHttpDeadline(deadlineNanos);
     }
 
+    public static RagHttpDeadline until(long deadlineNanos, Runnable guard) {
+        return new RagHttpDeadline(deadlineNanos, guard);
+    }
+
+    /** SDK 内部可能先完成向量化再发起检索，嵌套时仍需遵守外层请求的取消状态。 */
+    public static void checkDispatch() {
+        for (var scope = CURRENT.get(); scope != null; scope = scope.previous) {
+            if (scope.guard != null) scope.guard.run();
+        }
+    }
+
     public static long capture(Duration maximum) {
+        checkDispatch();
         long limit = System.nanoTime() + maximum.toNanos();
-        Long current = CURRENT.get();
-        return current == null ? limit : Math.min(current, limit);
+        var current = CURRENT.get();
+        return current == null ? limit : Math.min(current.deadline, limit);
     }
 
     public static long remainingNanos(long deadlineNanos) {

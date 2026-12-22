@@ -3,6 +3,7 @@ package com.bkanent.rag.retrieval;
 import com.bkanent.common.rag.*;
 import com.bkanent.rag.index.RagIndexService;
 import com.bkanent.rag.rerank.BgeRerankService;
+import com.bkanent.rag.security.RagAccessControl.SearchAccess;
 import com.bkanent.rag.security.http.RagHttpDeadline;
 import com.bkanent.rag.storage.*;
 import com.bkanent.common.rag.MemoryRagAuthorizationScope;
@@ -21,6 +22,7 @@ import java.util.Set;
 /** Authorized bounded execution; caller-supplied filters can only narrow mandatory scope. */
 @Service
 public class RagRetrievalService {
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(RagRetrievalService.class);
     @FunctionalInterface public interface Recall {
         List<RecallHit> search(RagSpaceDefinition space, String query, List<RagFilter> filters, int limit, Duration remaining);
     }
@@ -37,6 +39,7 @@ public class RagRetrievalService {
     private final RagHitVisibility visibility;
     private final CandidateAuthorizer candidateAuthorizer;
     private final ThreadPoolExecutor workers;
+    private final RagListingDispatcher dispatcher;
     private final RrfFusion fusion = new RrfFusion();
 
     @org.springframework.beans.factory.annotation.Autowired
@@ -44,9 +47,10 @@ public class RagRetrievalService {
             SpringAiMilvusDocumentStore vector, BgeRerankService rerank, RagIndexService ledger,
             CandidateAuthorizer candidateAuthorizer,
             @Value("${rag.execution.max-concurrency:8}") int concurrency,
-            @Value("${rag.execution.listing-ledger:single}") String listingLedger) {
+            @Value("${rag.execution.listing-ledger:single}") String listingLedger,
+            @Value("${rag.execution.listing-dispatch:legacy}") String listingDispatch) {
         this(registry, keyword::search, (s, q, f, n, d) -> vector.search(s, q, f, n), rerank::rerank,
-                new RagHitVisibility(ledger, listingLedger), candidateAuthorizer, concurrency);
+                new RagHitVisibility(ledger, listingLedger), candidateAuthorizer, concurrency, listingDispatch);
     }
 
     public RagRetrievalService(RagSpaceRegistry registry, Recall keyword, Recall vector,
@@ -62,12 +66,19 @@ public class RagRetrievalService {
 
     RagRetrievalService(RagSpaceRegistry registry, Recall keyword, Recall vector,
             Rerank rerank, RagHitVisibility visibility, CandidateAuthorizer candidateAuthorizer, int concurrency) {
+        this(registry, keyword, vector, rerank, visibility, candidateAuthorizer, concurrency, "legacy");
+    }
+
+    RagRetrievalService(RagSpaceRegistry registry, Recall keyword, Recall vector,
+            Rerank rerank, RagHitVisibility visibility, CandidateAuthorizer candidateAuthorizer, int concurrency,
+            String listingDispatch) {
         this.registry = registry; this.keyword = keyword; this.vector = vector;
         this.rerank = rerank; this.visibility = visibility; this.candidateAuthorizer = candidateAuthorizer;
         if (concurrency < 2 || concurrency > 64) throw new RagException(RagErrorCode.INVALID_ARGUMENT, "maxConcurrency");
         workers = new ThreadPoolExecutor(concurrency, concurrency, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(concurrency),
                 task -> { Thread thread = new Thread(task, "rag-retrieval"); thread.setDaemon(true); return thread; },
                 new ThreadPoolExecutor.AbortPolicy());
+        dispatcher = "fixed-v1".equals(listingDispatch) ? new RagListingDispatcher(workers) : null;
     }
 
     /** Authentication/scope verification occurs in RPC before this non-public-network execution entry. */
@@ -78,6 +89,15 @@ public class RagRetrievalService {
     /** Memory v2 scope is passed only by the dedicated native RPC path. */
     public RagSearchResponse search(RagSearchRequest request, List<RagFilter> mandatoryFilters,
                                     MemoryRagAuthorizationScope memoryScope) {
+        return search(request, mandatoryFilters, memoryScope, null);
+    }
+
+    public RagSearchResponse searchAuthorized(RagSearchRequest request, SearchAccess access) {
+        return search(request, access.filters(), null, access);
+    }
+
+    private RagSearchResponse search(RagSearchRequest request, List<RagFilter> mandatoryFilters,
+                                     MemoryRagAuthorizationScope memoryScope, SearchAccess access) {
         RagSearchRequest normalized = request.normalized();
         Set<RagStage> requiredStages = EnumSet.noneOf(RagStage.class);
         if (normalized.recall().hybrid() || normalized.recall().singleRecall() == RagRecallMode.KEYWORD) requiredStages.add(RagStage.KEYWORD);
@@ -95,6 +115,10 @@ public class RagRetrievalService {
         ProjectionFilters.validate(space, filters);
         validateLimits(normalized, space);
         long deadline = RagHttpDeadline.capture(Duration.ofMillis(space.limits().overallTimeoutMillis()));
+        // 完成公共校验后才能选择固定调度。未带有效授权时间窗、非试点或配置缺失均走原路径。
+        if (dispatcher != null && access != null && visibility.useBatch(space, normalized)) {
+            return fixed(normalized, space, List.copyOf(filters), access, deadline);
+        }
         boolean useKeyword = normalized.recall().hybrid() || normalized.recall().singleRecall() == RagRecallMode.KEYWORD;
         boolean useVector = normalized.recall().hybrid() || normalized.recall().singleRecall() == RagRecallMode.VECTOR;
         List<RagStageFailure> failures = new ArrayList<>();
@@ -142,8 +166,7 @@ public class RagRetrievalService {
             }
             boolean semantic = normalized.semanticRerank();
             if (semantic && !candidates.isEmpty()) {
-                long bytes = candidates.stream().mapToLong(c -> c.content().getBytes(StandardCharsets.UTF_8).length).sum()
-                        + normalized.query().getBytes(StandardCharsets.UTF_8).length;
+                long bytes = rerankBytes(normalized.query(), candidates);
                 if (bytes > space.limits().maxRerankUtf8Bytes()) throw new RagException(RagErrorCode.INVALID_ARGUMENT, "rerankTextBudget");
                 long rerankDeadline = Math.min(deadline, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(space.limits().rerankTimeoutMillis()));
                 List<RagCandidate> pool = candidates;
@@ -164,6 +187,58 @@ public class RagRetrievalService {
                     failures, output, stats);
         }
         finally { if (k != null && !k.isDone()) k.cancel(true); if (v != null && !v.isDone()) v.cancel(true); }
+    }
+
+    private RagSearchResponse fixed(RagSearchRequest request, RagSpaceDefinition space, List<RagFilter> filters,
+                                    SearchAccess access, long upstream) {
+        var limits = space.limits();
+        var budget = new RagListingBudget(System::nanoTime, limits, access.startedNanos(), upstream,
+                access.expiresNanos(), request.recall().keywordCandidates(), request.recall().vectorCandidates(),
+                request.rerankCandidates());
+        RagErrorCode error = null;
+        try {
+            var routes = dispatcher.recall(budget,
+                    () -> keyword.search(space, request.query(), filters, request.recall().keywordCandidates(), remaining(budget.recall())),
+                    () -> vector.search(space, request.query(), filters, request.recall().vectorCandidates(), remaining(budget.recall())));
+            var rawKeywords = routes.keywords().value();
+            var rawVectors = routes.vectors().value();
+            budget.acceptRecall(rawKeywords.size(), rawVectors.size(), bytesHits(rawKeywords) + bytesHits(rawVectors));
+            var checked = dispatcher.one(budget, RagStage.LEDGER, budget.overall(),
+                    () -> visibility.checkedBatch(space, rawKeywords, rawVectors, budget::beforeRead)).value();
+            var stats = new ArrayList<RagStageStats>();
+            stats.add(new RagStageStats(RagStage.KEYWORD, checked.keywords().size(), routes.keywords().millis()));
+            stats.add(new RagStageStats(RagStage.VECTOR, checked.vectors().size(), routes.vectors().millis()));
+            long start = System.nanoTime();
+            // 固定计划仅派发原句，两路都通过账本后才融合，保留完整重排池。
+            var pool = fusion.fuse(checked.keywords(), checked.vectors(), request.fusion(), true, true, request.rerankCandidates());
+            stats.add(new RagStageStats(RagStage.FUSION, pool.size(), elapsed(start)));
+            List<RagCandidate> ranked = pool;
+            if (!pool.isEmpty()) {
+                long deadline = budget.prepareRerank(pool.size(), rerankBytes(request.query(), pool));
+                var result = dispatcher.one(budget, RagStage.RERANK, deadline,
+                        () -> rerank.apply(request.query(), pool, space.rerankProfile()));
+                ranked = result.value();
+                stats.add(new RagStageStats(RagStage.RERANK, ranked.size(), result.millis()));
+            }
+            var output = ranked.stream().limit(request.candidateLimit())
+                    .map(c -> ProjectionCodec.publicCandidate(c, space)).toList();
+            budget.remaining(budget.overall());
+            return new RagSearchResponse(1, request.requestId(), request.spaceId(), RrfFusion.VERSION,
+                    request.requestedMode(), request.requestedMode(), false, List.of(), output, stats);
+        } catch (RuntimeException failure) {
+            RagException classified = classify(failure);
+            error = classified.code();
+            throw classified;
+        } finally {
+            budget.stop();
+            if (LOG.isDebugEnabled()) LOG.debug("listingDispatch=fixed-v1 result={} budget={}",
+                    error == null ? "OK" : error.name(), budget.stats());
+        }
+    }
+
+    private static long rerankBytes(String query, List<RagCandidate> candidates) {
+        return candidates.stream().mapToLong(c -> c.content().getBytes(StandardCharsets.UTF_8).length).sum()
+                + query.getBytes(StandardCharsets.UTF_8).length;
     }
 
     private List<RagCandidate> authorizeCandidates(RagSearchRequest request, MemoryRagAuthorizationScope scope,
@@ -233,7 +308,7 @@ public class RagRetrievalService {
         if (cause instanceof LedgerFailure || policy == RagFailurePolicy.STRICT || !degradable(error.code())) throw error;
         failures.add(new RagStageFailure(stage, error.code()));
     }
-    private static RagException classify(Throwable cause) {
+    static RagException classify(Throwable cause) {
         for (Throwable next = cause; next != null; next = next.getCause()) {
             if (next instanceof RagException error) return error;
             if (next instanceof org.springframework.web.client.RestClientResponseException response) {

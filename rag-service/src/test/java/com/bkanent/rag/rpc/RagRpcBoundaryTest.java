@@ -5,6 +5,7 @@ import com.bkanent.rag.config.ManagedRagSpaceRegistry;
 import com.bkanent.rag.index.RagIndexService;
 import com.bkanent.rag.retrieval.RagRetrievalService;
 import com.bkanent.rag.security.RagAccessControl;
+import com.bkanent.rag.security.RagAccessControl.SearchAccess;
 import com.bkanent.rag.storage.RagSpaceDefinition;
 import java.time.Instant;
 import java.util.List;
@@ -18,13 +19,15 @@ class RagRpcBoundaryTest {
         var retrieval = mock(RagRetrievalService.class);
         var rpc = new RagRetrievalRpcServiceImpl(access, retrieval);
         var request = RagSearchRequest.defaults("req", "memory.preference", "query");
-        when(access.search(request, null, null, null)).thenThrow(new RagException(RagErrorCode.FORBIDDEN));
+        when(access.authorizeSearch(request, null, null, null)).thenThrow(new RagException(RagErrorCode.FORBIDDEN));
         assertThatThrownBy(() -> rpc.search(request, null, null, null)).isInstanceOf(RagException.class);
         verifyNoInteractions(retrieval);
         List<RagFilter> mandatory = List.of(new RagFilter("userId", RagFilterOperator.EQ, RagValue.string("7")));
-        doReturn(mandatory).when(access).search(request, null, null, null);
+        var authorized = new SearchAccess(mandatory, 1, 100);
+        doReturn(authorized).when(access).authorizeSearch(request, null, null, null);
+        when(access.search(request, null, null, null)).thenReturn(mandatory);
         rpc.search(request, null, null, null);
-        verify(retrieval).search(request, mandatory);
+        verify(retrieval).searchAuthorized(request, authorized);
     }
     @Test void searchRechecksCurrentIdentityBeforeReturningBackendContent() {
         var access = mock(RagAccessControl.class);
@@ -32,14 +35,15 @@ class RagRpcBoundaryTest {
         var rpc = new RagRetrievalRpcServiceImpl(access, retrieval);
         var request = RagSearchRequest.defaults("req", "memory.preference", "query");
         List<RagFilter> mandatory = List.of(new RagFilter("userId", RagFilterOperator.EQ, RagValue.string("7")));
-        doReturn(mandatory).doThrow(new RagException(RagErrorCode.AUTHENTICATION_FAILED))
-                .when(access).search(request, null, null, null);
+        var authorized = new SearchAccess(mandatory, 1, 100);
+        when(access.authorizeSearch(request, null, null, null)).thenReturn(authorized);
+        when(access.search(request, null, null, null)).thenThrow(new RagException(RagErrorCode.AUTHENTICATION_FAILED));
         assertThatThrownBy(() -> rpc.search(request, null, null, null))
                 .isInstanceOfSatisfying(RagException.class, failure ->
                         assertThat(failure.code()).isEqualTo(RagErrorCode.AUTHENTICATION_FAILED));
         var order = inOrder(access, retrieval);
-        order.verify(access).search(request, null, null, null);
-        order.verify(retrieval).search(request, mandatory);
+        order.verify(access).authorizeSearch(request, null, null, null);
+        order.verify(retrieval).searchAuthorized(request, authorized);
         order.verify(access).search(request, null, null, null);
     }
     @Test void changedMandatoryScopeCannotExposePreviouslyRecalledContent() {
@@ -47,12 +51,14 @@ class RagRpcBoundaryTest {
         var retrieval = mock(RagRetrievalService.class);
         var rpc = new RagRetrievalRpcServiceImpl(access, retrieval);
         var request = RagSearchRequest.defaults("req", "listing.knowledge", "query");
-        when(access.search(request, null, null, null)).thenReturn(List.of(),
+        var authorized = new SearchAccess(List.of(), 1, 100);
+        when(access.authorizeSearch(request, null, null, null)).thenReturn(authorized);
+        when(access.search(request, null, null, null)).thenReturn(
                 List.of(new RagFilter("active", RagFilterOperator.EQ, RagValue.bool(true))));
         assertThatThrownBy(() -> rpc.search(request, null, null, null))
                 .isInstanceOfSatisfying(RagException.class, failure ->
                         assertThat(failure.code()).isEqualTo(RagErrorCode.FORBIDDEN));
-        verify(retrieval).search(request, List.of());
+        verify(retrieval).searchAuthorized(request, authorized);
     }
     @Test void successfulSearchReturnsSameResponseAfterIndependentIdentityRecheck() {
         var access = mock(RagAccessControl.class);
@@ -61,10 +67,13 @@ class RagRpcBoundaryTest {
         var request = RagSearchRequest.defaults("req", "listing.knowledge", "query");
         var response = new RagSearchResponse(1, "req", request.spaceId(), "rrf-v1",
                 RagSearchMode.HYBRID_RERANK, RagSearchMode.HYBRID_RERANK, false, List.of(), List.of(), List.of());
+        var authorized = new SearchAccess(List.of(), 1, 100);
+        when(access.authorizeSearch(request, null, null, null)).thenReturn(authorized);
         when(access.search(request, null, null, null)).thenReturn(List.of());
-        when(retrieval.search(request, List.of())).thenReturn(response);
+        when(retrieval.searchAuthorized(request, authorized)).thenReturn(response);
         assertThat(rpc.search(request, null, null, null)).isSameAs(response);
-        verify(access, times(2)).search(request, null, null, null);
+        verify(access).authorizeSearch(request, null, null, null);
+        verify(access).search(request, null, null, null);
     }
     @Test void indexStatusCannotCallLedgerWhenUnauthorized() {
         var access = mock(RagAccessControl.class);

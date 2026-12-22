@@ -8,6 +8,8 @@ import com.bkanent.rag.config.RagSecurityProperties;
 import com.bkanent.rag.storage.RagSpaceDefinition;
 import com.bkanent.rag.storage.RagSpaceRegistry;
 import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.*;
 import java.util.function.Supplier;
 
@@ -32,6 +34,18 @@ public final class RagAccessControl {
 
     public List<RagFilter> search(RagSearchRequest request, RagAuthEnvelope envelope,
             RagCredentialContext credentials, RagAuthorizationScope scope) {
+        return authorizeSearch(request, envelope, credentials, scope).filters();
+    }
+
+    /** 仅进程内传递已核验的过滤和单调时钟边界，不向检索层传递凭据或主体。 */
+    public record SearchAccess(List<RagFilter> filters, long startedNanos, long expiresNanos) {
+        public SearchAccess { filters = List.copyOf(filters); }
+        @Override public String toString() { return "SearchAccess[REDACTED]"; }
+    }
+
+    public SearchAccess authorizeSearch(RagSearchRequest request, RagAuthEnvelope envelope,
+            RagCredentialContext credentials, RagAuthorizationScope scope) {
+        long started = System.nanoTime();
         RagSpaceDefinition space = registry.require(request.spaceId());
         require(!space.candidateAuthorizationRequired()); // v2 memory spaces have no legacy/user-scope route.
         String hash = RagCanonicalHash.requestHash(request);
@@ -98,7 +112,13 @@ public final class RagAccessControl {
             requiredField(space, "active", RagValueType.BOOLEAN);
             mandatory.add(new RagFilter("active", RagFilterOperator.EQ, RagValue.bool(true)));
         }
-        return List.copyOf(mandatory);
+        // 验签后取最短授权期限。版本化上下文的主体到期时间已包含运行、授权与新鲜度限制。
+        long expiry = Math.min(Math.min(envelope.expiresAtEpochSecond(), scope.expiresAtEpochSecond()),
+                principal.expiresAtEpochSecond());
+        if (principal.attestation() != null) expiry = Math.min(expiry, principal.attestation().expiresAtEpochSecond());
+        long now = System.nanoTime();
+        long remaining = Duration.between(clock.instant(), Instant.ofEpochSecond(expiry)).toNanos();
+        return new SearchAccess(mandatory, started, now + remaining);
     }
 
     /** Memory v2 has a separate, short-lived signed scope and never falls through legacy/user search. */

@@ -2,6 +2,7 @@ package com.bkanent.rag.storage;
 
 import com.bkanent.common.rag.*;
 import com.bkanent.rag.index.IndexDocument;
+import com.bkanent.rag.security.http.RagHttpDeadline;
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
@@ -59,6 +60,27 @@ class SpringAiMilvusDocumentStoreTest {
         assertEquals(3, checked.dimensions());
         verify(model, times(3)).embed(any(Document.class));
     }
+    @Test void cancellationDuringEmbeddingPreventsMilvusDispatchAndDoesNotLeakAcrossRequests() {
+        var client = inspectionClient();
+        var model = mock(EmbeddingModel.class);
+        var cancelled = new java.util.concurrent.atomic.AtomicBoolean();
+        when(model.call(any(EmbeddingRequest.class))).thenAnswer(call -> {
+            cancelled.set(true);
+            return new EmbeddingResponse(List.of(new Embedding(new float[]{.1f, .2f, .3f}, 0)));
+        });
+        var store = spy(new SpringAiMilvusDocumentStore(registry(), client, model));
+        doNothing().when(store).verifySchema(any());
+        try (var outer = RagHttpDeadline.until(System.nanoTime() + 5_000_000_000L, () -> {
+            if (cancelled.get()) throw new RagException(RagErrorCode.TIMEOUT);
+        }); var inner = RagHttpDeadline.open(java.time.Duration.ofSeconds(2))) {
+            var error = assertThrows(RagException.class, () -> store.search(space(), "query", List.of(), 5));
+            assertEquals(RagErrorCode.TIMEOUT, error.code());
+            verify(model).call(any(EmbeddingRequest.class));
+            verify(client, never()).search(any(io.milvus.param.dml.SearchParam.class));
+        }
+        assertDoesNotThrow(RagHttpDeadline::checkDispatch);
+    }
+
     @Test void actualSchemaIsInspectedAndNeverInitializedBySearch() {
         MilvusServiceClient client = inspectionClient();
         when(client.describeCollection(any(DescribeCollectionParam.class))).thenReturn(R.success(DescribeCollectionResponse.getDefaultInstance()));
