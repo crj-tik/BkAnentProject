@@ -109,6 +109,39 @@ final class MarketingHrCaseLedger {
         });
     }
     Version current(Target target) { return locked(target.source(),()->requireCurrent(target)); }
+    private record SiteWork(String loss,String member,String receipt,long cutoff) { }
+    java.util.List<MarketingHrCaseWorkflow.StationResource> siteLossLinks(Target t,long actor,long broker,
+            java.util.List<MarketingHrCaseWorkflow.ManifestItem> archived){
+        return locked(t.source(),()->{
+            if(requireCurrent(t).phase()!=Phase.COMPLETE||actor!=t.source().receiver()||broker<1)throw denied();
+            var four=phaseReceipts(t,Effect.EFFECTIVE);
+            if(four.size()!=Domain.values().length)throw denied();
+            var work=jdbc.query("""
+                SELECT loss_id,member_version,member_effect,original_cutoff_ms FROM marketing_hr_site_loss_handler
+                WHERE case_ref=? AND case_version=? AND target_digest=? AND outgoing_id=? AND receiver_id=?
+                  AND receiver_broker=? AND original_store=? ORDER BY loss_id LIMIT 65
+                """,(r,n)->new SiteWork(r.getString(1),r.getString(2),r.getString(3),r.getLong(4)),
+                    t.source().caseRef().toString(),t.version(),t.binding(),t.source().outgoing(),actor,broker,t.originalStore());
+            var refs=archived.stream().filter(x->x.family()==Family.MARKETING_RIGHTS_DISPOSITION).toList();
+            if(work.size()!=refs.size()||work.size()>64)throw conflict();
+            var source=new MarketingHrSiteLoss(jdbc);var receipt=new MarketingHrBundleReceipt(jdbc);
+            var res=new java.util.ArrayList<MarketingHrCaseWorkflow.StationResource>();
+            for(var row:work){
+                var current=source.exact(t,row.loss(),false);
+                if(row.cutoff()!=current.cutoff()||!current.item().versionDigest().equals(row.member())
+                     ||!refs.contains(new MarketingHrCaseWorkflow.ManifestItem(Family.MARKETING_RIGHTS_DISPOSITION,
+                         current.item().opaqueRef(),row.member()))
+                     ||!four.get(Domain.MARKETING).equals(receipt.aggregate(t.source().caseRef(),t.version(),t.binding(),
+                         MarketingHrBundleReceipt.Kind.SITE_LOSS,row.loss(),row.receipt())))throw conflict();
+                res.add(new MarketingHrCaseWorkflow.StationResource(current.item().opaqueRef(),"MARKETING_SITE_LOSS",
+                    "/marketing/handoff/cases/"+t.source().caseRef()+"/versions/"+t.version()+"/participant-list?handoff=hr&view=work",
+                    Map.of("state",current.withdrawn()==null?"PENDING":"WITHDRAWN","originalCutoffEpochMs",current.cutoff(),
+                        "lossEpochMs",current.lossAt(),"currentHandlerIsCaller",true)));
+            }
+            return java.util.List.copyOf(res);
+        });
+    }
+
     private record PrivateResource(String image,String kind,String sourceVersion,String receipt) { }
     java.util.List<MarketingHrCaseWorkflow.StationResource> privateStationResources(Target t,long actor,long broker,
             java.util.List<MarketingHrCaseWorkflow.ManifestItem> archived){

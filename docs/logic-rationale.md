@@ -4713,3 +4713,11 @@
 **根因**　原稿批准、图库共享和正文原作各自不等于全部素材可发；在锁定许可后取服务端核验时间，任何一项失败不形成部分受理。退回追加可编辑版本而不自动删图、不改原审核，旧请求固定原结果；清除无权项或重新获权后按新稿、审批和新请求再申请。
 
 **位置与关联**　`SupervisedDraftController`、`MarketingPublicationBodyOrigin`、`PublicationApplicationV2`、`PublicationApplicationLedger`，2230 与 2880 受管迁移；[6.3 独立验收](acceptance/marketing-publication-application-v2.md)。衔接 LR-454/457/458、KI-405。默认关闭；受理不创建发布计划、不投递或撤回展示。
+
+## LR-543 站内展示撤回与同案失权处置分开
+
+**结论**　只有具名有权营销部门对原受理的同一已审版本显式确认，才产生本站展示事实。展示按确切用户、作品、渠道的首个未覆盖时点立即隐藏对应内容，保留原确认和来源。重获授权不消除失权间隔，不恢复原展示。
+
+**根因**　MQ 回执只证明入队，不能证明有人看到了内容；撤回又不能等站内处置写入成功或交接办结。独立许可连续覆盖不误撤；处置延迟时读路径仍立即剔除失权内容。同案只交接可信未结事项和原截止，不把历史改成接手人，也不继承具名确认权限。
+
+**位置与关联**　`AcceptedPublicationSiteDisplay`、`SiteDisplayGrantContinuity`、`MarketingHrSiteLoss`、2900 受管迁移；[6.5 隔离验收](acceptance/marketing-site-display-rights.md)。衔接 LR-542 与 4.7，默认关闭，不改变已受理投递和外部状态。

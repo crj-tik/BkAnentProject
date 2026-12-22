@@ -22,6 +22,7 @@ original_store_review=(w/'hr-original-store-review').is_file()
 assert not original_store_review or store_continuation
 completed_trade=(w/'hr-completed-trade-continuation').is_file()
 assert not completed_trade or original_store_review
+site_display=(w/'hr-site-display').is_file()
 internal_case_mq=(w/'hr-internal-case-mq').is_file()
 assert not internal_case_mq or completed_trade
 if internal_case_mq:
@@ -453,6 +454,91 @@ def settle_original_review(path,old,origin,approved):
         assert result['status']=='APPROVED' and result['draft']==waiting['draft']
     return {'decision':decision,'expires':view['expiresAt'],'ref':saved['draft']['ref']}
 
+def site_approve(path,session,draft,actor,label):
+    pending=call('POST',path,actor,{'sessionId':session,'requestId':label+'-submit','type':'SUBMIT',
+                                    'draft':draft,'selectedAssets':[]})
+    assert pending['status']=='WAITING_HUMAN'
+    before=call('GET','/agent/studio/v1/marketing-draft-approvals/'+pending['approvalId'],actor)
+    done=call('POST',path,actor,{'sessionId':session,'requestId':label+'-approve','type':'DECIDE',
+      'approvalId':pending['approvalId'],'subject':before['subject'],'decision':'APPROVE','answers':{}})
+    assert done['status']=='APPROVED' and done['draft']['ref']==pending['draft']['ref']
+    return done['draft']['ref']
+
+def site_apply(path,session,draft,actor,label,target):
+    result=call('POST',path,actor,{'sessionId':session,'requestId':label+'-application','type':'APPLY_PUBLICATION',
+                                   'draft':draft,'channel':'XIAOHONGSHU','targetRef':target})
+    assert result['publicationApplication']['state']=='ACCEPTED'
+    return result['publicationApplication']['accepted']['applicationId']
+
+def site_show(app,caller,owner,expected):
+    base='/marketing/publication/v2/applications/'+app
+    read=base+'/site-display'
+    call('PUT',base+'/site-display-confirmations/'+str(uuid.uuid4()),owner,{'confirm':True},expect=403)
+    assert call('GET',read,owner)['status']=='NOT_DISPLAYED'
+    assert call('GET',read,caller)['canConfirm'] is True and call('GET',read,owner)['canConfirm'] is False
+    command=base+'/site-display-confirmations/'+str(uuid.uuid4())
+    written=call('PUT',command,caller,{'confirm':True})
+    observed=call('GET',read,owner)
+    assert observed==written and observed['status']=='VISIBLE' and observed['body']==expected and observed['images']==[]
+    assert call('PUT',command,caller,{'confirm':True})==observed
+    call('PUT',base+'/site-display-confirmations/'+str(uuid.uuid4()),caller,{'confirm':True},expect=409)
+    return {'app':app,'show':command,'read':read,'displayId':observed['displayId']}
+
+def site_author():
+    # 与原店交接互不授予权限：可证明另一作者独立原文，所授只是原 6.2/6.3 的确切作品许可。
+    writer=login('pilot-hr-outsider')
+    holder=call('POST','/customers',writer,{'profileType':'OWNER','name':'站内正本作者合成档案','mobile':'00000000096'})
+    lid,_=available(holder['id'],writer,'hr-v2-site-real-author-home')
+    path='/agent/supervisor/marketing-draft-runs/hr-v2-station-other-author/commands'
+    session='hr-v2-station-other-author-session'
+    body='隔离原作者真实站内受控正文 65'
+    started=call('POST',path,writer,{'sessionId':session,'requestId':'hr-v2-site-real-author-save','type':'SAVE',
+        'listingRef':{'sourceSystem':'legacy-local','sourceId':str(lid)},'title':'站内真实授权原稿','body':body,
+        'bodyAuthority':{'kind':'OWN_WRITTEN'}})
+    assert started['status']=='SAVED'
+    draft=site_approve(path,session,started['draft']['ref'],writer,'hr-v2-site-real-author')
+    work=call('GET',f"/marketing/draft-images/drafts/{draft['contentId']}/application-bodies/{draft['revision']}/{draft['contentHash']}",writer)
+    operator=login('pilot-site-display-operator')
+    target=(w/'hr-site-display-target').read_text().strip()
+    target_path='/marketing/publication/channels/892/v2-application-targets/'+target+'/confirmation'
+    call('PUT',target_path,writer,{'confirm':True},expect=403)
+    call('PUT',target_path,operator,{'confirm':True})
+    grants='/marketing/draft-images/drafts/application-body-grants/'+work['bodyWorkUuid']
+    granted=call('PUT',grants+'/requests/'+str(uuid.uuid4()),writer,{'granteeUserId':'103','channel':'XIAOHONGSHU','expiresAt':None})
+    own=site_apply(path,session,draft,writer,'hr-v2-station-unaffected',target)
+    unaffected=site_show(own,operator,writer,body)
+    return {'body':body,'grant':granted['grantId'],'grants':grants,'target':target,'work':work['bodyWorkUuid'],'unaffected':unaffected}
+
+def site_positive(data,receiver,old,outsider,versions,phase):
+    wdata=data['site_display']
+    origin=wdata['affected']
+    active=call('GET',origin['read'],old)
+    assert active['status']=='WITHDRAWN' and active['displayId']==origin['displayId'] and active['body'] is None and not active['images']
+    call('GET',origin['read'],receiver,expect=403)
+    assert call('GET',wdata['unaffected']['read'],outsider)['body']==wdata['body']
+    path=versions+str(data['version'])+'/participant-list?handoff=hr&view=work'
+    work=call('GET',path,receiver)
+    call('GET',path,outsider,expect=403)
+    rows=[i for i in work['items'] if i['family']=='MARKETING_RIGHTS_DISPOSITION']
+    links=[i for i in work['stationResources'] if i['kind']=='MARKETING_SITE_LOSS']
+    assert len(links)==len(rows)==1 and links[0]['itemRef']==rows[0]['itemRef']
+    evidence=links[0]['input']
+    assert evidence['originalCutoffEpochMs']==evidence['lossEpochMs'] and evidence['currentHandlerIsCaller'] is True
+    if phase=='resume':
+        assert evidence['state']=='PENDING'
+        assert type(evidence['originalCutoffEpochMs']) is int and evidence['originalCutoffEpochMs']>0
+        (w/'site-loss.authenticated-cutoff-ms').write_text(str(evidence['originalCutoffEpochMs'])+'\n',encoding='ascii')
+        renewed=call('PUT',wdata['grants']+'/requests/'+str(uuid.uuid4()),outsider,
+                      {'granteeUserId':'103','channel':'XIAOHONGSHU','expiresAt':None})
+        assert renewed['grantId']!=wdata['grant']
+        assert call('PUT',origin['show'],login('pilot-site-display-operator'),{'confirm':True})==active
+        assert call('GET',origin['read'],old)==active
+        print('HR_V2_SITE_REAL_NONEMPTY_SAME_CASE_PENDING_AND_REGRANT_NO_RESTORE_OK',flush=True)
+    if phase=='cold':
+        cutoff=int((w/'site-loss.authenticated-cutoff-ms').read_text(encoding='ascii'))
+        assert evidence['state']=='WITHDRAWN' and evidence['originalCutoffEpochMs']==cutoff
+        print('HR_V2_SITE_COLD_EXACT_AFFECTED_UNRELATED_AND_ORIGINAL_CUTOFF_OK',flush=True)
+
 if phase=='seed':
     seed=login('pilot-admin')
     people=((103,881),(105,881),(214,882))+(((215,881),(216,881)) if station else (((216,881),) if shared else ()))
@@ -469,6 +555,7 @@ if phase=='seed':
     done=call('POST',review_route+'/'+first['applicationId']+'/review',login('pilot-review'),{'requestId':'hr-linked-real-first-approved',
         'expectedSubmittedVersion':int(house['version']),'decision':'APPROVE'})
     assert done['listingStatus']=='ON_SALE'
+    site_data=site_author() if site_display else None
     run_data={'sessionId':'hr-linked-separate-session','requestId':request,'type':'SAVE',
         'listingRef':{'sourceSystem':'legacy-local','sourceId':str(lid)},'title':'一次合成站内 SAVE','body':'只丢该次成功响应，保留真实原稿。'}
     result=call('POST',command_route,old,run_data)
@@ -487,6 +574,9 @@ if phase=='seed':
         other={**run_data,'requestId':'hr-linked-save-two','sessionId':'hr-linked-separate-session-second',
                'listingRef':{'sourceSystem':'legacy-local','sourceId':str(second_listing)},
                'title':'第二份合成 SAVE','body':'第二份原稿也只丢成功回包。'}
+        if site_display:
+            other.update(body=site_data['body'],bodyAuthority={'kind':'LICENSED','bodyWorkUuid':site_data['work'],
+                          'bodyVersion':1,'grantId':site_data['grant']})
         second=call('POST',path+'/commands',old,other)
         assert second['status']=='RECOVERY_REQUIRED' and second['failure']['code']=='DRAFT_TRANSPORT_UNKNOWN'
         assert call('GET',path,old)['recoveryRequestId']=='hr-linked-save-two'
@@ -503,6 +593,17 @@ if phase=='seed':
         upstream_owner=call('POST','/customers',upstream,{'profileType':'OWNER','name':'另一合成原作者挂牌资料','mobile':'00000000064'})
         own_listing,_=available(upstream_owner['id'],upstream,'hr-multi-unpublished-upstream')
         side.update(shared_probe['seed_multimember'](w,call,old,lid,png,upstream,own_listing))
+    if site_display:
+        operator=login('pilot-site-display-operator')
+        app=site_apply(path+'/commands',other['sessionId'],orig_approved['ref'],old,'hr-v2-site-affected',site_data['target'])
+        site_data['affected']=site_show(app,operator,old,site_data['body'])
+        call('PUT',site_data['grants']+'/'+site_data['grant']+'/revocation',login('pilot-hr-outsider'))
+        lost=call('GET',site_data['affected']['read'],old)
+        assert lost['status']=='WITHDRAWN' and lost['body'] is None and lost['images']==[]
+        untouched=call('GET',site_data['unaffected']['read'],login('pilot-hr-outsider'))
+        assert untouched['status']=='VISIBLE' and untouched['body']==site_data['body']
+        side['site_display']=site_data
+        print('HR_V2_SITE_REAL_RENDER_WITHOUT_MQ_AND_IMMEDIATE_EXACT_REVOCATION_OK',flush=True)
     if multi_listings:side['second_listing']=second_listing
     if original_store_review:
         assert orig_wait and orig_approved and orig_wait['ref']!=orig_approved['ref']
@@ -652,6 +753,7 @@ else:
             if internal_case_mq:
                 extra=int((w/'hr-internal-case-group-mq').is_file())
                 expected.update(MARKETING_DRAFTS=5,MARKETING_MATERIALS=7+extra,MARKETING_MATERIAL_RIGHTS=3+extra)
+            if site_display:expected['MARKETING_RIGHTS_DISPOSITION']=1
             assert Counter(x['family'] for x in view['items'])==expected
             combined_checks(data,old,receiver,outsider,False)
             station_checks(data,old,receiver,outsider,False)
@@ -707,7 +809,9 @@ else:
             station_view=call('GET',station_path,receiver)
             assert station_view['listDigest']==data['manifest'] and station_view['confirmable'] is False
             private=[x for x in station_view['stationResources']
-                     if x['kind'] not in ('STORE_DRAFT_CONTINUE','TRADE_DRAFT_CONTINUE','CASE_MQ_ORIGINAL_READ_ONLY')]
+                     if x['kind'] not in ('STORE_DRAFT_CONTINUE','TRADE_DRAFT_CONTINUE','CASE_MQ_ORIGINAL_READ_ONLY','MARKETING_SITE_LOSS')]
+            if site_display and phase in ('resume','cold'):
+                site_positive(data,receiver,old,outsider,versions,phase)
             if internal_case_mq:
                 if phase in ('resume','cold'):mq_probe['check'](call,login,data,station_view,receiver,old,outsider)
                 mq_links=[x for x in station_view['stationResources'] if x['kind']=='CASE_MQ_ORIGINAL_READ_ONLY']

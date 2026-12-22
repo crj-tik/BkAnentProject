@@ -87,6 +87,10 @@ hr_store_original_review_probe="${BK_HANDOFF_HR_ORIGINAL_STORE_REVIEW_NATIVE:-0}
 hr_completed_trade_probe="${BK_HANDOFF_HR_COMPLETED_TRADE_NATIVE:-0}"
 hr_internal_case_mq_probe="${BK_HANDOFF_HR_INTERNAL_CASE_MQ_NATIVE:-0}"
 hr_internal_case_group_mq_probe="${BK_HANDOFF_HR_INTERNAL_CASE_GROUP_MQ_NATIVE:-0}"
+hr_site_display_probe="${BK_HANDOFF_HR_SITE_DISPLAY_NATIVE:-0}"
+[[ "$hr_site_display_probe" == 0 || ( "$hr_site_display_probe" == 1 && "$hr_store_original_review_probe" == 1 &&
+    "$hr_complete_probe" == 1 && "$hr_internal_case_mq_probe" == 0 && "$hr_completed_trade_probe" == 0 &&
+    "$hr_legacy_work_grant_probe" == 0 && "$application_v2_probe" == 0 && "$mode" == --source-only ) ]] || exit 64
 [[ "$hr_internal_case_group_mq_probe" == 0 || ( "$hr_internal_case_group_mq_probe" == 1 && "$hr_internal_case_mq_probe" == 1 ) ]] || exit 64
 [[ "$hr_internal_case_mq_probe" == 0 || ( "$hr_internal_case_mq_probe" == 1 && "$hr_completed_trade_probe" == 1 &&
     "$hr_complete_probe" == 1 && "$mode" == --source-only && -n "${ROCKETMQ_HOME:-}" ) ]] || exit 64
@@ -343,8 +347,47 @@ stop_packaged_apps() {
         unset 'app_pids[$name]'
     done
 }
+stop_site_native(){
+    local original="$1" pid tracked active phase deadline pending=0 forced=0
+    local -A owned=()
+    trap - EXIT
+    # 只清理本轮登记且仍在本 Bash 作业表里的直接子进程，不等待 tee 等未登记的进程替换。
+    for pid in "${app_pids[@]}" "${pids[@]}" ${redis_pid:-} ${broker:-} ${ns:-} ${sale_mysql_pid:-}; do
+        [[ "$pid" =~ ^[1-9][0-9]*$ ]] && owned["$pid"]=1
+    done
+    for phase in TERM KILL; do
+        active=$(jobs -pr; jobs -ps)
+        for pid in $active; do
+            tracked=${owned[$pid]:-0}
+            [[ "$tracked" == 1 ]] || continue
+            if kill -s "$phase" -- "$pid" 2>/dev/null && [[ "$phase" == KILL ]]; then forced=1; fi
+        done
+        # 隔离应用的 Web 监听器关闭之后，仍留有 Spring 和数据库客户端清理时间。
+        if [[ "$phase" == TERM ]]; then deadline=$((SECONDS+90)); else deadline=$((SECONDS+4)); fi
+        while :; do
+            active=$(jobs -pr; jobs -ps)
+            pending=0
+            for pid in $active; do
+                if [[ "${owned[$pid]:-0}" == 1 ]]; then pending=1; break; fi
+            done
+            if (( pending == 0 || SECONDS >= deadline )); then break; fi
+            sleep .2
+        done
+        if (( pending == 0 )); then break; fi
+    done
+    if (( pending == 0 )); then
+        for pid in "${!owned[@]}"; do wait "$pid" 2>/dev/null || true; done
+        rm -rf -- "$w" || forced=1
+    fi
+    if (( pending || forced )); then
+        printf 'HR_V2_SITE_NATIVE_CLEANUP bounded pending=%s forced=%s business_exit=%s\n' "$pending" "$forced" "$original" >&2
+        if (( original == 0 )); then exit 70; fi
+    fi
+    exit "$original"
+}
 stop() {
-    local pid
+    local original=$? pid
+    if [[ "${hr_site_display_probe:-0}" == 1 ]]; then stop_site_native "$original"; fi
     for pid in "${app_pids[@]}" "${pids[@]}" ${redis_pid:-} ${broker:-} ${ns:-} ${sale_mysql_pid:-}; do kill "$pid" 2>/dev/null || true; done
     wait 2>/dev/null || true
     rm -rf -- "$w"
@@ -1352,9 +1395,9 @@ fi
 
 image_props=()
 image_java=()
-if [[ "$mode" != --source-only || "$hr_internal_case_mq_probe" == 1 || "$application_v2_probe" == 1 ]]; then
+if [[ "$mode" != --source-only || "$hr_internal_case_mq_probe" == 1 || "$application_v2_probe" == 1 || "$hr_site_display_probe" == 1 ]]; then
     font_default=/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc
-    if [[ "$application_v2_probe" == 1 ]]; then font_default="$root/marketing-content-service/src/test/resources/imagelabel/MarketingLabelFixture.ttf"; fi
+    if [[ "$application_v2_probe" == 1 || "$hr_site_display_probe" == 1 ]]; then font_default="$root/marketing-content-service/src/test/resources/imagelabel/MarketingLabelFixture.ttf"; fi
     font="$(realpath "${BK_REHEARSAL_CJK_FONT:-$font_default}")"
     [[ -r "$font" && "$font" =~ ^/[A-Za-z0-9/_.-]+$ ]]
     openssl req -x509 -newkey rsa:2048 -nodes -keyout "$w/image.key" -out "$w/image.pem" -days 1 \

@@ -525,6 +525,10 @@ public class MarketingDraftWorkflowService {
                             task.owner(),imageRefs(approved.view().path("assetRefs")));
                     return working;
                 });
+        // 仅在本次签名申请受理事务里留原店事实；不从日后现店或旧记录回填。
+        if("ACCEPTED".equals(payload.path("state").asText()))
+            publicationApplication.recordSiteOrigin(payload.path("accepted").path("applicationId").textValue(),
+                    actor.company(),actor.owner(),actor.originalStore(),actor.broker(),task.id());
         result.put("status","SUCCEEDED").set("payload",payload);
         return done();
     }
@@ -1001,8 +1005,11 @@ public class MarketingDraftWorkflowService {
     }
 
     public record RefreshResult(DraftRef draft, List<ImageRef> selectedAssets) { }
-    record Actor(long owner, String run, String session, Long company, Long department) {
+    record Actor(long owner, String run, String session, Long company, Long department, Long originalStore, Long broker) {
         Actor(long owner, String run, String session) { this(owner, run, session, null, null); }
+        Actor(long owner,String run,String session,Long company,Long department) {
+            this(owner,run,session,company,department,null,null);
+        }
 
         boolean hasOriginalOrganization() { return company != null && company > 0 && department != null && department > 0; }
     }

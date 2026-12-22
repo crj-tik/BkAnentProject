@@ -178,7 +178,7 @@ public class ListingRagIdentity {
                 ||!"gateway".equals(ingress.callerService())||!"PUT".equals(ingress.method())||!ingress.query().isEmpty())
             throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
         var c=authorization.context();
-        var path=ListingAcceptedPublicationCheck.path(request.applicationId(),request.commandId());
+        var path=ListingAcceptedPublicationCheck.path(request.applicationId(),request.commandId(),request.version());
         // 原具名操作的网关签名与服务签名均绑定同一申请及命令；不从旧申请重放原作者会话。
         if(!path.equals(ingress.originalPath())||!path.equals(ingress.targetPath())||ingress.runId()!=null||ingress.sessionId()!=null
                 ||!ListingAcceptedPublicationCheck.MARKETING.equals(ingress.audience())

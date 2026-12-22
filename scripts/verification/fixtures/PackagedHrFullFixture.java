@@ -30,7 +30,8 @@ public final class PackagedHrFullFixture {
                 var fact=new com.bkanent.common.model.MediaImageFact(args[4],args[5],1,args[6]);
                 String actor=args.length==7?"103":args[7];
                 if(!"103".equals(actor)&&!(actor.equals("216")&&(Files.isRegularFile(w.resolve("hr-multimember"))
-                        ||Files.isRegularFile(w.resolve("hr-legacy-work-grant")))))
+                        ||Files.isRegularFile(w.resolve("hr-legacy-work-grant"))))
+                        &&!(actor.equals("214")&&Files.isRegularFile(w.resolve("hr-site-display"))))
                     throw new IllegalArgumentException("非当次合成原件作者");
                 var evidence=new com.bkanent.common.model.MediaImageEvidence(args[2],actor,Long.parseLong(args[3]),
                     Instant.now().toEpochMilli(),fact,"hr-shared-root-media",null)

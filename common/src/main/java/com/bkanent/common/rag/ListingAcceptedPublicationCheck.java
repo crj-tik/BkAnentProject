@@ -10,7 +10,7 @@ public record ListingAcceptedPublicationCheck(int version,String requestId,Strin
     public static final String OPERATION="marketing.campaign.publish";
     public static final String ROOT="/marketing/publication/v2/applications/";
     public ListingAcceptedPublicationCheck {
-        RagContract.require(version==1&&company>0&&department>0&&issuer>0&&applicant>0&&issuer!=applicant
+        RagContract.require((version==1||version==2)&&company>0&&department>0&&issuer>0&&applicant>0&&issuer!=applicant
                 &&listing>0&&listingVersion>=0,"application publication");
         for(var id:new String[]{requestId,applicationId,commandId})
             RagContract.require(id!=null&&id.matches("[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"),"id");
@@ -18,7 +18,10 @@ public record ListingAcceptedPublicationCheck(int version,String requestId,Strin
             RagContract.require(hash!=null&&hash.matches("[0-9a-f]{64}"),"hash");
     }
     public static String path(String applicationId,String commandId) {
-        return ROOT+applicationId+"/queue-confirmations/"+commandId;
+        return path(applicationId,commandId,1);
+    }
+    public static String path(String applicationId,String commandId,int version) {
+        return ROOT+applicationId+(version==2?"/site-display-confirmations/":"/queue-confirmations/")+commandId;
     }
     @Override public String toString(){return "ListingAcceptedPublicationCheck[受限]";}
 }

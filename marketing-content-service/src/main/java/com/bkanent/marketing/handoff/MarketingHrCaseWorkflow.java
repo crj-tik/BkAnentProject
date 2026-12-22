@@ -27,6 +27,8 @@ final class MarketingHrCaseWorkflow {
     private final boolean showStoreSaveStation;
     private final boolean storeContinuation;
     private final boolean tradeContinuation;
+    @org.springframework.beans.factory.annotation.Value("${handoff.hr-rehearsal.marketing-site-loss-enabled:false}")
+    private boolean siteLossStation;
     MarketingHrCaseWorkflow(MarketingHrCaseLedger ledger,MarketingHrCustomerOriginLookup customer,Bindings bindings,Clock clock) {
         this(ledger,customer,bindings,clock,false);
     }
@@ -107,7 +109,7 @@ final class MarketingHrCaseWorkflow {
         var at=ledger.automaticHead(ref);
         if(at==null||version!=0&&at.target().version()!=version)throw denied();
         var t=at.target();
-        boolean station=(showStoreSaveStation||tradeContinuation)&&version>0&&recipient&&at.phase()==MarketingHrCaseLedger.Phase.COMPLETE;
+        boolean station=(showStoreSaveStation||tradeContinuation||siteLossStation)&&version>0&&recipient&&at.phase()==MarketingHrCaseLedger.Phase.COMPLETE;
         if(privateStation&&!station)throw denied();
         if(!station&&at.phase()!=MarketingHrCaseLedger.Phase.FROZEN&&at.phase()!=MarketingHrCaseLedger.Phase.ACCEPTED
                 &&at.phase()!=MarketingHrCaseLedger.Phase.APPROVED)throw denied();
@@ -156,6 +158,7 @@ final class MarketingHrCaseWorkflow {
             resources.addAll(ledger.privateStationResources(t,actor,broker,items));
             if(storeContinuation)resources.addAll(ledger.storeContinuationLinks(t,actor,broker,items));
             if(tradeContinuation)resources.addAll(ledger.tradeContinuationLinks(t,actor,broker,items));
+            if(siteLossStation)resources.addAll(ledger.siteLossLinks(t,actor,broker,items));
             // 显示入口单独核当前权限，引用不携带许可，实际私图 GET 仍重新核完整交接及该图准确版本。
             AuthzRequestScope.requireOperation("marketing.draft.write.own");
             if(resources.isEmpty()&&!ledger.storeSaveStationVisible(t,actor,AuthzRequestScope.requireBrokerIdentity()))throw denied();

@@ -99,7 +99,7 @@ public class AcceptedPublicationQueue {
                             String command,String bodyDigest,String predecessor) {
         var value=stored.value();var p=value.evidence();
         String app=value.applicationId().toString();
-        Approved approved=approved(p);
+        var approved=approved(p);
         requireTarget(p,actor);
         var concurrent=byApplication(app,true);
         if(concurrent.isPresent()) {
@@ -182,37 +182,8 @@ public class AcceptedPublicationQueue {
             throw denied();
     }
 
-    private Approved approved(PublicationApplicationAuthorization.ReadyForAtomicAcceptance p) {
-        var d=p.input().draft();var s=p.source();
-        var rows=jdbc.query("""
-              SELECT a.approval_id,r.draft_json,a.confirmed_listing_snapshot_json
-              FROM marketing_workflow_draft w JOIN marketing_workflow_draft_revision r
-                ON w.content_id=r.content_id AND w.current_revision=r.revision_no
-              JOIN marketing_workflow_draft_approval a ON a.content_id=r.content_id AND a.revision_no=r.revision_no
-              JOIN marketing_workflow_draft_task t ON t.task_id=a.task_id
-              WHERE r.content_id=? AND r.revision_no=? AND r.content_hash=? AND w.owner_user_id=?
-                AND a.owner_user_id=w.owner_user_id AND t.owner_user_id=a.owner_user_id AND t.stage='DONE'
-                AND t.action_name IN ('marketing.draft.submit','marketing.draft.submit-with-images',
-                    'marketing.draft.submit-with-licensed-images') FOR UPDATE
-              """,(rs,n)->new String[]{rs.getString(1),rs.getString(2),rs.getString(3)},d.contentId(),d.revision(),
-                d.contentHash(),p.scope().applicantUserId());
-        if(rows.size()!=1)throw conflict();
-        var row=rows.get(0);var draft=parse(row[1]);var listing=parse(row[2]);var refs=draft.path("assetRefs");
-        if(!d.equals(ref(draft.path("ref")))||!s.listingId().equals(listing.path("listingId").textValue())
-                ||!s.version().equals(listing.path("listingVersion").textValue())||!s.digest().equals(listing.path("contentHash").textValue())
-                ||!refs.isArray()||AiImageClaims.misrepresents(draft)||p.authorizations().isEmpty())throw conflict();
-        var body=p.authorizations().get(0).material();
-        if(body.slot()!=PublicationApplicationAuthorization.Slot.BODY||!body.contentHash().equals(hash(draft.path("body").asText()))
-                ||p.authorizations().size()!=1+refs.size())throw conflict();
-        for(int i=0;i<refs.size();i++){
-            var expected=p.authorizations().get(i+1).material();var image=refs.get(i);
-            if(expected.slot()!=PublicationApplicationAuthorization.Slot.IMAGE||!expected.workUuid().toString().equals(image.path("assetId").textValue())
-                    ||expected.version()!=image.path("version").longValue()||!expected.contentHash().equals(image.path("contentHash").textValue())
-                    ||!artifacts.isCurrent(new ImageRef(expected.workUuid(),expected.version(),expected.contentHash())))throw conflict();
-        }
-        List<String> hashes=refs.isEmpty()?List.of():artifacts.verifiedRenderedHashes(d.contentId(),d.revision(),draft);
-        if(hashes.size()!=refs.size())throw conflict();
-        return new Approved(row[0],hashes);
+    private AcceptedPublicationDraftProof.Approved approved(PublicationApplicationAuthorization.ReadyForAtomicAcceptance p) {
+        return AcceptedPublicationDraftProof.approved(jdbc,json,artifacts,p);
     }
 
     private Receipt finish(Attempt attempt,String state,BrokerAck ack) {
@@ -260,9 +231,6 @@ public class AcceptedPublicationQueue {
                 ||n.size()==2&&!n.path("priorAttemptId").isTextual())throw invalid();
         return new Proposal(n.has("priorAttemptId")?uuid(n.path("priorAttemptId").textValue()).toString():null);
     }
-    private JsonNode parse(String raw){
-        try{return json.readTree(raw);}catch(JsonProcessingException malformed){throw denied();}
-    }
     private static void requireSameActor(String path,Principal actor){
         if(!actor.equals(scope(DEPT,"PUT",path)))throw denied();
     }
@@ -278,7 +246,6 @@ public class AcceptedPublicationQueue {
 
     public record BrokerAck(String topic,String broker,String id,int queue,long offset) { }
     public record Receipt(String applicationId,String messageKey,String receiptId,String status,boolean externalPublished,BrokerAck brokerAck) { }
-    private record Approved(String id,List<String> images) { }
     private record Proposal(String previous) { }
     private record Admission(Attempt attempt,boolean fresh) { }
     private record Attempt(String app,String key,String receiptId,int sequence,String command,String commandHash,

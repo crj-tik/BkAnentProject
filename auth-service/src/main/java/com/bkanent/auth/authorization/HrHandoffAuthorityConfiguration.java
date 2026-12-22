@@ -138,7 +138,7 @@ class HrHandoffAuthorityConfiguration {
                 requireAll(allowed,"listing.viewing.appointment.read.own","listing.viewing.appointment.cancel.own");
                 // listing.read 是已认证执行基线，不是角色授予；Listing 仍独立核对同一挂牌所有权。
             }
-            case MARKETING_MATERIALS,MARKETING_MATERIAL_RIGHTS,MARKETING_DRAFTS,AGENT_RECOVERY_AND_OTHER_WORK -> requireAll(allowed,"marketing.draft.write.own");
+            case MARKETING_MATERIALS,MARKETING_MATERIAL_RIGHTS,MARKETING_DRAFTS,MARKETING_RIGHTS_DISPOSITION,AGENT_RECOVERY_AND_OTHER_WORK -> requireAll(allowed,"marketing.draft.write.own");
             // 未接对应真实操作/范围的族不能借共用稿件能力或发布渠道账户获准。
             default -> throw denied();
         }

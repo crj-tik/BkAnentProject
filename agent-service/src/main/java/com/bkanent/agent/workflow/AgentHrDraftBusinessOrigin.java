@@ -20,6 +20,8 @@ final class AgentHrDraftBusinessOrigin {
         if(company<1)throw denied();this.jdbc=jdbc;this.json=json;this.company=company;
     }
     void bindStoreReviews(boolean enabled){storeReviews=enabled;}
+    private boolean siteEvidence;
+    void bindSiteEvidence(boolean enabled){siteEvidence=enabled;}
     void admit(SupervisedDraftStore.Row row,String request,SupervisedDraftStore.State state,String inputHash,AgentAuthorizationScope.Entry checked){
         if(!TransactionSynchronizationManager.isActualTransactionActive()
                 ||!TransactionSynchronizationManager.hasResource(Objects.requireNonNull(jdbc.getDataSource())))throw denied();
@@ -151,7 +153,17 @@ final class AgentHrDraftBusinessOrigin {
              SELECT request_id,required_operation,input_hash,result_json FROM agent_supervised_draft_command
               WHERE run_id=? ORDER BY request_id LIMIT 4
             """,(r,n)->new Command(r.getString(1),r.getString(2),r.getString(3),read(r.getString(4))),x.run());
-        if(commands.size()!=(pending?2:3)||commands.stream().anyMatch(c->!valid(c.hash())||!x.run().equals(c.view().path("runId").textValue())))return null;
+        if(commands.stream().anyMatch(c->!valid(c.hash())||!x.run().equals(c.view().path("runId").textValue())))return null;
+        String linkedApplication=null;
+        if(siteEvidence&&!pending&&commands.size()==4){
+            var application=commands.stream().filter(c->"ACCEPTED".equals(c.view().at("/publicationApplication/state").textValue())).toList();
+            if(application.size()!=1)return null;
+            var extra=application.get(0);
+            linkedApplication=siteApplication(x.run(),actor,state.draft(),extra);
+            if(linkedApplication==null)return null;
+            commands=commands.stream().filter(c->!c.request().equals(extra.request())).toList();
+        }
+        if(commands.size()!=(pending?2:3))return null;
         var save=find(commands,SupervisedDraftCoordinator.WRITE,"SAVED");
         var submit=find(commands,SupervisedDraftCoordinator.WRITE,"WAITING_HUMAN");
         if(save==null||submit==null||!saved.request().equals(save.request())||!saved.commandHash().equals(save.hash()))return null;
@@ -220,9 +232,42 @@ final class AgentHrDraftBusinessOrigin {
                 MarketingReturnLineage.requestHash(start.request()),MarketingReturnLineage.requestHash(terminal.request()));
         String pair=HrHandoffStoreDraftJoin.reviewPair(original,deadline,steps);
         String key=digest("agent-hr-draft-lease-bound:v1\n"+HrHandoffCompletionEvidence.caseKey(t.source(),t.originalStore())+"\n"+x.run()+"\n"+saved.request());
-        return new Recovery(x.run(),saved.request(),new Item(key,digest(key+"\n"+pair+"\n"+saved.broker())),
+        String version=digest(key+"\n"+pair+"\n"+saved.broker()+(linkedApplication==null?"":"\n"+linkedApplication));
+        return new Recovery(x.run(),saved.request(),new Item(key,version),
                 pair,HrHandoffStoreDraftJoin.listingPointer(t,saved.listing()));
     }
+
+    private String siteApplication(String run,String actor,JsonNode draft,Command c){
+        // 已受理的原申请作为同稿历史证据，不把第四个命令当作待发、私有会话或可以恢复的旧权限。
+        String action="marketing.publication.apply-v2";
+        var all=hops(run,c.request());
+        if(all.size()!=3||!"APPROVED".equals(c.view().path("status").textValue())||!draft.equals(c.view().path("draft")))return null;
+        var start=exactHop(all,"REQUEST",action,"WAITING_DOMAIN",run);
+        var check=exactHop(all,"REQUEST","listing.snapshot.read","SUCCEEDED",run);
+        var end=exactHop(all,"RESUME_DOMAIN",action,"SUCCEEDED",run);
+        if(start==null||check==null||end==null)return null;
+        var app=c.view().path("publicationApplication");var accepted=app.path("accepted");var ref=draft.path("ref");
+        var id=accepted.path("applicationId").textValue();
+        if(id==null||!id.matches("[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")||!actor.equals(accepted.path("applicantUserId").textValue())
+                ||accepted.path("applicationVersion").asLong()!=1||!ref.equals(accepted.path("draft"))
+                ||!ref.equals(start.request().at("/payload/draft"))||!app.equals(end.result().path("payload"))
+                ||!c.request().equals(start.request().path("idempotencyKey").textValue())
+                ||!c.request().equals(start.request().at("/payload/requestId").textValue())
+                ||!start.request().at("/payload/targetRef").equals(accepted.path("targetRef"))
+                ||!start.request().at("/payload/channel").equals(accepted.path("channel"))
+                ||!start.request().path("messageId").equals(end.request().at("/payload/agentTaskId"))
+                ||!start.result().path("messageId").equals(check.request().path("causationId"))
+                ||!start.result().path("messageId").equals(end.request().path("inReplyTo"))
+                ||!start.result().at("/payload/dependencyId").equals(check.request().path("idempotencyKey"))
+                ||!check.request().path("idempotencyKey").equals(end.request().at("/payload/dependencyId"))
+                ||!check.result().path("messageId").equals(end.request().at("/payload/outcome/messageId"))
+                ||!check.result().path("payload").equals(end.request().at("/payload/outcome/payload"))
+                ||!"MARKETING_DRAFT_CONFIRM".equals(check.request().at("/payload/purpose").textValue())
+                ||!draft.at("/listingSnapshot/listingRef").equals(check.request().at("/payload/listingRef")))return null;
+        return digest("agent-hr-station-accepted-history:v1\n"+id+"\n"+c.hash()+"\n"+
+                MarketingReturnLineage.requestHash(end.request())+"\n"+MarketingReturnLineage.requestHash(end.result()));
+    }
+
     private static Command find(List<Command> commands,String op,String state){
         var m=commands.stream().filter(c->op.equals(c.op())&&state.equals(c.view().path("status").textValue())).toList();
         return m.size()==1?m.get(0):null;

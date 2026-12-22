@@ -218,6 +218,8 @@ final class MarketingHrDirectSourceEffect {
                 draft.content(),draft.item().versionDigest()));
         for(var draft:cut.tradeDrafts())members.add(new MarketingHrBundleReceipt.Member(MarketingHrBundleReceipt.Kind.TRADE_DRAFT,
                 draft.id(),draft.item().versionDigest()));
+        for(var loss:cut.site().losses())members.add(new MarketingHrBundleReceipt.Member(MarketingHrBundleReceipt.Kind.SITE_LOSS,
+                loss.id(),loss.item().versionDigest()));
         return MarketingHrBundleReceipt.sorted(members);
     }
     private void lockBundleRoots(Target t,List<String> images){
@@ -261,6 +263,8 @@ final class MarketingHrDirectSourceEffect {
                     case DIRECT_SOURCE -> stepDirectInVerifiedTransaction(order,act,UUID.fromString(m.id()),null,checked);
                     case STORE_DRAFT -> drafts.stepInVerifiedTransaction(order,act,selectDraft(observed.drafts(),m),null,!observed.tradeDrafts().isEmpty());
                     case TRADE_DRAFT -> scope.trade().verifyStage(order,act,selectTrade(observed.tradeDrafts(),m),null);
+                    case SITE_LOSS -> scope.site().prepare(order,act,observed.site().losses().stream()
+                        .filter(x->x.id().equals(m.id())&&x.item().versionDigest().equals(m.version())).findFirst().orElseThrow());
                 };
                 entries.add(new MarketingHrBundleReceipt.Entry(m,local,null));
             }
@@ -292,6 +296,7 @@ final class MarketingHrDirectSourceEffect {
                     case DIRECT_SOURCE -> committedDirectMember(order,act,UUID.fromString(m.id()),entry.prepared());
                     case STORE_DRAFT -> drafts.stepInVerifiedTransaction(order,act,selectDraft(originalDrafts,m),entry.prepared(),!tradeDrafts.isEmpty());
                     case TRADE_DRAFT -> scope.trade().verifyStage(order,act,selectTrade(tradeDrafts,m),entry.prepared());
+                    case SITE_LOSS -> scope.site().effective(order,act,m,entry.prepared());
                 };
                 applied.add(new MarketingHrBundleReceipt.Entry(m,entry.prepared(),local));
             }

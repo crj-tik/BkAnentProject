@@ -67,7 +67,8 @@ public final class RagCanonicalHash {
         RagContract.require(request != null && REQUESTS.contains(request.getClass()), "request");
         if (request instanceof RagSearchRequest search) request = search.normalized();
         if (request instanceof ListingAcceptedPublicationCheck check) {
-            return hash(encode("rag.listing-accepted-publication-check.v1",List.of(check.version(),check.requestId(),
+            return hash(encode(check.version()==2?"rag.listing-accepted-site-display-check.v1":"rag.listing-accepted-publication-check.v1",
+                    List.of(check.version(),check.requestId(),
                     check.applicationId(),check.commandId(),check.company(),check.department(),check.issuer(),
                     check.applicant(),check.listing(),check.listingVersion(),check.sourceHash(),check.authorizationEvidenceHash(),
                     check.ingressHash(),check.credentialDigest()),false));

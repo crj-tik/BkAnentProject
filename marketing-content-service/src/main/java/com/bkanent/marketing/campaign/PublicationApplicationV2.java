@@ -40,6 +40,8 @@ public class PublicationApplicationV2 {
     private final PublicationApplicationLedger ledger;
     private final PublicationWorkGrantLedger workGrants;
     private final Clock clock=Clock.systemUTC();
+    @org.springframework.beans.factory.annotation.Value("${marketing.publication.application-v2-site.enabled:false}")
+    private boolean siteOriginEnabled;
 
     public PublicationApplicationV2(JdbcTemplate jdbc) {
         this.jdbc=jdbc;
@@ -157,6 +159,22 @@ public class PublicationApplicationV2 {
             """,(rs,n)->new Target(rs.getLong(1),rs.getLong(2),rs.getLong(3),rs.getLong(4),rs.getLong(5)),target,company);
         return one(row);
     }
+    public void recordSiteOrigin(String application,long company,long actor,Long store,Long broker,String task) {
+        if(!siteOriginEnabled||store==null||broker==null||store<1||broker<1)return;
+        if(!org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()
+                ||!org.springframework.transaction.support.TransactionSynchronizationManager.hasResource(jdbc.getDataSource()))throw denied();
+        var accepted=ledger.readAccepted(uuid(application),company);
+        if(accepted.value().evidence().scope().applicantUserId()!=actor)throw denied();
+        jdbc.update("""
+            INSERT INTO marketing_v2_publication_site_origin(application_id,company_id,author_id,original_store,original_broker,accepted_sha256,application_task_id)
+            VALUES(?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE application_id=application_id
+            """,application,company,actor,store,broker,accepted.digest(),task);
+        if(!Integer.valueOf(1).equals(jdbc.queryForObject("""
+            SELECT COUNT(*) FROM marketing_v2_publication_site_origin WHERE application_id=? AND company_id=? AND author_id=?
+                AND original_store=? AND original_broker=? AND accepted_sha256=? AND application_task_id=?
+            """,Integer.class,application,company,actor,store,broker,accepted.digest(),task)))throw conflict();
+    }
+
     void confirmTarget(long department,String target) {
         var p=scope(DEPT,"PUT",TARGET+"/"+department+"/v2-application-targets/"+target+"/confirmation");
         if(!Long.valueOf(department).equals(p.department()))throw denied();

@@ -45,6 +45,11 @@ class MarketingHrPrivateOnlyDomainBinding {
             if(drafts==null)throw new IllegalStateException("成交稿接续需要现有多成员正式回执库");
             scope.bindTrade(new MarketingHrTradeCaseResponsibility(jdbc,internalMq.getIfAvailable()));
         }
+        if(env.getProperty("handoff.hr-rehearsal.marketing-site-loss-enabled",Boolean.class,false)){
+            if(drafts==null||!env.getProperty("marketing.publication.application-v2-site.enabled",Boolean.class,false))
+                throw new IllegalStateException("同案站内失权必须接实际展示与整版回执");
+            scope.bindSite(new MarketingHrSiteLoss(jdbc));
+        }
         return new MarketingHrCaseWorkflow.DomainBinding(local,port(scope,writer,local,market,auth,key,clock,drafts));
     }
     static MarketingHrCaseWorkflow.DomainPort port(MarketingHrPrivateOnlyScope scope,MarketingHrDirectSourceEffect writer,

@@ -10,7 +10,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 
 /** 多成员与原业务写入共用同一事务；签收已冻结全量，不用单件回执代替营销域整版。 */
 final class MarketingHrBundleReceipt {
-    enum Kind { PRIVATE_PNG, DIRECT_SOURCE, STORE_DRAFT, TRADE_DRAFT }
+    enum Kind { PRIVATE_PNG, DIRECT_SOURCE, STORE_DRAFT, TRADE_DRAFT, SITE_LOSS }
     record Member(Kind kind,String id,String version) {
         Member {
             if(kind==null||id==null||!id.matches("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")||!hash(version))throw conflict();

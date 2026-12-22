@@ -59,6 +59,11 @@ hr_full_scope_args(){
             "--marketing.publication.work-grant.enabled=true" "--marketing.image-evidence.key-id=hr-shared-root-media"
             "--marketing.image-evidence.public-key=$(cat "$w/hr-shared-root-media.pub")")
     fi
+    if [[ "${hr_site_display_probe:-0}" == 1 ]]; then
+        hr_marketing_props+=(--marketing.publication.application-v2.enabled=true --marketing.publication.application-v2-site.enabled=true
+            "--$q.marketing-site-loss-enabled=true")
+        hr_agent_props+=(--marketing.publication.application-v2.enabled=true "--$q.site-application-evidence-enabled=true")
+    fi
     if [[ "${hr_dual_pending_probe:-0}" == 1 ]]; then
         hr_auth_props+=("--$q.listing-scope-admission-enabled=true")
         hr_listing_props+=("--$q.listing-collaboration-origin-enabled=true" "--$q.listing-linked-original-dual-pending-seller-enabled=true")
@@ -173,6 +178,32 @@ BEGIN
 END//
 DELIMITER ;
 SQL
+    fi
+    if [[ "${hr_site_display_probe:-0}" == 1 ]]; then
+        : > "$w/hr-site-display"
+        local site_target site_epoch
+        site_target="$(python3 -c 'import uuid;print(uuid.uuid4())')"
+        [[ "$site_target" =~ ^[0-9a-f-]{36}$ ]]
+        printf '%s\n' "$site_target" > "$w/hr-site-display-target"
+        sale_mysql_root bk_auth <<'SQL'
+INSERT INTO auth_org_unit(id,org_code,org_name,org_type,parent_id) VALUES (892,'HR_SITE_V2_QA','合成站内原部门','DEPARTMENT',50);
+INSERT INTO auth_role(id,role_code,role_name) VALUES (228,'HR_SITE_V2_OPERATOR_QA','合成具名站内操作人');
+INSERT INTO user_account(id,username,password_hash,display_name,role_code,tenant_code,business_admin)
+ SELECT 228,'pilot-site-display-operator',password_hash,'合成具名站内操作人','HR_SITE_V2_OPERATOR_QA',tenant_code,0 FROM user_account WHERE id=103;
+INSERT INTO auth_user_authorization_state(user_id,status) VALUES (228,'ACTIVE');
+INSERT INTO auth_user_role(user_id,role_id) VALUES (228,228);
+INSERT INTO auth_org_membership(user_id,org_id,is_primary) VALUES (228,892,1);
+INSERT INTO auth_role_permission(role_id,permission_code)
+ SELECT 228,permission_code FROM auth_permission WHERE active=1 AND permission_code='marketing.campaign.publish';
+SQL
+        [[ "$(sale_mysql_root bk_auth -e 'SELECT COUNT(*) FROM auth_role_permission WHERE role_id=228')" == 1 ]]
+        site_epoch="$(sale_mysql_root bk_auth -e 'SELECT credential_epoch FROM auth_user_authorization_state WHERE user_id=228')"
+        [[ "$site_epoch" =~ ^[1-9][0-9]*$ ]]
+        sale_mysql_root bk_marketing -e "INSERT INTO marketing_independent_text_department_target VALUES ('$site_target',50,892,1,1);
+              INSERT INTO marketing_independent_text_department_grant VALUES ('$site_target',228,1,1,$site_epoch,1)"
+        # 仅阻断已失权记录末步处置，不能阻断撤权、真实渲染门、日志或HR。
+        sale_mysql_root bk_marketing -e "CREATE TRIGGER hr_test_site_disposition_unavailable BEFORE UPDATE ON marketing_v2_publication_site_loss
+             FOR EACH ROW SET NEW.withdrawn_ms=IF(NEW.withdrawn_ms IS NULL,NULL,-1)"
     fi
     if [[ "$hr_linked_probe" == 1 ]]; then
         # 仅合成经纪使用目录既有的本人预约权限；不授跨人权限，不改变生产角色。
@@ -547,18 +578,31 @@ hr_legacy_work_grant_warm(){
     echo WORK_GRANT_NATIVE_PHYSICAL_OLD_EVIDENCE_AND_NO_BACKFILL_OK
 }
 
+# 只记录隔离 6.5 尾部的计数，不记录请求、编号或正文。
+hr_site_tail_count(){
+    local label="$1" expected="$2" actual="$3"
+    if [[ "${site_count:-0}" == 1 ]]; then
+        printf 'HR_V2_SITE_TAIL %s expected=%s actual=%s\n' "$label" "$expected" "${actual:-missing}" >&2
+    fi
+    [[ "$actual" == "$expected" ]]
+}
+
 verify_packaged_formal_linked_hr(){
     python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" seed
     local save_count="$((1+${hr_multimember_probe:-0}))" home_count="$((1+${hr_multi_listings_probe:-0}))"
     local completed_count="${hr_completed_trade_probe:-0}"
     local trade_draft_count="$((completed_count+2*${hr_internal_case_mq_probe:-0}))"
+    local site_count="${hr_site_display_probe:-0}"
     [[ "$(grep -c '^HR_LINKED_REAL_MARKETING_SAVE_RESPONSE_DROPPED_ONCE$' "$logs/agent.log")" == "$save_count" ]]
     if [[ "$hr_combined_probe" == 1 ]]; then
         [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_viewing_appointment')" == 1 ]]
         if [[ "${hr_multimember_probe:-0}" == 1 ]]; then
             # 第三方原生根图是同店独立上游，不能计入原经办人交接清单。
             [[ "$(sale_mysql_root bk_listing -e "SELECT GROUP_CONCAT(CONCAT(actor_user_id,':',n) ORDER BY actor_user_id SEPARATOR ',') FROM (SELECT actor_user_id,COUNT(*) AS n FROM listing_registration_day_store_origin WHERE company_id=50 AND current_store_org_id=881 AND verified_at_epoch>0 GROUP BY actor_user_id) g")" == "103:$((4+home_count+completed_count)),105:1,216:1" ]]
-            [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_registration_day_store_origin')" == "$((6+home_count+completed_count))" ]]
+            [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_registration_day_store_origin')" == "$((6+home_count+completed_count+site_count))" ]]
+            if [[ "$site_count" == 1 ]]; then
+                [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_registration_day_store_origin WHERE company_id=50 AND actor_user_id=214 AND current_store_org_id=882 AND verified_at_epoch>0")" == 1 ]]
+            fi
         else
             [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_registration_day_store_origin')" == "$((3+hr_station_rights_probe))" ]]
         fi
@@ -597,7 +641,20 @@ verify_packaged_formal_linked_hr(){
     if [[ "${hr_legacy_work_grant_probe:-0}" == 1 ]]; then hr_legacy_work_grant_warm; fi
     [[ -z "${hr_legacy_work_grant_probe:-}" || "$hr_legacy_work_grant_probe" != 1 || -s "$w/workgrant-legacy.before" ]]
     hr_linked_immutable_source > "$w/linked.before"
+    local site_loss_cutoff=""
+    if [[ "$site_count" == 1 ]]; then
+        [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_v2_publication_site_display')" == 2 ]]
+        [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_v2_publication_queue_attempt')" == 0 ]]
+        site_loss_cutoff="$(sale_mysql_root bk_marketing -e 'SELECT cutoff_ms FROM marketing_v2_publication_site_loss WHERE withdrawn_ms IS NULL AND cutoff_ms=loss_ms')"
+        [[ "$site_loss_cutoff" =~ ^[0-9]{13}$ ]]
+        # 独占测试库的业务登记时钟为北京时间次日，真实网关验签继续使用实际安全时钟。
+        # 仅在这次实际 HR 请求 INSERT 的瞬间模拟时间，不修改撤权事实、原期限或历史行。
+        local next_day="$((site_loss_cutoff+86400000))"
+        sale_mysql_root bk_marketing -e "CREATE TRIGGER hr_test_site_business_registration_clock BEFORE INSERT ON marketing_hr_handoff_request
+            FOR EACH ROW SET NEW.registered_ms=IF(NEW.company_id=50 AND NEW.outgoing_user_id=103 AND NEW.proposed_receiver_user_id=105,$next_day,NEW.registered_ms)"
+    fi
     hr_full_jvm trigger
+    if [[ "$site_count" == 1 ]]; then sale_mysql_root bk_marketing -e 'DROP TRIGGER hr_test_site_business_registration_clock'; fi
     python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" prepare-negative
     local ref version original hash query a
     ref="$(cat "$w/hr-full-one-case-ref")"; [[ "$ref" =~ ^[0-9a-f-]{36}$ ]]
@@ -673,6 +730,30 @@ SQL
     if [[ "$home_count" == 2 ]]; then hr_verify_exact_linked_listings "$ref" "$version"; fi
     [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_workflow_save_handler WHERE case_ref='$ref' AND case_version=$version AND author_user_id=103 AND receiver_user_id=105 AND original_store=881 AND effective_receipt IS NOT NULL")" == "$save_count" ]]
     [[ "$(sale_mysql_root bk_agent -e "SELECT COUNT(*) FROM agent_hr_business_domain_state s JOIN agent_hr_business_domain_items i ON s.case_ref=i.case_ref AND s.version_no=i.version_no WHERE s.case_ref='$ref' AND s.version_no=$version AND s.receiver_user=105 AND s.effect_receipt IS NOT NULL AND i.family='AGENT_RECOVERY_AND_OTHER_WORK'")" == "$save_count" ]]
+    if [[ "$site_count" == 1 ]]; then
+        # 比较两个真实持久时刻的北京时间日期，不修改已经发生的原失权。
+        local loss_query="SELECT h.original_cutoff_ms,l.loss_ms,h.outgoing_id,h.receiver_id,h.receiver_broker,h.original_store,
+             b.member_effect,d.publisher_id,o.author_id,o.accepted_sha256,h.case_ref,h.case_version
+            FROM marketing_hr_site_loss_handler h JOIN marketing_v2_publication_site_loss l ON l.loss_id=h.loss_id
+            JOIN marketing_v2_publication_site_display d ON d.display_id=l.display_id
+            JOIN marketing_v2_publication_site_origin o ON o.application_id=d.application_id
+            JOIN marketing_hr_bundle_member b ON b.case_ref=h.case_ref AND b.version_no=h.case_version
+                AND b.member_kind='SITE_LOSS' AND b.member_id=h.loss_id AND b.member_effect=h.member_effect
+            JOIN marketing_hr_handoff_request r ON r.case_ref=h.case_ref
+            WHERE h.case_ref='$ref' AND h.case_version=$version AND h.original_cutoff_ms=$site_loss_cutoff AND h.original_cutoff_ms=l.cutoff_ms
+                AND h.outgoing_id=103 AND h.receiver_id=105 AND h.receiver_broker=403 AND h.original_store=881 AND d.publisher_id=228 AND o.author_id=103
+                AND ((r.registered_ms+28800000) DIV 86400000)=((l.loss_ms+28800000) DIV 86400000)+1"
+        sale_mysql_root bk_marketing -e "$loss_query" > "$w/site-loss.next-day.before"
+        [[ "$(wc -l < "$w/site-loss.next-day.before" | tr -d '[:space:]')" == 1 ]]
+        [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_v2_publication_site_loss WHERE withdrawn_ms IS NULL')" == 1 ]]
+        echo HR_V2_SITE_NATIVE_CONTROLLED_BEIJING_NEXT_DAY_AUDIT_AND_PERMISSION_OK
+        sale_mysql_root bk_marketing -e 'DROP TRIGGER hr_test_site_disposition_unavailable'
+        for ((i=0;i<25;i++)); do
+            [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_v2_publication_site_loss WHERE cutoff_ms=$site_loss_cutoff AND withdrawn_ms>=loss_ms")" == 1 ]] && break
+            sleep 1
+        done
+        [[ "$i" -lt 25 ]]
+    fi
     query="SELECT domain_name,effect_name,receipt_id FROM marketing_hr_case_domain_receipt WHERE case_ref='$ref' AND version_no=$version ORDER BY domain_name,effect_name"
     sale_mysql_root bk_marketing -e "$query" > "$w/linked.receipts"
     if [[ "${hr_multimember_probe:-0}" == 1 ]]; then
@@ -713,7 +794,12 @@ SQL
     fi
     diff -q "$w/linked.before" <(hr_linked_immutable_source)
     [[ "$(sale_mysql_root bk_marketing -e "$original")" == "$hash" ]]
-    [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_workflow_draft_approval')" == "${hr_store_original_review_probe:-0}" ]]
+    [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_workflow_draft_approval')" == "$((${hr_store_original_review_probe:-0}+site_count))" ]]
+    if [[ "$site_count" == 1 ]]; then
+        diff -q "$w/site-loss.next-day.before" <(sale_mysql_root bk_marketing -e "$loss_query")
+        [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_v2_publication_queue_attempt')" == 0 ]]
+        echo HR_V2_SITE_NATIVE_COLD_MYSQL_AND_FOUR_DOMAIN_ORIGINAL_HISTORY_OK
+    fi
     hr_assert_internal_mq
     [[ "$(sale_mysql_root bk_agent -e 'SELECT COUNT(*) FROM agent_supervised_publication_command')" == 0 ]]
     if [[ "$hr_combined_probe" == 1 ]]; then
@@ -723,11 +809,11 @@ SQL
             [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_mixed_claim m JOIN marketing_hr_case_domain_receipt d ON d.case_ref=m.case_ref AND d.version_no=m.version_no AND d.receipt_id=m.domain_effect AND d.domain_name='MARKETING' AND d.effect_name='EFFECTIVE' WHERE m.case_ref='$ref' AND m.version_no=$version AND m.image_effect<>m.draft_effect")" == 1 ]]
         fi
         python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" combined-actions
-        [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_transfer_correction_day_store_origin WHERE actor_user_id=105 AND current_store_org_id=881")" == "$save_count" ]]
-        [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_transfer_return WHERE evidence_revision=1')" == "$save_count" ]]
+        hr_site_tail_count transfer-corrections "$save_count" "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_transfer_correction_day_store_origin WHERE actor_user_id=105 AND current_store_org_id=881")"
+        hr_site_tail_count transfer-originals "$save_count" "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_transfer_return WHERE evidence_revision=1')"
         if [[ "${hr_multimember_probe:-0}" == 1 ]]; then
-            [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_hr_signing_followup WHERE case_ref='$ref' AND version_no=$version AND original_actor=103 AND next_actor=105 AND effect_id IS NOT NULL")" == 2 ]]
-            [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_hr_transfer_handler WHERE case_ref='$ref' AND version_no=$version AND original_actor=103 AND next_actor=105 AND effect_id IS NOT NULL")" == 2 ]]
+            hr_site_tail_count signing-responsibilities 2 "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_hr_signing_followup WHERE case_ref='$ref' AND version_no=$version AND original_actor=103 AND next_actor=105 AND effect_id IS NOT NULL")"
+            hr_site_tail_count transfer-responsibilities 2 "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_hr_transfer_handler WHERE case_ref='$ref' AND version_no=$version AND original_actor=103 AND next_actor=105 AND effect_id IS NOT NULL")"
         fi
         hr_assert_internal_mq
         if [[ "$hr_station_rights_probe" == 1 ]]; then
@@ -743,12 +829,59 @@ SQL
             echo HR_STATION_RIGHTS_REAL_REVOKED_AFTER_COMMIT_NO_REVIVAL_AND_COLD_SIGNING_OK
         fi
         if [[ "${hr_shared_root_probe:-0}" == 1 ]]; then
-            [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_direct_source_responsibility WHERE case_ref='$ref' AND case_version=$version AND source_kind='ORIGINAL' AND source_revision=2 AND author_user=103 AND manager_user=105 AND effect_receipt IS NOT NULL")" == "$((1+${hr_multimember_probe:-0}))" ]]
-            [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_publication_work_grant_proof WHERE granted_by_user_id=103 AND revoked_by_user_id=105")" == 1 ]]
-            [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_publication_work_grant")" == "$((3+3*${hr_legacy_work_grant_probe:-0}))" ]]
-            [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_derivative_root_revocation WHERE revoked_by=105")" == 2 ]]
+            hr_site_tail_count original-root-managers "$((1+${hr_multimember_probe:-0}))" "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_direct_source_responsibility WHERE case_ref='$ref' AND case_version=$version AND source_kind='ORIGINAL' AND source_revision=2 AND author_user=103 AND manager_user=105 AND effect_receipt IS NOT NULL")"
+            hr_site_tail_count original-image-grant-revoked 1 "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_publication_work_grant_proof WHERE granted_by_user_id=103 AND revoked_by_user_id=105")"
+            # 6.5 的原授权与重授权和图库作品共用授权账本，撤权保留原行。
+            hr_site_tail_count work-grants-total "$((3+3*${hr_legacy_work_grant_probe:-0}+2*site_count))" \
+                "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_publication_work_grant')"
+            hr_site_tail_count direct-source-revocations 2 "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_derivative_root_revocation WHERE revoked_by=105")"
+            if [[ "$site_count" == 1 ]]; then
+                hr_site_tail_count legacy-queue-attempts 0 "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_publication_delivery_attempt')"
+            fi
             hr_assert_internal_mq
-            [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_v2_publication_application")" == 0 ]]
+            if [[ "$site_count" == 1 ]]; then
+                # 两笔真实站内受理是本轮展示的原件，不是投递；按暖机返回编号和原任务回执核对。
+                local site_affected site_unaffected
+                read -r site_affected site_unaffected < <(python3 - "$w/hr-full-data" <<'PY'
+import json, sys, uuid
+from pathlib import Path
+site=json.loads(Path(sys.argv[1]).read_text())['site_display']
+apps=[str(uuid.UUID(site[side]['app'])) for side in ('affected','unaffected')]
+assert apps[0]!=apps[1]
+print(*apps)
+PY
+                )
+                hr_site_tail_count exact-body-grants 2:1:1 "$(sale_mysql_root bk_marketing -e "SELECT CONCAT(COUNT(*),':',COALESCE(SUM(
+                    g.grant_id=l.loss_grant_id AND g.grant_id=m.original_grant_id AND g.revoked_at_ms=l.loss_ms
+                    AND p.revoked_at_ms=l.loss_ms AND p.revoked_by_user_id=214),0),':',COALESCE(SUM(
+                    g.grant_id<>l.loss_grant_id AND g.valid_from_ms>=l.loss_ms AND g.revoked_at_ms IS NULL
+                    AND p.revoked_at_ms IS NULL AND p.revoked_by_user_id IS NULL),0))
+                    FROM marketing_v2_publication_site_display d
+                    JOIN marketing_v2_publication_site_material m ON m.display_id=d.display_id AND m.position_no=0
+                    JOIN marketing_v2_publication_site_loss l ON l.display_id=m.display_id AND l.position_no=m.position_no
+                    JOIN marketing_publication_work_grant g ON g.work_uuid=m.work_uuid AND g.company_id=50
+                        AND g.approver_user_id=214 AND g.grantee_user_id=103 AND g.channel='XIAOHONGSHU' AND g.expires_at_ms IS NULL
+                    JOIN marketing_publication_work_grant_proof p ON p.grant_id=g.grant_id AND p.company_id=g.company_id
+                        AND p.granted_by_user_id=g.approver_user_id
+                        AND CAST(p.grant_source_ref AS BINARY)=CAST(CONCAT('body:',m.source_sha256) AS BINARY)
+                    WHERE d.application_id='$site_affected'")"
+                hr_site_tail_count application-total 2 "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_v2_publication_application')"
+                hr_site_tail_count exact-accepted-original-applications 2 "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_v2_publication_application a
+                    JOIN marketing_v2_publication_site_origin o ON o.application_id=a.application_id AND o.company_id=a.company_id AND o.author_id=a.applicant_user_id
+                    JOIN marketing_v2_publication_site_display d ON d.application_id=o.application_id
+                    JOIN marketing_workflow_draft_task t ON t.task_id=o.application_task_id AND t.owner_user_id=o.author_id
+                    WHERE a.company_id=50 AND a.state='ACCEPTED' AND d.publisher_id=228
+                    AND t.action_name='marketing.publication.apply-v2' AND t.stage='DONE'
+                    AND ((a.application_id='$site_affected' AND o.author_id=103 AND o.original_store=881 AND t.run_id='hr-linked-store-draft-second')
+                      OR (a.application_id='$site_unaffected' AND o.author_id=214 AND o.original_store=882 AND t.run_id='hr-v2-station-other-author'))
+                    AND EXISTS (SELECT 1 FROM marketing_workflow_draft_receipt r WHERE r.task_id=t.task_id
+                        AND JSON_UNQUOTE(JSON_EXTRACT(r.result_json,'$.status'))='SUCCEEDED'
+                        AND JSON_UNQUOTE(JSON_EXTRACT(r.result_json,'$.payload.state'))='ACCEPTED'
+                        AND CAST(JSON_UNQUOTE(JSON_EXTRACT(r.result_json,'$.payload.accepted.applicationId')) AS BINARY)=CAST(a.application_id AS BINARY))")"
+                hr_site_tail_count v2-queue-attempts 0 "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_v2_publication_queue_attempt')"
+            else
+                [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_v2_publication_application")" == 0 ]]
+            fi
             diff -q "$w/linked.before" <(hr_linked_immutable_source)
             echo HR_SHARED_BOTH_PERMISSION_PROOFS_ORIGINAL_PRESERVED_FOUR_EFFECTIVE_ZERO_CHANNEL_OK
         fi
@@ -766,8 +899,8 @@ SQL
             sale_mysql_root bk_agent -e "$old_store_agent" > "$w/hr-exact-old-store-runs.before"
             python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" store-continuation
             diff -q "$w/hr-exact-old-store-runs.before" <(sale_mysql_root bk_agent -e "$old_store_agent")
-            [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_workflow_draft_approval WHERE owner_user_id=105 AND revision_no=1")" == 1 ]]
-            [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_workflow_draft_approval WHERE owner_user_id<>105")" == "${hr_store_original_review_probe:-0}" ]]
+            hr_site_tail_count successor-own-approval 1 "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_workflow_draft_approval WHERE owner_user_id=105 AND revision_no=1")"
+            hr_site_tail_count other-original-approvals "$((${hr_store_original_review_probe:-0}+site_count))" "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_workflow_draft_approval WHERE owner_user_id<>105")"
             hr_assert_internal_mq
             [[ "$(sale_mysql_root bk_agent -e 'SELECT COUNT(*) FROM agent_supervised_publication_command')" == 0 ]]
             echo HR_FORMAL_STORE_CONTINUATION_COLD_NEW_AUTHORED_APPROVAL_ZERO_CHANNEL_AND_OLD_RECEIPTS_OK
