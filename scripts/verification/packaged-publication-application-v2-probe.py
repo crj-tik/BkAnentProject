@@ -25,6 +25,71 @@ finally:
 call,login=fixture['call'],fixture['login']
 target=(w/'application-v2-target').read_text().strip()
 queue_mode=(w/'application-v2-queue-probe').is_file()
+loss_mode=(w/'application-v2-loss-probe').is_file()
+
+def loss_uri(asset,site_target=target,applicant='103',after='start'):
+    return f'/marketing/publication/v2/targets/{site_target}/rights-losses/{applicant}/{asset}/{after}'
+
+def exact_loss(asset,actor):
+    answer=call(loss_uri(asset),token=actor)
+    assert answer['targetId']==target and answer['applicantUserId']==103
+    assert answer['channel']=='XIAOHONGSHU' and answer['workUuid']==asset and answer['nextAfter'] is None
+    return answer['items']
+
+def pictured(display,artifact,token,expected=200):
+    path=f"/marketing/publication/v2/applications/{display['applicationId']}/site-display/{display['displayId']}/images/{artifact['assetId']}"
+    conn=http.client.HTTPConnection('127.0.0.1',int(port),timeout=15)
+    try:
+        conn.request('GET',path,headers={'Authorization':'Bearer '+token})
+        response=conn.getresponse()
+        data=response.read()
+        assert response.status==expected,(stage,'站内 PNG 状态',response.status)
+        if expected==200:
+            assert response.getheader('Content-Type')=='image/png'
+            assert hashlib.sha256(data).hexdigest()==artifact['displayHash']
+    finally:
+        conn.close()
+
+# 站内处置 worker 可在两次独立 HTTP 读取之间提交仅有的 PENDING→WITHDRAWN。
+# 验收仍逐字段核对不可变证据；冷态或终态不得回退，也不能额外出现一条 MQ 记录。
+def compare_loss_items(observed,expected,where,allow_site_advance=False):
+    use_kinds={'MQ_ACK_HISTORY','SITE_DISPLAY'}
+    states={'ACKNOWLEDGED','PENDING','WITHDRAWN'}
+    keys={'applicationId','draftId','draftVersion','slot','materialVersion','contentHash','acceptedGrantId',
+          'lossGrantId','reason','lossEpochMs','useKind','state','displayId','messageKey','receiptId','acknowledgedEpochMs'}
+    def shape(rows):
+        return {'count':len(rows),'entries':[
+            (row.get('useKind') if row.get('useKind') in use_kinds else 'UNKNOWN',
+             row.get('state') if row.get('state') in states else 'UNKNOWN') for row in rows]}
+    assert len(observed)==len(expected),(where,'项数不符',shape(observed),shape(expected))
+    for got,want in zip(observed,expected,strict=True):
+        assert got.keys()==want.keys()==keys,(where,'字段结构不符',shape(observed),shape(expected))
+        differences=sorted(key for key in keys if key!='state' and got[key]!=want[key])
+        assert not differences,(where,'原证据字段不符',differences,shape(observed),shape(expected))
+        if got['state']==want['state']:
+            continue
+        forward=got['useKind']=='SITE_DISPLAY' and want['state']=='PENDING' and got['state']=='WITHDRAWN'
+        assert allow_site_advance and forward,(where,'处置状态不符',shape(observed),shape(expected))
+        print('PUBLICATION_V2_LOSS_NATIVE_WORKER_ADVANCED_BETWEEN_SIGNED_READS',flush=True)
+
+def exact_final_loss(asset,reason,original,actual,display,receipt,broker,operator):
+    items=exact_loss(asset['assetId'],operator)
+    assert sorted(x['useKind'] for x in items)==['MQ_ACK_HISTORY','SITE_DISPLAY']
+    assert {x['applicationId'] for x in items}=={display['applicationId']}
+    assert len({x['lossEpochMs'] for x in items})==1 and {x['reason'] for x in items}=={reason}
+    assert {x['materialVersion'] for x in items}=={asset['version']}
+    assert {x['slot'] for x in items}=={'IMAGE'}
+    assert {x['contentHash'] for x in items}=={asset['contentHash']}
+    assert {x['acceptedGrantId'] for x in items}=={original} and {x['lossGrantId'] for x in items}=={actual}
+    site=next(x for x in items if x['useKind']=='SITE_DISPLAY')
+    assert site['displayId']==display['displayId'] and site['state'] in ('PENDING','WITHDRAWN')
+    assert all(site[key] is None for key in ('messageKey','receiptId','acknowledgedEpochMs'))
+    mq=next(x for x in items if x['useKind']=='MQ_ACK_HISTORY')
+    assert mq['displayId'] is None and mq['state']=='ACKNOWLEDGED'
+    assert mq['messageKey']==receipt['messageKey'] and mq['receiptId']==receipt['receiptId'] and mq['acknowledgedEpochMs']>0
+    compare_loss_items(exact_loss(asset['assetId'],broker),[site],'暖机原申请人',allow_site_advance=True)
+    if reason=='EXPIRED':assert mq['acknowledgedEpochMs']>=mq['lossEpochMs']
+    return items
 
 def readiness(path, expected, valid, token=None):
     deadline=time.monotonic()+36
@@ -75,6 +140,9 @@ if stage=='disabled':
     if queue_mode:
         queue_call(queue_uri(str(uuid.uuid4()),str(uuid.uuid4())),operator,{404})
         print('PUBLICATION_V2_QUEUE_NATIVE_DEFAULT_OFF_NO_WRITE_OK',flush=True)
+    if loss_mode:
+        call(loss_uri(str(uuid.uuid4())),token=operator,expected=404)
+        print('PUBLICATION_V2_LOSS_NATIVE_DEFAULT_OFF_OK',flush=True)
     print('PUBLICATION_APPLICATION_V2_NATIVE_DEFAULT_OFF_OK',flush=True)
     sys.exit(0)
 if queue_mode and stage in ('queue-not-sent','queue-fresh-retry','queue-unknown','cold'):
@@ -128,6 +196,17 @@ if queue_mode and stage in ('queue-not-sent','queue-fresh-retry','queue-unknown'
             assert replay.get('success') is (code==200) and replay['data']==item['receipt']
         queue_call(records['enqueued']['route'],broker,{403})
         print('PUBLICATION_V2_QUEUE_NATIVE_COLD_ORIGINAL_RECEIPTS_AND_NO_ROLE_INHERITANCE_OK',flush=True)
+        if loss_mode:
+            site=json.loads((w/'application-v2-loss-warm.json').read_text())
+            control=(w/'application-v2-loss-control-target').read_text().strip()
+            control_operator=login('pilot-application-v2-loss-control')
+            for asset,expected in zip(site['images'],site['history'],strict=True):
+                compare_loss_items(exact_loss(asset['assetId'],operator),expected,'冷启原部门')
+                compare_loss_items(exact_loss(asset['assetId'],broker),[x for x in expected if x['useKind']=='SITE_DISPLAY'],'冷启原申请人')
+                assert call(loss_uri(asset['assetId'],control),token=control_operator)['items']==[]
+                call(loss_uri(asset['assetId']),token=control_operator,expected=403)
+                pictured(site,asset,broker,404)
+            print('PUBLICATION_V2_LOSS_NATIVE_REAL_REVERSE_COLD_EXACT_NO_MQ_AS_SITE_OK',flush=True)
     sys.exit(0)
 if stage=='cold':
     for uri,body,expected in json.loads((w/'application-v2-replays.json').read_text()):
@@ -225,7 +304,7 @@ def raw_post(uri,actor,content):
     return out['data']
 
 images='/marketing/draft-images'
-def material(channel_actor,actor_number,color):
+def material(channel_actor,actor_number,color,on_first_publish=None):
     batch=call(images+'/batches',{'listingId':int(listing['id'])},channel_actor)['batchId']
     image,item=map(str,[uuid.uuid4(),uuid.uuid4()])
     v1=hashlib.sha256(png(color)).hexdigest()
@@ -235,6 +314,7 @@ def material(channel_actor,actor_number,color):
     raw_post(images+'/evidence',channel_actor,wire)
     lib=images+'/library/'+image
     call(lib+'/publish',{'version':1,'contentHash':v1},channel_actor)
+    if on_first_publish is not None:on_first_publish(lib)
     bytes_v2=png(color+1)
     changed=raw_put(lib+'/draft?expectedVersion=1&expectedHash='+v1,channel_actor,bytes_v2,'image/png')
     digest=hashlib.sha256(bytes_v2).hexdigest()
@@ -245,16 +325,22 @@ def material(channel_actor,actor_number,color):
 
 if queue_mode:
     # 原版本两张确切图使用两个真实许可；先受理，再分别真实撤回、到期，之后部门按原申请确认。
-    first,first_library=material(artist,105,0x41)
+    earlier=[]
+    def grant_image(lib,purpose,expiry=None):
+        body={'granteeUserId':'103','channel':'XIAOHONGSHU','expiresAt':expiry,'purposeNote':purpose}
+        return call(lib+'/publication-grants/requests/'+str(uuid.uuid4()),body,artist,method='PUT')['grantId']
+    def grant_from_v1(lib):
+        earlier.append(grant_image(lib,'仅解释：V1 时登记，无素材版限制'))
+    first,first_library=material(artist,105,0x41,grant_from_v1 if loss_mode else None)
     second,second_library=material(artist,105,0x51)
     queue_path,queue_session,queue_ref=run('app-v2-queue-two-images',{'kind':'OWN_WRITTEN'},'原件确切两图正文')
     for exact in (first,second):
         call(images+'/selections',{'draft':queue_ref,'image':{'imageUuid':exact['assetId'],'version':exact['version'],
               'contentHash':exact['contentHash']}},broker)
     bound=approve(queue_path,queue_session,queue_ref,'queue-original',[first,second])
-    revoke=call(first_library+'/publication-grants/requests/'+str(uuid.uuid4()),
-      {'granteeUserId':'103','channel':'XIAOHONGSHU','expiresAt':None},artist,method='PUT')['grantId']
-    expiry=datetime.now(timezone.utc)+timedelta(seconds=17)
+    revoke=(earlier[0] if loss_mode else call(first_library+'/publication-grants/requests/'+str(uuid.uuid4()),
+      {'granteeUserId':'103','channel':'XIAOHONGSHU','expiresAt':None},artist,method='PUT')['grantId'])
+    expiry=datetime.now(timezone.utc)+timedelta(seconds=45 if loss_mode else 17)
     expiring=call(second_library+'/publication-grants/requests/'+str(uuid.uuid4()),
      {'granteeUserId':'103','channel':'XIAOHONGSHU','expiresAt':expiry.isoformat(timespec='milliseconds').replace('+00:00','Z')},
      artist,method='PUT')['grantId']
@@ -262,6 +348,26 @@ if queue_mode:
     evidence=first_application
     assert evidence['applicantUserId']=='103' and [x['materialId'] for x in evidence['materials'][1:]]==[first['assetId'],second['assetId']]
     assert [x['grant']['grantId'] for x in evidence['authorizations'] if x['kind']=='USER_GRANT']==[revoke,expiring]
+    if loss_mode:
+        site_base='/marketing/publication/v2/applications/'+first_application['applicationId']
+        control=(w/'application-v2-loss-control-target').read_text().strip()
+        control_operator=login('pilot-application-v2-loss-control')
+        assert call('/marketing/publication/channels/893/v2-application-targets/'+control+'/confirmation',
+                    {'confirm':True},control_operator,method='PUT')['targetRef']==control
+        assert call(loss_uri(first['assetId'],control),token=control_operator)['items']==[]
+        call(loss_uri(first['assetId'],control),token=operator,expected=403)
+        call(loss_uri(first['assetId']),token=control_operator,expected=403)
+        action=site_base+'/site-display-confirmations/'+str(uuid.uuid4())
+        shown=call(action,{'confirm':True},operator,method='PUT')
+        assert shown['status']=='VISIBLE' and [x['assetId'] for x in shown['images']]==[first['assetId'],second['assetId']]
+        for image in shown['images']:pictured(shown,image,broker)
+        assert exact_loss(first['assetId'],operator)==[]
+        call(loss_uri(first['assetId']),token=artist,expected=403)
+        call(loss_uri(first['assetId']),token=reviewer,expected=403)
+        assert call(loss_uri(first['assetId'],applicant='105'),token=operator)['items']==[]
+        assert call(loss_uri(str(uuid.uuid4())),token=operator)['items']==[]
+        replacement=grant_image(first_library,'仅解释：独立授权用途说明不同')
+        assert replacement!=revoke
     call(first_library+'/publication-grants/'+revoke+'/revocation',token=artist,method='PUT')
     time.sleep(max(0,(expiry-datetime.now(timezone.utc)).total_seconds()+.10))
     records={}
@@ -282,6 +388,33 @@ if queue_mode:
             assert r.get('code')=='QUEUE_OUTCOME_UNKNOWN' and r['data']['messageKey']==receipt['messageKey']
     _,wrong=queue_call(queue_uri(first_application['applicationId'],str(uuid.uuid4())),operator,{409})
     assert wrong.get('code')=='CONTEXT_CONFLICT' and wrong.get('data') is None
+    if loss_mode:
+        # 原许可虽已撤回，首次断点尚未发生：另一独立权覆盖，确切图仍在展示，ACK 也不能成为假失权。
+        assert exact_loss(first['assetId'],operator)==[] and exact_loss(first['assetId'],broker)==[]
+        partial=call(site_base+'/site-display',token=broker)
+        assert partial['status']=='PARTIALLY_WITHDRAWN' and partial['images']==shown['images'][:1]
+        pictured(shown,shown['images'][0],broker)
+        pictured(shown,shown['images'][1],broker,404)
+        print('PUBLICATION_V2_LOSS_NATIVE_REAL_INDEPENDENT_RIGHT_AND_EXACT_V2_PNG_OK',flush=True)
+        call(first_library+'/publication-grants/'+replacement+'/revocation',token=artist,method='PUT')
+        affected=call(site_base+'/site-display',token=broker)
+        assert affected['status']=='PARTIALLY_WITHDRAWN' and not affected['images'] and affected['body']==shown['body']
+        for rendered in shown['images']:pictured(shown,rendered,broker,404)
+        deadline=time.monotonic()+25
+        while True:
+            one=exact_final_loss(first,'REVOKED',revoke,replacement,shown,receipt,broker,operator)
+            two=exact_final_loss(second,'EXPIRED',expiring,expiring,shown,receipt,broker,operator)
+            if all(x['state'] in ('WITHDRAWN','ACKNOWLEDGED') for x in one+two):break
+            assert time.monotonic()<deadline,'站内处置未在有界时间内达到终态'
+            time.sleep(.25)
+        for asset,expected in ((first,one),(second,two)):
+            compare_loss_items(exact_loss(asset['assetId'],operator),expected,'暖机原部门终态')
+            compare_loss_items(exact_loss(asset['assetId'],broker),
+                               [x for x in expected if x['useKind']=='SITE_DISPLAY'],'暖机原申请人终态')
+        assert call(loss_uri(first['assetId'],after=first_application['applicationId']),token=operator)['items']==[]
+        shown['history']=[one,two]
+        (w/'application-v2-loss-warm.json').write_text(json.dumps(shown,ensure_ascii=False))
+        print('PUBLICATION_V2_LOSS_NATIVE_ACTUAL_USE_AND_LATE_ACK_SEPARATE_ORIGINAL_KEYS_OK',flush=True)
     # 新申请不可继承冻结授权；只在原入队试验完成后触发，避免先编辑原审批版。
     returned=apply(queue_path,queue_session,bound,'queue-new-rights-required','RETURNED_TO_DRAFT')
     assert set(returned['publicationApplication']['unauthorizedMaterialIds'])=={first['assetId'],second['assetId']}

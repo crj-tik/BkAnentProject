@@ -9,6 +9,8 @@ application_v2_probe="${BK_PUBLICATION_APPLICATION_V2_NATIVE:-0}"
 [[ "$application_v2_probe" == 0 || ( "$application_v2_probe" == 1 && "$mode" == --source-only && "$store_save_probe" == 1 ) ]] || exit 64
 application_v2_queue_probe="${BK_PUBLICATION_APPLICATION_V2_QUEUE_NATIVE:-0}"
 [[ "$application_v2_queue_probe" == 0 || ( "$application_v2_queue_probe" == 1 && "$application_v2_probe" == 1 ) ]] || exit 64
+application_v2_loss_probe="${BK_PUBLICATION_APPLICATION_V2_LOSS_NATIVE:-0}"
+[[ "$application_v2_loss_probe" == 0 || ( "$application_v2_loss_probe" == 1 && "$application_v2_queue_probe" == 1 ) ]] || exit 64
 store_save_witness_probe="${BK_HANDOFF_STORE_SAVE_WITNESS_PROBE:-0}"
 [[ "$store_save_witness_probe" == 0 || ( "$store_save_witness_probe" == 1 && "$store_save_probe" == 1 ) ]] || exit 64
 [[ "$store_save_probe" == 0 || ( "$store_save_probe" == 1 && "$mode" == --source-only ) ]] || exit 64
@@ -387,7 +389,7 @@ stop_site_native(){
 }
 stop() {
     local original=$? pid
-    if [[ "${hr_site_display_probe:-0}" == 1 ]]; then stop_site_native "$original"; fi
+    if [[ "${hr_site_display_probe:-0}" == 1 || "${application_v2_loss_probe:-0}" == 1 ]]; then stop_site_native "$original"; fi
     for pid in "${app_pids[@]}" "${pids[@]}" ${redis_pid:-} ${broker:-} ${ns:-} ${sale_mysql_pid:-}; do kill "$pid" 2>/dev/null || true; done
     wait 2>/dev/null || true
     rm -rf -- "$w"
@@ -1583,6 +1585,11 @@ if [[ "$application_v2_probe" == 1 ]]; then
         : > "$w/application-v2-queue-probe"
         v2_queue_props=(--marketing.publication.application-v2-queue.enabled=true)
     fi
+    if [[ "$application_v2_loss_probe" == 1 ]]; then
+        : > "$w/application-v2-loss-probe"
+        v2_queue_props+=(--marketing.publication.application-v2-site.enabled=true
+                         --marketing.publication.application-v2-loss-read.enabled=true)
+    fi
     for service in auth customer listing marketing memory agent gateway; do wait_frontend_mq_app_rpc "$service"; done
     target=$(python3 -c 'import uuid;print(uuid.uuid4())')
     mkdir -m 700 "$w/application-v2-media-classes"
@@ -1609,6 +1616,24 @@ SQL
     epoch="$(sale_mysql_root bk_auth -e 'SELECT credential_epoch FROM auth_user_authorization_state WHERE user_id=228')"
     [[ "$epoch" =~ ^[1-9][0-9]*$ ]]
     sale_mysql_root bk_marketing -e "INSERT INTO marketing_independent_text_department_target VALUES ('$target',50,892,1,1); INSERT INTO marketing_independent_text_department_grant VALUES ('$target',228,1,1,$epoch,1)"
+    if [[ "$application_v2_loss_probe" == 1 ]]; then
+        local_loss_control_target=$(python3 -c 'import uuid;print(uuid.uuid4())')
+        printf '%s\n' "$local_loss_control_target" > "$w/application-v2-loss-control-target"
+        # 每公司每部门只能有一个站内目标；对照目标使用另一真实部门和具名操作者。
+        sale_mysql_root bk_auth <<'SQL'
+INSERT INTO auth_org_unit(id,org_code,org_name,org_type,parent_id)
+ VALUES (893,'APP_V2_LOSS_CONTROL','合成失权对照目标部门','DEPARTMENT',50);
+INSERT INTO user_account(id,username,password_hash,display_name,role_code,tenant_code,business_admin)
+ SELECT 229,'pilot-application-v2-loss-control',password_hash,'合成对照目标确认人','APP_V2_OPERATOR_TEST',tenant_code,0
+ FROM user_account WHERE id=103;
+INSERT INTO auth_user_authorization_state(user_id,status) VALUES (229,'ACTIVE');
+INSERT INTO auth_user_role(user_id,role_id) VALUES (229,228);
+INSERT INTO auth_org_membership(user_id,org_id,is_primary) VALUES (229,893,1);
+SQL
+        local_loss_control_epoch="$(sale_mysql_root bk_auth -e 'SELECT credential_epoch FROM auth_user_authorization_state WHERE user_id=229')"
+        [[ "$local_loss_control_epoch" =~ ^[1-9][0-9]*$ ]]
+        sale_mysql_root bk_marketing -e "INSERT INTO marketing_independent_text_department_target VALUES ('$local_loss_control_target',50,893,1,1); INSERT INTO marketing_independent_text_department_grant VALUES ('$local_loss_control_target',229,1,1,$local_loss_control_epoch,1)"
+    fi
     python3 "$p/packaged-publication-application-v2-probe.py" "$gwport" "$w" disabled | tee -a "$logs/result.log"
     if [[ "$application_v2_queue_probe" == 1 ]]; then
         [[ "$(sale_mysql_root bk_marketing -e 'SELECT CONCAT((SELECT COUNT(*) FROM marketing_v2_publication_queue_attempt),":",(SELECT COUNT(*) FROM marketing_v2_publication_queue_grant))')" == 0:0 ]]
@@ -1685,6 +1710,21 @@ SQL
         "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" --application-v2-queue \
             "$w/application-v2-queue-requests.json" | tee "$w/application-v2-queue.broker-before" | tee -a "$logs/result.log"
         v2_application_queue_snapshot > "$w/application-v2-queue.before"
+        if [[ "$application_v2_loss_probe" == 1 ]]; then
+            v2_application_loss_snapshot() {
+                sale_mysql_root bk_marketing -e '
+                    SELECT application_id,accepted_sha256,application_task_id FROM marketing_v2_publication_site_origin ORDER BY application_id;
+                    SELECT display_id,application_id,approval_id,publisher_id,shown_at_ms FROM marketing_v2_publication_site_display ORDER BY display_id;
+                    SELECT display_id,position_no,work_uuid,work_version,source_sha256,rendered_sha256,original_grant_id
+                      FROM marketing_v2_publication_site_material ORDER BY display_id,position_no;
+                    SELECT display_id,position_no,loss_grant_id,loss_ms,cutoff_ms,withdrawn_ms
+                      FROM marketing_v2_publication_site_loss ORDER BY display_id,position_no;'
+            }
+            [[ "$(sale_mysql_root bk_marketing -e "SELECT CONCAT((SELECT COUNT(*) FROM marketing_v2_publication_site_display),':',
+                (SELECT COUNT(*) FROM marketing_v2_publication_site_material),':',
+                (SELECT COUNT(*) FROM marketing_v2_publication_site_loss WHERE withdrawn_ms>=loss_ms AND cutoff_ms=loss_ms))")" == 1:3:2 ]]
+            v2_application_loss_snapshot > "$w/application-v2-loss.before"
+        fi
         echo PUBLICATION_V2_QUEUE_NATIVE_PHYSICAL_LATE_ACK_AND_TRUE_ORIGINAL_LOSS_CORRELATION_OK | tee -a "$logs/result.log"
     else
         [[ "$(sale_mysql_root bk_marketing -e "SELECT CONCAT(SUM(state='ACCEPTED'),':',SUM(state='RETURNED_TO_DRAFT'),':',SUM(state='PENDING')) FROM marketing_v2_publication_application")" == 6:6:0 ]]
@@ -1709,6 +1749,10 @@ SQL
     diff -q "$w/application-v2.before" <(application_snapshot)
     if [[ "$application_v2_queue_probe" == 1 ]]; then
         diff -q "$w/application-v2-queue.before" <(v2_application_queue_snapshot)
+        if [[ "$application_v2_loss_probe" == 1 ]]; then
+            diff -q "$w/application-v2-loss.before" <(v2_application_loss_snapshot)
+            echo PUBLICATION_V2_LOSS_NATIVE_COLD_MYSQL_EXACT_REAL_SITE_AND_ORIGINAL_ACK_OK | tee -a "$logs/result.log"
+        fi
         "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" --application-v2-queue \
             "$w/application-v2-queue-requests.json" | tee "$w/application-v2-queue.broker-after" | tee -a "$logs/result.log"
         # Broker 客户端诊断时间不属于验收证据；三条物理记录仍须逐字比较所有原字段。
