@@ -39,6 +39,18 @@ def apps(config):
 
 
 class ServiceEnvWiringTest(unittest.TestCase):
+    def test_kolors_uses_explicit_image_key_and_independent_defaults(self):
+        for overrides in ({}, {"SYSTEM_IMAGE_BASE_URL": "", "SYSTEM_IMAGE_MODEL": ""}):
+            media = apps(render(SYSTEM_IMAGE_API_KEY="", **overrides))["media-worker-service"]
+            self.assertEqual("https://api.siliconflow.cn/v1", media["SYSTEM_IMAGE_BASE_URL"])
+            self.assertEqual("Kwai-Kolors/Kolors", media["SYSTEM_IMAGE_MODEL"])
+            self.assertEqual("", media["SYSTEM_IMAGE_API_KEY"])
+            self.assertNotIn("SILICONFLOW_API_KEY", media)
+        template = (ROOT / "nacos/media-worker-service.yaml").read_text(encoding="utf-8")
+        self.assertIn("image-gateway-base-url: ${SYSTEM_IMAGE_BASE_URL:https://api.siliconflow.cn/v1}", template)
+        self.assertIn("image-model: ${SYSTEM_IMAGE_MODEL:Kwai-Kolors/Kolors}", template)
+        self.assertIn("image-size: 1024x1024", template)
+
     def test_host_values_do_not_replace_container_endpoints(self):
         ports = dict(MYSQL_HOST="127.0.0.1", MYSQL_PORT="33306", NACOS_SERVER="127.0.0.1:8848",
                      REDIS_HOST="localhost", REDIS_PORT="6380", REDIS_TLS="true", AUTHZ_REDIS_HOST="localhost",

@@ -103,7 +103,9 @@ python -I scripts/deploy/r01-nacos-sync.py apply --base-ref "$PREVIOUS_PUBLISHED
 python -I scripts/deploy/r01-nacos-sync.py check
 ```
 
-只获准更新 Media 时，在上面的 `check` 和 `apply` 命令都加 `--only media-worker-service.yaml`，保留 `--base-ref`，写入仍须受限备份。工具会只读核对其余 11 项；最后不带 `--only` 的 `check` 用于全量回读。RAG 开发不依赖 Media：模板默认型号为 `doubao-seedream-5.0-pro-gen`，保持 `media.integration.mode=local`，本操作不会验证真实图片生成或消息消费。
+只获准更新 Media 时，在上面的 `check` 和 `apply` 命令都加 `--only media-worker-service.yaml`，保留 `--base-ref`，写入仍须受限备份。工具会只读核对其余 11 项；最后不带 `--only` 的 `check` 用于全量回读。
+
+r01 默认不启动媒体服务，`media.integration.mode=local` 只使用模拟图。真实生图默认使用硅基流动 `Kwai-Kolors/Kolors`（`https://api.siliconflow.cn/v1`）。获准复用本机硅基流动密钥时，在根 `.env` 的 `SILICONFLOW_API_KEY` 定义之后写 `SYSTEM_IMAGE_API_KEY=${SILICONFLOW_API_KEY}`，由 Compose 展开。不要沿用旧聊天网关的密钥。实际调用需以 `real` 模式启动更新后的媒体服务，配置同步本身不验证真实生图或消息消费。
 
 带可信基线的检查返回 2 表示有可应用的差异；返回 1 则按输出审查阻断/错误项。同步按 Data ID 独立写入，不是十二项事务，失败后先回读，不删除配置或强行覆盖新版本。不要填写 `public`，也不要用 `envsubst` 展开凭据。
 

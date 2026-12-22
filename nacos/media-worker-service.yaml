@@ -96,13 +96,11 @@ media:
     enabled: false
     signing-secret: ${MEDIA_AUTHORIZATION_SIGNING_SECRET:}
   integration:
-    mode: local # Docker development only; production sets real to use the KE gateway image generation below.
-    # KE gateway (Bella) Doubao Seedream text-to-image is the implemented real provider
-    # (per-angle generation ~8-14s each, absorbed by the RocketMQ async consumer;
-    # Seedream rejects the size parameter, resolution is model-decided, measured 2048x2048).
-    # Production real mode: switch mode to real; credentials via SYSTEM_IMAGE_API_KEY env.
-    image-gateway-base-url: ${SYSTEM_IMAGE_BASE_URL:https://open-chatgpt.ke.com/v1}
-    image-model: ${SYSTEM_IMAGE_MODEL:doubao-seedream-5.0-pro-gen}
+    # local 只生成模拟图。real 按视角调用硅基流动，凭据仅从 SYSTEM_IMAGE_API_KEY 注入。
+    mode: local
+    image-gateway-base-url: ${SYSTEM_IMAGE_BASE_URL:https://api.siliconflow.cn/v1}
+    image-model: ${SYSTEM_IMAGE_MODEL:Kwai-Kolors/Kolors}
+    image-size: 1024x1024
   rocketmq:
     generate-topic: ${MEDIA_GENERATE_TOPIC:media_generate_task}
     consumer-group: ${MEDIA_ROCKETMQ_CONSUMER_GROUP:media-worker-consumer-group}

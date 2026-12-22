@@ -1547,11 +1547,11 @@
 
 ## LR-174 媒体图片提供方由显式集成模式互斥选择
 
-**结论**：`media.integration.mode=local` 只注册模拟图片提供方，`real` 只注册 KE Seedream 提供方；消费任务时必须恰有一个 `MediaImageGenerationClient`。
+**结论**：`media.integration.mode=local` 只注册模拟图片提供方，`real` 只注册硅基流动 Kolors 提供方；消费任务时必须恰有一个 `MediaImageGenerationClient`。
 
 **根因**：两个实现服务同一接口，单靠实现内部拒绝错误模式仍会让 Spring 注入点看到两个候选 Bean；将模式判定放在 Bean 注册阶段，同时保留本地模式不调用真实模型 API 的边界。
 
-**代码位置**：`media-worker-service/client/MockStableDiffusionClient`、`KeSeedreamImageGenerationClient`；`nacos/media-worker-service.yaml`。
+**代码位置**：`media-worker-service/client/MockStableDiffusionClient`、`SiliconFlowImageGenerationClient`；`nacos/media-worker-service.yaml`。
 
 **关联**：KI-240。
 
@@ -4825,3 +4825,11 @@
 **根因**　同一 RPC 可能触发探针、向量化、重排和重试。单看总次数或最近一次响应易错配，只按题保存还会遗漏建索引及异常退出。返回 JSON 的追踪号会变，重排输出也会排序。只有分别核对数值、实际检索参数和原始有序结果，才能判断第一次变化发生在哪个可观测位置。SDK 内部重试及推理节点仍不可见。
 
 **位置与关联**　`RagDevCallLog`、`RagDevMilvus`、`RagDevModels`、`RagDevCapture`、[离线复核](../scripts/verification/r01-t05-audit.py)。关联 LR-544、LR-553 至 LR-555、KI-425。
+
+## LR-557 生图网关更换时同时切换协议与凭据
+
+**结论**　媒体服务只从 `SYSTEM_IMAGE_API_KEY` 取得生图凭据。获准共用硅基流动账号时在本机显式配置，代码和公共模板不回退到聊天或检索密钥。每个视角只取一张图，下载临时链接时不附带生成请求的认证头。
+
+**根因**　两个网关使用相同的路径，但硅基流动接收 `image_size`，从 `images[0].url` 返回临时地址。沿用旧网关的聊天密钥会将凭据发给另一家供应商。下载失联也不能推断本次生成未计费。
+
+**位置与关联**　`SiliconFlowImageGenerationClient`、`docker-compose.yml`、`nacos/media-worker-service.yaml`、[硅基流动生图接口](https://api-docs.siliconflow.cn/docs/api/images-generations-post)。关联 LR-174、LR-540、KI-426。

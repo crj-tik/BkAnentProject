@@ -734,9 +734,9 @@ services:
       SERVICE_ARTIFACT: media-worker-service-1.0.0-SNAPSHOT.jar
       MINIO_ENDPOINT: ${CONTAINER_MINIO_ENDPOINT:-http://minio:9000}
       MINIO_PUBLIC_BASE_URL: ${MINIO_PUBLIC_BASE_URL:-http://127.0.0.1:19000}
-      SYSTEM_IMAGE_API_KEY: ${SYSTEM_IMAGE_API_KEY:-${SYSTEM_MODEL_API_KEY:-}}
-      SYSTEM_IMAGE_BASE_URL: ${SYSTEM_IMAGE_BASE_URL:-https://open-chatgpt.ke.com/v1}
-      SYSTEM_IMAGE_MODEL: ${SYSTEM_IMAGE_MODEL:-doubao-seedream-5.0-pro-gen}
+      SYSTEM_IMAGE_API_KEY: ${SYSTEM_IMAGE_API_KEY:-}
+      SYSTEM_IMAGE_BASE_URL: ${SYSTEM_IMAGE_BASE_URL:-https://api.siliconflow.cn/v1}
+      SYSTEM_IMAGE_MODEL: ${SYSTEM_IMAGE_MODEL:-Kwai-Kolors/Kolors}
       ROCKETMQ_NAME_SERVER: ${CONTAINER_ROCKETMQ_NAME_SERVER:-rocketmq-namesrv:9876}
       # 只向实际访问对象的服务注入桶级身份，其他业务 JVM 不取得对象存储口令。
       MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-}
