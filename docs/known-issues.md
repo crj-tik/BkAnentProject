@@ -3378,3 +3378,8 @@ Auth、Gateway Docker readiness 均为健康；运行容器实际装载的 Auth/
 - **实测**：2026-12-21，ES 宿主只发布 `127.0.0.1:9200`；Windows 生产 HC4 按策略返回 `ENDPOINT_POLICY_DENIED`。容器 IP 在 Windows 上选中物理 WLAN 默认路由，未向该地址发送请求；WSL 虚拟网并非 r01 独占。`curl` 或普通 ES 客户端访问回环不证明 RAG 关键词/混合检索可用。
 - **对照与恢复条件**：同一 r01 RAG 镜像和网络命名空间中，生产 HC4 对 `listing.knowledge` 的 HEAD/mapping 返回 200；生产 `search` 对随机合成标识返回 0 条，无写入、无模型出站。要关闭此项，原专用私网路线需精确绑定和 `/32` 并在 Windows 使用 `scripts/verification/host-es.ps1 -WindowsLive` 验证；不得借共享 WSL 或放宽回环策略。关联 LR-34。
 - **2026-12-22 仅本机来源的 WLAN 方案**：用户允许使用当前无线网卡的精确 IPv4，但不授权其他设备访问。已增加防火墙门禁和带条件的双地址发布入口（见 LR-551）。本机非管理员检查返回 `MISSING_NONSELF_RULE`，真实发布入口在变更前拒绝，Docker 及 Windows 均仍只监听回环；33 个索引 UUID 未变。未实测 WLAN 入口的本机 HTTP/HC4 正例及其他设备拒绝，**保持 OPEN**。
+
+## KI-421 [OPEN·RAG Docker 开发工作台] 契约回放缺少只读迁移 SQL 输入
+
+- **复现**：2026-12-22，在默认 `rag-workbench` 内离线运行 `RagBusinessContractTest,RagLocalReplayTest,RagMemoryReplayTest,RagOfflineScoreTest,RrfFusionTest` 并打包。前三个测试类初始化报 `NoSuchFileException: ../sql/migrations/20261012_rag_control.sql`。`RagReplayFixture` 从仓库原迁移取表定义，在测试自己的 H2 中建表；工作台只挂载源码和 Nacos 模板，没有挂载这份文件。不是 ES 网络故障，也不需要启动真实 MySQL 才能跑这些测试。
+- **对照与修复条件**：同一开发网络、构建卷和源码，在一次性工作台容器中仅将 `sql/migrations/20261012_rag_control.sql` 按原路径只读挂到 `/workspace/sql/migrations/20261012_rag_control.sql`，相同命令 68/68 通过、打包成功，生产 ES 客户端在 `listing.knowledge` 完成 mapping 和合成零命中查询。未运行迁移、未写 ES、未调用模型。仅验证了临时补挂；默认编排补上这一个只读文件并通过相同回归后再关闭，不要复制 DDL 或挂载整个仓库。见[工作台编排](../docker/dev-infra/rag-workbench.yml)、[回放夹具](../rag-service/src/test/java/com/bkanent/rag/evaluation/RagReplayFixture.java)。
