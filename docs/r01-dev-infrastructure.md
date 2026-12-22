@@ -71,6 +71,33 @@ powershell.exe -NoProfile -File scripts/verification/host-es.ps1 -ContainerContr
 
 Agent 数据库只复核本项时，使用 `bash scripts/deploy/run-init-manifest.sh --mode r01-host-agent --container bk-rag-dev-r01-mysql-1`；预览加 `--dry-run`。不要使用全局 `upgrade` 重演历史。凭据来源受限，不提交真实值。
 
+### 使用电脑当前的 WLAN IP 访问 ES（仅本机来源）
+
+普通宿主客户端默认使用 `http://127.0.0.1:9200`，工作台用 `http://elasticsearch:9200`。只有确实要通过电脑自身 IPv4（而非回环）访问的开发程序才做以下操作。此模式**不需要新建网卡**，不需要变更系统 hosts、DNS 或路由。请勿直接把 `127.0.0.1` 改成 `0.0.0.0`，也不要直接 `up` 端口覆盖文件：当前 ES 无内置用户认证。
+
+以下命令都在仓库根目录运行。用 `Get-NetIPConfiguration` 核实当前 WLAN IPv4，再给 `$ip` 赋值；以下为 2026-12-22 本机实测值，DHCP 换址后不能继续沿用。先单独启动原回环 ES 并等待就绪，再配置防火墙和端口；若仅需要容器工作台，无需执行此段。
+
+```powershell
+$ip = '10.117.101.85'
+# 第一步：在管理员 PowerShell 执行。只安装/验证本地址和 TCP 9200 的入站限制。
+.\scripts\local\r01-es-localhost-firewall.ps1 -Action Install -Address $ip
+```
+
+确认防火墙检查返回 `ready: true` 后，在该用户平时使用 Docker Desktop 的 PowerShell 中执行：
+
+```powershell
+$ip = '10.117.101.85'
+python -I scripts/local/r01-es-localhost-publish.py up --address $ip
+python -I scripts/local/r01-es-localhost-publish.py check --address $ip
+curl.exe --noproxy '*' -I "http://${ip}:9200/"
+```
+
+`up` 只重建 r01 ES，核对归属、数据卷、集群与 33 个索引的 UUID，要求 **Docker 和 Windows 两侧恰好只有 `127.0.0.1:9200` 和所选 `IP:9200`**，不接受通配。`check` 不写配置。来自另一台获准测试设备的 `Test-NetConnection <开发机IP> -Port 9200` 应失败，本机对同一 IP 则应成功；没有做过这项对照就不要声称远端拒绝已实测。没有防火墙权限、规则不生效、地址变更或出现其他监听时停止，不将 `curl` 结果当作 RAG 验收。不要与其他管理员并发修改规则或 Docker 发布。Docker 私网内原有客户端不受 Windows WLAN 访问限制管理，应继续只让可信开发容器加入。
+
+**如果调用方是项目 RAG，而不是普通 HTTP 客户端**，发布成功后先执行 `powershell.exe -NoProfile -File scripts/verification/host-es.ps1 -WindowsGuarded`，再在完整宿主 RAG 调试 JVM 里运行 `python -I scripts/local/r01-host-rag.py --guarded-es --verify`。两者均从当前 r01 绑定派生目标、复核防火墙并限定该 IP 的 `/32`；不需要把 WLAN IP 填进共享 Nacos。独立探针成功不等于完整进程成功；未出现进程内 schema/search 成功回执就不标作已通。完整调试另需现有 Auth、Nacos 等依赖就绪（见上方宿主验证步骤）。
+
+**撤销顺序不能反过来。** 用同一个 `$ip`（换址时为上次发布的旧 IP）先执行 `python -I scripts/local/r01-es-localhost-publish.py down --address $ip`；确认原回环绑定恢复且没有残留的非回环映射之后，再在管理员 PowerShell 执行 `.\scripts\local\r01-es-localhost-firewall.ps1 -Action Remove -Address $ip`。不删除卷，不更改 Nacos。不要同时运行基础栈重建和上述命令。
+
 ## 日常启停（仓库根目录，Git Bash）
 
 ```bash

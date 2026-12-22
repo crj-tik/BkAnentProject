@@ -11,11 +11,15 @@
 .\host-es.ps1 -WindowsLive -ApprovedAddress $approvedIPv4 -InterfaceIndex $dedicatedIfIndex -Port $publishedPort -IsolationConfirmed
 用户须独立确认专用内部交换机、已连来宾的访问边界以及 r01 ES 已有的精确发布。脚本无法发现或批准新的入口。
 需要只读 Hyper-V 查询权限；物理外接交换机、共享 WSL、VPN、无法确认或未获批的接口一律拒绝。
+.EXAMPLE
+.\host-es.ps1 -WindowsGuarded
+仅使用中央 check 已证实的本机防火墙及 r01 Docker 精确发布；不接受用户 URL、不发布服务。
 #>
 [CmdletBinding(DefaultParameterSetName='WindowsLoopback')]
 param(
     [Parameter(Mandatory, ParameterSetName='ContainerControl')][switch]$ContainerControl,
     [Parameter(Mandatory, ParameterSetName='WindowsLive')][switch]$WindowsLive,
+    [Parameter(Mandatory, ParameterSetName='WindowsGuarded')][switch]$WindowsGuarded,
     [Parameter(Mandatory, ParameterSetName='WindowsLive')][string]$ApprovedAddress,
     [Parameter(Mandatory, ParameterSetName='WindowsLive')][ValidateRange(1,2147483647)][int]$InterfaceIndex,
     [Parameter(Mandatory, ParameterSetName='WindowsLive')][ValidateRange(1,65535)][int]$Port,
@@ -26,6 +30,12 @@ $ErrorActionPreference = 'Stop'
 $mode = $PSCmdlet.ParameterSetName
 if ($env:OS -ne 'Windows_NT') { throw 'Requires a Windows host.' }
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+if ($mode -eq 'WindowsGuarded') {
+    if (!$WindowsGuarded) { throw 'Guarded mode was not selected.' }
+    & python.exe -I (Join-Path $root 'scripts\local\r01-host-rag.py') --guarded-es-probe
+    if ($LASTEXITCODE -ne 0) { throw 'Guarded Windows ES probe refused or failed.' }
+    return
+}
 $jar = Join-Path $root 'rag-service\target\rag-service-1.0.0-SNAPSHOT.jar'
 $template = Join-Path $root 'nacos\rag-service.yaml'
 $source = Join-Path $PSScriptRoot 'host-es\HostEsProbe.java'

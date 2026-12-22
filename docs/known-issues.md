@@ -3376,4 +3376,5 @@ Auth、Gateway Docker readiness 均为健康；运行容器实际装载的 Auth/
 ## KI-420 [OPEN·Windows 原生开发] r01 Elasticsearch 没有经确认隔离的宿主私网入口
 
 - **实测**：2026-12-21，ES 宿主只发布 `127.0.0.1:9200`；Windows 生产 HC4 按策略返回 `ENDPOINT_POLICY_DENIED`。容器 IP 在 Windows 上选中物理 WLAN 默认路由，未向该地址发送请求；WSL 虚拟网并非 r01 独占。`curl` 或普通 ES 客户端访问回环不证明 RAG 关键词/混合检索可用。
-- **对照与恢复条件**：同一 r01 RAG 镜像和网络命名空间中，生产 HC4 对 `listing.knowledge` 的 HEAD/mapping 返回 200；生产 `search` 对随机合成标识返回 0 条，无写入、无模型出站。要关闭此项，需已批准的专用私网入口、精确绑定和 `/32`，并在 Windows 用 `scripts/verification/host-es.ps1 -WindowsLive` 验证；不得改用共享 WSL、物理 LAN 或放宽回环策略。关联 LR-34。
+- **对照与恢复条件**：同一 r01 RAG 镜像和网络命名空间中，生产 HC4 对 `listing.knowledge` 的 HEAD/mapping 返回 200；生产 `search` 对随机合成标识返回 0 条，无写入、无模型出站。要关闭此项，原专用私网路线需精确绑定和 `/32` 并在 Windows 使用 `scripts/verification/host-es.ps1 -WindowsLive` 验证；不得借共享 WSL 或放宽回环策略。关联 LR-34。
+- **2026-12-22 仅本机来源的 WLAN 方案**：用户允许使用当前无线网卡的精确 IPv4，但不授权其他设备访问。已增加防火墙门禁和带条件的双地址发布入口（见 LR-551）。本机非管理员检查返回 `MISSING_NONSELF_RULE`，真实发布入口在变更前拒绝，Docker 及 Windows 均仍只监听回环；33 个索引 UUID 未变。未实测 WLAN 入口的本机 HTTP/HC4 正例及其他设备拒绝，**保持 OPEN**。

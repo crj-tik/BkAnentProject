@@ -4777,3 +4777,11 @@
 **根因**　共享密码一旦交给多个业务进程就无法靠默认数据库限制访问。MySQL 逻辑删除需要 UPDATE 而非物理 DELETE；Redis `SELECT 1` 仅选择逻辑 DB，不构成安全隔离。应按真实客户端正向操作和越域拒绝同时验收。
 
 **位置与关联**　`docker/mysql/init-manifest.tsv` 中的 `r01-host-agent` 步骤、`docker/dev-infra/service-env.r01.yml`、`scripts/verification/host-redis/`。关联 LR-545、LR-547、KI-48。
+
+## LR-551 使用本机 WLAN 地址访问 ES 时，监听地址、入站来源和 RAG 出站目标是三道不同的检查
+
+**结论**　开发工作台仍使用 `elasticsearch:9200`。Windows 若需以自己的 WLAN IPv4 访问同一实例，仅在有效防火墙规则明确阻断非本机入站后增加该精确 IP 的端口发布，保留原回环绑定。宿主 RAG 另行验证集群身份、实际监听与进程级 `/32` 目标策略；不改共享 Nacos。未验证置为未开通，不把工具可用当作已发布。
+
+**根因**　Compose 的 `host_ip` 选择本地监听地址，不限制来源。ES 在 r01 无内置认证，物理 WLAN 并非专用交换机；默认入站拒绝可能有例外。另一方面，应用出站白名单只管自身，不能保护 LAN 上其他客户端。规则只约束源地址，并不区分合法本机开发程序和同机其他进程。
+
+**位置与关联**　`docker/dev-infra/r01-es-localhost.yml`、`scripts/local/r01-es-localhost-firewall.ps1`、`scripts/local/r01-es-localhost-publish.py`。关联 LR-34、KI-420。

@@ -1,0 +1,8 @@
+# 仅由脚本在核对 Windows 本机地址和防火墙之后使用。不要直接 up 此覆盖。
+services:
+  elasticsearch:
+    labels:
+      local.bk.r01-es-self-only: v1
+    ports: !override
+      - "127.0.0.1:9200:9200/tcp"
+      - "${R01_ES_LOCAL_ADDRESS:?Use r01-es-localhost-publish.py}:9200:9200/tcp"
