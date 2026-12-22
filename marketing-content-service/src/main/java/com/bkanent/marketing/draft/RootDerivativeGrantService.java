@@ -99,6 +99,15 @@ public class RootDerivativeGrantService {
                     WHERE d.decision_id=? AND d.outcome='REJECT' AND a.requester_id=? AND a.source_uuid=?
                     """, APPLICATION, former, requester, source.toString()).stream().findFirst().orElse(null);
             if (formerApplication == null || formerApplication.requestedUse().equals(purpose)) throw conflict();
+            if (parent != null) {
+                // 重提须绑定原拒绝的同一件衍生成品；客户端传入的引用不能替换原绑定。
+                var formerParent = boundParent(formerApplication);
+                if (formerParent == null || !formerParent.publication().equals(parent.publication())
+                        || formerApplication.sourceRevision() != root.version()
+                        || !formerApplication.sourceHash().equals(root.hash())) throw conflict();
+                if (exact && !verifyKnownOrigin(formerApplication.applicationId(), requester,
+                        auth.companyId(), auth.orgStoreId())) throw denied();
+            }
         } else if (Boolean.TRUE.equals(jdbc.query("""
                 SELECT 1 FROM marketing_derivative_application a
                 JOIN marketing_derivative_decision d ON d.application_id=a.application_id
@@ -140,12 +149,13 @@ public class RootDerivativeGrantService {
         return company != null && company > 0 && store != null && store > 0;
     }
 
-    private void verifyKnownOrigin(String id, long requester, Long company, Long store) {
+    private boolean verifyKnownOrigin(String id, long requester, Long company, Long store) {
         var scopes = jdbc.query("""
                 SELECT requester_id,company_id,org_store_id FROM marketing_derivative_application_origin WHERE application_id=?
                 """, (rs, row) -> validScope(company, store) && rs.getLong(1) == requester
                 && rs.getLong(2) == company && rs.getLong(3) == store, id);
         if (!scopes.isEmpty() && !scopes.get(0)) throw denied();
+        return !scopes.isEmpty();
     }
 
     @Transactional(readOnly = true, isolation = Isolation.READ_COMMITTED)
@@ -193,6 +203,8 @@ public class RootDerivativeGrantService {
         if (application.requesterUserId() == manager) throw denied();
         var previous = decided(application);
         if (previous != null) {
+            // 历史决定只由实际决定人同内容重放；现管理人不能冒认前任的决定。
+            if (!Long.toString(manager).equals(previous.decision().decidedByUserId())) throw denied();
             if (!previous.decision().answer().decision().equals(action)
                     || !Objects.equals(previous.decision().answer().reason(), reason)) throw conflict();
             return previous;
@@ -254,10 +266,11 @@ public class RootDerivativeGrantService {
     public View get(UUID id) {
         long reader = actor();
         var application = application(id.toString());
+        boolean knownApplicant = false;
         if (reader == application.requesterUserId()) {
             // 新发现的原范围也约束本人详情；旧来源不可证的逐条历史规则不变。
             var scope = AuthzRequestScope.requireCurrent().context();
-            verifyKnownOrigin(application.applicationId(), reader, scope.companyId(), scope.orgStoreId());
+            knownApplicant = verifyKnownOrigin(application.applicationId(), reader, scope.companyId(), scope.orgStoreId());
         }
         var parent = boundParent(application);
         Root source;
@@ -275,7 +288,16 @@ public class RootDerivativeGrantService {
         var withdrawn = grant == null ? null : revocation(grant.grantId());
         boolean effective = source != null && grant != null && withdrawn == null
                 && issuer(application,source.manager(),parent,grant.decisionId(),Long.parseLong(grant.approvedByUserId())) && (parent == null || parentActive(parent));
-        return new View(application, outcome, withdrawn, effective);
+        // 审核看办理状态；拒绝理由只在申请人本人详情展示，提交人原决定回执不改。
+        if (reader!=application.requesterUserId() && outcome!=null && outcome.decision().answer().reason()!=null) {
+            var d=outcome.decision();
+            outcome=new Outcome(new Decision(d.applicationId(),d.decisionId(),d.decidedByUserId(),
+                    d.decidedAt(),new Answer(d.answer().decision(),null)),grant);
+        }
+        // 仅本人已拒绝原件返回真实父引用；不提供作品发现、读取或创作许可。
+        UUID sourcePublicationRef = knownApplicant && source != null && parent != null && outcome != null
+                && "REJECT".equals(outcome.decision().answer().decision()) ? parent.publication() : null;
+        return new View(application, outcome, withdrawn, effective, sourcePublicationRef);
     }
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
@@ -695,5 +717,6 @@ public class RootDerivativeGrantService {
     public record GrantRef(String grantId, long grantVersion) { }
     public record Revocation(String revocationRef, GrantRef grant, String revokedByUserId, Instant effectiveAt) { }
     @JsonInclude(JsonInclude.Include.NON_NULL)
-    public record View(Application application, Outcome outcome, Revocation revocation, boolean effective) { }
+    public record View(Application application, Outcome outcome, Revocation revocation, boolean effective,
+                       UUID sourcePublicationRef) { }
 }

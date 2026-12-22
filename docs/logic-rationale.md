@@ -4753,3 +4753,11 @@
 **边界**　接手人的新决定仍核完整上游，不能代替申请人创作或取得其私稿；站外加工图片的重新上传只记录上传者的私有外来素材，不猜测原作、依赖或权利。
 
 **位置与关联**　`RootDerivativeGrantService`、`MarketingHrDirectSourceManagement`、`RootDerivativeDraftService` 和[3.8 隔离验收](acceptance/marketing-derivative-creation-grants.md)；补充 4.7、6.2 与 LR-546 的证据。本轮只新增验收，不新增迁移或业务入口。
+
+## LR-548 Studio 领域待办以当前授权重读，原决定不能办理新申请
+
+**结论**　Supervisor 本人工作流重连只重读原持久游标；衍生待办沿原受保护读取协商默认关闭的短 SSE，有变化仅提醒刷新，办理仍由权威 JSON 和已有决定入口核权。正式交接后接手人按本人权限处理确切源，旧管理人没有迟到决定权，不转交旧会话。
+
+**边界**　仅本人在同一原公司、原店查看已拒绝衍生申请时返回已验证的原父出版引用；新用途须新申请并引用原拒绝，同源、同父、确切版和摘要重新核验。旧回执不写新待办，拒绝理由不进管理人详情或 SSE。短提示不是长连接即时撤权通知，也不是发现、读取或使用任意衍生成品的权限。
+
+**位置与关联**　`RootDerivativeGrantService`、`DerivativeStudioRefresh`、`AgentPrincipalExceptionHandler` 和 [1.3 隔离验收](acceptance/marketing-studio-domain-approvals.md)；复用 LR-547、4.7 的正式交接和既有 KI-283 本人审批恢复，本轮不引入新角色或领域路由。

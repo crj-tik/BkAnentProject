@@ -14,6 +14,13 @@ combined=(w/'hr-full-combined').is_file()
 station=(w/'hr-full-station-rights').is_file()
 derivative_manager=(w/'hr-direct-derivative-manager').is_file()
 assert not derivative_manager or station
+studio_domain=(w/'hr-studio-domain').is_file()
+assert not studio_domain or derivative_manager
+if studio_domain:
+    import runpy
+    from pathlib import Path
+    studio_probe=runpy.run_path(str(Path(__file__).with_name('packaged-studio-domain-approval-probe.py')),init_globals={
+        'port':port,'call':call,'w':w})
 shared=(w/'hr-shared-root').is_file()
 multi=(w/'hr-multimember').is_file()
 multi_listings=(w/'hr-multi-listings').is_file()
@@ -250,7 +257,10 @@ def seed_station_rights(old,receiver,data):
           'expectedSourceVersion':1,'expectedSourceHash':derived['contentHash']}
     before=call('PUT',requests+'/requests/hr-station-old-child/exact',grantee,body)['applicationId']
     old_grant=call('PUT',requests+'/'+before+'/decision',old,{'decision':'APPROVE'})['grant']
-    after=call('PUT',requests+'/requests/hr-station-new-child/exact',grantee,body)['applicationId']
+    alternate={**body,'requestedUse':'隔离申请超出原店培训'} if studio_domain else body
+    after=call('PUT',requests+'/requests/hr-station-new-child/exact',grantee,alternate)['applicationId']
+    if studio_domain:
+        data['studio_domain_original']=studio_probe['before'](requests,derived_id,after,old,grantee)
     assert old_grant['upstreamGrants'][0]['grantId']==grant
     data.update({'upstream_right':grant,'upstream_application':app['applicationId'],'direct_source':derived_id,
                  'direct_pending':after,'direct_old_app':before,'direct_old_grant':old_grant['grantId'],
@@ -261,10 +271,10 @@ def direct_manager_checks(data,old,receiver,outsider,phase):
     requests='/marketing/draft-images/derivative-applications'
     drafts='/marketing/draft-images/derivative-drafts'
     upstream=login('pilot-hr-upstream'); grantee=login('pilot-hr-grantee')
-    approval=requests+'/'+data['direct_pending']+'/decision'
+    new_app=requests+'/'+data.get('studio_domain_new_application',data['direct_pending'])
+    approval=new_app+'/decision'
     revocation=requests+'/grants/'+data['direct_old_grant']+'/revocation'
     old_app=requests+'/'+data['direct_old_app']
-    new_app=requests+'/'+data['direct_pending']
     approve={'decision':'APPROVE'}
     top=call('GET',requests+'/'+data['upstream_application'],old)
     assert top['effective'] is True and top.get('revocation') is None
@@ -285,6 +295,10 @@ def direct_manager_checks(data,old,receiver,outsider,phase):
         former=call('GET',old_app,grantee)
         assert former['effective'] is True and former['outcome']['grant']['approvedByUserId']=='103'
         prior=create('old-before-revocation',data['direct_old_grant'],0x66)
+        if studio_domain:
+            studio_probe['reject_and_resubmit'](requests,data,old,receiver,grantee,outsider)
+            new_app=requests+'/'+data['studio_domain_new_application']
+            approval=new_app+'/decision'
         for expires in (None,'2090-01-02T00:00:00Z'):
             call('PUT',approval,receiver,{**approve,'expiresAt':expires},expect=400)
         assert call('GET',new_app,grantee).get('outcome') is None
@@ -302,6 +316,9 @@ def direct_manager_checks(data,old,receiver,outsider,phase):
         assert call('GET',old_app,grantee)['outcome']==former['outcome']
         data['direct_proof']={'approved':saved,'revoked':stopped,'drafts':[prior,first,second]}
         (w/'hr-full-data').write_text(json.dumps(data))
+        if studio_domain:
+            studio_probe['after'](requests,data,old,receiver,grantee)
+            (w/'hr-full-data').write_text(json.dumps(data))
         print('CREATION_GRANT_NATIVE_REAL_SUCCESSOR_APPROVES_AND_REVOKES_ONLY_OLD_DIRECT_GRANT_OK',flush=True)
     else:
         assert phase=='cold'
@@ -321,6 +338,7 @@ def direct_manager_checks(data,old,receiver,outsider,phase):
     create('old-denied-'+phase,data['direct_old_grant'],0x69,expect=403)
     create('cannot-borrow-'+phase,proof['approved']['grant']['grantId'],0x6a,who=receiver,expect=403)
     if phase=='cold':
+        if studio_domain:studio_probe['after'](requests,data,old,receiver,grantee,cold=True)
         print('CREATION_GRANT_NATIVE_COLD_SAME_DIRECT_RECEIPTS_AND_PRIVATE_PNG_OK',flush=True)
 
 def station_checks(data,old,receiver,outsider,effective,actual=False):
@@ -940,4 +958,6 @@ else:
             print('HR_FORMAL_ORIGINAL_PENDING_NOT_REUSED_APPROVED_EXACT_HISTORY_'+phase.upper()+'_OK',flush=True)
         else:
             call('POST',command_route,old,{'sessionId':'hr-linked-separate-session','requestId':request,'type':'RECOVER'},expect=409)
+        if studio_domain and phase in ('resume','cold'):
+            studio_probe['agent_review'](data['vhome'],receiver,outsider,phase)
         print('HR_LINKED_SAME_CASE_STATION_CURRENT_RECIPIENT_'+phase.upper()+'_OK',flush=True)

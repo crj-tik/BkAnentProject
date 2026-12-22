@@ -100,6 +100,7 @@ class DraftImageLibraryTest {
     private ImageRef first;
     private byte[] generatedPng;
     private RootDerivativeGrantService grantService;
+    private RootDerivativeGrantController derivativeApplications;
     private RootDerivativeDraftService derivativeFixture;
     private DraftImageCandidateLedger candidateFixture;
     private KeyPair workerFixture;
@@ -154,8 +155,9 @@ class DraftImageLibraryTest {
         derivativeFixture=derivativeDrafts;
         var publications = new ProxyFactory(new RootDerivativePublicationService(jdbc, grantService, derivativeDrafts));
         publications.addAdvice(new TransactionInterceptor(new DataSourceTransactionManager(source), new AnnotationTransactionAttributeSource()));
+        derivativeApplications=new RootDerivativeGrantController(grantService);
         mvc = MockMvcBuilders.standaloneSetup(new DraftImageLibraryController(library),
-                new RootDerivativeGrantController(grantService),
+                derivativeApplications,
                 new RootDerivativeDraftController(derivativeDrafts),
                 new RootDerivativePublicationController((RootDerivativePublicationService) publications.getProxy()),
                 new DraftImageController(candidateLedger, (DraftImageSelectionService) selectionProxy.getProxy(),
@@ -813,6 +815,58 @@ class DraftImageLibraryTest {
     }
 
     @Test
+    void derivativeStudioUsesSignedReadWithoutSendingPrivateReviewData() throws Exception {
+        String applications="/marketing/draft-images/derivative-applications";
+        String pending=applications+"/sources/"+first.imageUuid()+"/pending";
+        String libraryPath=BASE+"/"+first.imageUuid();
+        publish(libraryPath,first,OWNER).andExpect(status().isOk());
+        scope(libraryPath,"STORE",OWNER,STORE).andExpect(status().isOk());
+        call("GET",pending,OWNER,STORE,List.of(WRITE),MediaType.APPLICATION_JSON,EMPTY,MediaType.TEXT_EVENT_STREAM,null)
+                .andExpect(status().isNotFound());
+        org.springframework.test.util.ReflectionTestUtils.setField(derivativeApplications,"studioWatch",true);
+        String empty=studioDerivativeCursor(pending,OWNER,null);
+        var input=json.createObjectNode().put("sourceImageUuid",first.imageUuid().toString()).put("requestedUse","原培训用途")
+                .put("expectedSourceVersion",first.version()).put("expectedSourceHash",first.contentHash());
+        String app=responseText(derivativePut(applications+"/requests/studio-original/exact",MEMBER,STORE,input),"/data/applicationId");
+        String own=studioDerivativeCursor(applications+"/"+app,MEMBER,null);
+        String reviewed=studioDerivativeCursor(pending,OWNER,empty);
+        assertThat(reviewed).isNotEqualTo(empty).isNotEqualTo(own);
+        call("GET",pending,OWNER,STORE,List.of(WRITE),MediaType.APPLICATION_JSON,EMPTY,MediaType.TEXT_EVENT_STREAM,reviewed)
+                .andExpect(status().isNoContent()).andExpect(content().string(""));
+        call("GET",pending,MEMBER,STORE,List.of(WRITE),MediaType.APPLICATION_JSON,EMPTY,MediaType.TEXT_EVENT_STREAM,reviewed)
+                .andExpect(status().isForbidden());
+        call("GET",applications+"/"+app,9L,STORE,List.of(WRITE),MediaType.APPLICATION_JSON,EMPTY,MediaType.TEXT_EVENT_STREAM,own)
+                .andExpect(status().isForbidden());
+        call("GET",applications+"/"+app,MEMBER,STORE,List.of(),MediaType.APPLICATION_JSON,EMPTY,MediaType.TEXT_EVENT_STREAM,own)
+                .andExpect(status().isForbidden());
+        var rejection=json.createObjectNode().put("decision","REJECT").put("reason","仅申请人见原理由");
+        String decided=responseText(derivativePut(applications+"/"+app+"/decision",OWNER,STORE,rejection),"/data/decision/decisionId");
+        assertThat(studioDerivativeCursor(applications+"/"+app,MEMBER,own)).isNotEqualTo(own);
+        get(applications+"/"+app,OWNER,STORE).andExpect(jsonPath("$.data.outcome.decision.answer.reason").doesNotExist());
+        get(applications+"/"+app,MEMBER,STORE).andExpect(jsonPath("$.data.outcome.decision.answer.reason").value("仅申请人见原理由"))
+                .andExpect(jsonPath("$.data.sourcePublicationRef").doesNotExist());
+        String newer=responseText(derivativePut(applications+"/requests/studio-linked/exact",MEMBER,STORE,
+                input.deepCopy().put("requestedUse","修改后的培训用途").put("previousDecisionId",decided)),"/data/applicationId");
+        assertThat(newer).isNotEqualTo(app);
+        derivativePut(applications+"/"+app+"/decision",OWNER,STORE,rejection).andExpect(status().isOk());
+        get(pending,OWNER,STORE).andExpect(jsonPath("$.data.length()").value(1))
+                .andExpect(jsonPath("$.data[0].applicationId").value(newer))
+                .andExpect(jsonPath("$.data[0].previousDecisionId").value(decided));
+        assertThat(count("marketing_derivative_decision")).isOne();
+        assertThat(count("marketing_root_derivative_draft")).isZero();
+    }
+
+    private String studioDerivativeCursor(String path,long actor,String after) throws Exception {
+        String body=call("GET",path,actor,STORE,List.of(WRITE),MediaType.APPLICATION_JSON,EMPTY,MediaType.TEXT_EVENT_STREAM,after)
+                .andExpect(status().isOk()).andExpect(content().contentTypeCompatibleWith(MediaType.TEXT_EVENT_STREAM))
+                .andExpect(header().string("Cache-Control","no-store")).andReturn().getResponse().getContentAsString();
+        var shape=java.util.regex.Pattern.compile(
+                "event: supervisor\\.derivative\\.refresh_required\\nid: ([a-f0-9]{64})\\ndata: \\{\"version\":1}\\n\\n").matcher(body);
+        assertThat(shape.matches()).isTrue();
+        return shape.group(1);
+    }
+
+    @Test
     void mineUsesOriginalSignedScopeBeforePagingAndNeverEnumeratesLegacyRows() throws Exception {
         String base = "/marketing/draft-images/derivative-applications";
         String path = BASE + "/" + first.imageUuid();
@@ -1332,16 +1386,43 @@ class DraftImageLibraryTest {
         derivativePut(base + "/requests/forged", next, STORE, childInput.deepCopy().put("parentGrantId", g2))
                 .andExpect(status().isBadRequest());
 
-        String overlyBroad = responseText(derivativePut(base + "/requests/broad", next, STORE,
+        childInput.put("expectedSourceVersion", bImage.version()).put("expectedSourceHash", bImage.contentHash());
+        String overlyBroad = responseText(derivativePut(base + "/requests/broad/exact", next, STORE,
                 childInput.deepCopy().put("requestedUse", "对外营销")), "/data/applicationId");
+        get(base + "/" + overlyBroad, next, STORE).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.sourcePublicationRef").doesNotExist());
         derivativePut(base + "/" + overlyBroad + "/decision", OWNER, STORE, approve).andExpect(status().isForbidden());
         derivativePut(base + "/" + overlyBroad + "/decision", MEMBER, STORE, approve).andExpect(status().isForbidden());
         String rejected = responseText(derivativePut(base + "/" + overlyBroad + "/decision", MEMBER, STORE,
                 json.createObjectNode().put("decision", "REJECT").put("reason", "上游只覆盖本店培训")), "/data/decision/decisionId");
-        childInput.put("previousDecisionId", rejected);
-        String childApplication = responseText(derivativePut(base + "/requests/child", next, STORE, childInput), "/data/applicationId");
-        assertThat(responseText(derivativePut(base + "/requests/child", next, STORE, childInput), "/data/applicationId"))
+        get(base + "/" + overlyBroad, next, OTHER_STORE).andExpect(status().isForbidden());
+        get(base + "/" + overlyBroad, OWNER, STORE).andExpect(status().isForbidden());
+        get(base + "/" + overlyBroad, MEMBER, STORE).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.sourcePublicationRef").doesNotExist())
+                .andExpect(jsonPath("$.data.outcome.decision.answer.reason").doesNotExist());
+        var original = json.readTree(get(base + "/" + overlyBroad, next, STORE).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.outcome.decision.answer.reason").value("上游只覆盖本店培训"))
+                .andReturn().getResponse().getContentAsString()).path("data");
+        assertThat(original.path("sourcePublicationRef").asText()).isEqualTo(bPublished);
+        var originalApplication = original.path("application");
+        var exactRetry = json.createObjectNode().put("sourceImageUuid", originalApplication.path("sourceImageUuid").asText())
+                .put("sourcePublicationRef", original.path("sourcePublicationRef").asText()).put("requestedUse", use)
+                .put("expectedSourceVersion", originalApplication.path("sourceRevision").asLong())
+                .put("expectedSourceHash", originalApplication.path("sourceHash").asText())
+                .put("previousDecisionId", original.path("outcome").path("decision").path("decisionId").asText());
+        assertThat(exactRetry.path("previousDecisionId").asText()).isEqualTo(rejected);
+        derivativePut(base + "/requests/child-bad-version/exact", next, STORE,
+                exactRetry.deepCopy().put("expectedSourceVersion", 2)).andExpect(status().isConflict());
+        derivativePut(base + "/requests/child-bad-parent/exact", next, STORE,
+                exactRetry.deepCopy().put("sourcePublicationRef", siblingPublished)).andExpect(status().isForbidden());
+        derivativePut(base + "/requests/child-bad-scope/exact", next, OTHER_STORE, exactRetry)
+                .andExpect(status().isForbidden());
+        String childApplication = responseText(derivativePut(base + "/requests/child/exact", next, STORE, exactRetry)
+                .andExpect(jsonPath("$.data.sourcePublicationRef").doesNotExist()), "/data/applicationId");
+        assertThat(responseText(derivativePut(base + "/requests/child/exact", next, STORE, exactRetry), "/data/applicationId"))
                 .isEqualTo(childApplication);
+        get(base + "/" + childApplication, next, STORE).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.sourcePublicationRef").doesNotExist());
         derivativePut(base + "/" + childApplication + "/decision", OWNER, STORE, approve).andExpect(status().isForbidden());
         var childDecision = derivativePut(base + "/" + childApplication + "/decision", MEMBER, STORE, approve)
                 .andExpect(status().isOk()).andExpect(jsonPath("$.data.grant.upstreamGrants[0].grantId").value(g1))
@@ -2803,8 +2884,15 @@ class DraftImageLibraryTest {
 
     private ResultActions call(String method, String uri, long actor, Map<String, Long> identities, List<String> permissions,
                                MediaType type, byte[] body) throws Exception {
+        return call(method,uri,actor,identities,permissions,type,body,null,null);
+    }
+
+    private ResultActions call(String method,String uri,long actor,Map<String,Long> identities,List<String> permissions,
+                               MediaType type,byte[] body,MediaType accept,String cursor) throws Exception {
         var target = URI.create(uri);
         var builder = request(HttpMethod.valueOf(method), target).contentType(type).content(body);
+        if (accept!=null) builder.accept(accept);
+        if (cursor!=null) builder.header("Last-Event-ID",cursor);
         if (body.length > AuthzContract.MAX_BODY_BYTES) return mvc.perform(builder);
         long now = Instant.now().getEpochSecond();
         var actorId = Long.toString(actor);

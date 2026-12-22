@@ -65,7 +65,7 @@ if phase.startswith('workgrant-legacy-'):
 if (w/'hr-full-linked').is_file():
     import runpy
     runpy.run_path(str(Path(__file__).with_name('packaged-formal-hr-linked-save.py')),init_globals={
-       'w':w,'phase':phase,'login':login,'call':call,'raw':raw,'png':png})
+       'w':w,'phase':phase,'port':port,'login':login,'call':call,'raw':raw,'png':png})
     sys.exit(0)
 if phase=='seed':
     admin=login('pilot-admin')

@@ -110,6 +110,9 @@ hr_dual_pending_probe="${BK_HANDOFF_HR_ORIGINAL_DUAL_PENDING_NATIVE:-0}"
 [[ "$hr_dual_pending_probe" == 0 || ( "$hr_dual_pending_probe" == 1 && "$hr_station_rights_probe" == 1 && "$mode" == --source-only ) ]] || exit 64
 hr_station_precommit_probe="${BK_HANDOFF_HR_STATION_PRECOMMIT_NEGATIVE_NATIVE:-0}"
 hr_derivative_manager_probe="${BK_HANDOFF_HR_DERIVATIVE_MANAGER_NATIVE:-0}"
+hr_studio_domain_probe="${BK_HANDOFF_HR_STUDIO_DOMAIN_NATIVE:-0}"
+[[ "$hr_studio_domain_probe" == 0 || ( "$hr_studio_domain_probe" == 1 && "$hr_derivative_manager_probe" == 1 &&
+    "$application_v2_probe" == 0 && "$mode" == --source-only ) ]] || exit 64
 [[ "$hr_derivative_manager_probe" == 0 || ( "$hr_derivative_manager_probe" == 1 && "$hr_station_rights_probe" == 1 &&
     "$hr_station_precommit_probe" == 0 && "$hr_dual_pending_probe" == 0 && "$mode" == --source-only ) ]] || exit 64
 if [[ "$hr_station_precommit_probe" != 0 && "$hr_station_precommit_probe" != 1 ]] ||

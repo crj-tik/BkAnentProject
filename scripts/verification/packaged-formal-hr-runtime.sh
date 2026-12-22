@@ -54,6 +54,9 @@ hr_full_scope_args(){
         hr_listing_props+=("--$q.listing-linked-pending-signing-enabled=true")
         hr_marketing_props+=("--$q.marketing-direct-source-enabled=true" "--$q.marketing-linked-direct-case-enabled=true")
     fi
+    if [[ "${hr_studio_domain_probe:-0}" == 1 ]]; then
+        hr_marketing_props+=(--marketing.derivative.studio-watch.enabled=true)
+    fi
     if [[ "${hr_shared_root_probe:-0}" == 1 ]]; then
         hr_marketing_props+=("--$q.marketing-direct-source-enabled=true" "--$q.marketing-linked-direct-case-enabled=true"
             "--marketing.publication.work-grant.enabled=true" "--marketing.image-evidence.key-id=hr-shared-root-media"
@@ -247,6 +250,12 @@ SQL
         if [[ "${hr_derivative_manager_probe:-0}" == 1 ]]; then
             printf 'DISPOSABLE_HR_DIRECT_DERIVATIVE_MANAGER\n' > "$w/hr-direct-derivative-manager"
         fi
+        if [[ "${hr_studio_domain_probe:-0}" == 1 ]]; then
+            printf 'DISPOSABLE_STUDIO_DOMAIN_APPROVAL\n' > "$w/hr-studio-domain"
+            # 复用站内续作的既有本人审核权限；只改本次合成 Auth 夹具，不新增一项正式权限。
+            sale_mysql_root bk_auth -e "INSERT INTO auth_role_permission(role_id,permission_code) SELECT 13,permission_code FROM auth_permission WHERE permission_code='marketing.draft.review.own' AND active=1 ON DUPLICATE KEY UPDATE permission_code=VALUES(permission_code)"
+            [[ "$(sale_mysql_root bk_auth -e "SELECT COUNT(*) FROM auth_user_role ur JOIN auth_role_permission rp ON rp.role_id=ur.role_id WHERE ur.user_id=105 AND rp.permission_code='marketing.draft.review.own'")" == 1 ]]
+        fi
         if [[ "${hr_dual_pending_probe:-0}" == 1 ]]; then
             printf 'DISPOSABLE_ORIGINAL_DUAL_PENDING_V1\n' > "$w/hr-original-dual-pending"
         fi
@@ -390,10 +399,17 @@ verify_packaged_formal_hr(){
 }
 hr_linked_immutable_source(){
     sale_mysql_root -e "SELECT id,owner_user_id,broker_id,version,status FROM bk_listing.listing_info ORDER BY id"
+    local original_marketing="" original_agent=""
+    # 本轮接手人自有 Studio 验收另验其精确原命令/事件，不混入原交接工作快照。
+    if [[ "${hr_studio_domain_probe:-0}" == 1 ]]; then
+        original_marketing="WHERE NOT (o.run_id='formal-studio-domain-run' AND o.author_user_id=105)"
+        original_agent="WHERE NOT (run_id='formal-studio-domain-run' AND actor_id='105')"
+    fi
     sale_mysql_root -e "SELECT d.content_id,d.owner_user_id,d.current_revision,v.content_hash,o.initial_request_digest,o.continuation_digest
         FROM bk_marketing.marketing_workflow_draft d JOIN bk_marketing.marketing_workflow_draft_revision v ON v.content_id=d.content_id
-        JOIN bk_marketing.marketing_hr_workflow_save_origin o ON o.content_id=d.content_id AND o.revision_no=v.revision_no ORDER BY d.content_id,v.revision_no"
-    sale_mysql_root -e "SELECT run_id,actor_id,active_request_id,HEX(SHA2(state_json,256)) FROM bk_agent.agent_supervised_draft_workflow ORDER BY run_id"
+        JOIN bk_marketing.marketing_hr_workflow_save_origin o ON o.content_id=d.content_id AND o.revision_no=v.revision_no
+        $original_marketing ORDER BY d.content_id,v.revision_no"
+    sale_mysql_root -e "SELECT run_id,actor_id,active_request_id,HEX(SHA2(state_json,256)) FROM bk_agent.agent_supervised_draft_workflow $original_agent ORDER BY run_id"
     if [[ "${hr_store_original_review_probe:-0}" == 1 ]]; then
         sale_mysql_root -e "SELECT review_task_id,step_kind,content_id,revision_no,content_hash,original_actor,company_id,original_store,original_broker,
             request_digest,receipt_digest,authority_digest,approval_id,decision_approval_id,original_deadline,recorded_at
@@ -822,6 +838,32 @@ PY
         sale_mysql_root bk_marketing -e "$derivative_sql" > "$w/derivative-manager.before"
         hr_site_tail_count derivative-manager-physical 3 "$(wc -l < "$w/derivative-manager.before" | tr -d '[:space:]')"
     fi
+    local studio_audit_sql="SELECT event_type,event_id,id,IFNULL(content,''),metadata_json FROM agent_event_audit
+        WHERE session_id='formal-studio-domain-session' AND task_id='formal-studio-domain-run'
+          AND deleted=0 AND event_type IN('supervisor.draft.saved','supervisor.draft.waiting_human','supervisor.draft.failed','supervisor.draft.approved')
+        ORDER BY id"
+    local studio_command_sql="SELECT r.run_id,r.actor_id,r.session_id,c.request_id,c.required_operation,
+           SHA2(c.result_json,256),JSON_UNQUOTE(JSON_EXTRACT(c.result_json,'$.status'))
+        FROM agent_supervised_draft_workflow r JOIN agent_supervised_draft_command c ON c.run_id=r.run_id
+        WHERE r.run_id='formal-studio-domain-run' AND r.actor_id='105' AND r.session_id='formal-studio-domain-session'
+          AND r.active_request_id IS NULL AND c.request_id IN('domain-studio-save','domain-studio-submit','domain-studio-return')
+          AND c.result_json IS NOT NULL ORDER BY c.request_id"
+    if [[ "${hr_studio_domain_probe:-0}" == 1 ]]; then
+        sale_mysql_root bk_agent -e "$studio_command_sql" > "$w/studio-approval-commands.before"
+        hr_site_tail_count studio-approval-commands 'FAILED,SAVED,WAITING_HUMAN'             "$(cut -f7 "$w/studio-approval-commands.before" | paste -sd,)"
+        sale_mysql_root bk_agent -e "$studio_audit_sql" > "$w/studio-approval-events.before"
+        hr_site_tail_count studio-approval-events 3 "$(wc -l < "$w/studio-approval-events.before" | tr -d '[:space:]')"
+        hr_site_tail_count studio-approval-event-types 'supervisor.draft.saved,supervisor.draft.waiting_human,supervisor.draft.failed'             "$(cut -f1 "$w/studio-approval-events.before" | paste -sd,)"
+        hr_site_tail_count studio-rejection-history 1 "$(sale_mysql_root bk_marketing -e "
+            SELECT COUNT(*) FROM marketing_derivative_application a
+            JOIN marketing_derivative_decision d ON d.application_id=a.application_id AND d.outcome='REJECT' AND d.decided_by=105
+            JOIN marketing_derivative_application n ON n.prior_decision_id=d.decision_id AND n.source_uuid=a.source_uuid
+                AND n.requester_id=a.requester_id AND n.requested_use<>a.requested_use
+            JOIN marketing_derivative_decision nd ON nd.application_id=n.application_id AND nd.outcome='APPROVE' AND nd.decided_by=105
+            JOIN marketing_hr_direct_source_responsibility h ON BINARY h.image_uuid=BINARY a.source_uuid
+                AND h.case_ref='$ref' AND h.case_version=$version AND h.author_user=103 AND h.manager_user=105
+            WHERE a.requester_id=216")"
+    fi
     stop_packaged_apps
     kill "$redis_pid"
     wait "$redis_pid" || true
@@ -860,6 +902,11 @@ PY
         echo HR_V2_SITE_NATIVE_COLD_MYSQL_AND_FOUR_DOMAIN_ORIGINAL_HISTORY_OK
     fi
     hr_assert_internal_mq
+    if [[ "${hr_studio_domain_probe:-0}" == 1 ]]; then
+        diff -q "$w/studio-approval-events.before" <(sale_mysql_root bk_agent -e "$studio_audit_sql")
+        diff -q "$w/studio-approval-commands.before" <(sale_mysql_root bk_agent -e "$studio_command_sql")
+        echo STUDIO_DOMAIN_NATIVE_COLD_ORIGINAL_SSE_LEDGER_NO_DUPLICATE_OK
+    fi
     if [[ -n "$derivative_sql" ]]; then
         diff -q "$w/derivative-manager.before" <(sale_mysql_root bk_marketing -e "$derivative_sql")
         [[ "$(sale_mysql_root bk_marketing -e "SELECT CONCAT((SELECT COUNT(*) FROM marketing_publication_delivery_attempt),':',(SELECT COUNT(*) FROM marketing_v2_publication_queue_attempt))")" == 0:0 ]]
@@ -883,7 +930,7 @@ PY
         if [[ "$hr_station_rights_probe" == 1 ]]; then
             [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_mixed_claim m JOIN marketing_hr_direct_source_responsibility h ON h.case_ref=m.case_ref AND h.case_version=m.version_no AND h.image_uuid=m.direct_uuid AND h.effect_receipt=m.direct_effect WHERE m.case_ref='$ref' AND m.version_no=$version AND h.author_user=103 AND h.manager_user=105")" == 1 ]]
             [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_hr_signing_followup WHERE case_ref='$ref' AND version_no=$version AND original_actor=103 AND next_actor=105 AND effect_id IS NOT NULL")" == 1 ]]
-            [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_direct_source_decision WHERE decided_by=105")" == 1 ]]
+            [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_direct_source_decision WHERE decided_by=105")" == "$((1+${hr_studio_domain_probe:-0}))" ]]
             if [[ "${hr_derivative_manager_probe:-0}" == 1 ]]; then
                 [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_derivative_root_revocation WHERE revoked_by IN(105,215)')" == 1 ]]
             else

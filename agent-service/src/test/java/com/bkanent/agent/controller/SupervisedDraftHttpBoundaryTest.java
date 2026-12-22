@@ -464,10 +464,15 @@ class SupervisedDraftHttpBoundaryTest {
         when(f.audit.replay(eq("session-1"), eq("run-1"), isNull(), eq(1L), anyInt()))
                 .thenReturn(List.of(replayed, otherRun));
         String path = SSE + "?sessionId=session-1&taskId=run-1";
-        f.signed(get(path).accept(MediaType.TEXT_EVENT_STREAM, MediaType.APPLICATION_JSON).header("Last-Event-ID", "event-1"),
-                "GET", path, null, "99", List.of(WRITE, REVIEW)).andExpect(status().isForbidden())
-                .andExpect(request().asyncNotStarted()).andExpect(content().string(org.hamcrest.Matchers.not(
-                        org.hamcrest.Matchers.containsString("approval-1"))));
+        for (var accepted : List.of(new MediaType[]{MediaType.TEXT_EVENT_STREAM},
+                new MediaType[]{MediaType.TEXT_EVENT_STREAM, MediaType.APPLICATION_JSON})) {
+            f.signed(get(path).accept(accepted).header("Last-Event-ID", "event-1"),
+                    "GET", path, null, "99", List.of(WRITE, REVIEW)).andExpect(status().isForbidden())
+                    .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_JSON))
+                    .andExpect(jsonPath("$.code").value("PERMISSION_DENIED"))
+                    .andExpect(request().asyncNotStarted()).andExpect(content().string(org.hamcrest.Matchers.not(
+                            org.hamcrest.Matchers.containsString("approval-1"))));
+        }
         verifyNoInteractions(f.audit);
         var response = f.signed(get(path).accept(MediaType.TEXT_EVENT_STREAM).header("Last-Event-ID", "event-1"),
                 "GET", path, null, "42", List.of(WRITE)).andExpect(status().isOk())
