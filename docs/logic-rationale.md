@@ -4745,3 +4745,11 @@
 **根因**　旧营销选材只认原图图库外键，不能拿衍生成品假充原图。新增类型明确的衍生选用关系，保留原图原外键，绑定同一稿版与已发布不可变衍生成品。已有本人待审复核沿其确切 REVIEW 签名重核当前链，不能凭审核权新选图、送审或发起申请。既有独立许可与真实展示的历史仍由原站内失权规则处理；既有通知只给真实受影响的成品收件人。
 
 **位置与关联**　`DerivativeMarketingAssets`、`DraftImageSelectionService`、`ReviewedImageArtifacts`、2910 受管迁移和[4.10 隔离验收](acceptance/marketing-derivative-branch-withdrawal.md)；关联 LR-542/543/544/545。默认关闭，无旧数据补写、新角色或外部渠道。
+
+## LR-547 直接源交接只改变创作许可的现管理人
+
+**结论**　原根图或已发布衍生成品完成正式交接后，指定接手人在原有签名入口和自身原店权限内判断申请、撤回旧许可。签发人留真实历史，旧许可在合法撤回前仍有效；同源、同人、同用途的创作许可不设期限、不扣次，不构成营销发布权。
+
+**边界**　接手人的新决定仍核完整上游，不能代替申请人创作或取得其私稿；站外加工图片的重新上传只记录上传者的私有外来素材，不猜测原作、依赖或权利。
+
+**位置与关联**　`RootDerivativeGrantService`、`MarketingHrDirectSourceManagement`、`RootDerivativeDraftService` 和[3.8 隔离验收](acceptance/marketing-derivative-creation-grants.md)；补充 4.7、6.2 与 LR-546 的证据。本轮只新增验收，不新增迁移或业务入口。

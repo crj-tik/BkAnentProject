@@ -244,6 +244,9 @@ SQL
     fi
     if [[ "$hr_station_rights_probe" == 1 ]]; then
         printf 'DISPOSABLE_HR_STATION_RIGHTS_V1\n' > "$w/hr-full-station-rights"
+        if [[ "${hr_derivative_manager_probe:-0}" == 1 ]]; then
+            printf 'DISPOSABLE_HR_DIRECT_DERIVATIVE_MANAGER\n' > "$w/hr-direct-derivative-manager"
+        fi
         if [[ "${hr_dual_pending_probe:-0}" == 1 ]]; then
             printf 'DISPOSABLE_ORIGINAL_DUAL_PENDING_V1\n' > "$w/hr-original-dual-pending"
         fi
@@ -425,7 +428,10 @@ hr_linked_immutable_source(){
                 sale_mysql_root -e "SELECT collaboration_id,collaboration_version,side_name,actor_user_id,broker_id,original_store,confirmed_ms,party_digest,authority_digest FROM bk_listing.listing_hr_collaboration_side ORDER BY collaboration_id,side_name"
             fi
             sale_mysql_root -e "SELECT image_uuid,creator_id,source_uuid,source_revision,source_hash,direct_grant_id,content_hash FROM bk_marketing.marketing_root_derivative_draft WHERE creator_id=103"
-            sale_mysql_root -e "SELECT a.application_id,k.decided_by,k.requested_use FROM bk_marketing.marketing_derivative_application a JOIN (SELECT d.application_id,d.decided_by,a.requested_use FROM bk_marketing.marketing_derivative_decision d JOIN bk_marketing.marketing_derivative_application a ON a.application_id=d.application_id) k ON k.application_id=a.application_id WHERE a.requester_id IN (103,216) ORDER BY a.application_id"
+            local original_decisions=""
+            # 新增现经办决定另从完整同案证据逐项对账，旧决定和素材保持原快照。
+            if [[ "${hr_derivative_manager_probe:-0}" == 1 ]]; then original_decisions="AND k.decided_by<>105"; fi
+            sale_mysql_root -e "SELECT a.application_id,k.decided_by,k.requested_use FROM bk_marketing.marketing_derivative_application a JOIN (SELECT d.application_id,d.decided_by,a.requested_use FROM bk_marketing.marketing_derivative_decision d JOIN bk_marketing.marketing_derivative_application a ON a.application_id=d.application_id) k ON k.application_id=a.application_id WHERE a.requester_id IN (103,216) $original_decisions ORDER BY a.application_id"
         fi
     fi
 }
@@ -718,8 +724,13 @@ SQL
         grep -Fq '隔离营销同案承诺成员未落账 sqlState=45000 errno=33928' "$logs/marketing.log"
         [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_case_domain_receipt WHERE case_ref='$ref' AND version_no=$version AND effect_name='EFFECTIVE'")" == 2 ]]
         [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_mixed_claim WHERE case_ref='$ref' AND version_no=$version AND direct_prepare IS NOT NULL AND domain_effect IS NULL")" == 1 ]]
-        python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" revoke-while-committed
-        [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_derivative_root_revocation WHERE revoked_by=215")" == 1 ]]
+        if [[ "${hr_derivative_manager_probe:-0}" == 1 ]]; then
+            # 正例保留真实上游，既有撤回后提交/恢复负例由原分支继续验收。
+            [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_derivative_root_revocation')" == 0 ]]
+        else
+            python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" revoke-while-committed
+            [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_derivative_root_revocation WHERE revoked_by=215")" == 1 ]]
+        fi
         [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_direct_source_decision")" == 0 ]]
         sale_mysql_root bk_marketing -e "DROP TRIGGER hr_test_committed_direct_once"
     fi
@@ -763,6 +774,54 @@ SQL
         [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_direct_source_responsibility m JOIN marketing_hr_image_origin o ON o.image_uuid=m.image_uuid AND o.author_user=m.author_user AND o.company_id=m.company_id AND o.original_store=m.original_store WHERE m.case_ref='$ref' AND m.case_version=$version AND m.source_kind IN ('ORIGINAL_DRAFT','DERIVATIVE_DRAFT') AND m.author_user=103 AND m.manager_user=105 AND m.publication_id IS NULL AND m.effect_receipt IS NOT NULL")" == 2 ]]
     fi
     diff -q "$w/linked.before" <(hr_linked_immutable_source)
+    local derivative_sql=""
+    if [[ "${hr_derivative_manager_probe:-0}" == 1 ]]; then
+        local direct old_grant new_grant actual_revocation child_one child_two child_three
+        read -r direct old_grant new_grant actual_revocation child_one child_two child_three < <(python3 - "$w/hr-full-data" <<'PY'
+import json,sys,uuid
+d=json.load(open(sys.argv[1]))
+p=d['direct_proof']
+ids=[d['direct_source'],d['direct_old_grant'],p['approved']['grant']['grantId'],p['revoked']['revocationRef'],
+     *(i['image']['imageUuid'] for i in p['drafts'])]
+assert len(ids)==len(set(ids))==7
+print(*(str(uuid.UUID(i)) for i in ids))
+PY
+        )
+        derivative_sql="SELECT g.grant_id,d.decision_id,d.decided_by,UNIX_TIMESTAMP(d.decided_at),
+           h.case_ref,h.case_version,h.effect_receipt,b.publication_id,b.content_hash,original.creator_id,
+           a.source_revision,a.source_hash,a.requester_id,HEX(a.requested_use),pb.parent_grant_id,
+           x.revocation_id,x.revoked_by,UNIX_TIMESTAMP(x.revoked_at),
+           c.image_uuid,c.creator_id,c.source_revision,c.source_hash,c.content_hash,SHA2(c.png_bytes,256)
+          FROM marketing_derivative_root_grant g
+          JOIN marketing_derivative_decision d ON d.decision_id=g.decision_id AND d.outcome='APPROVE'
+          JOIN marketing_derivative_application a ON a.application_id=d.application_id AND a.requester_id=216
+          JOIN marketing_derivative_parent_binding pb ON pb.application_id=a.application_id
+          JOIN marketing_root_derivative_publication b ON b.image_uuid=a.source_uuid AND b.publication_id=pb.source_publication_id
+          JOIN marketing_root_derivative_draft original ON original.image_uuid=b.image_uuid
+          JOIN marketing_hr_direct_source_responsibility h ON BINARY h.image_uuid=BINARY b.image_uuid
+             AND BINARY h.publication_id=BINARY b.publication_id AND BINARY h.parent_hash=BINARY b.content_hash
+          JOIN marketing_hr_mixed_claim m ON m.case_ref=h.case_ref AND m.version_no=h.case_version AND m.direct_effect=h.effect_receipt
+          JOIN marketing_hr_case_domain_receipt e ON e.case_ref=h.case_ref AND e.version_no=h.case_version
+             AND e.receipt_id=m.domain_effect AND e.domain_name='MARKETING' AND e.effect_name='EFFECTIVE'
+          JOIN marketing_root_derivative_draft c ON c.direct_grant_id=g.grant_id AND c.source_uuid=a.source_uuid
+             AND c.source_revision=a.source_revision AND c.source_hash=a.source_hash AND c.creator_id=216
+             AND c.content_hash=SHA2(c.png_bytes,256)
+          LEFT JOIN marketing_derivative_root_revocation x ON x.grant_id=g.grant_id
+          LEFT JOIN marketing_hr_direct_source_decision proof ON proof.decision_id=d.decision_id
+             AND proof.image_uuid=h.image_uuid AND proof.publication_id=h.publication_id AND proof.effect_receipt=h.effect_receipt
+          WHERE h.case_ref='$ref' AND h.case_version=$version AND h.company_id=50 AND h.original_store=881
+             AND h.source_kind='DERIVATIVE' AND h.author_user=103 AND h.manager_user=105 AND original.creator_id=103
+             AND b.image_uuid='$direct' AND a.source_revision=1 AND a.source_hash=b.content_hash
+             AND pb.parent_grant_id=original.direct_grant_id
+             AND NOT EXISTS(SELECT 1 FROM marketing_derivative_root_revocation u WHERE u.grant_id=pb.parent_grant_id)
+             AND ((g.grant_id='$old_grant' AND d.decided_by=103 AND proof.decision_id IS NULL
+                         AND x.revoked_by=105 AND x.revocation_id='$actual_revocation' AND c.image_uuid='$child_one')
+                  OR (g.grant_id='$new_grant' AND d.decided_by=105 AND proof.decided_by=105
+                         AND x.revocation_id IS NULL AND c.image_uuid IN('$child_two','$child_three')))
+          ORDER BY g.grant_id,c.image_uuid"
+        sale_mysql_root bk_marketing -e "$derivative_sql" > "$w/derivative-manager.before"
+        hr_site_tail_count derivative-manager-physical 3 "$(wc -l < "$w/derivative-manager.before" | tr -d '[:space:]')"
+    fi
     stop_packaged_apps
     kill "$redis_pid"
     wait "$redis_pid" || true
@@ -801,6 +860,11 @@ SQL
         echo HR_V2_SITE_NATIVE_COLD_MYSQL_AND_FOUR_DOMAIN_ORIGINAL_HISTORY_OK
     fi
     hr_assert_internal_mq
+    if [[ -n "$derivative_sql" ]]; then
+        diff -q "$w/derivative-manager.before" <(sale_mysql_root bk_marketing -e "$derivative_sql")
+        [[ "$(sale_mysql_root bk_marketing -e "SELECT CONCAT((SELECT COUNT(*) FROM marketing_publication_delivery_attempt),':',(SELECT COUNT(*) FROM marketing_v2_publication_queue_attempt))")" == 0:0 ]]
+        echo CREATION_GRANT_NATIVE_COLD_EXACT_MANAGER_AND_THREE_CHILDREN_ZERO_SEND_OK
+    fi
     [[ "$(sale_mysql_root bk_agent -e 'SELECT COUNT(*) FROM agent_supervised_publication_command')" == 0 ]]
     if [[ "$hr_combined_probe" == 1 ]]; then
         if [[ "${hr_multimember_probe:-0}" == 1 ]]; then
@@ -820,13 +884,19 @@ SQL
             [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_mixed_claim m JOIN marketing_hr_direct_source_responsibility h ON h.case_ref=m.case_ref AND h.case_version=m.version_no AND h.image_uuid=m.direct_uuid AND h.effect_receipt=m.direct_effect WHERE m.case_ref='$ref' AND m.version_no=$version AND h.author_user=103 AND h.manager_user=105")" == 1 ]]
             [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_hr_signing_followup WHERE case_ref='$ref' AND version_no=$version AND original_actor=103 AND next_actor=105 AND effect_id IS NOT NULL")" == 1 ]]
             [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_direct_source_decision WHERE decided_by=105")" == 1 ]]
-            [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_derivative_root_revocation WHERE revoked_by IN(105,215)")" == 2 ]]
+            if [[ "${hr_derivative_manager_probe:-0}" == 1 ]]; then
+                [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_derivative_root_revocation WHERE revoked_by IN(105,215)')" == 1 ]]
+            else
+                [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_derivative_root_revocation WHERE revoked_by IN(105,215)")" == 2 ]]
+            fi
             if [[ "${hr_dual_pending_probe:-0}" == 1 ]]; then
                 [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_signing_collab_registration_day_store_origin o JOIN listing_signing_primary_hold h ON h.signing_id=o.signing_id AND h.hold_id=o.hold_id JOIN listing_signing_approval a ON a.signing_id=o.signing_id AND a.hold_id=h.hold_id JOIN listing_signing_registration r ON r.signing_id=o.signing_id JOIN listing_hr_signing_followup f ON f.signing_id=o.signing_id WHERE f.next_actor=105 AND f.original_actor=103 AND r.actor_user_id=103 AND a.actor_user_id=106 AND r.status='APPROVED'")" == 1 ]]
                 [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_hr_collaboration_buyer_decision')" == 0 ]]
                 echo HR_ORIGINAL_DUAL_REGISTERED_SELLER_ONLY_SAME_CASE_COLD_ACTUAL_INDEPENDENT_REVIEW_OK
             fi
-            echo HR_STATION_RIGHTS_REAL_REVOKED_AFTER_COMMIT_NO_REVIVAL_AND_COLD_SIGNING_OK
+            if [[ "${hr_derivative_manager_probe:-0}" != 1 ]]; then
+                echo HR_STATION_RIGHTS_REAL_REVOKED_AFTER_COMMIT_NO_REVIVAL_AND_COLD_SIGNING_OK
+            fi
         fi
         if [[ "${hr_shared_root_probe:-0}" == 1 ]]; then
             hr_site_tail_count original-root-managers "$((1+${hr_multimember_probe:-0}))" "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_direct_source_responsibility WHERE case_ref='$ref' AND case_version=$version AND source_kind='ORIGINAL' AND source_revision=2 AND author_user=103 AND manager_user=105 AND effect_receipt IS NOT NULL")"

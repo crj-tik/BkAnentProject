@@ -109,6 +109,9 @@ hr_site_display_probe="${BK_HANDOFF_HR_SITE_DISPLAY_NATIVE:-0}"
 hr_dual_pending_probe="${BK_HANDOFF_HR_ORIGINAL_DUAL_PENDING_NATIVE:-0}"
 [[ "$hr_dual_pending_probe" == 0 || ( "$hr_dual_pending_probe" == 1 && "$hr_station_rights_probe" == 1 && "$mode" == --source-only ) ]] || exit 64
 hr_station_precommit_probe="${BK_HANDOFF_HR_STATION_PRECOMMIT_NEGATIVE_NATIVE:-0}"
+hr_derivative_manager_probe="${BK_HANDOFF_HR_DERIVATIVE_MANAGER_NATIVE:-0}"
+[[ "$hr_derivative_manager_probe" == 0 || ( "$hr_derivative_manager_probe" == 1 && "$hr_station_rights_probe" == 1 &&
+    "$hr_station_precommit_probe" == 0 && "$hr_dual_pending_probe" == 0 && "$mode" == --source-only ) ]] || exit 64
 if [[ "$hr_station_precommit_probe" != 0 && "$hr_station_precommit_probe" != 1 ]] ||
    [[ "$hr_station_precommit_probe" == 1 && "$hr_station_rights_probe" != 1 ]]; then
     printf '%s\n' '站内作废前置负例必须使用同一隔离营销交接候选' >&2; exit 2
@@ -394,7 +397,8 @@ stop_site_native(){
 }
 stop() {
     local original=$? pid
-    if [[ "${hr_site_display_probe:-0}" == 1 || "${application_v2_loss_probe:-0}" == 1 || "${derivative_site_probe:-0}" == 1 ]]; then stop_site_native "$original"; fi
+    if [[ "${hr_site_display_probe:-0}" == 1 || "${application_v2_loss_probe:-0}" == 1 || "${derivative_site_probe:-0}" == 1 ||
+          "${hr_derivative_manager_probe:-0}" == 1 ]]; then stop_site_native "$original"; fi
     for pid in "${app_pids[@]}" "${pids[@]}" ${redis_pid:-} ${broker:-} ${ns:-} ${sale_mysql_pid:-}; do kill "$pid" 2>/dev/null || true; done
     wait 2>/dev/null || true
     rm -rf -- "$w"

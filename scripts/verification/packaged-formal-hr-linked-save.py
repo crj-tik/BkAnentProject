@@ -12,6 +12,8 @@ from datetime import datetime,timezone,timedelta
 
 combined=(w/'hr-full-combined').is_file()
 station=(w/'hr-full-station-rights').is_file()
+derivative_manager=(w/'hr-direct-derivative-manager').is_file()
+assert not derivative_manager or station
 shared=(w/'hr-shared-root').is_file()
 multi=(w/'hr-multimember').is_file()
 multi_listings=(w/'hr-multi-listings').is_file()
@@ -250,8 +252,76 @@ def seed_station_rights(old,receiver,data):
     old_grant=call('PUT',requests+'/'+before+'/decision',old,{'decision':'APPROVE'})['grant']
     after=call('PUT',requests+'/requests/hr-station-new-child/exact',grantee,body)['applicationId']
     assert old_grant['upstreamGrants'][0]['grantId']==grant
-    data.update({'upstream_right':grant,'direct_source':derived_id,'direct_pending':after,'direct_old_app':before,
-                 'direct_old_grant':old_grant['grantId'],'direct_pub':pub,'direct_sha':derived['contentHash']})
+    data.update({'upstream_right':grant,'upstream_application':app['applicationId'],'direct_source':derived_id,
+                 'direct_pending':after,'direct_old_app':before,'direct_old_grant':old_grant['grantId'],
+                 'direct_pub':pub,'direct_sha':derived['contentHash']})
+
+def direct_manager_checks(data,old,receiver,outsider,phase):
+    from urllib.parse import urlencode
+    requests='/marketing/draft-images/derivative-applications'
+    drafts='/marketing/draft-images/derivative-drafts'
+    upstream=login('pilot-hr-upstream'); grantee=login('pilot-hr-grantee')
+    approval=requests+'/'+data['direct_pending']+'/decision'
+    revocation=requests+'/grants/'+data['direct_old_grant']+'/revocation'
+    old_app=requests+'/'+data['direct_old_app']
+    new_app=requests+'/'+data['direct_pending']
+    approve={'decision':'APPROVE'}
+    top=call('GET',requests+'/'+data['upstream_application'],old)
+    assert top['effective'] is True and top.get('revocation') is None
+    assert top['outcome']['grant']['grantId']==data['upstream_right']
+    for other in (old,outsider,upstream,grantee):
+        call('PUT',approval,other,approve,expect=403)
+        call('PUT',revocation,other,expect=403)
+    def create(key,grant,color,who=grantee,expect=200):
+        q=urlencode({'sourceUuid':data['direct_source'],'sourceRevision':1,'sourceHash':data['direct_sha'],
+             'grantId':grant,'requestedUse':'原店内部培训'})
+        made=call('PUT',drafts+'/requests/manager-'+key+'?'+q,who,raw_body=png(color),mime='image/png',expect=expect)
+        if expect==200:
+            assert made['creatorUserId']=='216' and made['directGrant']['grantId']==grant
+            assert made['sourceImage']=={'imageUuid':data['direct_source'],'version':1,'contentHash':data['direct_sha']}
+            assert made['image']['contentHash']==hashlib.sha256(png(color)).hexdigest()
+            return made
+    if phase=='resume':
+        former=call('GET',old_app,grantee)
+        assert former['effective'] is True and former['outcome']['grant']['approvedByUserId']=='103'
+        prior=create('old-before-revocation',data['direct_old_grant'],0x66)
+        for expires in (None,'2090-01-02T00:00:00Z'):
+            call('PUT',approval,receiver,{**approve,'expiresAt':expires},expect=400)
+        assert call('GET',new_app,grantee).get('outcome') is None
+        saved=call('PUT',approval,receiver,approve)
+        assert saved['decision']['decidedByUserId']=='105' and saved['grant']['approvedByUserId']=='105'
+        assert 'expiresAt' not in saved['grant'] and saved['grant']['granteeUserId']=='216'
+        assert [g['grantId'] for g in saved['grant']['upstreamGrants']]==[data['upstream_right']]
+        new_grant=saved['grant']['grantId']
+        assert new_grant!=data['direct_old_grant']
+        first=create('new-one',new_grant,0x67)
+        second=create('new-two',new_grant,0x68)
+        assert len({data['direct_source'],*(x['image']['imageUuid'] for x in (prior,first,second))})==4
+        stopped=call('PUT',revocation,receiver)
+        assert stopped['revokedByUserId']=='105' and stopped['grant']['grantId']==data['direct_old_grant']
+        assert call('GET',old_app,grantee)['outcome']==former['outcome']
+        data['direct_proof']={'approved':saved,'revoked':stopped,'drafts':[prior,first,second]}
+        (w/'hr-full-data').write_text(json.dumps(data))
+        print('CREATION_GRANT_NATIVE_REAL_SUCCESSOR_APPROVES_AND_REVOKES_ONLY_OLD_DIRECT_GRANT_OK',flush=True)
+    else:
+        assert phase=='cold'
+    proof=data['direct_proof']
+    assert call('PUT',approval,receiver,approve)==proof['approved']
+    assert call('PUT',revocation,receiver)==proof['revoked']
+    old_state=call('GET',old_app,grantee); current=call('GET',new_app,grantee)
+    assert old_state['effective'] is False and old_state['revocation']==proof['revoked']
+    assert old_state['outcome']['grant']['approvedByUserId']=='103'
+    assert current['effective'] is True and current['outcome']==proof['approved'] and current.get('revocation') is None
+    for draft in proof['drafts']:
+        path=drafts+'/'+draft['image']['imageUuid']
+        assert call('GET',path,grantee)==draft
+        code,pixels=raw('GET',path+'/image',grantee)
+        assert code==200 and hashlib.sha256(pixels).hexdigest()==draft['image']['contentHash']
+        for person in (old,receiver,outsider):call('GET',path,person,expect=404)
+    create('old-denied-'+phase,data['direct_old_grant'],0x69,expect=403)
+    create('cannot-borrow-'+phase,proof['approved']['grant']['grantId'],0x6a,who=receiver,expect=403)
+    if phase=='cold':
+        print('CREATION_GRANT_NATIVE_COLD_SAME_DIRECT_RECEIPTS_AND_PRIVATE_PNG_OK',flush=True)
 
 def station_checks(data,old,receiver,outsider,effective,actual=False):
     if not station:return
@@ -269,7 +339,8 @@ def station_checks(data,old,receiver,outsider,effective,actual=False):
     assert stage['status']=='PENDING_REVIEW' and stage['primaryHoldActive'] is True
     assert stage.get('originalHoldId') is None and stage.get('versionDigest') is None
     visible=call('GET',pending,receiver)
-    assert {a['applicationId'] for a in visible}=={data['direct_pending']}
+    expected=set() if derivative_manager and 'direct_proof' in data else {data['direct_pending']}
+    assert {a['applicationId'] for a in visible}==expected
     call('GET',pending,old,expect=403);call('GET',pending,outsider,expect=403)
     if not actual:return
     if dual_pending:
@@ -285,16 +356,17 @@ def station_checks(data,old,receiver,outsider,effective,actual=False):
                         {'evidenceNote':'隔离同键不同声明原件'}):
             call('POST',path+'/registration',old,{**data['dual_register'],**changed},expect=409)
         assert call('POST',path+'/registration',old,data['dual_register'])==data['dual_receipt']
-    # 上游已独立撤回，接手只能真实拒绝/撤销下游，不能重发原用途许可或由待审跟进代替签约专岗。
-    call('PUT',decision,receiver,{'decision':'APPROVE'},expect=403)
-    call('PUT',decision,old,{'decision':'REJECT','reason':'旧作者不得迟到决定'},expect=403)
-    rejected={'decision':'REJECT','reason':'上游正式撤回，当前用途无可依赖许可'}
-    saved=call('PUT',decision,receiver,rejected)
-    assert saved['decision']['decidedByUserId']=='105' and call('PUT',decision,receiver,rejected)==saved
-    revoked=call('PUT',requests+'/grants/'+data['direct_old_grant']+'/revocation',receiver)
-    assert revoked['revokedByUserId']=='105' and call('PUT',requests+'/grants/'+data['direct_old_grant']+'/revocation',receiver)==revoked
-    former=call('GET',requests+'/'+data['direct_old_app'],login('pilot-hr-grantee'))
-    assert former['effective'] is False and former['outcome']['grant']['approvedByUserId']=='103'
+    if not derivative_manager:
+        # 原负例照旧：上游撤回后接手不能重新批准下游。
+        call('PUT',decision,receiver,{'decision':'APPROVE'},expect=403)
+        call('PUT',decision,old,{'decision':'REJECT','reason':'旧作者不得迟到决定'},expect=403)
+        rejected={'decision':'REJECT','reason':'上游正式撤回，当前用途无可依赖许可'}
+        saved=call('PUT',decision,receiver,rejected)
+        assert saved['decision']['decidedByUserId']=='105' and call('PUT',decision,receiver,rejected)==saved
+        revoked=call('PUT',requests+'/grants/'+data['direct_old_grant']+'/revocation',receiver)
+        assert revoked['revokedByUserId']=='105' and call('PUT',requests+'/grants/'+data['direct_old_grant']+'/revocation',receiver)==revoked
+        former=call('GET',requests+'/'+data['direct_old_app'],login('pilot-hr-grantee'))
+        assert former['effective'] is False and former['outcome']['grant']['approvedByUserId']=='103'
     signer=login('pilot-sign-review'); current=call('GET',reg,signer)
     if dual_pending:
         queue='/listings/signing-review/queue?limit=50'
@@ -840,6 +912,8 @@ else:
             assert data['image']['imageUuid'] not in json.dumps(c) and data['correction']['expectedReturnId'] not in json.dumps(c)
             combined_checks(data,old,receiver,outsider,True)
             station_checks(data,old,receiver,outsider,True)
+            if derivative_manager and phase in ('resume','cold'):
+                direct_manager_checks(data,old,receiver,outsider,phase)
             if shared:shared_checks(data,old,receiver,outsider,True)
             if multi:assert_multi_listing(data['multi_listing'],old,receiver,outsider,True)
         if multi:
