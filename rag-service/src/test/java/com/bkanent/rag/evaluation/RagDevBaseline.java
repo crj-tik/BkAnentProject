@@ -168,6 +168,7 @@ final class RagDevBaseline {
                 && jdbc.queryForObject("SELECT COUNT(*) FROM rag_index_event", Long.class) == 140);
         var file = out.resolve("conditions.json");
         RagDataset.write(file, Map.of("base", RagBaselineFlow.BASE, "tools", window.tools(), "window", window.id(),
+                "modelEvidence", "sha256-f32be-v1",
                 "config", RagDataset.digest(TEMPLATE), "execution", RagBaselineFlow.EXECUTION,
                 "watermark", RagDataset.digest(out.resolve("loaded.json")),
                 "contract", RagDataset.digest(Path.of("src/test/resources/rag-contract/business-v1.json")),

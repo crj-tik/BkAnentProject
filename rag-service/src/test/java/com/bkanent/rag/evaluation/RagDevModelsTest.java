@@ -12,10 +12,14 @@ import org.springframework.ai.document.Document;
 import org.springframework.ai.embedding.EmbeddingModel;
 import org.springframework.ai.model.openai.autoconfigure.OpenAiEmbeddingAutoConfiguration;
 import org.springframework.ai.retry.autoconfigure.SpringAiRetryAutoConfiguration;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.env.YamlPropertySourceLoader;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Lazy;
+import org.springframework.context.annotation.Primary;
 import org.springframework.core.io.FileSystemResource;
 import org.springframework.http.*;
 import org.springframework.mock.env.MockEnvironment;
@@ -40,6 +44,14 @@ class RagDevModelsTest {
     private String document;
     private String forbidden;
 
+    // 沿用原版的延迟委托和 Bean 名，确认采集器确实经过 Spring 装配。
+    static class TestEmbeddingConfig {
+        @Bean @Primary
+        EmbeddingModel ragEmbeddingModel(@Lazy @Qualifier("openAiEmbeddingModel") EmbeddingModel target) {
+            return target;
+        }
+    }
+
     @BeforeAll
     void data(@TempDir Path dir) throws IOException {
         data = dir.resolve("data");
@@ -55,7 +67,8 @@ class RagDevModelsTest {
     @Test
     void bothOriginalClientsShareBudgetAndNeverForwardMetadata(@TempDir Path dir) throws Exception {
         Path journal = dir.resolve("attempts");
-        var guard = new RagDevModels(data, journal, 3, clock, clock.instant().plusSeconds(10));
+        var guard = new RagDevModels(data, journal, 5, clock, clock.instant().plusSeconds(10));
+        var sent = new ArrayList<String>();
         String key = UUID.randomUUID().toString();
         var env = new MockEnvironment().withProperty("SILICONFLOW_API_KEY", key);
         new YamlPropertySourceLoader().load("rag", new FileSystemResource("../nacos/rag-service.yaml"))
@@ -63,6 +76,7 @@ class RagDevModelsTest {
         var builder = RestClient.builder().requestFactory((uri, method) -> new MockClientHttpRequest(method, uri) {
             @Override protected MockClientHttpResponse executeInternal() throws IOException {
                 assertFalse(getBodyAsString().contains("private"));
+                sent.add(RagDataset.digest(getBodyAsBytes()));
                 var result = uri.getPath().endsWith("/rerank")
                         ? Map.of("results", List.of(Map.of("index", 0, "relevance_score", .75)))
                         : Map.of("object", "list", "model", "BAAI/bge-m3", "data", List.of(
@@ -79,23 +93,92 @@ class RagDevModelsTest {
             return ctx;
         }).withConfiguration(AutoConfigurations.of(SpringAiRetryAutoConfiguration.class,
                         OpenAiEmbeddingAutoConfiguration.class))
+                .withUserConfiguration(TestEmbeddingConfig.class)
                 .withBean("ragProtectedRestClientBuilder", RestClient.Builder.class, () -> builder)
                 .run(ctx -> {
                     var model = ctx.getBean(EmbeddingModel.class);
                     assertEquals(1024, model.embed(new Document(document, Map.of("owner", "private"))).length);
+                    guard.beginQuery(query);
+                    assertEquals(1024, model.embed("RAG capability diagnostic").length);
                     assertEquals(1024, model.embed(query).length);
                     var rerank = new BgeRerankService(builder, new RerankEndpoint(BgeRerankService.SILICONFLOW_URI,
                             key, "BAAI/bge-reranker-v2-m3", RerankEndpoint.Protocol.SILICONFLOW));
                     var c = new RagCandidate("id", "listing", "1", document, 1, "1", List.of(RagRecallMode.VECTOR),
                             null, 1d, 1d, null, null, RagScoreKind.RANK_SINGLE, "rrf-v1", Map.of());
+                    guard.expectRerank(query, List.of(c));
                     assertEquals(.75, rerank.rerank(query, List.of(c), BgeRerankService.SILICONFLOW_PROFILE)
                             .get(0).relevanceScore());
+                    var evidence = guard.finishQuery(query, true);
+                    guard.beginQuery(query);
+                    model.embed(query);
+                    var emptyPool = guard.finishQuery(query, false);
+                    assertEquals(List.of(sent.get(2)), evidence.embeddingRequests());
+                    assertEquals(List.of(sent.get(3)), evidence.rerankRequests());
+                    assertEquals(List.of(RagDataset.digest(new byte[4096])), evidence.queryVectors());
+                    assertEquals(evidence.queryVectors(), emptyPool.queryVectors());
+                    assertEquals(evidence.embeddingRequests(), emptyPool.embeddingRequests());
+                    assertTrue(emptyPool.rerankRequests().isEmpty());
+                    for (String sensitive : List.of(key, query, document)) {
+                        assertFalse(JSON.writeValueAsString(evidence).contains(sensitive));
+                    }
                     assertThrows(RagException.class, () -> rerank.rerank(query, List.of(c),
                             BgeRerankService.SILICONFLOW_PROFILE));
                 });
-        assertEquals(new RagDevModels.Totals(2, 1), guard.totals());
-        assertEquals(3, Files.readAllLines(journal).size());
+        assertEquals(new RagDevModels.Totals(4, 1), guard.totals());
+        assertEquals(5, Files.readAllLines(journal).size());
         for (String sensitive : List.of(key, query, document)) assertFalse(Files.readString(journal).contains(sensitive));
+    }
+
+    @Test
+    void vectorDigestPreservesFloatBitsAndPosition() {
+        float[] vector = new float[1024];
+        vector[0] = 1f;
+        byte[] encoded = new byte[4096];
+        encoded[0] = 0x3f;
+        encoded[1] = (byte) 0x80;
+        String first = RagDevModels.vectorDigest(vector);
+        assertEquals(RagDataset.digest(encoded), first);
+        vector[0] = Math.nextUp(1f);
+        assertNotEquals(first, RagDevModels.vectorDigest(vector));
+        vector[0] = 0;
+        vector[1] = 1f;
+        assertNotEquals(first, RagDevModels.vectorDigest(vector));
+        vector[1] = Float.NaN;
+        assertThrows(IllegalArgumentException.class, () -> RagDevModels.vectorDigest(vector));
+        assertThrows(IllegalArgumentException.class, () -> RagDevModels.vectorDigest(new float[1023]));
+    }
+
+    @Test
+    void missingOrCrossQuestionEvidenceCannotBeReused(@TempDir Path dir) throws IOException {
+        var guard = new RagDevModels(data, dir.resolve("missing"), 2, clock, clock.instant().plusSeconds(10));
+        guard.beginQuery(query);
+        assertThrows(RagException.class, () -> guard.finishQuery(query, false));
+        assertThrows(RagException.class, guard::checkWindow);
+        var second = new RagDevModels(data, dir.resolve("other"), 2, clock, clock.instant().plusSeconds(10));
+        var another = Arrays.stream(JSON.readValue(data.resolve("dev/queries.json").toFile(), Query[].class))
+                .map(q -> q.request().query()).filter(text -> !text.equals(query)).findFirst().orElseThrow();
+        second.beginQuery(another);
+        var req = new MockClientHttpRequest(HttpMethod.POST, URI.create("https://api.siliconflow.cn/v1/embeddings"));
+        assertThrows(RagException.class, () -> second.intercept(req, embedding(), (r, b) -> fail()));
+        assertEquals(0, Files.size(dir.resolve("other")));
+    }
+
+    @Test
+    void visibleDocumentsMustStillMatchTheActualPoolOrder(@TempDir Path dir) throws IOException {
+        var guard = new RagDevModels(data, dir.resolve("swapped"), 2, clock, clock.instant().plusSeconds(10));
+        var docs = Arrays.stream(JSON.readValue(data.resolve("dev/listings.json").toFile(), Listing[].class))
+                .filter(home -> "VISIBLE".equals(home.state())).limit(2)
+                .map(home -> home.history().get(0).document().content()).toList();
+        var pool = docs.stream().map(text -> new RagCandidate(UUID.randomUUID().toString(), "listing", "1",
+                text, 1, "1", List.of(RagRecallMode.VECTOR), null, 1d, 1d, null, null,
+                RagScoreKind.RANK_SINGLE, "rrf-v1", Map.of())).toList();
+        guard.beginQuery(query);
+        guard.expectRerank(query, pool);
+        var request = new MockClientHttpRequest(HttpMethod.POST, BgeRerankService.SILICONFLOW_URI);
+        var bytes = JSON.writeValueAsBytes(Map.of("model", "BAAI/bge-reranker-v2-m3", "query", query,
+                "documents", List.of(docs.get(1), docs.get(0)), "top_n", 2, "return_documents", false));
+        assertThrows(RagException.class, () -> guard.intercept(request, bytes, (r, b) -> fail()));
+        assertEquals(0, Files.size(dir.resolve("swapped")));
     }
 
     @Test

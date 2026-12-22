@@ -5,11 +5,13 @@ from hashlib import sha256
 import json
 import math
 from pathlib import Path
+import re
 
 
 BASE = "b2b838bb7adfc2950cf6f6fca618a9c596b05bc8"
 DEV = "56160bc5ce5edfed6eca5cd975408d8c3288302a089dd03b056287f8dba4d277"
 STAGES = ("RECALL", "RERANK", "RETURN")
+MODEL_EVIDENCE = "sha256-f32be-v1"
 SCORES = {"KEYWORD": "keyword", "VECTOR": "vector", "RECALL": "fusion",
           "RERANK": "rawRerank", "RETURN": "rawRerank"}
 
@@ -34,6 +36,58 @@ def compare(left, right, field):
     scores = {k: r[field] for k, r in zip(a, left)}
     delta = [abs(scores[k] - r[field]) for k, r in zip(b, right) if k in scores]
     return ("membership" if set(a) != set(b) else "order" if a != b else "same"), max(delta, default=0)
+
+
+def model_evidence(obs, schema):
+    if schema is None:
+        # 旧轨迹没有逐题请求与向量摘要，不能从候选或分数推断向量一致。
+        require("modelEvidence" not in obs, "UNDECLARED_MODEL_EVIDENCE")
+        return None
+    require(schema == MODEL_EVIDENCE, "UNKNOWN_MODEL_EVIDENCE")
+    data = obs.get("modelEvidence")
+    ranked = int(bool(obs["input"]))
+    expected = dict(embeddingRequests=1, queryVectors=1, rerankRequests=ranked)
+    require(isinstance(data, dict) and data.keys() == expected.keys(), "MODEL_EVIDENCE")
+    for key, count in expected.items():
+        values = data[key]
+        require(isinstance(values, list) and len(values) == count and all(
+            isinstance(v, str) and re.fullmatch("[0-9a-f]{64}", v) for v in values), "MODEL_DIGEST")
+    # 总尝试可包含能力探针，不能据此把探针分配给本题。
+    attempts = obs["modelAttempts"]
+    require(attempts["embeddings"] >= 1 and attempts["reranks"] >= ranked, "MODEL_ATTEMPTS")
+    return data
+
+
+def compare_models(stats, schema, x, y, changes):
+    a, b = (model_evidence(t["observed"], schema) for t in (x, y))
+    if schema is None:
+        return
+    if a["embeddingRequests"] != b["embeddingRequests"]:
+        group = "requestChanged"
+    elif a["queryVectors"] != b["queryVectors"]:
+        group = "sameRequestChangedVector"
+    else:
+        group = "sameRequestSameVector"
+    vector = stats["embedding"].setdefault(group, Counter())
+    vector["questions"] += 1
+    vector["routeScoreChanged"] += int(changes["VECTOR"][1] > 0)
+    vector["routeOrderOrMembersChanged"] += int(changes["VECTOR"][0] != "same")
+
+    if not a["rerankRequests"] and not b["rerankRequests"]:
+        return
+    if not a["rerankRequests"] or not b["rerankRequests"]:
+        group = "poolPresenceChanged"
+    elif a["rerankRequests"] != b["rerankRequests"]:
+        group = "requestChanged"
+    elif x["observed"]["input"] != y["observed"]["input"]:
+        group = "sameRequestDifferentEvidence"
+    else:
+        group = "sameRequestSameEvidence"
+    rerank = stats["rerank"].setdefault(group, Counter())
+    rerank["questions"] += 1
+    rerank["rawScoreChanged"] += int(changes["RERANK"][1] > 0)
+    rerank["orderOrMembersChanged"] += int(changes["RERANK"][0] != "same")
+    rerank["returnChanged"] += int(changes["RETURN"][0] != "same")
 
 
 def verify_trace(trace):
@@ -80,12 +134,15 @@ def timing(values):
 
 def audit(root, mode):
     config = root / "conditions.json"
-    require(read(config)["base"] == BASE, "SOURCE")
+    settings = read(config)
+    require(settings["base"] == BASE, "SOURCE")
+    schema = settings.get("modelEvidence")
+    models = dict(schema=schema, embedding={}, rerank={}) if schema is not None else None
     condition = sha256(config.read_bytes()).hexdigest() + "-" + mode
     loaded = read(root / "loaded.json")
     require(loaded == dict(documents=120, keywords=110, vectors=110, applied=100,
                            tombstones=10, lag=5, stale=5), "LOAD")
-    require(sha256((root / "loaded.json").read_bytes()).hexdigest() == read(config)["watermark"], "LOAD_DIGEST")
+    require(sha256((root / "loaded.json").read_bytes()).hexdigest() == settings["watermark"], "LOAD_DIGEST")
     times = defaultdict(list)
     rounds, runs, wire = [], set(), set()
     checks = 0
@@ -128,8 +185,9 @@ def audit(root, mode):
         identical = x["observed"]["input"] == y["observed"]["input"] and bool(left["RECALL"])
         if identical:
             same_input["questions"] += 1
-        for stage, field in SCORES.items():
-            kind, delta = compare(left[stage], right[stage], field)
+        changes = {s: compare(left[s], right[s], field) for s, field in SCORES.items()}
+        compare_models(models, schema, x, y, changes)
+        for stage, (kind, delta) in changes.items():
             drift[stage][kind] += 1
             drift[stage]["score"] += int(delta > 0)
             max_delta[stage] = max(max_delta[stage], delta)
@@ -146,7 +204,7 @@ def audit(root, mode):
                 "firstFailures", "secondFailures", "firstViolations", "secondViolations")), "UNHEALTHY")
         require(changed[stage] == repeat["differences"], "REPEAT_MISMATCH")
     return dict(mode=mode, traces=len(wire), checks=checks, drift=drift, maxDelta=max_delta,
-                sameRerankInput=same_input, millis={k: timing(v) for k, v in times.items()})
+                sameRerankInput=same_input, modelEvidence=models, millis={k: timing(v) for k, v in times.items()})
 
 
 if __name__ == "__main__":

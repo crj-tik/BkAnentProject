@@ -140,6 +140,7 @@ class RagBaselineFlowTest {
                     for (var trace : traces) {
                         assertTrue(ids.add(trace.required("rpcRequestId").asText()));
                         assertEquals(2, trace.at("/observed/attempts").size());
+                        assertTrue(trace.at("/observed/modelEvidence").isNull());
                     }
                     for (String stage : List.of("RECALL", "RERANK", "RETURN")) {
                         var run = JSON.readTree(dir.resolve(stage + ".json").toFile());

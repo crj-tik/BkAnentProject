@@ -21,7 +21,7 @@ final class RagDevCapture {
     record Attempt(RagRecallMode route, long nanos, List<Rank> ranks) { }
     record Sample(List<Attempt> attempts, int visibilityChecks, long visibilityNanos,
                   List<Hit> input, List<Rank> fused, List<Hit> output, List<Rank> reranked,
-                  RagDevModels.Totals modelAttempts) { }
+                  RagDevModels.Totals modelAttempts, RagDevModels.Evidence modelEvidence) { }
 
     private final RagDevModels models;
     private Path progress;
@@ -42,8 +42,9 @@ final class RagDevCapture {
                 StandardOpenOption.APPEND);
     }
 
-    void begin() {
+    void begin(String query) {
         models.checkWindow();
+        models.beginQuery(query);
         attempts.clear();
         input = output = List.of();
         checks = 0;
@@ -70,6 +71,7 @@ final class RagDevCapture {
                 (s, q, f, n, t) -> route(RagRecallMode.VECTOR, () -> vector.search(s, q, f, n, t)),
                 (q, candidates, profile) -> {
                     input = List.copyOf(candidates);
+                    models.expectRerank(q, input);
                     output = rerank.apply(q, candidates, profile);
                     return output;
                 }, (space, candidate) -> {
@@ -104,6 +106,6 @@ final class RagDevCapture {
                 input.stream().map(c -> RagLocalReplay.evidence(query, c, c)).toList(),
                 input.stream().map(Rank::of).toList(),
                 output.stream().map(c -> RagLocalReplay.evidence(query, c, c)).toList(),
-                output.stream().map(Rank::of).toList(), cost);
+                output.stream().map(Rank::of).toList(), cost, models.finishQuery(query.request().query(), !input.isEmpty()));
     }
 }

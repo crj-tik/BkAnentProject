@@ -345,8 +345,12 @@ public final class RagDataset {
     }
 
     static String digest(Path file) throws IOException {
+        return digest(Files.readAllBytes(file));
+    }
+
+    static String digest(byte[] bytes) {
         try {
-            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(file)));
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
         } catch (NoSuchAlgorithmException impossible) {
             throw new IllegalStateException(impossible);
         }

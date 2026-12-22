@@ -89,6 +89,62 @@ class T05AuditTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "DUPLICATE"):
             compare([a, a], [a, b], "rawRerank")
 
+    def with_models(self):
+        trace = deepcopy(self.trace)
+        trace["observed"].update(
+            modelAttempts=dict(embeddings=2, reranks=2),
+            modelEvidence=dict(embeddingRequests=["a" * 64], queryVectors=["b" * 64],
+                               rerankRequests=["c" * 64]))
+        return trace
+
+    def test_separates_vector_drift_from_route_drift_and_rerank_input_changes(self):
+        stats = dict(embedding={}, rerank={})
+        x, y = self.with_models(), self.with_models()
+        changes = dict(VECTOR=("order", .01), RERANK=("same", .02), RETURN=("same", .02))
+
+        def observe():
+            audit["compare_models"](stats, audit["MODEL_EVIDENCE"], x, y, changes)
+
+        observe()
+        self.assertEqual(dict(questions=1, routeScoreChanged=1, routeOrderOrMembersChanged=1),
+                         stats["embedding"]["sameRequestSameVector"])
+        self.assertEqual(dict(questions=1, rawScoreChanged=1, orderOrMembersChanged=0, returnChanged=0),
+                         stats["rerank"]["sameRequestSameEvidence"])
+        evidence = y["observed"]["modelEvidence"]
+        evidence["queryVectors"] = ["d" * 64]
+        evidence["rerankRequests"] = ["e" * 64]
+        observe()
+        self.assertEqual(1, stats["embedding"]["sameRequestChangedVector"]["questions"])
+        self.assertEqual(1, stats["rerank"]["requestChanged"]["questions"])
+        evidence["embeddingRequests"] = ["f" * 64]
+        evidence["rerankRequests"] = ["c" * 64]
+        y["observed"]["input"].reverse()
+        observe()
+        self.assertEqual(1, stats["embedding"]["requestChanged"]["questions"])
+        self.assertEqual(1, stats["rerank"]["sameRequestDifferentEvidence"]["questions"])
+        self.assertEqual(1, stats["rerank"]["sameRequestSameEvidence"]["questions"])
+
+    def test_evidence_has_explicit_version_and_one_digest_per_actual_query_call(self):
+        parse = audit["model_evidence"]
+        schema = audit["MODEL_EVIDENCE"]
+        self.assertIsNone(parse(self.trace["observed"], None))
+        obs = self.with_models()["observed"]
+        for version, data in ((schema, self.trace["observed"]), (None, obs), ("unknown", obs),
+                              (schema, obs | dict(modelAttempts=dict(embeddings=0, reranks=1)))):
+            with self.subTest(version=version), self.assertRaises(ValueError):
+                parse(data, version)
+        for change in [dict(queryVectors=[]), dict(queryVectors=["x" * 64]), dict(embeddingRequests=[None]),
+                       dict(embeddingRequests=["a" * 64] * 2), dict(rerankRequests=[]), dict(text="extra")]:
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                parse(obs | dict(modelEvidence=obs["modelEvidence"] | change), schema)
+        obs["input"] = []
+        with self.assertRaisesRegex(ValueError, "MODEL_DIGEST"):
+            parse(obs, schema)
+        obs["modelEvidence"]["rerankRequests"] = []
+        stats = dict(embedding={}, rerank={})
+        audit["compare_models"](stats, schema, dict(observed=obs), dict(observed=obs), dict(VECTOR=("same", 0)))
+        self.assertEqual({}, stats["rerank"])
+
 
 if __name__ == "__main__":
     unittest.main()

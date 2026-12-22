@@ -1,10 +1,15 @@
 package com.bkanent.rag.evaluation;
 
+import com.bkanent.common.rag.RagCandidate;
 import com.bkanent.common.rag.RagErrorCode;
 import com.bkanent.common.rag.RagException;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
+import org.springframework.ai.document.Document;
+import org.springframework.ai.embedding.EmbeddingModel;
+import org.springframework.ai.embedding.EmbeddingRequest;
+import org.springframework.ai.embedding.EmbeddingResponse;
 import org.springframework.beans.factory.config.BeanPostProcessor;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpRequest;
@@ -12,6 +17,7 @@ import org.springframework.http.client.*;
 import org.springframework.web.client.RestClient;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
@@ -32,8 +38,14 @@ final class RagDevModels implements BeanPostProcessor, ClientHttpRequestIntercep
     private final int limit;
     private boolean stopped;
     private int embeddings, reranks;
+    private String activeQuery;
+    private List<String> expectedDocuments = List.of();
+    private final List<String> embeddingRequests = new ArrayList<>();
+    private final List<String> queryVectors = new ArrayList<>();
+    private final List<String> rerankRequests = new ArrayList<>();
 
     record Totals(int embeddings, int reranks) { }
+    record Evidence(List<String> embeddingRequests, List<String> queryVectors, List<String> rerankRequests) { }
 
     RagDevModels(Path data, Path journal, int limit, Clock clock, Instant end) throws IOException {
         this.journal = Files.createFile(journal);
@@ -54,7 +66,77 @@ final class RagDevModels implements BeanPostProcessor, ClientHttpRequestIntercep
 
     @Override public Object postProcessAfterInitialization(Object bean, String name) {
         if ("ragProtectedRestClientBuilder".equals(name)) ((RestClient.Builder) bean).requestInterceptor(this);
+        if ("ragEmbeddingModel".equals(name) && limit > 0) return observe((EmbeddingModel) bean);
         return bean;
+    }
+
+    // 只观察原客户端已解析的返回值，不重读响应体，不改变原版调用次数或向量。
+    private EmbeddingModel observe(EmbeddingModel delegate) {
+        return new EmbeddingModel() {
+            @Override public EmbeddingResponse call(EmbeddingRequest request) {
+                var response = delegate.call(request);
+                recordVector(request, response);
+                return response;
+            }
+
+            @Override public float[] embed(Document document) { return delegate.embed(document); }
+            @Override public int dimensions() { return delegate.dimensions(); }
+        };
+    }
+
+    // 同一时间只放行一题。请求和返回在检索工作线程采集，主线程在 RPC 完成后取快照。
+    synchronized void beginQuery(String query) {
+        if (limit == 0) return;
+        if (activeQuery != null || !queries.contains(query)) deny();
+        activeQuery = query;
+        embeddingRequests.clear();
+        queryVectors.clear();
+        rerankRequests.clear();
+    }
+
+    synchronized void expectRerank(String query, List<RagCandidate> input) {
+        if (activeQuery == null) return;
+        if (!activeQuery.equals(query)) deny();
+        expectedDocuments = input.stream().map(RagCandidate::content).toList();
+    }
+
+    private synchronized void recordVector(EmbeddingRequest request, EmbeddingResponse response) {
+        if (activeQuery == null || request.getInstructions().equals(List.of(PROBE))) return;
+        if (!request.getInstructions().equals(List.of(activeQuery)) || response.getResults().size() != 1
+                || embeddingRequests.size() != queryVectors.size() + 1) deny();
+        queryVectors.add(vectorDigest(response.getResult().getOutput()));
+    }
+
+    static String vectorDigest(float[] vector) {
+        if (vector.length != 1024) throw new IllegalArgumentException("开发组向量维度异常");
+        var buffer = ByteBuffer.allocate(vector.length * Float.BYTES);
+        for (float value : vector) {
+            if (!Float.isFinite(value)) throw new IllegalArgumentException("开发组向量数值异常");
+            buffer.putFloat(value);
+        }
+        return digest(buffer.array());
+    }
+
+    private void recordRequest(String purpose, JsonNode body, byte[] bytes) {
+        if (activeQuery == null || purpose.endsWith("_PROBE")) return;
+        if ("EMBED_QUERY".equals(purpose)) {
+            if (!activeQuery.equals(body.get("input").get(0).textValue().strip())) deny();
+            embeddingRequests.add(digest(bytes));
+        } else {
+            if (!"RERANK_QUERY".equals(purpose) || !activeQuery.equals(body.get("query").textValue())
+                    || !JSON.valueToTree(expectedDocuments).equals(body.get("documents"))) deny();
+            rerankRequests.add(digest(bytes));
+        }
+    }
+
+    synchronized Evidence finishQuery(String query, boolean ranked) {
+        if (limit == 0) return null;
+        boolean gotRerank = !rerankRequests.isEmpty();
+        if (!query.equals(activeQuery) || queryVectors.isEmpty() || embeddingRequests.size() != queryVectors.size()
+                || gotRerank != ranked) deny();
+        activeQuery = null;
+        expectedDocuments = List.of();
+        return new Evidence(List.copyOf(embeddingRequests), List.copyOf(queryVectors), List.copyOf(rerankRequests));
     }
 
     synchronized Totals totals() { return new Totals(embeddings, reranks); }
@@ -101,6 +183,7 @@ final class RagDevModels implements BeanPostProcessor, ClientHttpRequestIntercep
             var json = JSON.reader().with(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
                     .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(bytes);
             String purpose = validate(request.getURI().toString(), json);
+            recordRequest(purpose, json, bytes);
             if (purpose.startsWith("EMBED")) embeddings++;
             else reranks++;
             // 先持久登记再发送，异常不退还。凭据和正文不进入计数文件。

@@ -83,3 +83,17 @@ docker compose up -d --wait rag-workbench
 - `maxAttempts` 为不超过 1300 的正整数，`expiresEpoch` 为两小时内的截止 Unix 秒。探针与 Spring 客户端重试共计，不得通过重启重置。同号重入、额度或时间不足、拒绝外发、水位异常、回放差异均停止。只在一次性 Java 进程通过标准输入传入受限数据库口令与模型 Key。
 
 实跑目录由控制台打印。`rag-service/target/` 下的 `models.log` 记录每次出站尝试的时间、用途和正文载荷字节数，`reports/` 内按授权模式分轮记录轨迹、计分、重复比较及健康模式组合。RECALL 是融合后重排输入，路内名次与原分在各次调用的有序 ranks。可见性校验计数不能代替完整 SQL 统计。只导出脱敏汇总。进程内签名调用、业务契约及离线 Memory 许可检查不能代替 T05-LIVE。未完成两轮或出现硬违例不解锁增强开发。
+
+### 逐题模型证据
+
+下次获准实跑时，`conditions.json` 用 `modelEvidence=sha256-f32be-v1` 声明格式。每题轨迹的 `observed.modelEvidence` 保存三组按调用次序排列的 SHA-256 摘要，关联本题的请求号及 RPC 编号。只在评测代码采集，不额外发请求。摘要留在本机。
+
+| 字段 | 取值位置 | 比较含义 |
+|---|---|---|
+| `embeddingRequests` | 通过模型、用途和题目校验的 HTTP 请求体字节 | 区分输入变化与同一输入返回不同向量 |
+| `queryVectors` | Spring AI 实际返回的 1024 个有限 float，按原顺序以大端 Float32 编码 | 不受响应 JSON 排版及额外元数据影响。相同向量仍有路内分数或次序差异时，继续查向量检索路径和索引状态 |
+| `rerankRequests` | 核对本题查询和完整候选正文顺序后的 HTTP 请求体字节，空池无调用 | 同时核对版本及证据，只在输入一致的组内统计独立的重排波动 |
+
+模型总尝试数仍含探针和索引，逐题摘要排除这两类调用。原始向量、HTTP 头和正文不进入摘要记录。手工复核用 `python -I -B scripts/verification/r01-t05-audit.py <reports目录> legacy`，版本化授权使用 `versioned`。仅对无重试的正常双路样本做归因统计，遇到证据缺失、次数不符或无法识别的格式会中止。历史轨迹未声明且未采集时，结果为 `modelEvidence: null`。
+
+复算报告中，`embedding` 分列请求变化、相同请求向量变化、相同请求向量相同三组的路内分数和排序变化。`rerank` 区分请求变化、空池状态变化、请求相同但证据不同以及二者均相同。两轮都为空池的题不进入重排统计。摘要仅辅助定位观察到差异的环节，不能证明供应商内部原因，也不替代 `RagOfflineScore --repeat` 的逐题全池核对。原始差异与停止条件见 [KI-425](rag-t05-dev-r01-report.md)。
