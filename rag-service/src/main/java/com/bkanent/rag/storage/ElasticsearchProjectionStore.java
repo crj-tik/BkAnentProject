@@ -62,10 +62,20 @@ public class ElasticsearchProjectionStore implements IndexSink {
 
     public List<RecallHit> search(RagSpaceDefinition space, String text, List<RagFilter> filters,
                                   int limit, Duration remaining) {
+        return searchExcluding(space, text, filters, limit, remaining, Set.of());
+    }
+
+    public List<RecallHit> searchExcluding(RagSpaceDefinition space, String text, List<RagFilter> filters,
+                                            int limit, Duration remaining, Set<String> excluded) {
         List<Query> conditions = filters.stream().filter(f -> f.op() != RagFilterOperator.CONTAINS_CI)
                 .map(this::condition).toList();
-        NativeQuery query = NativeQuery.builder().withQuery(q -> q.bool(b -> b
-                        .must(m -> m.match(match -> match.field("content").query(text))).filter(conditions)))
+        NativeQuery query = NativeQuery.builder().withQuery(q -> q.bool(b -> {
+                    b.must(m -> m.match(match -> match.field("content").query(text))).filter(conditions);
+                    // 补足原句时让后端跳过已见文档，避免再次取回同一页的前几条。
+                    if (!excluded.isEmpty()) b.mustNot(m -> m.terms(t -> t.field("documentId").terms(v ->
+                            v.value(excluded.stream().sorted().map(FieldValue::of).toList()))));
+                    return b;
+                }))
                 .withSort(s -> s.score(score -> score.order(SortOrder.Desc)))
                 .withSort(s -> s.field(field -> field.field("documentId").order(SortOrder.Asc)))
                 .withPageable(PageRequest.of(0, limit)).withTimeout(remaining).withTrackTotalHits(false).build();
@@ -91,7 +101,8 @@ public class ElasticsearchProjectionStore implements IndexSink {
                 EsProjection p = mapper.treeToValue(hit.path("_source"), EsProjection.class);
                 if (!hit.path("_score").isNumber() || !Double.isFinite(hit.path("_score").asDouble())) unavailable();
                 RecallHit decoded = ProjectionCodec.hit(p.documentId(), p.content(), p.metadata(), hit.path("_score").asDouble(), RagRecallMode.KEYWORD, space);
-                if (ProjectionFilters.matches(decoded.candidate().metadata(), filters)) result.add(decoded);
+                if (!excluded.contains(decoded.candidate().documentId())
+                        && ProjectionFilters.matches(decoded.candidate().metadata(), filters)) result.add(decoded);
             }
             return List.copyOf(result);
         }

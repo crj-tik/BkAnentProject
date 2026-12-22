@@ -26,6 +26,15 @@ public class RagRetrievalService {
     @FunctionalInterface public interface Recall {
         List<RecallHit> search(RagSpaceDefinition space, String query, List<RagFilter> filters, int limit, Duration remaining);
     }
+    @FunctionalInterface interface ScopedRecall extends Recall {
+        List<RecallHit> search(RagSpaceDefinition space, String query, List<RagFilter> filters, int limit,
+                               Duration remaining, Set<String> excluded);
+
+        @Override default List<RecallHit> search(RagSpaceDefinition space, String query, List<RagFilter> filters,
+                                                 int limit, Duration remaining) {
+            return search(space, query, filters, limit, remaining, Set.of());
+        }
+    }
     @FunctionalInterface public interface Rerank {
         List<RagCandidate> apply(String query, List<RagCandidate> candidates, com.bkanent.rag.rerank.RerankProfile profile);
     }
@@ -33,14 +42,14 @@ public class RagRetrievalService {
         Set<String> authorize(RagCandidateAuthorizationRequest request, MemoryRagAuthorizationScope scope);
     }
     private final RagSpaceRegistry registry;
-    private final Recall keyword;
-    private final Recall vector;
+    private final ScopedRecall keyword;
+    private final ScopedRecall vector;
     private final Rerank rerank;
     private final RagHitVisibility visibility;
     private final CandidateAuthorizer candidateAuthorizer;
     private final ThreadPoolExecutor workers;
     private final RagListingDispatcher dispatcher;
-    private final boolean factors;
+    private final RagListingPlan.Mode listingMode;
     private final RrfFusion fusion = new RrfFusion();
 
     @org.springframework.beans.factory.annotation.Autowired
@@ -50,7 +59,10 @@ public class RagRetrievalService {
             @Value("${rag.execution.max-concurrency:8}") int concurrency,
             @Value("${rag.execution.listing-ledger:single}") String listingLedger,
             @Value("${rag.execution.listing-dispatch:legacy}") String listingDispatch) {
-        this(registry, keyword::search, (s, q, f, n, d) -> vector.search(s, q, f, n), rerank::rerank,
+        this(registry, (s, q, f, n, d, ids) -> ids.isEmpty() ? keyword.search(s, q, f, n, d)
+                        : keyword.searchExcluding(s, q, f, n, d, ids),
+                (s, q, f, n, d, ids) -> ids.isEmpty() ? vector.search(s, q, f, n)
+                        : vector.searchExcluding(s, q, f, n, ids), rerank::rerank,
                 new RagHitVisibility(ledger, listingLedger), candidateAuthorizer, concurrency, listingDispatch);
     }
 
@@ -73,14 +85,22 @@ public class RagRetrievalService {
     RagRetrievalService(RagSpaceRegistry registry, Recall keyword, Recall vector,
             Rerank rerank, RagHitVisibility visibility, CandidateAuthorizer candidateAuthorizer, int concurrency,
             String listingDispatch) {
+        this(registry, (s, q, f, n, d, ids) -> keyword.search(s, q, f, n, d),
+                (s, q, f, n, d, ids) -> vector.search(s, q, f, n, d), rerank, visibility, candidateAuthorizer,
+                concurrency, listingDispatch);
+    }
+
+    RagRetrievalService(RagSpaceRegistry registry, ScopedRecall keyword, ScopedRecall vector,
+            Rerank rerank, RagHitVisibility visibility, CandidateAuthorizer candidateAuthorizer, int concurrency,
+            String listingDispatch) {
         this.registry = registry; this.keyword = keyword; this.vector = vector;
         this.rerank = rerank; this.visibility = visibility; this.candidateAuthorizer = candidateAuthorizer;
         if (concurrency < 2 || concurrency > 64) throw new RagException(RagErrorCode.INVALID_ARGUMENT, "maxConcurrency");
         workers = new ThreadPoolExecutor(concurrency, concurrency, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(concurrency),
                 task -> { Thread thread = new Thread(task, "rag-retrieval"); thread.setDaemon(true); return thread; },
                 new ThreadPoolExecutor.AbortPolicy());
-        factors = "factors-v1".equals(listingDispatch);
-        dispatcher = factors || "fixed-v1".equals(listingDispatch) ? new RagListingDispatcher(workers) : null;
+        listingMode = RagListingPlan.Mode.select(listingDispatch);
+        dispatcher = listingMode == RagListingPlan.Mode.LEGACY ? null : new RagListingDispatcher(workers);
     }
 
     /** Authentication/scope verification occurs in RPC before this non-public-network execution entry. */
@@ -199,16 +219,15 @@ public class RagRetrievalService {
                 request.rerankCandidates());
         RagErrorCode error = null;
         try {
-            var plan = RagListingPlan.create(request, factors, budget.remaining(budget.recall()), workers.getMaximumPoolSize());
-            if (factors && LOG.isDebugEnabled()) {
+            var plan = RagListingPlan.create(request, listingMode, budget.remaining(budget.recall()), workers.getMaximumPoolSize());
+            if (plan.intent() != null && LOG.isDebugEnabled()) {
                 LOG.debug("listingIntent={} reason={} decision={} branches={} reserveK={} reserveV={}",
                         plan.intent().kind(), plan.intent().reason(), plan.decision(), plan.branches().size(),
                         plan.keywordReserve(), plan.vectorReserve());
             }
             var stats = new ArrayList<RagStageStats>();
-            var checked = recallListing(space, filters, plan, budget, stats);
-            var initial = plan.expanded() ? RagListingEvidence.assess(plan.intent(), java.util.stream.Stream.concat(
-                    checked.keywords().stream(), checked.vectors().stream()).map(RecallHit::candidate).toList()) : null;
+            var recalled = recallListing(space, filters, plan, budget, stats, request.candidateLimit());
+            var checked = recalled.routes();
             long start = System.nanoTime();
             // 所有分支共用一个融合池。重排仍使用签名原句，证据统计不得改写原分或次序。
             var pool = fusion.fuse(checked.keywords(), checked.vectors(), request.fusion(), true, true, request.rerankCandidates());
@@ -223,12 +242,13 @@ public class RagRetrievalService {
             }
             var output = ranked.stream().limit(request.candidateLimit())
                     .map(c -> ProjectionCodec.publicCandidate(c, space)).toList();
-            if (initial != null) {
+            if (recalled.evidence() != null) {
                 var returned = RagListingEvidence.assess(plan.intent(), output);
-                LOG.debug("listingEvidence recalled={} returned={}", initial.coverage(), returned.coverage());
+                LOG.debug("listingEvidence recalled={} returned={}", recalled.evidence().coverage(), returned.coverage());
             }
             budget.remaining(budget.overall());
-            String strategy = plan.expanded() ? RagListingPlan.VERSION : RrfFusion.VERSION;
+            String strategy = !plan.expanded() ? RrfFusion.VERSION
+                    : listingMode == RagListingPlan.Mode.GAP ? RagListingGap.VERSION : RagListingPlan.VERSION;
             return new RagSearchResponse(1, request.requestId(), request.spaceId(), strategy,
                     request.requestedMode(), request.requestedMode(), false, List.of(), output, stats);
         } catch (RuntimeException failure) {
@@ -238,40 +258,56 @@ public class RagRetrievalService {
         } finally {
             budget.stop();
             if (LOG.isDebugEnabled()) LOG.debug("listingDispatch={} result={} budget={}",
-                    factors ? "factors-v1" : "fixed-v1", error == null ? "OK" : error.name(), budget.stats());
+                    listingMode.config, error == null ? "OK" : error.name(), budget.stats());
         }
     }
 
-    private RagHitVisibility.Routes recallListing(RagSpaceDefinition space, List<RagFilter> filters,
-            RagListingPlan plan, RagListingBudget budget, List<RagStageStats> stats) {
-        var raw = new ArrayList<RagHitVisibility.Routes>();
-        long keywordMillis = 0, vectorMillis = 0;
+    private RagListingRound.Pool recallListing(RagSpaceDefinition space, List<RagFilter> filters,
+            RagListingPlan plan, RagListingBudget budget, List<RagStageStats> stats, int limit) {
+        var round = new RagListingRound(plan);
         for (var branch : plan.branches()) {
             budget.reserveBranch(branch.keywords(), branch.vectors());
-            var routes = dispatcher.recall(budget,
-                    () -> keyword.search(space, branch.text(), filters, branch.keywords(), remaining(budget.recall())),
-                    () -> vector.search(space, branch.text(), filters, branch.vectors(), remaining(budget.recall())));
-            var k = routes.keywords().value();
-            var v = routes.vectors().value();
-            budget.acceptRecall(k.size(), v.size(), bytesHits(k) + bytesHits(v));
-            raw.add(new RagHitVisibility.Routes(k, v));
-            keywordMillis += routes.keywords().millis();
-            vectorMillis += routes.vectors().millis();
+            round.add(recallBranch(space, filters, branch, budget, Set.of()));
         }
-        var checked = dispatcher.one(budget, RagStage.LEDGER, budget.overall(),
-                () -> visibility.checkedBranches(space, raw, budget::beforeRead)).value();
-        if (plan.expanded() && LOG.isDebugEnabled()) {
-            for (int i = 0; i < checked.size(); i++) {
-                var branch = plan.branches().get(i);
-                LOG.debug("listingBranch={} keywordLimit={} vectorLimit={} rawK={} rawV={} allowedK={} allowedV={}",
-                        i, branch.keywords(), branch.vectors(), raw.get(i).keywords().size(), raw.get(i).vectors().size(),
-                        checked.get(i).keywords().size(), checked.get(i).vectors().size());
+        var pool = reviewListing(space, budget, round, -1);
+        if (listingMode == RagListingPlan.Mode.GAP && plan.expanded()) {
+            var gap = RagListingGap.decide(plan, pool.unique(), pool.evidence(), limit);
+            var branch = gap.branch();
+            var admission = branch == null ? null : budget.reserveSupplement(branch.keywords(), branch.vectors());
+            LOG.debug("listingGap={} stream={} admission={} unique={} initial={}", gap.reason(), gap.stream(),
+                    admission == null ? "SKIPPED" : admission.name(), pool.unique().size(), pool.evidence().coverage());
+            if (admission == RagListingBudget.Admission.RESERVED) {
+                Set<String> exclude = gap.reason() == RagListingGap.Reason.SHORTAGE
+                        ? pool.documentIds() : Set.of();
+                round.add(recallBranch(space, filters, branch, budget, exclude));
+                // 补检即使返回空池也要复核全部原始命中，不能沿用初查的删除和版本结论。
+                var reviewed = reviewListing(space, budget, round, gap.stream());
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("listingRecheck={} merged={}", reviewed.changeFrom(pool), reviewed.evidence().coverage());
+                }
+                pool = reviewed;
             }
         }
-        var merged = RagListingMerge.merge(checked);
-        stats.add(new RagStageStats(RagStage.KEYWORD, merged.keywords().size(), keywordMillis));
-        stats.add(new RagStageStats(RagStage.VECTOR, merged.vectors().size(), vectorMillis));
-        return merged;
+        round.recordStats(pool, stats);
+        return pool;
+    }
+
+    private RagListingDispatcher.Recall recallBranch(RagSpaceDefinition space, List<RagFilter> filters,
+            RagListingPlan.Branch branch, RagListingBudget budget, Set<String> excluded) {
+        var pair = dispatcher.recall(budget,
+                () -> keyword.search(space, branch.text(), filters, branch.keywords(), remaining(budget.recall()), excluded),
+                () -> vector.search(space, branch.text(), filters, branch.vectors(), remaining(budget.recall()), excluded));
+        var k = pair.keywords().value();
+        var v = pair.vectors().value();
+        budget.acceptRecall(k.size(), v.size(), bytesHits(k) + bytesHits(v));
+        return pair;
+    }
+
+    private RagListingRound.Pool reviewListing(RagSpaceDefinition space, RagListingBudget budget,
+                                               RagListingRound round, int supplementStream) {
+        var checked = dispatcher.one(budget, RagStage.LEDGER, budget.overall(),
+                () -> visibility.checkedBranches(space, round.raw(), budget::beforeRead)).value();
+        return round.review(checked, supplementStream);
     }
 
     private static long rerankBytes(String query, List<RagCandidate> candidates) {

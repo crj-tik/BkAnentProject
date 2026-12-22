@@ -385,6 +385,17 @@ class SpringAiMilvusDocumentStoreTest {
                 old.fields(), old.returnFields(), old.searchRoles(), old.adminRoles(), old.allowedClients(), old.limits(), old.rerankProfile());
         assertEquals(RagErrorCode.SPACE_NOT_READY, assertThrows(RagException.class, () -> store.store(changed)).code());
     }
+    @Test void refillKeepsMandatoryFilterAndUsesMetadataExclusions() {
+        var mandatory = new RagFilter("active", RagFilterOperator.EQ, RagValue.bool(true));
+        var explicit = new RagFilter("region", RagFilterOperator.EQ, RagValue.string("南区"));
+        var expression = new MilvusFilterExpressionConverter().convertExpression(
+                ProjectionFilters.vector(List.of(mandatory, explicit), Set.of("listing:2", "listing:1")));
+        assertTrue(expression.contains("metadata[\"active\"] == true"), expression);
+        assertTrue(expression.contains("metadata[\"region\"] == \"南区\""), expression);
+        assertTrue(expression.toLowerCase(Locale.ROOT).contains("metadata[\"documentid\"] not in"), expression);
+        assertTrue(expression.contains("\"listing:1\"") && expression.contains("\"listing:2\""), expression);
+    }
+
     @Test void realSpringAiConverterCannotBreakOutOfQuotedLiterals() {
         String value = "user\" || metadata[\"ownerId\"] != \"x\\";
         var filter = new RagFilter("ownerId", RagFilterOperator.EQ, RagValue.string(value));

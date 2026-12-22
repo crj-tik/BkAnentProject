@@ -55,10 +55,16 @@ public class SpringAiMilvusDocumentStore implements IndexSink {
     }
 
     public List<RecallHit> search(RagSpaceDefinition space, String query, List<RagFilter> filters, int limit) {
+        return searchExcluding(space, query, filters, limit, Set.of());
+    }
+
+    public List<RecallHit> searchExcluding(RagSpaceDefinition space, String query, List<RagFilter> filters,
+                                            int limit, Set<String> excluded) {
         SearchRequest request = SearchRequest.builder().query(query).topK(limit).similarityThresholdAll()
-                .filterExpression(ProjectionFilters.vector(filters)).build();
+                .filterExpression(ProjectionFilters.vector(filters, excluded)).build();
         return store(space).similaritySearch(request).stream()
                 .map(d -> ProjectionCodec.hit(d.getId(), d.getText(), d.getMetadata(), d.getScore(), RagRecallMode.VECTOR, space))
+                .filter(hit -> !excluded.contains(hit.candidate().documentId()))
                 .filter(hit -> ProjectionFilters.matches(hit.candidate().metadata(), filters)).toList();
     }
 

@@ -33,6 +33,7 @@ import static org.springframework.test.web.client.response.MockRestResponseCreat
 /** 仅联调本地链路。检索路和模型响应为替身，绝不产生 T05 实测报告。 */
 class RagListingFlowTest {
     private final AtomicInteger reranks = new AtomicInteger();
+    private final AtomicInteger refillCalls = new AtomicInteger();
     private final RagDevCaller caller = new RagDevCaller();
     private final Map<String, RagDocument> visible = new HashMap<>();
     private final Set<String> allowedText = new HashSet<>();
@@ -58,33 +59,50 @@ class RagListingFlowTest {
              var batched = context(fixture, "batch-v1", null);
              var scheduled = context(fixture, "batch-v1", "fixed-v1");
              var expanded = context(fixture, "batch-v1", "factors-v1");
+             var closedLoop = context(fixture, "batch-v1", "gap-v1");
              var unknown = context(fixture, "typo", "fixed-v1")) {
             var single = queries.stream().filter(q -> q.requestId().equals("dev-single-1")).findFirst().orElseThrow();
             verifyModelChain(fixture, homes, single, "fixed-v1", List.of(single.query()), List.of(100));
             String place = sample.query().substring(1, sample.query().indexOf("同一套房"));
             verifyModelChain(fixture, homes, sample, "factors-v1",
                     List.of(sample.query(), place + " 交通", place + " 学区", place + " 装修"), List.of(45, 15, 15, 15));
+            // 只允许一个现行房源。候选数足够，学区为暂无，补检必须保持同一对象和显式过滤。
+            var home = visible.values().stream().filter(doc -> doc.attributes().get("title").scalar()
+                    .equals(place + "·2栋")).findFirst().orElseThrow();
+            var id = new RagFilter("listingId", RagFilterOperator.EQ, home.attributes().get("listingId"));
+            var missing = new RagSearchRequest(1, "local-gap", SPACE, sample.query(), List.of(id), sample.recall(),
+                    sample.fusion(), true, sample.rerankCandidates(), 1, RagFailurePolicy.STRICT);
+            verifyModelChain(fixture, homes, missing, "gap-v1",
+                    List.of(sample.query(), place + " 交通", place + " 学区", place + " 装修", place + " 划片学校"),
+                    List.of(45, 15, 15, 15, 10));
             for (boolean versioned : List.of(false, true)) {
                 var reference = client(fixture, original, versioned);
                 var selected = client(fixture, batched, versioned);
                 var fixed = client(fixture, scheduled, versioned);
                 var factors = client(fixture, expanded, versioned);
+                var gaps = client(fixture, closedLoop, versioned);
                 var fallback = client(fixture, unknown, versioned);
                 long singleReads = 0, batchReads = 0, scheduledReads = 0;
-                int nonempty = 0, same = 0, independent = 0;
+                int nonempty = 0, same = 0, independent = 0, rechecked = 0;
+                int refillStart = refillCalls.get();
                 for (var query : queries) {
                     var before = run(fixture, reference, query);
                     var after = run(fixture, selected, query);
                     var dispatched = run(fixture, fixed, query);
                     assertEquals(after, dispatched, query.requestId());
                     var planned = run(fixture, factors, query);
+                    var reviewed = run(fixture, gaps, query);
                     if (query.requestId().startsWith("dev-same-") || query.requestId().startsWith("dev-independent-")) {
                         assertEquals("listing-factors-v1", planned.strategy(), query.requestId());
+                        assertEquals("listing-gap-v1", reviewed.strategy(), query.requestId());
+                        assertTrue(reviewed.reads() >= planned.reads() && reviewed.reads() <= 2);
+                        if (reviewed.reads() == 2) rechecked++;
                         if (query.requestId().startsWith("dev-same-")) same++;
                         else independent++;
                         assertTrue(planned.reads() <= 1);
                     } else {
                         assertEquals(dispatched, planned, query.requestId());
+                        assertEquals(dispatched, reviewed, query.requestId());
                     }
                     scheduledReads += dispatched.reads();
                     // 对照的是同一组模拟返回下的业务等价性，不设检索分数或相关性门槛。
@@ -98,6 +116,11 @@ class RagListingFlowTest {
                 assertTrue(batchReads > 0 && batchReads < singleReads);
                 assertEquals(20, same);
                 assertEquals(20, independent);
+                assertTrue(rechecked > 0 && rechecked <= 20);
+                int refills = refillCalls.get() - refillStart;
+                assertTrue(refills > 0 && refills <= rechecked * 2 && refills % 2 == 0);
+                System.out.printf("LOCAL_GAP versioned=%s queries=%d rechecked=%d refills=%d%n",
+                        versioned, queries.size(), rechecked, refills / 2);
                 System.out.printf("LOCAL_FACTORS versioned=%s queries=%d same=%d independent=%d%n",
                         versioned, queries.size(), same, independent);
                 int modes = 0;
@@ -114,6 +137,9 @@ class RagListingFlowTest {
                         var result = run(fixture, factors, request);
                         if (eligible) assertEquals("listing-factors-v1", result.strategy());
                         else assertEquals(before, result);
+                        var reviewed = run(fixture, gaps, request);
+                        if (eligible) assertEquals("listing-gap-v1", reviewed.strategy());
+                        else assertEquals(before, reviewed);
                         assertEquals(eligible ? 1 : before.reads(), after.reads());
                         modes++;
                     }
@@ -131,6 +157,7 @@ class RagListingFlowTest {
         try (var ctx = context(fixture, "batch-v1", dispatch, model.store())) {
             for (boolean versioned : List.of(false, true)) {
                 var result = run(fixture, client(fixture, ctx, versioned), query);
+                if (dispatch.equals("gap-v1")) assertEquals(2, result.reads());
                 var hit = result.candidates().stream().filter(c -> c.documentId().equals(model.documentId()))
                         .findFirst().orElseThrow();
                 assertNotNull(hit.keywordScore());
@@ -176,10 +203,23 @@ class RagListingFlowTest {
     }
 
     private AnnotationConfigApplicationContext context(RagReplayFixture fixture, String mode, String dispatch) {
-        var milvus = mock(SpringAiMilvusDocumentStore.class);
+        var milvus = localStore(SpringAiMilvusDocumentStore.class, fixture, RagRecallMode.VECTOR);
         when(milvus.search(any(), anyString(), anyList(), anyInt())).thenAnswer(call ->
                 fixture.recall(RagRecallMode.VECTOR, call.getArgument(1), call.getArgument(2), call.getArgument(3)));
         return context(fixture, mode, dispatch, milvus);
+    }
+
+    private <T> T localStore(Class<T> type, RagReplayFixture fixture, RagRecallMode route) {
+        // 同一评测源集也要能对冻结原版编译。仅按新增方法名提供替身，不引用新版生产接口。
+        return mock(type, invocation -> {
+            if (!invocation.getMethod().getName().equals("searchExcluding")) return RETURNS_DEFAULTS.answer(invocation);
+            Set<String> excluded = invocation.getArgument(invocation.getArguments().length - 1);
+            assertFalse(excluded.isEmpty());
+            refillCalls.incrementAndGet();
+            int limit = invocation.getArgument(3);
+            return fixture.recall(route, invocation.getArgument(1), invocation.getArgument(2), 500).stream()
+                    .filter(h -> !excluded.contains(h.candidate().documentId())).limit(limit).toList();
+        });
     }
 
     private AnnotationConfigApplicationContext context(RagReplayFixture fixture, String mode, String dispatch,
@@ -190,7 +230,7 @@ class RagListingFlowTest {
         if (mode != null) environment.setProperty("rag.execution.listing-ledger", mode);
         if (dispatch != null) environment.setProperty("rag.execution.listing-dispatch", dispatch);
         ctx.setEnvironment(environment);
-        var es = mock(ElasticsearchProjectionStore.class);
+        var es = localStore(ElasticsearchProjectionStore.class, fixture, RagRecallMode.KEYWORD);
         when(es.search(any(), anyString(), anyList(), anyInt(), any())).thenAnswer(call ->
                 fixture.recall(RagRecallMode.KEYWORD, call.getArgument(1), call.getArgument(2), call.getArgument(3)));
         ctx.registerBean(RagSpaceRegistry.class, () -> fixture, bean -> bean.setDestroyMethodName(""));

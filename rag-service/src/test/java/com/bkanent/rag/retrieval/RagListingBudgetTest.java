@@ -65,6 +65,48 @@ class RagListingBudgetTest {
     }
 
     @Test
+    void optionalWindowReservesRerankTimeAndDoesNotRenewAuthorization() {
+        var shortWindow = initialReview(55, 149);
+        assertEquals(RagListingBudget.Admission.TIME, shortWindow.reserveSupplement(1, 1));
+        assertEquals(3, shortWindow.stats().reservedKeywords());
+        assertEquals(55 * MS, shortWindow.prepareRerank(1, 10));
+        var noText = initialReview(110, 300);
+        assertEquals(RagListingBudget.Admission.TEXT, noText.reserveSupplement(1, 1));
+        var expired = initialReview(110, 100);
+        now.set(61 * MS);
+        assertEquals(RagListingBudget.Admission.TIME, expired.reserveSupplement(1, 1));
+        now.set(110 * MS);
+        assertEquals(RagErrorCode.AUTHENTICATION_EXPIRED, assertThrows(RagException.class,
+                () -> expired.reserveSupplement(1, 1)).code());
+    }
+
+    @Test
+    void onlyOneSupplementAuthorizesOneNewLedgerReview() {
+        var request = initialReview(80, 297);
+        assertThrows(RagException.class, () -> request.begin(RagStage.LEDGER, request.overall(), now.get()));
+        assertEquals(RagListingBudget.Admission.CAPACITY, request.reserveSupplement(2, 1));
+        assertEquals(RagListingBudget.Admission.RESERVED, request.reserveSupplement(1, 1));
+        assertEquals(49 * MS, request.recall());
+        assertThrows(RagException.class, () -> request.reserveBranch(1, 1));
+        assertThrows(RagException.class, () -> request.acceptRecall(1, 1, 4));
+        request.acceptRecall(1, 1, 3);
+        request.begin(RagStage.LEDGER, request.overall(), now.get());
+        assertEquals(RagListingBudget.Admission.CAPACITY, request.reserveSupplement(1, 1));
+        assertThrows(RagException.class, () -> request.begin(RagStage.LEDGER, request.overall(), now.get()));
+        assertEquals(300, request.stats().recallBytes());
+    }
+
+    private RagListingBudget initialReview(long window, int bytes) {
+        var request = new RagListingBudget(now::get, limits, 0, 120 * MS, window * MS, 4, 4, 4);
+        for (int i = 0; i < 3; i++) {
+            request.reserveBranch(1, 1);
+            request.acceptRecall(1, 0, i == 0 ? bytes : 0);
+        }
+        request.begin(RagStage.LEDGER, request.overall(), now.get());
+        return request;
+    }
+
+    @Test
     void earlierUpstreamOrAuthorizationDeadlineStopsFurtherReadsAndRanking() {
         now.set(98 * MS);
         assertEquals(110 * MS, budget.prepareRerank(1, 10));

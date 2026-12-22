@@ -32,6 +32,8 @@ final class RagListingBudget {
     private int branchKeywords;
     private int branchVectors;
     private boolean pending;
+    private boolean supplement;
+    private long supplementDeadline;
     private int keywordHits;
     private int vectorHits;
     private int ledgerReads;
@@ -61,7 +63,7 @@ final class RagListingBudget {
     }
 
     long overall() { return overall; }
-    long recall() { return recall; }
+    synchronized long recall() { return supplement ? supplementDeadline : recall; }
 
     synchronized long remaining(long deadline) {
         long now = clock.getAsLong();
@@ -76,10 +78,34 @@ final class RagListingBudget {
     synchronized void reserveBranch(int k, int v) {
         remaining(recall);
         // 前一批双路均返回才可开下一批，未命中也不退回已派发额度。
-        if (pending || branches >= 4 || k < 1 || v < 1 || k > keywords - reservedKeywords
+        if (pending || supplement || branches >= 4 || attempts.containsKey(RagStage.LEDGER)
+                || k < 1 || v < 1 || k > keywords - reservedKeywords
                 || v > vectors - reservedVectors) {
             throw new RagException(RagErrorCode.INVALID_ARGUMENT, "recallPlan");
         }
+        debit(k, v);
+    }
+
+    enum Admission { RESERVED, CAPACITY, TIME, TEXT }
+
+    synchronized Admission reserveSupplement(int k, int v) {
+        remaining(overall);
+        // 只有首轮账本已完成且尚未重排的请求可以再开一批，整次只可预扣一次。
+        if (supplement || pending || branches < 3 || attempts.getOrDefault(RagStage.LEDGER, 0) != 1
+                || rerankCount != 0 || k < 1 || v < 1 || k > keywords - reservedKeywords || v > vectors - reservedVectors) {
+            return Admission.CAPACITY;
+        }
+        if (recallBytes >= limits.maxRecallUtf8Bytes()) return Admission.TEXT;
+        // 不续期。给重排保留完整配置窗口，另留一个毫秒计时单位给返回检查。
+        long latest = Math.min(recall, overall - TimeUnit.MILLISECONDS.toNanos(limits.rerankTimeoutMillis() + 1));
+        if (latest - clock.getAsLong() < TimeUnit.MILLISECONDS.toNanos(1)) return Admission.TIME;
+        supplementDeadline = latest;
+        supplement = true;
+        debit(k, v);
+        return Admission.RESERVED;
+    }
+
+    private void debit(int k, int v) {
         branches++;
         pending = true;
         branchKeywords = k;
@@ -94,14 +120,16 @@ final class RagListingBudget {
         boolean route = stage == RagStage.KEYWORD || stage == RagStage.VECTOR;
         int used = (route ? branchAttempts : attempts).getOrDefault(stage, 0);
         // 各分支每路和整次重排分别只允许一次瞬时重试，账本不重试。
-        if (used >= (stage == RagStage.LEDGER ? 1 : 2)) throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
-        if (used == 0) queuedNanos += Math.max(0, clock.getAsLong() - enqueued);
+        if (used >= 2 || (stage == RagStage.LEDGER && (pending || used != (supplement ? 1 : 0)))) {
+            throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+        }
+        if (used == 0 || stage == RagStage.LEDGER) queuedNanos += Math.max(0, clock.getAsLong() - enqueued);
         if (route) branchAttempts.put(stage, used + 1);
         attempts.merge(stage, 1, Integer::sum);
     }
 
     synchronized void acceptRecall(int keywordCount, int vectorCount, long bytes) {
-        remaining(recall);
+        remaining(recall());
         if (keywordCount < 0 || vectorCount < 0 || keywordCount > keywords - keywordHits
                 || vectorCount > vectors - vectorHits
                 || branches > 0 && (!pending || keywordCount > branchKeywords || vectorCount > branchVectors)) {

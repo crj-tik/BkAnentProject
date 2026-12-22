@@ -20,7 +20,7 @@ final class RagListingEvidence {
         @Override public String toString() { return "Key[goal=" + goal + "]"; }
     }
     record Coverage(int covered, int required, Map<State, Integer> counts) { }
-    record Assessment(Map<Key, State> cells, Coverage coverage) {
+    record Assessment(Map<Key, State> cells, Coverage coverage, Set<Aspect> available) {
         @Override public String toString() { return coverage.toString(); }
     }
 
@@ -28,10 +28,16 @@ final class RagListingEvidence {
         var required = intent.required();
         var cells = new HashMap<Key, State>();
         var counts = new EnumMap<State, Integer>(State.class);
+        var available = java.util.EnumSet.noneOf(Aspect.class);
         var independent = new HashSet<Integer>();
         int best = 0;
         for (var doc : candidates) {
             var fields = Fields.read(doc.content());
+            if (fields.matches("")) {
+                for (var goal : required) {
+                    if (fields.values().containsKey(goal.aspect().label)) available.add(goal.aspect());
+                }
+            }
             int supported = 0;
             for (int i = 0; i < required.size(); i++) {
                 var goal = required.get(i);
@@ -48,7 +54,8 @@ final class RagListingEvidence {
             best = Math.max(best, supported);
         }
         int covered = intent.kind() == Kind.INDEPENDENT ? independent.size() : best;
-        return new Assessment(Map.copyOf(cells), new Coverage(covered, required.size(), Map.copyOf(counts)));
+        return new Assessment(Map.copyOf(cells), new Coverage(covered, required.size(), Map.copyOf(counts)),
+                Set.copyOf(available));
     }
 
     private static final Pattern EMPTY = Pattern.compile("暂无|未知|待核|待定|撤回|未提供|不详|待补|没有记录|无资料|无信息");

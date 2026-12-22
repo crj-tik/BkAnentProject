@@ -72,6 +72,10 @@ public final class ProjectionFilters {
     }
 
     public static Filter.Expression vector(List<RagFilter> filters) {
+        return vector(filters, Set.of());
+    }
+
+    static Filter.Expression vector(List<RagFilter> filters, Set<String> excluded) {
         FilterExpressionBuilder builder = new FilterExpressionBuilder();
         FilterExpressionBuilder.Op combined = null;
         for (RagFilter f : filters) {
@@ -84,6 +88,11 @@ public final class ProjectionFilters {
                 case CONTAINS_CI -> null;
             };
             if (next != null) combined = combined == null ? next : builder.and(combined, next);
+        }
+        // 排除项只收窄检索范围，不能替代原有授权过滤。文档标识也必须按字面量编码。
+        if (!excluded.isEmpty()) {
+            var unseen = builder.nin("documentId", excluded.stream().sorted().map(ProjectionFilters::vectorLiteral).toArray());
+            combined = combined == null ? unseen : builder.and(combined, unseen);
         }
         return combined == null ? null : combined.build();
     }

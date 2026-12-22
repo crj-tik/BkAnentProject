@@ -4865,3 +4865,11 @@
 **根因**　不同查询的原分不可相加，同一文档在多个分支出现也只能为每路投一票。若按 ID 提前去重，旧版本可能抢占有效命中。若把多个房源的资料拼在一起，同一套房的要求会被误判为完整。独立目标须按自己的对象取证，重排或截断会让初查证据从返回池消失。证据统计只用于定位这些差异，不能改写分数。
 
 **位置与关联**　`RagListingQuery`、`RagListingPlan`、`RagListingBudget`、`RagHitVisibility.checkedBranches`、`RagListingMerge`、`RagListingEvidence`、`RagRetrievalService.listing`。参见[多因素首轮](rag-listing-functional-flow.md#多因素首轮)、LR-559、LR-560、KI-425。
+
+## LR-562 补足候选与定向补检共用一次机会，空补检也要复核合并池
+
+**结论**　仅 `gap-v1` 在首轮批读完成后检查补检条件。合格唯一文档少于输出上限时优先补原句，两路在后端排除首轮合格 ID。数量足够才选择一个必要因素。保留同一对象、原过滤及共享时限，补检结果接在对应的名次流末尾。补检后全部原始命中重新检查账本，重排与截断只执行一轮。
+
+**根因**　用较小配额原样重查可能只得到首轮前几条。补检期间，首轮候选可能撤回、删除或换版，新增结果为空也不能证明原许可仍成立。复用原结论会把失效正文交给重排。按文档及修订统计留存、剔除和新增，可以识别同一文档换版后数量不变的情况。
+
+**位置与关联**　`RagListingGap`、`RagListingBudget.reserveSupplement`、`RagListingRound`、`RagRetrievalService.recallListing`、`ElasticsearchProjectionStore.searchExcluding`、`SpringAiMilvusDocumentStore.searchExcluding`。参见[补检闭环](rag-listing-functional-flow.md#补检闭环)、LR-559、LR-560、LR-561。

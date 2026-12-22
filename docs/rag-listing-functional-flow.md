@@ -7,7 +7,7 @@
 在仓库根目录使用 Java 17 和已缓存 Maven 依赖运行。用例自行生成开发组，使用独立 H2 内存库，不读取真实凭据，不启动 Docker，不调用外部模型。
 
 ```powershell
-mvn -o -B -ntp -gs .mvn-settings.xml -s .mvn-settings.xml -pl rag-service -am "-Dsurefire.failIfNoSpecifiedTests=false" "-Dtest=RagListing*Test,RagHitVisibilityTest,RagIndexLifecycleTest,RagRetrievalServiceTest,RagFixedListingFlowTest,RagRpcBoundaryTest,RagAccessControlTest,SpringAiMilvusDocumentStoreTest" test
+mvn -o -B -ntp -gs .mvn-settings.xml -s .mvn-settings.xml -pl rag-service -am "-Dsurefire.failIfNoSpecifiedTests=false" "-Dtest=RagListing*Test,RagHitVisibilityTest,RagIndexLifecycleTest,RagRetrievalServiceTest,RagFixedListingFlowTest,RagRpcBoundaryTest,RagAccessControlTest,SpringAiMilvusDocumentStoreTest,ElasticsearchProjectionStoreTest" test
 ```
 
 [RagListingFlowTest](../rag-service/src/test/java/com/bkanent/rag/evaluation/RagListingFlowTest.java) 经过进程内签名和序列化、RAG RPC 提供者、权限与过滤校验、双路召回、账本检查、RRF 融合、可选重排、截断和公开字段过滤。使用真实重排客户端，HTTP 响应由内存模拟。测试只打印分组计数，不生成真实基线报告。
@@ -31,6 +31,7 @@ mvn -o -B -ntp -gs .mvn-settings.xml -s .mvn-settings.xml -pl rag-service -am "-
 | `batch-v1` | 缺省、`legacy` 或未知 | 原调度、批读账本 |
 | `batch-v1` | `fixed-v1` | 共享时限的原句双路调度、批读账本 |
 | `batch-v1` | `factors-v1` | 满足拆分条件时执行多因素首轮，其余执行原句固定计划 |
+| `batch-v1` | `gap-v1` | 多因素首轮通过账本后判断是否补检，至多追加一批双路 |
 
 `rag.execution.listing-ledger` 缺省为 `single`。仅显式的 `batch-v1` 对 `listing.knowledge` 严格双路加重排请求生效。单路、不重排、允许降级、需要私有许可或其他空间继续逐条核对。开关按服务实例初始化，未修改 Nacos 或任何运行中实例。恢复缺省配置即可在下次初始化时切回逐条读取。
 
@@ -61,7 +62,35 @@ mvn -o -B -ntp -gs .mvn-settings.xml -s .mvn-settings.xml -pl rag-service -am "-
 3. 两路按原权重 RRF 融合，最多取 `rerankCandidates` 条交给原句重排，再按 `candidateLimit` 截断。实际分解返回 `listing-factors-v1`，原句保持 `rrf-v1`。候选评分版本、原分和公开字段规则不变。
 4. [证据检查](../rag-service/src/main/java/com/bkanent/rag/retrieval/RagListingEvidence.java) 只认房源投影首行的可归属资料。标题按对象全名或“对象·楼栋”匹配。缺失、反驳、冲突和仅描述出现分别计数。分别核对复核后的召回池与截断后的公开候选，覆盖不影响排序。DEBUG 可查 `listingIntent`、`listingBranch`、`listingEvidence` 和 `listingDispatch` 的分类与汇总，日志不含原文、身份或文档 ID。
 
-没有启用补检、效果调参、外部调用或部署。本地联调不替代 T05-DEV、T05-LIVE、T13 或 T17 的正式对照。
+## 补检闭环
+
+仅在测试进程选择 `rag.execution.listing-ledger=batch-v1` 与 `rag.execution.listing-dispatch=gap-v1`。实际分解使用 `listing-gap-v1`，即使本题无需补检也保留该策略版本。未分解保持 `rrf-v1`。切回 `factors-v1` 即恢复无补检的首轮。
+
+| 首轮逐命中复核后的情况 | 执行方式 |
+|---|---|
+| 合格唯一文档数少于 `candidateLimit` | 优先补原句。ES 与 Milvus 在原过滤基础上排除已合格的 ID，仍允许先前仅命中过旧版的房源以当前修订入池 |
+| 数量足够，必要因素缺证 | 同一房源只从单篇覆盖最多的现行版本找缺项。独立目标按各自对象取证。按原文顺序选择第一个可补的必要因素，保留原对象 |
+| 已齐全、无可用字段、没有新表达、只有反证或冲突 | 直接进入融合，不为该项追加请求 |
+| 任一路无预留、召回文本额度已耗尽或时间不足 | 停止可选补检。整体超时、授权失效、已派发分支或复核失败仍按严格规则终止 |
+
+原句补足和定向补检合计最多一次。三因素每路 100 的示例最多派发 45、15、15、15、10。两因素沿用 60、20、20，没有预留。三因素预留不得挤占承诺返回容量。两路无法各留一个名额时取消预留。补检与首轮共享召回截止点和累计文本上限，另扣除完整重排窗口及一个毫秒的返回检查余量。这是本地时限检查，正式余量须在真实链路校准。
+
+补检后即使没有新命中，也要将两轮原始命中一起交给最新账本。每路补检结果接在原句或对应因素流末尾，继续采用同一套去重与 RRF 规则。非空池只用原句做一次逻辑重排。截断后复算覆盖，不再发起检索。DEBUG 中 `listingGap` 记录原因、目标序号和预算决定，`listingRecheck` 按文档版本记录保留、剔除与新增数量，`listingEvidence` 记录重排前和最终返回时的覆盖。
+
+**本地实测**　旧授权、版本化授权各跑 120 道开发题和 12 种模式组合。每种授权各有 10 题因候选不足而补原句并二次复核。另取一套学区为“暂无”的合成房源，显式限定房源 ID、返回 1 条。两种授权都向同一对象补查“划片学校”，逐次核对五条向量查询的文本、配额、过滤与向量。模拟数据库、搜索后端和模型响应，未调用外部模型或部署。
+
+[专项测试](../rag-service/src/test/java/com/bkanent/rag/retrieval/RagListingGapTest.java)另覆盖独立目标、反证、冲突、无等义词、版本切换、补检期间删除、空补检、二次账本故障、超时与重排截断。[预算测试](../rag-service/src/test/java/com/bkanent/rag/retrieval/RagListingBudgetTest.java)使用可控时间核对授权过期、候选和累计字节上限。
+
+**本地版本记录**　补检词典只将未限定的交通、学区、装修分别改写为出行、划片学校、装潢。地铁、公交等具体要求不放宽。以下为本次联调的 Git 文件对象标识，可用 `git hash-object` 复核。
+
+| 文件 | 对象标识 |
+|---|---|
+| `RagListingGap.java` 补检与等义词 | `5d938b20e9696f6b03ec16b11ff44926a21ca707` |
+| `RagListingPlan.java` 开关与配额 | `7d38317941aa1d51e5aa593995a081e5067d232b` |
+| `RagListingQuery.java` 查询规则 | `489c52ebb525e0862206a25d460d61a7ed7b1247` |
+| `nacos/rag-service.yaml` 未发布的原模板 | `e085cf457c68505ab2d987630eb69c6ec134485e` |
+
+T05-DEV、T05-LIVE、T13 和正式 T17 仍待通过。正式候选 F、配置和词典的冻结留待同条件对照，当前记录不用于质量验收。
 
 ## 后续接入自部署模型
 

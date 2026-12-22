@@ -72,6 +72,7 @@ final class RagVectorFlowFixture {
         // 本地没有集合，跳过结构探测，查询仍走生产 Spring AI 与 MilvusVectorStore。
         doNothing().when(store).verifySchema(any());
         var home = Arrays.stream(homes).filter(h -> h.state().equals("VISIBLE"))
+                .filter(h -> RagDatasetAudit.matches(h.history().get(0).document(), query.filters()))
                 .filter(h -> query.query().contains(h.history().get(0).document().attributes()
                         .get("title").scalar().split("·")[0])).findFirst().orElseThrow();
         documentId = home.documentId();
@@ -94,6 +95,7 @@ final class RagVectorFlowFixture {
             assertEquals(schema.collection(), param.getCollectionName());
             assertEquals(limits.get(index % limits.size()), param.getTopK());
             assertTrue(param.getExpr().contains("active"));
+            for (var filter : query.filters()) assertTrue(param.getExpr().contains(filter.field()));
             assertEquals(1, param.getVectors().size());
             var values = (List<?>) param.getVectors().get(0);
             assertEquals(embedding.length, values.size());

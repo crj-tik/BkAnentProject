@@ -11,6 +11,17 @@ import java.util.concurrent.TimeUnit;
 record RagListingPlan(RagListingQuery.Intent intent, List<Branch> branches,
                       int keywordReserve, int vectorReserve, Decision decision) {
     static final String VERSION = "listing-factors-v1";
+    enum Mode {
+        LEGACY("legacy"), FIXED("fixed-v1"), FIRST("factors-v1"), GAP("gap-v1");
+
+        final String config;
+        Mode(String config) { this.config = config; }
+
+        static Mode select(String value) {
+            for (var mode : values()) if (mode.config.equals(value)) return mode;
+            return LEGACY;
+        }
+    }
     enum Decision { FIXED, ORIGINAL, CAPACITY, TIME, CONCURRENCY, DUPLICATE, EXPANDED }
 
     record Branch(String text, int keywords, int vectors) {
@@ -19,10 +30,10 @@ record RagListingPlan(RagListingQuery.Intent intent, List<Branch> branches,
 
     RagListingPlan { branches = List.copyOf(branches); }
 
-    static RagListingPlan create(RagSearchRequest request, boolean enabled, long remainingNanos, int concurrency) {
+    static RagListingPlan create(RagSearchRequest request, Mode mode, long remainingNanos, int concurrency) {
         int k = request.recall().keywordCandidates(), v = request.recall().vectorCandidates();
         var original = new Branch(request.query(), k, v);
-        if (!enabled) return single(original, null, Decision.FIXED);
+        if (mode != Mode.FIRST && mode != Mode.GAP) return single(original, null, Decision.FIXED);
         var intent = RagListingQuery.parse(original.text());
         var required = intent.required();
         int n = required.size();
@@ -35,9 +46,11 @@ record RagListingPlan(RagListingQuery.Intent intent, List<Branch> branches,
         int percent = n == 3 ? 15 : 20;
         int dk = k * percent / 100, dv = v * percent / 100;
         if (dk == 0 || dv == 0) return single(original, intent, Decision.CAPACITY);
-        // 不允许预留挤占约定返回容量。首轮结束后不回收未使用的额度。
+        // 不允许预留挤占约定返回容量。补检必须同时派发两路，不能留下孤立的单路额度。
         int spare = k + v - request.candidateLimit();
+        if (mode == Mode.GAP && (spare < 2 || k < 10 || v < 10)) spare = 0;
         int rk = n == 3 ? Math.min(k / 10, spare) : 0;
+        if (mode == Mode.GAP && rk > 0 && rk == spare) rk--;
         int rv = n == 3 ? Math.min(v / 10, spare - rk) : 0;
         var branches = new ArrayList<Branch>();
         branches.add(new Branch(original.text(), k - n * dk - rk, v - n * dv - rv));

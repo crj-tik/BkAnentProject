@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 import static com.bkanent.rag.retrieval.RagListingPlan.Decision;
+import static com.bkanent.rag.retrieval.RagListingPlan.Mode;
 import static com.bkanent.rag.retrieval.RagListingQuery.*;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -22,7 +23,7 @@ class RagListingQueryTest {
     }
 
     private RagListingPlan plan(String text, int k, int v, int limit) {
-        return RagListingPlan.create(query(text, k, v, limit), true, TimeUnit.SECONDS.toNanos(1), 3);
+        return RagListingPlan.create(query(text, k, v, limit), Mode.FIRST, TimeUnit.SECONDS.toNanos(1), 3);
     }
 
     @Test
@@ -82,9 +83,9 @@ class RagListingQueryTest {
     void insufficientResourcesKeepOneOriginalBranch() {
         assertEquals(Decision.CAPACITY, plan(THREE, 6, 100, 5).decision());
         var q = query(THREE, 100, 100, 5);
-        assertEquals(Decision.TIME, RagListingPlan.create(q, true, 100, 3).decision());
-        assertEquals(Decision.CONCURRENCY, RagListingPlan.create(q, true, 10_000_000, 2).decision());
-        assertEquals(Decision.FIXED, RagListingPlan.create(q, false, 10_000_000, 3).decision());
+        assertEquals(Decision.TIME, RagListingPlan.create(q, Mode.FIRST, 100, 3).decision());
+        assertEquals(Decision.CONCURRENCY, RagListingPlan.create(q, Mode.FIRST, 10_000_000, 2).decision());
+        assertEquals(Decision.FIXED, RagListingPlan.create(q, Mode.FIXED, 10_000_000, 3).decision());
     }
 
     @ParameterizedTest

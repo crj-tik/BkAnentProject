@@ -17,6 +17,30 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
 class ElasticsearchProjectionStoreTest {
+    @Test
+    void originalRefillExcludesSeenIdsInTheBackendWithoutReplacingScope() throws Exception {
+        var mapper = new ObjectMapper();
+        var reader = mock(ElasticsearchDeadlineReader.class);
+        var store = new ElasticsearchProjectionStore(registry(), mock(ElasticsearchOperations.class), mapper, reader);
+        var response = mock(org.elasticsearch.client.Response.class);
+        when(response.getEntity()).thenReturn(new org.apache.http.entity.StringEntity("{\"hits\":{\"hits\":[]}}"));
+        when(reader.read(any(), any(), anyInt())).thenReturn(response);
+        var mandatory = new RagFilter("active", RagFilterOperator.EQ, RagValue.bool(true));
+        var explicit = new RagFilter("region", RagFilterOperator.EQ, RagValue.string("南区"));
+        store.searchExcluding(space(), "原句", List.of(mandatory, explicit), 10, java.time.Duration.ofSeconds(1),
+                Set.of("listing:2", "listing:1"));
+        var sent = ArgumentCaptor.forClass(org.elasticsearch.client.Request.class);
+        verify(reader).read(sent.capture(), any(), anyInt());
+        var body = mapper.readTree(sent.getValue().getEntity().getContent());
+        var query = body.required("query").required("bool");
+        assertEquals(10, body.required("size").asInt());
+        assertTrue(query.required("must").toString().contains("原句"));
+        assertTrue(query.required("filter").toString().contains("metadata.active"));
+        assertTrue(query.required("filter").toString().contains("metadata.region"));
+        assertEquals(List.of("listing:1", "listing:2"),
+                mapper.convertValue(query.at("/must_not/0/terms/documentId"), List.class));
+    }
+
     @Test void writesCompleteProjectionAndExplicitMappingWithoutEntityOrRpc() throws Exception {
         ElasticsearchOperations operations = mock(ElasticsearchOperations.class);
         var store = new ElasticsearchProjectionStore(registry(), operations, new ObjectMapper(), mock(ElasticsearchDeadlineReader.class));
