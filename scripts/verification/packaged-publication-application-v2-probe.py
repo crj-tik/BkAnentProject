@@ -26,6 +26,27 @@ call,login=fixture['call'],fixture['login']
 target=(w/'application-v2-target').read_text().strip()
 queue_mode=(w/'application-v2-queue-probe').is_file()
 loss_mode=(w/'application-v2-loss-probe').is_file()
+restore_mode=(w/'application-v2-site-restore-probe').is_file()
+
+def site_path(app):
+    return '/marketing/publication/v2/applications/'+app
+
+def exact_recovery(recovered,original,broker,operator):
+    stale=recovered['staleApplication']
+    shown=recovered['shown']
+    assert call(site_path(stale)+'/site-display',token=broker)['status']=='NOT_DISPLAYED'
+    old=call(site_path(original['applicationId'])+'/site-display',token=broker)
+    assert old['displayId']==original['displayId'] and old['status']=='SUPERSEDED'
+    assert old['body'] is None and not old['images']
+    assert call(recovered['originalConfirmation'],{'confirm':True},operator,method='PUT')==old
+    assert call(site_path(shown['applicationId'])+'/site-display',token=broker)==shown
+    assert call(recovered['freshConfirmation'],{'confirm':True},operator,method='PUT')==shown
+    assert shown['status']=='VISIBLE' and shown['displayId']!=original['displayId']
+    for old_image,new_image in zip(original['images'],shown['images'],strict=True):
+        assert old_image['assetId']==new_image['assetId'] and old_image['version']==new_image['version']
+        assert old_image['contentHash']==new_image['contentHash']
+        pictured(original,old_image,broker,404)
+        pictured(shown,new_image,broker)
 
 def loss_uri(asset,site_target=target,applicant='103',after='start'):
     return f'/marketing/publication/v2/targets/{site_target}/rights-losses/{applicant}/{asset}/{after}'
@@ -207,6 +228,10 @@ if queue_mode and stage in ('queue-not-sent','queue-fresh-retry','queue-unknown'
                 call(loss_uri(asset['assetId']),token=control_operator,expected=403)
                 pictured(site,asset,broker,404)
             print('PUBLICATION_V2_LOSS_NATIVE_REAL_REVERSE_COLD_EXACT_NO_MQ_AS_SITE_OK',flush=True)
+            if restore_mode:
+                assert 'recovery' in site
+                exact_recovery(site['recovery'],site,broker,operator)
+                print('PUBLICATION_V2_SITE_RESTORE_NATIVE_COLD_REAL_NEW_PNG_OLD_DISPLAY_STILL_HIDDEN_OK',flush=True)
     sys.exit(0)
 if stage=='cold':
     for uri,body,expected in json.loads((w/'application-v2-replays.json').read_text()):
@@ -415,10 +440,58 @@ if queue_mode:
         shown['history']=[one,two]
         (w/'application-v2-loss-warm.json').write_text(json.dumps(shown,ensure_ascii=False))
         print('PUBLICATION_V2_LOSS_NATIVE_ACTUAL_USE_AND_LATE_ACK_SEPARATE_ORIGINAL_KEYS_OK',flush=True)
+        if restore_mode:
+            # 真实重授暂供旧审批反例；新申请虽可受理，不能代替本人的新确认让旧内容显现。
+            probe_one=grant_image(first_library,'隔离复权：原本人确认不能复用')
+            probe_two=grant_image(second_library,'隔离复权：原本人确认不能复用')
+            assert call(site_base+'/site-display',token=broker)==affected
+            assert call(action,{'confirm':True},operator,method='PUT')==affected
+            call(site_base+'/site-display-confirmations/'+str(uuid.uuid4()),{'confirm':True},operator,
+                 method='PUT',expected=409,code='CONTEXT_CONFLICT')
+            stale=apply(queue_path,queue_session,bound,'regrant-old-confirmation','ACCEPTED')['publicationApplication']['accepted']
+            assert stale['applicationId']!=shown['applicationId'] and stale['draft']==bound
+            assert [x['grant']['grantId'] for x in stale['authorizations'] if x['kind']=='USER_GRANT']==[probe_one,probe_two]
+            stale_base=site_path(stale['applicationId'])
+            assert call(stale_base+'/site-display',token=broker)['status']=='NOT_DISPLAYED'
+            call(stale_base+'/site-display-confirmations/'+str(uuid.uuid4()),{'confirm':True},operator,
+                 method='PUT',expected=409,code='CONTEXT_CONFLICT')
+            assert call(stale_base+'/site-display',token=broker)['status']=='NOT_DISPLAYED'
+            assert call(site_base+'/site-display',token=broker)==affected
+            for rendered in shown['images']:pictured(shown,rendered,broker,404)
+            print('PUBLICATION_V2_SITE_RESTORE_NATIVE_REAL_REGRANT_OLD_RECEIPT_AND_OLD_REVIEW_DENIED_OK',flush=True)
+            # 保留原 4.5 失权时新申请退回真回归；只撤本案上述两次测试许可。
+            call(first_library+'/publication-grants/'+probe_one+'/revocation',token=artist,method='PUT')
+            call(second_library+'/publication-grants/'+probe_two+'/revocation',token=artist,method='PUT')
     # 新申请不可继承冻结授权；只在原入队试验完成后触发，避免先编辑原审批版。
     returned=apply(queue_path,queue_session,bound,'queue-new-rights-required','RETURNED_TO_DRAFT')
     assert set(returned['publicationApplication']['unauthorizedMaterialIds'])=={first['assetId'],second['assetId']}
     assert returned['draft']['ref']['revision']>bound['revision']
+    if restore_mode:
+        final_one=grant_image(first_library,'隔离复权：原经纪人本人新确认')
+        final_two=grant_image(second_library,'隔离复权：原经纪人本人新确认')
+        revised=approve(queue_path,queue_session,returned['draft']['ref'],'new-confirmation-after-real-regrant',[first,second])
+        assert revised['contentId']==bound['contentId'] and revised['revision']>bound['revision']
+        fresh=apply(queue_path,queue_session,revised,'fresh-confirmation-and-application','ACCEPTED')['publicationApplication']['accepted']
+        assert fresh['applicationId'] not in (stale['applicationId'],shown['applicationId']) and fresh['draft']==revised
+        assert [x['grant']['grantId'] for x in fresh['authorizations'] if x['kind']=='USER_GRANT']==[final_one,final_two]
+        new_base=site_path(fresh['applicationId'])
+        assert call(new_base+'/site-display',token=broker)['status']=='NOT_DISPLAYED'
+        new_action=new_base+'/site-display-confirmations/'+str(uuid.uuid4())
+        call(new_action,{'confirm':True},broker,method='PUT',expected=403,code='PERMISSION_DENIED')
+        call(new_action,{'confirm':True},control_operator,method='PUT',expected=403,code='PERMISSION_DENIED')
+        new_show=call(new_action,{'confirm':True},operator,method='PUT')
+        assert new_show['status']=='VISIBLE' and len(new_show['images'])==2 and new_show['body']==shown['body']
+        recovery={'staleApplication':stale['applicationId'],'shown':new_show,
+                  'originalConfirmation':action,'freshConfirmation':new_action}
+        exact_recovery(recovery,shown,broker,operator)
+        for asset,expected in ((first,one),(second,two)):
+            compare_loss_items(exact_loss(asset['assetId'],operator),expected,'恢复后原失权和原入队证据')
+        assert queue_call(enqueued,operator,{200})[1]['data']==receipt
+        shown['recovery']=recovery
+        (w/'application-v2-loss-warm.json').write_text(json.dumps(shown,ensure_ascii=False))
+        (w/'application-v2-site-restore-ids').write_text('\t'.join(
+            (shown['applicationId'],stale['applicationId'],new_show['applicationId']))+'\n',encoding='ascii')
+        print('PUBLICATION_V2_SITE_RESTORE_NATIVE_REAL_NEW_SELF_CONFIRM_AND_DEPARTMENT_DISPLAY_OK',flush=True)
     records['enqueued']={'route':enqueued,'application':first_application,'receipt':receipt,'revoke':revoke,'expire':expiring}
     # 同次实验先证明一次确切未进入运输的站内尝试，再用真实新受理按原链恢复。
     retry_path,retry_session,retry_ref=run('app-v2-queue-safely-not-sent',{'kind':'OWN_WRITTEN'},'未发送需要新申请的合成正文')

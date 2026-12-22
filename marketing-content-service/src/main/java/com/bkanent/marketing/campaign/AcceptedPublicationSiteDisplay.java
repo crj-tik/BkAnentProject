@@ -7,6 +7,7 @@ import com.bkanent.marketing.draft.DraftImageSelectionService.ImageRef;
 import com.bkanent.marketing.draft.ReviewedImageArtifacts;
 import com.fasterxml.jackson.databind.*;
 import java.time.Clock;
+import java.time.Instant;
 import java.util.*;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.http.*;
@@ -86,6 +87,7 @@ public final class AcceptedPublicationSiteDisplay {
             if(previous.isPresent()&&p.checkedAt().toEpochMilli()<=previous.get().shown())throw conflict();
             long now=clock.millis();
             for(var a:p.authorizations())if(rights.firstGap(p,a,now).isPresent())throw conflict();
+            if(previous.isPresent())requireFreshConfirmation(previous.get(),p,approval);
             var row=new Display(UUID.randomUUID().toString(),app.toString(),key,command,payload,approval.id(),actor.actor(),now);
             jdbc.update("""
                 INSERT INTO marketing_v2_publication_site_display(display_id,application_id,logical_key,command_id,command_hash,
@@ -171,6 +173,43 @@ public final class AcceptedPublicationSiteDisplay {
         var current=applications.appTarget(actor.company(),p.scope().targetRef());
         return current.department()==fixed.department()&&current.version()==fixed.targetVersion()
                 &&current.grant()==fixed.grantVersion()&&current.confirmedBy()==fixed.confirmedBy()&&current.epoch()==actor.epoch();
+    }
+
+    private void requireFreshConfirmation(Display previous,ReadyForAtomicAcceptance p,
+            AcceptedPublicationDraftProof.Approved approval) {
+        // 当前头仍在同一行锁内。复用原实际作品时先核准原展示，不能因扫描尚没落失权行而绕开新确认。
+        var old=ledger.readAccepted(uuid(previous.app()),p.scope().companyId());
+        var oldProof=old.value().evidence();
+        if(!oldProof.scope().equals(p.scope())||!oldProof.input().draft().contentId().equals(p.input().draft().contentId()))
+            throw conflict();
+        if(oldProof.authorizations().stream().anyMatch(before->p.authorizations().stream()
+                .anyMatch(after->before.material().workUuid().equals(after.material().workUuid()))))view(old,previous);
+        Instant approvedAt=null;
+        for(var a:p.authorizations()) {
+            // 用稳定作品 UUID 匹配原实际使用。正文先失权已结束整份展示时，不误纳之后才失权的图片。
+            Long lost=jdbc.queryForObject("""
+                SELECT MAX(l.loss_ms) FROM marketing_v2_publication_site_display d
+                JOIN marketing_v2_publication_site_material m ON m.display_id=d.display_id
+                JOIN marketing_v2_publication_site_loss l ON l.display_id=m.display_id AND l.position_no=m.position_no
+                LEFT JOIN marketing_v2_publication_site_loss b ON b.display_id=d.display_id AND b.position_no=0
+                WHERE d.logical_key=? AND m.work_uuid=? AND l.loss_ms>=d.shown_at_ms
+                    AND (m.position_no=0 OR b.loss_ms IS NULL OR b.loss_ms>=l.loss_ms)
+                """,Long.class,previous.key(),a.material().workUuid().toString());
+            if(lost==null)continue;
+            if(approvedAt==null)approvedAt=one(jdbc.query("""
+                SELECT approved_at FROM marketing_workflow_draft_approval
+                WHERE approval_id=? AND owner_user_id=? AND content_id=? AND revision_no=?
+                """,(r,n)->r.getTimestamp(1).toInstant(),approval.id(),p.scope().applicantUserId(),
+                p.input().draft().contentId(),p.input().draft().revision()));
+            var grant=a.grant();
+            if(!freshConfirmation(approvedAt,lost,grant==null?null:grant.validFrom(),p.checkedAt()))throw conflict();
+        }
+    }
+
+    static boolean freshConfirmation(Instant approved,long previousLoss,Instant authorizedFrom,Instant accepted) {
+        return approved.isAfter(Instant.ofEpochMilli(previousLoss))
+                &&(authorizedFrom==null||!approved.isBefore(authorizedFrom))
+                &&approved.toEpochMilli()<=accepted.toEpochMilli();
     }
 
     private Optional<Origin> origin(PublicationApplicationLedger.StoredAcceptance a){

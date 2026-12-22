@@ -11,6 +11,8 @@ application_v2_queue_probe="${BK_PUBLICATION_APPLICATION_V2_QUEUE_NATIVE:-0}"
 [[ "$application_v2_queue_probe" == 0 || ( "$application_v2_queue_probe" == 1 && "$application_v2_probe" == 1 ) ]] || exit 64
 application_v2_loss_probe="${BK_PUBLICATION_APPLICATION_V2_LOSS_NATIVE:-0}"
 [[ "$application_v2_loss_probe" == 0 || ( "$application_v2_loss_probe" == 1 && "$application_v2_queue_probe" == 1 ) ]] || exit 64
+application_v2_restore_probe="${BK_PUBLICATION_APPLICATION_V2_SITE_RESTORE_NATIVE:-0}"
+[[ "$application_v2_restore_probe" == 0 || ( "$application_v2_restore_probe" == 1 && "$application_v2_loss_probe" == 1 ) ]] || exit 64
 store_save_witness_probe="${BK_HANDOFF_STORE_SAVE_WITNESS_PROBE:-0}"
 [[ "$store_save_witness_probe" == 0 || ( "$store_save_witness_probe" == 1 && "$store_save_probe" == 1 ) ]] || exit 64
 [[ "$store_save_probe" == 0 || ( "$store_save_probe" == 1 && "$mode" == --source-only ) ]] || exit 64
@@ -1587,6 +1589,7 @@ if [[ "$application_v2_probe" == 1 ]]; then
     fi
     if [[ "$application_v2_loss_probe" == 1 ]]; then
         : > "$w/application-v2-loss-probe"
+        if [[ "$application_v2_restore_probe" == 1 ]]; then : > "$w/application-v2-site-restore-probe"; fi
         v2_queue_props+=(--marketing.publication.application-v2-site.enabled=true
                          --marketing.publication.application-v2-loss-read.enabled=true)
     fi
@@ -1675,7 +1678,7 @@ SQL
     if [[ "$application_v2_queue_probe" == 1 ]]; then
         [[ "$(sale_mysql_root bk_marketing -e "
           SELECT CONCAT(SUM(state='ACCEPTED'),':',SUM(state='RETURNED_TO_DRAFT'),':',SUM(state='PENDING'))
-            FROM marketing_v2_publication_application")" == 4:1:0 ]]
+            FROM marketing_v2_publication_application")" == "$((4+2*application_v2_restore_probe)):1:0" ]]
         IFS= read -r not_sent_app < "$w/application-v2-queue-not-sent"
         [[ "$not_sent_app" =~ ^[0-9a-f-]{36}$ ]]
         # 受控领取期限在首个事务完成之前已过，确认在运输前明确 NOT_SENT，绝不人为伪造回执。
@@ -1722,7 +1725,39 @@ SQL
             }
             [[ "$(sale_mysql_root bk_marketing -e "SELECT CONCAT((SELECT COUNT(*) FROM marketing_v2_publication_site_display),':',
                 (SELECT COUNT(*) FROM marketing_v2_publication_site_material),':',
-                (SELECT COUNT(*) FROM marketing_v2_publication_site_loss WHERE withdrawn_ms>=loss_ms AND cutoff_ms=loss_ms))")" == 1:3:2 ]]
+                (SELECT COUNT(*) FROM marketing_v2_publication_site_loss WHERE withdrawn_ms>=loss_ms AND cutoff_ms=loss_ms))")" == "$((1+application_v2_restore_probe)):$((3+3*application_v2_restore_probe)):2" ]]
+            if [[ "$application_v2_restore_probe" == 1 ]]; then
+                # 三个真实受理号都来自暖机 HTTP；旧确认件只留受理，新展示只用本人新确认。
+                IFS=$'\t' read -r old_app stale_app fresh_app < "$w/application-v2-site-restore-ids"
+                for exact in "$old_app" "$stale_app" "$fresh_app"; do
+                    [[ "$exact" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]]
+                done
+                [[ "$old_app" != "$stale_app" && "$old_app" != "$fresh_app" && "$stale_app" != "$fresh_app" ]]
+                v2_application_restore_evidence() {
+                    sale_mysql_root bk_marketing -e "SELECT old.display_id,old.approval_id,fresh.display_id,fresh.approval_id,
+                       h.display_id,l.position_no,l.loss_grant_id,l.loss_ms,l.cutoff_ms,l.withdrawn_ms
+                    FROM marketing_v2_publication_site_display old
+                    JOIN marketing_v2_publication_site_display fresh ON fresh.logical_key=old.logical_key
+                        AND fresh.application_id='$fresh_app'
+                    JOIN marketing_v2_publication_site_head h ON h.logical_key=fresh.logical_key AND h.display_id=fresh.display_id
+                    JOIN marketing_workflow_draft_approval a ON a.approval_id=fresh.approval_id AND a.owner_user_id=103
+                    JOIN marketing_v2_publication_site_loss l ON l.display_id=old.display_id
+                    WHERE old.application_id='$old_app' AND old.publisher_id=228 AND fresh.publisher_id=228
+                       AND old.approval_id<>fresh.approval_id AND old.shown_at_ms<l.loss_ms
+                       AND fresh.shown_at_ms>=FLOOR(UNIX_TIMESTAMP(a.approved_at)*1000)
+                       AND FLOOR(UNIX_TIMESTAMP(a.approved_at)*1000)>l.loss_ms
+                       AND l.cutoff_ms=l.loss_ms AND l.withdrawn_ms>=l.loss_ms
+                       AND EXISTS(SELECT 1 FROM marketing_v2_publication_application sa
+                                   WHERE sa.application_id='$stale_app' AND sa.state='ACCEPTED' AND sa.applicant_user_id=103)
+                       AND NOT EXISTS(SELECT 1 FROM marketing_v2_publication_site_display s WHERE s.application_id='$stale_app')
+                       AND NOT EXISTS(SELECT 1 FROM marketing_v2_publication_queue_attempt q
+                                          WHERE q.application_id IN ('$stale_app','$fresh_app'))
+                    ORDER BY l.position_no"
+                }
+                v2_application_restore_evidence > "$w/application-v2-site-restore-evidence.before"
+                [[ "$(wc -l < "$w/application-v2-site-restore-evidence.before" | tr -d '[:space:]')" == 2 ]]
+                echo PUBLICATION_V2_SITE_RESTORE_NATIVE_PHYSICAL_NEW_APPROVAL_OLD_LOSS_AND_ZERO_NEW_MQ_OK | tee -a "$logs/result.log"
+            fi
             v2_application_loss_snapshot > "$w/application-v2-loss.before"
         fi
         echo PUBLICATION_V2_QUEUE_NATIVE_PHYSICAL_LATE_ACK_AND_TRUE_ORIGINAL_LOSS_CORRELATION_OK | tee -a "$logs/result.log"
@@ -1751,6 +1786,10 @@ SQL
         diff -q "$w/application-v2-queue.before" <(v2_application_queue_snapshot)
         if [[ "$application_v2_loss_probe" == 1 ]]; then
             diff -q "$w/application-v2-loss.before" <(v2_application_loss_snapshot)
+            if [[ "$application_v2_restore_probe" == 1 ]]; then
+                diff -q "$w/application-v2-site-restore-evidence.before" <(v2_application_restore_evidence)
+                echo PUBLICATION_V2_SITE_RESTORE_NATIVE_COLD_MYSQL_ORIGINAL_DEADLINES_AND_RECEIPT_OK | tee -a "$logs/result.log"
+            fi
             echo PUBLICATION_V2_LOSS_NATIVE_COLD_MYSQL_EXACT_REAL_SITE_AND_ORIGINAL_ACK_OK | tee -a "$logs/result.log"
         fi
         "${mq_java[@]}" "$p/MarketingMqRecoveryProbe.java" "$namesrv" "$topic" --application-v2-queue \
