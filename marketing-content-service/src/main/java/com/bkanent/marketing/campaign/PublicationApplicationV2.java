@@ -43,6 +43,15 @@ public class PublicationApplicationV2 {
     private final Clock clock=Clock.systemUTC();
     @org.springframework.beans.factory.annotation.Value("${marketing.publication.application-v2-site.enabled:false}")
     private boolean siteOriginEnabled;
+    private boolean handoffOriginEnabled;
+    @org.springframework.beans.factory.annotation.Autowired
+    void configureHandoffOrigin(org.springframework.core.env.Environment env){
+        if(!env.getProperty(PublicationFollowUpEvidence.SWITCH,Boolean.class,false))return;
+        if(!env.acceptsProfiles(org.springframework.core.env.Profiles.of(com.bkanent.common.authz.HrHandoffIngress.PROFILE)))
+            throw new IllegalStateException("新版营销交接原店采证仅允许正式隔离入口");
+        com.bkanent.common.authz.HandoffIsolatedAdminSupport.requireLoopback(env);
+        handoffOriginEnabled=true;
+    }
     private DerivativeMarketingAssets derivative;
     @org.springframework.beans.factory.annotation.Autowired(required=false)
     void useDerivativeAssets(DerivativeMarketingAssets assets) { derivative=assets; }
@@ -176,7 +185,8 @@ public class PublicationApplicationV2 {
         return one(row);
     }
     public void recordSiteOrigin(String application,long company,long actor,Long store,Long broker,String task) {
-        if(!siteOriginEnabled||store==null||broker==null||store<1||broker<1)return;
+        // 同一份正式签名受理原证不等于已有展示；不要求开启展示或原部门发送器。
+        if((!siteOriginEnabled&&!handoffOriginEnabled)||store==null||broker==null||store<1||broker<1)return;
         if(!org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()
                 ||!org.springframework.transaction.support.TransactionSynchronizationManager.hasResource(jdbc.getDataSource()))throw denied();
         var accepted=ledger.readAccepted(uuid(application),company);

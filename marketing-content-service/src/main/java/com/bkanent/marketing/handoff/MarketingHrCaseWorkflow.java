@@ -168,6 +168,7 @@ final class MarketingHrCaseWorkflow {
             if(storeContinuation)resources.addAll(ledger.storeContinuationLinks(t,actor,broker,items));
             if(tradeContinuation)resources.addAll(ledger.tradeContinuationLinks(t,actor,broker,items));
             if(siteLossStation)resources.addAll(ledger.siteLossLinks(t,actor,broker,items));
+            resources.addAll(ledger.publicationFollowUps(t,actor,broker,items));
             // 显示入口单独核当前权限，引用不携带许可，实际私图 GET 仍重新核完整交接及该图准确版本。
             AuthzRequestScope.requireOperation("marketing.draft.write.own");
             if(resources.isEmpty()&&!ledger.storeSaveStationVisible(t,actor,AuthzRequestScope.requireBrokerIdentity()))throw denied();
@@ -509,7 +510,8 @@ class MarketingHrCaseWorkflowConfiguration {
     @Bean
     MarketingHrCaseWorkflow marketingHrCaseWorkflow(JdbcTemplate jdbc,Environment env,MarketingHrCustomerOriginLookup customer,
             ObjectProvider<MarketingHrCaseWorkflow.Bindings> authoritativeBindings,
-            ObjectProvider<com.bkanent.marketing.campaign.MarketingHrInternalCaseMq> internalMq) {
+            ObjectProvider<com.bkanent.marketing.campaign.MarketingHrInternalCaseMq> internalMq,
+            com.fasterxml.jackson.databind.ObjectMapper json) {
         if (!"127.0.0.1".equals(env.getProperty("server.address"))) throw new IllegalStateException("正式交接候选只允许显式隔离回环");
         var ledger=new MarketingHrCaseLedger(jdbc,env.getRequiredProperty("handoff.hr-rehearsal.company-id",Long.class),internalMq.getIfAvailable(),
                         env.getProperty(HrHandoffStoreDraftJoin.REVIEW_SWITCH,Boolean.class,false));
@@ -517,8 +519,11 @@ class MarketingHrCaseWorkflowConfiguration {
             var p="handoff.hr-rehearsal.case-authority.";
             var market=new Pin(env.getRequiredProperty(p+"marketing.key-id"),com.bkanent.common.security.ServiceIdentityCrypto.decodePublicKey(env.getRequiredProperty(p+"marketing.public-key")));
             var auth=new Pin(env.getRequiredProperty(p+"auth.key-id"),com.bkanent.common.security.ServiceIdentityCrypto.decodePublicKey(env.getRequiredProperty(p+"auth.public-key")));
-            ledger.bindSuccessor(new MarketingHrSuccessorResponsibility(jdbc),new MarketingHrDirectSourceEffect(jdbc,
-                env.getRequiredProperty("handoff.hr-rehearsal.company-id",Long.class),market,auth,Clock.systemUTC()));
+            var verifier=new MarketingHrDirectSourceEffect(jdbc,env.getRequiredProperty("handoff.hr-rehearsal.company-id",Long.class),
+                market,auth,Clock.systemUTC());
+            ledger.bindSuccessor(new MarketingHrSuccessorResponsibility(jdbc),verifier);
+            if(env.getProperty(com.bkanent.marketing.campaign.PublicationFollowUpEvidence.SWITCH,Boolean.class,false))
+                ledger.bindPublications(new MarketingHrPublicationV2FollowUp(jdbc,json,verifier));
         }
         return new MarketingHrCaseWorkflow(ledger,customer,authoritativeBindings.getIfAvailable(),Clock.systemUTC(),env.getProperty(MarketingHrWorkflowSaveResponsibility.SWITCH,Boolean.class,false),
                 env.getProperty(HrHandoffStoreContinuation.SWITCH,Boolean.class,false),

@@ -4,6 +4,7 @@ import com.bkanent.common.authz.*;
 import com.bkanent.common.authz.HrHandoffCompletionEvidence.*;
 import com.bkanent.common.authz.HrHandoffCustomerOriginRpc.CaseSource;
 import java.util.EnumMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
@@ -26,6 +27,13 @@ final class MarketingHrCaseLedger {
     private final boolean storeReview;
     private MarketingHrSuccessorResponsibility successor;
     private MarketingHrDirectSourceEffect predecessorVerifier;
+    private MarketingHrPublicationV2FollowUp publications;
+    void bindPublications(MarketingHrPublicationV2FollowUp actual){publications=Objects.requireNonNull(actual);}
+    List<MarketingHrCaseWorkflow.StationResource> publicationFollowUps(Target t,long actor,long broker,
+            List<MarketingHrCaseWorkflow.ManifestItem> archive){
+        if(publications==null)return List.of();
+        return locked(t.source(),()->publications.links(t,actor,broker,archive));
+    }
     void bindSuccessor(MarketingHrSuccessorResponsibility s,MarketingHrDirectSourceEffect v){this.successor=Objects.requireNonNull(s);this.predecessorVerifier=Objects.requireNonNull(v);}
     MarketingHrCaseLedger(JdbcTemplate jdbc,long company){this(jdbc,company,null);}
     MarketingHrCaseLedger(JdbcTemplate jdbc,long company,com.bkanent.marketing.campaign.MarketingHrInternalCaseMq mq) {
@@ -162,10 +170,17 @@ final class MarketingHrCaseLedger {
                      ||!four.get(Domain.MARKETING).equals(receipt.aggregate(t.source().caseRef(),t.version(),t.binding(),
                          MarketingHrBundleReceipt.Kind.SITE_LOSS,row.loss(),row.receipt())))throw conflict();
                 if(!currentHandler)continue;
+                var inputs=new java.util.HashMap<String,Object>();
+                inputs.put("state",current.withdrawn()==null?"PENDING":"WITHDRAWN");inputs.put("originalCutoffEpochMs",current.cutoff());
+                inputs.put("lossEpochMs",current.lossAt());inputs.put("currentHandlerIsCaller",true);
+                if(publications!=null&&current.withdrawn()==null){
+                    var applications=jdbc.queryForList("SELECT application_id FROM marketing_v2_publication_site_display WHERE display_id=?",
+                            String.class,current.display());
+                    if(applications.size()!=1)throw conflict();
+                    inputs.put("originalQueue",publications.siteQueue(t,applications.get(0)));
+                }
                 res.add(new MarketingHrCaseWorkflow.StationResource(current.item().opaqueRef(),"MARKETING_SITE_LOSS",
-                    "/marketing/handoff/cases/"+t.source().caseRef()+"/versions/"+t.version()+"/participant-list?handoff=hr&view=work",
-                    Map.of("state",current.withdrawn()==null?"PENDING":"WITHDRAWN","originalCutoffEpochMs",current.cutoff(),
-                        "lossEpochMs",current.lossAt(),"currentHandlerIsCaller",true)));
+                    "/marketing/handoff/cases/"+t.source().caseRef()+"/versions/"+t.version()+"/participant-list?handoff=hr&view=work",Map.copyOf(inputs)));
             }
             return java.util.List.copyOf(res);
         });

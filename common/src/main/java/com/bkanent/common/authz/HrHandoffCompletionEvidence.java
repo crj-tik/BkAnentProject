@@ -35,6 +35,11 @@ public final class HrHandoffCompletionEvidence {
         }
         public String binding() { return digest(caseKey(source,originalStore)+"\n"+version+"\n"+manifestDigest); }
     }
+    /** 只识别营销域签发的新版申请站内跟进全量，不能借既有 MARKETING_CONFIRM 名称授权其他旧渠道。 */
+    public static String v2PublicationFollowUpCoverage(Target target,List<Item> items){
+        return digest("marketing-hr-v2-publication-follow-up:scope:v1\n"+caseKey(target.source(),target.originalStore())+"\n"+
+                String.join("\n",items.stream().map(Item::canonical).toList()));
+    }
     public static String caseKey(HrHandoffCustomerOriginRpc.CaseSource c,long store) {
         AuthzContract.require(c!=null && store>0);
         return digest(c.caseRef()+"\n"+c.company()+"\n"+c.outgoing()+"\n"+c.receiver()+"\n"+c.registeredDigest()+"\n"+store);

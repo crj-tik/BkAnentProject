@@ -20,8 +20,9 @@ final class AgentHrDraftBusinessOrigin {
         if(company<1)throw denied();this.jdbc=jdbc;this.json=json;this.company=company;
     }
     void bindStoreReviews(boolean enabled){storeReviews=enabled;}
-    private boolean siteEvidence;
+    private boolean siteEvidence,publicationFollowUp;
     void bindSiteEvidence(boolean enabled){siteEvidence=enabled;}
+    void bindPublicationFollowUp(boolean enabled){publicationFollowUp=enabled;}
     void admit(SupervisedDraftStore.Row row,String request,SupervisedDraftStore.State state,String inputHash,AgentAuthorizationScope.Entry checked){
         if(!TransactionSynchronizationManager.isActualTransactionActive()
                 ||!TransactionSynchronizationManager.hasResource(Objects.requireNonNull(jdbc.getDataSource())))throw denied();
@@ -158,11 +159,26 @@ final class AgentHrDraftBusinessOrigin {
         boolean pending="WAITING_HUMAN".equals(state.status());
         var commands=jdbc.query("""
              SELECT request_id,required_operation,input_hash,result_json FROM agent_supervised_draft_command
-              WHERE run_id=? ORDER BY request_id LIMIT 4
-            """,(r,n)->new Command(r.getString(1),r.getString(2),r.getString(3),read(r.getString(4))),x.run());
-        if(commands.stream().anyMatch(c->!valid(c.hash())||!x.run().equals(c.view().path("runId").textValue())))return null;
+              WHERE run_id=? ORDER BY request_id LIMIT ?
+            """,(r,n)->new Command(r.getString(1),r.getString(2),r.getString(3),read(r.getString(4))),x.run(),publicationFollowUp?68:4);
+        if(commands.size()>67||commands.stream().anyMatch(c->!valid(c.hash())||!x.run().equals(c.view().path("runId").textValue())))return null;
         String linkedApplication=null;
-        if(siteEvidence&&!pending&&commands.size()==4){
+        if(publicationFollowUp&&!pending&&commands.size()>3){
+            // 同一真实已审稿可以有多个确切受理件。逐笔核对原三跳；只合并历史摘要，不转 Agent 会话。
+            var facts=new TreeMap<String,String>();
+            var remaining=new ArrayList<Command>();
+            for(var command:commands){
+                if(!"ACCEPTED".equals(command.view().at("/publicationApplication/state").textValue())){
+                    remaining.add(command);continue;
+                }
+                var acceptedId=command.view().at("/publicationApplication/accepted/applicationId").textValue();
+                var fact=siteApplication(x.run(),actor,state.draft(),command);
+                if(!SupervisedDraftCoordinator.WRITE.equals(command.op())||fact==null||facts.putIfAbsent(acceptedId,fact)!=null)return null;
+            }
+            if(facts.isEmpty())return null;
+            linkedApplication=facts.size()==1?facts.firstEntry().getValue():digest("agent-hr-v2-accepted-history:v1\n"+String.join("\n",facts.values()));
+            commands=List.copyOf(remaining);
+        }else if(siteEvidence&&!pending&&commands.size()==4){
             var application=commands.stream().filter(c->"ACCEPTED".equals(c.view().at("/publicationApplication/state").textValue())).toList();
             if(application.size()!=1)return null;
             var extra=application.get(0);

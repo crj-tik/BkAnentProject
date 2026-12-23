@@ -49,6 +49,11 @@ if shared:
         shared_probe['shared_root_checks'](data,call,raw,png,old,receiver,outsider,login('pilot-hr-grantee'),effective,finish)
         if multi:shared_probe['multimember_checks'](data,call,raw,old,receiver,outsider,effective,finish)
 dual_pending=(w/'hr-original-dual-pending').is_file()
+publication_v2=(w/'hr-v2-formal-publication').is_file()
+if publication_v2:
+    import runpy
+    from pathlib import Path
+    v2_hr=runpy.run_path(str(Path(__file__).with_name('packaged-formal-hr-publication-v2.py')))
 sales22=(w/'sales22-enabled').is_file()
 if sales22:
     import runpy
@@ -599,7 +604,9 @@ def settle_original_review(path,old,origin,approved,asset=None):
     if approved:
         result=call('POST',path,old,decision)
         assert result['status']=='APPROVED' and result['draft']==waiting['draft']
-    return {'decision':decision,'expires':view['expiresAt'],'ref':saved['draft']['ref'],'imageReview':image_review}
+    witness={'decision':decision,'expires':view['expiresAt'],'ref':saved['draft']['ref'],'imageReview':image_review}
+    if publication_v2:witness['saveReceipt']=saved
+    return witness
 
 def site_approve(path,session,draft,actor,label):
     pending=call('POST',path,actor,{'sessionId':session,'requestId':label+'-submit','type':'SUBMIT',
@@ -692,6 +699,8 @@ if phase in ('trade-void-warm','trade-void-cold'):
     runpy.run_path(str(Path(__file__).with_name('packaged-completed-trade-void-probe.py')),init_globals={
         'phase':phase,'w':w,'call':call,'raw':raw,'login':login,'mq_probe':mq_probe,
         'seed_completed_trade':seed_completed_trade,'synthetic_document':synthetic_document})
+elif publication_v2 and phase.startswith('v2-send-'):
+    v2_hr['dispatch'](w,port,login,phase.removeprefix('v2-send-'))
 elif phase=='seed':
     seed=login('pilot-admin')
     people=((103,881),(105,881),(214,882))+(((215,881),(216,881)) if station else (((216,881),) if shared else ()))
@@ -713,10 +722,14 @@ elif phase=='seed':
     site_data=site_author() if site_display else None
     run_data={'sessionId':'hr-linked-separate-session','requestId':request,'type':'SAVE',
         'listingRef':{'sourceSystem':'legacy-local','sourceId':str(lid)},'title':'一次合成站内 SAVE','body':'只丢该次成功响应，保留真实原稿。'}
+    if publication_v2:run_data['bodyAuthority']={'kind':'OWN_WRITTEN'}
     result=call('POST',command_route,old,run_data)
     assert result['status']=='RECOVERY_REQUIRED' and result['failure']['code']=='DRAFT_TRANSPORT_UNKNOWN'
     assert call('GET',command_route.removesuffix('/commands'),old)['recoveryRequestId']==request
     call('GET',command_route.removesuffix('/commands'),login(recipient_login),expect=404)
+    if publication_v2:
+        plain=settle_original_review(command_route,old,run_data,True)
+        v2_hr['seed'](w,port,call,login,old,command_route,run_data['sessionId'],plain['ref'])
     orig_wait=settle_original_review(command_route,old,run_data,False) if original_store_review and not first_image_review else None
     orig_approved=None
     second_listing=lid
@@ -738,6 +751,7 @@ elif phase=='seed':
         call('GET',path,login(recipient_login),expect=404)
         if original_store_review:orig_approved=settle_original_review(path+'/commands',old,other,True)
     side=seed_combined(old,login(recipient_login)) if combined else {}
+    if publication_v2:side['v2OriginalSaveReceipt']=plain['saveReceipt']
     if sales22:side['candidate_origin']=sales_probe['handoff_seed'](call,synthetic_document,login,available,old,side)
     if multi:side['multi_listing']=seed_multi_listing(old,side['buyer'])
     if completed_trade:side['completed_trade']=seed_completed_trade(old,side['buyer'])
@@ -837,6 +851,9 @@ else:
                 assert status==200 and hashlib.sha256(payload).hexdigest()==own['contentHash']
                 call('GET',good,last,expect=403)
                 call('GET',command_route.removesuffix('/commands'),current,expect=404)
+                if publication_v2:
+                    call('POST',command_route,current,{'sessionId':'hr-linked-separate-session','requestId':request,
+                                                     'type':'RECOVER'},expect=404)
                 baseline,_=raw('GET',f"/listings/{data['vhome']}",current)
                 assert baseline==z['ordinaryListingStatus']
             def successor_done(v,digest):
@@ -845,6 +862,7 @@ else:
                 assert done['state']=='COMPLETE' and done['confirmable'] is False
                 z.update(case=new_ref,version=v,manifest=digest,view=done)
                 with (w/'hr-successor-expected').open('x',encoding='utf8') as out:json.dump(z,out)
+                if publication_v2:v2_hr['check'](w,port,call,login,root,v,current,last,outsider,reviewer,'second-warm')
                 ordinary()
                 print('HR_NEW_ORDINARY_SUCCESSOR_CASE_REAL_AUTH_READ_AND_NO_GENERAL_LISTING_AUTH_OK',flush=True)
             if phase=='successor-warm':
@@ -882,6 +900,7 @@ else:
                 assert view['state']=='FROZEN' and view['confirmable'] is True and len(view['coveredFamilies'])==19
                 expected={'CUSTOMER_PROFILES':4+2*int(sales22),'CUSTOMER_OPEN_INQUIRIES':2,'LISTING_APPOINTMENTS_AND_OTHER_WORK':3+2*int(sales22),
                     'LISTING_RETURNED_TRANSFER':1,'MARKETING_MATERIALS':2,'MARKETING_DRAFTS':1,'AGENT_RECOVERY_AND_OTHER_WORK':1}
+                if publication_v2:expected['MARKETING_CONFIRM']=4
                 assert Counter(x['family'] for x in view['items'])==expected
                 v=view['archiveVersion']; h=view['listDigest']
                 assert h!=data['manifest']
@@ -915,6 +934,7 @@ else:
                 assert z['case']==new_ref
                 # 两案原审批键和四域回执由物理快照精确核对；冷启只读同版，不再提交审批。
                 assert here_get(z['version'],current)==z['view']
+                if publication_v2:v2_hr['check'](w,port,call,login,root,z['version'],current,last,outsider,reviewer,'second-cold')
                 ordinary()
                 combined_checks(data,last,current,outsider,True,act_now=True,previous_private_status=404)
                 print('HR_NEW_ORDINARY_SUCCESSOR_CASE_REAL_COLD_APPOINTMENT_AND_TRANSFER_OK',flush=True)
@@ -1111,7 +1131,11 @@ else:
             if sales22:
                 expected['CUSTOMER_PROFILES']+=2
                 expected['LISTING_APPOINTMENTS_AND_OTHER_WORK']+=2
+            if publication_v2:expected['MARKETING_CONFIRM']=4
             assert Counter(x['family'] for x in view['items'])==expected
+            if publication_v2:
+                for party in (receiver,old,outsider):
+                    call('GET',versions+str(view['archiveVersion'])+'/participant-list?handoff=hr&view=work',party,expect=403)
             combined_checks(data,old,receiver,outsider,False)
             station_checks(data,old,receiver,outsider,False)
         else:
@@ -1164,6 +1188,7 @@ else:
         assert {'MARKETING_DRAFTS','AGENT_RECOVERY_AND_OTHER_WORK'} <= {i['family'] for i in c['items']}
         assert run not in json.dumps(c) and request not in json.dumps(c) and '一次合成站内 SAVE' not in json.dumps(c,ensure_ascii=False)
         assert c.get('stationResources') in (None,[])
+        if publication_v2:v2_hr['check'](w,port,call,login,versions,data['version'],receiver,old,outsider,reviewer,'first-'+phase)
         if multi:
             station_path=versions+str(data['version'])+'/participant-list?handoff=hr&view=work'
             station_view=call('GET',station_path,receiver)
@@ -1242,6 +1267,19 @@ else:
             item=call('POST',command_route,old,wait['decision'],expect=409)
             assert item['code']=='CONTEXT_CONFLICT'
             print('HR_FORMAL_ORIGINAL_PENDING_NOT_REUSED_APPROVED_EXACT_HISTORY_'+phase.upper()+'_OK',flush=True)
+        elif publication_v2:
+            # 这个 V2 分支已在送审前结清原 SAVE。A 仅能取回已存的原回执，不能再执行任何原工作流。
+            same={'sessionId':'hr-linked-separate-session','requestId':request,'type':'RECOVER'}
+            original=data['v2OriginalSaveReceipt']
+            assert original['status']=='SAVED' and original.get('approvalId') is None
+            assert call('POST',command_route,old,same)==original
+            assert call('POST',command_route,old,{**same,'requestId':'hr-v2-nonexistent-save'},expect=409)['code']=='DRAFT_NOT_IN_FLIGHT'
+            proof=json.loads((w/'hr-v2-original-queue.json').read_text())['unqueued']['application']
+            assert original['draft']['ref']==proof['draft']
+            fresh={'sessionId':same['sessionId'],'requestId':'hr-v2-old-owner-new-'+phase,'type':'APPLY_PUBLICATION',
+                   'draft':proof['draft'],'channel':proof['channel'],'targetRef':proof['targetRef']}
+            assert call('POST',command_route,old,fresh,expect=409)['code']=='CONTEXT_CONFLICT'
+            print('HR_V2_PUBLICATION_NATIVE_'+phase.upper()+'_OLD_OWNER_ONLY_IMMUTABLE_SAVE_RECEIPT_NO_OLD_WORKFLOW_EXECUTION_OK',flush=True)
         else:
             call('POST',command_route,old,{'sessionId':'hr-linked-separate-session','requestId':request,'type':'RECOVER'},expect=409)
         if studio_domain and phase in ('resume','cold'):

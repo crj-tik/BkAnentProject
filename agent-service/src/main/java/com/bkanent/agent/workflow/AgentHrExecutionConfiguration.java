@@ -44,6 +44,7 @@ class AgentHrExecutionConfiguration {
         domain.bindLinkedStoreSave(env.getProperty("handoff.hr-rehearsal.linked-store-save-enabled",Boolean.class,false));
         domain.bindStoreReviews(env.getProperty(HrHandoffStoreDraftJoin.REVIEW_SWITCH,Boolean.class,false));
         domain.bindSiteEvidence(env.getProperty("handoff.hr-rehearsal.site-application-evidence-enabled",Boolean.class,false));
+        domain.bindPublicationFollowUp(env.getProperty("handoff.hr-rehearsal.marketing-publication-v2-follow-up-enabled",Boolean.class,false));
         return domain;
     }
     @Bean

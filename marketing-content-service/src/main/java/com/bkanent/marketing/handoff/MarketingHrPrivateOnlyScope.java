@@ -16,11 +16,11 @@ final class MarketingHrPrivateOnlyScope {
     record Root(Family family, String table, List<String> actors) { }
     record Guard(String name,String event,String object,String body) { }
     record Cut(List<UUID> images,List<MarketingHrWorkflowSaveResponsibility.Draft> drafts,List<MarketingHrDirectSourceEffect.Direct> directs,
-            List<MarketingHrTradeCaseResponsibility.Draft> tradeDrafts,MarketingHrSiteLoss.Cut site,List<FamilyCut> families,String digest,boolean inheritedPrivate,boolean inheritedStore) {
+            List<MarketingHrTradeCaseResponsibility.Draft> tradeDrafts,MarketingHrSiteLoss.Cut site,MarketingHrPublicationV2FollowUp.Cut publications,List<FamilyCut> families,String digest,boolean inheritedPrivate,boolean inheritedStore) {
         UUID image(){return images.size()==1?images.get(0):null;}
         MarketingHrWorkflowSaveResponsibility.Draft draft(){return drafts.size()==1?drafts.get(0):null;}
         MarketingHrDirectSourceEffect.Direct direct(){return directs.size()==1?directs.get(0):null;}
-        boolean bundle(){return inheritedPrivate||inheritedStore||!site.losses().isEmpty()||!tradeDrafts.isEmpty()||drafts.stream().anyMatch(x->x.reviewTask()!=null)||directs.stream().anyMatch(d->d.source().draftOnly())||images.size()>1||drafts.size()>1||directs.size()>1||!directs.isEmpty()&&(images.isEmpty()||drafts.isEmpty());}
+        boolean bundle(){return inheritedPrivate||inheritedStore||!site.losses().isEmpty()||!publications.open().isEmpty()||!tradeDrafts.isEmpty()||drafts.stream().anyMatch(x->x.reviewTask()!=null)||directs.stream().anyMatch(d->d.source().draftOnly())||images.size()>1||drafts.size()>1||directs.size()>1||!directs.isEmpty()&&(images.isEmpty()||drafts.isEmpty());}
     }
     record Holding(String ref,long version,String target) { }
     private static final String GATE="marketing_hr_private_scope_fence";
@@ -79,6 +79,9 @@ final class MarketingHrPrivateOnlyScope {
     private final boolean directEnabled;
     private MarketingHrTradeCaseResponsibility trade;
     private MarketingHrSiteLoss site;
+    private MarketingHrPublicationV2FollowUp publications;
+    void bindPublications(MarketingHrPublicationV2FollowUp actual){publications=Objects.requireNonNull(actual);}
+    MarketingHrPublicationV2FollowUp publications(){if(publications==null)throw unknown();return publications;}
     void bindSite(MarketingHrSiteLoss actual){site=Objects.requireNonNull(actual);}
     MarketingHrSiteLoss site(){if(site==null)throw unknown();return site;}
     void bindTrade(MarketingHrTradeCaseResponsibility actual){trade=Objects.requireNonNull(actual);}
@@ -159,7 +162,13 @@ final class MarketingHrPrivateOnlyScope {
         long who=t.source().outgoing();
         if(exists("marketing_content","owner_user_id IS NULL OR owner_user_id<=0")
                 ||exists("marketing_owner_migration_ledger","candidate_user_id=? AND status<>'APPLIED'",who))throw unknown();
-        var siteCut=site==null?MarketingHrSiteLoss.Cut.NONE:site.cut(t);
+        if(publications==null&&exists("information_schema.TABLES","TABLE_SCHEMA=DATABASE() AND TABLE_NAME='marketing_hr_v2_publication_handler'")
+                &&exists("marketing_hr_v2_publication_handler","receiver_id=?",who))throw unknown();
+        var pub=publications==null?MarketingHrPublicationV2FollowUp.Cut.NONE:publications.cut(t);
+        var siteCut=site==null?MarketingHrSiteLoss.Cut.NONE:site.cut(t,publications!=null);
+        var coveredApplications=merged(siteCut.apps(),pub.applications());
+        var coveredApplicationTasks=merged(siteCut.tasks(),pub.tasks());
+        var coveredApplicationGrants=merged(siteCut.grants(),pub.grants());
         var tradeDrafts=trade==null?List.<MarketingHrTradeCaseResponsibility.Draft>of():trade.cut(t);
         var drafts=draftSource==null?List.<MarketingHrWorkflowSaveResponsibility.Draft>of():draftSource.observeAll(t,!tradeDrafts.isEmpty());
         var directs=directEnabled?writers.boundedDirects(t):List.<MarketingHrDirectSourceEffect.Direct>of();
@@ -170,17 +179,17 @@ final class MarketingHrPrivateOnlyScope {
         for(var root:ROOTS)for(var actor:root.actors()){
             if(!drafts.isEmpty()&&root.table().equals("marketing_workflow_draft")){
                 if(outside(root.table(),actor,"content_id",who,drafts.stream().map(MarketingHrWorkflowSaveResponsibility.Draft::content).toList()))throw unknown();
-            }else if((!drafts.isEmpty()||!siteCut.tasks().isEmpty())&&root.table().equals("marketing_workflow_draft_task")){
-                var tasks=java.util.stream.Stream.concat(siteCut.tasks().stream(),drafts.stream()
+            }else if((!drafts.isEmpty()||!coveredApplicationTasks.isEmpty())&&root.table().equals("marketing_workflow_draft_task")){
+                var tasks=java.util.stream.Stream.concat(coveredApplicationTasks.stream(),drafts.stream()
                         .flatMap(x->java.util.stream.Stream.of(x.task(),x.reviewTask())).filter(Objects::nonNull)).distinct().toList();
                 if(outside(root.table(),actor,"task_id",who,tasks))throw unknown();
             }else if(root.table().equals("marketing_draft_image_selection")
                     &&drafts.stream().anyMatch(x->x.pending()!=null&&!x.pending().selected().isEmpty())){
                 // 上述原稿双端证据已在同一事务逐件核完所有物理选择；只保留为原待审证据，不转移使用权。
-            }else if(!siteCut.apps().isEmpty()&&root.table().equals("marketing_v2_publication_application")){
-                if(outside(root.table(),actor,"application_id",who,siteCut.apps()))throw unknown();
-            }else if(!siteCut.grants().isEmpty()&&root.table().equals("marketing_publication_work_grant")&&"grantee_user_id".equals(actor)){
-                if(outside(root.table(),actor,"grant_id",who,siteCut.grants())||exists(root.table(),actor+"=? AND company_id<>?",who,company))throw unknown();
+            }else if(!coveredApplications.isEmpty()&&root.table().equals("marketing_v2_publication_application")){
+                if(outside(root.table(),actor,"application_id",who,coveredApplications))throw unknown();
+            }else if(!coveredApplicationGrants.isEmpty()&&root.table().equals("marketing_publication_work_grant")&&"grantee_user_id".equals(actor)){
+                if(outside(root.table(),actor,"grant_id",who,coveredApplicationGrants)||exists(root.table(),actor+"=? AND company_id<>?",who,company))throw unknown();
             }else if(!tradeDrafts.isEmpty()&&root.table().equals("marketing_trade_draft")){
                 if(outside(root.table(),actor,"draft_id",who,tradeDrafts.stream().map(MarketingHrTradeCaseResponsibility.Draft::id).toList()))throw unknown();
             }else if(trade!=null&&root.table().equals("marketing_hr_trade_draft_handler")){
@@ -208,7 +217,7 @@ final class MarketingHrPrivateOnlyScope {
         var ids=new ArrayList<>(jdbc.queryForList("SELECT image_uuid FROM marketing_private_image_import WHERE owner_user_id=? ORDER BY image_uuid LIMIT 65",String.class,who));
         for(var item:inherited)if(!ids.contains(item.image().toString()))ids.add(item.image().toString());else throw unknown();
         ids.sort(String::compareTo);
-        if(ids.size()+directs.size()>64||(ids.isEmpty()&&drafts.isEmpty()&&directs.isEmpty()&&tradeDrafts.isEmpty()&&siteCut.losses().isEmpty()))throw unknown();
+        if(ids.size()+directs.size()>64||(ids.isEmpty()&&drafts.isEmpty()&&directs.isEmpty()&&tradeDrafts.isEmpty()&&siteCut.losses().isEmpty()&&pub.open().isEmpty()))throw unknown();
         if(draftSource==null&&ids.size()>1)throw unknown(); // 未安装成员库的旧隔离配置不签新整版。
         var images=new ArrayList<UUID>();
         for(var raw:ids){
@@ -252,15 +261,22 @@ final class MarketingHrPrivateOnlyScope {
                     rows.add(new FamilyCut(f,HrHandoffStoreDraftJoin.coverage(links),items,links));
                 }
             }
+            else if(f==Family.MARKETING_CONFIRM&&!pub.open().isEmpty()){
+                var items=pub.open().stream().map(MarketingHrPublicationV2FollowUp.Work::item).toList();
+                rows.add(new FamilyCut(f,HrHandoffCompletionEvidence.v2PublicationFollowUpCoverage(t,items),items));
+            }
             else if(f==Family.MARKETING_RIGHTS_DISPOSITION&&!siteCut.losses().isEmpty())
                 rows.add(new FamilyCut(f,digest("marketing-hr-site-loss:scope:v1\n"+key),
                     siteCut.losses().stream().map(MarketingHrSiteLoss.Episode::item).toList()));
             else rows.add(new FamilyCut(f,label,f==Family.MARKETING_MATERIALS?assets:
                     f==Family.MARKETING_MATERIAL_RIGHTS?directs.stream().filter(d->!d.source().draftOnly()).map(d->d.source().item()).sorted(Comparator.comparing(Item::opaqueRef)).toList():List.of()));
         }
-        var result=new Cut(List.copyOf(images),drafts,directs,tradeDrafts,siteCut,List.copyOf(rows),HrHandoffCompletionEvidence.sourceDigest(Domain.MARKETING,key,rows),!inheritedAssets.isEmpty(),draftSource!=null&&drafts.stream().anyMatch(d->draftSource.inherited(t,d)));
+        var result=new Cut(List.copyOf(images),drafts,directs,tradeDrafts,siteCut,pub,List.copyOf(rows),HrHandoffCompletionEvidence.sourceDigest(Domain.MARKETING,key,rows),!inheritedAssets.isEmpty(),draftSource!=null&&drafts.stream().anyMatch(d->draftSource.inherited(t,d)));
         if(result.bundle()&&draftSource==null)throw unknown();
         return result;
+    }
+    private static List<String> merged(List<String> one,List<String> two){
+        return java.util.stream.Stream.concat(one.stream(),two.stream()).distinct().sorted().toList();
     }
     private boolean outside(String table,String actor,String id,long who,List<String> covered){
         var args=new ArrayList<Object>();args.add(who);args.addAll(covered);
@@ -295,6 +311,8 @@ final class MarketingHrPrivateOnlyScope {
         var roots=new TreeSet<>(guards(linked,trade!=null).stream().map(Guard::object).toList());roots.add(GATE);
         if(linked)roots.addAll(List.of("marketing_hr_workflow_save_origin","marketing_hr_workflow_save_handler","marketing_hr_mixed_claim",
                 "marketing_hr_bundle_claim","marketing_hr_bundle_member","marketing_hr_direct_source_responsibility"));
+        if(publications!=null)roots.addAll(List.of("marketing_hr_v2_publication_handler","marketing_v2_publication_site_origin",
+                "marketing_v2_publication_queue_attempt","marketing_v2_publication_queue_grant","marketing_workflow_draft_receipt"));
         roots.add("marketing_hr_case_version");roots.add("marketing_hr_handoff_request");
         var physical=jdbc.queryForList("""
             SELECT TABLE_NAME FROM information_schema.TABLES

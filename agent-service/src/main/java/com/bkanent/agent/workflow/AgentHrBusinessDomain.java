@@ -55,6 +55,7 @@ final class AgentHrBusinessDomain {
     void bindLinkedStoreSave(boolean enabled){linkedStoreSave=enabled;}
     void bindStoreReviews(boolean enabled){drafts.bindStoreReviews(enabled);}
     void bindSiteEvidence(boolean enabled){drafts.bindSiteEvidence(enabled);}
+    void bindPublicationFollowUp(boolean enabled){drafts.bindPublicationFollowUp(enabled);}
     void bindScopedAdmission(AgentHrScopeAdmission nativeAdmission){admission=nativeAdmission;}
     AgentHrBusinessDomain(JdbcTemplate jdbc,ObjectMapper json,long company,Pin marketing,Pin auth,Clock clock){
         if(company<1||marketing==null||auth==null||marketing.key().equals(auth.key())||clock==null)throw denied();

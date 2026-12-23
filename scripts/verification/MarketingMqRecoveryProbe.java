@@ -23,7 +23,8 @@ class MarketingMqRecoveryProbe {
         boolean onsale = physicalProof || args.length == 4 && "--onsale".equals(args[2]);
         boolean applicationV2 = args.length == 4 && "--application-v2-queue".equals(args[2]);
         boolean sameHouse = args.length == 5 && "--same-house".equals(args[2]);
-        if ((args.length != 2 && args.length != 3 && !onsale && !sameHouse && !applicationV2) || !args[0].matches("127[.]0[.]0[.]1:[0-9]{4,5}")
+        boolean handoffV2 = args.length == 4 && "--application-v2-handoff".equals(args[2]);
+        if ((args.length != 2 && args.length != 3 && !onsale && !sameHouse && !applicationV2 && !handoffV2) || !args[0].matches("127[.]0[.]0[.]1:[0-9]{4,5}")
                 || !args[1].matches("bk-marketing-publication-it-[A-Za-z0-9_-]{1,65}")) {
             throw new IllegalArgumentException("仅支持隔离回环和专用测试主题");
         }
@@ -44,6 +45,19 @@ class MarketingMqRecoveryProbe {
             if (empty) {
                 require(from == 0 && to == 0, "首发前专用主题必须为空");
                 System.out.println("PACKAGED_CASE_MQ_EMPTY_OK");
+                return;
+            }
+            if (handoffV2) {
+                require(from==0 && to==2,"独占交接主题必须只有确切已入队和丢落账 ACK 两条物理消息");
+                var record=JSON.parseObject(Files.readString(Path.of(args[3])));
+                String enqueued=verifyV2Application(consumer,queue,args[1],0,record.getJSONObject("enqueued"),true,false,2);
+                String unresolved=verifyV2Application(consumer,queue,args[1],1,record.getJSONObject("claimed"),false,false,2);
+                Set<String> known=Set.of(enqueued,unresolved);
+                require(consumer.maxOffset(queue)==to
+                    && !known.contains(record.getJSONObject("unknown").getJSONObject("receipt").getString("messageKey"))
+                    && !known.contains(record.getJSONObject("notSent").getJSONObject("receipt").getString("messageKey"))
+                    && !record.getJSONObject("unqueued").containsKey("receipt"),"未发、运输错误和未领取原件均不能变成物理消息");
+                System.out.println("HR_V2_PUBLICATION_NATIVE_TWO_PHYSICAL_ORIGINAL_BROKER_MESSAGES_NO_DUPLICATE_OK");
                 return;
             }
             if (applicationV2) {
@@ -150,6 +164,10 @@ class MarketingMqRecoveryProbe {
 
     private static String verifyV2Application(DefaultMQPullConsumer consumer,MessageQueue queue,String topic,long offset,
                                                JSONObject expected,boolean known) throws Exception {
+        return verifyV2Application(consumer,queue,topic,offset,expected,known,true,3);
+    }
+    private static String verifyV2Application(DefaultMQPullConsumer consumer,MessageQueue queue,String topic,long offset,
+                                               JSONObject expected,boolean known,boolean oldFixture,long max) throws Exception {
         var msg=readAt(consumer,queue,offset);
         var wire=JSON.parseObject(new String(msg.getBody(),StandardCharsets.UTF_8));
         var r=expected.getJSONObject("receipt");var app=expected.getJSONObject("application");
@@ -169,7 +187,8 @@ class MarketingMqRecoveryProbe {
                 && app.getString("targetRef").equals(wire.getString("targetId"))
                 && app.getString("channel").equals(wire.getString("channel"))
                 && app.getString("applicantUserId").equals(wire.getString("applicantUserId"))
-                && "228".equals(wire.getString("operatorUserId")) && "892".equals(wire.getString("departmentId"))
+                && (oldFixture?"228":app.getJSONObject("targetEvidence").getString("confirmedBy")).equals(wire.getString("operatorUserId"))
+                && (oldFixture?"892":app.getJSONObject("targetEvidence").getString("department")).equals(wire.getString("departmentId"))
                 && "50".equals(wire.getString("companyId")) && !r.getBooleanValue("externalPublished")
                 && (known?("ENQUEUED".equals(r.getString("status"))&&realAck!=null
                        && topic.equals(realAck.getString("topic"))&&queue.getBrokerName().equals(realAck.getString("broker"))
@@ -183,7 +202,7 @@ class MarketingMqRecoveryProbe {
                 && src.getString("version").equals(observedSrc.getString("listingVersion"))
                 && src.getString("digest").equals(observedSrc.getString("contentHash")),"业务原锚漂移");
         var materials=app.getJSONArray("materials");var imgs=wire.getJSONArray("images");
-        require(imgs.size()==materials.size()-1&&imgs.size()==(offset==0?2:0),"不得丢件或添件");
+        require(imgs.size()==materials.size()-1&&imgs.size()==(oldFixture&&offset==0?2:0),"不得丢件或添件");
         for(int i=0;i<imgs.size();i++){
             var image=imgs.getJSONObject(i);var authorized=materials.getJSONObject(i+1);
             require(image.keySet().equals(Set.of("assetId","version","contentHash","reviewedSha256"))
@@ -192,7 +211,7 @@ class MarketingMqRecoveryProbe {
                     && image.getString("contentHash").equals(authorized.getString("contentHash"))
                     && image.getString("reviewedSha256").matches("[a-f0-9]{64}"),"审核冻结图版或顺序不一致");
         }
-        printSnapshot(topic,queue,0,3,msg,key,receipt);
+        printSnapshot(topic,queue,0,max,msg,key,receipt);
         return key;
     }
 

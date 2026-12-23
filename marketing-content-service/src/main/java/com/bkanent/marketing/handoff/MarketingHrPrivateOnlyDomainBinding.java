@@ -52,6 +52,12 @@ class MarketingHrPrivateOnlyDomainBinding {
                 throw new IllegalStateException("同案站内失权必须接实际展示与整版回执");
             var site=new MarketingHrSiteLoss(jdbc);site.bindSuccessor(writer);scope.bindSite(site);
         }
+        if(env.getProperty(com.bkanent.marketing.campaign.PublicationFollowUpEvidence.SWITCH,Boolean.class,false)){
+            if(drafts==null||!env.getProperty("marketing.publication.application-v2.enabled",Boolean.class,false))
+                throw new IllegalStateException("新版营销交接必须使用已受理申请和正式多成员回执");
+            new com.bkanent.marketing.campaign.PublicationFollowUpEvidence(jdbc,json).requireInstalled();
+            scope.bindPublications(new MarketingHrPublicationV2FollowUp(jdbc,json,writer));
+        }
         return new MarketingHrCaseWorkflow.DomainBinding(local,port(scope,writer,local,market,auth,key,clock,drafts));
     }
     static MarketingHrCaseWorkflow.DomainPort port(MarketingHrPrivateOnlyScope scope,MarketingHrDirectSourceEffect writer,

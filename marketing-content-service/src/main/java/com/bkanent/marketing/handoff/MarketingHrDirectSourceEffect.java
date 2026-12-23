@@ -309,6 +309,8 @@ final class MarketingHrDirectSourceEffect {
                 draft.id(),draft.item().versionDigest()));
         for(var loss:cut.site().losses())members.add(new MarketingHrBundleReceipt.Member(MarketingHrBundleReceipt.Kind.SITE_LOSS,
                 loss.id(),loss.item().versionDigest()));
+        for(var p:cut.publications().open())members.add(new MarketingHrBundleReceipt.Member(MarketingHrBundleReceipt.Kind.V2_PUBLICATION,
+                p.id(),p.item().versionDigest()));
         return MarketingHrBundleReceipt.sorted(members);
     }
     private void lockBundleRoots(Target t,List<String> images){
@@ -362,6 +364,8 @@ final class MarketingHrDirectSourceEffect {
                     case TRADE_DRAFT -> scope.trade().verifyStage(order,act,selectTrade(observed.tradeDrafts(),m),null);
                     case SITE_LOSS -> scope.site().prepare(order,act,observed.site().losses().stream()
                         .filter(x->x.id().equals(m.id())&&x.item().versionDigest().equals(m.version())).findFirst().orElseThrow());
+                    case V2_PUBLICATION -> scope.publications().prepare(order,act,observed.publications().open().stream()
+                        .filter(x->x.id().equals(m.id())&&x.item().versionDigest().equals(m.version())).findFirst().orElseThrow());
                 };
                 entries.add(new MarketingHrBundleReceipt.Entry(m,local,null));
             }
@@ -394,6 +398,7 @@ final class MarketingHrDirectSourceEffect {
                     case STORE_DRAFT -> drafts.stepInVerifiedTransaction(order,act,selectDraft(originalDrafts,m),entry.prepared(),!tradeDrafts.isEmpty());
                     case TRADE_DRAFT -> scope.trade().verifyStage(order,act,selectTrade(tradeDrafts,m),entry.prepared());
                     case SITE_LOSS -> scope.site().effective(order,act,m,entry.prepared());
+                    case V2_PUBLICATION -> scope.publications().effective(order,act,m,entry.prepared());
                 };
                 applied.add(new MarketingHrBundleReceipt.Entry(m,entry.prepared(),local));
             }

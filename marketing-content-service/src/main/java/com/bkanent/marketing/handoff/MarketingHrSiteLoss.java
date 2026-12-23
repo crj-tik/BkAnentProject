@@ -30,7 +30,8 @@ final class MarketingHrSiteLoss {
     record Display(String application,String task,String display,long store) { }
     record Episode(String id,String display,long lossAt,long cutoff,Long withdrawn,Item item) { }
 
-    Cut cut(Target t) {
+    Cut cut(Target t){return cut(t,false);}
+    Cut cut(Target t,boolean verifiedQueueCoverage) {
         var rows=jdbc.query("""
             SELECT o.application_id,o.application_task_id,d.display_id,o.original_store
             FROM marketing_v2_publication_site_origin o
@@ -41,10 +42,10 @@ final class MarketingHrSiteLoss {
             JOIN marketing_workflow_draft_task w ON BINARY w.task_id=BINARY o.application_task_id
                AND w.action_name='marketing.publication.apply-v2' AND w.owner_user_id=o.author_id AND w.stage='DONE'
             WHERE o.author_id=? AND o.company_id=?
-              AND NOT EXISTS (SELECT 1 FROM marketing_v2_publication_queue_attempt q WHERE q.application_id=o.application_id)
+              AND (? OR NOT EXISTS (SELECT 1 FROM marketing_v2_publication_queue_attempt q WHERE q.application_id=o.application_id))
             ORDER BY o.application_id LIMIT 65
             """,(r,n)->new Display(r.getString(1),r.getString(2),r.getString(3),r.getLong(4)),
-                t.source().outgoing(),t.source().company());
+                t.source().outgoing(),t.source().company(),verifiedQueueCoverage);
         if(rows.size()>64||rows.stream().anyMatch(x->x.store()!=t.originalStore()))throw unavailable();
         var grants=new TreeSet<String>();var items=new ArrayList<Episode>();
         for(var d:rows){

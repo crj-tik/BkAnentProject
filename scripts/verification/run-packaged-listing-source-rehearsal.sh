@@ -82,6 +82,7 @@ hr_nonempty_probe="${BK_HANDOFF_HR_NONEMPTY_NATIVE:-0}"
 hr_linked_probe="${BK_HANDOFF_HR_LINKED_SAVE_NATIVE:-0}"
 hr_combined_probe="${BK_HANDOFF_HR_COMBINED_NATIVE:-0}"
 hr_repeat_probe="${BK_HANDOFF_HR_SUCCESSOR_REUSE_NATIVE:-0}"
+hr_v2_publication_probe="${BK_HANDOFF_HR_PUBLICATION_V2_NATIVE:-0}"
 sales22_waitlist_probe="${BK_SALES22_WAITLIST_NATIVE:-0}"
 [[ "$sales22_waitlist_probe" == 0 || ( "$sales22_waitlist_probe" == 1 && "$hr_repeat_probe" == 1 && "$mode" == --source-only ) ]] || exit 64
 hr_repeat_visibility_only="${BK_HANDOFF_HR_REPEAT_VISIBILITY_ONLY:-0}"
@@ -133,6 +134,9 @@ fi
 [[ "$hr_repeat_probe" == 0 || ( "$hr_repeat_probe" == 1 && "$hr_combined_probe" == 1
     && "$hr_station_rights_probe" == 0 && "$hr_shared_root_probe" == 0 && "$hr_multimember_probe" == 0
     && "$hr_completed_trade_probe" == 0 && "$hr_site_display_probe" == 0 && "$mode" == --source-only ) ]] || exit 64
+[[ "$hr_v2_publication_probe" == 0 || ( "$hr_v2_publication_probe" == 1 && "$hr_repeat_probe" == 1
+    && "$hr_repeat_visibility_only" == 0 && "$sales22_waitlist_probe" == 0 && "$application_v2_probe" == 0
+    && -n "${ROCKETMQ_HOME:-}" && "$mode" == --source-only ) ]] || exit 64
 [[ "$hr_station_rights_probe" == 0 || ( "$hr_station_rights_probe" == 1 && "$hr_combined_probe" == 1 && "$mode" == --source-only ) ]] || exit 64
 [[ "$hr_combined_probe" == 0 || ( "$hr_combined_probe" == 1 && "$hr_linked_probe" == 1 && "$mode" == --source-only ) ]] || exit 64
 [[ "$hr_linked_probe" == 0 || ( "$hr_linked_probe" == 1 && "$hr_complete_probe" == 1 && "$hr_nonempty_probe" == 0 && "$mode" == --source-only ) ]] || exit 64
@@ -336,7 +340,7 @@ wait_frontend_mq_app_rpc() {
         customer) port="$customerrpc" ;;
         listing) port="$listingrpc" ;;
         notification) port="$notificationrpc" ;;
-        gateway) [[ "$appointment_inbox" == 1 || "$application_v2_probe" == 1 ]] || return 0; port="$gwport" ;;
+        gateway) [[ "$appointment_inbox" == 1 || "$application_v2_probe" == 1 || "$hr_v2_publication_probe" == 1 ]] || return 0; port="$gwport" ;;
         marketing) port="$marketingrpc" ;;
         memory) port="$memoryrpc" ;;
         agent) port="$agentrpc" ;;
@@ -1464,7 +1468,7 @@ if [[ "$mode" != --source-only || "$hr_internal_case_mq_probe" == 1 || "$applica
                   "--marketing.reviewed-images.secret-key=$(openssl rand -hex 32)"
                   "--marketing.reviewed-images.font-file=$font" )
 fi
-if ! "$case_mq" && [[ "$mode" == --case-mq || "$mode" == --actual-sale-mq || "$hr_internal_case_mq_probe" == 1 || "$application_v2_queue_probe" == 1 ]]; then
+if ! "$case_mq" && [[ "$mode" == --case-mq || "$mode" == --actual-sale-mq || "$hr_internal_case_mq_probe" == 1 || "$application_v2_queue_probe" == 1 || "$hr_v2_publication_probe" == 1 ]]; then
     # 仅显式模式连接本轮新建的回环 Broker；默认用权模式无队列写入。
     source "$p/marketing-case-loopback-broker.sh"
     start_case_loopback_broker

@@ -9,6 +9,16 @@
 - **证据与启用边界。** [原生验证入口](../../scripts/verification/run-packaged-listing-source-rehearsal.sh) 以隔离回环执行，R2 业务树 `1a248978d06219a1834c79df79b2e8b4cb3a2ad2`，279 个受管迁移，退出码 0。关键标记：`HR_LINKED_NATIVE_EXACT_PREPARE_ROLLBACK_STILL_ZERO_EFFECT_OK`、`HR_FORMAL_V2_ALL_JOINT_MEMBERS_AND_FOUR_RECEIPTS_COLD_OK`、`HR_MQ_ORIGINAL_ORDER_GROUP_REAL_HTTP_REPLAY_AND_REORDER_DENIED_OK`、`HR_MQ_ORIGINAL_ORDER_GROUP_MYSQL_ONE_PHYSICAL_ORIGINAL_OK`、`HR_STATION_LOOPBACK_BROKER_EXACT_TWO_ORIGINAL_KEYS_IMAGE_AND_NO_REQUEUE_OK`、`HR_COMBINED_REAL_SUCCESSOR_NATIVE_COLD_ACTIONS_OK`。R2 启动日志 SHA-256：`658ae10332b3cf7e150a09e112cdafa0c6ff10fd4d8948d0f8aeff47149e8eba`。独立默认关闭验收使用 277 个迁移，正常业务可写、两个签名 HR 入口拒绝，四库 64 张交接表均无记录；最终 279 迁移仅另验受管空结构，未冒称重跑完整默认关闭场景。
 - **仍未覆盖，不作为已办事项。** 资料或站内处置来源缺证保留待核，不计为空或已处置。真实站内展示的非空次日撤权交接归 6.5，原截止不因交接延长；本次未验证实际展示撤回，也未调用外部渠道。验收不等于上线；保留[默认关闭与回环保护](marketing-hr-managed-storage.md)，未验证非回环启用、目标切换与回退，不勾 5.2 或 6.9。
 
+## 新版营销未结事项连续交接（2026-12-23，隔离联验）
+
+复用既有 4.7 原店同版签收、独立复核、四域回执及办结。A→B 完成后，B 日后同公司调店时，B→C 是一张新的正式案，不重写第一案。承接的是现经办人在工作台可核对的本站事项，不是发布申请所有权、稿件作者、旧会话、部门账号或实际队列操作权。只有真实已受理申请、确切稿版与审核、原经纪人与原店，以及同一次原队列证据能形成跟进；没有可信来源的历史不补造、不算空。支持保留原请求的 1.0/2.0 契约边界，本轮正式隔离联验的新申请实际使用 2.0。
+
+- **真实申请和队列状态。** 同一原作者的确切已审稿，由具名有权部门人员使用各自的真实确认及原队列入口。五份受理原件各为一条确切状态：未领取的 `ACCEPTED`、真实 Broker ACK 的 `ENQUEUED`、实体消息已存在但 ACK 未能落账的 `CLAIMED`、在运输前即由原规则确认的 `NOT_SENT`、真实运输不可用后持久的 `OUTCOME_UNKNOWN`。ACK 单独且没有真实待办，只留原历史；不凭它制造展示或发布结果。领取中与结果未知不当作未发，也不重发；确证未发仍沿原规则走新申请与完整核权，交接不产生领取或补投。同一已受理件不在交接中重新判定已冻结的权利。已有真实展示失权继续由原处置路径负责，本轮不声称重新验收展示。
+- **暖冷双案。** A→B、B→C 分别由真实接手人确认、独立审核员办理；各有四域准备和生效回执，并回读确切的四条本人只读状态。准备故障时零提前生效。原部门人仍可按原请求读原回执；B/C 不得进入原部门入口、借原作者会话或代原作者办理。原作者对已完成 SAVE 的同一历史回执精确读回，不重新领取；新申请和不存在的恢复请求仍拒绝。物理核查第一案及原作者、稿版、审核、原申请、原命令、交换、租约、队列键、回执和原截止均未变。
+- **实际 Broker。** RocketMQ 5.3.1 专用主题从空开始；最终只有偏移 0 和 1 的两个真实原消息。交接前与第二案冷启后逐项比较原消息键、回执、位点及原字节 SHA-256，完全相同；未领取、确证未发和本轮真实不可用的未知原键没有新增消息。两行物理对账记录 SHA-256：`cee9558aa4c80fd5ce19d3358028aa3832360636e653d871da4c8edab9cd4ac4`。真实 ACK 仅证明入队；未投递外部平台。
+- **复验与启用边界。** 定向测试合计 265 通过、10 条条件跳过。R1 已实际通过受理、Broker 和首案暖机站内读面，但因旧测试把同一已完成 SAVE 的只读回执期望为 409，整轮未通过。只修验收断言、保留新动作拒绝、补原命令与交换物理对账；同一套 JDK 17 七个业务 JVM（Gateway、Auth、Customer、Listing、Marketing、Memory、Agent）在 R2 原生隔离完整通过，真实 MySQL 8.4.11 的 292 个受管迁移含 3000，Redis/业务服务冷启及清理通过，执行退出码 0。最终标记 `HR_V2_PUBLICATION_NATIVE_TWO_DISTINCT_FOUR_DOMAIN_CASES_ORIGINAL_RECEIPTS_DEADLINES_AND_BROKER_BYTES_UNCHANGED_OK`。R2 结果日志 SHA-256：`7d4df0cf75484ee2d72fe0a278096fee6703f547966cd54b55da61f0bed7b7c3`；启动日志 SHA-256：`8972e7abdf21ec0f9828da91622a3576dedf7efebc98fb6464001ff2b0679e9f`。
+- **复验入口。** 在只有回环网络且具备隔离 MySQL/Redis/RocketMQ 与七个已构建制品的环境，按[原生脚本](../../scripts/verification/run-packaged-listing-source-rehearsal.sh)设置 `BK_HANDOFF_HR_GATEWAY_PROBE`、`BK_HANDOFF_HR_COMPLETE_NATIVE`、`BK_HANDOFF_HR_LINKED_SAVE_NATIVE`、`BK_HANDOFF_HR_COMBINED_NATIVE`、`BK_HANDOFF_HR_SUCCESSOR_REUSE_NATIVE`、`BK_HANDOFF_HR_PUBLICATION_V2_NATIVE` 为 `1`，运行 `--source-only`；不启其他专项、本次不启站内展示。新版能力仍默认关闭，未部署目标或生产环境，未归档也未修改 OpenSpec 勾选。关联 LR-553、KI-373。
+
 ## 早期权威证据与接入分析（历史记录）
 
 涉及营销 3.1、3.8、4.7。按[单人交接设计](../../openspec/changes/align-customer-matching-boundaries/design.md)应由有权管理员正式指定同一名在岗经纪人，逐域承接，不是把原经办人的登录、会话或权限交给另一个人。已确认由有权管理员在站内登记正式指派，并另行核实在岗，不依赖外部人事系统。本文记录最小接入契约；已有未挂载入口的内部证据台账，不能据此授予真实账号权限或开启代办。

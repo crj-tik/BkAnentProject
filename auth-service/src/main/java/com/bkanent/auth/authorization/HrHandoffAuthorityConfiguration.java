@@ -100,6 +100,14 @@ class HrHandoffAuthorityConfiguration {
                         if (covered.contains(Family.LISTING_APPOINTMENTS_AND_OTHER_WORK)) AuthzRequestScope.requireOperation("listing.read");
                         var required=java.util.EnumSet.noneOf(Family.class);
                         required.addAll(covered);
+                        if(required.remove(Family.MARKETING_CONFIRM)){
+                            var confirmation=request.domains().stream().flatMap(d->d.source().cuts().stream())
+                                .filter(f->f.family()==Family.MARKETING_CONFIRM).findFirst().orElseThrow();
+                            if(!confirmation.coverageRevision().equals(HrHandoffCompletionEvidence.v2PublicationFollowUpCoverage(scope,confirmation.items())))
+                                throw denied();
+                            // 接手人复用本人站内业务权限；绝不要求或签发原部门投递权限。
+                            requireAll(op->receiver.hasPermission(op,actual),"marketing.draft.write.own");
+                        }
                         var work=request.domains().stream().flatMap(d->d.source().cuts().stream())
                                 .filter(familyCut->familyCut.family()==Family.LISTING_APPOINTMENTS_AND_OTHER_WORK).findFirst().orElseThrow();
                         var waitlistItems=new java.util.HashSet<String>();
