@@ -4881,3 +4881,11 @@
 **根因**　共用当前 DTO 或从服务端复制评分版本会掩盖旧客户端解析、验签或版本拒绝的问题。私有检索中 RAG 同时是许可接口的调用方。若在撤回真源的同时删除搜索投影，空结果无法证明 Memory 的复核拦住了正文。须检查回调收到候选、拒绝许可和未再重排三个环节。
 
 **位置与关联**　`rag-service/src/test/resources/t19/` 下的 `run.py`、`LegacyConsumers`、`CurrentProvider`、`Wire`。见[旧客户端联调](rag-listing-functional-flow.md#t19-旧客户端联调)、LR-31、LR-38、LR-84、LR-144、KI-113。
+
+## LR-564 旧客户端接入补检时按签名请求核对调用，按授权协议核对撤回位置
+
+**结论**　对每个房源检索请求分别核对分支过滤、路内配额、补检排除名单、账本复核和重排。旧 Listing 在第一次回查后可以另发一次有独立签名的补取。重排完成后撤回合成账号，旧授权应在 RAG 返回前拒绝，版本化授权在本次证明有效期内由 Listing 重新查询身份，在业务回查前拒绝。
+
+**根因**　同一用户问题可能包含两次检索。领域补取针对真源回查导致的不足，内部补检针对检索池的数量或证据缺口，二者共享预算的范围不同。只统计总调用数无法确认某次请求是否重复重排。版本化请求在 RAG 本地核验短期签名证明，不能据此推断已实时查询账号状态。仅检查最终没有结果也无法区分正常空池、授权拒绝和依赖失败。
+
+**位置与关联**　`rag-service/src/test/resources/t19/ListingTrace.java`、`LegacyMatrix.java`、`LegacyConsumers.java`，`RagRetrievalRpcServiceImpl.search`、`ListingRagFacade.search`。见[兼容与安全联调](rag-listing-functional-flow.md#t20-兼容与安全联调)、LR-84、LR-144、LR-562、LR-563。

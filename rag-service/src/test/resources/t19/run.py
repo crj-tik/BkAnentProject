@@ -1,4 +1,5 @@
-"""T19 离线联调。只在临时目录构建冻结的客户端，不安装到本地 Maven 仓库。"""
+"""T19/T20 离线联调。只在临时目录构建冻结的客户端，不安装到本地 Maven 仓库。"""
+import argparse
 from datetime import date
 import hashlib
 import io
@@ -84,7 +85,7 @@ def java(tool, args, work):
                    timeout=150, check=True)
 
 
-def replay(work, legacy, current):
+def replay(work, legacy, current, t20=False):
     # 旧服务的生产类直接取自冻结版可执行包。测试辅助类和三方依赖取自同一次离线构建。
     for module in SUITES:
         target = work / module / "target"
@@ -102,31 +103,38 @@ def replay(work, legacy, current):
     legacy.append(str((work / HISTORY).parent))
     common = work / "common/target/common-1.0.0-SNAPSHOT.jar"
     check(str(common) in legacy and str(common) not in current, "公共契约未隔离")
-    for name, paths, probe in (("client", legacy, "LegacyConsumers"), ("server", current, "CurrentProvider")):
+    for name, paths, probe, extra in (("client", legacy, "LegacyConsumers", "LegacyMatrix"),
+                                      ("server", current, "CurrentProvider", "ListingTrace")):
         classes = work / name
         classes.mkdir(exist_ok=True)
         java("javac", ["-proc:none", "--release", "17", "-encoding", "UTF-8", "-cp", os.pathsep.join(paths),
-                       "-d", classes, HERE / "Wire.java", HERE / (probe + ".java")], work)
+                       "-d", classes, HERE / "Wire.java", HERE / (probe + ".java"), HERE / (extra + ".java")], work)
         paths.insert(0, str(classes))
     pathfile = work / "client.paths"
     pathfile.write_text("\n".join(legacy), encoding="utf-8")
     java("java", ["-Dfile.encoding=UTF-8", "-cp", os.pathsep.join(current),
-                  "com.bkanent.rag.evaluation.CurrentProvider", pathfile, work / "dev-only"], work)
+                  "com.bkanent.rag.evaluation.CurrentProvider", pathfile, work / "dev-only",
+                  "t20" if t20 else "t19"], work)
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--t20", action="store_true", help="先验证 T19 默认路径，再联调增强路径的本地兼容与权限矩阵")
+    args = parser.parse_args()
+    task = "T20" if args.t20 else "T19"
     day = ROOT / ".work" / date.today().isoformat()
     day.mkdir(parents=True, exist_ok=True)
     check(day.resolve() == day and day.is_relative_to(ROOT), "临时目录必须属于工作树")
-    with tempfile.TemporaryDirectory(prefix="t19-", dir=day) as folder:
+    prefix = task.lower() + "-"
+    with tempfile.TemporaryDirectory(prefix=prefix, dir=day) as folder:
         work = Path(folder).resolve()
-        check(work.parent == day and work.name.startswith("t19-"), "临时目录不符")
+        check(work.parent == day and work.name.startswith(prefix), "临时目录不符")
         print("T19 baseline=" + BASE, flush=True)
         archive(work)
         legacy = build(work, SUITES, "package")
         current = build(ROOT, SERVER, "test")
-        replay(work, legacy, current)
-    print("T19 PASS", flush=True)
+        replay(work, legacy, current, args.t20)
+    print(task + " PASS", flush=True)
 
 
 if __name__ == "__main__":

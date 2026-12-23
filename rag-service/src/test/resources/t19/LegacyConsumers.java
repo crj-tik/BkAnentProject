@@ -41,20 +41,23 @@ import static org.mockito.Mockito.*;
 /** 仅用冻结版的服务类、公共契约与测试依赖编译。外部对象只经 Wire 交换。 */
 public final class LegacyConsumers {
     // 旧端按冻结配置登记，不能从待测端读取期望值，否则无法发现评分版本漂移。
-    private static final String SCORING = "siliconflow-bge-reranker-v2-m3-relevance-v1";
+    static final String SCORING = "siliconflow-bge-reranker-v2-m3-relevance-v1";
     private final Map<String, String> config;
     private final ListingRagProperties properties = new ListingRagProperties();
     private final boolean versioned;
+    private final boolean enhanced;
     private final MemoryRagTestSupport memory = new MemoryRagTestSupport();
     private final MemoryArchiveStore archive = new MemoryArchiveStore(memory.jdbc,
             JsonMapper.builder().addModule(new JavaTimeModule()).build());
     private final MemorySourceAuthorizer messages = mock(MemorySourceAuthorizer.class);
     private final AtomicInteger permits = new AtomicInteger();
+    private boolean permissionUnavailable;
     private final RagCredentialContext token;
 
     public LegacyConsumers(Map<String, String> config) {
         this.config = config;
         versioned = Boolean.parseBoolean(config.get("versioned"));
+        enhanced = Boolean.parseBoolean(config.get("enhanced"));
         token = new RagCredentialContext(config.get("token"));
         memory.properties.setSigningSecret(config.get("memory-service"));
         memory.properties.setAuthSigningSecret(config.get("auth"));
@@ -76,8 +79,10 @@ public final class LegacyConsumers {
             assertEquals("marketing-agent", scope.agentId());
             assertEquals("conversation-t19", scope.conversationId());
             assertEquals(2, check.candidates().size());
+            int pass = permits.incrementAndGet();
+            if (permissionUnavailable) throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
             var response = provider.authorize(check, signature, scope);
-            assertEquals(permits.incrementAndGet() == 1 ? 1 : 0, response.authorizedDocumentIds().size());
+            assertEquals(pass == 1 ? 1 : 0, response.authorizedDocumentIds().size());
             return response;
         });
         return wire;
@@ -94,6 +99,7 @@ public final class LegacyConsumers {
         listing(identity, retrieval);
         memory(auth, retrieval, Wire.client(MemoryRagRetrievalRpcService.class, server), index);
         management(identity, Wire.client(RagSpaceAdminRpcService.class, server), index);
+        if (enhanced) new LegacyMatrix(identity, properties, token, retrieval, config).exercise();
     }
 
     private static void assertArtifact(Class<?> type, String module) {
@@ -124,7 +130,8 @@ public final class LegacyConsumers {
             calls.add(req);
             var result = endpoint.search(req, signature, credentials, scope);
             assertEquals(req.requestId(), result.requestId());
-            assertEquals("rrf-v1", result.strategyVersion());
+            assertEquals(enhanced ? "listing-gap-v1" : "rrf-v1", result.strategyVersion());
+            if (enhanced) LegacyMatrix.checkResponse(req, result, true);
             assertEquals(req.candidateLimit(), result.candidates().size());
             return result;
         };
@@ -189,6 +196,12 @@ public final class LegacyConsumers {
             assertEquals(List.of(20, 200), calls.stream().map(r -> r.recall().vectorCandidates()).toList());
             assertEquals(2, response.matches().size());
             assertEquals(2, response.retrieval().candidates().size());
+            assertTrue(response.retrieval().stageStats().isEmpty());
+            assertTrue(response.retrieval().failedStages().isEmpty());
+            assertEquals(response.matches().stream().map(m -> m.listingId().toString()).toList(),
+                    response.retrieval().candidates().stream().map(RagCandidate::sourceId).toList());
+            assertEquals(response.matches().stream().map(m -> m.content()).toList(),
+                    response.retrieval().candidates().stream().map(RagCandidate::content).toList());
             for (var candidate : response.retrieval().candidates()) {
                 assertFalse(firstIds.contains(Long.valueOf(candidate.sourceId())));
                 assertTrue(candidate.content().contains("回查房源"));
@@ -196,6 +209,7 @@ public final class LegacyConsumers {
                 assertEquals(SCORING, candidate.scoringVersion());
             }
             assertTrue(response.assembledContext().contains("回查房源"));
+            for (long id : firstIds) assertFalse(response.assembledContext().contains("回查房源" + id));
             verify(listings, times(2)).selectProspectReadback(anyCollection());
         }
     }
@@ -214,11 +228,23 @@ public final class LegacyConsumers {
         var status = new RagStatusRequest(1, "status", event.spaceId(), event.eventId(), null);
         assertEquals(event.contentHash(), index.getStatus(status,
                 security.serviceAuthentication(RagOperation.GET_STATUS, status.requestId(), status)).contentHash());
-        var search = new MemoryRagSearchFacade(retrieval, security, memory.jdbc, memory.properties, memory.projection, domain);
+        MemoryRagRetrievalRpcService observed = (req, signed, scope) -> {
+            if (permissionUnavailable) {
+                var failure = assertThrows(RagException.class, () -> domain.search(req, signed, scope));
+                assertEquals(RagErrorCode.DEPENDENCY_UNAVAILABLE, failure.code());
+                throw failure;
+            }
+            var response = domain.search(req, signed, scope);
+            assertEquals("rrf-v1", response.strategyVersion());
+            assertEquals(req.requestId(), response.requestId());
+            return response;
+        };
+        var search = new MemoryRagSearchFacade(retrieval, security, memory.jdbc, memory.properties, memory.projection, observed);
         var request = RagSearchRequest.defaults("preference", "memory.preference", "交通");
         var threshold = new MemoryRagSearchRequest(request, 1, .8, null);
         var result = search.search(threshold, principal, token);
         assertEquals(1, result.matches().size());
+        assertEquals("rrf-v1", result.retrieval().strategyVersion());
         assertEquals(.72, result.matches().get(0).domainScore(), 1e-12);
         assertEquals(SCORING, result.matches().get(0).candidate().scoringVersion());
         var rejected = search.search(new MemoryRagSearchRequest(request, 1, .81, null), principal, token);
@@ -243,6 +269,16 @@ public final class LegacyConsumers {
                 "交通", 10, null, List.of(), "revoked").isEmpty());
         assertEquals(2, permits.get());
         verify(messages, times(1)).requireCurrentMetadata(eq(context), anyList());
+        if (enhanced) {
+            // 恢复有效真源，再让许可服务不可用。必须返回原错误，不能沿用第一次的许可或返回空成功。
+            assertEquals(1, memory.jdbc.update("UPDATE memory_preference_block SET state='ACTIVE' WHERE block_id=?",
+                    history.document().sourceId()));
+            permissionUnavailable = true;
+            assertEquals(MemoryErrorCode.MEMORY_UNAVAILABLE, assertThrows(MemoryException.class,
+                    () -> search.searchDomainCandidates(context, MemoryRagRecordType.PREFERENCE_HISTORY,
+                            "交通", 10, null, List.of(), "unavailable")).code());
+            assertEquals(3, permits.get());
+        }
     }
 
     private RagIndexEvent prepareHistory(MemoryContextKey context) throws Exception {
@@ -304,6 +340,12 @@ public final class LegacyConsumers {
                 RagActorMode.SERVICE, "listing-master-service", null);
         assertEquals(RagErrorCode.FORBIDDEN, assertThrows(RagException.class,
                 () -> admin.inspect(request, writer, null)).code());
+        if (enhanced) {
+            var broker = identity.sign("rag-service", RagOperation.INSPECT, request.requestId(), hash,
+                    RagActorMode.USER, "42", token);
+            assertEquals(RagErrorCode.FORBIDDEN, assertThrows(RagException.class,
+                    () -> admin.inspect(request, broker, token)).code());
+        }
         var provision = new RagProvisionRequest(1, "provision", request.spaceId(), inspection.schemaVersion(), 1024);
         var provisionAuth = identity.sign("rag-service", RagOperation.PROVISION, provision.requestId(),
                 RagCanonicalHash.requestHash(provision), RagActorMode.USER, "42", credential);

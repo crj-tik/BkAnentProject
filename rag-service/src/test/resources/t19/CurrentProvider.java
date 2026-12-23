@@ -33,7 +33,7 @@ import static com.bkanent.rag.config.RagSecurityProperties.bytes;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
-/** T19 默认关闭策略的本地提供者。只有测试用声明类型和二进制消息跨越版本边界。 */
+/** 两种授权下分别验证默认路径和本地增强路径。跨版本调用只传递方法签名与二进制消息。 */
 public final class CurrentProvider {
     private static final String LISTING = "listing-master-service";
     private static final String MEMORY = "memory-service";
@@ -43,6 +43,7 @@ public final class CurrentProvider {
     private final Map<String, String> config = new HashMap<>();
     private final RagReplayFixture fixture;
     private final boolean versioned;
+    private final ListingTrace trace;
     private final Map<String, List<Map<RagRecallMode, RecallHit>>> data = new HashMap<>();
     private final AtomicInteger privateRanks = new AtomicInteger();
     private String historyBlock;
@@ -57,25 +58,35 @@ public final class CurrentProvider {
         try (var legacy = new URLClassLoader(urls.toArray(URL[]::new), ClassLoader.getPlatformClassLoader())) {
             assertNotSame(RagSearchRequest.class, legacy.loadClass(RagSearchRequest.class.getName()));
             assertThrows(ClassNotFoundException.class, () -> legacy.loadClass(RagRetrievalService.class.getName()));
-            for (boolean versioned : List.of(false, true)) {
-                try (var fixture = new RagReplayFixture(root)) {
-                    new CurrentProvider(fixture, versioned, root).run(legacy);
+            for (boolean enhanced : args[2].equals("t20") ? List.of(false, true) : List.of(false)) {
+                for (boolean versioned : List.of(false, true)) {
+                    try (var fixture = new RagReplayFixture(root)) {
+                        new CurrentProvider(fixture, versioned, enhanced, root).run(legacy);
+                    }
                 }
             }
         }
     }
 
-    private CurrentProvider(RagReplayFixture fixture, boolean versioned, Path root) throws Exception {
+    private CurrentProvider(RagReplayFixture fixture, boolean versioned, boolean enhanced, Path root) throws Exception {
         this.fixture = fixture;
         this.versioned = versioned;
         for (String name : List.of("token", "admin", "auth", "callback", "agent-service", "rag-service", LISTING, MEMORY)) {
             config.put(name, UUID.randomUUID().toString());
         }
         config.put("versioned", Boolean.toString(versioned));
+        config.put("enhanced", Boolean.toString(enhanced));
         var homes = RagDataset.JSON.readValue(root.resolve("dev/listings.json").toFile(), RagDataset.Listing[].class);
         String neighborhood = Arrays.stream(homes).filter(h -> "VISIBLE".equals(h.state())).findFirst().orElseThrow()
                 .history().get(0).document().attributes().get("title").scalar().split("·")[0];
         config.put("query", neighborhood + "的交通、学区和装修");
+        if (enhanced) {
+            var queries = RagDataset.JSON.readValue(root.resolve("dev/queries.json").toFile(), RagDataset.Query[].class);
+            var sample = Arrays.stream(queries).map(RagDataset.Query::request)
+                    .filter(q -> q.requestId().equals("dev-same-11")).findFirst().orElseThrow();
+            config.put("query", sample.query());
+            trace = new ListingTrace(fixture, homes, sample.query(), config);
+        } else trace = null;
         String other = RagDocumentIds.preference("43", "traffic");
         add(PREFERENCE, other, new RagDocument("user_preference", other, "其他用户", Map.of(
                 "userId", RagValue.string("43"), "preferenceKey", RagValue.string("traffic"), "active", RagValue.bool(true))));
@@ -109,12 +120,14 @@ public final class CurrentProvider {
                 bytes(config.get(caller)));
         RagRequestSigner.verify(envelope, RagCanonicalHash.credentialDigest(token), "auth-service",
                 RagOperation.RESOLVE_PRINCIPAL, envelope.requestId(), token, callerKey, Instant.now());
+        // 最后一个撤权用例只改变合成账号状态，沿原协议重新签发身份结果。
+        boolean active = trace == null || trace.accountActive(caller);
         long now = Instant.now().getEpochSecond();
         String role = admin ? "ADMIN" : "BROKER";
         var principal = versioned
-                ? new AuthRagPrincipal(42L, role, true, true, now + 300, AuthRagPrincipal.VERSIONED_AUTHORIZATION_VERSION,
+                ? new AuthRagPrincipal(42L, role, active, true, now + 300, AuthRagPrincipal.VERSIONED_AUTHORIZATION_VERSION,
                         7, 3, admin, List.of(role), admin ? List.of("rag.space.manage") : List.of("listing.read", "memory.search"), null)
-                : new AuthRagPrincipal(42L, role, true, true, now + 300);
+                : new AuthRagPrincipal(42L, role, active, true, now + 300);
         var proof = new RagAuthEnvelope(1, "auth-response", caller, "auth-service",
                 RagOperation.RESOLVE_PRINCIPAL_RESPONSE, envelope.requestId(), RagCanonicalHash.principalHash(principal),
                 RagActorMode.USER, "42", now, now + 60, RagCanonicalHash.credentialDigest(token), null);
@@ -168,22 +181,27 @@ public final class CurrentProvider {
                 }).toList();
         var registry = new ManagedRagSpaceRegistry(new RagProperties(Map.of(space.spaceId(), space)),
                 () -> probes, Clock.systemUTC());
-        var retrieval = new RagRetrievalService(fixture, route(RagRecallMode.KEYWORD), route(RagRecallMode.VECTOR),
-                (query, candidates, profile) -> {
-                    if (query.equals(config.get("query"))) listingCalls.add(query);
-                    if (candidates.stream().anyMatch(c -> c.sourceType().equals("memory_preference_history"))) {
-                        assertEquals(List.of(historyBlock), candidates.stream().map(RagCandidate::sourceId).toList());
-                        privateRanks.incrementAndGet();
-                    }
-                    assertTrue(candidates.stream().noneMatch(c -> c.content().equals("其他用户")));
-                    var scores = IntStream.range(0, candidates.size())
-                            .mapToObj(i -> new RerankValidator.RankedIndex(i, .8)).toList();
-                    return new RerankValidator().apply(candidates, scores, profile);
-                }, fixture.ledger::visible, permit, 4);
+        RagRetrievalService.Rerank rerank = (query, candidates, profile) -> {
+            if (trace == null && query.equals(config.get("query"))) listingCalls.add(query);
+            if (candidates.stream().anyMatch(c -> c.sourceType().equals("memory_preference_history"))) {
+                assertEquals(List.of(historyBlock), candidates.stream().map(RagCandidate::sourceId).toList());
+                privateRanks.incrementAndGet();
+            }
+            assertTrue(candidates.stream().noneMatch(c -> c.content().equals("其他用户")));
+            var scores = IntStream.range(0, candidates.size())
+                    .mapToObj(i -> new RerankValidator.RankedIndex(i, .8)).toList();
+            return new RerankValidator().apply(candidates, scores, profile);
+        };
+        var keyword = route(RagRecallMode.KEYWORD);
+        var vector = route(RagRecallMode.VECTOR);
+        var retrieval = trace == null
+                ? new RagRetrievalService(fixture, keyword, vector, rerank, fixture.ledger::visible, permit, 4)
+                : trace.enhanced(keyword, vector, rerank, permit);
         try {
             var server = new Wire();
             server.bind(RagPrincipalRpcService.class, this::authenticate);
-            server.bind(RagRetrievalRpcService.class, new RagRetrievalRpcServiceImpl(access, retrieval));
+            var rpc = new RagRetrievalRpcServiceImpl(access, retrieval);
+            server.bind(RagRetrievalRpcService.class, trace == null ? rpc : trace.observe(rpc));
             server.bind(MemoryRagRetrievalRpcService.class, new MemoryRagRetrievalRpcServiceImpl(access, retrieval));
             var index = indexLedger();
             server.bind(RagIndexRpcService.class, writer(access, index));
@@ -199,10 +217,14 @@ public final class CurrentProvider {
                 boolean storage = probe.stage() == RagStage.KEYWORD || probe.stage() == RagStage.VECTOR;
                 verify(probe, times(storage ? 1 : 0)).provision(space);
             }
-            assertEquals(2, listingCalls.size());
             assertEquals(1, privateRanks.get());
-            System.out.printf("T19 versioned=%s strategy=rrf-v1 listingCalls=%d privateRanks=%d admin=inspect,provision,replay PASS%n",
-                    versioned, listingCalls.size(), privateRanks.get());
+            if (trace == null) {
+                assertEquals(2, listingCalls.size());
+                System.out.printf("T19 versioned=%s strategy=rrf-v1 listingCalls=%d privateRanks=%d admin=inspect,provision,replay PASS%n",
+                        versioned, listingCalls.size(), privateRanks.get());
+            } else {
+                trace.verify(versioned);
+            }
         } finally {
             registry.close();
             retrieval.close();
