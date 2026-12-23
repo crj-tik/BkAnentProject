@@ -69,7 +69,7 @@ Compare 专属的 MCP endpoint、Compose 服务项、A2A Card/MCP 服务项、�
 
 ### 7. 并行会话交付边界
 
-本会话拥有房源/比较模块、`common/listing/**`、原比较契约及必要调用方的最小兼容差异。公开提供 `domain-parallel-v1` 的 search、batch-read、check 三个房源 POST 接口，路径、字段、错误和模式规则固定于 [并行总览](../../../docs/business-domain-change-roadmap.md)。本会话用自有 HTTP夹具/生产者处理器测试这些线协议，不等待经营/营销消费方。
+本会话拥有房源/比较模块、`common/listing/**`、原比较契约及必要调用方的最小兼容差异。公开提供 `domain-parallel-v1` 的 search、batch-read、check 三个房源 POST 接口，路径、字段、错误和模式规则固定于 [并行总览](../../../../docs/business-domain-change-roadmap.md)。本会话用自有 HTTP夹具/生产者处理器测试这些线协议，不等待经营/营销消费方。
 
 独立验收使用签名 Auth 上下文、新鲜度及精确操作集合的测试 fixture，并以隔离 Memory 测试身份验证成功、拒绝、撤回和不可用；真实运行仍保留失败关闭。KI-170 的源码修复不代表新 Auth 链已部署。不得修改 Auth/Memory 通用协议或共享在线登记。自己的独立 worktree/分支、`.m2repo`、测试数据库与端口按总览隔离；只 push 自身工作分支。
 

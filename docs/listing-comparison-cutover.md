@@ -1,6 +1,6 @@
 # 房源比较收敛与旧模块退役
 
-状态：已收敛到 `listing-master-service`。本文件记录最终运行边界，不再描述 Compare 服务的排空或回退步骤。
+状态：仓库已收敛到 `listing-master-service`，实际目标部署未在本次核验。旧方案按 23/29 原记录[替代归档](../openspec/changes/archive/2026-12-23-consolidate-listing-comparison-domain/archive-disposition.md)，保留目标配置、旧任务排空、报告卷核对与回退门禁，不等于这些工作已执行。
 
 ## 当前功能归属
 
@@ -31,6 +31,10 @@
 - Memory 的 caller/domain/agent 映射只保留当前受信服务；RAG 模板不再声明 Compare 的五类 Memory 空间。
 
 Listing 来源与存储模板使用 `LISTING_SOURCE_PROVIDER`、`LISTING_SOURCE_DATASET_ID`、`LISTING_SOURCE_FIXTURE_BROKER_ID`、`LISTING_AUTHORIZATION_ENABLED`、`LISTING_COMPARISON_STORAGE_DIR`。当前默认 `legacy-local` 指内部房源来源，保留原引用、版本和 UNKNOWN 模式；fixture 仅用于显式隔离的测试/演示，标记 SIMULATED，不作为故障回退。`LISTING_SOURCE_HTTP_*` 已从正式配置模板移除；HTTP 适配器源码仍存在，不应将其误述为已删除。可选 Memory v2 授权上下文开关为 `MEMORY_V2_AUTHORIZATION_CONTEXT_ENABLED`，默认关闭。配置模板与源码不证明实际部署已更新。
+
+## 实际目标放行
+
+仅在已授权的目标环境复核到真实配置与消费者，证明旧接收已排空、报告卷和原身份证据有可恢复备份，且签名和业务边界通过后，才允许共享 Nacos/路由或正式切流。检查需记录配置键名、当前引用及结果，不导出秘密。外部房源、旧 Compare 服务和匿名分享不恢复；新推荐历史/重生成按其独立任务验收。未验证项及责任映射见[替代归档说明](../openspec/changes/archive/2026-12-23-consolidate-listing-comparison-domain/archive-disposition.md)。
 
 ## 回归重点
 

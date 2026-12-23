@@ -26,4 +26,4 @@
 - `listing-master-service` 的对比创建、读取、存储、来源检查和 PDF 入口。
 - `agent-service` 的推荐呈现、两套选择、历史产物与统一 A2A 编排。
 - 复用 `align-customer-matching-boundaries` 的硬条件、推荐理由、完整符合优先排序，以及 `align-listing-marketing-workflows` 的统一信封。
-- 与已有 `consolidate-listing-comparison-domain` 衔接，保留已建立的来源授权和报告归属。
+- 接续[已替代归档的房源比较收敛](../archive/2026-12-23-consolidate-listing-comparison-domain/archive-disposition.md)，保留已建立的来源授权和报告归属。

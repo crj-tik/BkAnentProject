@@ -50,7 +50,7 @@ The limit defaults to 20 and is capped at 100. A successful response uses the no
 
 The sample values are illustrative. A fixture provider returns `SIMULATED`; old local rows without source proof return `UNKNOWN`. Neither request fields nor model output can change `dataMode`.
 
-For an upstream HTTP provider, the Listing service forwards the currently verified delegation as `X-Listing-Actor-Id` and `X-Listing-Read-Scope: broker|business`; broker-scoped requests also carry `X-Listing-Broker-Id`. These headers are generated from the verified Auth context, never copied from request fields. An upstream that uses them must accept them only on the configured service credential. `LISTING_SOURCE_HTTP_CONFIRMED_DATA_MODE` is the operator's source-level confirmation and overrides upstream mode claims. If the upstream does not supply a revision, Listing derives one from the normalized source identity and facts; it always recomputes the public content hash itself.
+The supported business source is the internal `legacy-local` listing record. The previous upstream HTTP adapter is not a supported live configuration or a fallback; its source code and archived design are retained for traceability. Listing derives the public revision and content hash from the normalized internal facts. See the [current source and cutover boundary](listing-comparison-cutover.md).
 
 The built-in fixture belongs to the broker configured by `LISTING_SOURCE_FIXTURE_BROKER_ID` (default `1`). Broker-scoped readers outside that scope receive no matching facts; `listing.read.all` can read the whole fixture set.
 
@@ -63,7 +63,7 @@ The built-in fixture belongs to the broker configured by `LISTING_SOURCE_FIXTURE
   "contractVersion": "domain-parallel-v1",
   "refs": [
     { "listingRef": { "sourceSystem": "legacy-local", "sourceId": "101" }, "expectedRevision": "0000000000000000000000000000000000000000000000000000000000000000" },
-    { "listingRef": { "sourceSystem": "provider-a", "sourceId": "A-101" } }
+    { "listingRef": { "sourceSystem": "legacy-local", "sourceId": "102" } }
   ]
 }
 ```
@@ -78,7 +78,7 @@ The request accepts 1–20 references. A readable item includes its exact snapsh
 {
   "contractVersion": "domain-parallel-v1",
   "refs": [
-    { "listingRef": { "sourceSystem": "provider-a", "sourceId": "A-101" }, "expectedRevision": "rev-17" }
+    { "listingRef": { "sourceSystem": "legacy-local", "sourceId": "102" }, "expectedRevision": "1111111111111111111111111111111111111111111111111111111111111111" }
   ]
 }
 ```
@@ -87,4 +87,4 @@ Each returned item is `CURRENT`, `STALE`, `NOT_ACCESSIBLE`, or `UNAVAILABLE`. Ch
 
 ## Errors
 
-Errors retain the `ApiResponse` envelope. Unknown contract versions are HTTP 400 / `UNSUPPORTED_CONTRACT_VERSION`; malformed input is HTTP 400 / `INVALID_ARGUMENT`; Auth rejects invalid identity with its existing 401/403 contract; an expected-revision conflict is HTTP 409 / `SOURCE_VERSION_CONFLICT`; an unavailable selected source is HTTP 503 / `DEPENDENCY_UNAVAILABLE`. Unavailable upstream reads never switch providers.
+Errors retain the `ApiResponse` envelope. Unknown contract versions are HTTP 400 / `UNSUPPORTED_CONTRACT_VERSION`; malformed input is HTTP 400 / `INVALID_ARGUMENT`; Auth rejects invalid identity with its existing 401/403 contract; an expected-revision conflict is HTTP 409 / `SOURCE_VERSION_CONFLICT`; an unavailable selected source is HTTP 503 / `DEPENDENCY_UNAVAILABLE`. An unavailable internal source never switches to another provider.

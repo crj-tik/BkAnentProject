@@ -15,7 +15,7 @@
 
 ## 尚待完成的验收
 
-- 房源：隔离 MySQL 上执行 450/460 迁移及 check；补齐房源与比较入口矩阵、调用迁移、历史/分享/PDF 和退役门禁，以及目标环境配置核对。见 [房源任务](../../openspec/changes/consolidate-listing-comparison-domain/tasks.md)。
+- 房源：隔离 MySQL 上执行 450/460 迁移及 check；补齐房源与比较入口矩阵、调用迁移、历史/分享/PDF 和退役门禁，以及目标环境配置核对。见 [当时房源任务](../../openspec/changes/archive/2026-12-23-consolidate-listing-comparison-domain/tasks.md)。后续分流和目标门槛见[替代归档说明](../../openspec/changes/archive/2026-12-23-consolidate-listing-comparison-domain/archive-disposition.md)。
 - 知识：在独立环境完成来源、身份、Memory、生命周期闭环及 MySQL schema/view/grant 验收。KI-218 仍开放；本次合并后测试不能替代 task 5.1 指定的独立 worktree 验收，也不能证明 5.2–5.3 全部运行态条件。
 - 门店复盘：完成旧经营服务全入口回归、Supervisor 确认审批，以及真实 STORE/Auth/Memory 接线。当前测试不证明真实门店授权可用。
 - 营销：完成 Auth v2 各入口及真实身份关系的接入和验收；真实渠道、回执与效果依赖目标环境，不能把模拟渠道结果当作真实发布。
