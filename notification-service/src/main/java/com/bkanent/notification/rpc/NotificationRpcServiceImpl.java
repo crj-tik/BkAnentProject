@@ -33,7 +33,7 @@ public class NotificationRpcServiceImpl implements NotificationRpcService {
     @Override
     public void sendAuthorizedReminder(AuthorizedNotificationPermit permit) {
         verifyPermit(permit);
-        if (permit.matchesDerivativeWithdrawalScope() || permit.matchesListingAppointmentCancellationScope()
+        if (permit.matchesDerivativeWithdrawalScope() || permit.matchesListingAppointmentCancellationScope()||permit.matchesSigningWaitlistScope()
                 || permit.matchesTradeCaseVoidScope()) {
             throw new AuthzException(AuthzErrorCode.AUTHENTICATION_FAILED);
         }
@@ -70,6 +70,14 @@ public class NotificationRpcServiceImpl implements NotificationRpcService {
         verifyPermit(permit);
         if (!permit.matchesListingAppointmentCancellationScope()) throw new AuthzException(AuthzErrorCode.AUTHENTICATION_FAILED);
         // 首发和重放都核当前收件箱权限；只写站内，不走邮件、机器人或通用发送接口。
+        requireActiveInbox(permit.recipientUserId());
+        return notificationManagementService.sendAuthorizedReminder(permit);
+    }
+
+    @Override
+    public Long sendAuthorizedListingSigningWaitlist(AuthorizedNotificationPermit permit){
+        verifyPermit(permit);
+        if(!permit.matchesSigningWaitlistScope())throw new AuthzException(AuthzErrorCode.AUTHENTICATION_FAILED);
         requireActiveInbox(permit.recipientUserId());
         return notificationManagementService.sendAuthorizedReminder(permit);
     }

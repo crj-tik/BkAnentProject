@@ -28,6 +28,7 @@ public class AuthorizedNotificationPermitVerifier {
                 || (permit.matchesMarketingLibraryShareWithdrawalScope()
                         && !properties.isMarketingLibraryShareWithdrawalEnabled())
                 || (permit.matchesTradeCaseVoidScope() && !properties.isTradeCaseVoidEnabled())
+                || (permit.matchesSigningWaitlistScope() && !properties.isListingSigningWaitlistEnabled())
                 || (permit.matchesDerivativeWithdrawalScope() && !properties.isDerivativeWithdrawalEnabled())
                 || (permit.matchesListingAppointmentCancellationScope()
                         && !properties.isListingAppointmentCancellationEnabled())

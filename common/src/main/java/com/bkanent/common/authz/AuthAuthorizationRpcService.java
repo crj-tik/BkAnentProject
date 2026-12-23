@@ -36,6 +36,11 @@ public interface AuthAuthorizationRpcService {
 
     SigningBrokerPair.Receipt checkSigningRegistrationPair(SigningRegistrationQualification.Request request,
                                                           AuthzResponse actor, CallerProof proof) throws AuthzException;
+    /** 服务间只核已受理候补的现任经纪，绝不签发代办或档案查询权限。 */
+    default SigningWaitlistQualification.SignedResult checkSigningWaitlistBroker(SigningWaitlistQualification.Target target,CallerProof proof){
+        throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+    }
+
     /** 校验本案 GET 的原经办或指定接手人，既不枚举目录，也不授业务操作。 */
     default MarketingHandoffParticipantRead.Receipt checkMarketingHandoffParticipantRead(MarketingHandoffParticipantRead target,
             RequestBinding original,String credentialDigest,AuthzResponse ingress,CallerProof proof) {

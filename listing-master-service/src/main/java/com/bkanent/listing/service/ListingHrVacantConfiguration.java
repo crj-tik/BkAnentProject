@@ -73,16 +73,25 @@ class ListingHrVacantConfiguration {
         return id->{if(formal!=null)formal.requireParentChange(id);if(property!=null)property.fence(id);};
     }
     @Bean
+    ListingHrWaitlistResponsibility hrWaitlistResponsibility(JdbcTemplate jdbc,Environment e){
+        HandoffIsolatedAdminSupport.requireLoopback(e);
+        return new ListingHrWaitlistResponsibility(jdbc,visibility,pin(e,"marketing"),pin(e,"source-listing"),key(e),Clock.systemUTC());
+    }
+    @Bean
     ListingHrVacantDomain hrVacantListing(JdbcTemplate jdbc,ListingHrScopeAdmission scope,Environment e,ApplicationContext ctx,
               org.springframework.beans.factory.ObjectProvider<ListingHrAppointmentResponsibility> formal,
               org.springframework.beans.factory.ObjectProvider<ListingHrRegisteredProperty> property,
               org.springframework.beans.factory.ObjectProvider<ListingHrReturnedTransfer> returned,
-              org.springframework.beans.factory.ObjectProvider<ListingHrPendingSigning> pending){
+              org.springframework.beans.factory.ObjectProvider<ListingHrPendingSigning> pending,ListingHrWaitlistResponsibility waitlist){
         var homes=property.getIfAvailable();
         var domain=new ListingHrVacantDomain(jdbc,scope,e.getRequiredProperty("handoff.hr-rehearsal.company-id",Long.class),pin(e,"marketing"),
                 pin(e,"auth"),Clock.systemUTC(),()->ctx.getBean("requestMappingHandlerMapping",RequestMappingHandlerMapping.class)
-                .getHandlerMethods().entrySet().stream().noneMatch(row->waitlist(row.getValue().getBeanType().getName())
-                      ||waitlist(row.getValue().getMethod().getName())||row.getKey().getPatternValues().stream().anyMatch(ListingHrVacantConfiguration::waitlist)),formal.getIfAvailable(),homes,returned.getIfAvailable(),pending.getIfAvailable());
+                .getHandlerMethods().entrySet().stream().noneMatch(row->
+                        !com.bkanent.listing.controller.ListingSigningWaitlistController.class.equals(row.getValue().getBeanType())
+                        &&(waitlist(row.getValue().getBeanType().getName())||waitlist(row.getValue().getMethod().getName())
+                            ||row.getKey().getPatternValues().stream().anyMatch(ListingHrVacantConfiguration::waitlist))),
+                formal.getIfAvailable(),homes,returned.getIfAvailable(),pending.getIfAvailable());
+        domain.bindWaitlist(waitlist);
         if(e.getProperty("handoff.hr-rehearsal.listing-completed-trade-enabled",Boolean.class,false)){
             if(homes==null)throw new IllegalStateException("原成交凭证必须复用本域原挂牌原店证");
             domain.bindCompletedTrade(new ListingHrCompletedTradeScope(jdbc,homes,visibility,pin(e,"source-listing"),pin(e,"marketing"),key(e),Clock.systemUTC()));

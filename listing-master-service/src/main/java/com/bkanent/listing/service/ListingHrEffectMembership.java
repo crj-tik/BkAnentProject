@@ -10,6 +10,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 /** 绑定本案实际单项效果与域聚合回执；不证明整域覆盖或授权。 */
 final class ListingHrEffectMembership {
     enum Kind {
+        SIGNING_WAITLIST("listing_hr_waitlist_handler","waitlist_id"),
         REGISTERED_PROPERTY("listing_hr_registered_property_handler","property_ref"),
         TRADE_COMPLETION_EVIDENCE("listing_hr_completed_trade_receipt","local_ref"),
         APPOINTMENT("listing_hr_appointment_handler","appointment_id"),

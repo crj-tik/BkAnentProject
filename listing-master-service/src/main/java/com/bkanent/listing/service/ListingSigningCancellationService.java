@@ -90,10 +90,16 @@ public class ListingSigningCancellationService {
                 // 不同房源也可能撞到同一请求号，此时整个取消回滚。
                 throw conflict();
             }
+            if(waitlist==null)ListingSigningWaitlist.failIfDisabledWithActiveOrders(jdbc,listingId);
+            if(waitlist!=null)waitlist.afterOriginalReleased(listingId,UUID.fromString(id));
             authorizeLocked(listingId, signingId, owner);
             return new Receipt(id, listingId, signing, hold, expected + 1, Instant.ofEpochMilli(cancelledMs), "CANCELLED");
         }));
     }
+
+    private ListingSigningWaitlist waitlist;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindWaitlist(ListingSigningWaitlist actual){waitlist=actual;}
 
     private long authorizeLocked(long listing, UUID signing, ListingSigningCurrentVersionService.LockedListing owner) {
         requireAction();

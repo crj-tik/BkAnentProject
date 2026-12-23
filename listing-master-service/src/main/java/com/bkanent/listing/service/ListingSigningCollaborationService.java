@@ -34,6 +34,9 @@ public class ListingSigningCollaborationService {
     private final ListingSigningIdentityClient identities;
     private final Clock clock;
     private final boolean enabled;
+    private ListingSigningWaitlist waitlist;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindWaitlist(ListingSigningWaitlist actual){waitlist=actual;}
     private ListingCollaborationRegistrationDayStoreProvenance registrationDayStore;
     private ListingHrCollaborationOrigin hrOriginal;
     private ListingHrCollaborationBuyer hrBuyer;
@@ -219,6 +222,32 @@ public class ListingSigningCollaborationService {
         return java.util.Optional.of(registration);
     }
 
+    public ListingSigningWaitlist.Receipt enqueueWaitlist(long listingId,UUID id,ListingSigningWaitlist.Admission in){
+        if(waitlist==null||in==null||in.expectedVersion()==null||!ListingSigningWaitlist.validKey(in.requestId()))throw invalid();
+        var checked=prepareSide(Side.BUYER,listingId,id,in.expectedVersion(),null);
+        var row=checked.row();
+        var bought=confirmationFor(row,Side.BUYER);
+        var sold=confirmationFor(row,Side.SELLER);
+        if(bought==null||sold==null||sold.profile()!=row.sellerProfile()||bought.profile()==sold.profile())throw conflict();
+        var current=verifySide(Side.BUYER,row,in.requestId(),bought.profile()).requireLiveFor(bought.profile());
+        if(!matches(bought,current))throw conflict();
+        // 独立双方原确认只证明入队资格，不占第二份主位，也不复用为日后的签约。
+        return waitlist.enqueue(new ListingSigningWaitlist.Intake(id,com.bkanent.common.authz.SigningWaitlistQualification.Mode.DUAL,
+                listingId,row.listingVersion(),row.seller(),row.sellerBroker(),waitlistParty(bought),waitlistParty(sold),
+                Math.min(row.expires(),Math.multiplyExact(checked.pair().expiresAtEpochSecond(),1000L)),
+                hash("dual-waitlist:v1\n"+id+"\n"+confirmationDigest(bought)+"\n"+confirmationDigest(sold))),in.requestId());
+    }
+    private static com.bkanent.common.authz.SigningWaitlistQualification.Party waitlistParty(Confirmed party){
+        return new com.bkanent.common.authz.SigningWaitlistQualification.Party(party.profile(),party.attestation(),party.revision());
+    }
+    private UUID waitlistPromotion(RegistrationCheck check){
+        if(waitlist==null)return null;
+        var row=check.row();
+        return waitlist.registrationHold(row.listing(),com.bkanent.common.authz.SigningWaitlistQualification.Mode.DUAL,
+                check.buyer().profile(),check.seller().profile(),check.hr()==null?row.buyer():check.hr().receiver(),
+                check.grant().receipt().buyerBrokerId(),waitlistParty(check.buyer()),waitlistParty(check.seller()));
+    }
+
     public FormalReceipt register(long listingId, UUID id, RegistrationInput input) {
         if (listingId <= 0 || id == null || input == null || input.expectedCollaborationVersion() == null
                 || input.expectedCollaborationVersion() <= 0) throw invalid();
@@ -235,7 +264,12 @@ public class ListingSigningCollaborationService {
         var source = registrationDayStore;
         UUID draftId = UUID.randomUUID();
         UUID signingId = UUID.randomUUID();
-        UUID holdId = UUID.randomUUID();
+        UUID promoted=waitlist==null?null:registrationTx.execute(status->{
+            lockRegistration(check,true);
+            if(replayOrAssertNew(check.row(),input.requestId(),facts.hash())!=null)return null;
+            return waitlistPromotion(check);
+        });
+        UUID holdId=promoted==null?UUID.randomUUID():promoted;
         ListingCollaborationRegistrationDayStoreReceipt.Target target = null;
         ListingCollaborationRegistrationDayStoreProvenance.Prepared prepared = null;
         if (source != null) {
@@ -254,6 +288,8 @@ public class ListingSigningCollaborationService {
             lockRegistration(check, true);
             var old = replayOrAssertNew(check.row(), input.requestId(), facts.hash());
             if (old != null) return old;
+            if(waitlist==null)ListingSigningWaitlist.failIfDisabledWithActiveOrders(jdbc,listingId);
+            if(!Objects.equals(promoted,waitlistPromotion(check)))throw conflict();
             var row = check.row();
             String draft = draftId.toString();
             try {
@@ -266,6 +302,7 @@ public class ListingSigningCollaborationService {
                 var signing = ListingSigningRegistrationService.persistPrimary(jdbc, listingId, draft, row.seller(),
                         input.requestId(), facts, check.buyer().attestation(), check.buyer().revision(), check.seller().attestation(),
                         check.seller().revision(), check.grant().receipt().companyId(), signingId.toString(), holdId.toString());
+                if(waitlist!=null)waitlist.registrationCommitted(listingId,promoted,signing.id());
                 jdbc.update("""
                         INSERT INTO listing_signing_collaboration_registration(collaboration_id,signing_id,collaboration_version)
                         VALUES (?,?,?)

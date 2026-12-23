@@ -27,6 +27,23 @@ hr_full_scope_args(){
         "--$q.agent-case-execution-enabled=true" "--$q.agent-physical-vacancy-enabled=true" "--$q.agent-scoped-admission-enabled=true"
         "--$pfx.marketing.private-key-file=$w/hr-case-marketing.pem" "--$pfx.source-marketing.private-key-file=$w/source-marketing.pem")
     if [[ "${hr_repeat_probe:-0}" == 1 ]]; then hr_marketing_props+=("--$q.case-source-diagnostic=true"); fi
+    if [[ "${sales22_waitlist_probe:-0}" == 1 ]]; then
+        hr_auth_props+=(--auth.authorization.signing-waitlist-current-check-enabled=true --handoff.hr-rehearsal.listing-scope-admission-enabled=true)
+        hr_customer_props+=(--customer.signing-waitlist-current-check-enabled=true
+            --customer.signing-waitlist-current.listing-key-id=listing-signing-rehearsal
+            "--customer.signing-waitlist-current.listing-public-key=$(cat "$w/listing.pub")"
+            --customer.signing-waitlist-current.key-id=source-customer-rehearsal
+            "--customer.signing-waitlist-current.public-key=$(cat "$w/source-customer.pub")"
+            "--customer.signing-waitlist-current.private-key-file=$w/source-customer.pem")
+        hr_listing_props+=(--listing.signing-waitlist.enabled=true --listing.signing-waitlist.station-notice-enabled=true
+            --listing.signing-waitlist.expire-interval-ms=300 --listing.signing-waitlist.notice-interval-ms=500
+            "--listing.signing-waitlist.isolated-clock-file=$w/sales22-business-ms"
+            --listing.signing-waitlist.current-proof.key-id=listing-signing-rehearsal
+            "--listing.signing-waitlist.current-proof.private-key-file=$w/listing.pem"
+            --listing.signing-waitlist.current-proof.customer-key-id=source-customer-rehearsal
+            "--listing.signing-waitlist.current-proof.customer-public-key=$(cat "$w/source-customer.pub")"
+            --listing.signing-collaboration.enabled=true --listing.transfer-review.termination-enabled=true)
+    fi
     if [[ "$hr_nonempty_probe" == 1 || "$hr_combined_probe" == 1 ]]; then hr_listing_props+=("--$q.listing-formal-appointment-case-enabled=true"); fi
     if [[ "$hr_combined_probe" == 1 ]]; then hr_listing_props+=("--$q.listing-linked-returned-transfer-enabled=true"); fi
     if [[ "${hr_multimember_probe:-0}" == 1 ]]; then hr_listing_props+=("--$q.listing-linked-pending-signing-enabled=true"); fi
@@ -279,6 +296,16 @@ INSERT INTO auth_role_permission(role_id,permission_code)
   'listing.transfer.evidence.write.own')
  ON DUPLICATE KEY UPDATE permission_code=VALUES(permission_code);
 SQL
+    fi
+    if [[ "${sales22_waitlist_probe:-0}" == 1 ]]; then
+        : > "$w/sales22-enabled"
+        date +%s%3N > "$w/sales22-business-ms"
+        # 只给实际原角色本次已有取消/终止能力；不用管理员冒充双方。
+        sale_mysql_root bk_auth -e "INSERT IGNORE INTO auth_role_permission(role_id,permission_code)
+          SELECT CASE permission_code WHEN 'listing.signing.cancel' THEN 15 ELSE 16 END,permission_code
+          FROM auth_permission WHERE active=1 AND permission_code IN ('listing.signing.cancel','listing.transfer.terminate');"
+        [[ "$(sale_mysql_root bk_auth -e "SELECT COUNT(*) FROM auth_role_permission WHERE
+            (role_id=15 AND permission_code='listing.signing.cancel') OR (role_id=16 AND permission_code='listing.transfer.terminate')")" == 2 ]]
     fi
     if [[ "$hr_station_rights_probe" == 1 ]]; then
         printf 'DISPOSABLE_HR_STATION_RIGHTS_V1\n' > "$w/hr-full-station-rights"
@@ -658,6 +685,141 @@ hr_site_tail_count(){
     [[ "$actual" == "$expected" ]]
 }
 
+sales22_original_order_ids(){
+    python3 -c 'import json,sys,uuid
+root=json.load(open(sys.argv[1]))["candidate_origin"]
+x,y=(item["original"]["waitlistId"] for item in (root,root["reserved"]))
+assert str(uuid.UUID(x))==x and str(uuid.UUID(y))==y and x!=y
+print(x,y)' "$w/hr-full-data"
+}
+sales22_waitlist_snapshot(){
+    local order reserved
+    read -r order reserved < <(sales22_original_order_ids)
+    [[ "$order" =~ ^[0-9a-f-]{36}$ && "$reserved" =~ ^[0-9a-f-]{36}$ ]]
+    sale_mysql_root bk_listing -e "SELECT SHA2(CONCAT_WS(':',waitlist_id,listing_id,sale_review_id,queue_sequence,company_id,original_store,
+        listing_version,buyer_profile,seller_profile,original_actor,original_broker,intake_origin,intake_digest,stage,version_no,
+        COALESCE(promotion_id,'-'),COALESCE(promotion_trigger_id,'-'),COALESCE(promoted_ms,0),COALESCE(expires_ms,0)),256)
+          FROM listing_signing_waitlist_entry WHERE waitlist_id IN ('$order','$reserved') AND original_actor=103 AND original_store=881
+          ORDER BY waitlist_id;
+        SELECT SHA2(CONCAT_WS(':',c.cancellation_id,c.listing_id,c.signing_id,c.released_hold_id,c.actor_user_id,c.request_id,
+             HEX(c.request_hash),SHA2(c.reason,256),c.revision_before,c.revision_after,c.cancelled_ms,r.status,r.registration_revision,
+             r.actor_user_id,r.initial_hold_id,HEX(r.request_hash),r.draft_id,o.receipt_digest),256)
+          FROM listing_signing_waitlist_entry q
+          JOIN listing_signing_cancellation c ON c.cancellation_id=q.promotion_trigger_id AND c.listing_id=q.listing_id
+          JOIN listing_signing_registration r ON r.signing_id=c.signing_id AND r.initial_hold_id=c.released_hold_id
+          JOIN listing_signing_single_submission_day_store_origin o ON o.signing_id=r.signing_id AND o.draft_id=r.draft_id
+          WHERE q.waitlist_id='$reserved' AND r.actor_user_id=214 AND o.current_store_org_id=882;
+        SELECT SHA2(CONCAT_WS(':',c.collaboration_id,c.listing_id,c.listing_version,c.seller_profile_id,c.seller_user_id,c.buyer_user_id,
+             c.seller_broker_id,c.buyer_broker_id,c.request_id,c.created_ms,c.expires_ms,
+             s.seller_profile_id,s.seller_attestation_id,s.seller_identity_revision,s.request_id,s.confirmed_ms,
+             b.buyer_profile_id,b.buyer_attestation_id,b.buyer_identity_revision,b.request_id,b.confirmed_ms),256)
+          FROM listing_signing_waitlist_entry q
+          JOIN listing_signing_collaboration c ON c.collaboration_id=q.intake_origin AND c.listing_id=q.listing_id
+          JOIN listing_signing_seller_confirmation s ON s.collaboration_id=c.collaboration_id AND s.seller_user_id=c.seller_user_id
+          JOIN listing_signing_buyer_confirmation b ON b.collaboration_id=c.collaboration_id AND b.buyer_user_id=c.buyer_user_id
+          WHERE q.waitlist_id='$reserved' AND c.buyer_user_id=103 AND c.seller_user_id=214;"
+}
+compare_waitlist_hr_exact(){
+    local first="$1" second="$2" order reserved
+    read -r order reserved < <(sales22_original_order_ids)
+    diff -q "$w/sales22-original-order.before" <(sales22_waitlist_snapshot)
+    [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_hr_waitlist_handler h JOIN listing_hr_domain_effect e
+        ON e.case_ref=h.case_ref AND e.version_no=h.version_no AND e.target_digest=h.target_digest
+        JOIN listing_hr_domain_effect_item i ON i.domain_effect=e.domain_effect
+          AND CAST(i.member_key AS BINARY)=CAST(CONCAT('SIGNING_WAITLIST:',h.listing_id,':',h.waitlist_id,':',h.effect_id) AS BINARY)
+        WHERE h.waitlist_id IN ('$order','$reserved') AND h.original_store=881 AND
+          ((h.case_ref='$first' AND h.previous_actor=103 AND h.next_actor=105)
+            OR (h.case_ref='$second' AND h.previous_actor=105 AND h.next_actor=236))")" == 4 ]]
+    [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_signing_waitlist_entry e
+        JOIN listing_signing_cancellation c ON c.cancellation_id=e.promotion_trigger_id AND c.listing_id=e.listing_id
+        JOIN listing_signing_registration r ON r.signing_id=c.signing_id AND r.initial_hold_id=c.released_hold_id
+        WHERE e.waitlist_id='$reserved' AND e.stage='RESERVED' AND e.expires_ms=e.promoted_ms+259200000
+          AND e.signing_id IS NULL AND r.status='CANCELLED' AND r.registration_revision=c.revision_after
+          AND NOT EXISTS(SELECT 1 FROM listing_signing_primary_hold h WHERE h.listing_id=e.listing_id)")" == 1 ]]
+    echo SALES22_NATIVE_TWO_FORMAL_CASES_ORIGINAL_ORDER_POSITION_STORE_AND_EXACT_EFFECT_UNCHANGED_OK
+    echo SALES22_NATIVE_TWO_FORMAL_CASES_ORIGINAL_72H_HOLD_AND_CANCELLED_PRIMARY_BYTES_UNCHANGED_OK
+}
+verify_sales22_handoff_confirm_only(){
+    local order reserved
+    read -r order reserved < <(sales22_original_order_ids)
+    [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_signing_waitlist_entry e
+        WHERE e.waitlist_id='$reserved' AND e.stage='CONFIRMED' AND e.confirmed_by=236 AND e.confirmed_ms<e.expires_ms
+          AND e.expires_ms=e.promoted_ms+259200000 AND e.signing_id IS NULL
+          AND NOT EXISTS(SELECT 1 FROM listing_signing_primary_hold h WHERE h.listing_id=e.listing_id)")" == 1 ]]
+    echo SALES22_NATIVE_PHYSICAL_C_CONFIRMATION_WITHOUT_CONTRACT_OR_FAKE_PRIMARY_OK
+}
+verify_sales22_real_physical(){
+    local listing first expired registered tail signed hold done dual dual_signed dual_hold approved today_appt next_appt unrelated_appt fresh_collaboration
+    read -r listing first expired registered tail signed hold done dual dual_signed dual_hold approved today_appt next_appt unrelated_appt fresh_collaboration < <(python3 -c '
+import json,sys,uuid
+x=json.load(open(sys.argv[1]))
+assert type(x["listing"]) is int and 0<x["listing"]<10**17
+keys=("first","expired","registered","tail","signed","hold","completed","dual","dual_signed","dual_hold",
+      "approved","today_appt","next_appt","unrelated_appt","fresh_collaboration")
+assert all(str(uuid.UUID(x[k]))==x[k] for k in keys)
+print(x["listing"],*(x[k] for k in keys))' "$w/sales22-native-final.json")
+    [[ "$listing" =~ ^[1-9][0-9]{0,16}$ && "$dual_hold" =~ ^[0-9a-f-]{36}$ ]]
+    [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_signing_waitlist_entry e WHERE e.listing_id=$listing AND
+         ((waitlist_id='$first' AND stage='LEFT') OR (waitlist_id='$expired' AND stage='EXPIRED' AND expires_ms=promoted_ms+259200000)
+          OR (waitlist_id='$registered' AND stage='REGISTERED' AND signing_id='$signed' AND promotion_id='$hold' AND confirmed_ms<expires_ms)
+          OR (waitlist_id='$tail' AND stage='SEALED'))")" == 4 ]]
+    [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_signing_waitlist_entry e
+         JOIN listing_signing_primary_hold h ON h.listing_id=e.listing_id AND h.hold_id=e.promotion_id AND h.signing_id=e.signing_id
+         JOIN listing_signing_registration s ON s.signing_id=h.signing_id AND s.initial_hold_id=h.hold_id
+         WHERE (e.waitlist_id='$registered' AND e.signing_id='$signed' AND e.promotion_id='$hold')
+            OR (e.waitlist_id='$dual' AND e.signing_id='$dual_signed' AND e.promotion_id='$dual_hold')")" == 2 ]]
+    [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_signing_waitlist_cycle c
+        JOIN listing_transfer_completion t ON t.completion_id=c.completion_id AND t.listing_id=c.listing_id
+        WHERE c.listing_id=$listing AND c.completion_id='$done' AND t.signing_id='$signed'")" == 1 ]]
+    local notice_sql station_receipts i
+    notice_sql="SELECT COUNT(*) FROM listing_signing_waitlist_notice n
+        JOIN bk_notification.notification_record m ON m.id=n.notice_receipt AND m.recipient_user_id=n.recipient_id
+           AND CAST(m.idempotency_key AS BINARY)=CAST(n.notice_key AS BINARY) AND m.channel='STATION'
+           AND m.receiver_address IS NULL AND m.external_webhook IS NULL AND m.send_status='SENT'
+        WHERE (n.waitlist_id='$tail' AND n.event_type='COMPLETED' AND n.event_id='$done')
+           OR (n.waitlist_id='$expired' AND n.event_type='PROMOTED')"
+    # 先看见站内消息时回执可能尚在返回 Listing，只核同两条物理回执，不再次发消息。
+    for ((i=0;i<20;i++)); do
+        station_receipts=$(sale_mysql_root bk_listing -e "$notice_sql")
+        [[ "$station_receipts" == 2 ]] && break
+        [[ "$station_receipts" == 0 || "$station_receipts" == 1 ]] || return 1
+        sleep .25
+    done
+    [[ "$station_receipts" == 2 ]] || { printf 'SALES22_TAIL_WAITLIST_STATION_RECEIPTS observed=%s expected=2\n' "$station_receipts" >&2; return 1; }
+    [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_signing_waitlist_entry e
+        JOIN listing_signing_collaboration_registration o ON o.signing_id=e.signing_id AND o.collaboration_version=1
+        JOIN listing_signing_registration r ON r.signing_id=o.signing_id AND r.initial_hold_id=e.promotion_id
+          AND r.buyer_attestation_id=e.buyer_attestation AND r.buyer_identity_revision=e.buyer_identity_version
+          AND r.seller_attestation_id=e.seller_attestation AND r.seller_identity_revision=e.seller_identity_version
+        JOIN listing_signing_draft d ON d.draft_id=r.draft_id AND d.listing_id=e.listing_id
+          AND d.buyer_profile_id=e.buyer_profile AND d.seller_profile_id=e.seller_profile
+        JOIN listing_signing_collaboration c ON c.collaboration_id=o.collaboration_id AND c.listing_id=e.listing_id
+          AND c.seller_user_id=r.actor_user_id AND c.company_id=r.registered_company_id
+        JOIN listing_signing_buyer_confirmation b ON b.collaboration_id=c.collaboration_id
+          AND b.collaboration_version=1 AND b.buyer_user_id=c.buyer_user_id AND b.buyer_profile_id=e.buyer_profile
+          AND b.buyer_attestation_id=e.buyer_attestation AND b.buyer_identity_revision=e.buyer_identity_version
+        JOIN listing_signing_seller_confirmation s ON s.collaboration_id=c.collaboration_id
+          AND s.collaboration_version=1 AND s.seller_user_id=c.seller_user_id AND s.seller_profile_id=e.seller_profile
+          AND s.seller_attestation_id=e.seller_attestation AND s.seller_identity_revision=e.seller_identity_version
+        WHERE e.waitlist_id='$dual' AND e.stage='REGISTERED' AND e.original_actor=103 AND e.confirmed_by=236
+          AND e.original_store=881 AND e.expires_ms=e.promoted_ms+259200000 AND e.confirmed_ms<e.expires_ms
+          AND c.collaboration_id='$fresh_collaboration' AND c.collaboration_id<>e.intake_origin
+          AND c.buyer_user_id=236 AND c.seller_user_id=214 AND e.seller_actor=214 AND e.promotion_id='$dual_hold'
+          AND EXISTS (SELECT 1 FROM listing_signing_collaboration old WHERE old.collaboration_id=e.intake_origin
+                      AND old.buyer_user_id=103 AND old.seller_user_id=214 AND old.listing_id=e.listing_id)")" == 1 ]]
+    [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_signing_appointment_cancellation a
+        JOIN bk_notification.notification_record m ON m.id=a.notice_receipt_id AND m.recipient_user_id=a.appointment_actor_user_id
+          AND CAST(m.idempotency_key AS BINARY)=CAST(CONCAT('listing-appointment-cancel:',a.source_type,':',a.appointment_id,':',a.appointment_actor_user_id) AS BINARY)
+          AND m.channel='STATION' AND m.scene_code='LISTING_APPOINTMENT_CANCELLED_BY_SIGNING'
+          AND m.receiver_address IS NULL AND m.external_webhook IS NULL AND m.send_status='SENT'
+        WHERE a.approval_id='$approved' AND a.appointment_id='$next_appt' AND a.listing_id=$listing
+          AND a.source_type='FORMAL' AND a.notice_status='DELIVERED' AND a.planned_ms>=a.cutoff_ms")" == 1 ]]
+    [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_signing_appointment_cancellation
+        WHERE approval_id='$approved' OR appointment_id IN ('$today_appt','$next_appt','$unrelated_appt')")" == 1 ]]
+    diff -q <(tail -n 2 "$w/sales22-original-order.before") <(sales22_waitlist_snapshot | tail -n 2)
+    echo SALES22_NATIVE_PHYSICAL_TWO_REAL_PROMOTION_CONTRACTS_ORIGINAL_CYCLE_ONE_STATION_PER_NOTICE_OK
+}
+
 hr_repeat_case_snapshot() {
     local old=$1
     sale_mysql_root bk_marketing -e "
@@ -674,7 +836,7 @@ hr_repeat_second_heads() {
     local first=$1 second=$2 version=$3
     # 逐域对账独立案的接手关系，不把只读老回执误当成现经办。
     [[ "$(sale_mysql_root bk_customer -e "SELECT COUNT(*) FROM customer_hr_case_fence
-        WHERE case_ref='$second' AND version_no=$version AND original_owner=105 AND next_owner=236 AND next_broker=436")" == 6 ]]
+        WHERE case_ref='$second' AND version_no=$version AND original_owner=105 AND next_owner=236 AND next_broker=436")" == "$((6+2*${sales22_waitlist_probe:-0}))" ]]
     [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*),COUNT(DISTINCT member_kind) FROM listing_hr_successor_handler
         WHERE case_ref='$second' AND version_no=$version AND previous_actor=105 AND next_actor=236 AND next_broker=436
           AND original_actor=103 AND original_store=881 AND effect_id IS NOT NULL" | tr '	' ':')" == 3:3 ]]
@@ -723,6 +885,7 @@ hr_launch_all_linked_cold(){
     if [[ "${hr_repeat_probe:-0}" == 1 ]]; then
         # 只针对双案原生验收让真实提供者先启动，再由 Customer 同一代理完成传输回声。
         order=(auth listing marketing customer memory agent gateway)
+        if [[ "${sales22_waitlist_probe:-0}" == 1 ]]; then order=(auth listing marketing customer memory agent notification gateway); fi
     fi
     for a in "${order[@]}"; do
         hr_launch_linked_cold_app "$a"
@@ -851,6 +1014,13 @@ verify_repeat_linked_hr() {
     [[ "$(sale_mysql_root bk_marketing -e "SELECT CONCAT((SELECT COUNT(*) FROM marketing_v2_publication_queue_attempt),':',
         (SELECT COUNT(*) FROM marketing_publication_delivery_attempt),':',(SELECT COUNT(*) FROM marketing_campaign_publish_attempt))")" == 0:0:0 ]]
     echo HR_ORDINARY_SECOND_CASE_NATIVE_REAL_COLD_RECEIPTS_AND_OLD_ALL_SOURCES_UNCHANGED_ZERO_SEND_OK
+    if [[ "${sales22_waitlist_probe:-0}" == 1 ]]; then
+        compare_waitlist_hr_exact "$first" "$second"
+        python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" sales22-confirm
+        verify_sales22_handoff_confirm_only
+        python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" sales22-finish
+        verify_sales22_real_physical
+    fi
 }
 
 verify_packaged_formal_linked_hr(){
@@ -870,10 +1040,14 @@ verify_packaged_formal_linked_hr(){
                 [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_registration_day_store_origin WHERE company_id=50 AND actor_user_id=214 AND current_store_org_id=882 AND verified_at_epoch>0")" == 1 ]]
             fi
         else
-            [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_registration_day_store_origin')" == "$((3+hr_station_rights_probe))" ]]
+            [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_registration_day_store_origin')" == "$((3+hr_station_rights_probe+${sales22_waitlist_probe:-0}))" ]]
         fi
-        [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_signing_draft_day_store_origin')" == "$((1+hr_station_rights_probe-hr_dual_pending_probe+3*${hr_multimember_probe:-0}+completed_count))" ]]
-        [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_signing_single_submission_day_store_origin')" == "$((1+hr_station_rights_probe-hr_dual_pending_probe+3*${hr_multimember_probe:-0}+completed_count))" ]]
+        [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_signing_draft_day_store_origin')" == "$((1+hr_station_rights_probe-hr_dual_pending_probe+3*${hr_multimember_probe:-0}+completed_count+2*${sales22_waitlist_probe:-0}))" ]]
+        if [[ "${sales22_waitlist_probe:-0}" == 1 ]]; then
+            sales22_waitlist_snapshot > "$w/sales22-original-order.before"
+            [[ "$(wc -l < "$w/sales22-original-order.before")" == 4 ]]
+        fi
+        [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_signing_single_submission_day_store_origin')" == "$((1+hr_station_rights_probe-hr_dual_pending_probe+3*${hr_multimember_probe:-0}+completed_count+${sales22_waitlist_probe:-0}))" ]]
         if [[ "${hr_dual_pending_probe:-0}" == 1 ]]; then
             [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_signing_collab_registration_day_store_origin o JOIN listing_signing_collaboration c ON c.collaboration_id=o.collaboration_id JOIN listing_signing_registration r ON r.signing_id=o.signing_id JOIN listing_signing_primary_hold h ON h.signing_id=r.signing_id AND h.hold_id=o.hold_id WHERE r.registration_revision=1 AND r.status='PENDING_REVIEW' AND r.registered_ms<c.expires_ms AND c.seller_user_id=103 AND c.buyer_user_id=214 AND o.current_store_org_id=881")" == 1 ]]
             [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_hr_collaboration_side WHERE (side_name='seller' AND actor_user_id=103 AND original_store=881) OR (side_name='buyer' AND actor_user_id=214 AND original_store=882)")" == 2 ]]

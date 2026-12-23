@@ -173,6 +173,42 @@ public class CustomerIdentityAttestationService {
         return new SigningParty(id, proof.id(), profile.revision());
     }
 
+    /** 仅供已验签的候补原件复核。卖方从原房源侧锁定，不将买方经办转成卖方资料权限。 */
+    @Transactional(readOnly=true,isolation=org.springframework.transaction.annotation.Isolation.SERIALIZABLE)
+    public com.bkanent.common.authz.SigningWaitlistQualification.Outcome currentWaitlistFacts(
+            com.bkanent.common.authz.SigningWaitlistQualification.Target item){
+        var buy=waitlistParty(item.buyer(),"CUSTOMER",item.handler(),item.handlerBroker());
+        var sell=waitlistParty(item.seller(),"OWNER",null,null);
+        if(buy==com.bkanent.common.authz.SigningWaitlistQualification.Outcome.UNKNOWN
+                ||sell==com.bkanent.common.authz.SigningWaitlistQualification.Outcome.UNKNOWN)
+            return com.bkanent.common.authz.SigningWaitlistQualification.Outcome.UNKNOWN;
+        return buy==com.bkanent.common.authz.SigningWaitlistQualification.Outcome.ELIGIBLE
+                &&sell==com.bkanent.common.authz.SigningWaitlistQualification.Outcome.ELIGIBLE?
+                com.bkanent.common.authz.SigningWaitlistQualification.Outcome.ELIGIBLE:
+                com.bkanent.common.authz.SigningWaitlistQualification.Outcome.INELIGIBLE;
+    }
+    private com.bkanent.common.authz.SigningWaitlistQualification.Outcome waitlistParty(
+            com.bkanent.common.authz.SigningWaitlistQualification.Party expected,String role,Long handler,Long broker){
+        record Found(Profile profile,Long owner,Long broker,int deleted){}
+        var rows=jdbc.query("SELECT name,profile_type,identity_revision,owner_user_id,broker_id,deleted FROM customer_profile WHERE id=?",
+                (r,n)->new Found(new Profile(r.getString(1),r.getString(2),r.getLong(3)),r.getObject(4,Long.class),
+                        r.getObject(5,Long.class),r.getInt(6)),expected.profileId());
+        if(rows.size()!=1)return com.bkanent.common.authz.SigningWaitlistQualification.Outcome.UNKNOWN;
+        var row=rows.get(0);
+        if(row.deleted()!=0||!role.equals(row.profile().role()))
+            return com.bkanent.common.authz.SigningWaitlistQualification.Outcome.INELIGIBLE;
+        if(handler!=null&&(!handler.equals(row.owner())||!broker.equals(row.broker())))
+            return com.bkanent.common.authz.SigningWaitlistQualification.Outcome.UNKNOWN;
+        if(handler!=null&&caseFence!=null)caseFence.profile(expected.profileId(),handler,broker);
+        var proof=find(expected.profileId());
+        if(proof==null)return com.bkanent.common.authz.SigningWaitlistQualification.Outcome.UNKNOWN;
+        checkKey(false);
+        return proof.id().equals(expected.attestationId())&&row.profile().revision()==expected.revision()
+                &&MessageDigest.isEqual(proof.profile(),fingerprint(expected.profileId(),row.profile()))?
+                com.bkanent.common.authz.SigningWaitlistQualification.Outcome.ELIGIBLE:
+                com.bkanent.common.authz.SigningWaitlistQualification.Outcome.INELIGIBLE;
+    }
+
     private SigningPair checkPair(long buyerId, long authoritativeSellerId, long actor, long broker) {
         if (buyerId == authoritativeSellerId) throw denied();
         var buyer = ownProfile(buyerId, actor, broker, false);

@@ -62,6 +62,9 @@ public class ListingSigningRegistrationService {
         this.journal = new ListingSigningRevisionJournal(jdbc);
     }
 
+    private ListingSigningWaitlist waitlist;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindWaitlist(ListingSigningWaitlist actual){waitlist=actual;}
     private ListingHrScopeAdmission hrIntake;
     @org.springframework.beans.factory.annotation.Autowired(required=false)
     void bindHrScopeAdmission(ListingHrScopeAdmission actual){hrIntake=actual;}
@@ -113,6 +116,23 @@ public class ListingSigningRegistrationService {
                 """, Boolean.class, listing, version, actor.user(), actor.broker()));
     }
 
+    public ListingSigningWaitlist.Receipt enqueueWaitlist(long listing,UUID draftId,ListingSigningWaitlist.Admission in){
+        var actor=actor();
+        if(waitlist==null||listing<=0||draftId==null||in==null||in.expectedVersion()==null||!requestId(in.requestId()))throw invalid();
+        var draft=requireDraft(listing,draftId.toString(),actor.user());
+        if(draft.version()!=in.expectedVersion()||!trustedDraftOwner(listing,draft.version(),actor))throw denied();
+        var proof=identities.check(listing,new ListingSigningPrecheckService.Input(draft.buyer(),draft.version(),in.requestId()));
+        var pair=proof.receipt();
+        return waitlist.enqueue(new ListingSigningWaitlist.Intake(draftId,com.bkanent.common.authz.SigningWaitlistQualification.Mode.SINGLE,
+                listing,draft.version(),actor.user(),actor.broker(),waitlistParty(pair.buyer()),waitlistParty(pair.seller()),
+                Math.multiplyExact(pair.expiresAtEpochSecond(),1000L),ListingSigningWaitlist.stamp("single",draft.id(),singlePartyProofDigest(proof))),
+                in.requestId());
+    }
+    static com.bkanent.common.authz.SigningWaitlistQualification.Party waitlistParty(
+            com.bkanent.common.rpc.ListingSigningIdentityReceipt.Party party){
+        return new com.bkanent.common.authz.SigningWaitlistQualification.Party(party.profileId(),party.attestationId(),party.identityRevision());
+    }
+
     public SigningReceipt submit(long listing, UUID draftId, Submission in) {
         var actor = actor();
         if (listing <= 0 || draftId == null) throw invalid();
@@ -132,7 +152,13 @@ public class ListingSigningRegistrationService {
         var source=submissionDayStore;
         if(adopted!=null&&source==null)throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
         UUID signingId = UUID.randomUUID();
-        UUID holdId = UUID.randomUUID();
+        UUID promoted=waitlist==null?null:transaction.execute(status->{
+            lockListing(listing,keeper);
+            var pair=proof.receipt();
+            return waitlist.registrationHold(listing,com.bkanent.common.authz.SigningWaitlistQualification.Mode.SINGLE,draft.buyer(),draft.seller(),
+                    actor.user(),actor.broker(),waitlistParty(pair.buyer()),waitlistParty(pair.seller()));
+        });
+        UUID holdId=promoted==null?UUID.randomUUID():promoted;
         ListingSingleSigningSubmissionDayStoreReceipt.Target target = null;
         ListingSingleSigningSubmissionDayStoreProvenance.Prepared prepared = null;
         if (source != null) {
@@ -171,6 +197,10 @@ public class ListingSigningRegistrationService {
                 }
             }
             var pair = proof.receipt();
+            if(waitlist==null)ListingSigningWaitlist.failIfDisabledWithActiveOrders(jdbc,listing);
+            if(waitlist!=null&&!Objects.equals(promoted,waitlist.registrationHold(listing,
+                    com.bkanent.common.authz.SigningWaitlistQualification.Mode.SINGLE,draft.buyer(),draft.seller(),actor.user(),actor.broker(),
+                    waitlistParty(pair.buyer()),waitlistParty(pair.seller()))))throw conflict();
             // 只冻结正式发起时的签名公司；旧经纪号归属不自动进入公司队列。
             Long company = Boolean.TRUE.equals(jdbc.queryForObject("""
                     SELECT EXISTS(SELECT 1 FROM listing_info WHERE id=? AND owner_user_id=?)
@@ -179,6 +209,7 @@ public class ListingSigningRegistrationService {
             var row = persistPrimary(jdbc, listing, draft.id(), actor.user(), in.requestId(), facts,
                     pair.buyer().attestationId(), pair.buyer().identityRevision(), pair.seller().attestationId(),
                     pair.seller().identityRevision(), company, signingId.toString(), holdId.toString());
+            if(waitlist!=null)waitlist.registrationCommitted(listing,promoted,row.id());
             if (dayProof != null) {
                 source.recordInRegistration(dayProof,dayTarget,actor.user(),actor.broker(),company,in.requestId());
                 if(hrUnsigned!=null)hrUnsigned.append(adopted,row,in.requestId(),listing,company);

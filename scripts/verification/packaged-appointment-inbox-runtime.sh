@@ -79,6 +79,7 @@ notification:
   authorization:
     enabled: true
     listing-appointment-cancellation-enabled: true
+    listing-signing-waitlist-enabled: $([[ "${sales22_waitlist_probe:-0}" == 0 ]] && echo false || echo true)
 $derivative_notice_yaml
     authority-public-keys:
       auth-rehearsal: $(cat "$w/auth.pub")
@@ -93,7 +94,7 @@ YML
 boot_appointment_inbox() {
     local auth_endpoint=com.bkanent.common.rpc.AuthPermissionRpcService permission_query=""
     # 与该原权限服务已实际导出的编码一致；不改站内签名校验或 Auth 合同。
-    if [[ "${hr_trade_void_probe:-0}" == 1 ]]; then permission_query="?serialization=fastjson2"; fi
+    if [[ "${hr_trade_void_probe:-0}" == 1 || "${sales22_waitlist_probe:-0}" == 1 ]]; then permission_query="?serialization=fastjson2"; fi
     mapfile -t inbox_unused < <(names A2aBeaconRpcService MediaWorkerRpcService MemoryRpcService MemoryV2RpcService)
     boot notification-service notification "$notificationdb" "$notificationport" "$notificationrpc" "${inbox_unused[@]}" \
         "-D$auth_endpoint=dubbo://[::1]:$authrpc/$auth_endpoint$permission_query"

@@ -98,7 +98,22 @@ class HrHandoffAuthorityConfiguration {
                         var covered=request.domains().stream().flatMap(d->d.source().cuts().stream()).filter(f->!f.items().isEmpty())
                                 .map(FamilyCut::family).collect(java.util.stream.Collectors.toSet());
                         if (covered.contains(Family.LISTING_APPOINTMENTS_AND_OTHER_WORK)) AuthzRequestScope.requireOperation("listing.read");
-                        requireHandledFamilies(covered,op->receiver.hasPermission(op,actual));
+                        var required=java.util.EnumSet.noneOf(Family.class);
+                        required.addAll(covered);
+                        var work=request.domains().stream().flatMap(d->d.source().cuts().stream())
+                                .filter(familyCut->familyCut.family()==Family.LISTING_APPOINTMENTS_AND_OTHER_WORK).findFirst().orElseThrow();
+                        var waitlistItems=new java.util.HashSet<String>();
+                        for(var witness:work.storeDraftLinks()){
+                            var mode=HrHandoffStoreDraftJoin.signingWaitlistMode(witness);
+                            if(mode==null)continue;
+                            waitlistItems.add(witness.item());
+                            requireAll(op->receiver.hasPermission(op,actual),
+                                    com.bkanent.common.authz.SigningWaitlistQualification.buyerOperations(mode).toArray(String[]::new));
+                        }
+                        // 仍给原预约及其他既有成员所需权限；纯候补不以预约操作作为授权借口。
+                        if(!waitlistItems.isEmpty()&&work.items().size()==waitlistItems.size())
+                            required.remove(Family.LISTING_APPOINTMENTS_AND_OTHER_WORK);
+                        requireHandledFamilies(required,op->receiver.hasPermission(op,actual));
                         broker=qualified.broker(); maxUntil=Math.min(maxUntil,qualified.until());
                     }
                     if (request.action()==Action.RECIPIENT_ACCEPT || request.action()==Action.RECIPIENT_MANIFEST_READ) {

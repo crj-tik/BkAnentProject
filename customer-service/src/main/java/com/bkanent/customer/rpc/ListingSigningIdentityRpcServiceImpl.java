@@ -32,6 +32,40 @@ public class ListingSigningIdentityRpcServiceImpl implements ListingSigningIdent
         this.attestations = attestations;
     }
 
+    private com.bkanent.common.authz.HrHandoffCompletionEvidence.Pin waitlistListing,waitlistCustomer;
+    private java.security.PrivateKey waitlistSigner;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void configureWaitlistFacts(org.springframework.core.env.Environment env){
+        String p="customer.signing-waitlist-current.";
+        if(!env.getProperty(com.bkanent.common.authz.SigningWaitlistQualification.CUSTOMER_SWITCH,Boolean.class,false))return;
+        var listing=new com.bkanent.common.authz.HrHandoffCompletionEvidence.Pin(env.getRequiredProperty(p+"listing-key-id"),
+                com.bkanent.common.security.ServiceIdentityCrypto.decodePublicKey(env.getRequiredProperty(p+"listing-public-key")));
+        var customer=new com.bkanent.common.authz.HrHandoffCompletionEvidence.Pin(env.getRequiredProperty(p+"key-id"),
+                com.bkanent.common.security.ServiceIdentityCrypto.decodePublicKey(env.getRequiredProperty(p+"public-key")));
+        if(listing.key().equals(customer.key()))throw new IllegalStateException("候补资格签名双方必须使用独立密钥");
+        waitlistSigner=com.bkanent.common.security.ServiceIdentityCrypto.loadPrivateKey(java.nio.file.Path.of(
+                env.getRequiredProperty(p+"private-key-file")));
+        waitlistListing=listing;waitlistCustomer=customer;
+    }
+
+    @Override
+    public com.bkanent.common.authz.SigningWaitlistQualification.SignedResult checkSigningWaitlistFacts(
+            com.bkanent.common.authz.SigningWaitlistQualification.Target target,com.bkanent.common.authz.CallerProof proof){
+        if(waitlistListing==null||target==null||proof==null)throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        var op=com.bkanent.common.authz.AuthzRpcOperation.CHECK_SIGNING_WAITLIST_CUSTOMER;
+        String listing=com.bkanent.common.authz.SigningWaitlistQualification.LISTING, customer=com.bkanent.common.authz.SigningWaitlistQualification.CUSTOMER;
+        // 只读证据 RPC 不创建或模拟经纪人的授权上下文。
+        var pin=java.util.Map.of(waitlistListing.id(),waitlistListing.key());
+        com.bkanent.common.authz.AuthzSignature.verifyCallerProof(proof,listing,customer,op,target.order().toString(),target.digest(),
+                proof.nonce(),java.util.Set.of(op),pin,Instant.now());
+        var verdict=attestations.currentWaitlistFacts(target);
+        com.bkanent.common.authz.AuthzSignature.verifyCallerProof(proof,listing,customer,op,target.order().toString(),target.digest(),
+                proof.nonce(),java.util.Set.of(op),pin,Instant.now());
+        return com.bkanent.common.authz.SigningWaitlistQualification.SignedResult.sign(customer,target,proof,verdict,
+                Instant.now(),waitlistCustomer.id(),waitlistSigner);
+    }
+
     @Override
     public ListingSigningIdentityReceipt precheck(ListingSigningIdentityRequest request, RagAuthEnvelope envelope, AuthzResponse authorization) {
         if (request == null) throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);

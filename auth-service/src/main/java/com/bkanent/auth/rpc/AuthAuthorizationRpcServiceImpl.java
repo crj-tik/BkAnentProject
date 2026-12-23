@@ -30,6 +30,8 @@ import java.util.stream.Collectors;
 public class AuthAuthorizationRpcServiceImpl implements AuthAuthorizationRpcService {
     private static final String AUTH_AUDIENCE = "auth-service";
     private boolean hrBuyerRegistration;
+    @org.springframework.beans.factory.annotation.Value("${"+SigningWaitlistQualification.AUTH_SWITCH+":false}")
+    private boolean signingWaitlistCurrentCheck;
     @Autowired
     void configureHrBuyerRegistration(org.springframework.core.env.Environment e){
         if(!e.getProperty("handoff.hr-rehearsal.listing-collaboration-buyer-registration-enabled",Boolean.class,false))return;
@@ -548,6 +550,46 @@ public class AuthAuthorizationRpcServiceImpl implements AuthAuthorizationRpcServ
         return qualifiedBrokerPair(request.buyerUserId(), true, actor, proof, AuthzRpcOperation.CHECK_SIGNING_CORRECTION_PAIR,
                 SigningRegistrationQualification.authHash(request, actor), SigningRegistrationQualification.CORRECTION_SELLER_OPERATIONS,
                 SigningRegistrationQualification.CORRECTION_BUYER_OPERATIONS,null,false);
+    }
+
+    @Override
+    public SigningWaitlistQualification.SignedResult checkSigningWaitlistBroker(SigningWaitlistQualification.Target target,CallerProof proof){
+        if(!signingWaitlistCurrentCheck||target==null)throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        var op=AuthzRpcOperation.CHECK_SIGNING_WAITLIST_BROKER;
+        try {
+            var now=clock.instant();
+            var caller=verifyProof(proof,SigningWaitlistQualification.LISTING,AUTH_AUDIENCE,op,
+                    target.order().toString(),target.digest(),proof==null?null:proof.nonce(),now);
+            require(caller.getAudiences().contains(SigningWaitlistQualification.LISTING),AuthzErrorCode.PERMISSION_DENIED);
+            return repository.withWriterLock(()->{
+                var checked=clock.instant();
+                verifyProof(proof,SigningWaitlistQualification.LISTING,AUTH_AUDIENCE,op,target.order().toString(),target.digest(),proof.nonce(),checked);
+                var found=repository.snapshot(target.handler(),checked);
+                var result=SigningWaitlistQualification.Outcome.UNKNOWN;
+                if(found.isPresent()){
+                    var facts=found.orElseThrow();
+                    var current=repository.currentVersion(facts.userId()).orElse(null);
+                    if(facts.catalogVersion()>0&&current!=null&&current.permissionRevision()==facts.permissionRevision()
+                            &&current.credentialEpoch()==facts.credentialEpoch()&&Objects.equals(current.status(),facts.status())){
+                        Long company=facts.businessIdentities().get(AuthzContract.COMPANY_IDENTITY),broker=facts.businessIdentities().get("BROKER");
+                        Long store=facts.businessIdentities().get(AuthzContract.ORG_STORE_IDENTITY);
+                        if(!"ACTIVE".equals(facts.status()) || company!=null&&!company.equals(target.company())
+                                ||broker!=null&&!broker.equals(target.handlerBroker())
+                                || !facts.permissions().containsAll(SigningWaitlistQualification.buyerOperations(target.mode()))){
+                            // 只从已确知的当前账户判断不再合格；不存在或部门证不全不是跳队理由。
+                            result=SigningWaitlistQualification.Outcome.INELIGIBLE;
+                        } else if(company!=null&&broker!=null&&Long.valueOf(target.originalStore()).equals(store)
+                                &&repository.hasUniqueCurrentStore(target.handler(),target.company(),target.originalStore(),checked)){
+                            result=SigningWaitlistQualification.Outcome.ELIGIBLE;
+                        }
+                    }
+                }
+                consume(proof,checked);
+                return SigningWaitlistQualification.SignedResult.sign(AUTH_AUDIENCE,target,proof,result,clock.instant(),
+                        properties.getResponseKeyId(),signingKey);
+            });
+        } catch(AuthzException failure){throw failure;}
+        catch(RuntimeException failure){throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);}
     }
 
     private SigningBrokerPair.Receipt qualifiedBrokerPair(long counterparty, boolean sellerSide, AuthzResponse actor,

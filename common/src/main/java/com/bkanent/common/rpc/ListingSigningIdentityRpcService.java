@@ -21,6 +21,12 @@ public interface ListingSigningIdentityRpcService {
     ListingSigningSellerReceipt checkOwnSeller(ListingSigningSellerRequest request, RagAuthEnvelope envelope,
                                               AuthzResponse authorization) throws RagException;
 
+    /** 只核已受理候补中的正式双方档案是否与原凭据相同，绝不下发档案。 */
+    default com.bkanent.common.authz.SigningWaitlistQualification.SignedResult checkSigningWaitlistFacts(
+            com.bkanent.common.authz.SigningWaitlistQualification.Target target,com.bkanent.common.authz.CallerProof proof) {
+        throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+    }
+
     /** 双侧现时资格；只返回同笔限时签名结论，不返回档案事实。 */
     RagAuthEnvelope checkRegistrationQualification(SigningRegistrationQualification.Request request,
             SigningRegistrationQualification.Grant grant, RagAuthEnvelope envelope, AuthzResponse authorization) throws RagException;

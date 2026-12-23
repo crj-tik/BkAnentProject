@@ -78,10 +78,20 @@ public final class HrHandoffStoreDraftJoin {
         AuthzContract.check(hash(pointer),AuthzErrorCode.PERMISSION_DENIED);
         return new Link(pointer,pointer,HrHandoffCompletionEvidence.digest("hr-listing-completion-type-witness:v1\n"+pointer));
     }
+    public static Link signingWaitlistWitness(String pointer,SigningWaitlistQualification.Mode mode){
+        AuthzContract.check(hash(pointer)&&mode!=null,AuthzErrorCode.PERMISSION_DENIED);
+        return new Link(pointer,pointer,HrHandoffCompletionEvidence.digest("hr-listing-signing-waitlist-type-witness:v1\n"+mode.name()+"\n"+pointer));
+    }
+    public static SigningWaitlistQualification.Mode signingWaitlistMode(Link witness){
+        for(var mode:SigningWaitlistQualification.Mode.values()){
+            if(witness.equals(signingWaitlistWitness(witness.item(),mode)))return mode;
+        }
+        return null;
+    }
     static void verifyCompletedCoverage(String version,List<Item> items,List<Link> links){
         AuthzContract.check(ordered(links).equals(links)&&coverage(links).equals(version)&&links.size()<=items.size()
                 &&links.stream().map(Link::item).distinct().count()==links.size()
-                &&links.stream().allMatch(l->l.equals(completedWitness(l.item()))
+                &&links.stream().allMatch(l->(l.equals(completedWitness(l.item()))||signingWaitlistMode(l)!=null)
                     &&items.stream().anyMatch(item->item.opaqueRef().equals(l.item()))),AuthzErrorCode.PERMISSION_DENIED);
     }
     public static String multiPointer(String listing,String pair){

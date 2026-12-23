@@ -28,6 +28,11 @@ public interface NotificationRpcService {
                 com.bkanent.common.authz.AuthzErrorCode.AUTHENTICATION_REQUIRED);
     }
 
+    /** 仅原生证据里的候补递补和完成封存事件，固定文案，仅站内。 */
+    default Long sendAuthorizedListingSigningWaitlist(AuthorizedNotificationPermit permit){
+        throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.AUTHENTICATION_REQUIRED);
+    }
+
     /** 原预约取消的确切签名回执；重放同键返回已有站内消息编号。 */
     default Long sendAuthorizedListingAppointmentCancellation(AuthorizedNotificationPermit permit) {
         throw new com.bkanent.common.authz.AuthzException(

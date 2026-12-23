@@ -49,6 +49,11 @@ if shared:
         shared_probe['shared_root_checks'](data,call,raw,png,old,receiver,outsider,login('pilot-hr-grantee'),effective,finish)
         if multi:shared_probe['multimember_checks'](data,call,raw,old,receiver,outsider,effective,finish)
 dual_pending=(w/'hr-original-dual-pending').is_file()
+sales22=(w/'sales22-enabled').is_file()
+if sales22:
+    import runpy
+    from pathlib import Path
+    sales_probe=runpy.run_path(str(Path(__file__).with_name('packaged-sales22-waitlist-probe.py')))
 library='/marketing/draft-images/library/imports'
 
 def available(owner,token,key):
@@ -454,6 +459,7 @@ def combined_checks(data,previous,receiver,outsider,effective,act_now=False,prev
         call('GET',pic,receiver,expect=404); call('GET',submit+'/current',receiver,expect=403)
         pre_status,pre_bytes=raw('GET',exact,previous)
         assert pre_status==200 and hashlib.sha256(pre_bytes).hexdigest()==data['image']['contentHash'],('原作者私图不应提前失权',pre_status)
+        if sales22:sales_probe['handoff_reads'](call,data['candidate_origin'],previous,receiver,outsider)
         return
     customer_probe=(shared and phase=='cold') or (
         successor_reuse and phase in ('resume','cold','successor-warm','successor-cold') and not act_now)
@@ -473,6 +479,7 @@ def combined_checks(data,previous,receiver,outsider,effective,act_now=False,prev
             temperature='COLD' if phase.endswith('cold') else 'WARM'
             marker='HR_REPEAT_'+case+'_CASE_CUSTOMER_'+temperature+'_REAL_READ_AND_DENIALS_OK'
         print(marker,flush=True)
+    if sales22:sales_probe['handoff_reads'](call,data['candidate_origin'],receiver,previous,outsider)
     for path in ((app,submit+'/current') if customer_probe else (buyer,inquiries,app,submit+'/current')):
         call('GET',path,previous,expect=403);call('GET',path,outsider,expect=403)
     call('GET',pic,previous,expect=previous_private_status);call('GET',pic,outsider,expect=404)
@@ -731,6 +738,7 @@ elif phase=='seed':
         call('GET',path,login(recipient_login),expect=404)
         if original_store_review:orig_approved=settle_original_review(path+'/commands',old,other,True)
     side=seed_combined(old,login(recipient_login)) if combined else {}
+    if sales22:side['candidate_origin']=sales_probe['handoff_seed'](call,synthetic_document,login,available,old,side)
     if multi:side['multi_listing']=seed_multi_listing(old,side['buyer'])
     if completed_trade:side['completed_trade']=seed_completed_trade(old,side['buyer'])
     if internal_case_mq:side['internal_case_mq']=mq_probe['seed'](w,call,raw,login,old,side['completed_trade'])
@@ -765,7 +773,7 @@ else:
     assert phase in ('prepare-negative','resume','cold','combined-actions','committed-negative','revoke-while-committed',
                      'activation-rollback','revoke-before-commit','precommit-cold','store-continuation','trade-continuation',
                      'generated-warm-material','generated-warm-save','generated-cold-replay',
-                     'successor-seed','successor-warm','successor-observe-approved','successor-cold')
+                     'successor-seed','successor-warm','successor-observe-approved','successor-cold','sales22-confirm','sales22-finish')
     old=login(old_login);receiver=login(recipient_login);reviewer=login('pilot-hr-custodian');outsider=login('pilot-hr-outsider')
     case=str(uuid.UUID((w/'hr-full-one-case-ref').read_text()))
     data=json.loads((w/'hr-full-data').read_text());versions=f'/marketing/handoff/cases/{case}/versions/'
@@ -774,7 +782,14 @@ else:
             raw_body=(str(key)+'\n'+(manifest or data['manifest'])+'\n').encode('ascii'),mime='text/plain')
     def read(version,token,status=200):
         return call('GET',versions+str(version)+'/participant-list?handoff=hr',token,expect=status)
-    if phase.startswith('successor-'):
+    if phase=='sales22-confirm':
+        assert sales22
+        sales_probe['confirm_after_cold'](call,data['candidate_origin'],receiver,login('pilot-hr-repeat-successor'),outsider,w)
+    elif phase=='sales22-finish':
+        assert sales22
+        sales_probe['finish_after_cold'](call,raw,login,data,data['candidate_origin'],receiver,login('pilot-hr-repeat-successor'),
+                outsider,available,synthetic_document,w)
+    elif phase.startswith('successor-'):
         from pathlib import Path
         after=Path(w/'hr-successor-data')
         current=login('pilot-hr-repeat-successor')
@@ -865,7 +880,7 @@ else:
                     assert code in (403,409,503) and time.monotonic()<end,('新的原店完整真案未出清单',code)
                     time.sleep(.8)
                 assert view['state']=='FROZEN' and view['confirmable'] is True and len(view['coveredFamilies'])==19
-                expected={'CUSTOMER_PROFILES':4,'CUSTOMER_OPEN_INQUIRIES':2,'LISTING_APPOINTMENTS_AND_OTHER_WORK':3,
+                expected={'CUSTOMER_PROFILES':4+2*int(sales22),'CUSTOMER_OPEN_INQUIRIES':2,'LISTING_APPOINTMENTS_AND_OTHER_WORK':3+2*int(sales22),
                     'LISTING_RETURNED_TRANSFER':1,'MARKETING_MATERIALS':2,'MARKETING_DRAFTS':1,'AGENT_RECOVERY_AND_OTHER_WORK':1}
                 assert Counter(x['family'] for x in view['items'])==expected
                 v=view['archiveVersion']; h=view['listDigest']
@@ -1093,6 +1108,9 @@ else:
                 extra=int((w/'hr-internal-case-group-mq').is_file())
                 expected.update(MARKETING_DRAFTS=5,MARKETING_MATERIALS=7+extra,MARKETING_MATERIAL_RIGHTS=3+extra)
             if site_display:expected['MARKETING_RIGHTS_DISPOSITION']=1
+            if sales22:
+                expected['CUSTOMER_PROFILES']+=2
+                expected['LISTING_APPOINTMENTS_AND_OTHER_WORK']+=2
             assert Counter(x['family'] for x in view['items'])==expected
             combined_checks(data,old,receiver,outsider,False)
             station_checks(data,old,receiver,outsider,False)

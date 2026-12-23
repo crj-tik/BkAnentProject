@@ -20,6 +20,9 @@ public class NotificationAuthorizationProperties extends AuthzIngressProperties 
     public boolean isTradeCaseVoidEnabled(){return tradeCaseVoidEnabled;}
     public void setTradeCaseVoidEnabled(boolean enabled){tradeCaseVoidEnabled=enabled;}
     private boolean listingAppointmentCancellationEnabled;
+    private boolean listingSigningWaitlistEnabled;
+    public boolean isListingSigningWaitlistEnabled(){return listingSigningWaitlistEnabled;}
+    public void setListingSigningWaitlistEnabled(boolean enabled){listingSigningWaitlistEnabled=enabled;}
 
     public NotificationAuthorizationProperties() {
         setAudience("notification-service");

@@ -137,6 +137,8 @@ public class ListingTransferCompletionService {
             } catch (DuplicateKeyException race) {
                 throw conflict();
             }
+            if(waitlist==null)ListingSigningWaitlist.failIfDisabledWithActiveOrders(jdbc,listing);
+            if(waitlist!=null)waitlist.sealCompleted(listing,UUID.fromString(receipt.completionId()));
             // 办结回执是成交事实，不改变签约批准、主位或挂牌状态。
             authorizeCompletion();
             authorizeApproved(listing, signing, owner);
@@ -261,6 +263,8 @@ public class ListingTransferCompletionService {
             } catch (DuplicateKeyException race) {
                 throw conflict();
             }
+            if(waitlist==null)ListingSigningWaitlist.failIfDisabledWithActiveOrders(jdbc,listing);
+            if(waitlist!=null)waitlist.afterOriginalReleased(listing,UUID.fromString(key));
             authorizeTermination();
             if (companyActive) {
                 if (!queue.canReplayTermination(listing, signing)) throw denied();
@@ -271,6 +275,10 @@ public class ListingTransferCompletionService {
                     Instant.ofEpochMilli(now), "TERMINATED_BEFORE_COMPLETION");
         }));
     }
+
+    private ListingSigningWaitlist waitlist;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindWaitlist(ListingSigningWaitlist actual){waitlist=actual;}
 
     private static void validate(long listing, UUID signing, Decision in) {
         if (listing <= 0 || signing == null || in == null || in.approvalId() == null || in.holdId() == null

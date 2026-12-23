@@ -52,6 +52,14 @@ public record AuthorizedNotificationPermit(
     public static final String LISTING_APPOINTMENT_CANCEL_TITLE = "带看预约因签约审核通过已取消";
     public static final String LISTING_APPOINTMENT_CANCEL_CONTENT = "您经办的一条带看预约已自动取消。请在站内预约取消记录查看详情。";
 
+    public static final String SIGNING_WAITLIST_OPERATION = "notification.message.send.listing-signing-waitlist";
+    public static final String SIGNING_WAITLIST_PROMOTED_SCENE = "LISTING_SIGNING_WAITLIST_PROMOTED";
+    public static final String SIGNING_WAITLIST_COMPLETED_SCENE = "LISTING_SIGNING_WAITLIST_COMPLETED";
+    public static final String SIGNING_WAITLIST_PROMOTED_TITLE = "签约候补已递补";
+    public static final String SIGNING_WAITLIST_COMPLETED_TITLE = "房源交易已完成，签约候补已封存";
+    public static final String SIGNING_WAITLIST_PROMOTED_CONTENT = "您经办的签约候补已递补成功，请在站内原截止前发起确认。递补不表示已签署合同。";
+    public static final String SIGNING_WAITLIST_COMPLETED_CONTENT = "该房源交易已完成，您经办的签约候补已封存。";
+
     // Canonical UUID and recipient spellings keep one key per notice and recipient.
     private static final String NOTICE_RECIPIENT_SUFFIX = "[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}:([1-9][0-9]{0,18})";
     private static final Pattern TRADE_CASE_VOID_KEY = Pattern.compile(TRADE_CASE_VOID_PREFIX+"[1-9][0-9]{0,18}:"+NOTICE_RECIPIENT_SUFFIX);
@@ -65,6 +73,9 @@ public record AuthorizedNotificationPermit(
 
     private static final Pattern LISTING_APPOINTMENT_CANCEL_KEY = Pattern.compile(
             LISTING_APPOINTMENT_CANCEL_PREFIX + "(?:FORMAL|TEMPORARY):" + NOTICE_RECIPIENT_SUFFIX);
+
+    private static final Pattern SIGNING_WAITLIST_PROMOTED_KEY=Pattern.compile("waitlist:promoted:"+NOTICE_RECIPIENT_SUFFIX);
+    private static final Pattern SIGNING_WAITLIST_COMPLETED_KEY=Pattern.compile("waitlist:completed:"+NOTICE_RECIPIENT_SUFFIX);
 
     public AuthorizedNotificationPermit {
         if (callerService == null || !callerService.matches("[a-z][a-z0-9-]{0,63}")
@@ -81,6 +92,7 @@ public record AuthorizedNotificationPermit(
                         || derivativeWithdrawalScope(callerService, operationCode, sceneCode, idempotencyKey,
                                 recipientUserId, title, content)
                         || tradeCaseVoidScope(callerService,operationCode,sceneCode,idempotencyKey,recipientUserId,title,content)
+                        || signingWaitlistScope(callerService,operationCode,sceneCode,idempotencyKey,recipientUserId,title,content)
                         || listingAppointmentCancellationScope(callerService, operationCode, sceneCode, idempotencyKey,
                                 recipientUserId, title, content))
                 || issuedAtEpochSecond <= 0 || expiresAtEpochSecond <= issuedAtEpochSecond
@@ -90,6 +102,18 @@ public record AuthorizedNotificationPermit(
         }
     }
 
+    public boolean matchesSigningWaitlistScope(){
+        return signingWaitlistScope(callerService,operationCode,sceneCode,idempotencyKey,recipientUserId,title,content);
+    }
+    private static boolean signingWaitlistScope(String caller,String operation,String scene,String key,long user,String title,String content){
+        if(!"listing-master-service".equals(caller)||!SIGNING_WAITLIST_OPERATION.equals(operation)||key==null)return false;
+        boolean promote=SIGNING_WAITLIST_PROMOTED_SCENE.equals(scene);
+        if(!promote&&!SIGNING_WAITLIST_COMPLETED_SCENE.equals(scene))return false;
+        var matcher=(promote?SIGNING_WAITLIST_PROMOTED_KEY:SIGNING_WAITLIST_COMPLETED_KEY).matcher(key);
+        return matcher.matches()&&Long.toString(user).equals(matcher.group(1))
+                &&(promote?SIGNING_WAITLIST_PROMOTED_TITLE:SIGNING_WAITLIST_COMPLETED_TITLE).equals(title)
+                &&(promote?SIGNING_WAITLIST_PROMOTED_CONTENT:SIGNING_WAITLIST_COMPLETED_CONTENT).equals(content);
+    }
     public boolean hasAllowedScope() {
         return ("customer-service".equals(callerService) && customerScope(operationCode, sceneCode, idempotencyKey))
                 || matchesMarketingRightsLossScope()
@@ -97,6 +121,7 @@ public record AuthorizedNotificationPermit(
                 || matchesMarketingLibraryShareWithdrawalScope()
                 || matchesDerivativeWithdrawalScope()
                 || matchesListingAppointmentCancellationScope()
+                || matchesSigningWaitlistScope()
                 || matchesTradeCaseVoidScope();
     }
 
