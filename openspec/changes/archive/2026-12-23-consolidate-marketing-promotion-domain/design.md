@@ -1,5 +1,7 @@
 # 内容营销域合并设计
 
+> 本文保留合并时的设计与迁移历史。首版现行入口以 [规范](specs/marketing-campaign-lifecycle/spec.md) 和 [7.6 验收](evidence/7.6-current-authorized-entries.md) 为准：旧推广及旧 Agent 营销 RPC 保持关闭，旧 MCP 确认不供模型调用，隔离 MQ 入队不代表外部发布或正式部署。
+
 ## Context
 
 动机见 proposal.md。`PromotionManagementServiceImpl.publishContent` 在本地事务内调用外部发布，再通过 `MarketingContentRpcService.updatePublishStatus` 回写内容，事务不覆盖外部调用或远端数据库。`syncEffectStat` 当前按发布记录 ID 构造曝光/点击/线索，并用 `leadCount * 1000 / cost` 得出样例 ROI，没有真实渠道来源。用户确认当前数据模拟。

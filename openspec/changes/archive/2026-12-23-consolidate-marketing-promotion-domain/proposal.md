@@ -1,5 +1,7 @@
 # 营销内容与推广合并为内容营销域
 
+> 本文保留合并时的设计与迁移历史。首版现行入口以 [规范](specs/marketing-campaign-lifecycle/spec.md) 和 [7.6 验收](evidence/7.6-current-authorized-entries.md) 为准：旧推广及旧 Agent 营销 RPC 保持关闭，旧 MCP 确认不供模型调用，隔离 MQ 入队不代表外部发布或正式部署。
+
 ## Why
 
 `marketing-content-service` 管理内容及发布状态，`promotion-service` 负责发布记录、效果和素材，并通过 RPC 回写前者，同一发布过程横跨两个服务。统一业务归属可以把内容版本、目标账号、发布回执和效果来源连成一条可核对的链路，减少双写与重复状态。

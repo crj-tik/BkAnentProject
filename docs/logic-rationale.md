@@ -1013,7 +1013,7 @@
 
 **根因**：模型建议、人工勾选和真实成交是不同事实；将它们折成一个完成状态会让模拟增长、建议受理或待办完成冒充业绩结果。保留数据模式、分母口径、来源版本和独立回执，才能先验收模拟业务流程，再以实际证据观察效率与业绩变化。产品职责调整也不需要顺带改写历史私域身份。
 
-**代码位置（当前与规划）**：当前 `business-service/BusinessAnalyticsServiceImpl`、`TradeOfficialA2aAgent` 与 trade 技能；拟新增 review 业务包及经营数据端口。方案见 `openspec/changes/implement-store-business-review/`；尚未实施，不表示 KI-128 或 Studio 浏览器链路已通过。
+**代码位置（当前与规划）**：当前 `business-service/BusinessAnalyticsServiceImpl`、`TradeOfficialA2aAgent` 与 trade 技能；拟新增 review 业务包及经营数据端口。当时的方案见[现归档的原提案](../openspec/changes/archive/2026-12-23-implement-store-business-review/proposal.md)，现行承接与隔离证据见[替代归档处置](../openspec/changes/archive/2026-12-23-implement-store-business-review/archive-disposition.md)；不以此旧记录关闭 KI-128 或泛化验收 Studio 的其他链路。
 
 **关联**：LR-22/23/53/73/75/82/83/94/96/97；KI-114、KI-128、KI-166。
 

@@ -2247,7 +2247,9 @@ Auth、Gateway Docker readiness 均为健康；运行容器实际装载的 Auth/
 
 **待处理**：为复盘建立可验证的门店房源来源契约。取数与复查均绑定可信 STORE、事实类型和事件时间范围，对空结果、权限拒绝及来源不可用返回可区分结果。以两家门店和窗口内外的事实验收创建、来源核验和复盘观察。
 
-**关联**：KI-252（复盘数据集输入）、KI-248（来源检查请求与快照字段）、`implement-store-business-review` 真实来源验收。
+**2026-12-23 进展**：隔离联验真到达 Listing 后被拒，Platform 返回 `SOURCE_ACCESS_DENIED`；未回退模拟数据，未创建事项。用户明确将正向真实来源接入留给[独立的 Listing 来源授权规划](../openspec/changes/plan-store-review-listing-source-authorization/tasks.md)；本问题仍开放。见[门店复盘替代归档](../openspec/changes/archive/2026-12-23-implement-store-business-review/archive-disposition.md)。
+
+**关联**：复盘数据集输入问题、KI-248（来源检查请求与快照字段）。
 
 ## KI-274 [FIXED·本提交·P1] 营销内容和发布计划对同一内容采用不同的负责人规则
 

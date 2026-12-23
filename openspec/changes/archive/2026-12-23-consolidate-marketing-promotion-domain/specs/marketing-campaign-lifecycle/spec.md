@@ -20,27 +20,27 @@ A2A marketing-draft SHALL 只读取既有内容并返回未保存的草稿。营
 
 ### Requirement: Supervisor 只在确切计划获用户批准后确认发布
 
-Supervisor 的独立营销发布技能 SHALL 先展示内容、revision、素材、平台、账号、planId、planVersion 和 snapshotHash，再通过单独的 confirmMarketingCampaign MCP capability 执行确认；该调用 MUST 在平台动作前等待用户批准。prepare 只准备并返回固定计划，不调用平台或发送通知，确认仍须由领域服务复核当前账号授权、计划版本和 hash。内容人工审核与本次计划确认是两个不同条件。
+首版 Supervisor 对话与工作台 SHALL 复用同一发布受理及投递确认路径。对话提交确切终审稿与原目标后，投递确认 MUST 由原绑定部门中当前有权的具名人员本人明确执行；展示冻结稿件及素材版本、摘要、申请版本与内部目标，预览和审核不能代替确认。领域服务仍须核对当前经办权限及原受理证据。首版仅以真实 Broker ACK 记录 `ENQUEUED`，不要求外部账号/登录，也不宣称已对外发布；旧确认 MCP 不能作为 Supervisor 模型的写入入口。
 
 #### Scenario: 用户尚未批准或拒绝计划
-- **WHEN** Supervisor 已展示计划，但确认能力仍等待批准或用户拒绝
-- **THEN** 不调用 confirmMarketingCampaign、不创建发布 attempt，也不发生平台副作用
+- **WHEN** 已展示冻结申请，但当前有权人尚未明确确认或已经拒绝
+- **THEN** 不经模型代办，不调用 Broker，也不返回已入队
 
-#### Scenario: 用户批准后计划已变化
-- **WHEN** 用户批准了计划，但确认时 planVersion 或 snapshotHash 已改变
-- **THEN** 领域服务拒绝旧确认并要求重新准备和展示新计划，不发布旧内容或新账号目标
+#### Scenario: 确认不匹配原受理件
+- **WHEN** 确认不匹配原受理版本或冻结事实，或者操作者不是当前有权的原目标经办人
+- **THEN** 拒绝本次确认，不以旧批准投递另一版稿件或另一个目标
 
 ### Requirement: Supervisor 可取得结构化内容身份和发布回执
 
-MCP 草稿创建 SHALL 返回每条已保存草稿的 contentId、platform 和 DRAFT 状态，不得只返回无法继续使用的自然语言摘要。Supervisor SHALL 可通过 MCP 读取原 receipt 并核对原 attempt；OUTCOME_UNKNOWN 必须沿原 attemptId reconcile，不得重新确认或新建 attempt。
+现行受限 Supervisor MCP SHALL 只使用 `createMarketingContentDraft` 保存纯文案和 `getMarketingCampaignReceipt` 只读查询有权的原营销回执。草稿 MUST 返回稳定 contentId、逻辑渠道标签和 DRAFT，不自动生成素材、送审或投递。旧计划准备、确认、回放或核对写工具不得暴露给模型。首版队列通过现行只读入口查原申请和回执；未知结果只按原键核对 Broker，不换键或重投。
 
-#### Scenario: 创建草稿后准备发布计划
-- **WHEN** MCP 创建一个或多个营销草稿
-- **THEN** 返回稳定的 contentId 列表，Supervisor 可将选中的 ID 传给 prepareMarketingCampaign
+#### Scenario: 只保存本人的文案草稿
+- **WHEN** 本人通过已授权的 Supervisor 工具明确提交文案保存
+- **THEN** 返回可继续使用的 DRAFT 内容标识，不附加图片、视频或封面，不创建发布申请或尝试
 
-#### Scenario: 平台结果未知后续查
-- **WHEN** 原发布 attempt 的结果为 OUTCOME_UNKNOWN
-- **THEN** Supervisor 可读取原 receipt 并调用原 attempt 的核对能力，返回更新后的原 attempt 状态，不产生新 attempt
+#### Scenario: 原回执结果未知后续查
+- **WHEN** 原尝试已经进入运输但结果仍为 OUTCOME_UNKNOWN
+- **THEN** 有权人员只读核对原回执和原键，不由模型或重入动作生成新的投递
 
 ### Requirement: 旧推广路径不暗示旧 DTO 兼容
 
@@ -60,7 +60,7 @@ MCP 草稿创建 SHALL 返回每条已保存草稿的 contentId、platform 和 D
 
 ### Requirement: 发布确认绑定内容素材账号和版本
 
-发布计划 SHALL 固定内容 revision、素材版本、目标平台及受权账号、规则版本和实际参数 hash，确认要求当前权限和 expectedPlanVersion。任何绑定变化必须重新准备并确认，不得用旧批准执行新内容或新账号。
+发布计划 SHALL 固定内容 revision、素材版本、规则版本和实际参数 hash。有真实渠道的计划还须固定受权平台与账号，按 expectedPlanVersion 确认；首版内部 MQ 只固定原部门与内部目标，不绑定外部账号。任何绑定变化必须重新准备并确认，不得用旧批准执行新内容或新目标。
 
 #### Scenario: 审批后正文或目标账号变化
 - **WHEN** 发布内容或目标账号与已确认计划不同
@@ -164,11 +164,11 @@ MCP 草稿创建 SHALL 返回每条已保存草稿的 contentId、platform 和 D
 
 ### Requirement: 营销入口必须使用 Auth 操作许可与资源归属
 
-内容创建、版本编辑、检索、审核、素材管理、计划、确认、效果读取以及其 REST、Dubbo、Agent、A2A、MCP 和 Supervisor 入口 SHALL 统一验证可信 actor、精确操作许可与目标资源关系。请求体中的 userId、brokerId、ownerId、Supervisor skill 选择或服务身份本身 MUST NOT 作为用户许可或内容归属证据。Supervisor 审批 capability 与业务操作许可是两个独立门槛。
+内容创建、版本编辑、检索、审核、素材管理、计划、确认、效果读取的现行已授权入口 SHALL 验证可信 actor、精确操作许可与目标资源关系。请求体中的 userId、brokerId、ownerId、Supervisor skill 选择或服务身份本身 MUST NOT 作为用户许可或内容归属证据。审核、明确确认与业务操作许可是独立门槛。
 
 营销域 SHALL 在 Auth 权限目录登记并使用稳定操作码，包括现有 campaign/review/channel 操作码及内容 create/read/edit 操作码；未知或未登记权限 MUST 拒绝。新内容 SHALL 保存可核验 owner/资源关联；历史内容无法映射 owner 时 MUST 按受控迁移策略保持不可写/不可私自扩权。跨服务 MCP/RPC 新执行 SHALL 验证 Auth 版本化上下文或受限委托，不能以旧 `hasPermission(userId, code)` 结果证明调用方真实持有该用户凭据。
 
-当前营销实现尚未满足本 requirement：campaign 入口仍使用 `AuthPermissionRpcService` 兼容接口；常规内容 REST/Dubbo/MCP 写入未统一实施操作/owner 检查；Auth v2 权限目录未登记营销操作码。完成前营销内容和 campaign 真实用户操作不得标记为 Auth v2 已准入。具体 adopter 验收由 `unify-versioned-permission-context` task 10.3 跟踪。
+退役的 `PromotionRpcService.publish` 和旧 Agent 营销 Dubbo MUST 保持关闭，不因验收补旧 DTO 兼容、注册活动调用方或授予可写路径。客户端无法编码旧 DTO 不构成服务端授权结论；现有 Marketing 域 Dubbo 若不能证明本次可信用户委托，MUST 在查询或修改资源前拒绝。现行入口的隔离证据不代替每个正式环境的授权配置，也不证明通用受限委托或真实外部渠道已接通。
 
 #### Scenario: MCP 服务身份没有用户委托
 - **WHEN** MCP/RPC 调用只证明服务身份，或请求参数声明一个 userId，但没有绑定本次请求与该用户的受限 Auth 委托
