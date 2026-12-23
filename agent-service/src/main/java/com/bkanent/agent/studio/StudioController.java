@@ -1,6 +1,9 @@
 package com.bkanent.agent.studio;
 
+import com.bkanent.agent.authorization.AgentAuthorizationScope;
 import com.bkanent.common.model.ApiResponse;
+import jakarta.servlet.http.HttpServletResponse;
+import org.springframework.http.HttpHeaders;
 import org.springframework.web.bind.annotation.*;
 import java.util.*;
 import java.util.function.Function;
@@ -21,7 +24,22 @@ public class StudioController {
         if (!owner.equals(identity.owner())) throw StudioException.missing();
         return ApiResponse.ok(result);
     }
-    @GetMapping("/capabilities") public ApiResponse<List<Map<String, Object>>> capabilities() { return guarded(owner -> capabilities.list(identity.administrator())); }
+    @GetMapping("/capabilities")
+    public ApiResponse<List<Map<String, Object>>> capabilities(HttpServletResponse response) {
+        response.setHeader(HttpHeaders.CACHE_CONTROL, "no-store");
+        return guarded(owner -> {
+            boolean administrator = identity.administrator();
+            var entry = AgentAuthorizationScope.current();
+            if (entry == null) return capabilities.list(administrator);
+            entry.requireActor(owner);
+            var session = entry.session();
+            // 仅投影由入站验证的当前 STORE 和权限快照，不将展示授权视为写入授权。
+            var result = capabilities.list(administrator, session.context().businessIdentities().get("STORE"),
+                    session.snapshot().permissions());
+            entry.requireActor(owner);
+            return result;
+        });
+    }
     @PostMapping("/works") public ApiResponse<Map<String, Object>> create(@RequestBody Map<String, Object> body) { return guarded(owner -> works.create(owner, body)); }
     @GetMapping("/works") public ApiResponse<Map<String, Object>> recent(@RequestParam(name = "keyword", required = false) String keyword, @RequestParam(name = "cursor", required = false) String cursor, @RequestParam(name = "limit", defaultValue = "20") int limit,
                                                                      @RequestParam(name = "status", required = false) String status, @RequestParam(name = "needsDecision", required = false) String needsDecision) {

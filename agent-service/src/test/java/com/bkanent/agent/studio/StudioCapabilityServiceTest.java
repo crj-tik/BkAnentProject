@@ -54,6 +54,33 @@ class StudioCapabilityServiceTest {
         assertThat(capabilities).allSatisfy(item -> assertThat(item.get("directOperations")).isEqualTo(List.of()));
     }
 
+    @Test
+    void onlyExistingSignedReviewOperationsAreProjectedForCurrentStore() {
+        AgentRegistry registry = mock(AgentRegistry.class);
+        var card = new AgentCard("platform-operations-agent", "平台经营", "平台经营能力", "1.0.0",
+                List.of(), List.of("platform-operations"), true, true, "http://platform-operations-service/a2a",
+                List.of("text"), List.of("text"));
+        when(registry.listDescriptors()).thenReturn(List.of(new RegisteredAgentDescriptor("platform-operations-agent",
+                "http://platform-operations-service", "/.well-known/agent.json", "/a2a",
+                AgentRuntimeType.ALIBABA_A2A, AgentDescriptorSource.STATIC_CONFIG, card, Map.of())));
+        var service = new StudioCapabilityService(registry);
+        String read = "business.review.read.store", write = "business.review.plan.write.store",
+                confirm = "business.review.plan.confirm.store";
+
+        assertThat(capability(service.list(true, null, List.of(read, write, confirm)), "reviews").get("directOperations"))
+                .isEqualTo(List.of());
+        assertThat(capability(service.list(true, 23L, List.of(write, confirm)), "reviews").get("directOperations"))
+                .isEqualTo(List.of());
+        assertThat(capability(service.list(false, 23L, List.of(read)), "reviews").get("directOperations"))
+                .isEqualTo(List.of("READ"));
+        assertThat(capability(service.list(false, 23L, List.of(read, write)), "reviews").get("directOperations"))
+                .isEqualTo(List.of("READ", write));
+        var all = service.list(false, 23L, List.of(read, write, confirm, "business.review.action.feedback.store"));
+        assertThat(capability(all, "reviews").get("directOperations")).isEqualTo(List.of("READ", write, confirm));
+        assertThat(capability(all, "business").get("directOperations")).isEqualTo(List.of());
+        assertThat(capability(all, "knowledge").get("directOperations")).isEqualTo(List.of());
+    }
+
     private Map<String, Object> capability(List<Map<String, Object>> capabilities, String id) {
         return capabilities.stream().filter(item -> id.equals(item.get("id"))).findFirst().orElseThrow();
     }

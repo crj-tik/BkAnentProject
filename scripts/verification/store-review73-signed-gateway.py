@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""真实 Gateway/Auth/Agent/Platform 回环验收；fixture 只模拟复盘来源，不模拟任何认证或 HTTP。"""
+import argparse
+import datetime as dt
+import json
+import os
+import pathlib
+import re
+import urllib.error
+import urllib.request
+import uuid
+
+parser = argparse.ArgumentParser()
+parser.add_argument("owner_pass_file", type=pathlib.Path)
+parser.add_argument("--gateway-port", type=int, required=True)
+parser.add_argument("--mode", choices=("simulated", "http-source-denied"), required=True)
+args = parser.parse_args()
+if os.environ.get("BK_REVIEW73_ISOLATED_NATIVE") != "1" or not 1024 <= args.gateway_port <= 65535:
+    raise SystemExit("必须使用显式授权的本机隔离验收栈")
+if args.owner_pass_file.is_symlink() or args.owner_pass_file.stat().st_mode & 0o077:
+    raise SystemExit("合成测试口令文件必须为独立的 0600 普通文件")
+password = args.owner_pass_file.read_text().strip()
+if len(password) < 20:
+    raise SystemExit("合成测试口令不合规")
+origin = f"http://127.0.0.1:{args.gateway_port}"
+root = "/platform-operations/reviews"
+studio = "/agent/studio/v1"
+store, other_store = 87007301, 87007302
+write, confirm, read = "business.review.plan.write.store", "business.review.plan.confirm.store", "business.review.read.store"
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "redirect refused", headers, fp)
+
+http = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+
+def call(method, path, token=None, body=None, status=200, code=None):
+    assert path.startswith("/") and not path.startswith("//")
+    headers = {"Content-Type": "application/json", "Cache-Control": "no-store"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    raw = None if body is None else json.dumps(body, ensure_ascii=False).encode()
+    request = urllib.request.Request(origin + path, headers=headers, data=raw, method=method)
+    try:
+        with http.open(request, timeout=20) as response:
+            result = json.load(response)
+            observed = response.status
+            response_headers = response.headers
+    except urllib.error.HTTPError as error:
+        observed = error.code
+        response_headers = error.headers
+        result = json.load(error)
+    assert observed in ((status,) if isinstance(status, int) else status), (method, path, observed, result.get("code"))
+    if code:
+        assert result.get("code") == code, (path, observed, result.get("code"))
+    if observed == 200:
+        assert result.get("success") is True, (path, result.get("code"))
+    else:
+        assert not result.get("success"), (path, observed, result.get("code"))
+    return result.get("data"), response_headers
+
+def login(suffix, expected_actor):
+    username = "review73-" + suffix
+    data, _ = call("POST", "/auth/login", body={"username": username, "password": password})
+    assert data["userId"] == expected_actor
+    token = data["accessToken"]
+    current, _ = call("GET", "/auth/me", token)
+    assert current["userId"] == expected_actor and current["username"] == username
+    assert current["businessAdmin"] is (suffix == "admin")
+    assert ("PLATFORM_ADMIN" in current["roles"]) == (suffix == "admin")
+    return token
+
+def self_caps(token, expected):
+    items, headers = call("GET", studio + "/capabilities", token)
+    assert headers.get("Cache-Control") == "no-store"
+    review = next(item for item in items if item["id"] == "reviews")
+    assert set(review["directOperations"]) == set(expected), review
+    if expected:
+        assert review["availability"] == "AVAILABLE"
+
+owner = login("manager", 87007301)
+if args.mode == "http-source-denied":
+    # Platform 应已显式切到真实 Listing 回环 HTTP；只接受 typed 拒绝，不接受连接错、模拟回退或成功空集。
+    call("POST", root, owner, {"datasetId": "domain-parallel-v1", "storeId": store}, status=403, code="SOURCE_ACCESS_DENIED")
+    print("STORE_REVIEW73_REAL_LISTING_HTTP_SCOPE_FAILS_CLOSED")
+    raise SystemExit(0)
+
+reader, foreign, admin = login("reader", 87007302), login("foreign", 87007303), login("admin", 87007304)
+self_caps(owner, ("READ", write, confirm))
+self_caps(reader, ("READ",))
+self_caps(foreign, ("READ", write, confirm))
+self_caps(admin, ())
+call("GET", root + "?storeId=" + str(store), status=(401, 403))
+call("GET", root + "?storeId=" + str(store), foreign, status=403)
+call("GET", root + "?storeId=" + str(store), admin, status=403)
+
+matter, _ = call("POST", root, owner, {"datasetId": "store-review-demo-v1", "storeId": store})
+assert matter["actorId"] == 87007301 and matter["storeId"] == store and matter["dataMode"] == "SIMULATED"
+review_id = matter["reviewId"]
+assert re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", review_id)
+endpoint = root + "/" + review_id
+work, _ = call("POST", studio + "/works", owner, {"goal": "隔离复盘的本人确认", "requestId": str(uuid.uuid4()), "context": {"refs": [], "criteria": {}}})
+work_path = studio + "/works/" + work["workId"]
+same_work, _ = call("GET", work_path, owner)
+assert same_work["workId"] == work["workId"] and same_work["sessionId"] == work["sessionId"]
+call("GET", work_path, reader, status=(403, 404))
+call("GET", endpoint, foreign, status=403)
+readable, _ = call("GET", endpoint, reader)
+assert readable["reviewId"] == review_id and readable["dataMode"] == "SIMULATED"
+
+def save(action):
+    context, _ = call("GET", endpoint + "/diagnosis-version", owner)
+    assert context["reviewId"] == review_id
+    due = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=2)).isoformat(timespec="seconds").replace("+00:00", "Z")
+    body = {"expectedMatterVersion": context["matterVersion"], "expectedDiagnosisRevision": context["diagnosisRevision"],
+            "dueAt": due, "actions": [action]}
+    call("POST", endpoint + "/plans", reader, body, status=403)
+    plan, _ = call("POST", endpoint + "/plans", owner, body)
+    assert plan["ownerActorId"] == 87007301 and plan["reviewId"] == review_id and plan["actions"] == [action]
+    assert plan["status"] == "PENDING" and re.fullmatch(r"[0-9a-f]{64}", plan["parameterHash"])
+    assert plan["sourceRevisions"] and all(":SIMULATED:" in revision for revision in plan["sourceRevisions"])
+    return plan
+
+def actions():
+    data, _ = call("GET", endpoint + "/actions", owner)
+    return data
+
+a, b = save("原计划不批准"), save("新计划本人确认")
+assert not actions()
+stale = {"expectedPlanVersion": a["version"], "parameterHash": a["parameterHash"], "requestId": str(uuid.uuid4())}
+call("POST", endpoint + "/plans/confirm", owner, stale, status=409, code="PLAN_VERSION_NOT_CURRENT")
+command = {"expectedPlanVersion": b["version"], "parameterHash": b["parameterHash"], "requestId": str(uuid.uuid4())}
+for viewer in (reader, foreign, admin):
+    call("POST", endpoint + "/plans/confirm", viewer, command, status=403)
+assert not actions()
+# 第一次应答代表已提交数据库；刻意只保留请求标识模拟应用未收到，之后验证原回执。
+first, _ = call("POST", endpoint + "/plans/confirm", owner, command)
+replay, _ = call("POST", endpoint + "/plans/confirm", owner, command)
+assert first == replay and replay["requestId"] == command["requestId"] and replay["parameterHash"] == b["parameterHash"]
+assert replay["reviewId"] == review_id and replay["planVersion"] == b["version"]
+assert len(actions()) == 1 and actions()[0]["actionId"] == replay["actions"][0]["actionId"]
+call("POST", endpoint + "/plans/confirm", owner, dict(command, parameterHash="0"*64),
+     status=409, code="PLAN_PARAMETER_HASH_MISMATCH")
+assert len(actions()) == 1
+print("STORE_REVIEW73_REAL_SIGNED_GATEWAY_AUTH_AGENT_PLATFORM_SIMULATED_SOURCE_AND_ONE_RECEIPT_OK")

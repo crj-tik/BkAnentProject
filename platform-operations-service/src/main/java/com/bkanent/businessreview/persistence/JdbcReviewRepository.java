@@ -142,6 +142,16 @@ public class JdbcReviewRepository implements ReviewRepository {
     @Override
     @Transactional
     public ConfirmationReceipt confirm(ReviewPlan plan, String requestId, String parameterHash, long actorId) {
+        // 与新计划保存锁同一复盘主行；用当前读复核版本，不沿用来源检查之前的事务快照。
+        var lockedMatter = jdbc.query("SELECT review_id FROM store_review_matter WHERE review_id = ? FOR UPDATE",
+                (rs, row) -> rs.getString(1), plan.reviewId());
+        if (lockedMatter.isEmpty()) throw new ReviewNotFoundException();
+        var latest = jdbc.query("SELECT plan_version FROM store_review_plan_revision "
+                        + "WHERE review_id = ? ORDER BY plan_version DESC LIMIT 1 FOR UPDATE",
+                (rs, row) -> rs.getInt(1), plan.reviewId());
+        if (latest.size() != 1 || latest.get(0) != plan.version())
+            throw new ReviewConflictException("PLAN_VERSION_NOT_CURRENT");
+
         String scopeKey = "confirm:" + plan.reviewId();
         int inserted;
         try {
@@ -151,8 +161,9 @@ public class JdbcReviewRepository implements ReviewRepository {
         } catch (DuplicateKeyException duplicate) {
             inserted = 0;
         }
+        // 同号并发已提交时也使用当前读，避免旧事务快照误报没有原回执。
         List<Idempotency> prior = jdbc.query("SELECT payload_hash, receipt_json FROM store_review_idempotency "
-                        + "WHERE scope_key = ? AND request_id = ?",
+                        + "WHERE scope_key = ? AND request_id = ? FOR UPDATE",
                 (rs, row) -> new Idempotency(rs.getString(1), rs.getString(2)), scopeKey, requestId);
         if (prior.size() != 1) throw new ReviewConflictException("IDEMPOTENCY_RECEIPT_UNAVAILABLE");
         if (!prior.get(0).payloadHash().equals(parameterHash))

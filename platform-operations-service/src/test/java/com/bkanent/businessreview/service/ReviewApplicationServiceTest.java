@@ -186,9 +186,16 @@ class ReviewApplicationServiceTest {
             observedOperations.add(operation);
             return new TrustedStoreScopePort.StoreScope(17L, 23L, operations, 8L);
         };
+        AtomicBoolean confirmationSourceRetired = new AtomicBoolean();
+        ReviewDatasetPort datasets = new FixtureReviewDatasetAdapter() {
+            @Override
+            public boolean sourcesCurrent(ReviewDataset dataset, String operation) {
+                return !(ReviewApplicationService.PLAN_CONFIRM.equals(operation) && confirmationSourceRetired.get())
+                        && super.sourcesCurrent(dataset, operation);
+            }
+        };
         ReviewApplicationService service = new ReviewApplicationService(repository,
-                new FixtureReviewDatasetAdapter(), scopes, new ObservationCalculator(),
-                new ObjectMapper().findAndRegisterModules());
+                datasets, scopes, new ObservationCalculator(), new ObjectMapper().findAndRegisterModules());
 
         ReviewMatter matter = transaction.execute(status -> service.create(23L, "store-review-demo-v1"));
         assertThat(service.diagnosisVersion(matter.reviewId()))
@@ -203,6 +210,11 @@ class ReviewApplicationServiceTest {
                 .hasMessage("PLAN_VERSION_NOT_CURRENT");
         ConfirmationReceipt receipt = transaction.execute(status -> service.confirm(matter.reviewId(), plan.version(),
                 "confirm-1", plan.parameterHash()));
+        // 来源后续变化不重新确认已落账的同号操作；原回执与行动保持不变。
+        confirmationSourceRetired.set(true);
+        ConfirmationReceipt recovered = transaction.execute(status -> service.confirm(matter.reviewId(), plan.version(),
+                "confirm-1", plan.parameterHash()));
+        assertThat(recovered).isEqualTo(receipt);
         ReviewAction action = receipt.actions().get(0);
         assertThatThrownBy(() -> transaction.execute(status -> service.feedback(matter.reviewId(), action.actionId(),
                 ActionStatus.DONE, EvidenceLevel.SOURCE_CONFIRMED, "未经来源回执", action.version(), "feedback-source")))

@@ -9,6 +9,10 @@ public class StudioCapabilityService {
     private final AgentRegistry registry;
     public StudioCapabilityService(AgentRegistry registry) { this.registry = registry; }
     public List<Map<String, Object>> list(boolean administrator) {
+        return list(administrator, null, List.of());
+    }
+
+    List<Map<String, Object>> list(boolean administrator, Long signedStore, List<String> signedPermissions) {
         Set<String> domains = new HashSet<>();
         registry.listDescriptors().forEach(descriptor -> {
             if (descriptor.agentCard() != null && descriptor.agentCard().supportedDomains() != null)
@@ -21,7 +25,18 @@ public class StudioCapabilityService {
         result.add(capability("media", "媒体与素材", "提交生成要求，跟踪真实任务和输出。", "内容与推广", "/tools/media", domains.contains("media"), "素材、生成类型与要求"));
         boolean platformOperationsDiscovered = domains.contains("platform-operations");
         result.add(capability("business", "经营分析", "查看经营周期、门店指标和实际明细。", "经营与知识", "/platform-operations/analytics", platformOperationsDiscovered, "周期、组织与指标口径"));
-        result.add(capability("reviews", "门店复盘", "整理经营事项、诊断与计划，核对行动反馈和观察。", "经营与知识", "/platform-operations/reviews", platformOperationsDiscovered, "门店、事项与计划"));
+        var reviews = capability("reviews", "门店复盘", "整理经营事项、诊断与计划，核对行动反馈和观察。", "经营与知识", "/platform-operations/reviews", platformOperationsDiscovered, "门店、事项与计划");
+        // 仅控制工作台可见操作；复盘服务仍对每次请求复核门店、权限和资源。
+        if (platformOperationsDiscovered && signedStore != null && signedStore > 0
+                && signedPermissions.contains("business.review.read.store")) {
+            List<String> operations = new ArrayList<>();
+            operations.add("READ");
+            for (String operation : List.of("business.review.plan.write.store", "business.review.plan.confirm.store")) {
+                if (signedPermissions.contains(operation)) operations.add(operation);
+            }
+            reviews.put("directOperations", List.copyOf(operations));
+        }
+        result.add(reviews);
         result.add(capability("interviews", "访谈", "准备访谈提纲、确认问题并整理访谈资产。", "经营与知识", "/interviews", domains.contains("interview"), "场景、角色与目标"));
         result.add(capability("knowledge", "知识与工作上下文", "在授权资料中检索并核对引用。", "经营与知识", "/platform-operations/knowledge", platformOperationsDiscovered, "问题与资料范围"));
         result.add(capability("notifications", "消息与提醒", "核对站内消息、收件人与真实渠道状态。", "协作与管理", "/tools/notifications", false, "收件人与内容"));

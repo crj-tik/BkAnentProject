@@ -138,6 +138,60 @@ class JdbcReviewRepositoryTest {
         }
     }
 
+    @Test
+    void newerWorkbenchPlanCommittedDuringConfirmationPreventsActionsForOldPlan() throws Exception {
+        ReviewMatter matter = matter("review-fresh-plan-race");
+        transaction.executeWithoutResult(status -> repository.create(matter, observation(matter.reviewId())));
+        Instant due = Instant.now().plusSeconds(3600);
+        ReviewPlan original = new ReviewPlan(matter.reviewId(), 1, 1, 17L, due,
+                List.of("旧版安排"), List.of("crm:show-1@r1"), "1".repeat(64), "PENDING", Instant.now());
+        ReviewPlan replacement = new ReviewPlan(matter.reviewId(), 2, 1, 17L, due,
+                List.of("新版安排"), List.of("crm:show-1@r1"), "2".repeat(64), "PENDING", Instant.now());
+        transaction.executeWithoutResult(status -> repository.appendPlan(original, matter.version()));
+
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        CountDownLatch versionRead = new CountDownLatch(1);
+        CountDownLatch workbenchCommitted = new CountDownLatch(1);
+        try {
+            Future<ConfirmationReceipt> approval = executor.submit(() -> transaction.execute(status -> {
+                // 对话已拿到旧版并等待来源核验，此时另一请求从工作台保存了新版本。
+                ReviewPlan beforeSourceCheck = repository.findLatestPlan(matter.reviewId()).orElseThrow();
+                assertThat(beforeSourceCheck).isEqualTo(original);
+                versionRead.countDown();
+                try {
+                    if (!workbenchCommitted.await(5, TimeUnit.SECONDS))
+                        throw new IllegalStateException("workbench commit did not complete");
+                } catch (InterruptedException exception) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(exception);
+                }
+                return repository.confirm(beforeSourceCheck, "outdated-approval", original.parameterHash(), 17L);
+            }));
+            assertThat(versionRead.await(5, TimeUnit.SECONDS)).isTrue();
+            transaction.executeWithoutResult(status -> repository.appendPlan(replacement, matter.version() + 1));
+            workbenchCommitted.countDown();
+
+            assertThatThrownBy(() -> approval.get(10, TimeUnit.SECONDS))
+                    .isInstanceOf(java.util.concurrent.ExecutionException.class)
+                    .hasCauseInstanceOf(JdbcReviewRepository.ReviewConflictException.class)
+                    .hasRootCauseMessage("PLAN_VERSION_NOT_CURRENT");
+            assertThat(repository.listPlans(matter.reviewId())).containsExactly(replacement, original);
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM store_review_idempotency", Long.class)).isZero();
+            assertThat(repository.listActions(matter.reviewId())).isEmpty();
+
+            ConfirmationReceipt applied = transaction.execute(status ->
+                    repository.confirm(replacement, "fresh-approval", replacement.parameterHash(), 17L));
+            ConfirmationReceipt replay = transaction.execute(status ->
+                    repository.confirm(replacement, "fresh-approval", replacement.parameterHash(), 17L));
+            assertThat(replay).isEqualTo(applied);
+            assertThat(repository.listActions(matter.reviewId())).extracting(ReviewAction::description)
+                    .containsExactly("新版安排");
+        } finally {
+            workbenchCommitted.countDown();
+            executor.shutdownNow();
+        }
+    }
+
     private ConfirmationReceipt confirmWhenReleased(CountDownLatch ready, CountDownLatch start,
                                                     ReviewPlan plan, String requestId) throws Exception {
         ready.countDown();

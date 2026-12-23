@@ -18,13 +18,13 @@ public class StudioArtifactsService {
     }
     public void syncLatest(String owner, String workId) {
         var work = repository.work(owner, workId, false);
-        var runs = repository.jdbc.queryForList("SELECT * FROM studio_run WHERE work_id=? AND owner_id=? ORDER BY created_at_ms DESC,request_id DESC LIMIT 1", workId, owner);
+        var runs = repository.queryForList("SELECT * FROM studio_run WHERE work_id=? AND owner_id=? ORDER BY created_at_ms DESC,request_id DESC LIMIT 1", workId, owner);
         if (runs.isEmpty()) return;
         var run = runs.get(0); if (json.number(run.get("artifacts_synced")) == 1) return;
         String taskId = json.text(run.get("run_id")); var state = queries.findWorkflow(taskId, owner); if (state.isEmpty()) return;
         for (var artifact : queries.listArtifacts(taskId, owner)) {
             if (!json.text(work.get("session_id")).equals(artifact.sessionId())) throw StudioException.missing();
-            var existing = repository.jdbc.queryForList("SELECT series_id FROM studio_artifact_series WHERE work_id=? AND source_artifact_id=?", workId, artifact.artifactId());
+            var existing = repository.queryForList("SELECT series_id FROM studio_artifact_series WHERE work_id=? AND source_artifact_id=?", workId, artifact.artifactId());
             if (!existing.isEmpty()) continue;
             Map<String, Object> raw = json.read(artifact.contentJson());
             var projected = project(artifact.artifactType(), raw);
@@ -36,7 +36,7 @@ public class StudioArtifactsService {
                 content.put("baseArtifactRefs", baseRefs);
                 List<Map<String, Object>> inherited = new ArrayList<>();
                 for (var base : baseRefs) {
-                    var revision = repository.jdbc.queryForList("SELECT r.sources_json FROM studio_artifact_revision r JOIN studio_artifact_series s ON s.series_id=r.series_id WHERE r.series_id=? AND r.version_no=? AND s.owner_id=? AND s.work_id=?", base.get("seriesId"), base.get("version"), owner, workId);
+                    var revision = repository.queryForList("SELECT r.sources_json FROM studio_artifact_revision r JOIN studio_artifact_series s ON s.series_id=r.series_id WHERE r.series_id=? AND r.version_no=? AND s.owner_id=? AND s.work_id=?", base.get("seriesId"), base.get("version"), owner, workId);
                     if (revision.isEmpty()) throw StudioException.missing();
                     inherited.addAll(json.objects(json.read(json.text(revision.get(0).get("sources_json"))).get("refs")));
                 }
@@ -51,13 +51,13 @@ public class StudioArtifactsService {
             Map<String, Object> finalContent = content; List<Map<String, Object>> finalSources = sources;
             repository.transaction(() -> {
                 repository.work(owner, workId, true);
-                var duplicate = repository.jdbc.queryForList("SELECT series_id FROM studio_artifact_series WHERE work_id=? AND source_artifact_id=?", workId, artifact.artifactId());
+                var duplicate = repository.queryForList("SELECT series_id FROM studio_artifact_series WHERE work_id=? AND source_artifact_id=?", workId, artifact.artifactId());
                 if (!duplicate.isEmpty()) return null;
                 create(owner, workId, taskId, artifact.artifactId(), type, json.text(projected.get("title")), finalContent, finalSources, json.number(run.get("context_revision")), "AGENT"); return null;
             });
         }
         if (Set.of("COMPLETED", "FAILED", "CANCELED", "CANCELLED").contains(state.get().workflowStatus()))
-            repository.jdbc.update("UPDATE studio_run SET artifacts_synced=1 WHERE work_id=? AND request_id=?", workId, run.get("request_id"));
+            repository.update("UPDATE studio_run SET artifacts_synced=1 WHERE work_id=? AND request_id=?", workId, run.get("request_id"));
     }
     private Map<String, Object> project(String oldType, Map<String, Object> raw) {
         String type = "text.result"; String title = "工作成果"; Map<String, Object> content = new LinkedHashMap<>();
@@ -81,7 +81,7 @@ public class StudioArtifactsService {
             try { String[] pair = new String(Base64.getUrlDecoder().decode(cursor), StandardCharsets.UTF_8).split(":", 2); after = Long.parseLong(pair[0]); afterId = pair[1]; if (afterId.length() > 64) throw new IllegalArgumentException(); }
             catch (Exception ex) { throw StudioException.invalid("成果游标无效"); }
         }
-        var rows = repository.jdbc.queryForList("SELECT * FROM studio_artifact_series WHERE work_id=? AND owner_id=? AND (created_at_ms>? OR (created_at_ms=? AND series_id>?)) ORDER BY created_at_ms,series_id LIMIT " + (limit + 1), workId, owner, after, after, afterId);
+        var rows = repository.queryForList("SELECT * FROM studio_artifact_series WHERE work_id=? AND owner_id=? AND (created_at_ms>? OR (created_at_ms=? AND series_id>?)) ORDER BY created_at_ms,series_id LIMIT " + (limit + 1), workId, owner, after, after, afterId);
         boolean more = rows.size() > limit; if (more) rows = rows.subList(0, limit);
         List<Map<String, Object>> items = rows.stream().map(row -> get(owner, json.text(row.get("series_id")), null)).toList();
         String next = null; if (more && !rows.isEmpty()) { var last = rows.get(rows.size() - 1); next = Base64.getUrlEncoder().withoutPadding().encodeToString((last.get("created_at_ms") + ":" + last.get("series_id")).getBytes(StandardCharsets.UTF_8)); }
@@ -90,7 +90,7 @@ public class StudioArtifactsService {
     public Map<String, Object> get(String owner, String seriesId, Long requestedVersion) {
         var series = series(owner, seriesId, false); var work = repository.work(owner, json.text(series.get("work_id")), false);
         long version = requestedVersion == null ? json.number(series.get("current_version")) : requestedVersion;
-        var revisions = repository.jdbc.queryForList("SELECT * FROM studio_artifact_revision WHERE series_id=? AND version_no=?", seriesId, version);
+        var revisions = repository.queryForList("SELECT * FROM studio_artifact_revision WHERE series_id=? AND version_no=?", seriesId, version);
         if (revisions.isEmpty()) throw StudioException.missing(); var revision = revisions.get(0);
         List<Map<String, Object>> sources = json.objects(json.read(json.text(revision.get("sources_json"))).get("refs"));
         boolean staleSource = false;
@@ -131,11 +131,11 @@ public class StudioArtifactsService {
             long expected = json.number(body.get("expectedVersion"));
             if (expected != json.number(series.get("current_version"))) throw StudioException.conflict("VERSION_CONFLICT", "正文已有新版本，你的修改已保留，请对照后合并");
             if (!"marketing.draft".equals(series.get("artifact_type"))) throw StudioException.invalid("该成果暂不支持直接编辑");
-            var previous = repository.jdbc.queryForList("SELECT * FROM studio_artifact_revision WHERE series_id=? AND version_no=?", seriesId, expected).get(0);
+            var previous = repository.queryForList("SELECT * FROM studio_artifact_revision WHERE series_id=? AND version_no=?", seriesId, expected).get(0);
             Long derived = body.get("derivedFromVersion") == null ? null : json.number(body.get("derivedFromVersion"));
             Map<String, Object> content = json.read(json.text(previous.get("content_json"))); var provenance = previous;
             if (derived != null) {
-                var history = repository.jdbc.queryForList("SELECT * FROM studio_artifact_revision WHERE series_id=? AND version_no=?", seriesId, derived);
+                var history = repository.queryForList("SELECT * FROM studio_artifact_revision WHERE series_id=? AND version_no=?", seriesId, derived);
                 if (history.isEmpty()) throw StudioException.missing(); provenance = history.get(0); content = json.read(json.text(provenance.get("content_json")));
             } else {
                 var supplied = json.object(body.get("content"));
@@ -145,8 +145,8 @@ public class StudioArtifactsService {
             }
             long next = expected + 1; long now = System.currentTimeMillis();
             String note = body.get("note") instanceof String text ? text.substring(0, Math.min(500, text.length())) : "手工编辑";
-            repository.jdbc.update("INSERT INTO studio_artifact_revision(revision_id,series_id,version_no,task_id,context_revision,origin,content_json,sources_json,dependencies_json,note,derived_from_version,created_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", json.id(), seriesId, next, provenance.get("task_id"), provenance.get("context_revision"), "USER_EDIT", json.write(content), provenance.get("sources_json"), provenance.get("dependencies_json"), note, derived, now);
-            repository.jdbc.update("UPDATE studio_artifact_series SET current_version=?,updated_at_ms=? WHERE series_id=? AND current_version=?", next, now, seriesId, expected);
+            repository.update("INSERT INTO studio_artifact_revision(revision_id,series_id,version_no,task_id,context_revision,origin,content_json,sources_json,dependencies_json,note,derived_from_version,created_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", json.id(), seriesId, next, provenance.get("task_id"), provenance.get("context_revision"), "USER_EDIT", json.write(content), provenance.get("sources_json"), provenance.get("dependencies_json"), note, derived, now);
+            repository.update("UPDATE studio_artifact_series SET current_version=?,updated_at_ms=? WHERE series_id=? AND current_version=?", next, now, seriesId, expected);
             repository.touch(workId); workspaces.recordReceipt(owner, workId, requestId, hash, "ARTIFACT_REVISION", "COMPLETED", Map.of("seriesId", seriesId, "version", next));
             return get(owner, seriesId, next);
         });
@@ -159,19 +159,19 @@ public class StudioArtifactsService {
             catch (Exception exception) { throw StudioException.invalid("版本游标无效"); }
         }
         int limit = Math.max(1, Math.min(100, requestedLimit));
-        var rows = repository.jdbc.queryForList("SELECT revision_id,version_no,origin,note,created_at_ms FROM studio_artifact_revision WHERE series_id=? AND version_no<? ORDER BY version_no DESC LIMIT " + (limit + 1), seriesId, before);
+        var rows = repository.queryForList("SELECT revision_id,version_no,origin,note,created_at_ms FROM studio_artifact_revision WHERE series_id=? AND version_no<? ORDER BY version_no DESC LIMIT " + (limit + 1), seriesId, before);
         boolean more = rows.size() > limit; if (more) rows = rows.subList(0, limit);
         String next = more ? json.text(rows.get(rows.size() - 1).get("version_no")) : null;
         return json.page(rows.stream().map(row -> Map.of("revisionId", row.get("revision_id"), "version", row.get("version_no"), "origin", row.get("origin"), "note", row.get("note") == null ? "" : row.get("note"), "createdAt", json.instant(json.number(row.get("created_at_ms"))))).toList(), next);
     }
     Map<String, Object> create(String owner, String workId, String taskId, String sourceId, String type, String title, Map<String, Object> content, List<Map<String, Object>> sources, long contextRevision, String origin) {
         String series = json.id(); String revision = json.id(); long now = System.currentTimeMillis();
-        repository.jdbc.update("INSERT INTO studio_artifact_series(series_id,work_id,owner_id,source_artifact_id,artifact_type,schema_version,title,current_version,created_at_ms,updated_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?)", series, workId, owner, sourceId, type, "1.0", title, 1, now, now);
-        repository.jdbc.update("INSERT INTO studio_artifact_revision(revision_id,series_id,version_no,task_id,context_revision,origin,content_json,sources_json,dependencies_json,note,created_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?)", revision, series, 1, taskId, contextRevision, origin, json.write(content), json.write(Map.of("refs", sources)), json.write(Map.of("contextRevision", contextRevision)), "初始版本", now);
+        repository.update("INSERT INTO studio_artifact_series(series_id,work_id,owner_id,source_artifact_id,artifact_type,schema_version,title,current_version,created_at_ms,updated_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?)", series, workId, owner, sourceId, type, "1.0", title, 1, now, now);
+        repository.update("INSERT INTO studio_artifact_revision(revision_id,series_id,version_no,task_id,context_revision,origin,content_json,sources_json,dependencies_json,note,created_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?)", revision, series, 1, taskId, contextRevision, origin, json.write(content), json.write(Map.of("refs", sources)), json.write(Map.of("contextRevision", contextRevision)), "初始版本", now);
         repository.touch(workId); return Map.of("seriesId", series, "revisionId", revision, "version", 1);
     }
     Map<String, Object> series(String owner, String id, boolean lock) {
-        var rows = repository.jdbc.queryForList("SELECT * FROM studio_artifact_series WHERE series_id=? AND owner_id=?" + (lock ? " FOR UPDATE" : ""), id, owner);
+        var rows = repository.queryForList("SELECT * FROM studio_artifact_series WHERE series_id=? AND owner_id=?" + (lock ? " FOR UPDATE" : ""), id, owner);
         if (rows.isEmpty()) throw StudioException.missing(); return rows.get(0);
     }
     private Object sanitize(Object value) {
