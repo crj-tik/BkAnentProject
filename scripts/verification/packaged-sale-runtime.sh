@@ -118,6 +118,9 @@ boot_live_sale_agent_and_memory() {
           --spring.ai.mcp.client.enabled=true --spring.ai.mcp.client.type=SYNC --spring.ai.mcp.client.initialized=true
           "--spring.ai.mcp.client.streamable-http.connections.marketing-mcp-server.url=http://127.0.0.1:$marketingport"
           --spring.ai.mcp.client.streamable-http.connections.marketing-mcp-server.endpoint=/mcp)
+        if [[ "${studio41_approval_binding:-0}" == 1 ]]; then
+            promotion76_agent_args+=(--agent.distributed.async-runtime.enabled=true)
+        fi
     fi
     cat > "$w/memory.yml" <<YML
     memory:

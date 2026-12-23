@@ -16,6 +16,8 @@ import java.util.concurrent.*;
 import java.util.function.Function;
 
 import static com.bkanent.agent.graph.official.OfficialSupervisorGraphKeys.LATEST_APPROVAL_DECISION;
+import static com.bkanent.agent.graph.official.OfficialSupervisorGraphKeys.APPROVAL_VERSION;
+import static com.bkanent.agent.graph.official.OfficialSupervisorGraphKeys.APPROVAL_SUBJECT_HASH;
 
 /** API normalization and durable lease ownership; all model and call decisions remain in Graph. */
 @Component
@@ -209,63 +211,65 @@ public class SupervisorToolLoopRunner {
     }
 
     public SupervisorTaskResponse resume(ApprovalCallbackRequest request) {
-        if (request.status() == null || request.status() == ApprovalStatus.PENDING) throw new IllegalArgumentException("approval decision required");
+        if (request.status() == null || request.status() == ApprovalStatus.PENDING)
+            throw new IllegalArgumentException("approval decision required");
         store.assertOwner(request.taskId(), request.reviewerId());
-        assertApprovalIdentity(request);
+        FixedApproval original = fixedApproval(request, snapshot(request.taskId()));
         if (executionBinding != null) {
-            var fixedState = factory.stateOf(snapshot(request.taskId()).state());
-            Map<String, Object> fixedDecision = new LinkedHashMap<>();
-            fixedDecision.put("decision", request);
-            fixedDecision.put("originalRequest", fixedState.request);
-            fixedDecision.put("pendingApproval", fixedState.pendingApproval);
-            fixedDecision.put("skillSnapshot", fixedState.skillSnapshot);
-            fixedDecision.put("allowMcp", fixedState.allowMcp);
-            executionBinding.bindApproval(request.reviewerId(), request.taskId(),
-                    store.originalRequest(request.taskId()).sessionId(), fixedDecision);
-        }
-        else requireNoUnboundEntry();
+            // 授权始终绑定原待办事实，不能用稍后出现的待办解释旧决定。
+            executionBinding.bindApproval(request.reviewerId(), request.taskId(), original.request().sessionId(),
+                    Map.of("decisionHash", original.decisionHash(), "subjectHash", original.subjectHash(),
+                           "subjectVersion", original.request().approvalVersion()));
+        } else requireNoUnboundEntry();
         if (ragCredentials != null) ragCredentials.capture(request.taskId(), request.reviewerId());
         return leased(request.taskId(), token -> {
             StateSnapshot existing = snapshot(request.taskId());
-            if (existing == null) throw new IllegalArgumentException("run not found");
+            FixedApproval approved = fixedApproval(request, existing);
+            if (!original.equals(approved)) throw approvalConflict();
+            var command = approved.request();
+            // 已完成只读原 claim 回执，不读写后来的待办，也不再次提交调用。
+            var receipt = claims.completed(command, approved.subjectHash(), approved.decisionHash());
+            if (receipt != null) return receipt;
+
             ToolLoopState state = factory.stateOf(existing.state());
-            store.assertOwner(request.taskId(), request.reviewerId());
             state.leaseToken = token;
-            if (StringUtils.hasText(request.sessionId()) && !state.sessionId.equals(request.sessionId())) throw new IllegalArgumentException("approval session mismatch");
-            ApprovalDecision previousDecision = existing.state().value(LATEST_APPROVAL_DECISION)
-                    .map(value -> store.read(store.json(value), ApprovalDecision.class)).orElse(null);
-            boolean pendingMatches = state.pendingApproval != null && request.approvalId().equals(state.pendingApproval.approvalId());
-            boolean replayMatches = previousDecision != null && request.approvalId().equals(previousDecision.approvalId());
-            if (!pendingMatches && !replayMatches) throw new IllegalArgumentException("approval does not belong to run");
-            if (replayMatches) {
-                if (previousDecision.status() != request.status()) throw new IllegalArgumentException("approval decision conflict");
-                if (state.pendingApproval != null && !pendingMatches) {
-                    var response = factory.responseOf(state);
-                    claims.completeRecovered(request, response);
-                    return response;
+            ApprovalDecision previous = previousApproval(existing);
+            if (previous != null && command.approvalId().equals(previous.approvalId())) {
+                if (previous.status() != command.status()
+                        || !Objects.equals(previous.feedback(), command.feedback())
+                        || !Objects.equals(previous.reviewerId(), command.reviewerId())
+                        || !Objects.equals(existing.state().value(APPROVAL_VERSION).orElse(null), command.approvalVersion())
+                        || !Objects.equals(existing.state().value(APPROVAL_SUBJECT_HASH).orElse(null), approved.subjectHash())) {
+                    throw approvalConflict();
                 }
+                boolean anotherPending = state.pendingApproval != null
+                        && !command.approvalId().equals(state.pendingApproval.approvalId());
                 try {
-                    var response = AsyncRunStatus.terminal(state.status) || "WAITING_USER_INPUT".equals(state.status)
+                    var response = anotherPending || AsyncRunStatus.terminal(state.status) || "WAITING_USER_INPUT".equals(state.status)
                             ? factory.responseOf(state)
                             : invoke(Map.of(), graph.updateState(existing.config(), factory.updates(state, "Recovery")).withResume());
-                    claims.completeRecovered(request, response);
+                    claims.completeRecovered(command, approved.subjectHash(), approved.decisionHash(), response);
                     return response;
                 } catch (Exception exception) { throw new IllegalStateException("approval requires checkpoint recovery", exception); }
             }
-            var claim = claims.claim(request);
+
+            var pending = state.pendingApproval;
+            if (!"WAITING_USER_APPROVAL".equals(state.status) || pending == null
+                    || !command.approvalId().equals(pending.approvalId())
+                    || !Objects.equals(command.approvalVersion(), pending.subjectVersion())
+                    || !approved.subjectHash().equals(pending.subjectId())) throw approvalConflict();
+            var claim = claims.claim(command, approved.subjectHash(), approved.decisionHash());
             if (!claim.acquired()) return claim.replayedResponse();
-            if (!"WAITING_USER_APPROVAL".equals(state.status) || state.pendingApproval == null
-                    || !request.approvalId().equals(state.pendingApproval.approvalId())
-                    || request.approvalVersion() != null && !request.approvalVersion().equals(state.pendingApproval.subjectVersion())) {
-                var exception = new IllegalArgumentException("approval does not match current call"); claims.fail(request.approvalId(), exception); throw exception;
-            }
             try {
-                var decision = new ApprovalDecision(request.approvalId(), request.status(), request.reviewerId(), request.feedback(), LocalDateTime.now(), request.traceId());
+                var decision = new ApprovalDecision(command.approvalId(), command.status(), command.reviewerId(),
+                        command.feedback(), LocalDateTime.now(), command.traceId());
                 Map<String, Object> update = new LinkedHashMap<>(factory.updates(state, "PauseApproval"));
                 update.put(LATEST_APPROVAL_DECISION, decision);
+                update.put(APPROVAL_VERSION, command.approvalVersion());
+                update.put(APPROVAL_SUBJECT_HASH, approved.subjectHash());
                 var resumed = graph.updateState(existing.config(), update).withResume();
-                var response = invoke(Map.of(), resumed); claims.complete(request.approvalId(), response); return response;
-            } catch (Exception exception) { claims.fail(request.approvalId(), exception); throw new IllegalStateException(exception); }
+                var response = invoke(Map.of(), resumed); claims.complete(command.approvalId(), response); return response;
+            } catch (Exception exception) { claims.fail(command.approvalId(), exception); throw new IllegalStateException(exception); }
         });
     }
 
@@ -329,23 +333,66 @@ public class SupervisorToolLoopRunner {
         });
     }
 
-    private void assertApprovalIdentity(ApprovalCallbackRequest request) {
-        var existing = snapshot(request.taskId());
-        if (existing == null) throw new IllegalArgumentException("run not found");
+    private FixedApproval fixedApproval(ApprovalCallbackRequest request, StateSnapshot existing) {
+        if (existing == null) throw approvalConflict();
         var state = factory.stateOf(existing.state());
-        if (!request.reviewerId().equals(state.userId)
-                || StringUtils.hasText(request.sessionId()) && !state.sessionId.equals(request.sessionId()))
-            throw new IllegalArgumentException("approval session mismatch");
-        ApprovalDecision previous = existing.state().value(LATEST_APPROVAL_DECISION)
-                .map(value -> store.read(store.json(value), ApprovalDecision.class)).orElse(null);
-        boolean pending = state.pendingApproval != null && request.approvalId().equals(state.pendingApproval.approvalId());
-        boolean replay = previous != null && request.approvalId().equals(previous.approvalId());
-        if (!pending && !replay || replay && previous.status() != request.status()
-                || pending && request.approvalVersion() != null
-                && !request.approvalVersion().equals(state.pendingApproval.subjectVersion())
-                || !replay && !"WAITING_USER_APPROVAL".equals(state.status))
-            throw new IllegalArgumentException("approval does not match current call");
+        if (!Objects.equals(request.reviewerId(), state.userId)
+                || !Objects.equals(request.taskId(), state.runId)
+                || StringUtils.hasText(request.sessionId()) && !Objects.equals(state.sessionId, request.sessionId()))
+            throw approvalConflict();
+        var persisted = claims.binding(request.approvalId());
+        Integer version;
+        String subject;
+        if (persisted != null) {
+            // 旧行可能只有客户端传入的版本；缺任何绑定证据不能补写或重跑，只保留正常历史查询。
+            if (!Objects.equals(state.runId, persisted.taskId()) || !Objects.equals(state.sessionId, persisted.sessionId())
+                    || !isDigest(persisted.subjectHash()) || !isDigest(persisted.decisionHash())) throw approvalConflict();
+            version = persisted.version();
+            subject = persisted.subjectHash();
+        } else {
+            var pending = state.pendingApproval;
+            // 尚未决定的旧待办仍可由本人按原冻结版显式办理，不把已做过的旧决定当新请求。
+            var previous = previousApproval(existing);
+            if (previous != null && request.approvalId().equals(previous.approvalId())
+                    || !"WAITING_USER_APPROVAL".equals(state.status) || pending == null
+                    || !request.approvalId().equals(pending.approvalId())
+                    || !Objects.equals(state.runId, pending.taskId()) || !Objects.equals(state.sessionId, pending.sessionId())
+                    || !"TOOL_BATCH".equals(pending.subjectType()) || !isDigest(pending.subjectId())) throw approvalConflict();
+            version = pending.subjectVersion();
+            subject = pending.subjectId();
+        }
+        if (version == null || version < 0
+                || request.approvalVersion() != null && !request.approvalVersion().equals(version)) throw approvalConflict();
+        // 旧调用省略版本仍兼容，但只以服务端原待办版本为准；trace 不参与业务决定。
+        var normalized = new ApprovalCallbackRequest(request.approvalId(), state.runId, state.sessionId,
+                request.status(), state.userId, request.feedback(), state.traceId, version);
+        var fact = new LinkedHashMap<String, Object>();
+        fact.put("kind", "supervisor-tool-approval-v1");
+        fact.put("approvalId", normalized.approvalId());
+        fact.put("taskId", normalized.taskId());
+        fact.put("sessionId", normalized.sessionId());
+        fact.put("actor", normalized.reviewerId());
+        fact.put("status", normalized.status());
+        fact.put("feedback", normalized.feedback());
+        fact.put("subjectVersion", version);
+        fact.put("subjectHash", subject);
+        String digest = store.hash(store.json(fact));
+        if (persisted != null && !digest.equals(persisted.decisionHash())) throw approvalConflict();
+        return new FixedApproval(normalized, subject, digest);
     }
+
+    private ApprovalDecision previousApproval(StateSnapshot snapshot) {
+        return snapshot.state().value(LATEST_APPROVAL_DECISION)
+                .map(value -> store.read(store.json(value), ApprovalDecision.class)).orElse(null);
+    }
+
+    private static boolean isDigest(String value) { return value != null && value.matches("[a-f0-9]{64}"); }
+
+    private static IllegalArgumentException approvalConflict() {
+        return new IllegalArgumentException("approval does not match current call or original receipt");
+    }
+
+    private record FixedApproval(ApprovalCallbackRequest request, String subjectHash, String decisionHash) {}
 
     private void bindExecution(SupervisorTaskRequest request) {
         if (executionBinding != null) executionBinding.bind(request);

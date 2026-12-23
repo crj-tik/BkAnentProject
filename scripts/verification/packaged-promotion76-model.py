@@ -72,8 +72,21 @@ class Model(BaseHTTPRequestHandler):
             messages = query["messages"]
             user = next(m["content"] for m in reversed(messages)
                         if m.get("role") == "user" and isinstance(m.get("content"), str))
-            assert user.startswith(tag)
-            tool, args = json.loads(user[len(tag):])
+            is_studio = (w / "studio41-approval-binding").is_file() and user.startswith("STUDIO41 ")
+            if is_studio:
+                sequence = json.loads(user[len("STUDIO41 "):])
+                assert isinstance(sequence, list) and 1 <= len(sequence) <= 2
+                # 两轮实际工具响应源自真实 Graph；只替代合成模型的下一步选择。
+                seen = {m.get("tool_call_id") for m in messages if m.get("role") == "tool"}
+                index = sum(f"studio41-call-{i}" in seen for i in range(len(sequence)))
+                done_already = index == len(sequence)
+                tool, args = sequence[min(index, len(sequence) - 1)]
+                call_id = f"studio41-call-{index}"
+            else:
+                assert user.startswith(tag)
+                tool, args = json.loads(user[len(tag):])
+                done_already = any(m.get("role") == "tool" for m in messages)
+                call_id = "promotion76-call"
             name = capability(tool)
             stage = "visible_tool_contract"
             found = {f["function"]["name"] for f in query["tools"]}
@@ -84,9 +97,9 @@ class Model(BaseHTTPRequestHandler):
             done = "stop"
             if name not in found:
                 output["content"] = "promotion76-capability-unavailable"
-            elif not any(m.get("role") == "tool" for m in messages):
+            elif not done_already:
                 output = {"role": "assistant", "content": None, "tool_calls": [{
-                    "id": "promotion76-call", "type": "function",
+                    "id": call_id, "type": "function",
                     "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}
                 }]}
                 done = "tool_calls"

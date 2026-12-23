@@ -420,7 +420,10 @@ public class SupervisorToolLoopGraph {
         ToolLoopState state = stateOf(raw);
         if (state.pendingApproval != null) {
             ApprovalDecision decision = raw.value(LATEST_APPROVAL_DECISION).map(value -> mapper.convertValue(value, ApprovalDecision.class)).orElse(null);
-            if (decision == null || !decision.approvalId().equals(state.pendingApproval.approvalId())) {
+            // 执行边界再次核对审批原版和原调用批次，旧缺证决定不重新下发副作用。
+            if (decision == null || !decision.approvalId().equals(state.pendingApproval.approvalId())
+                    || !Objects.equals(raw.value(APPROVAL_VERSION).orElse(null), state.pendingApproval.subjectVersion())
+                    || !Objects.equals(raw.value(APPROVAL_SUBJECT_HASH).orElse(null), state.pendingApproval.subjectId())) {
                 stopUnsentBatch(state, new IllegalStateException("APPROVAL_INVALID"));
                 return updates(state, "ExecuteTool");
             }

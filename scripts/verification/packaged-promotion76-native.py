@@ -3,6 +3,7 @@ from pathlib import Path
 import json
 import runpy
 import sys
+import time
 import uuid
 from urllib import request, error
 
@@ -64,6 +65,134 @@ def checked_original_receipt(receipt):
         call(uri, token=peer, expected=403)
 
 
+
+studio41 = (w / "studio41-approval-binding").is_file()
+studio41_state = w / "studio41-approval-witness.json"
+
+
+def studio41_workflow(run, token=owner):
+    return call("/agent/supervisor/workflows/state?taskId=" + run, token=token)
+
+
+def studio41_pending(run):
+    end = time.monotonic() + 65
+    while time.monotonic() < end:
+        view = studio41_workflow(run)
+        if view is not None:
+            pending = view.get("pendingApproval")
+            if view["workflowStatus"] == "WAITING_USER_APPROVAL" and pending:
+                assert pending["taskId"] == run
+                return pending
+            assert view["workflowStatus"] not in {"FAILED", "CANCELED", "COMPLETED"}, (
+                "unexpected studio workflow terminal", view["workflowStatus"], view.get("orchestration", {}).get("errorCode"))
+        time.sleep(.25)
+    raise AssertionError("Studio original approval did not become pending")
+
+
+def studio41_start(label, operations):
+    title = "STUDIO41_" + label
+    work = call("/agent/studio/v1/works", {"requestId": title, "goal": title}, owner)
+    route = "/agent/studio/v1/works/" + work["workId"] + "/runs"
+    submission = {"requestId": title + "_RUN", "expectedContextRevision": work["contextRevision"],
+                  "mode": "NEW", "message": "STUDIO41 " + json.dumps(operations, ensure_ascii=False)}
+    launched = call(route, submission, owner)
+    assert call(route, submission, owner) == launched
+    assert launched["sessionId"] == work["sessionId"]
+    return studio41_pending(launched["runId"])
+
+
+def studio41_callback(pending, feedback="隔离原决定"):
+    return {"approvalId": pending["approvalId"], "taskId": pending["taskId"], "sessionId": pending["sessionId"],
+            "approvalVersion": pending["subjectVersion"], "traceId": pending["traceId"], "status": "APPROVED",
+            "feedback": feedback}
+
+
+def studio41_decide(payload, *, token=owner, failure=None):
+    headers = {"Content-Type": "application/json", "Authorization": "Bearer " + token}
+    req = request.Request("http://127.0.0.1:" + port + "/agent/supervisor/approvals/callback",
+                          json.dumps(payload, ensure_ascii=False).encode(), headers, method="POST")
+    try:
+        with request.build_opener(request.ProxyHandler({})).open(req, timeout=24) as resp:
+            status, envelope = resp.status, json.load(resp)
+    except error.HTTPError as denied:
+        status, envelope = denied.code, json.load(denied)
+    if failure:
+        expected_status, expected_code = failure
+        assert status == expected_status and envelope.get("success") is not True and (
+            expected_code is None or envelope["code"] == expected_code), (status, envelope.get("code"))
+        return
+    assert status == 200 and envelope["success"] is True, (status, envelope.get("code"))
+    return envelope["data"]
+
+
+def studio41_warm(lid, receipt):
+    steps = [["getMarketingCampaignReceipt", {"receiptId": receipt["receiptId"]}],
+             ["createMarketingContentDraft", {"listingId": lid, "platforms": "douyin", "copywriting": "STUDIO41_APPROVED_TEXT"}]]
+    first = studio41_start("REAL_ORIGINAL", steps)
+    before = studio41_callback(first)
+    # 明确给错版拒绝；省略版仅按服务端同一待办的版本解析。
+    studio41_decide(dict(before, approvalVersion=before["approvalVersion"] + 1), failure=(200, "INVALID_ARGUMENT"))
+    missing = {key: val for key, val in before.items() if key != "approvalVersion"}
+    first_receipt = studio41_decide(missing)
+    assert first_receipt["status"] == "WAITING_USER_APPROVAL"
+    second = studio41_pending(first["taskId"])
+    assert second["approvalId"] != first["approvalId"] and second["subjectId"] != first["subjectId"]
+    assert second["subjectVersion"] != first["subjectVersion"]
+    assert studio41_decide(before) == first_receipt
+    studio41_decide(dict(before, approvalVersion=second["subjectVersion"]), failure=(200, "INVALID_ARGUMENT"))
+    studio41_decide(dict(before, feedback="不同决定参数"), failure=(200, "INVALID_ARGUMENT"))
+    studio41_decide(dict(before, sessionId=before["sessionId"] + "-other"), failure=(200, "INVALID_ARGUMENT"))
+    assert studio41_workflow(first["taskId"])["pendingApproval"]["approvalId"] == second["approvalId"]
+    main = studio41_callback(second)
+    terminal = studio41_decide(main)
+    assert terminal["status"] == "COMPLETED"
+    assert studio41_decide(main) == terminal and studio41_decide(before) == first_receipt
+    rows = call(f"/marketing/contents?listingId={lid}", token=owner)
+    assert sum(row["copywriting"] == "STUDIO41_APPROVED_TEXT" and row["auditStatus"] == "DRAFT"
+               and row["status"] == "DRAFT" and row["assetUrls"] == [] for row in rows) == 1
+    assert all(row["copywriting"] != "STUDIO41_APPROVED_TEXT"
+               for row in call(f"/marketing/contents?listingId={lid}", token=peer))
+    # 同一已注册工具单独形成真实待办；稍后撤去当前工具权限后才回调，不能靠原批准越权。
+    revoked_args = {"listingId": lid, "platforms": "douyin", "copywriting": "STUDIO41_REVOKED_TEXT"}
+    pending_revoked = studio41_start("REVOKED", [["createMarketingContentDraft", revoked_args]])
+    out = {"first": before, "firstResult": first_receipt, "second": main, "secondResult": terminal,
+           "pendingRevoked": studio41_callback(pending_revoked), "listingId": lid,
+           "subjects": [first["subjectId"], second["subjectId"], pending_revoked["subjectId"]]}
+    studio41_state.write_text(json.dumps(out, ensure_ascii=False))
+    print("STUDIO41_NATIVE_STUDIO_REAL_WORK_ORIGINAL_APPROVAL_VERSION_AND_EXACT_RECEIPTS_OK", flush=True)
+
+
+def studio41_after_revocation(*, cold=False):
+    state41 = json.loads(studio41_state.read_text())
+    if cold:
+        assert studio41_decide(state41["pendingRevoked"]) == state41["revokedResult"]
+    else:
+        denied = studio41_decide(state41["pendingRevoked"])
+        assert denied["status"] == "FAILED", denied.get("status")
+        state41["revokedResult"] = denied
+        studio41_state.write_text(json.dumps(state41, ensure_ascii=False))
+    assert studio41_decide(state41["first"]) == state41["firstResult"]
+    assert studio41_decide(state41["second"]) == state41["secondResult"]
+    rows = call(f"/marketing/contents?listingId={state41['listingId']}", token=owner)
+    assert sum(row["copywriting"] == "STUDIO41_APPROVED_TEXT" for row in rows) == 1
+    assert all(row["copywriting"] != "STUDIO41_REVOKED_TEXT" for row in rows)
+    phase = "COLD" if cold else "WARM"
+    print(f"STUDIO41_NATIVE_{phase}_REVOKED_TOOL_UNEXECUTED_DISTINCT_ORIGINAL_RECEIPTS_OK", flush=True)
+
+
+
+if mode == "studio41-old-read":
+    assert studio41
+    witness = json.loads(studio41_state.read_text())
+    # 旧制品只读实际的新旧原流程检查点，不触发审批回调或执行。
+    real = studio41_workflow(witness["second"]["taskId"])
+    assert real["workflowStatus"] == "COMPLETED"
+    assert real["latestApprovalDecision"]["approvalId"] == witness["second"]["approvalId"]
+    revoked = studio41_workflow(witness["pendingRevoked"]["taskId"])
+    assert revoked["workflowStatus"] == "FAILED"
+    call("/agent/studio/v1/works?keyword=STUDIO41_REAL_ORIGINAL", token=owner)
+    sys.exit(0)
+
 if mode == "cold":
     warm = json.loads(state.read_text())
     receipt = warm["receipt"]
@@ -86,6 +215,8 @@ if mode == "cold":
     # 重启后也只用原回执；不重复草稿创建，不触碰投递状态。
     completed("promotion76-mcp-receipt-cold", "getMarketingCampaignReceipt", {"receiptId": receipt["receiptId"]})
     print("PROMOTION76_NATIVE_COLD_ORIGINAL_RECEIPT_AND_ROLE_REVOKED_STILL_EFFECTIVE_OK", flush=True)
+    if studio41:
+        studio41_after_revocation(cold=True)
     sys.exit(0)
 
 assert mode == "warm"
@@ -212,6 +343,9 @@ if text_only:
                for row in call("/marketing/contents?listingId=" + str(lid), token=peer))
     print("PROMOTION76_NATIVE_SUPERVISOR_MCP_TEXT_DRAFT_ORIGINAL_OWNER_ONLY_OK", flush=True)
 
+if studio41:
+    studio41_warm(lid, receipt)
+
 definition = {"code": "PROMO76_OWNER", "name": "推广隔离经办员", "active": True, "assignable": True,
               "permissionCodes": ["marketing.content.read.own", "marketing.campaign.read"]}
 role = "/auth/authorization/roles/230"
@@ -233,6 +367,8 @@ if studio44:
 record = {"receipt": receipt, "listingId": lid, "textOnly": text_only}
 if studio44:
     record.update(studio44Command=command, studio44StalePlan=stale_plan)
+if studio41:
+    studio41_after_revocation()
 state.write_text(json.dumps(record, ensure_ascii=False))
 print("PROMOTION76_NATIVE_REAL_SUPERVISOR_MCP_RECEIPT_NO_USER_DELEGATION_DENIED_AND_LIVE_ROLE_REVOCATION_OK",
       flush=True)

@@ -30,12 +30,17 @@ public class ApprovalResumeClaimStore {
         this.objectMapper = objectMapper;
     }
 
-    public ClaimResult claim(ApprovalCallbackRequest request) {
+    public ClaimResult claim(ApprovalCallbackRequest request, String subjectHash, String decisionHash) {
+        if (request.approvalVersion() == null || subjectHash == null || !subjectHash.matches("[a-f0-9]{64}")
+                || decisionHash == null || !decisionHash.matches("[a-f0-9]{64}"))
+            throw new IllegalArgumentException("verified approval binding required");
         AgentWorkflowApprovalClaimEntity candidate = new AgentWorkflowApprovalClaimEntity();
         candidate.setApprovalId(request.approvalId());
         candidate.setTaskId(request.taskId());
         candidate.setSessionId(request.sessionId());
         candidate.setApprovalVersion(request.approvalVersion());
+        candidate.setApprovalSubjectHash(subjectHash);
+        candidate.setApprovalDecisionHash(decisionHash);
         candidate.setDecisionStatus(PROCESSING);
         try {
             claimMapper.insert(candidate);
@@ -45,14 +50,9 @@ public class ApprovalResumeClaimStore {
             if (existing == null) {
                 throw new IllegalStateException("Approval callback claim conflicted but cannot be read", exception);
             }
-            if (COMPLETED.equals(existing.getDecisionStatus())
-                    && existing.getResultJson() != null) {
-                try {
-                    return ClaimResult.replay(objectMapper.readValue(
-                            existing.getResultJson(), SupervisorTaskResponse.class));
-                } catch (JsonProcessingException readException) {
-                    throw new IllegalStateException("Stored approval callback result is invalid", readException);
-                }
+            requireBinding(existing, request, subjectHash, decisionHash);
+            if (COMPLETED.equals(existing.getDecisionStatus())) {
+                return ClaimResult.replay(readCompleted(existing));
             }
             if (FAILED.equals(existing.getDecisionStatus())) {
                 throw new IllegalStateException("Approval callback already failed: "
@@ -84,7 +84,8 @@ public class ApprovalResumeClaimStore {
                 .eq(AgentWorkflowApprovalClaimEntity::getDecisionStatus, PROCESSING));
     }
     /** Called only by the leased owner after a matching durable graph decision has been recovered. */
-    public void completeRecovered(ApprovalCallbackRequest request, SupervisorTaskResponse response) {
+    public void completeRecovered(ApprovalCallbackRequest request, String subjectHash, String decisionHash,
+                                  SupervisorTaskResponse response) {
         var entity = new AgentWorkflowApprovalClaimEntity();
         entity.setDecisionStatus(COMPLETED);
         try { entity.setResultJson(objectMapper.writeValueAsString(response)); }
@@ -92,8 +93,46 @@ public class ApprovalResumeClaimStore {
         claimMapper.update(entity, new LambdaQueryWrapper<AgentWorkflowApprovalClaimEntity>()
                 .eq(AgentWorkflowApprovalClaimEntity::getApprovalId, request.approvalId())
                 .eq(AgentWorkflowApprovalClaimEntity::getTaskId, request.taskId())
+                .eq(AgentWorkflowApprovalClaimEntity::getSessionId, request.sessionId())
+                .eq(AgentWorkflowApprovalClaimEntity::getApprovalVersion, request.approvalVersion())
+                .eq(AgentWorkflowApprovalClaimEntity::getApprovalSubjectHash, subjectHash)
+                .eq(AgentWorkflowApprovalClaimEntity::getApprovalDecisionHash, decisionHash)
                 .in(AgentWorkflowApprovalClaimEntity::getDecisionStatus, PROCESSING, FAILED));
     }
+
+
+    public Binding binding(String approvalId) {
+        var entity = find(approvalId);
+        return entity == null ? null : new Binding(entity.getTaskId(), entity.getSessionId(),
+                entity.getApprovalVersion(), entity.getApprovalSubjectHash(), entity.getApprovalDecisionHash());
+    }
+
+    public SupervisorTaskResponse completed(ApprovalCallbackRequest request, String subjectHash, String decisionHash) {
+        var entity = find(request.approvalId());
+        if (entity == null) return null;
+        requireBinding(entity, request, subjectHash, decisionHash);
+        return COMPLETED.equals(entity.getDecisionStatus()) ? readCompleted(entity) : null;
+    }
+
+    private static void requireBinding(AgentWorkflowApprovalClaimEntity row, ApprovalCallbackRequest request,
+                                       String subjectHash, String decisionHash) {
+        if (!java.util.Objects.equals(row.getTaskId(), request.taskId())
+                || !java.util.Objects.equals(row.getSessionId(), request.sessionId())
+                || !java.util.Objects.equals(row.getApprovalVersion(), request.approvalVersion())
+                || !subjectHash.equals(row.getApprovalSubjectHash()) || !decisionHash.equals(row.getApprovalDecisionHash()))
+            throw new IllegalArgumentException("approval does not match current call or original receipt");
+    }
+
+    private SupervisorTaskResponse readCompleted(AgentWorkflowApprovalClaimEntity existing) {
+        try {
+            if (existing.getResultJson() == null) throw new IllegalStateException("Stored approval callback result is unavailable");
+            return objectMapper.readValue(existing.getResultJson(), SupervisorTaskResponse.class);
+        } catch (JsonProcessingException exception) {
+            throw new IllegalStateException("Stored approval callback result is invalid", exception);
+        }
+    }
+
+    public record Binding(String taskId, String sessionId, Integer version, String subjectHash, String decisionHash) {}
 
     private AgentWorkflowApprovalClaimEntity find(String approvalId) {
         return claimMapper.selectOne(new LambdaQueryWrapper<AgentWorkflowApprovalClaimEntity>()

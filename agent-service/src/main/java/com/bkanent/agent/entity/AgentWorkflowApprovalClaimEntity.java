@@ -14,6 +14,15 @@ public class AgentWorkflowApprovalClaimEntity extends BaseEntity {
     private String decisionStatus;
     private String resultJson;
     private String errorMessage;
+    // 绑定只记录已验审批原件及实际决定的摘要，不把授权凭据/工具明文复制进回执表。
+    private String approvalSubjectHash;
+    private String approvalDecisionHash;
+
+    public String getApprovalSubjectHash() { return approvalSubjectHash; }
+    public void setApprovalSubjectHash(String value) { this.approvalSubjectHash = value; }
+    public String getApprovalDecisionHash() { return approvalDecisionHash; }
+    public void setApprovalDecisionHash(String value) { this.approvalDecisionHash = value; }
+
 
     public String getApprovalId() {
         return approvalId;

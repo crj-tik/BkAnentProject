@@ -19,9 +19,34 @@ public class StudioWorkspaceService {
     private final SupervisorWorkflowQueryService queries;
     private final OrchestrationStore orchestration;
     private final StudioListingReader listings;
+    private RunAdmission runAdmission;
     public StudioWorkspaceService(StudioRepository repository, StudioJson json, SupervisorAsyncWorkflowService workflows,
                                   SupervisorWorkflowQueryService queries, OrchestrationStore orchestration, StudioListingReader listings) {
         this.repository = repository; this.json = json; this.workflows = workflows; this.queries = queries; this.orchestration = orchestration; this.listings = listings;
+    }
+
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void setRunAdmission(com.bkanent.agent.orchestration.SupervisorToolLoopRunner runner,
+                         com.bkanent.agent.service.SupervisorSessionOwnershipService ownership,
+                         com.bkanent.agent.service.SupervisorGovernanceService governance,
+                         com.bkanent.agent.authorization.AgentExecutionBindingCoordinator authorization) {
+        this.runAdmission = new RunAdmission(runner, ownership, governance, authorization);
+    }
+
+    private record RunAdmission(com.bkanent.agent.orchestration.SupervisorToolLoopRunner runner,
+                                com.bkanent.agent.service.SupervisorSessionOwnershipService ownership,
+                                com.bkanent.agent.service.SupervisorGovernanceService governance,
+                                com.bkanent.agent.authorization.AgentExecutionBindingCoordinator authorization) {
+        SupervisorTaskRequest bind(SupervisorTaskRequest request) {
+            SupervisorTaskRequest governed = governance.applyGrayContext(request);
+            // 与既有异步 Supervisor 入口相同：先确认本人和原会话，再限流并签发确切执行。
+            runner.assertRequestIdentity(governed);
+            ownership.claim(governed.sessionId(), governed.userId());
+            governance.assertRateLimit("supervisor.workflows.async", governed);
+            authorization.bind(governed);
+            return governed;
+        }
     }
 
     public Map<String, Object> create(String owner, Map<String, Object> body) {
@@ -212,9 +237,12 @@ public class StudioWorkspaceService {
             String executionRequestId = UUID.nameUUIDFromBytes((owner + ":" + id + ":" + requestId).getBytes(StandardCharsets.UTF_8)).toString();
             var request = new SupervisorTaskRequest(json.text(work.get("session_id")), owner, executionRequestId, executionRequestId, message, context, "studio", true, skill, continuation, allowMcp);
             // MyBatis and JdbcTemplate share this transaction: dispatch cannot observe a half-linked submission.
+            if (runAdmission != null) request = runAdmission.bind(request);
+            else if (com.bkanent.agent.authorization.AgentAuthorizationScope.current() != null)
+                throw StudioException.unavailable("工作执行授权暂不可用");
             var accepted = workflows.submitWorkflow(request);
             long now = System.currentTimeMillis();
-            var frozenInput = new LinkedHashMap<String, Object>(body); frozenInput.put("contextSnapshot", context); frozenInput.put("effectiveContextRevision", effectiveContextRevision); frozenInput.put("baseArtifactRefs", context.getOrDefault("artifactRefs", List.of()));
+            var frozenInput = new LinkedHashMap<String, Object>(body); frozenInput.put("contextSnapshot", request.context()); frozenInput.put("effectiveContextRevision", effectiveContextRevision); frozenInput.put("baseArtifactRefs", context.getOrDefault("artifactRefs", List.of()));
             repository.update("INSERT INTO studio_run(work_id,request_id,owner_id,run_id,async_workflow_id,context_revision,input_json,created_at_ms) VALUES (?,?,?,?,?,?,?,?)", id, requestId, owner, accepted.taskId(), accepted.asyncWorkflowId(), effectiveContextRevision, json.write(frozenInput), now);
             repository.update("INSERT INTO studio_message(message_id,work_id,request_id,task_id,role,content,created_at_ms) VALUES (?,?,?,?,?,?,?)", json.id(), id, requestId, accepted.taskId(), "user", publicText(message), now);
             repository.touch(id);

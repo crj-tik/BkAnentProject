@@ -37,6 +37,7 @@ public final class OfficialSupervisorGraphKeys {
     public static final String MAX_RETRY_COUNT = "maxRetryCount";
     public static final String PLAN_VERSION = "planVersion";
     public static final String APPROVAL_VERSION = "approvalVersion";
+    public static final String APPROVAL_SUBJECT_HASH = "approvalSubjectHash";
     public static final String EVENT_REFERENCES = "eventReferences";
     public static final String RESUME_IDEMPOTENCY_KEY = "resumeIdempotencyKey";
     public static final String PARALLEL_RUN_ID = "parallelRunId";

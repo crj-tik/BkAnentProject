@@ -62,7 +62,17 @@ class SupervisorToolLoopGraphTest {
         factory = newFactory(events);
         graph = factory.create(new MemorySaver());
         runner = new SupervisorToolLoopRunner(factory, graph, store, properties, claims);
-        when(claims.claim(any())).thenReturn(ApprovalResumeClaimStore.ClaimResult.claimed());
+        when(claims.claim(any(), anyString(), anyString())).thenAnswer(invocation -> {
+            com.bkanent.common.agent.ApprovalCallbackRequest callback = invocation.getArgument(0);
+            var pending = state(callback.taskId()).pendingApproval;
+            assertThat(pending).isNotNull();
+            assertThat(callback.approvalId()).isEqualTo(pending.approvalId());
+            assertThat(callback.sessionId()).isEqualTo(pending.sessionId());
+            assertThat(callback.approvalVersion()).isEqualTo(pending.subjectVersion());
+            assertThat((String) invocation.getArgument(1)).isEqualTo(pending.subjectId());
+            assertThat((String) invocation.getArgument(2)).isEqualTo(expectedDecisionHash(callback, pending.subjectId()));
+            return ApprovalResumeClaimStore.ClaimResult.claimed();
+        });
         when(skills.findOperationalSkills("supervisor")).thenReturn(List.of());
         when(skills.findSupervisorSkills()).thenReturn(List.of());
         when(catalog.snapshot("1", true)).thenReturn(Map.of("local:search", capability("search")));
@@ -514,16 +524,39 @@ class SupervisorToolLoopGraphTest {
         runner.execute(new SupervisorTaskRequest("session", "1", "twice", "trace", "find", Map.of("requireApproval", true), "api", false));
         var first = state("twice").pendingApproval;
         var callback = new com.bkanent.common.agent.ApprovalCallbackRequest(first.approvalId(), "twice", "session", com.bkanent.common.agent.ApprovalStatus.APPROVED, "1", null, "trace", first.subjectVersion());
-        assertThat(runner.resume(callback).status()).isEqualTo("WAITING_USER_APPROVAL");
+        var originalReceipt = runner.resume(callback);
+        assertThat(originalReceipt.status()).isEqualTo("WAITING_USER_APPROVAL");
         assertThat(effects).hasValue(1);
         var second = state("twice").pendingApproval;
         assertThat(second.subjectId()).isNotEqualTo(first.subjectId());
-        // Simulate completed claim replay while another actual-call approval is pending.
-        when(claims.claim(callback)).thenReturn(ApprovalResumeClaimStore.ClaimResult.replay(factory.responseOf(state("twice"))));
-        runner.resume(callback);
+        // 新待办存在时，旧审批只能凭原冻结证据读取其原回执。
+        String digest = expectedDecisionHash(callback, first.subjectId());
+        when(claims.binding(first.approvalId())).thenReturn(new ApprovalResumeClaimStore.Binding(
+                "twice", "session", first.subjectVersion(), first.subjectId(), digest));
+        when(claims.completed(callback, first.subjectId(), digest)).thenReturn(originalReceipt);
+        var mismatched = new com.bkanent.common.agent.ApprovalCallbackRequest(first.approvalId(), "twice", "session",
+                com.bkanent.common.agent.ApprovalStatus.APPROVED, "1", null, "trace", second.subjectVersion());
+        assertThatThrownBy(() -> runner.resume(mismatched)).isInstanceOf(IllegalArgumentException.class);
+        var omittedVersion = new com.bkanent.common.agent.ApprovalCallbackRequest(first.approvalId(), "twice", "session",
+                com.bkanent.common.agent.ApprovalStatus.APPROVED, "1", null, "trace");
+        assertThat(runner.resume(omittedVersion)).isEqualTo(originalReceipt);
         assertThat(effects).hasValue(1);
         runner.resume(new com.bkanent.common.agent.ApprovalCallbackRequest(second.approvalId(), "twice", "session", com.bkanent.common.agent.ApprovalStatus.APPROVED, "1", null, "trace", second.subjectVersion()));
         assertThat(effects).hasValue(2);
+    }
+
+    private String expectedDecisionHash(com.bkanent.common.agent.ApprovalCallbackRequest command, String subject) {
+        var fields = new java.util.LinkedHashMap<String, Object>();
+        fields.put("kind", "supervisor-tool-approval-v1");
+        fields.put("approvalId", command.approvalId());
+        fields.put("taskId", command.taskId());
+        fields.put("sessionId", command.sessionId());
+        fields.put("actor", command.reviewerId());
+        fields.put("status", command.status());
+        fields.put("feedback", command.feedback());
+        fields.put("subjectVersion", command.approvalVersion());
+        fields.put("subjectHash", subject);
+        return store.hash(store.json(fields));
     }
 
     @Test

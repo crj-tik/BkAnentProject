@@ -50,6 +50,7 @@ public class OfficialSupervisorGraphSchema {
             strategies.put(OfficialSupervisorGraphKeys.MAX_RETRY_COUNT, new ReplaceStrategy());
             strategies.put(OfficialSupervisorGraphKeys.PLAN_VERSION, new ReplaceStrategy());
             strategies.put(OfficialSupervisorGraphKeys.APPROVAL_VERSION, new ReplaceStrategy());
+            strategies.put(OfficialSupervisorGraphKeys.APPROVAL_SUBJECT_HASH, new ReplaceStrategy());
             strategies.put(OfficialSupervisorGraphKeys.EVENT_REFERENCES, new AppendStrategy());
             strategies.put(OfficialSupervisorGraphKeys.RESUME_IDEMPOTENCY_KEY, new ReplaceStrategy());
             strategies.put(OfficialSupervisorGraphKeys.PARALLEL_RUN_ID, new ReplaceStrategy());

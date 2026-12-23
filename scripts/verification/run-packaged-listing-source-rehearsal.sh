@@ -57,6 +57,15 @@ promotion76_text_only="${BK_MARKETING_PROMOTION_TEXT_NATIVE:-0}"
 [[ "$promotion76_text_only" == 0 || ( "$promotion76_text_only" == 1 && "$promotion76_native" == 1 ) ]] || exit 64
 studio44_direct_write="${BK_STUDIO44_DIRECT_WRITE_NATIVE:-0}"
 [[ "$studio44_direct_write" == 0 || ( "$studio44_direct_write" == 1 && "$promotion76_native" == 1 && "$mode" == --source-only ) ]] || exit 64
+studio41_approval_binding="${BK_STUDIO41_APPROVAL_BINDING_NATIVE:-0}"
+[[ "$studio41_approval_binding" == 0 || ( "$studio41_approval_binding" == 1 && "$promotion76_native" == 1 &&
+    "$promotion76_text_only" == 1 && "$studio44_direct_write" == 0 && "$mode" == --source-only ) ]] || exit 64
+if [[ "$studio41_approval_binding" == 1 ]]; then
+    studio41_old_jar="$(realpath "${BK_STUDIO41_OLD_AGENT_JAR:?提供 5d8f265 原封签 Agent 制品}")"
+    [[ -f "$studio41_old_jar" && "${BK_STUDIO41_OLD_AGENT_SHA:-}" =~ ^[0-9a-f]{64}$ ]] || exit 66
+    [[ "$(sha256sum "$studio41_old_jar" | cut -d' ' -f1)" == "$BK_STUDIO41_OLD_AGENT_SHA" &&
+       "$studio41_old_jar" != "$(realpath agent-service/target/agent-service-1.0.0-SNAPSHOT.jar)" ]] || exit 66
+fi
 if [[ "$promotion76_native" == 1 ]]; then source "$p/packaged-promotion76-native.sh"; fi
 native_marketing=false
 native_listing=false
@@ -663,6 +672,7 @@ PY
 for fragment in auth-redis auth-agent-trust auth-a2a listing-a2a marketing-a2a; do : > "$w/$fragment.yaml"; done
 if "$live_sale"; then start_live_sale_dependencies; prepare_live_sale_yaml; fi
 if [[ "$promotion76_native" == 1 ]]; then
+    if [[ "$studio41_approval_binding" == 1 ]]; then studio41_migration_rehearsal | tee -a "$logs/result.log"; fi
     promotion76_start_model
     promotion76_prepare_pure_role
 fi
@@ -1090,9 +1100,14 @@ fi
 case_mq=false
 namesrv=
 topic=
+studio41_auth_protocol=()
+if [[ "$studio41_approval_binding" == 1 ]]; then
+    # Studio 本人认证复用已有 principal RPC；隔离 Auth 与已验证的 Studio 1.3 编解码一致。
+    studio41_auth_protocol=(--dubbo.protocol.serialization=fastjson2ctor --dubbo.protocol.prefer-serialization=fastjson2ctor)
+fi
 register_packaged_app auth "${java_local[@]}" -jar "$authjar" --spring.profiles.active="$auth_profiles" --server.address=127.0.0.1 --server.port="$authport" \
   --dubbo.protocol.port="$authrpc" --spring.datasource.url="$db" --spring.sql.init.mode=never \
-  --spring.config.additional-location="$auth_configs" "${hr_auth_props[@]}"
+  --spring.config.additional-location="$auth_configs" "${hr_auth_props[@]}" "${studio41_auth_protocol[@]}"
 base=(--server.address=127.0.0.1 --spring.sql.init.mode=never
     --spring.cloud.nacos.config.enabled=false --spring.cloud.nacos.discovery.enabled=false
     --spring.cloud.nacos.config.import-check.enabled=false --spring.cloud.service-registry.auto-registration.enabled=false
@@ -1811,6 +1826,10 @@ SQL
         "${java_local[@]}" -cp "$cp" "$p/fixtures/PackagedPromotion76Rpc.java" "$marketingrpc" |
             tee -a "$logs/result.log"
         promotion76_physical warm | tee -a "$logs/result.log"
+        if [[ "$studio41_approval_binding" == 1 ]]; then
+            studio41_physical warm | tee -a "$logs/result.log"
+            studio41_snapshot > "$w/studio41-claims.before"
+        fi
         promotion76_snapshot > "$w/promotion76.before"
     fi
     application_snapshot() {
@@ -1973,6 +1992,11 @@ SQL
         python3 "$p/packaged-promotion76-native.py" "$gwport" "$w" cold "$marketingport" | tee -a "$logs/result.log"
         promotion76_physical cold | tee -a "$logs/result.log"
         diff -q "$w/promotion76.before" <(promotion76_snapshot)
+        if [[ "$studio41_approval_binding" == 1 ]]; then
+            studio41_physical cold | tee -a "$logs/result.log"
+            diff -q "$w/studio41-claims.before" <(studio41_snapshot)
+            studio41_old_read >> "$logs/result.log"
+        fi
     fi
     diff -q "$w/application-v2.before" <(application_snapshot)
     if [[ "$application_v2_queue_probe" == 1 ]]; then

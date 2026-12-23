@@ -4,6 +4,7 @@ promotion76_start_model(){
        -z "$(awk 'NR>1 && $1!="lo"{print $1}' /proc/net/route)" &&
        -z "$(awk 'NF && $NF!="lo"{print $NF}' /proc/net/ipv6_route)" ]] || return 64
     : > "$w/promotion76-isolated"
+    [[ "${studio41_approval_binding:-0}" == 0 ]] || : > "$w/studio41-approval-binding"
     [[ "$studio44_direct_write" == 0 ]] || : > "$w/studio44-direct-write"
     [[ "$promotion76_text_only" == 0 ]] || : > "$w/promotion76-text-only"
     python3 "$p/packaged-promotion76-model.py" "$w" > "$logs/promotion76-model.log" 2>&1 &
@@ -165,4 +166,93 @@ promotion76_wait_marketing_http(){
         kill -0 "${app_pids[marketing]}" && (( SECONDS < deadline )) || return 1
         sleep .25
     done
+}
+
+
+studio41_migration_rehearsal() {
+    [[ "$(sale_mysql_root -e 'SELECT @@bind_address')" == 127.0.0.1 ]]
+    local name=bk_studio41_migration_probe
+    sale_mysql_root -e "CREATE DATABASE $name"
+    # 同一隔离 MySQL 另建旧表形状，演练实物升级及重复执行；不改实际 bk_agent 历史。
+    sed "s/^USE bk_agent;$/USE $name;/" "$root/sql/migrations/20260918_agent_workflow_approval_claim.sql" | sale_mysql_root
+    sale_mysql_root "$name" -e "INSERT INTO agent_workflow_approval_claim
+       (approval_id,task_id,session_id,approval_version,decision_status,result_json)
+       VALUES ('synthetic-old-approval','synthetic-old-task','synthetic-old-session',1,'COMPLETED','{}')"
+    local before after pass
+    before="$(sale_mysql_root "$name" -e 'SELECT id,approval_id,task_id,session_id,approval_version,decision_status,result_json,updated_at FROM agent_workflow_approval_claim' | sha256sum)"
+    for pass in first repeat; do
+        sed "s/^USE bk_agent;$/USE $name;/" "$root/sql/migrations/20261223_studio_approval_binding.sql" | sale_mysql_root >/dev/null
+        [[ "$(sale_mysql_root "$name" < "$root/docker/mysql/checks/studio-approval-binding.sql")" == 1 ]]
+        [[ "$(sale_mysql_root "$name" -e 'SELECT COUNT(*) FROM agent_workflow_approval_claim WHERE approval_subject_hash IS NULL AND approval_decision_hash IS NULL')" == 1 ]]
+    done
+    after="$(sale_mysql_root "$name" -e 'SELECT id,approval_id,task_id,session_id,approval_version,decision_status,result_json,updated_at FROM agent_workflow_approval_claim' | sha256sum)"
+    [[ "$before" == "$after" ]]
+    grep -Fx 'Verified studio-approval-binding-20261223-v1' "$logs/mysql-migrations.log" >/dev/null
+    echo STUDIO41_NATIVE_FRESH_MANAGED_AND_LEGACY_TABLE_UPGRADE_REPEAT_WITHOUT_BACKFILL_OK
+}
+
+studio41_physical() {
+    local phase="$1" target="w.creation_request_id IN ('STUDIO41_REAL_ORIGINAL','STUDIO41_REVOKED')"
+    [[ "$phase" == warm || "$phase" == cold ]]
+    [[ "$(sale_mysql_root bk_agent -e "
+       SELECT CONCAT_WS(':', COUNT(*), SUM(c.approval_version IS NOT NULL AND
+             c.approval_subject_hash REGEXP '^[a-f0-9]{64}$' AND c.approval_decision_hash REGEXP '^[a-f0-9]{64}$'),
+             SUM(c.decision_status='COMPLETED' AND c.result_json IS NOT NULL), COUNT(DISTINCT c.approval_subject_hash))
+       FROM agent_workflow_approval_claim c
+       JOIN studio_run r ON r.run_id=c.task_id
+       JOIN studio_work w ON w.work_id=r.work_id AND w.session_id=c.session_id WHERE $target")" == '3:3:3:3' ]]
+    [[ "$(sale_mysql_root bk_agent -e "
+       SELECT CONCAT_WS(':', COUNT(*), SUM(i.status='COMPLETED'), SUM(i.status='REJECTED'),
+              SUM(i.arguments_hash=SHA2(i.arguments_json,256)))
+       FROM agent_tool_invocation i
+       JOIN studio_run r ON r.run_id=i.run_id
+       JOIN studio_work w ON w.work_id=r.work_id WHERE $target AND i.call_id LIKE 'studio41-call-%'")" == '3:2:1:3' ]]
+    [[ "$(sale_mysql_root bk_marketing -e "
+       SELECT CONCAT_WS(':',SUM(copywriting='STUDIO41_APPROVED_TEXT' AND status='DRAFT' AND audit_status='DRAFT'),
+              SUM(copywriting='STUDIO41_REVOKED_TEXT')) FROM marketing_content WHERE owner_user_id=230")" == '1:0' ]]
+    echo "STUDIO41_NATIVE_PHYSICAL_APPROVAL_SUBJECTS_ACTUAL_ARGUMENT_HASHES_AND_ONE_PURE_DRAFT_OK $phase"
+}
+
+studio41_snapshot() {
+    sale_mysql_root bk_agent -e "
+       SELECT c.approval_id,c.task_id,c.session_id,c.approval_version,c.approval_subject_hash,
+              c.approval_decision_hash,c.decision_status,SHA2(c.result_json,256)
+       FROM agent_workflow_approval_claim c JOIN studio_run r ON r.run_id=c.task_id
+       JOIN studio_work w ON w.work_id=r.work_id
+       WHERE w.creation_request_id IN ('STUDIO41_REAL_ORIGINAL','STUDIO41_REVOKED') ORDER BY c.approval_id;
+       SELECT i.run_id,i.call_id,i.arguments_hash,i.status,SHA2(i.result_json,256)
+       FROM agent_tool_invocation i JOIN studio_run r ON r.run_id=i.run_id
+       JOIN studio_work w ON w.work_id=r.work_id
+       WHERE w.creation_request_id IN ('STUDIO41_REAL_ORIGINAL','STUDIO41_REVOKED') ORDER BY i.run_id,i.call_id;"
+}
+
+studio41_old_read() {
+    local name=agent pid="${app_pids[agent]}" i ordinal=-1 end=$((SECONDS+45))
+    kill "$pid"
+    while kill -0 "$pid" 2>/dev/null; do (( SECONDS < end )) || return 1; sleep .2; done
+    wait "$pid" || true
+    unset 'app_pids[agent]'
+    local -n configured=packaged_agent_argv
+    local -a saved=("${configured[@]}")
+    local async_index=-1 saved_stage="$app_stage"
+    for i in "${!configured[@]}"; do
+        if [[ "${configured[$i]}" == -cp && "${configured[i+2]:-}" == org.springframework.boot.loader.launch.PropertiesLauncher ]]; then ordinal=$((i+1)); fi
+        if [[ "${configured[$i]}" == --agent.distributed.async-runtime.enabled=true ]]; then async_index=$i; fi
+    done
+    (( ordinal >= 0 && async_index >= 0 )) && [[ "${configured[$ordinal]}" == "$root/agent-service/target/agent-service-1.0.0-SNAPSHOT.jar" ]] || return 1
+    configured[$ordinal]="$studio41_old_jar"
+    configured[$async_index]=--agent.distributed.async-runtime.enabled=false
+    app_stage=-studio41-old-read
+    launch_packaged_app "$name" --marketing.publication.application-v2.enabled=true
+    configured=("${saved[@]}")
+    app_stage="$saved_stage"
+    wait_frontend_mq_app_rpc "$name"
+    local ready=$((SECONDS+75))
+    until curl --noproxy '*' --max-time 2 -fsS "http://127.0.0.1:$agentport/agent/health" >/dev/null 2>&1; do
+        kill -0 "${app_pids[agent]}" && (( SECONDS < ready )) || return 1
+        sleep .25
+    done
+    python3 "$p/packaged-promotion76-native.py" "$gwport" "$w" studio41-old-read "$marketingport"
+    diff -q "$w/studio41-claims.before" <(studio41_snapshot)
+    echo STUDIO41_NATIVE_OLD_AGENT_BINARY_REAL_AUTHORIZED_GET_AND_ALL_APPROVAL_FACTS_UNCHANGED_OK
 }
