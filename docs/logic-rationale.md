@@ -1801,7 +1801,7 @@
 
 **根因**：房源资料真实性、营销表述和渠道发布分别是三种业务决定。将它们绑定到具体版本，能保留调价后的知情选择，避免重启、串域或登录恢复导致未经确认的发布。
 
-**设计位置**：[房源与营销工作流设计](../openspec/changes/align-listing-marketing-workflows/design.md)。已确认规则，代码变更待实施。
+**设计位置**：[房源与营销工作流设计](../openspec/changes/archive/2026-12-23-align-listing-marketing-workflows/design.md)。已确认规则，代码变更待实施。
 
 **上架申请受理（2026-11-30）**：[ListingApplicationService](../listing-master-service/src/main/java/com/bkanent/listing/service/ListingApplicationService.java)在负责人鉴权后读取准备事实，锁外以专用 v2 请求向 Customer 验证实际草稿业主，普通 HTTP 不伪造 run/session，也不放开 v1。精确重放只在当前仍有房源提交权限时返回原受理回执；新操作取得房源锁后重读版本、周期、归属和事实，确认核验凭证未到期，才写不可变待审申请。数据库唯一约束同步保护提交人/请求与每房待审占用。受理不等于批准，不写上架状态流水或索引；Customer 核验是该时点的事实，不是跨库锁或永久授权。
 
@@ -1838,7 +1838,7 @@
 
 **重新申请审核**：资料一致、仅基础资料变化、完成业主换绑的房源均按本次申请重新送管理员审核。比对与换绑完成后具备提交申请的条件，管理员通过该申请并执行上架后才恢复在售。
 
-**设计位置**：[下架与重新申请流程](../openspec/changes/align-listing-marketing-workflows/dataflow.md)。该规则待实施。
+**设计位置**：[下架与重新申请流程](../openspec/changes/archive/2026-12-23-align-listing-marketing-workflows/dataflow.md)。该规则待实施。
 
 **关联**：LR-196、LR-197、KI-294、KI-295。
 
@@ -2104,7 +2104,7 @@
 
 **根因**：材料上传与完成审核是两件事；证明过户的资料也不因此获准对外宣传。一套房由两店合作，两店均有参与，公司仍只完成一笔合同，因此不能用下级总数累加为上级业绩。状态筛选是缩小候选范围，不是取得房源、照片或客户资料的授权。
 
-**设计位置**：[过户材料及经营业绩](../openspec/changes/align-sales-followup-and-business-review/design.md)、[已成交案例营销](../openspec/changes/align-listing-marketing-workflows/design.md)。上次 LR-221 中的完成依据和跨店参与归属以本条为准。后续管理员职责拆分按具体操作及资源范围登记，不以角色名称推断。
+**设计位置**：[过户材料及经营业绩](../openspec/changes/align-sales-followup-and-business-review/design.md)、[已成交案例营销](../openspec/changes/archive/2026-12-23-align-listing-marketing-workflows/design.md)。上次 LR-221 中的完成依据和跨店参与归属以本条为准。后续管理员职责拆分按具体操作及资源范围登记，不以角色名称推断。
 
 **关联**：LR-160、LR-197、LR-206、LR-210、LR-211、LR-221、KI-292、KI-307、KI-308、KI-313。
 
@@ -2116,7 +2116,7 @@
 
 **根因**：材料修订不是交易中止；交易状态可见不代表证件原件可读。若拿调店后的组织关系计算历史业绩，门店数字会随查询人事关系漂移。使用权已撤回与已从渠道下架又是两个事实，通知及本地处置都不能证明外部帖子消失。
 
-**设计位置**：[交易材料与经营归属](../openspec/changes/align-sales-followup-and-business-review/design.md)、[发布撤权与推荐回流](../openspec/changes/align-listing-marketing-workflows/design.md)、[通知说明](notification-api-auth-contract.md)。材料审批、交易完成、案例用权和渠道处置分别保存版本回执。
+**设计位置**：[交易材料与经营归属](../openspec/changes/align-sales-followup-and-business-review/design.md)、[发布撤权与推荐回流](../openspec/changes/archive/2026-12-23-align-listing-marketing-workflows/design.md)、[通知说明](notification-api-auth-contract.md)。材料审批、交易完成、案例用权和渠道处置分别保存版本回执。
 
 **失权处置实现（2026-12-04）**：撤权游标只是扫描位置。Marketing 按实际成功尝试、确切图版、用途及账号绑定重建覆盖区间：最后一个有效许可消失才写失权事件及 72 小时期限；重复扫描、换接收人和通知超时不重计。通知按失权事件与平台 UCID 去重，复核现时组织、账号授权与活跃状态，不向门店或稿件作者广播。站内自动处置只接受已登记的确切 `ON_SITE` 展示和当前版本围栏；无证据不改，外部没有自动下架入口。登记的显示不是投递凭据，必须来自独立成功回执。
 
@@ -2134,7 +2134,7 @@
 
 **根因**：任务编号和房源编号都不能识别哪张图被哪份已审方案采用；批量重跑会重复生成已成功的图。房源关联与具体授权依赖亦不同：撤权要找出所有实际依赖该授权的方案修订和图 UUID/版本，逐项通知、阻发和处置，不能删除同房所有图或整库。独立素材不因房源相同被连带撤销；若实际使用了被撤回的授权则仍须处理。
 
-**设计位置**：[营销素材与撤权流程](../openspec/changes/align-listing-marketing-workflows/design.md)、[逐图契约说明](../openspec/changes/align-listing-marketing-workflows/contracts/README.md)。原确认版本留档，不能原地替换冻结素材冒充已审。按 LR-223 区分平台可控与外部渠道处置，三天期限不因通知或换人重算。
+**设计位置**：[营销素材与撤权流程](../openspec/changes/archive/2026-12-23-align-listing-marketing-workflows/design.md)、[逐图契约说明](../openspec/changes/archive/2026-12-23-align-listing-marketing-workflows/contracts/README.md)。原确认版本留档，不能原地替换冻结素材冒充已审。按 LR-223 区分平台可控与外部渠道处置，三天期限不因通知或换人重算。
 
 **实现切片（2026-12-04）**：生成和选图不是同一笔写入。Marketing 先保留服务器产生的原批次和确切草稿修订；Media 独立验房源范围，回执采用独立服务签名，绑定原批次、实际操作者、房源、媒体受理时点、逐项 UUID 和图版摘要；浏览器仅中转不能代签。Marketing 只把回执写入原批次，当前可编辑修订才显示候选。站内私有发布和明确选用分别留账，均不修改已审稿或授权外发。Media 绑定批次的受理、领取、逐图尝试及重做关联走专用 JDBC 账本（迁移 1020）。只在原有效授权内重试明确可重试的项；原任务已领取或结果不明不因 Worker 重启而重跑。旧内存模式不受理绑定批次。耗尽项由本人按原项发起单独新批次，用当前房源范围及新授权，仅生成该视角，保留全部旧尝试。图文送审独立于纯文案 1.0，营销按可信的站内发布版冻结新修订，Supervisor 核对确切选图；最终审核仍重查房源和图版。图文遇调价须重新选图送审，不能沿用旧图权，也不自动外发。
 
@@ -2162,7 +2162,7 @@
 
 **实现边界（2026-12-04）**：迁移 1040 把同 UUID 的编辑版本、当前发布指针、已被替换的发布历史和独立共享范围分开。保存只能追加，显式发布才推进指针；共享范围绑定作品，升版不用重新分享。使用方必须拥有本次操作和 Auth 签名的 `ORG_STORE` 或 `COMPANY`，二者取有效组织节点，不回退到门店业务 ID 或旧 `STORE`。缺组织声明时只保留本人可用；新声明默认不签发。已发布权限快照的环境切换时，先升级读者，暂停旧签发/发布者，并通过 Auth writer 提升受影响的权限修订及 outbox；不要清除 Redis 围栏或复用同修订下的不同快照。
 
-**设计位置**：[素材来源、共享和选用](../openspec/changes/align-listing-marketing-workflows/design.md)、[营销契约](../openspec/changes/align-listing-marketing-workflows/contracts/README.md)。已实际发布的方案保留所发版本；尚未发布的方案按 UUID 跟随已确认发布的新图版，具体边界见 LR-227。授权撤回按真实依赖追踪，不由 UUID 是否变化决定。
+**设计位置**：[素材来源、共享和选用](../openspec/changes/archive/2026-12-23-align-listing-marketing-workflows/design.md)、[营销契约](../openspec/changes/archive/2026-12-23-align-listing-marketing-workflows/contracts/README.md)。已实际发布的方案保留所发版本；尚未发布的方案按 UUID 跟随已确认发布的新图版，具体边界见 LR-227。授权撤回按真实依赖追踪，不由 UUID 是否变化决定。
 
 **关联**：LR-197、LR-222、LR-223、LR-224、LR-227、KI-276、KI-279、KI-315。
 
@@ -2172,7 +2172,7 @@
 
 **根因**：图 UUID 标识作品，图版本标识某次内容；营销方案审核、发布回执不能证明另一图版已审或已发。未发布工作稿跟版与已审快照不可变通过追加方案修订、重审后再确认衔接。平台内申请创作出的衍生作品不是把别人的原图升版：另有作品标识，归实际衍生创作者，保留源作品 ID、当时源版本和授权依赖。源作者可只读查看系统内已发布的关联衍生成品，不能看草稿或修改衍生作品；按用户授权的范围见 LR-228。站外下载、加工后自行上传不做强制识别或溯源；不因此兜底授予公开使用权。
 
-**设计位置**：[营销及素材版本](../openspec/changes/align-listing-marketing-workflows/design.md)、[契约说明](../openspec/changes/align-listing-marketing-workflows/contracts/README.md)、[通知分流](notification-api-auth-contract.md)。离职时整库随未结业务移交唯一接任人，范围含从未使用、未共享的图；不把整库移交改解为公司共享、历史创作者替换或私人会话移交。
+**设计位置**：[营销及素材版本](../openspec/changes/archive/2026-12-23-align-listing-marketing-workflows/design.md)、[契约说明](../openspec/changes/archive/2026-12-23-align-listing-marketing-workflows/contracts/README.md)、[通知分流](notification-api-auth-contract.md)。离职时整库随未结业务移交唯一接任人，范围含从未使用、未共享的图；不把整库移交改解为公司共享、历史创作者替换或私人会话移交。
 
 **实现边界（2026-12-04）**：原运行内的显式图版核对，只向仍有库访问权的草稿作者提供原 UUID 的有效现版；无变化复用原修订，有变化则追加工作修订，不复制审核、渲染成品或发布权。核对与创建渠道尝试沿同一 UUID 顺序锁素材发布指针；旧审核、素材成品和投递记录保持原样；作者可显式另存工作稿，不由刷新猜测目标是否已发或直接生成新计划。核对不查 Listing；新审核仍按原规范重新复查。逐目标动作和通知不由此次核对发起。
 
@@ -2192,7 +2192,7 @@
 
 **根因**：批准的是某人对源作品的衍生权，不是每件衍生作品的内容审核；原作者知道谁获授权，不等于可以观察对方私有创作。库内选图、衍生创作和按渠道对外发布是三项不同的权利。
 
-**设计位置**：[营销素材与衍生规范](../openspec/changes/align-listing-marketing-workflows/specs/marketing-supervised-release/spec.md)、[申请、回执和只读预览契约](../openspec/changes/align-listing-marketing-workflows/contracts/README.md)。续用仍须复核具体图版本、方案、用途及渠道，并完成正常草稿审核与发布确认。
+**设计位置**：[营销素材与衍生规范](../openspec/changes/archive/2026-12-23-align-listing-marketing-workflows/specs/marketing-supervised-release/spec.md)、[申请、回执和只读预览契约](../openspec/changes/archive/2026-12-23-align-listing-marketing-workflows/contracts/README.md)。续用仍须复核具体图版本、方案、用途及渠道，并完成正常草稿审核与发布确认。
 
 **根素材申请入口（2026-12-09）**：仅有系统生成来源与当前发布所有人一致的已发布作品可受理。对同一来源，在发布指针锁内核对管理人和原申请快照；生成来源只读，避免与升版的来源锁形成反向持锁。拒绝决定、重请和批准分别追加。批准回执仅记录衍生意向的授权，不能用作下一层创作、营销或对外发布的既成凭据。现阶段不支持已经交接的来源及多层依赖；没有权威的用途就要求申请者说明，不默认全用途。
 
@@ -2210,7 +2210,7 @@
 
 **根因**：甲图衍生出乙海报，乙再衍生丙物料。只检查乙、丙之间的许可会漏掉甲撤权的影响。撤回沿实际依赖传至全部受影响后代；草稿不删除，但不得继续加工、选用或首次发布，直至重新获准。已发布的衍生作品通知对应办理人，不自动改帖；逐次复核实际营销发布权，独立有效发布权仍覆盖的可继续展示，仅实际发布权失效才按 LR-223/224 执行三天处置。通知、撤库共享、撤衍生权及实际发布失权分别留痕，不把一次用户授权撤回扩大到无依赖的分支。
 
-**设计位置**：[衍生创作与营销规范](../openspec/changes/align-listing-marketing-workflows/specs/marketing-supervised-release/spec.md)、[输入输出与来源契约](../openspec/changes/align-listing-marketing-workflows/contracts/README.md)。依赖遍历供领域内部核验，不能借此向源作者披露下游草稿或其数量。
+**设计位置**：[衍生创作与营销规范](../openspec/changes/archive/2026-12-23-align-listing-marketing-workflows/specs/marketing-supervised-release/spec.md)、[输入输出与来源契约](../openspec/changes/archive/2026-12-23-align-listing-marketing-workflows/contracts/README.md)。依赖遍历供领域内部核验，不能借此向源作者披露下游草稿或其数量。
 
 **根素材撤回入口（2026-12-09）**：在同一个来源指针锁内校验当前管理人，再为指定许可追加唯一撤回记录；不改原决定，不把重放当新撤回，也不将确认撤回当渠道撤帖。当前只处理根素材账本，尚无下游创作/营销影响或通知。
 

@@ -4,7 +4,7 @@
 
 ## 合同、迁移与历史
 
-- [合同登记](../../openspec/changes/align-listing-marketing-workflows/contracts/README.md)把 `marketing.publication.apply-v2` 的业务合同 2.0 与公共 A2A 信封 1.0 分开。新申请按 `reviewedDraft`、确切终审版本、本人和真实授权验证。Agent 和 Marketing 各自默认关闭；两次只开一侧的真请求分别持久记录了请求版本与形状，均未新增 Marketing 任务或受理账。双端开启后，真实 2.0 本人件受理、缺可信正文授权件整单退回；非本人不得读。原 Listing 来源请求仍走 1.0。
+- [合同登记](../../openspec/changes/archive/2026-12-23-align-listing-marketing-workflows/contracts/README.md)把 `marketing.publication.apply-v2` 的业务合同 2.0 与公共 A2A 信封 1.0 分开。新申请按 `reviewedDraft`、确切终审版本、本人和真实授权验证。Agent 和 Marketing 各自默认关闭；两次只开一侧的真请求分别持久记录了请求版本与形状，均未新增 Marketing 任务或受理账。双端开启后，真实 2.0 本人件受理、缺可信正文授权件整单退回；非本人不得读。原 Listing 来源请求仍走 1.0。
 - 旧包通过同一真实 Gateway/Auth 生成两张 1.0 受理／退回回执和一个有明确原期限的待审。旧库先完成 286 项受管迁移，正常停机后将合成冷库作认证加密备份；独立私有备份真实下载、认证解密，逐文件与原封签核对后才接续迁移。备份密文为 14,980,294 字节，SHA-256：`f8bca9c1d2361f7b1f7953ce81da6ca3a4480c13b05456d568f395fa94325d98`。
 - [2950 受管迁移](../../sql/migrations/20261223_marketing_publication_contract_2.sql)只增加可空合同版本列和约束。实际升级只增加这一条迁移，随后幂等重复核验。除了该条迁移账与两笔旧申请的新增空列，升迁前六域的原有内容逐字节对账；旧版本列不回填。两个新申请记录 `2.0`。原请求键、原凭证、带签名请求与结果摘要逐项不变；真实 MySQL/Redis 与应用冷启后，以原键回读 1.0 与 2.0 回执，未新增发送或投递。
 

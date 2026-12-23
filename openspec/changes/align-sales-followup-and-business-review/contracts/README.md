@@ -1,6 +1,6 @@
 # 带看、佣金与受访参与契约规划
 
-2026-12-12 业务问答确认，2026-12-14 整理。以下是 LR-451/452/453/454/455 的目标契约，KI-403/404/405 跟踪实施差异；未注册新运行接口，不代表已实现或已部署。沿用[共同 A2A 信封](../../align-listing-marketing-workflows/contracts/a2a-workflow.schema.json)，不另建领域信封。
+2026-12-12 业务问答确认，2026-12-14 整理。以下是 LR-451/452/453/454/455 的目标契约，KI-403/404/405 跟踪实施差异；未注册新运行接口，不代表已实现或已部署。沿用[共同 A2A 信封](../../archive/2026-12-23-align-listing-marketing-workflows/contracts/a2a-workflow.schema.json)，不另建领域信封。
 
 ## 佣金契约 2.0
 

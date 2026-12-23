@@ -15,16 +15,16 @@
 
 | 批次 | 业务结果与依赖 | 验收与暂不覆盖 | 状态 |
 | --- | --- | --- | --- |
-| 1. 共同契约与版本保护 | [房源营销任务 1.1](../openspec/changes/align-listing-marketing-workflows/tasks.md)、KI-286。共享包提供受监督 A2A 消息和动作/待办登记；Supervisor 不能在 MCP 工具只改了返回契约时按旧版本继续调用。 | 离线校验请求、结果、等待与续接，验证 JAR 资源和真实调用前拦截。这里只交付组件与版本保护，不计持久编排、前端或真实跨域业务完成。 | 已推送 `5ffeacb9`、`47265138`，聚焦验收通过，未部署 |
-| 2. 房源供给、客源读取 | 基于第 1 批，[房源任务 2.x](../openspec/changes/align-listing-marketing-workflows/tasks.md)、[客源任务 1.x](../openspec/changes/align-customer-matching-boundaries/tasks.md)；KI-288、291、294–296、318、319。覆盖首次登记、下架快照、逐次上架审核及日常维护。KI-290 已修，只回归。 | 下架前后同一房源，签名身份、操作、范围及当次申请分别校验。普通 HTTP 的登记、换绑和送审各用专用业主核验，开发库迁移按受管清单另行执行。 | 首次登记、负责人及授权管理员下架、换绑、上架、在售校正调价和客源正式读范围已通过本地验收。房源快照动作接线和目标环境联调待完成 |
+| 1. 共同契约与版本保护 | [房源营销任务 1.1](../openspec/changes/archive/2026-12-23-align-listing-marketing-workflows/tasks.md)、KI-286。共享包提供受监督 A2A 消息和动作/待办登记；Supervisor 不能在 MCP 工具只改了返回契约时按旧版本继续调用。 | 离线校验请求、结果、等待与续接，验证 JAR 资源和真实调用前拦截。这里只交付组件与版本保护，不计持久编排、前端或真实跨域业务完成。 | 已推送 `5ffeacb9`、`47265138`，聚焦验收通过，未部署 |
+| 2. 房源供给、客源读取 | 基于第 1 批，[房源任务 2.x](../openspec/changes/archive/2026-12-23-align-listing-marketing-workflows/tasks.md)、[客源任务 1.x](../openspec/changes/align-customer-matching-boundaries/tasks.md)；KI-288、291、294–296、318、319。覆盖首次登记、下架快照、逐次上架审核及日常维护。KI-290 已修，只回归。 | 下架前后同一房源，签名身份、操作、范围及当次申请分别校验。普通 HTTP 的登记、换绑和送审各用专用业主核验，开发库迁移按受管清单另行执行。 | 首次登记、负责人及授权管理员下架、换绑、上架、在售校正调价和客源正式读范围已通过本地验收。房源快照动作接线和目标环境联调待完成 |
 | 3. 匹配、推荐、历史对比 | 依赖前两批和可信来源。[客源匹配](../openspec/changes/align-customer-matching-boundaries/tasks.md)、[推荐对比](../openspec/changes/align-recommendation-comparison-flow/tasks.md)；KI-297/298、303–306。 | 硬条件不能被评分抵消；区分待补输入/零候选/来源失败；选两套，旧报告不改写、失权拒绝。客户、Listing、Studio 及官方 A2A 联调分开报告。 | 待执行 |
-| 4. 营销、媒体、渠道回执 | 依赖第 1 批等待/续接在 Supervisor 及 Studio 实际接通（1.2/1.3，不在首批），以及第 2 批房源资格；[营销任务 3–4](../openspec/changes/align-listing-marketing-workflows/tasks.md)，KI-276/279、292/293、315/316。 | 候选不自动定稿、逐图重试与使用权、草稿确认不等于发布确认、未知不得冒充成功，撤权逐项处置。真实渠道测试另验。 | 待执行 |
+| 4. 营销、媒体、渠道回执 | 依赖第 1 批等待/续接在 Supervisor 及 Studio 实际接通（1.2/1.3，不在首批），以及第 2 批房源资格；[营销任务 3–4](../openspec/changes/archive/2026-12-23-align-listing-marketing-workflows/tasks.md)，KI-276/279、292/293、315/316。 | 候选不自动定稿、逐图重试与使用权、草稿确认不等于发布确认、未知不得冒充成功，撤权逐项处置。真实渠道测试另验。 | 待执行 |
 | 5. 带看、签约、交易、佣金与经营 | 依赖正式/临时身份、可信在售事实与状态通知。[销售与复盘设计](../openspec/changes/align-sales-followup-and-business-review/design.md)，KI-277/278、281/282、307/308、310/313/314。先按承载域补最小实施任务，再做登记、持久锁、三位候补、办结和逐笔实收。 | 同房源并发只留一主位；签约月统计按有效状态及原门店回算；原件权限与明细分离。不能用 `SOLD`、通用跟进或月汇总代替事实。 | 待拆分、未实施 |
 | 6. 访谈、知识运营与 Memory/RAG | 依赖受访身份、交易及来源版本、授权交接；[经验及反馈规格](../openspec/changes/align-sales-followup-and-business-review/specs/interview-informed-improvement/spec.md)，KI-273、304、309、311/312、317。 | 全量获准来源才送分析、跨店只共享脱密结果、撤回复核、反馈封窗与凌晨取最新意见；正式知识四问仍暂停。不得绕开历史来源保护。 | 待拆分、未实施 |
 
 ## 第一批交付记录
 
-- 业务契约以 `align-listing-marketing-workflows/contracts` 的共同信封、Listing 与 Marketing 已登记动作及人工待办为范围；未登记的字段草案不代表可调用能力。
+- 业务契约以[已归档合同目录](../openspec/changes/archive/2026-12-23-align-listing-marketing-workflows/contracts/README.md)的共同信封、Listing 与 Marketing 已登记动作及人工待办为范围；未登记的字段草案不代表可调用能力。
 - 复用现有 Draft 2020-12 校验和 `CAPABILITY_VERSION_CHANGED` 保护，不新建协议、不开放新的写入口。A2A 登记校验与 MCP 目录版本是两个独立边界。
 - [共享登记](../common-a2a/src/main/java/com/bkanent/common/a2a/workflow/WorkflowContractRegistry.java)（1 个 Listing 动作、4 个 Marketing 动作），按可信动作绑定执行 `validateRequest`、`validateResponse`、`validateResume`，通过 `fingerprint` 取登记指纹。示例为[共享的八条消息](../common-a2a/src/main/resources/contracts/a2a-workflow/examples/draft-workflow.json)。投入编排时，传入的原请求和等待记录必须来自可信任务状态；本 API 不加载用户提供的 Schema，不把客户端自报动作、批准或结果当授权。
 - 2026-11-30 使用仓库 Maven 配置、Java 17：改前 Supervisor 两组基线 **40/40**；改后四组聚焦回归 **69/69**（`A2aWorkflowContractTest` 21、`SupervisorCapabilityCatalogTest` 8、`SupervisorToolLoopGraphTest` 39、`SupervisorMcpActorBindingTest` 1），0 失败、0 错误、0 跳过。`-pl common-a2a -am package` 产出的 JAR 中三份 Schema 与 OpenSpec 源逐字节一致；独立 Java 进程在非源码工作目录仅凭 JAR 和依赖完成房源请求校验。严格 OpenSpec 验证通过。
@@ -52,7 +52,7 @@ openspec validate align-listing-marketing-workflows --strict
 - 2026-12-01 管理员审核与执行上架（2.1、2.2 部分）：按申请号读取冻结资料，批准或附理由退回，另可查询原决定。批准同事务保存决定、状态、上架流水及索引 outbox。审核需要签名平台管理员、精确审核操作和 Listing 配置的审核人/房源/当前负责人范围，范围默认空。新的受管迁移 830 保存审核绑定和回执，840 登记操作码，实际范围及操作须分别配置。旧申请若无提交时归属证据，可退回重提。详见[接口和范围配置](contracts/listing-customer-frontend-draft.md#管理员审核与执行上架)。
 - 本轮聚焦 Maven 回归 **114 项通过**，失败、错误、跳过均为 0。含 39 项审核事务/HTTP 契约及 13 项签名范围回归，首次批准从真实签名 ingress 进入 Spring/H2，覆盖重申、退回重提、同版本字段漂移、旧周期、并发与两类回滚。受管清单 85 项校验及 fresh/upgrade dry-run 通过。开发库、部署、线上 Auth/Gateway 签发与索引消费尚未验收。下一业务切片为 2.7/2.9 当周期换绑并正向重新上架。
 
-- 2026-12-02 完成 2.2、2.6、2.7、2.9 的本地验收。原业主接口升级为版本化命令，回执与变更历史由迁移 850 保存。H2/MockMvc 完成下架、合法换绑、重新申请、新审核和恢复候选，验证过期审批、旧周期、重复、并发和事务回滚。Customer 用途核验的调用方、提供方和 Dubbo 编解码分别有回归。见[业主变更契约](contracts/listing-customer-frontend-draft.md#业主关联变更)与[字段数据流](../openspec/changes/align-listing-marketing-workflows/dataflow.md#房源登记上架在售校正与下架后再次申请)。
+- 2026-12-02 完成 2.2、2.6、2.7、2.9 的本地验收。原业主接口升级为版本化命令，回执与变更历史由迁移 850 保存。H2/MockMvc 完成下架、合法换绑、重新申请、新审核和恢复候选，验证过期审批、旧周期、重复、并发和事务回滚。Customer 用途核验的调用方、提供方和 Dubbo 编解码分别有回归。见[业主变更契约](contracts/listing-customer-frontend-draft.md#业主关联变更)与[字段数据流](../openspec/changes/archive/2026-12-23-align-listing-marketing-workflows/dataflow.md#房源登记上架在售校正与下架后再次申请)。
 - 聚焦回归 **180 项通过**（common 2、Listing 159、Customer 19），失败、错误、跳过均为 0。受管清单 86 项校验及新装、升级 dry-run 通过。开发库和目标环境未执行迁移，未部署，未做真实 Dubbo 网络、Auth/Gateway 或索引消费联调。
 - 2026-12-02 首次登记（KI-318、2.11）接入独立用途的业主核验。普通 HTTP 绑定登记命令、资料摘要和可信凭证。事务原子保存房源、初始流水、幂等回执、素材、加密证号和索引事件。19 项 Spring/H2 与真实签名 MockMvc 用例覆盖登记、首次申请和授权管理员批准，登记与受理时不进入在售候选。另验证拒绝、同键并发、证号加密和事务回滚。详见[首次登记契约](contracts/listing-customer-frontend-draft.md#首次登记)。
 - 聚焦回归 **257 项通过**（common 5、Listing 227、Customer 25），失败、错误、跳过均为 0。调用端和提供端另验证专用签名、权限范围、载荷绑定和 Dubbo 编解码。本次复用现有表，未执行迁移或部署，真实跨服务网络待验收。
@@ -65,7 +65,7 @@ openspec validate align-listing-marketing-workflows --strict
 
 ## 在售纯文案草稿（1.2 / 1.3 / 3.1 / 3.2 的后端切片）
 
-- 增加 `SAVE` / `SUBMIT` / `DECIDE` / `RECOVER` 显式命令、结构化 A2A 委托及本人 Studio 待办查询和 SSE。保存、退回改稿、重提、当前挂牌价复查、更新重审或知情保留旧价均保留确切版本；调价决定不代替草稿批准。参见 LR-237/238 与[调用契约](../openspec/changes/align-listing-marketing-workflows/contracts/README.md#在售纯文案后端)。
+- 增加 `SAVE` / `SUBMIT` / `DECIDE` / `RECOVER` 显式命令、结构化 A2A 委托及本人 Studio 待办查询和 SSE。保存、退回改稿、重提、当前挂牌价复查、更新重审或知情保留旧价均保留确切版本；调价决定不代替草稿批准。参见 LR-237/238 与[调用契约](../openspec/changes/archive/2026-12-23-align-listing-marketing-workflows/contracts/README.md#在售纯文案后端)。
 - Maven 聚焦回归 137 项全部通过，失败、错误和跳过均为 0；OpenSpec strict 通过。本地分别验收签名 HTTP、官方 A2A 输入输出、H2 业务状态、恢复与 SSE；不等同于多进程服务一次贯通。样板/已成交案例、获准素材、前端、代办及发布仍未落地。旧营销内容不承载本链的草稿或批准。
 - 受管迁移 880–900 仅做离线校验；权限默认未授予、固定 HTTPS 端点默认未配置。未执行真实迁移、部署或渠道调用。
 - Studio 前端工作区新增 `/tools/marketing/drafts`，支持本人待办、版本绑定送审、退回改稿、换房、调价和显式恢复；类型检查、隔离构建及 6 项 Node 回归通过。用模拟数据在浏览器验收保存、送审和确认，页面显示已确认、未发布。前端依赖尚未提交的 Studio 底座且没有远端，不混入本轮后端提交。
@@ -74,8 +74,8 @@ openspec validate align-listing-marketing-workflows --strict
 
 ## 营销图库撤共享与指定渠道续办（4.9）
 
-- 作品撤回门店或公司共享时，事务内同时保存撤回事件和删除共享范围。新方案读取当前真实共享关系，历史选用保留。对撤回时已受理且随后证明已发的目标，分别按撤回编号、确切尝试与实际发布人去重发站内提醒。发送端和接收端分别通过配置启用，两端默认关闭。详见 LR-242 及[营销任务验收](../openspec/changes/align-listing-marketing-workflows/tasks.md#4-发布登录与人工重发)。
+- 作品撤回门店或公司共享时，事务内同时保存撤回事件和删除共享范围。新方案读取当前真实共享关系，历史选用保留。对撤回时已受理且随后证明已发的目标，分别按撤回编号、确切尝试与实际发布人去重发站内提醒。发送端和接收端分别通过配置启用，两端默认关闭。详见 LR-242 及[营销任务验收](../openspec/changes/archive/2026-12-23-align-listing-marketing-workflows/tasks.md#4-发布登录与人工重发)。
 - 有独立授权覆盖已发使用时，站内三天到期流程没有可处置的失权记录。最后一项授权失效后，按该次精确使用的连续失权时间计算期限。迁移 1140 已做新装、升级离线预演，尚未应用到真实数据库或启用提醒。
 - 2026-12-07 定向回归 102 项通过（营销 78、通知 24），失败、错误、跳过均为 0。覆盖撤回写入回滚、新选用拒绝、迟到回执和待核实分支、重复提醒只留一条消息、持续授权下的站内展示及最后许可撤回后的确切处置期限。OpenSpec 严格校验通过，未调用真实渠道或部署。4.8 的前置实现仍在交接工作区，4.9 切片未单独提交。
-- 2026-12-08 接入换图、指定目标续办及迁移 1150。旧已审稿可沿原审核链验证确切选图来源。撤库前已选的未发图按实际当前版本、在售用途和原账号绑定核对许可。用户可保留有许可的图，替换其余图后重审并独立确认。对应契约见 [撤共享后的图文续办](../openspec/changes/align-listing-marketing-workflows/contracts/README.md#撤共享后的图文续办)。
+- 2026-12-08 接入换图、指定目标续办及迁移 1150。旧已审稿可沿原审核链验证确切选图来源。撤库前已选的未发图按实际当前版本、在售用途和原账号绑定核对许可。用户可保留有许可的图，替换其余图后重审并独立确认。对应契约见 [撤共享后的图文续办](../openspec/changes/archive/2026-12-23-align-listing-marketing-workflows/contracts/README.md#撤共享后的图文续办)。
 - 独立发布候选定向验证 **303 项通过**，失败、错误和跳过均为 0。签名 HTTPS 分别演练纯文案确认与受许可发布，包括错目标拒绝、扫码恢复后重新点击和原目标投递。候选受管迁移预演通过，新装 110 项、升级 107 项。OpenSpec 更新至 19/35。实际迁移、部署和渠道帐号验证尚未执行。

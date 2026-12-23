@@ -1,6 +1,8 @@
-# 房源与营销：首版剩余验收清单
+# 房源与营销：2026-12-17 首版剩余验收历史快照
 
-2026-12-17 按后端 `91bd85b` 核对，`align-listing-marketing-workflows` 为 **28/44**，尚有 16 项。这是该 OpenSpec 变更的计数，不是整个项目进度。本清单是首版放行建议，不替代 [OpenSpec 任务](../../openspec/changes/align-listing-marketing-workflows/tasks.md)，也不把后置项标为已完成。
+2026-12-17 按后端 `91bd85b` 核对，`align-listing-marketing-workflows` 为 **28/44**，尚有 16 项。这是该 OpenSpec 变更的计数，不是整个项目进度。本清单是首版放行建议，不替代 [OpenSpec 任务](../../openspec/changes/archive/2026-12-23-align-listing-marketing-workflows/tasks.md)，也不把后置项标为已完成。
+
+本页以下是 2026-12-17 的历史切片，不代表当前仍差 16 项。现变更 44/44，对应已验首版站内与真实 MQ 范围；正式生产仍未验证，外部渠道、销售复挂牌与原期回算仍属各自边界。见[归档边界](../../openspec/changes/archive/2026-12-23-align-listing-marketing-workflows/archive-boundaries.md)。
 
 按目标试点逐步执行时，使用[首版 API 放行单](listing-marketing-api-release.md)锁定候选、记录证据并决定放行或停写。
 

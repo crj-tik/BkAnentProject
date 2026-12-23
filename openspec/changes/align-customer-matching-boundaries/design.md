@@ -74,7 +74,7 @@
 
 每次匹配保存实际使用的结构化条件、需求摘要、确认依据和来源观察时间，关联对话证据或档案版本。参考字段为 `baseline_demand_ref, newer_visible_demand_refs, selected_demand_ref, confirmation_ref`：前两项用于提示；后两项用于保存本轮选择与受权证据，本轮口述条件可记录运行态引用。该选择不触发档案更新，仍按会话结束落档。[匹配 Schema](contracts/matching-actions.schema.json)的 `DemandSelectionView` 与 `DemandSelectionAnswers` 是共用人工等待与续接的类型化载荷草案，不是新动作或成功结果；既有匹配载荷的结构兼容不代表可跳过服务端确认。生成结果前复核房源在售状态及访问范围，候选返回稳定房源引用、当前资料版本、可展示事实和理由。可以使用模型理解需求、解释候选，理由中的事实与版本对应。
 
-本次[动作 Schema](contracts/matching-actions.schema.json)使用 `customer.listings.match` 和客户编号，允许携带从本次对话提取的结构化条件。服务端验证客户权限与条件，未携带时读取档案并按需要补问。本次条件随任务记录保存，对话运行态采用下面的沟通结束规则落档。正常结果区分 `MATCHED` 与 `NO_MATCH`，两者均带实际采用的条件快照和业务记录引用。通过既有[共用 A2A 信封](../align-listing-marketing-workflows/contracts/README.md)按动作和契约版本校验。输入不足与依赖失败使用信封的等待或失败分支。候选数量暂沿用当前最多十套，评分字段可选，房源价格需明确且不超过上限。
+本次[动作 Schema](contracts/matching-actions.schema.json)使用 `customer.listings.match` 和客户编号，允许携带从本次对话提取的结构化条件。服务端验证客户权限与条件，未携带时读取档案并按需要补问。本次条件随任务记录保存，对话运行态采用下面的沟通结束规则落档。正常结果区分 `MATCHED` 与 `NO_MATCH`，两者均带实际采用的条件快照和业务记录引用。通过既有[共用 A2A 信封](../archive/2026-12-23-align-listing-marketing-workflows/contracts/README.md)按动作和契约版本校验。输入不足与依赖失败使用信封的等待或失败分支。候选数量暂沿用当前最多十套，评分字段可选，房源价格需明确且不超过上限。
 
 已成功获取全部所需来源并返回候选后，任务完成。检索成功且候选为零，以空候选及原因完成。输入不足进入 Supervisor 补充信息节点，来源失败保留失败或待重试状态。当前 `List<CustomerMatchResponse>` 在兼容期继续提供既有字段，新受监督结果使用明确的结果分支。上层判断任务完成时同时检查信封状态和业务结果。
 
@@ -220,7 +220,7 @@ sequenceDiagram
 | 当前匹配响应 | `CustomerMatchResponse.customerId, listing, matchReason, matchScore` | 保留既有字段及兼容读取，评分仅用于组内排序，补齐稳定引用、观察时间、版本与有结果/零候选分支 |
 | 任务关联 | `agent_orchestration_run`、`agent_tool_invocation`、`agent_workflow_checkpoint` | 复用运行、调用、等待和结果记录，区分空结果与未执行成功 |
 
-现有表依据 [Customer 初始化定义](../../../sql/migrations/20261013_mysql_init_bootstrap.sql#L107)及[用户负责人迁移](../../../sql/migrations/20261111_customer_user_owner.sql)。来源与任务字段沿用[已有数据流定义](../align-listing-marketing-workflows/dataflow.md)。
+现有表依据 [Customer 初始化定义](../../../sql/migrations/20261013_mysql_init_bootstrap.sql#L107)及[用户负责人迁移](../../../sql/migrations/20261111_customer_user_owner.sql)。来源与任务字段沿用[已有数据流定义](../archive/2026-12-23-align-listing-marketing-workflows/dataflow.md)。
 
 经纪人账号字段依据[账号实体](../../../auth-service/src/main/java/com/bkanent/auth/entity/UserAccountEntity.java#L9)及[账号表](../../../sql/migrations/20261013_mysql_init_bootstrap.sql#L17)。手机号唯一与身份证查重均为本期新增设计。
 
