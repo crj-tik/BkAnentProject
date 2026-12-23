@@ -25,7 +25,7 @@
 - [ ] 4.1 Extend command receipts and actual hashed invocation arguments with immutable plan/version bindings.
 - [x] 4.2 按现行首版验收营销发布：工作台与对话复用同一 V2 面板；本人从原已审领域稿明确申请，原部门具名有权人员复核冻结申请、稿件与素材确切版本及当前权限后明确确认内部入队；未配置不写，未知按原键核对，不重发。真实 Broker ACK 仅表示已入队，不要求外部账号、平台发布或旧 Studio 通用发布命令。[现行证据与边界](current-entry-audit.md#42-可复核的现行发布合同)。
 - [ ] 4.3 Implement selected-settlement preview/confirm and distinguish batch creation from payment bookkeeping. （历史方案已由[合同与结算退役](../../specs/contract-settlement-retirement/spec.md)替代，未按旧方案交付，不重建或计为通过。）
-- [ ] 4.4 Enforce equivalent action/principal/approval checks on retained direct business write paths.
+- [x] 4.4 对保留的当前直达业务写入口执行等价主体、动作、原资源和审核保护。隔离真实验证现行营销 V2、旧模拟兼容两路径的冻结状态、撤权、同键原回执及零重复；复用已验复盘的同一签名入口。[4.4 实际验收和范围](direct-write-acceptance.md#r1-实际结果2026-12-23)。
 
 ## 5. P4 Domain integration
 

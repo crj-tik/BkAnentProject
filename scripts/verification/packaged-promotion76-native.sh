@@ -4,6 +4,7 @@ promotion76_start_model(){
        -z "$(awk 'NR>1 && $1!="lo"{print $1}' /proc/net/route)" &&
        -z "$(awk 'NF && $NF!="lo"{print $NF}' /proc/net/ipv6_route)" ]] || return 64
     : > "$w/promotion76-isolated"
+    [[ "$studio44_direct_write" == 0 ]] || : > "$w/studio44-direct-write"
     [[ "$promotion76_text_only" == 0 ]] || : > "$w/promotion76-text-only"
     python3 "$p/packaged-promotion76-model.py" "$w" > "$logs/promotion76-model.log" 2>&1 &
     local pid=$!
@@ -97,6 +98,8 @@ SQL
 promotion76_physical(){
     local phase="$1" expected_text="$promotion76_text_only"
     case "$phase" in warm|cold) ;; *) return 64 ;; esac
+    local expected_plans=1
+    [[ "$studio44_direct_write" == 0 ]] || expected_plans=2
     local expected_reads=1
     [[ "$phase" == warm ]] || expected_reads=2
     # 以真工具调用和原对象表对账，不能凭模型的完成文本声称写入成功。
@@ -122,7 +125,27 @@ promotion76_physical(){
                   AND cover_image_url IS NULL AND video_url IS NULL),
           ':',(SELECT COUNT(*) FROM marketing_campaign_plan WHERE owner_user_id=230 AND data_mode='SIMULATED'),
           ':',(SELECT COUNT(*) FROM marketing_campaign_publish_attempt WHERE data_mode='SIMULATED' AND status='ACCEPTED' AND external_publish_id IS NULL),
-          ':',(SELECT COUNT(*) FROM marketing_campaign_outbox WHERE state='PENDING'))")" == "$expected_text:1:1:1" ]]
+          ':',(SELECT COUNT(*) FROM marketing_campaign_outbox WHERE state='PENDING'))")" == "$expected_text:$expected_plans:1:1" ]]
+
+    if [[ "$studio44_direct_write" == 1 ]]; then
+        # 精确核原接受键与冻结未完成计划，不能只看总数。
+        [[ "$(sale_mysql_root bk_marketing -e "
+            SELECT CONCAT_WS(':',
+              (SELECT COUNT(*) FROM marketing_campaign_plan p
+                 WHERE p.owner_user_id=230 AND p.data_mode='SIMULATED' AND p.status='CONFIRMED'
+                   AND EXISTS (SELECT 1 FROM marketing_campaign_publish_request q
+                        WHERE q.plan_id=p.plan_id AND q.owner_user_id=230 AND q.request_id='promotion76-simulated-original')),
+              (SELECT COUNT(*) FROM marketing_campaign_plan p
+                 WHERE p.owner_user_id=230 AND p.data_mode='SIMULATED' AND p.status='PREPARED'
+                   AND NOT EXISTS (SELECT 1 FROM marketing_campaign_publish_request q WHERE q.plan_id=p.plan_id)
+                   AND NOT EXISTS (SELECT 1 FROM marketing_campaign_publish_receipt r WHERE r.plan_id=p.plan_id)
+                   AND NOT EXISTS (SELECT 1 FROM marketing_campaign_publish_attempt a WHERE a.plan_id=p.plan_id)),
+              (SELECT COUNT(*) FROM marketing_campaign_publish_request WHERE owner_user_id=230),
+              (SELECT COUNT(*) FROM marketing_campaign_publish_receipt WHERE request_id='studio44-stale-original'),
+              (SELECT COUNT(*) FROM marketing_content WHERE owner_user_id=230
+                 AND title='推广历史隔离' AND audit_status='REJECTED' AND status='DRAFT'))")" == '1:1:1:0:1' ]]
+        echo "STUDIO44_NATIVE_MYSQL_ONE_SIMULATED_ORIGINAL_AND_ONE_STALE_NO_ADDITIONAL_ATTEMPT_OK $phase"
+    fi
     echo "PROMOTION76_NATIVE_EXACT_DB_OWNER_ORIGINAL_SIMULATED_RECEIPT_AND_NO_LEGACY_SEND_OK $phase"
 }
 promotion76_snapshot(){

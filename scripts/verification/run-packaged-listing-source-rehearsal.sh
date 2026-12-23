@@ -55,6 +55,8 @@ promotion76_native="${BK_MARKETING_PROMOTION_AUTH_NATIVE:-0}"
 promotion76_text_only="${BK_MARKETING_PROMOTION_TEXT_NATIVE:-0}"
 [[ "$promotion76_native" == 0 || ( "$promotion76_native" == 1 && "$application_v2_queue_probe" == 1 && "$application_v2_loss_probe" == 0 ) ]] || exit 64
 [[ "$promotion76_text_only" == 0 || ( "$promotion76_text_only" == 1 && "$promotion76_native" == 1 ) ]] || exit 64
+studio44_direct_write="${BK_STUDIO44_DIRECT_WRITE_NATIVE:-0}"
+[[ "$studio44_direct_write" == 0 || ( "$studio44_direct_write" == 1 && "$promotion76_native" == 1 && "$mode" == --source-only ) ]] || exit 64
 if [[ "$promotion76_native" == 1 ]]; then source "$p/packaged-promotion76-native.sh"; fi
 native_marketing=false
 native_listing=false
