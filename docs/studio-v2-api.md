@@ -18,7 +18,7 @@
 
 | 方法 | 路径（相对 Studio 根路径） | 语义 |
 | --- | --- | --- |
-| GET | /capabilities | 受控业务目录；`availability` 仅表示 Agent 目录发现状态；业务项 `authorization.status=NOT_EVALUATED`、`checkMode=PER_OPERATION`；当前 `directOperations=[]`，不返回已退役的合同和结算能力 |
+| GET | /capabilities | 受控业务目录；`availability` 不代表健康或授权；普通业务项按目标接口逐请求验权，复盘仅对已签具体门店和操作权限投影直接操作；不返回已退役的合同和结算能力 |
 | POST | /works | 幂等保存工作草稿；不会自动启动 |
 | GET | /works?keyword=&cursor=&limit=20 | 本人工作，更新时间/ID倒序，最多100条；status/needsDecision 当前返回400，不静默忽略 |
 | GET | /works/{id} | 上下文、最新执行、待输入/审批、首100成果摘要及状态读取前的事件水位 |
@@ -31,7 +31,7 @@
 | GET | /artifact-series/{seriesId}?version= | 当前或指定不可变修订，重新检查来源访问 |
 | GET | /artifact-series/{seriesId}/revisions | 版本倒序；nextCursor为下一页的排他版本上界 |
 | POST | /artifact-series/{seriesId}/revisions | 营销正文保存或恢复；expectedVersion，追加新版本 |
-| POST | /works/{id}/commands | 受控只读比较/候选展开/计划快照；返回真实结果引用 |
+| POST | /works/{id}/commands | 受控只读比较与候选展开；返回真实结果引用，旧发布计划命令已关闭 |
 | GET | /works/{id}/commands/{requestId} | 查询原回执；结果来源仍重新授权 |
 
 ### 请求参数
@@ -49,14 +49,14 @@
 | `GET /works/{id}/messages`、`/works/{id}/artifacts`、`/artifact-series/{seriesId}/revisions` | 可选 `cursor:string`、`limit:int32`；`limit` 默认 100 |
 | `GET /artifact-series/{seriesId}` | 可选 query `version:int64`；省略时读取当前版本 |
 | `POST /artifact-series/{seriesId}/revisions` | `{requestId,expectedVersion,content?,derivedFromVersion?,note?}`；非空 `derivedFromVersion` 从历史版本恢复，否则 `content.body:string` 必填且最多 100000 字符 |
-| `POST /works/{id}/commands` | `{requestId,actionId,expectedContextRevision,input?,artifactRefs?}`；`actionId` 非空白、最多 160 字符，具体输入随操作而定 |
+| `POST /works/{id}/commands` | `{requestId,actionId,expectedContextRevision,input?,artifactRefs?}`；`actionId` 非空白、最多 160 字符，仅支持候选展开和比较等当前受控操作；已关闭的旧发布计划命令不写入 |
 | `GET /works/{id}/commands/{requestId}`、`GET /works/{id}`、`GET /capabilities` | 仅使用路径参数，无 query 或 body |
 
 所有分页 `limit` 经服务端限制在 1–100。`NEW` 的 `baseArtifactRefs` 为可选数组，最多 20 个对象，每项包含 `seriesId:string`（非空白、最多 64 字符）、`version` 和可选 `revisionId`；服务端验证其属于当前工作并核验来源。`skill` 可为 `{name:string,version:string|null}`，`name` 非空白且最多 200 字符。`CONTINUE` 沿用原执行的上下文、技能和 MCP 设置，不采用新传的这些选项。
 
 `context.refs` 最多 100 项，每项 `type` 非空白、最多 64 字符，`id` 非空白、最多 128 字符；`label`、`sourceSystem`、`sourceRevision`、`contentHash`、`dataMode` 仅在是最多 500 字符的字符串时保留，其他引用字段被忽略。`criteria` 只允许 `region`、`areaCode`、`budget`、`bedrooms`、`platform`、`period`、`scopeLabel`、`requirements`；字符串条件最多 8000 字符，`bedrooms` 为 0–30 的整数或整数字符串。
 
-能力目录的 `AVAILABLE` 仅表示 Agent Card 声明的领域能力已发现，不表示依赖健康，也不表示当前用户获准执行操作。普通业务能力返回 `authorization={status:NOT_EVALUATED,checkMode:PER_OPERATION}`；每次实际请求仍由目标接口核验操作权限和资源范围。账号管理项仅在当前用户通过 `auth.users.manage` 检查后出现，并返回 `authorization.status=AUTHORIZED`。目前没有可由 Studio 直接执行的业务操作，因此 `directOperations` 保持空数组，不用目录发现结果代替权限授予。
+能力目录的 `AVAILABLE` 仅表示 Agent Card 声明的领域能力已发现，不表示依赖健康，也不表示当前用户获准执行操作。普通业务能力返回 `authorization={status:NOT_EVALUATED,checkMode:PER_OPERATION}`；每次实际请求仍由目标接口核验操作权限和资源范围。账号管理项仅在当前用户通过 `auth.users.manage` 检查后出现，并返回 `authorization.status=AUTHORIZED`。`directOperations` 通常为空。发现平台经营域，且当前签名带有效门店和 `business.review.read.store` 时，`reviews` 可投影 `READ`，以及本人已具备的 `business.review.plan.write.store`／`business.review.plan.confirm.store`；复盘服务每次仍独立核门店、资源与真实操作权限。
 
 平台经营 Agent 在 Agent Card 中使用统一 `platform-operations` 域，目录分别列出 `business`（经营分析）、`reviews`（门店复盘）和 `knowledge`（知识运营）；`interviews` 只代表访谈，不再与复盘合并。示例：`{"id":"reviews","availability":"AVAILABLE","authorization":{"status":"NOT_EVALUATED","checkMode":"PER_OPERATION"},"directOperations":[]}`。
 
@@ -90,7 +90,7 @@ baseArtifactRefs 由服务端检查 owner/work/series/version/revisionId并装�
 
 该命令按现有签名 READ 获取真实房源，受 LR-40 ADMIN/BROKER 范围约束。比较操作再绑定候选版本及每套来源指纹：
 
-`load-context-listings` 只要求 `requestId`、`actionId`、`expectedContextRevision`；示例中的 `input` 和 `artifactRefs` 可以省略。比较和发布计划命令需要各自的输入；`expectedContextRevision` 可为整数或可解析为整数的字符串。
+`load-context-listings` 只要求 `requestId`、`actionId`、`expectedContextRevision`；示例中的 `input` 和 `artifactRefs` 可以省略。比较命令需要自己的输入；`expectedContextRevision` 可为整数或可解析为整数的字符串。
 
 工作上下文输入可省略 `refs` 和 `criteria`，分别归一化为空数组和空对象；人民币预算的 `amount` 为可解析且大于零的十进制字符串。保存草稿时 `expectedVersion` 和 `derivedFromVersion` 也接受整数格式的字符串；`note` 超过 500 字符时截断，超过 500 字符的 `headline` 会被忽略。
 
@@ -117,7 +117,7 @@ baseArtifactRefs 由服务端检查 owner/work/series/version/revisionId并装�
 
 比较成果仍写入 Studio 自己的 `listing.comparison` 工件并保留幂等回执，含 columns/rows/snapshots/snapshotHash/analysisMode/generatedAt；列及快照补充 `sourceSystem/sourceId/sourceRevision/contentHash/dataMode`，金额明确使用 CNY 元、面积使用平方米，未知事实标为未知。来源经精确 `listing.read` 签名 RPC 读取并在报告前后核验，不使用旧无凭据比较 RPC。共享 `ListingComparisonFacts` 负责元/㎡计算和稳定版本指纹。房源域独立的报告与 PDF 读取使用 `/listings/comparisons/{reportId}` 及其 `/pdf` 路径，须复核当前 owner 与来源权限；旧 `/compare` 和匿名分享都不再提供。
 
-`publish-plan:<草稿seriesId>` 的 input 为 seriesId/revisionId/version；当前仅保存正文快照及 contentHash，生成 `publish.plan`。planVersion=1、status=INCOMPLETE、providerMode=NOT_CONFIGURED、targets/materialRefs为空，无执行 action。COMPLETED 只表示准备命令保存完成，绝非发布成功。
+`publish-plan:<草稿seriesId>` 是已关闭的旧通用命令，当前返回 503 `CAPABILITY_UNAVAILABLE`，不新增计划、快照或执行。原已存快照或命令回执只作历史，原 `COMPLETED` 只表示当时准备记录写入。现行工作台和 Studio 对话共用 V2 面板：本人从真实已审稿按原运行提交 `APPLY_PUBLICATION`；具名有权的原部门人员从同一应用的 `GET /marketing/publication/v2/applications/{applicationId}/queue-confirmation` 核原件，另行明确确认入队。现行合同、原键与暖冷边界见 [Studio 源码及已有证据核对](../openspec/changes/implement-studio-v2/current-entry-audit.md#42-可复核的现行发布合同)。真实 Broker ACK 仅表示已入队，不是展示或外发。
 
 正文保存 input 为 requestId/expectedVersion/content.body/可选content.headline/note；恢复带 derivedFromVersion，从服务端历史读取正文并追加，忽略客户端伪造历史内容。依赖的条件、房源或基准成果变化标记 STALE；来源不全标记 UNKNOWN。发布计划不能直接编辑。
 
@@ -125,7 +125,7 @@ baseArtifactRefs 由服务端检查 owner/work/series/version/revisionId并装�
 
 - copy_draft/copy_draft_body/marketing_result/marketing 在实际含 draftText 时投影 marketing.draft。
 - listing_candidates/listing_result/listing_search/listing 仅在有 listings 集合时重新授权读取，投影真实候选；只有 summary 时保持 text.result，不从正文猜ID。
-- contract_summary/contract_review_detail 为 contract.status-check；不把状态/seal文本转换成条款证据。
+- 现存历史 `contract_summary`／`contract_review_detail` 可降为 `contract.status-check`；不把状态/seal 文本转换成条款证据，不恢复已退役的合同或结算入口。
 - 不支持或未知格式保留安全文本及脱敏数据，不能声称已接入该域的结构化结果。
 - 原始 artifacts 不重写；sourceArtifactId 用于溯源，seriesId/revisionId 是另一种身份。
 
@@ -135,7 +135,7 @@ baseArtifactRefs 由服务端检查 owner/work/series/version/revisionId并装�
 
 ## 未完成对接
 
-发布完整 prepare/read/confirm 与实际审批参数哈希绑定、选定结算预览/确认、保留直写接口等价校验、工作→访谈可信主体绑定及 ticket恢复、文件上传/登记/读取、媒体/经营等完整结果投影、领域列表分页和通知/报告授权均待继续。`/works/{id}/interview-entry`、`/files/{id}/content` 当前不存在；不得提供公开存储或 ticket URL 作为替代。
+旧版账号发布和选定结算不再作为实施范围；现行 V2 发布证据与原计划差异见 [Studio 核对表](../openspec/changes/implement-studio-v2/current-entry-audit.md)。尚待核对保留直写路径的等价检查、工作到原访谈的可信关联与耐久话轮回执、明确的受保护文件及媒体投影、实际领域列表和权限状态。`/works/{id}/interview-entry`、`/files/{id}/content` 当前不存在；不得提供公开存储或 ticket URL 作为替代。
 
 访谈 `/interviews/{sessionId}/replies/{reqId}` 已改为先查本场持久 INTERVIEWER 回答，再查会话命名空间内的15分钟缓存。它不会推进状态或调用模型。WAIT/处理中/失败的完整回执仍未持久化，保持 KI-12 未完成状态。前端找不到回执时保留原请求，禁止提示换新编号盲重发。
 

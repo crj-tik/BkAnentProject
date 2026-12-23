@@ -2,7 +2,7 @@
 
 - [x] 1.1 Fix exact-method refresh Gateway routing while preserving existing token verification.
 - [x] 1.2 Implement principal-filtered public capability contracts and stable Studio errors.
-- [ ] 1.3 Apply identity/action rules to newly exposed business endpoints and document existing scope boundaries.
+- [x] 1.3 对现已公开的 Studio 工作、候选/比较、私人体系与回执按真实主体、确切业务动作及来源授权；目录只显示当前可见能力，各领域仍逐请求独立验权。[实际隔离验收和权限边界](identity-acceptance.md)。
 
 ## 2. P1 Persistent work
 

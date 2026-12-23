@@ -6,7 +6,7 @@ cd "$(dirname "$0")/../.."
 root=$PWD
 p="$root/scripts/verification"
 mode="${1:---both}"
-[[ $# -le 1 && ( "$mode" == --both || "$mode" == --simulated || "$mode" == --http-source-denied || "$mode" == --analytics-compat ) ]] || exit 64
+[[ $# -le 1 && ( "$mode" == --both || "$mode" == --simulated || "$mode" == --http-source-denied || "$mode" == --analytics-compat || "$mode" == --studio-entry-identity ) ]] || exit 64
 [[ "${BK_REVIEW73_ISOLATED_NATIVE:-0}" == 1 ]] || { echo '拒绝：仅限已获准隔离回环验收。' >&2; exit 64; }
 artifact_root="$(realpath "${BK_REVIEW73_ARTIFACT_ROOT:-$root}")"
 front=
@@ -14,7 +14,7 @@ if [[ "$mode" == --analytics-compat ]]; then
     analytics_callbacks="$(realpath "${BK_REVIEW72_CALLBACK_RESULT:?提供受控工具回调 JSON 结果}")"
     [[ -s "$analytics_callbacks" && -f "$analytics_callbacks" ]]
 fi
-if [[ "$mode" != --http-source-denied && "$mode" != --analytics-compat ]]; then
+if [[ "$mode" != --http-source-denied && "$mode" != --analytics-compat && "$mode" != --studio-entry-identity ]]; then
     front="$(realpath "${BK_REVIEW73_FRONTEND_DIR:?提供已验复盘前端候选}")"
     [[ -s "$front/tests/store-review-73-signed-gateway.browser.mjs" && -f "$front/node_modules/vite/bin/vite.js" ]]
     : "${PLAYWRIGHT_MODULE:?需要本机 Playwright 入口}" "${CHROMIUM_BIN:?需要本机 Chromium}"
@@ -529,6 +529,62 @@ if [[ "$mode" == --analytics-compat ]]; then
     [[ "$(sale_mysql_root bk_platform_operations -e 'SELECT COUNT(*) FROM store_review_action_receipt')" == 1 ]]
     echo 'UREVIEW72_REVIEW_AND_ANALYTICS_MYSQL_FACTS_UNCHANGED'
     printf 'UREVIEW72_CAPTURED_EXACT_TEST_MODE %s\n' "$mode"
+    exit 0
+fi
+
+
+if [[ "$mode" == --studio-entry-identity ]]; then
+    # 仅本轮全新回环实例的合成挂牌；拒绝路径使用同一真实 ON_SALE 行和另一位用户。
+    [[ "$(sale_mysql_root bk_listing -e "SELECT CONCAT_WS(':',@@bind_address,COUNT(*))
+       FROM listing_info WHERE id IN (87007311,87007312)")" == '127.0.0.1:0' ]]
+    sale_mysql_root bk_listing <<'SQL'
+INSERT INTO listing_info(id,broker_id,owner_user_id,title,address,layout,area,total_price,status,version)
+VALUES
+ (87007311,87007301,87007301,'STUDIO13_SYNTHETIC_A','合成地址甲','2室',80,100,'ON_SALE',1),
+ (87007312,87007301,87007301,'STUDIO13_SYNTHETIC_B','合成地址乙','3室',96,120,'ON_SALE',2);
+SQL
+    listing_before="$(sale_mysql_root bk_listing -e       'SELECT * FROM listing_info WHERE id IN (87007311,87007312) ORDER BY id' | sha256sum)"
+    studio_signing_secret="$(openssl rand -hex 40)"
+    cat > "$w/studio13-agent.yml" <<YML
+agent:
+  rag-consumer:
+    versioned-authorization-required: true
+    key-id: studio13-agent
+    signing-secret: "$studio_signing_secret"
+YML
+    cat > "$w/studio13-listing.yml" <<YML
+listing:
+  rag:
+    versioned-authorization-required: true
+    trusted-callers:
+      studio13-agent:
+        caller-service: agent-service
+        secret: "$studio_signing_secret"
+YML
+    boot listing listing-master-service "$listingport" "$listingrpc" studio13 "${auth_rpc_args[@]}" "${listing_unused_rpc_args[@]}"       "--spring.config.location=file:$w/listing.yml,file:$w/listing-db.yaml,file:$w/studio13-listing.yml"       "--spring.datasource.url=$listingdb"
+    wait_http listing "$listingport" /listings/health
+    studio_listing_interface=com.bkanent.common.rpc.ListingBusinessSourceRpcService
+    studio_export_deadline=$((SECONDS+45))
+    until grep -Fq "Export dubbo service $studio_listing_interface to url dubbo://[::1]:$listingrpc/$studio_listing_interface?" "$logs/listing-studio13.log"; do
+        kill -0 "${children[listing]}" 2>/dev/null && (( SECONDS < studio_export_deadline )) || exit 1
+        sleep 1
+    done
+    boot_platform fixture
+    curl --noproxy '*' --max-time 5 -fsS "http://127.0.0.1:$platformport/.well-known/agent.json"       | python3 -c 'import json,sys; assert json.load(sys.stdin)["name"]=="platform-operations-agent"'
+    mapfile -t studio_unused < <(unused_review_rpcs ListingMasterRpcService RagRetrievalRpcService RagSpaceAdminRpcService RagListingDomainRpcService MemoryRagRpcService)
+    boot agent agent-service "$agentport" "$agentrpc" studio13 "${auth_rpc_args[@]}" "${studio_unused[@]}"       "-D$studio_listing_interface=dubbo://[::1]:$listingrpc/$studio_listing_interface?serialization=fastjson2ctor"       "--spring.datasource.url=$agentdb" "--spring.config.location=file:$w/agent.yml,file:$w/agent-db.yaml,file:$w/studio13-agent.yml"
+    wait_http agent "$agentport" /agent/health
+    python3 "$p/store-review73-signed-gateway.py" "$w/review73-pass" --gateway-port "$gwport"       --mode studio-entry-identity | tee "$logs/studio13-signed.log"
+    [[ "$(sale_mysql_root bk_agent -e "SELECT CONCAT_WS(':',
+       (SELECT COUNT(*) FROM studio_work WHERE owner_id IN ('87007301','87007302')),
+       (SELECT COUNT(*) FROM studio_work WHERE owner_id='87007301' AND context_revision=1 AND ui_revision=1),
+       (SELECT COUNT(*) FROM studio_command WHERE owner_id='87007301' AND kind IN ('LOAD_CONTEXT_LISTINGS','COMPARE_LISTINGS') AND status='COMPLETED'),
+       (SELECT COUNT(*) FROM studio_command),
+       (SELECT COUNT(*) FROM studio_artifact_series WHERE owner_id='87007301' AND current_version=1),
+       (SELECT COUNT(*) FROM studio_artifact_revision),
+       (SELECT COUNT(*) FROM studio_run),(SELECT COUNT(*) FROM studio_message))")" == '2:1:2:2:2:2:0:0' ]]
+    [[ "$(sale_mysql_root bk_listing -e       'SELECT * FROM listing_info WHERE id IN (87007311,87007312) ORDER BY id' | sha256sum)" == "$listing_before" ]]
+    echo 'STUDIO13_NATIVE_TWO_OWNER_READ_RECEIPTS_ZERO_UNAUTHORIZED_WRITES_AND_ORIGINAL_LISTINGS_UNCHANGED_OK'
     exit 0
 fi
 
