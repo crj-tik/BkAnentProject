@@ -99,6 +99,10 @@ public final class MarketingHrMixedReceipt {
             WHERE m.case_ref=? AND m.version_no=? AND m.target_digest=? AND m.draft_effect=? AND m.domain_effect=?
             """,Integer.class,t.source().caseRef().toString(),t.version(),t.binding(),local,aggregate));
     }
+    public String tradeAggregate(UUID ref,long version,String target,String id,String local){
+        String r=new MarketingHrBundleReceipt(jdbc).aggregate(ref,version,target,MarketingHrBundleReceipt.Kind.TRADE_DRAFT,id,local);
+        if(r==null)throw conflict();return r;
+    }
     public String imageAggregate(UUID ref,long version,String target,UUID image,String local){
         return assetAggregate(ref,version,target,image,local,false);
     }

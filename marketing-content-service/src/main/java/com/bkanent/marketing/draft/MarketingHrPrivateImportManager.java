@@ -14,6 +14,8 @@ public final class MarketingHrPrivateImportManager {
     private final CompletedEffect completion;
     private final boolean effectiveOwnerCutoff;
     private final boolean mixed;
+    private com.bkanent.marketing.handoff.MarketingHrSuccessorResponsibility successor;
+    public void bindSuccessor(com.bkanent.marketing.handoff.MarketingHrSuccessorResponsibility s){this.successor=Objects.requireNonNull(s);}
     public MarketingHrPrivateImportManager(JdbcTemplate jdbc,CompletedEffect completion) { this(jdbc,completion,false); }
     public MarketingHrPrivateImportManager(JdbcTemplate jdbc,CompletedEffect completion,boolean effectiveOwnerCutoff) {
         this(jdbc,completion,effectiveOwnerCutoff,false);
@@ -63,6 +65,17 @@ public final class MarketingHrPrivateImportManager {
         // 必须是这张图的现行私用 HTTP 入口。内部预览、站外或别图调用不能借用此许可。
         if (!"gateway".equals(original.callerService()) || !"marketing-content-service".equals(original.audience()) || !"GET".equals(original.method())
                 || !path.equals(original.originalPath()) || !path.equals(original.targetPath()) || !original.query().isEmpty()) throw denied();
+        if(successor!=null){
+            var head=successor.currentPrivate(image);
+            if(head!=null&&head.generation()>1){
+                if(head.holder()!=actor||head.broker()!=c.businessIdentities().get("BROKER")||head.company()!=c.companyId()
+                     ||head.store()!=c.orgStoreId()||requestedHash!=null&&!head.hash().equals(requestedHash))return null;
+                // 已有新经办指针时，不因本案暂未办结而回退到任何前案接手人。
+                requireCompletedImage(head.ref(),head.version(),head.target(),image,head.local());
+                AuthzRequestScope.requireOperation(MarketingDraftWorkflowHandler.WRITE);
+                return new Access(image,head.ref(),head.version(),head.target(),head.local(),head.holder(),head.broker(),head.company(),head.store(),head.author(),head.hash());
+            }
+        }
         var rows=jdbc.query("""
                 SELECT h.case_ref,h.case_version,h.target_digest,h.domain_receipt,h.manager_user_id,h.manager_broker_id,h.company_id,
                   h.original_store,h.author_user_id,h.private_hash FROM marketing_hr_private_import_manager h

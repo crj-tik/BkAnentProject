@@ -20,6 +20,8 @@ public final class MarketingHrTradeContinuation {
             long store,long broker,long listing,long listingVersion,String basis);
     }
     private final CompletedSource completedSource;
+    private com.bkanent.marketing.handoff.MarketingHrSuccessorMember successor;
+    public void bindSuccessor(com.bkanent.marketing.handoff.MarketingHrSuccessorMember s){this.successor=Objects.requireNonNull(s);}
     private final JdbcTemplate jdbc;
     private final MarketingHrPrivateImportManager.CompletedEffect complete;
     public MarketingHrTradeContinuation(JdbcTemplate jdbc,MarketingHrPrivateImportManager.CompletedEffect complete) {
@@ -73,6 +75,35 @@ public final class MarketingHrTradeContinuation {
         var a=AuthzRequestScope.requireCurrent(); var c=a.context();
         if (actor!=AuthzRequestScope.actorId() || c.companyId()==null || c.orgStoreId()==null || c.businessIdentities().get("BROKER")==null
                 || a.snapshot().businessAdmin()) throw denied();
+        if(successor!=null){
+            var base=successor.tradeBase(q.originalDraft());
+            if(base!=null){
+                var head=successor.current(base);
+                if(!head.ref().equals(q.caseRef())||head.version()!=q.caseVersion()||head.holder()!=actor||head.company()!=c.companyId()
+                   ||head.store()!=c.orgStoreId()||head.broker()!=c.businessIdentities().get("BROKER"))throw denied();
+                if(head.generation()>1){
+                    var receipt=new com.bkanent.marketing.handoff.MarketingHrMixedReceipt(jdbc).tradeAggregate(head.ref(),head.version(),head.target(),head.id(),head.local());
+                    var joined=jdbc.query("""
+                         SELECT r.source_system,r.source_id,r.marketing_use,r.content_digest,r.listing_version,r.basis_ref
+                          FROM marketing_hr_trade_draft_store_origin o JOIN marketing_trade_draft d ON d.draft_id=o.draft_id AND d.actor_user_id=o.author_user_id
+                               AND d.current_revision=o.revision_no
+                          JOIN marketing_trade_draft_revision r ON r.draft_id=o.draft_id AND r.revision=o.revision_no
+                               AND r.actor_user_id=o.author_user_id AND r.content_digest=o.content_digest
+                          JOIN marketing_hr_case_version k ON k.case_ref=? AND k.version_no=? AND k.manifest_digest=? AND k.original_store_id=o.store_id AND k.phase='COMPLETE'
+                          WHERE o.draft_id=? AND o.revision_no=? AND o.company_id=? AND o.store_id=? AND o.author_user_id=?
+                            AND NOT EXISTS(SELECT 1 FROM marketing_trade_draft_review w WHERE w.draft_id=r.draft_id AND w.revision=r.revision)
+                            AND NOT EXISTS(SELECT 1 FROM marketing_trade_image_review_packet w WHERE w.draft_id=r.draft_id AND w.revision=r.revision)
+                            AND NOT EXISTS(SELECT 1 FROM marketing_trade_image_candidate w WHERE w.draft_id=r.draft_id AND w.revision=r.revision)
+                          """+(lock?" FOR UPDATE":""),(r,n)->new Scope(q.caseRef(),q.caseVersion(),q.manifestDigest(),head.target(),head.company(),head.store(),
+                            head.broker(),receipt,head.author(),r.getString(1),r.getString(2),r.getString(3),q.originalDraft(),q.originalRevision(),
+                            HexFormat.of().formatHex(r.getBytes(4)),r.getString(5),r.getString(6)),q.caseRef().toString(),q.caseVersion(),q.manifestDigest(),
+                            q.originalDraft(),q.originalRevision(),head.company(),head.store(),head.author());
+                    if(joined.size()!=1||!joined.get(0).digest().equals(q.originalContentDigest())||!head.evidence().equals(q.originalContentDigest()))throw denied();
+                    if(lock&&!head.equals(successor.current(base)))throw conflict();
+                    return joined.get(0);
+                }
+            }
+        }
         var rows=jdbc.query("""
                 SELECT h.manifest_digest,h.target_digest,h.company_id,h.original_store,h.receiver_broker_id,h.domain_receipt,h.outgoing_user_id,
                     r.source_system,r.source_id,r.marketing_use,r.content_digest,r.listing_version,r.basis_ref

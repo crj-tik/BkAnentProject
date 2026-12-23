@@ -18,6 +18,10 @@ final class MarketingHrDirectSourceEffect {
     private final MarketingHrCaseLedger ledger;
     private final Pin market,auth;
     private final Clock clock;
+    private MarketingHrSuccessorResponsibility successor;
+    private MarketingHrSuccessorMember directSuccessors;
+    void bindSuccessor(MarketingHrSuccessorResponsibility s){this.successor=Objects.requireNonNull(s);this.directSuccessors=new MarketingHrSuccessorMember(jdbc);}
+    boolean successivePrivateEnabled(){return successor!=null;}
     private final TransactionTemplate tx;
     MarketingHrDirectSourceEffect(JdbcTemplate jdbc,long company,Pin market,Pin auth,Clock clock) {
         if(company<1||market==null||auth==null||market.key().equals(auth.key())||clock==null)throw denied();
@@ -53,6 +57,17 @@ final class MarketingHrDirectSourceEffect {
             lockWork(t,image);
             lockExact(checked);
             var before=read(image);
+            if(directSuccessors!=null&&before!=null&&!before.target().equals(t.binding())&&before.effect()!=null){
+                var h=directHistory(t,image);if(h.isEmpty())throw conflict();var prior=h.get(h.size()-1);
+                var observed=source(t,image);
+                if(!listed(current.manifest(),observed.item(),observed.draftOnly()?Family.MARKETING_MATERIALS:Family.MARKETING_MATERIAL_RIGHTS))throw conflict();
+                String p=digest("marketing-direct-source:prepared:v1\n"+t.binding()+"\n"+order.sourceDigest()+"\n"+review.digest()+"\n"
+                    +observed.item().opaqueRef()+"\n"+observed.item().versionDigest()+"\n"+act.recipientBroker());
+                if(!prepare)return committedDirectMember(order,act,image,localPrepare);
+                directSuccessors.prepare(t,directSuccessors.directBase(image.toString()),prior,observed.item().versionDigest(),p,act.recipientBroker());
+                directSuccessors.saveDirectFact(t,image.toString(),p,new MarketingHrSuccessorMember.DirectFact(observed.publication(),observed.responsibilityKind(),observed.revision(),observed.hash()));
+                order.verify(market,clock);return p;
+            }
             if(prepare&&before!=null&&before.effect()==null&&!before.target().equals(t.binding())&&releaseEarlier(t,image,before))before=null;
             if(!prepare&&before!=null&&before.effect()!=null){
                 if(!before.target().equals(t.binding())||!before.prepared().equals(localPrepare)
@@ -140,6 +155,54 @@ final class MarketingHrDirectSourceEffect {
     }
 
     record PrivateSource(UUID image,String hash,Item item) { }
+    private void verifyPrevious(MarketingHrSuccessorResponsibility.PrivateHead p){
+        var proof=ledger.completedPredecessor(p.ref(),p.version(),p.target());
+        var t=proof.target();
+        if(t.source().company()!=p.company()||t.originalStore()!=p.store()||t.source().receiver()!=p.holder())throw unavailable();
+        var aggregate=new MarketingHrMixedReceipt(jdbc).imageAggregate(p.ref(),p.version(),p.target(),p.image(),p.local());
+        if(!Objects.equals(aggregate,proof.effective().get(Domain.MARKETING)))throw unavailable();
+        verifyPreviousAuthority(proof,p.holder(),p.broker());
+    }
+    void verifyPreviousMember(MarketingHrSuccessorMember.Head p){
+        var proof=ledger.completedPredecessor(p.ref(),p.version(),p.target());
+        var t=proof.target();
+        if(t.source().company()!=p.company()||t.originalStore()!=p.store()||t.source().receiver()!=p.holder())throw unavailable();
+        var bundle=new MarketingHrBundleReceipt(jdbc);
+        var aggregate=proof.effective().get(Domain.MARKETING);
+        if(aggregate==null)throw unavailable();
+        if(bundle.present(t)){
+            if(!aggregate.equals(bundle.aggregate(p.ref(),p.version(),p.target(),MarketingHrBundleReceipt.Kind.valueOf(p.kind()),p.id(),p.local())))throw unavailable();
+        }else if("DIRECT_SOURCE".equals(p.kind())){
+            if(!aggregate.equals(new MarketingHrMixedReceipt(jdbc).directAggregate(p.ref(),p.version(),p.target(),UUID.fromString(p.id()),p.local())))throw unavailable();
+        }else if(!"STORE_DRAFT".equals(p.kind())||!p.local().equals(aggregate)&&!new MarketingHrMixedReceipt(jdbc).matchesDraft(t,p.local(),aggregate))throw unavailable();
+        verifyPreviousAuthority(proof,p.holder(),p.broker());
+    }
+    private void verifyPreviousAuthority(MarketingHrCaseLedger.CompletedPredecessor proof,long holder,long broker){
+        var t=proof.target();
+        var a=proof.actions().get(Action.RECIPIENT_ACCEPT);var r=proof.actions().get(Action.INDEPENDENT_REVIEW);
+        var x=proof.actions().get(Action.ACTIVATE);
+        var accept=a.action();var review=r.action();var activation=x.action();
+        if(accept.actor()!=holder||review.actor()==holder||review.actor()==t.source().outgoing()
+                ||activation.actor()!=review.actor()
+                ||!activation.request().equals(UUID.nameUUIDFromBytes(("activate:"+t.binding()+":"+review.request()).getBytes(StandardCharsets.US_ASCII))))throw unavailable();
+        var prev=digest(review.digest()+"\n"+String.join("\n",Arrays.stream(Domain.values()).map(proof.prepared()::get).toList()));
+        if(past(t,Action.RECIPIENT_ACCEPT,accept,t.manifestDigest(),a.wire()).recipientBroker()!=broker
+                ||past(t,Action.INDEPENDENT_REVIEW,review,accept.digest(),r.wire()).recipientBroker()!=broker
+                ||past(t,Action.ACTIVATE,activation,prev,x.wire()).recipientBroker()!=broker)throw unavailable();
+    }
+    List<PrivateSource> inheritedPrivate(Target t){
+        if(successor==null)return List.of();
+        var out=new ArrayList<PrivateSource>();
+        for(var id:successor.candidates(t.source().outgoing())){
+            var p=successor.currentPrivate(id);
+            if(p==null||p.company()!=t.source().company())throw unavailable();
+            verifyPrevious(p);
+            if(p.holder()!=t.source().outgoing())continue; // 已经真实交出，不能再充作原人现资产。
+            if(p.store()!=t.originalStore())throw unavailable();
+            out.add(privateSource(t,id));
+        }
+        return List.copyOf(out);
+    }
     private record PrivatePreparation(String version,String target,long manager,long broker,String receipt,String effect) { }
 
     PrivateSource inspectPrivate(Target t,UUID image){
@@ -165,6 +228,32 @@ final class MarketingHrDirectSourceEffect {
             String localPrepare,Checked checked,boolean sole){
         var t=checked.target();var s=checked.source();
             // 保持与导入同一物理主键锁；只改现经办映射，不复制、改写或转公开原图。
+            if(successor!=null){
+                var previous=successor.currentPrivate(image);
+                var exact=successor.localForCase(t,image);
+                if(!checked.prepare()&&exact!=null){
+                    if(!digest("marketing-private-import:effective:v1\n"+localPrepare+"\n"+act.request()+"\n"+order.fence()).equals(exact))throw conflict();
+                    order.verify(market,clock);return exact;
+                }
+                var first=privatePreparation(image);
+                if(previous!=null&&(first==null||!first.target().equals(t.binding()))&&!previous.ref().equals(s.caseRef())){
+                    if(!jdbc.queryForList("SELECT image_uuid FROM marketing_private_image_import WHERE image_uuid=? AND owner_user_id=? FOR UPDATE",
+                             String.class,image.toString(),previous.author()).equals(List.of(image.toString())))throw conflict();
+                    lockExact(checked);
+                    var item=privateSource(t,image);
+                    if(sole)requireSolePrivateCut(checked.current().manifest(),order,item.item());
+                    String prepared=digest("marketing-private-import:prepared:v1\n"+t.binding()+"\n"+order.sourceDigest()+"\n"+order.approvedDecision()
+                         +"\n"+item.item().opaqueRef()+"\n"+item.item().versionDigest()+"\n"+act.recipientBroker());
+                    if(checked.prepare()){
+                        successor.prepare(t,previous,item.item().versionDigest(),prepared,act.recipientBroker());
+                        order.verify(market,clock);return prepared;
+                    }
+                    if(!prepared.equals(localPrepare)||checked.current().phase()!=MarketingHrCaseLedger.Phase.APPLYING)throw conflict();
+                    String effect=digest("marketing-private-import:effective:v1\n"+prepared+"\n"+act.request()+"\n"+order.fence());
+                    successor.apply(t,previous,item.item().versionDigest(),prepared,effect,act.recipientBroker());
+                    order.verify(market,clock);return effect;
+                }
+            }
             if(!jdbc.queryForList("SELECT image_uuid FROM marketing_private_image_import WHERE image_uuid=? AND owner_user_id=? FOR UPDATE",
                     String.class,image.toString(),s.outgoing()).equals(List.of(image.toString())))throw conflict();
             lockExact(checked);
@@ -230,7 +319,10 @@ final class MarketingHrDirectSourceEffect {
         for(var id:ids) {
             var uuid=UUID.fromString(id);
             if(nativeRoot.hasPublication(uuid))lockRootPublication(id);
-            else nativeRoot.privateSource(t,uuid,true);
+            else {
+                var h=directHistory(t,uuid);var last=h.isEmpty()?null:h.get(h.size()-1);
+                nativeRoot.privateSource(t,uuid,true,last==null?t.source().outgoing():last.author(),last==null?null:MarketingHrSuccessorMember.witness(last));
+            }
         }
     }
     private void lockWork(Target t,UUID id){
@@ -238,12 +330,17 @@ final class MarketingHrDirectSourceEffect {
         var root=rootOf(id);
         if(!nativeRoot.hasPublication(UUID.fromString(root))){
             if(!root.equals(id.toString()))throw conflict();
-            nativeRoot.privateSource(t,id,true);return;
+            var h=directHistory(t,id);var last=h.isEmpty()?null:h.get(h.size()-1);
+            nativeRoot.privateSource(t,id,true,last==null?t.source().outgoing():last.author(),last==null?null:MarketingHrSuccessorMember.witness(last));return;
         }
         lockRootPublication(root);
         if(!root.equals(id.toString())&&!Boolean.TRUE.equals(jdbc.queryForObject(
                 "SELECT EXISTS(SELECT 1 FROM marketing_root_derivative_publication WHERE image_uuid=?)",Boolean.class,id.toString())))
-            new MarketingHrNativeLibraryCoverage(jdbc,t.source().company()).exactPrivateAuthored(t,id,"DERIVATIVE",true);
+            {
+                var h=directHistory(t,id);var last=h.isEmpty()?null:h.get(h.size()-1);
+                new MarketingHrNativeLibraryCoverage(jdbc,t.source().company()).exactPrivateAuthored(t,id,"DERIVATIVE",true,
+                    last==null?t.source().outgoing():last.author(),last==null?null:MarketingHrSuccessorMember.witness(last));
+            }
     }
     String prepareBundle(MarketingHrCaseWorkflow.WorkOrder order,UserSeal act,MarketingHrPrivateOnlyScope.Cut observed,
             MarketingHrPrivateOnlyScope scope,MarketingHrWorkflowSaveResponsibility drafts){
@@ -341,8 +438,18 @@ final class MarketingHrDirectSourceEffect {
             if(!bundleMembers(t,now).equals(initial.stream().map(MarketingHrBundleReceipt.Entry::member).toList()))throw conflict();
             for(var entry:initial){
                 if(entry.member().kind()!=MarketingHrBundleReceipt.Kind.DIRECT_SOURCE)continue;
-                var r=read(UUID.fromString(entry.member().id()));
-                if(r==null||r.effect()!=null||!r.target().equals(t.binding())||!r.prepared().equals(entry.prepared())
+                var id=UUID.fromString(entry.member().id());var r=read(id);
+                if(r!=null&&r.effect()!=null&&!r.target().equals(t.binding())&&directSuccessors!=null){
+                    var h=directHistory(t,id);if(h.isEmpty())throw conflict();
+                    var p=directSuccessors.preparedDirect(t,id.toString(),entry.prepared());var observed=source(t,id);
+                    if(!p.equals(new MarketingHrSuccessorMember.DirectFact(observed.publication(),observed.responsibilityKind(),observed.revision(),observed.hash()))
+                         ||!observed.item().versionDigest().equals(entry.member().version()))throw conflict();
+                    var check=jdbc.queryForList("""
+                       SELECT member_prepare FROM marketing_hr_successor_transition WHERE resource_kind='DIRECT_SOURCE' AND resource_id=?
+                         AND case_ref=? AND case_version=? AND target_digest=? AND source_version=? AND receiver_user=? AND receiver_broker=? AND member_effect IS NULL
+                         """,String.class,id.toString(),t.source().caseRef().toString(),t.version(),t.binding(),entry.member().version(),t.source().receiver(),broker);
+                    if(!check.equals(List.of(entry.prepared())))throw conflict();
+                }else if(r==null||r.effect()!=null||!r.target().equals(t.binding())||!r.prepared().equals(entry.prepared())
                     ||!r.sourceVersion().equals(entry.member().version())||r.manager()!=t.source().receiver()||r.broker()!=broker)throw conflict();
             }
         });
@@ -449,6 +556,31 @@ final class MarketingHrDirectSourceEffect {
     }
     private String committedDirectMember(MarketingHrCaseWorkflow.WorkOrder o,UserSeal act,UUID image,String prep){
         var t=o.target();lockWork(t,image);var item=read(image);
+        if(directSuccessors!=null&&item!=null&&item.effect()!=null&&!item.target().equals(t.binding())){
+            var prior=directHistory(t,image);if(prior.isEmpty())throw conflict();var last=prior.get(prior.size()-1);
+            var local=directSuccessors.localForCase("DIRECT_SOURCE",image.toString(),t);
+            String result=digest("marketing-direct-source:effect:v1\n"+prep+"\n"+act.request()+"\n"+o.fence());
+            if(local!=null){if(!result.equals(local))throw conflict();return local;}
+            var frozen=directSuccessors.preparedDirect(t,image.toString(),prep);
+            var sourceVersion=jdbc.queryForList("""
+               SELECT source_version FROM marketing_hr_successor_transition WHERE resource_kind='DIRECT_SOURCE' AND resource_id=?
+                 AND case_ref=? AND case_version=? AND target_digest=? AND receiver_user=? AND receiver_broker=? AND member_prepare=? AND member_effect IS NULL
+               """,String.class,image.toString(),t.source().caseRef().toString(),t.version(),t.binding(),t.source().receiver(),act.recipientBroker(),prep);
+            if(sourceVersion.size()!=1)throw conflict();
+            boolean valid;
+            if(frozen.kind().endsWith("_DRAFT")){
+                var now=new MarketingHrNativeLibraryCoverage(jdbc,t.source().company()).exactPrivateAuthored(t,image,
+                    frozen.kind().replace("_DRAFT",""),true,last.author(),MarketingHrSuccessorMember.witness(last)).nativeEntry().head();
+                valid=now.version()==frozen.revision()&&now.hash().equals(frozen.hash())&&frozen.publication()==null;
+            }else if("ORIGINAL".equals(frozen.kind())){
+                valid=jdbc.queryForList("SELECT image_uuid FROM marketing_draft_image_publication WHERE image_uuid=? AND owner_user_id=? AND image_revision=? AND image_hash=?",
+                    String.class,image.toString(),last.author(),frozen.revision(),frozen.hash()).equals(List.of(frozen.publication()));
+            }else valid="DERIVATIVE".equals(frozen.kind())&&frozen.revision()==1&&jdbc.queryForList(
+                "SELECT publication_id FROM marketing_root_derivative_publication WHERE image_uuid=? AND content_hash=?",String.class,image.toString(),frozen.hash()).equals(List.of(frozen.publication()));
+            if(!valid)throw conflict();
+            directSuccessors.apply(t,directSuccessors.directBase(image.toString()),last,sourceVersion.get(0),prep,result,act.recipientBroker());
+            return result;
+        }
         // 这里只接正式提交时冻结的本域同版责任，不复活权利或替别人下决定。上游即时撤回仍由真实业务判定。
         if(item==null||!Objects.equals(item.prepared(),prep)||!item.target().equals(t.binding())
                 ||item.manager()!=t.source().receiver()||item.broker()!=act.recipientBroker()
@@ -493,8 +625,18 @@ final class MarketingHrDirectSourceEffect {
             if(!id.toString().equals(raw))throw unavailable();
             rows.add(directDerivative(t,id));
         }
+        if(directSuccessors!=null)for(var raw:directSuccessors.candidates("DIRECT_SOURCE",t.source().outgoing(),
+                "SELECT image_uuid AS member FROM marketing_hr_direct_source_responsibility WHERE manager_user=?")){
+            var base=directSuccessors.directBase(raw);if(base==null)throw unavailable();var head=directSuccessors.current(base);
+            verifyPreviousMember(head);
+            if(head.holder()!=t.source().outgoing())continue;
+            if(head.company()!=t.source().company()||head.store()!=t.originalStore())throw unavailable();
+            var id=UUID.fromString(raw);var kind=jdbc.queryForList("SELECT kind FROM marketing_hr_image_origin WHERE image_uuid=?",String.class,raw);
+            if(kind.equals(List.of("ORIGINAL")))rows.add(new Direct(source(t,id),null));
+            else if(kind.equals(List.of("DERIVATIVE")))rows.add(directDerivative(t,id));else throw unavailable();
+        }
         rows.sort(Comparator.comparing(x->x.source().image()));
-        if(rows.stream().map(x->x.source().image()).distinct().count()!=rows.size())throw unavailable();
+        if(rows.size()>64||rows.stream().map(x->x.source().image()).distinct().count()!=rows.size())throw unavailable();
         return List.copyOf(rows);
     }
     private Direct directDerivative(Target t,UUID id){
@@ -535,6 +677,13 @@ final class MarketingHrDirectSourceEffect {
         return privateSource(t,image);
     }
     private PrivateSource privateSource(Target t,UUID image){
+        var prev=successor==null?null:successor.currentPrivate(image);
+        boolean inherited=prev!=null&&!prev.ref().equals(t.source().caseRef());
+        long author=t.source().outgoing();
+        if(inherited){
+            if(prev.company()!=t.source().company()||prev.store()!=t.originalStore()||prev.holder()!=t.source().outgoing())throw unavailable();
+            verifyPrevious(prev);author=prev.author();
+        }
         var rows=jdbc.query("""
            SELECT i.content_hash,o.ingress_digest,o.signed_scope_digest,o.submitted_digest,o.original_broker_id
              FROM marketing_private_image_import i JOIN marketing_hr_private_import_origin o ON o.image_uuid=i.image_uuid
@@ -546,13 +695,18 @@ final class MarketingHrDirectSourceEffect {
               AND NOT EXISTS(SELECT 1 FROM marketing_draft_image_share p WHERE p.image_uuid=i.image_uuid)
               AND NOT EXISTS(SELECT 1 FROM marketing_derivative_application a WHERE a.source_uuid=i.image_uuid)
            """,(r,n)->List.of(r.getString(1),r.getString(2),r.getString(3),r.getString(4),r.getString(5)),image.toString(),
-              t.source().outgoing(),t.source().company(),t.originalStore());
+              author,t.source().company(),t.originalStore());
         if(rows.size()!=1 || rows.get(0).subList(0,4).stream().anyMatch(v->!hash(v)) || !rows.get(0).get(4).matches("[1-9][0-9]{0,18}"))throw unavailable();
         var p=rows.get(0);
         // 与原生三类图库采集使用同一私图别名及提交值；不把内部 UUID 或图字节写进归档。
         var k=digest("marketing-hr-asset-item:v1\n"+HrHandoffCompletionEvidence.caseKey(t.source(),t.originalStore())+"\nEXTERNAL_UPLOAD:"+image);
-        return new PrivateSource(image,p.get(0),new Item(k,digest("marketing-hr-asset-version:v1\n"+k+"\n1\n"+p.get(0)
-                +"\n-\nOWNER\n-\n-\n"+p.get(0)+"\n"+p.get(1)+"\n"+p.get(2)+"\n"+p.get(3))));
+        String witness="marketing-hr-asset-version:v1\n"+k+"\n1\n"+p.get(0)
+                +"\n-\nOWNER\n-\n-\n"+p.get(0)+"\n"+p.get(1)+"\n"+p.get(2)+"\n"+p.get(3);
+        if(inherited){
+            if(!prev.hash().equals(p.get(0)))throw unavailable();
+            witness+="\nCURRENT:"+prev.ref()+":"+prev.version()+":"+prev.target()+":"+prev.local()+":"+prev.sourceVersion()+":"+prev.generation();
+        }
+        return new PrivateSource(image,p.get(0),new Item(k,digest(witness)));
     }
 
     private void requireSolePrivateCut(String manifest,MarketingHrCaseWorkflow.WorkOrder order,Item item){
@@ -630,17 +784,42 @@ final class MarketingHrDirectSourceEffect {
         }
         throw conflict();
     }
+    private List<MarketingHrSuccessorMember.Head> directHistory(Target t,UUID id){
+        if(directSuccessors==null)return List.of();
+        var base=directSuccessors.directBase(id.toString());if(base==null||base.ref().equals(t.source().caseRef()))return List.of();
+        var chain=directSuccessors.history(base);
+        var prior=directSuccessors.localForCase("DIRECT_SOURCE",id.toString(),t)==null?chain.get(chain.size()-1):directSuccessors.previousOf(base,t);
+        if(prior.holder()!=t.source().outgoing()||prior.store()!=t.originalStore()||prior.company()!=t.source().company())throw unavailable();
+        var out=new ArrayList<MarketingHrSuccessorMember.Head>();
+        for(var h:chain){verifyPreviousMember(h);out.add(h);if(h.equals(prior))return List.copyOf(out);}
+        throw unavailable();
+    }
+    List<Item> inheritedDirectAssets(Target t,List<Direct> directs){
+        var out=new ArrayList<Item>();
+        if(directSuccessors!=null)for(var d:directs){
+            var h=directHistory(t,d.source().image());if(!h.isEmpty()){
+                var p=h.get(h.size()-1);
+                out.add(new MarketingHrNativeLibraryCoverage(jdbc,t.source().company()).exactInheritedAsset(t,d.source().image(),
+                    p.author(),MarketingHrSuccessorMember.witness(p)));
+            }
+        }
+        return List.copyOf(out);
+    }
     private Source source(Target t,UUID image){
         if(t==null||image==null)throw denied();
+        var history=directHistory(t,image);
+        var prior=history.isEmpty()?null:history.get(history.size()-1);
+        long author=prior==null?t.source().outgoing():prior.author();
+        String witness=prior==null?null:MarketingHrSuccessorMember.witness(prior);
         var origin=jdbc.queryForList("SELECT kind FROM marketing_hr_image_origin WHERE image_uuid=?",String.class,image.toString());
         if(origin.equals(List.of("ORIGINAL"))){
             var nativeRoot=new MarketingHrNativeRootSource(jdbc);
-            return nativeRoot.hasPublication(image)?nativeRoot.cut(t,image):nativeRoot.privateSource(t,image,false);
+            return nativeRoot.hasPublication(image)?nativeRoot.cut(t,image,author,history):nativeRoot.privateSource(t,image,false,author,witness);
         }
         if(!origin.equals(List.of("DERIVATIVE")))throw unavailable();
         if(Boolean.FALSE.equals(jdbc.queryForObject("SELECT EXISTS(SELECT 1 FROM marketing_root_derivative_publication WHERE image_uuid=?)",
                 Boolean.class,image.toString()))){
-            var info=new MarketingHrNativeLibraryCoverage(jdbc,t.source().company()).exactPrivateAuthored(t,image,"DERIVATIVE",false);
+            var info=new MarketingHrNativeLibraryCoverage(jdbc,t.source().company()).exactPrivateAuthored(t,image,"DERIVATIVE",false,author,witness);
             var head=info.nativeEntry().head();
             return new Source(image,null,head.hash(),info.item(),null,head.version());
         }
@@ -653,7 +832,7 @@ final class MarketingHrDirectSourceEffect {
             JOIN marketing_root_derivative_publication p ON p.image_uuid=d.image_uuid AND p.content_hash=d.content_hash
            WHERE o.kind='DERIVATIVE' AND o.image_uuid=? AND o.company_id=? AND o.original_store=? AND o.author_user=?
           """,(r,n)->List.of(r.getString(1),r.getString(2),r.getString(3),r.getString(4),r.getString(5),r.getString(6),
-                    r.getString(7),r.getString(8),r.getString(9)),image.toString(),s.company(),t.originalStore(),s.outgoing());
+                    r.getString(7),r.getString(8),r.getString(9)),image.toString(),s.company(),t.originalStore(),author);
         if(nativeRows.size()!=1)throw unavailable();
         var anchor=nativeRows.get(0);
         // 追溯原申请、原决定和授权/撤回；不从旧请求方门店倒推素材原属。
@@ -672,7 +851,13 @@ final class MarketingHrDirectSourceEffect {
         if(rights.size()>64 || rights.stream().anyMatch(r->!"1".equals(r.get(2))||!anchor.get(1).equals(r.get(3))
                 ||!anchor.get(0).equals(r.get(8))||!anchor.get(5).equals(r.get(9))))throw unavailable();
         String k=digest("marketing-direct-source:item:v1\n"+HrHandoffCompletionEvidence.caseKey(s,t.originalStore())+"\n"+image);
-        var frame=new StringBuilder();anchor.forEach(x->append(frame,x));rights.forEach(row->row.forEach(x->append(frame,x)));
+        var frame=new StringBuilder();anchor.forEach(x->append(frame,x));
+        for(var row:rights){
+            if(row.get(10)!=null&&!Long.toString(author).equals(row.get(11))&&(history.isEmpty()||history.stream().noneMatch(h->
+                 directSuccessors.decision(h,anchor.get(0),row.get(10),Long.parseLong(row.get(11))))))throw unavailable();
+            row.forEach(x->append(frame,x));
+        }
+        if(witness!=null)append(frame,witness);
         return new Source(image,anchor.get(0),anchor.get(1),new Item(k,AuthzCanonicalHash.bodyHash(frame.toString().getBytes(StandardCharsets.UTF_8))),null,1);
     }
     private static void append(StringBuilder s,String x){ if(x==null)s.append("-1:");else s.append(x.length()).append(':').append(x); }
@@ -687,7 +872,10 @@ final class MarketingHrDirectSourceEffect {
         return false;
     }
     private UserSeal past(Target t,Action kind,MarketingHrCaseLedger.ActorAction stored,String prior){
-        var a=ledger.storedAuthority(t,kind).split("\n",-1);
+        return past(t,kind,stored,prior,ledger.storedAuthority(t,kind));
+    }
+    private UserSeal past(Target t,Action kind,MarketingHrCaseLedger.ActorAction stored,String prior,String authority){
+        var a=authority.split("\n",-1);
         if(a.length!=7)throw denied();
         try{
             var sig=new UserSeal(kind,t.binding(),stored.request(),stored.actor(),Long.parseLong(a[6]),a[0],a[3],

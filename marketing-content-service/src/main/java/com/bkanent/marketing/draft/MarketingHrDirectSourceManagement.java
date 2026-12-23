@@ -10,6 +10,8 @@ public final class MarketingHrDirectSourceManagement {
     private final JdbcTemplate jdbc;
     private final MarketingHrPrivateImportManager.CompletedEffect completion;
     private final boolean mixed;
+    private com.bkanent.marketing.handoff.MarketingHrSuccessorMember successor;
+    public void bindSuccessor(com.bkanent.marketing.handoff.MarketingHrSuccessorMember s){this.successor=Objects.requireNonNull(s);}
     public MarketingHrDirectSourceManagement(JdbcTemplate jdbc,MarketingHrPrivateImportManager.CompletedEffect completion) {
         this(jdbc,completion,false);
     }
@@ -27,6 +29,17 @@ public final class MarketingHrDirectSourceManagement {
         return e;
     }
     private Entry rawEntry(UUID image) {
+        if(successor!=null){
+            var base=successor.directBase(image.toString());
+            if(base!=null){
+                var current=successor.current(base);
+                if(current.generation()>1){
+                    var f=successor.directFact(current);
+                    return new Entry(image,f.publication(),f.hash(),current.author(),current.ref(),current.version(),current.target(),
+                        current.company(),current.store(),current.holder(),current.broker(),current.local(),f.kind(),f.revision());
+                }
+            }
+        }
         var list=jdbc.query("""
             SELECT publication_id,parent_hash,author_user,case_ref,case_version,target_digest,company_id,original_store,
                    manager_user,manager_broker,effect_receipt,source_kind,source_revision
@@ -122,6 +135,22 @@ public final class MarketingHrDirectSourceManagement {
     }
     boolean issued(UUID image,UUID publication,String hash,long author,String decision,long issuer) {
         if(issuer==author)return true;  // 旧发证人不变；新现经办不是原许可签发人。
+        if(successor!=null){
+            var base=successor.directBase(image.toString());
+            if(base!=null){
+                var chain=successor.history(base);
+                if(base.author()!=author)return false;
+                for(var h:chain)if(h.holder()==issuer){
+                    var f=successor.directFact(h);
+                    if(publication!=null&&(!publication.toString().equals(f.publication())||!hash.equals(f.hash())))continue;
+                    if(!successor.decision(h,f.publication(),decision,issuer))continue;
+                    var historic=new Entry(image,f.publication(),f.hash(),h.author(),h.ref(),h.version(),h.target(),
+                        h.company(),h.store(),h.holder(),h.broker(),h.local(),f.kind(),f.revision());
+                    requireComplete(historic);return true;
+                }
+                return false;
+            }
+        }
         var e=entry(image,publication,hash,author);
         if(e==null || e.effect()==null || issuer!=e.manager())return false;
         var facts=jdbc.queryForList("""
@@ -153,7 +182,14 @@ public final class MarketingHrDirectSourceManagement {
                     ||!Long.valueOf(effective.broker()).equals(signed.businessIdentities().get("BROKER"))
                     ||AuthzRequestScope.actorId()!=effective.manager())throw denied();
             requireComplete(effective);
-            return new WorkHolder(effective.manager(),Math.addExact(1,effective.version()),
+            long ownershipVersion=Math.addExact(1,effective.version());
+            if(successor!=null){var base=successor.directBase(image.toString());
+                if(base!=null)ownershipVersion=successor.authorityVersion(successor.current(base));}
+            if(issuing&&successor!=null&&Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM marketing_hr_successor_transition h JOIN marketing_hr_case_version v ON v.case_ref=h.case_ref AND v.version_no=h.case_version
+                  WHERE h.resource_kind='DIRECT_SOURCE' AND h.resource_id=? AND h.member_effect IS NULL AND v.phase IN ('APPROVED','APPLYING'))
+                """,Boolean.class,image.toString())))throw conflict();
+            return new WorkHolder(effective.manager(),ownershipVersion,
                     effective.ref()+"/"+effective.version(),activationTime(effective));
         }
         if(effective!=null) {

@@ -18,8 +18,9 @@ import org.springframework.transaction.support.TransactionTemplate;
 final class AgentHrBusinessDomain {
     private static final List<Family> FAMILIES=Arrays.stream(Family.values()).filter(f->f.domain()==Domain.AGENT).toList();
     record Row(Family family,String run,String request,Item item,Long plan,Long login) { }
-    record Cut(List<Row> rows,boolean unknown,List<HrHandoffStoreDraftJoin.Link> savedDraftLinks) {
-        Cut(List<Row> rows,boolean unknown){this(rows,unknown,List.of());}
+    record Cut(List<Row> rows,boolean unknown,List<HrHandoffStoreDraftJoin.Link> savedDraftLinks,Map<String,AgentHrScopeAdmission.Prior> inherited) {
+        Cut(List<Row> rows,boolean unknown){this(rows,unknown,List.of(),Map.of());}
+        Cut(List<Row> rows,boolean unknown,List<HrHandoffStoreDraftJoin.Link> links){this(rows,unknown,links,Map.of());}
         private String coverage(Family family,Target t){
             if(!savedDraftLinks.isEmpty()&&family==Family.AGENT_RECOVERY_AND_OTHER_WORK)
                 return savedDraftLinks.size()==1?savedDraftLinks.get(0).pair():HrHandoffStoreDraftJoin.coverage(savedDraftLinks);
@@ -74,16 +75,20 @@ final class AgentHrBusinessDomain {
         } catch(org.springframework.dao.DataAccessException|org.springframework.transaction.TransactionException noNativeSource){throw unavailable();}
     }
     private Cut boundedCut(Target t,boolean lock,long cutAt){
-        if(verifiedVacant(t))return new Cut(List.of(),false);
-        if(!linkedStoreSave||admission==null)throw unavailable();
+        if(admission==null){if(verifiedVacant(t))return new Cut(List.of(),false);throw unavailable();}
+        var scope=admission.lineage(t);
+        if(admission.closedExceptDrafts(t,List.of(),scope))return new Cut(List.of(),false);
+        if(!linkedStoreSave)throw unavailable();
         // 全量真实、无活租约的 SAVE 恢复逐项入账；不接旧 session、登录或发布动作。
-        var captured=drafts.cut(t,cutAt,lock);
-        if(captured.unknown()||captured.items().isEmpty()||captured.items().size()>64)throw unavailable();
+        var captured=drafts.cut(t,cutAt,lock,scope.inherited(),scope.retired());
+        if(captured.unknown()||captured.items().isEmpty()||captured.items().size()>64
+                ||captured.items().stream().anyMatch(x->scope.inherited().containsKey(x.run())&&!scope.inherited().get(x.run()).request().equals(x.request())))throw unavailable();
         var keys=captured.items().stream().map(x->new AgentHrScopeAdmission.DraftKey(x.run(),x.request())).toList();
-        if(!admission.closedExceptDrafts(t,keys))throw unavailable();
-        var rows=captured.items().stream().map(d->new Row(Family.AGENT_RECOVERY_AND_OTHER_WORK,d.run(),d.request(),d.item(),null,null)).toList();
+        if(!admission.closedExceptDrafts(t,keys,scope))throw unavailable();
+        var rows=captured.items().stream().map(d->new Row(Family.AGENT_RECOVERY_AND_OTHER_WORK,d.run(),d.request(),scope.inherited().containsKey(d.run())
+                ?new Item(d.item().opaqueRef(),digest(d.item().versionDigest()+"\n"+scope.inherited().get(d.run()).binding())):d.item(),null,null)).toList();
         var links=HrHandoffStoreDraftJoin.ordered(captured.items().stream().map(AgentHrDraftBusinessOrigin.Recovery::link).toList());
-        return new Cut(rows,false,links);
+        return new Cut(rows,false,links,scope.inherited());
     }
     private boolean verifiedVacant(Target t){
         if(admission!=null)return admission.vacant(t);
@@ -168,6 +173,7 @@ final class AgentHrBusinessDomain {
                     UPDATE agent_hr_business_domain_state SET effect_receipt=?
                      WHERE case_ref=? AND version_no=? AND target_digest=? AND prepared_receipt=? AND effect_receipt IS NULL
                     """,result,ref,t.version(),t.binding(),prepared)!=1)throw conflict();
+            if(admission!=null)for(var row:cut.rows())admission.advance(t,row,cut.inherited().get(row.run()));
             o.verify(marketing,auth,clock.instant());return result;
         }));
     }

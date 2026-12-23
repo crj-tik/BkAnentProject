@@ -16,6 +16,11 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 public final class CustomerHrLifecycleCoverage {
     public static final String SWITCH="handoff.hr-rehearsal.customer-lifecycle-enabled";
     private final JdbcTemplate jdbc;
+    private CustomerHrCaseBusinessFence completed;
+    @org.springframework.beans.factory.annotation.Autowired
+    void completedResponsibility(org.springframework.beans.factory.ObjectProvider<CustomerHrCaseBusinessFence> source) {
+        completed=source.getIfAvailable();
+    }
     public CustomerHrLifecycleCoverage(JdbcTemplate jdbc,Environment env) {
         if (!"127.0.0.1".equals(env.getProperty("server.address"))) throw new IllegalStateException("仅允许隔离回环的客户生命周期取证");
         this.jdbc=Objects.requireNonNull(jdbc);
@@ -40,12 +45,27 @@ public final class CustomerHrLifecycleCoverage {
         catch (AuthzException absent) { if (absent.code()==AuthzErrorCode.PERMISSION_DENIED) return; throw absent; }
         if (!"gateway".equals(bind.callerService()) || !"customer-service".equals(bind.audience()) || !method.equals(bind.method())
                 || !bind.query().isEmpty() || !path.equals(bind.originalPath()) || !path.equals(bind.targetPath())) return;
-        var source=jdbc.queryForObject("""
-                SELECT COUNT(*) FROM customer_hr_creation_coverage WHERE item_kind=? AND resource_id=? AND company_id=?
-                   AND operation_actor_id=? AND asset_owner_at_create=? AND original_store_id=?
-                   AND ingress_digest IS NOT NULL AND source_primary_digest IS NOT NULL AND source_secondary_digest IS NOT NULL
-                """,Integer.class,kind,resource,company,actor,actor,store);
-        if (!Integer.valueOf(1).equals(source)) return;
+        var origins=jdbc.query("""
+                SELECT c.operation_actor_id,
+                       CASE WHEN c.item_kind='PROFILE' THEN o.initial_broker_id ELSE q.broker_id END
+                  FROM customer_hr_creation_coverage c
+                  JOIN customer_profile_original_store o ON o.profile_id=c.profile_id
+                   AND o.company_id=c.company_id AND o.store_org_id=c.original_store_id
+                  LEFT JOIN customer_inquiry_day_store_origin q ON q.inquiry_id=c.inquiry_id
+                   AND q.company_id=c.company_id AND q.current_store_org_id=c.original_store_id
+                 WHERE c.item_kind=? AND c.resource_id=? AND c.company_id=? AND c.original_store_id=?
+                   AND c.operation_actor_id=c.asset_owner_at_create
+                   AND (c.item_kind='PROFILE' AND o.initial_owner_user_id=c.operation_actor_id
+                    OR c.item_kind='INQUIRY' AND q.actor_user_id=c.operation_actor_id
+                       AND c.source_primary_digest=q.command_digest AND c.source_secondary_digest=q.receipt_digest
+                       AND c.ingress_digest=q.ingress_body_hash)
+                   AND c.ingress_digest IS NOT NULL AND c.source_primary_digest IS NOT NULL AND c.source_secondary_digest IS NOT NULL
+                """,(r,n)->new CustomerHrCompletedLineage.Party(r.getLong(1),r.getLong(2)),kind,resource,company,store);
+        if(origins.size()!=1||!origins.get(0).valid())return;
+        var permitted=origins.get(0);
+        var current=new CustomerHrCompletedLineage.Party(actor,broker);
+        // 原建档人不改；接手人关闭事项要有旧案正式完成并仍是当前签名本人。
+        if(!current.equals(permitted)&&(completed==null||!completed.sameCompletedHolder(kind,resource,permitted,current)))return;
         var events=jdbc.query("""
                 SELECT event_id,before_owner,before_broker,before_deleted,before_status,after_owner,after_broker,after_deleted,after_status,edge
                 FROM customer_hr_lifecycle_event WHERE item_kind=? AND resource_id=? ORDER BY event_id DESC LIMIT 1

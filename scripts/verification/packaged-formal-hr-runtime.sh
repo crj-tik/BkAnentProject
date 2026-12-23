@@ -26,6 +26,7 @@ hr_full_scope_args(){
         "--$q.listing-case-execution-enabled=true" "--$q.listing-physical-vacancy-enabled=true" "--$q.listing-scope-admission-enabled=true"
         "--$q.agent-case-execution-enabled=true" "--$q.agent-physical-vacancy-enabled=true" "--$q.agent-scoped-admission-enabled=true"
         "--$pfx.marketing.private-key-file=$w/hr-case-marketing.pem" "--$pfx.source-marketing.private-key-file=$w/source-marketing.pem")
+    if [[ "${hr_repeat_probe:-0}" == 1 ]]; then hr_marketing_props+=("--$q.case-source-diagnostic=true"); fi
     if [[ "$hr_nonempty_probe" == 1 || "$hr_combined_probe" == 1 ]]; then hr_listing_props+=("--$q.listing-formal-appointment-case-enabled=true"); fi
     if [[ "$hr_combined_probe" == 1 ]]; then hr_listing_props+=("--$q.listing-linked-returned-transfer-enabled=true"); fi
     if [[ "${hr_multimember_probe:-0}" == 1 ]]; then hr_listing_props+=("--$q.listing-linked-pending-signing-enabled=true"); fi
@@ -110,6 +111,8 @@ hr_full_prepare_native(){
     local c="$w/hr-full-java"
     [[ "$mode" == --source-only && "$(sale_mysql_root -e 'SELECT @@bind_address')" == 127.0.0.1 && "$(sale_mysql_root -e 'SELECT @@version')" == 8.4.11 ]]
     printf 'DISPOSABLE_FORMAL_HR_V1\n' > "$w/hr-full-isolated"
+    if [[ "${hr_repeat_probe:-0}" == 1 ]]; then : > "$w/hr-full-successor-reuse"; fi
+    if [[ "${hr_repeat_visibility_only:-0}" == 1 ]]; then : > "$w/hr-repeat-visibility-only"; fi
     if [[ "${hr_legacy_work_grant_probe:-0}" == 1 ]]; then printf '%s\n' 'ISOLATED_LEGACY_WORK_GRANTS_ONLY' > "$w/hr-legacy-work-grant"; fi
     if [[ "${hr_completed_trade_probe:-0}" == 1 ]]; then printf '%s\n' 'ISOLATED_COMPLETED_TRADE_SOURCE_AND_CONTINUATION' > "$w/hr-completed-trade-continuation"; fi
     if [[ "${hr_internal_case_mq_probe:-0}" == 1 ]]; then printf '%s\n' 'ISOLATED_ORIGINAL_DEPARTMENT_CASE_MQ' > "$w/hr-internal-case-mq"; fi
@@ -333,6 +336,16 @@ INSERT INTO user_account(id,username,password_hash,display_name,role_code,tenant
 INSERT INTO auth_user_authorization_state(user_id,status) VALUES(216,'ACTIVE');
 INSERT INTO auth_user_role(user_id,role_id) VALUES (216,13);
 INSERT INTO auth_user_business_identity VALUES(216,'BROKER',416);
+SQL
+    fi
+    if [[ "${hr_repeat_probe:-0}" == 1 ]]; then
+        # 仅同一轮合成第三经纪，复用既有 Broker 角色；不授房源全读或新的授权点。
+        sale_mysql_root bk_auth <<'SQL'
+INSERT INTO user_account(id,username,password_hash,display_name,role_code,tenant_code,business_admin)
+ SELECT 236,'pilot-hr-repeat-successor',password_hash,'合成下一接手人','BROKER',tenant_code,0 FROM user_account WHERE id=103;
+INSERT INTO auth_user_authorization_state(user_id,status) VALUES(236,'ACTIVE');
+INSERT INTO auth_user_role(user_id,role_id) VALUES(236,13);
+INSERT INTO auth_user_business_identity VALUES(236,'BROKER',436);
 SQL
     fi
     mkdir -p "$c/auth" "$c/marketing" "$c/classes"
@@ -645,6 +658,201 @@ hr_site_tail_count(){
     [[ "$actual" == "$expected" ]]
 }
 
+hr_repeat_case_snapshot() {
+    local old=$1
+    sale_mysql_root bk_marketing -e "
+        SELECT case_ref,body_digest,reason_digest,company_id,kind,outgoing_user_id,proposed_receiver_user_id,case_state,registered_ms
+          FROM marketing_hr_handoff_request WHERE case_ref='$old';
+        SELECT version_no,original_store_id,manifest_digest,SHA2(manifest,256),phase
+          FROM marketing_hr_case_version WHERE case_ref='$old' ORDER BY version_no;
+        SELECT version_no,action_name,actor_id,request_id,action_digest,SHA2(auth_wire,256)
+          FROM marketing_hr_case_user_action WHERE case_ref='$old' ORDER BY version_no,action_name;
+        SELECT version_no,domain_name,effect_name,receipt_id FROM marketing_hr_case_domain_receipt
+          WHERE case_ref='$old' ORDER BY version_no,domain_name,effect_name;"
+}
+hr_repeat_second_heads() {
+    local first=$1 second=$2 version=$3
+    # 逐域对账独立案的接手关系，不把只读老回执误当成现经办。
+    [[ "$(sale_mysql_root bk_customer -e "SELECT COUNT(*) FROM customer_hr_case_fence
+        WHERE case_ref='$second' AND version_no=$version AND original_owner=105 AND next_owner=236 AND next_broker=436")" == 6 ]]
+    [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*),COUNT(DISTINCT member_kind) FROM listing_hr_successor_handler
+        WHERE case_ref='$second' AND version_no=$version AND previous_actor=105 AND next_actor=236 AND next_broker=436
+          AND original_actor=103 AND original_store=881 AND effect_id IS NOT NULL" | tr '	' ':')" == 3:3 ]]
+    [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*),COUNT(DISTINCT t.resource_kind)
+        FROM marketing_hr_successor_transition t JOIN marketing_hr_successor_head h ON h.resource_kind=t.resource_kind
+          AND h.resource_id=t.resource_id AND h.case_ref=t.case_ref AND h.case_version=t.case_version AND h.generation=t.generation
+        WHERE t.case_ref='$second' AND t.case_version=$version AND t.prev_case_ref='$first' AND t.original_store=881
+          AND t.original_actor=103 AND t.outgoing_user=105 AND t.receiver_user=236 AND t.receiver_broker=436
+          AND t.generation=2 AND t.member_effect IS NOT NULL" | tr '	' ':')" == 2:2 ]]
+    [[ "$(sale_mysql_root bk_agent -e "SELECT COUNT(DISTINCT i.case_ref),COUNT(h.case_ref) FROM agent_hr_business_domain_items i
+        LEFT JOIN agent_hr_current_member h ON h.case_ref=i.case_ref AND h.version_no=i.version_no
+           AND h.original_run=i.original_run AND h.family=i.family AND h.case_ref='$second' AND h.version_no=$version
+        WHERE i.case_ref IN ('$first','$second') AND i.family='AGENT_RECOVERY_AND_OTHER_WORK'
+          AND i.original_run='hr-linked-store-draft' AND i.original_request='hr-linked-save-one'" | tr '	' ':')" == 2:1 ]]
+}
+hr_launch_linked_cold_app(){
+    local name=$1
+    if [[ "$name" == customer && "${hr_repeat_probe:-0}" == 1 ]]; then
+        launch_packaged_app "$name" --handoff.hr-rehearsal.customer-visibility-transport-probe=true
+    elif [[ "$name" == customer && "${hr_shared_root_probe:-0}" == 1 ]]; then
+        # 只留本机合成请求的方法、路径、状态；不记录认证头、查询或正文。
+        launch_packaged_app "$name" --handoff.hr-rehearsal.customer-cold-visibility-diagnostic=true \
+            --server.tomcat.accesslog.enabled=true "--server.tomcat.accesslog.directory=$logs" \
+            --server.tomcat.accesslog.prefix=customer-hr-cold-business-access --server.tomcat.accesslog.file-date-format= \
+            "--server.tomcat.accesslog.pattern=%m %U %s" --server.tomcat.accesslog.buffered=false
+    else
+        launch_packaged_app "$name"
+    fi
+    wait_frontend_mq_app_rpc "$name"
+}
+hr_wait_repeat_customer_transport(){
+    local service_log="$logs/customer$app_stage.log" held_pid="${app_pids[customer]}"
+    local until=$((SECONDS+35))
+    while ! grep -Eq 'HR_ISOLATED_CUSTOMER_VISIBILITY_TRANSPORT_READY elapsed_ms=[0-9]+$' "$service_log"; do
+        if (( SECONDS>=until )) || ! kill -0 "$held_pid" 2>/dev/null; then
+            printf '%s\n' '隔离 Customer 原生可见性回声未就绪，不开始业务验收' >&2
+            return 1
+        fi
+        sleep .25
+    done
+    kill -0 "$held_pid" 2>/dev/null
+}
+hr_launch_all_linked_cold(){
+    local a
+    local order=(auth customer listing marketing memory agent gateway)
+    if [[ "${hr_repeat_probe:-0}" == 1 ]]; then
+        # 只针对双案原生验收让真实提供者先启动，再由 Customer 同一代理完成传输回声。
+        order=(auth listing marketing customer memory agent gateway)
+    fi
+    for a in "${order[@]}"; do
+        hr_launch_linked_cold_app "$a"
+        if [[ "$a" == customer && "${hr_repeat_probe:-0}" == 1 ]]; then hr_wait_repeat_customer_transport; fi
+    done
+}
+hr_read_linked_cold(){
+    local phase=$1 status
+    if BK_HR_SHARED_COLD_LOG="$logs/marketing$app_stage.log" \
+        BK_HR_SHARED_CUSTOMER_COLD_LOG="$logs/customer$app_stage.log" \
+        BK_HR_SHARED_CUSTOMER_COLD_ACCESS="$logs/customer-hr-cold-business-access.log" \
+        python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" "$phase"; then
+        return 0
+    else
+        status=$?
+        # 仍按原失败退出；只让已经在途的只读 RPC 写完诊断，避免清理 MySQL 掩盖首个故障。
+        if [[ "${hr_repeat_probe:-0}" == 1 ]]; then sleep 2; fi
+        return "$status"
+    fi
+}
+hr_repeat_second_approval_state(){
+    local ref="$1" version="$2" digest="$3" accept="$4" approve="$5"
+    local uuid='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    [[ "$ref" =~ $uuid && "$version" =~ ^[1-9][0-9]{0,17}$ && "$digest" =~ ^[0-9a-f]{64}$ &&
+       "$accept" =~ $uuid && "$approve" =~ $uuid && "$accept" != "$approve" ]] || return 1
+    sale_mysql_root bk_marketing -e "
+        SET SESSION MAX_EXECUTION_TIME=1500;
+        SELECT CONCAT_WS(':',v.phase,
+           (SELECT COUNT(*) FROM marketing_hr_case_user_action a WHERE a.case_ref=v.case_ref AND a.version_no=v.version_no
+                AND a.action_name='RECIPIENT_ACCEPT' AND a.actor_id=236 AND a.request_id='$accept' AND a.auth_wire IS NOT NULL),
+           (SELECT COUNT(*) FROM marketing_hr_case_user_action a WHERE a.case_ref=v.case_ref AND a.version_no=v.version_no
+                AND a.action_name='INDEPENDENT_REVIEW' AND a.actor_id=213 AND a.request_id='$approve' AND a.auth_wire IS NOT NULL),
+           (SELECT COUNT(*) FROM marketing_hr_case_user_action a WHERE a.case_ref=v.case_ref AND a.version_no=v.version_no
+                AND a.action_name='ACTIVATE' AND a.actor_id=213 AND a.auth_wire IS NOT NULL),
+           (SELECT COUNT(*) FROM marketing_hr_case_user_action a WHERE a.case_ref=v.case_ref AND a.version_no=v.version_no),
+           (SELECT COUNT(*) FROM marketing_hr_case_domain_receipt r WHERE r.case_ref=v.case_ref AND r.version_no=v.version_no AND r.effect_name='PREPARED_NO_EFFECT'),
+           (SELECT COUNT(*) FROM marketing_hr_case_domain_receipt r WHERE r.case_ref=v.case_ref AND r.version_no=v.version_no AND r.effect_name='EFFECTIVE'),
+           (SELECT COUNT(DISTINCT r.receipt_id) FROM marketing_hr_case_domain_receipt r WHERE r.case_ref=v.case_ref AND r.version_no=v.version_no))
+         FROM marketing_hr_case_version v JOIN marketing_hr_handoff_request h ON h.case_ref=v.case_ref
+         WHERE v.case_ref='$ref' AND v.version_no=$version AND v.manifest_digest='$digest' AND v.original_store_id=881
+           AND h.company_id=50 AND h.outgoing_user_id=105 AND h.proposed_receiver_user_id=236
+           AND v.version_no=(SELECT MAX(k.version_no) FROM marketing_hr_case_version k WHERE k.case_ref=v.case_ref);"
+}
+hr_trace_repeat_second_approval(){
+    local observe="$1" ref version digest accept approve extra observed prior= until=$((SECONDS+15))
+    read -r ref version digest accept approve extra < "$w/hr-successor-approval-sent" || return 1
+    [[ -z "$extra" && "$ref" == "$(cat "$w/hr-full-successor-case-ref")" ]] || return 1
+    while :; do
+        observed=$(hr_repeat_second_approval_state "$ref" "$version" "$digest" "$accept" "$approve") || return 1
+        if [[ "$observed" != "$prior" ]]; then
+            if [[ "$observed" =~ ^(ACCEPTED|APPROVED|APPLYING|COMPLETE|REJECTED|STALE):[0-9]:[0-9]:[0-9]:[0-9]:[0-9]:[0-9]:[0-9]$ ]]; then
+                printf 'HR_REPEAT_SECOND_APPROVAL_PHYSICAL phase_and_receipt_counts=%s\n' "$observed"
+            else
+                printf '%s\n' 'HR_REPEAT_SECOND_APPROVAL_PHYSICAL no_exact_case_evidence' >&2
+                return 1
+            fi
+            prior="$observed"
+        fi
+        [[ "$observed" != 'COMPLETE:1:1:1:3:4:4:8' ]] || return 0
+        [[ "$observe" == 1 ]] || return 1
+        # 同案原批准只能向前闭合。无权、错键、终止或结构不符不是可等待状态。
+        case "$observed" in
+            ACCEPTED:1:0:0:1:0:0:0|APPROVED:1:1:0:2:[0-4]:0:[0-4]|APPLYING:1:1:1:3:4:[0-3]:[4-7]) ;;
+            *) return 1 ;;
+        esac
+        (( SECONDS < until )) || return 1
+        sleep .25
+    done
+}
+verify_repeat_linked_hr() {
+    local first=$1 a second version result
+    hr_repeat_case_snapshot "$first" > "$w/hr-repeat-first-history.before"
+    python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" successor-seed
+    hr_linked_immutable_source > "$w/hr-repeat-original-sources.before"
+    hr_full_jvm trigger-successor
+    if BK_HR_REPEAT_MARKETING_AUTH_LOG="$logs/marketing$app_stage.log" \
+        BK_HR_SHARED_CUSTOMER_COLD_LOG="$logs/customer$app_stage.log" \
+        BK_HR_SHARED_CUSTOMER_COLD_ACCESS="$logs/customer-hr-cold-business-access.log" \
+        python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" successor-warm; then
+        hr_trace_repeat_second_approval 0
+    else
+        result=$?
+        [[ "$result" == 79 ]] || return "$result"
+        # 只等待原一次审核的确定落库与四域回执，不重发，也不把审批中当成功。
+        hr_trace_repeat_second_approval 1 || return "$result"
+        python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" successor-observe-approved
+        echo HR_REPEAT_SECOND_APPROVAL_EXACT_ORIGINAL_KEY_AND_EIGHT_RECEIPTS_AFTER_SOCKET_TIMEOUT_OK
+    fi
+    second=$(cat "$w/hr-full-successor-case-ref")
+    [[ "$second" =~ ^[0-9a-f-]{36}$ && "$second" != "$first" ]]
+    version=$(python3 -c 'import json,sys; n=json.load(open(sys.argv[1]))["version"]; assert type(n) is int and n>0; print(n)' "$w/hr-successor-expected")
+    [[ "$version" =~ ^[1-9][0-9]{0,17}$ ]]
+    [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_handoff_request WHERE company_id=50 AND
+        ((case_ref='$first' AND outgoing_user_id=103 AND proposed_receiver_user_id=105) OR
+         (case_ref='$second' AND outgoing_user_id=105 AND proposed_receiver_user_id=236))")" == 2 ]]
+    [[ "$(sale_mysql_root bk_marketing -e "SELECT CONCAT(v.phase,':',COUNT(DISTINCT r.domain_name)) FROM marketing_hr_case_version v
+        JOIN marketing_hr_case_domain_receipt r ON r.case_ref=v.case_ref AND r.version_no=v.version_no AND r.effect_name='EFFECTIVE'
+        WHERE v.case_ref='$second' AND v.version_no=$version AND v.original_store_id=881 GROUP BY v.phase")" == COMPLETE:4 ]]
+    [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(DISTINCT r.receipt_id) FROM marketing_hr_case_domain_receipt r
+        WHERE r.effect_name='EFFECTIVE' AND r.case_ref IN ('$first','$second')")" == 8 ]]
+    hr_repeat_second_heads "$first" "$second" "$version"
+    hr_repeat_case_snapshot "$second" > "$w/hr-repeat-second-history.before"
+    diff -q "$w/hr-repeat-first-history.before" <(hr_repeat_case_snapshot "$first")
+    diff -q "$w/hr-repeat-original-sources.before" <(hr_linked_immutable_source)
+    echo HR_ORDINARY_SECOND_CASE_TWO_DISTINCT_FOUR_DOMAIN_RECEIPTS_OLD_CASE_UNCHANGED_OK
+    stop_packaged_apps
+    kill "$redis_pid"
+    wait "$redis_pid" || true
+    redis_pid=
+    [[ ! -e "$w/dump.rdb" && ! -e "$w/appendonlydir" ]]
+    local logs="$logs/hr-successor-cold"
+    mkdir -m 700 "$logs"
+    restart_sale_mysql
+    start_sale_redis cold
+    app_stage=-hr-successor-cold
+    hr_launch_all_linked_cold
+    [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_v2_publication_queue_attempt')" == 0 ]]
+    hr_read_linked_cold successor-cold
+    hr_repeat_second_heads "$first" "$second" "$version"
+    [[ "$(sale_mysql_root bk_agent -e 'SELECT COUNT(*) FROM agent_supervised_publication_command')" == 0 ]]
+    [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_viewing_appointment_cancellation
+        WHERE actor_user_id=236 AND broker_id=436 AND request_id='hr-combined-receiver-cancel'")" == 1 ]]
+    diff -q "$w/hr-repeat-first-history.before" <(hr_repeat_case_snapshot "$first")
+    diff -q "$w/hr-repeat-second-history.before" <(hr_repeat_case_snapshot "$second")
+    diff -q "$w/hr-repeat-original-sources.before" <(hr_linked_immutable_source)
+    [[ "$(sale_mysql_root bk_marketing -e "SELECT CONCAT((SELECT COUNT(*) FROM marketing_v2_publication_queue_attempt),':',
+        (SELECT COUNT(*) FROM marketing_publication_delivery_attempt),':',(SELECT COUNT(*) FROM marketing_campaign_publish_attempt))")" == 0:0:0 ]]
+    echo HR_ORDINARY_SECOND_CASE_NATIVE_REAL_COLD_RECEIPTS_AND_OLD_ALL_SOURCES_UNCHANGED_ZERO_SEND_OK
+}
+
 verify_packaged_formal_linked_hr(){
     python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" seed
     local save_count="$((1+${hr_multimember_probe:-0}))" home_count="$((1+${hr_multi_listings_probe:-0}))"
@@ -813,7 +1021,9 @@ SQL
         [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_direct_source_decision")" == 0 ]]
         sale_mysql_root bk_marketing -e "DROP TRIGGER hr_test_committed_direct_once"
     fi
-    python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" resume
+    BK_HR_SHARED_CUSTOMER_COLD_LOG="$logs/customer$app_stage.log" \
+        BK_HR_SHARED_CUSTOMER_COLD_ACCESS="$logs/customer-hr-cold-business-access.log" \
+        python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" resume
     [[ "$(sale_mysql_root bk_marketing -e "$original")" == "$hash" ]]
     [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(DISTINCT domain_name) FROM marketing_hr_case_domain_receipt WHERE case_ref='$ref' AND version_no=$version AND effect_name='EFFECTIVE'")" == 4 ]]
     [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_hr_registered_property_handler WHERE case_ref='$ref' AND version_no=$version AND original_actor=103 AND original_store=881 AND next_actor=105 AND effect_id IS NOT NULL")" == "$home_count" ]]
@@ -974,22 +1184,8 @@ SQL
     restart_sale_mysql
     start_sale_redis cold
     app_stage=-hr-linked-cold
-    for a in auth customer listing marketing memory agent gateway; do
-        if [[ "$a" == customer && "${hr_shared_root_probe:-0}" == 1 ]]; then
-            # 只留本机合成请求的方法、路径、状态；不记录认证头、查询或正文。
-            launch_packaged_app "$a" --handoff.hr-rehearsal.customer-cold-visibility-diagnostic=true \
-                --server.tomcat.accesslog.enabled=true "--server.tomcat.accesslog.directory=$logs" \
-                --server.tomcat.accesslog.prefix=customer-hr-cold-business-access --server.tomcat.accesslog.file-date-format= \
-                "--server.tomcat.accesslog.pattern=%m %U %s" --server.tomcat.accesslog.buffered=false
-        else
-            launch_packaged_app "$a"
-        fi
-        wait_frontend_mq_app_rpc "$a"
-    done
-    BK_HR_SHARED_COLD_LOG="$logs/marketing$app_stage.log" \
-        BK_HR_SHARED_CUSTOMER_COLD_LOG="$logs/customer$app_stage.log" \
-        BK_HR_SHARED_CUSTOMER_COLD_ACCESS="$logs/customer-hr-cold-business-access.log" \
-        python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" cold
+    hr_launch_all_linked_cold
+    hr_read_linked_cold cold
     diff -q "$w/linked.receipts" <(sale_mysql_root bk_marketing -e "$query")
     if [[ "$home_count" == 2 ]]; then hr_verify_exact_linked_listings "$ref" "$version"; fi
     if [[ "${hr_multimember_probe:-0}" == 1 ]]; then
@@ -1025,6 +1221,18 @@ SQL
         echo CREATION_GRANT_NATIVE_COLD_EXACT_MANAGER_AND_THREE_CHILDREN_ZERO_SEND_OK
     fi
     [[ "$(sale_mysql_root bk_agent -e 'SELECT COUNT(*) FROM agent_supervised_publication_command')" == 0 ]]
+    if [[ "${hr_repeat_visibility_only:-0}" == 1 ]]; then
+        # 只核首案实际业务读。此分支不发起 B→C，不把此结果当作连续移交验收。
+        for a in "$logs/marketing.log" "$logs/marketing$app_stage.log"; do
+            grep -Eq 'HR_ISOLATED_VISIBILITY_CHECK domain=CUSTOMER read_ms=[0-9]+ verify_and_sign_ms=[0-9]+ total_ms=[0-9]+' "$a"
+        done
+        echo HR_REPEAT_VISIBILITY_ONLY_REAL_WARM_COLD_WITHOUT_RETRIES_OK
+        return
+    fi
+    if [[ "${hr_repeat_probe:-0}" == 1 ]]; then
+        verify_repeat_linked_hr "$ref"
+        return
+    fi
     if [[ "$hr_combined_probe" == 1 ]]; then
         if [[ "${hr_multimember_probe:-0}" == 1 ]]; then
             [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_mixed_claim WHERE case_ref='$ref' AND version_no=$version")" == 0 ]]

@@ -12,6 +12,16 @@ import static com.bkanent.common.authz.HrHandoffCompletionEvidence.digest;
 /** 交接的是已生效的站内失权事项经办，不是作品、已有许可或真展示操作权。 */
 final class MarketingHrSiteLoss {
     private final JdbcTemplate jdbc;
+    private MarketingHrSuccessorMember successors;
+    private MarketingHrDirectSourceEffect verifier;
+    void bindSuccessor(MarketingHrDirectSourceEffect actual){this.successors=new MarketingHrSuccessorMember(jdbc);this.verifier=Objects.requireNonNull(actual);}
+    private MarketingHrSuccessorMember.Head previous(Target t,String id,boolean historical){
+        if(successors==null)return null;
+        var base=successors.siteBase(id);if(base==null||base.ref().equals(t.source().caseRef())) return null;
+        var p=historical&&successors.localForCase("SITE_LOSS",id,t)!=null?successors.previousOf(base,t):successors.current(base);
+        if(p.holder()!=t.source().outgoing()||p.store()!=t.originalStore()||p.company()!=t.source().company())throw unavailable();
+        verifier.verifyPreviousMember(p);return p;
+    }
     MarketingHrSiteLoss(JdbcTemplate jdbc){this.jdbc=jdbc;}
 
     record Cut(List<String> apps,List<String> tasks,List<String> grants,List<Episode> losses){
@@ -49,12 +59,23 @@ final class MarketingHrSiteLoss {
                 """,String.class,d.display());
             for(var id:open)items.add(exact(t,id,false));
         }
+        if(successors!=null)for(var id:successors.candidates("SITE_LOSS",t.source().outgoing(),"SELECT loss_id AS member FROM marketing_hr_site_loss_handler WHERE receiver_id=?")){
+            var base=successors.siteBase(id);if(base==null)throw unavailable();
+            var head=successors.current(base);verifier.verifyPreviousMember(head);
+            if(head.holder()!=t.source().outgoing())continue;
+            if(head.store()!=t.originalStore()||head.company()!=t.source().company())throw unavailable();
+            var item=exact(t,id,false);if(item.withdrawn()==null){if(items.stream().anyMatch(x->x.id().equals(id)))throw conflict();items.add(item);}
+        }
         if(items.size()>64||items.stream().anyMatch(e->e.withdrawn()!=null))throw unavailable();
         return new Cut(rows.stream().map(Display::application).toList(),rows.stream().map(Display::task).toList(),
                 List.copyOf(grants),items.stream().sorted(Comparator.comparing(e->e.item().opaqueRef())).toList());
     }
 
-    Episode exact(Target t,String id,boolean lock) {
+    Episode exact(Target t,String id,boolean lock) {return exact(t,id,lock,false);}
+    Episode historical(Target t,String id) {return exact(t,id,false,true);}
+    private Episode exact(Target t,String id,boolean lock,boolean historical) {
+        var previous=previous(t,id,historical);
+        long author=previous==null?t.source().outgoing():previous.author();
         var rows=jdbc.query("""
             SELECT l.display_id,l.loss_ms,l.cutoff_ms,l.withdrawn_ms,l.position_no,l.loss_grant_id,
               d.application_id,d.approval_id,d.publisher_id,d.shown_at_ms,o.author_id,o.original_broker,o.accepted_sha256,
@@ -73,9 +94,10 @@ final class MarketingHrSiteLoss {
                 var evidence=new StringJoiner("\n").add("marketing-hr-site-loss:version:v1").add(alias).add(id);
                 for(int col:new int[]{1,2,3,5,6,7,8,9,10,11,12,13,14,15,16,17})
                     evidence.add(Objects.toString(r.getString(col),""));
+                if(previous!=null)evidence.add(MarketingHrSuccessorMember.witness(previous));
                 return new Episode(id,r.getString(1),r.getLong(2),r.getLong(3),r.getObject(4,Long.class),
                         new Item(alias,digest(evidence.toString())));
-            },id,t.source().company(),t.source().outgoing(),t.originalStore());
+            },id,t.source().company(),author,t.originalStore());
         if(rows.size()!=1)throw unavailable();
         return rows.get(0);
     }
@@ -83,15 +105,26 @@ final class MarketingHrSiteLoss {
     String prepare(MarketingHrCaseWorkflow.WorkOrder order,UserSeal act,Episode expected){
         var t=order.target();var row=exact(t,expected.id(),true);
         if(!row.equals(expected)||row.withdrawn()!=null||act.recipientBroker()<=0)throw conflict();
-        return prepared(t,act.recipientBroker(),order.approvedDecision(),row);
+        String p=prepared(t,act.recipientBroker(),order.approvedDecision(),row);
+        var old=previous(t,row.id(),false);
+        if(old!=null)successors.prepare(t,successors.siteBase(row.id()),old,row.item().versionDigest(),p,act.recipientBroker());
+        return p;
     }
 
     String effective(MarketingHrCaseWorkflow.WorkOrder order,UserSeal act,MarketingHrBundleReceipt.Member member,String previous){
-        var t=order.target();var row=exact(t,member.id(),true);
+        var t=order.target();
+        var known=successors==null?null:successors.localForCase("SITE_LOSS",member.id(),t);
+        var row=exact(t,member.id(),true,known!=null);
         if(!row.item().versionDigest().equals(member.version())||!prepared(t,act.recipientBroker(),order.approvedDecision(),row).equals(previous)
                 ||act.recipientBroker()<=0)throw conflict();
         String ref=t.source().caseRef().toString();
         String receipt=digest("marketing-hr-site-loss:effect:v1\n"+previous+"\n"+t.binding()+"\n"+row.cutoff());
+        if(known!=null){if(!known.equals(receipt))throw conflict();return known;}
+        var old=previous(t,row.id(),false);
+        if(old!=null){
+            successors.apply(t,successors.siteBase(row.id()),old,member.version(),previous,receipt,act.recipientBroker());
+            return receipt;
+        }
         jdbc.update("""
             INSERT INTO marketing_hr_site_loss_handler(loss_id,case_ref,case_version,target_digest,member_version,
                 outgoing_id,receiver_id,receiver_broker,original_store,original_cutoff_ms,member_effect)

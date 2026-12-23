@@ -18,12 +18,14 @@ final class ListingHrRegisteredProperty {
     private final Pin marketing,auth,listing;
     private final PrivateKey key;
     private final HrHandoffEffectiveVisibilityRpc visibility;
+    private final ListingHrSuccessorHandler successors;
     record Property(long id,UUID link,Item item,String closedApplication){}
     private record Observed(long id,Long store,Long saleVersion,String state,Long broker,Long recordedActor,Long recordedBroker,
                             Long storeProof,Long storeBusiness,Long issued,String signedOrigin,String admission){}
     private record Handler(UUID ref,long version,String target,String source,long actor,long broker,String prepared,String effect){}
     ListingHrRegisteredProperty(JdbcTemplate j,long company,Clock clock,Pin marketing,Pin auth,Pin listing,PrivateKey key,HrHandoffEffectiveVisibilityRpc visibility){
         this.jdbc=j;this.company=company;this.clock=clock;this.marketing=marketing;this.auth=auth;this.listing=listing;this.key=key;this.visibility=visibility;
+        this.successors=new ListingHrSuccessorHandler(j,visibility,listing.id(),marketing,key,clock);
     }
     List<Property> read(Target t){return read(t,Set.of());}
     List<Property> read(Target t,Set<Long> signedWorkListings){
@@ -37,46 +39,62 @@ final class ListingHrRegisteredProperty {
             LEFT JOIN listing_registration_day_store_origin o ON o.listing_id=l.id AND o.company_id=a.company_id
                   AND o.current_store_org_id=a.original_store AND o.listing_version=0
                   AND o.current_membership_id>0 AND o.current_mapping_version>0
-            WHERE l.owner_user_id=? ORDER BY l.id LIMIT 65
+            WHERE l.owner_user_id=? OR EXISTS(SELECT 1 FROM listing_hr_registered_property_handler h
+                  WHERE h.listing_id=l.id AND h.next_actor=?)
+               OR EXISTS(SELECT 1 FROM listing_hr_successor_handler h WHERE h.member_kind='REGISTERED_PROPERTY'
+                  AND h.listing_id=l.id AND h.next_actor=?)
+             ORDER BY l.id LIMIT 65
             """,(r,n)->new Observed(r.getLong(1),r.getObject(2,Long.class),r.getObject(3,Long.class),r.getString(4),r.getObject(5,Long.class),
             r.getObject(6,Long.class),r.getObject(7,Long.class),r.getObject(8,Long.class),r.getObject(9,Long.class),r.getObject(10,Long.class),r.getString(11),r.getString(12)),
-            company,t.source().outgoing());
-        if(rows.size()>64||exists("SELECT 1 FROM listing_hr_registered_property_handler WHERE next_actor=?",t.source().outgoing()))throw missing();
+            company,t.source().outgoing(),t.source().outgoing(),t.source().outgoing());
+        if(rows.size()>64)throw missing();
         var live=new ArrayList<Property>();
         for(var r:rows){
             if(!positive(r.store())||!Objects.equals(r.store(),r.storeProof())||!positive(r.storeBusiness())||!positive(r.issued())
-                ||!Long.valueOf(t.source().outgoing()).equals(r.recordedActor())||!positive(r.broker())||!Objects.equals(r.broker(),r.recordedBroker())
+                ||!positive(r.recordedActor())||!positive(r.broker())||!Objects.equals(r.broker(),r.recordedBroker())
                 ||!ListingHrEffectMembership.hash(r.signedOrigin())||!ListingHrEffectMembership.hash(r.admission()))throw missing();
+            var chain=chain(r.id(),false);
+            if(chain==null&&!Long.valueOf(t.source().outgoing()).equals(r.recordedActor()))throw missing();
+            if(chain!=null){
+                if(chain.head().original()!=r.recordedActor()||chain.head().originalBroker()!=r.broker()||chain.head().store()!=r.store())throw missing();
+                successors.requireComplete(chain.head());
+                if(chain.head().current()!=t.source().outgoing())continue; // 已完成前案不再属于其旧经办。
+            }
             if(r.store()!=t.originalStore()||signedWorkListings.contains(r.id()))continue;
             // 只接当前有效在售原件。删除、签约占用或其他未证状态都不假定为已办结。
             if(r.saleVersion()==null||r.saleVersion()<0||!"ON_SALE".equals(r.state())
                 ||!exists("SELECT 1 FROM listing_info WHERE id=? AND deleted=0",r.id())
                 ||exists("SELECT 1 FROM listing_signing_primary_hold WHERE listing_id=?",r.id())
                 ||exists("SELECT 1 FROM listing_transfer_completion WHERE listing_id=?",r.id()))throw missing();
-            var closed=approvedFirst(t,r);
+            var closed=approvedFirst(t.originalStore(),r.recordedActor(),r);
             String ref=HrHandoffStoreDraftJoin.listingPointer(t,r.id());
             String version=HrHandoffCompletionEvidence.digest(String.join("\n",ref,Long.toString(r.saleVersion()),r.state(),
                     Long.toString(r.broker()),r.signedOrigin(),r.admission(),String.join("\n",closed)));
+            if(chain!=null)version=HrHandoffCompletionEvidence.digest(version+"\n"+successors.predecessor(t,chain));
             live.add(new Property(r.id(),UUID.nameUUIDFromBytes(ref.getBytes(StandardCharsets.US_ASCII)),new Item(ref,version),closed.get(0)));
         }
         // 同一原店可以有多笔在售，逐项保留真实原收件、审批及独立清单引用。
         if(live.stream().map(Property::id).distinct().count()!=live.size())throw missing();
         return List.copyOf(live);
     }
-    String closedApplicationForReturned(Target t,long listing){
+    String closedApplicationForReturned(Target t,long listing){ return closedOriginalApplication(t,listing,t.source().outgoing()); }
+    String closedOriginalApplication(Target t,long listing,long actualOriginal){
         var rows=jdbc.query("""
             SELECT id,version,broker_id FROM listing_info
              WHERE id=? AND owner_user_id=? AND deleted=0 AND status='ON_SALE' AND broker_id>0 AND version>=0
             """,(r,n)->new Observed(r.getLong(1),null,r.getLong(2),null,r.getLong(3),null,null,null,null,null,null,null),
-                listing,t.source().outgoing());
+                listing,actualOriginal);
         if(rows.size()!=1)throw missing();
-        return approvedFirst(t,rows.get(0)).get(0);
+        return approvedFirst(t.originalStore(),actualOriginal,rows.get(0)).get(0);
     }
     private List<String> approvedFirst(Target t,Observed r){
         return approvedFirst(t.originalStore(),t.source().outgoing(),r);
     }
     List<String> completedFirst(Target t,long listing,long version,long broker){
-        return approvedFirst(t.originalStore(),t.source().outgoing(),new Observed(listing,null,version,null,broker,null,null,null,null,null,null,null));
+        return completedOriginalFirst(t,listing,version,broker,t.source().outgoing());
+    }
+    List<String> completedOriginalFirst(Target t,long listing,long version,long broker,long originalActor){
+        return approvedFirst(t.originalStore(),originalActor,new Observed(listing,null,version,null,broker,null,null,null,null,null,null,null));
     }
     private List<String> approvedFirst(long store,long original,Observed r){
         // 只排除同一挂牌实际独立完成的首件。单独状态值、无原准入或其他待办绝不能充作已完成审批。
@@ -120,6 +138,11 @@ final class ListingHrRegisteredProperty {
     private ListingHrEffectMembership.Member applyLocked(HrHandoffListingVacantRpc.Order o,Property previous,
                                                             String aggregate,long receiver){
         var t=o.target();
+        var chain=chain(previous.id(),true);
+        if(chain!=null){
+            var receipt=successors.persist(t,chain,previous.link(),previous.item().versionDigest(),receiver,aggregate,o.activation());
+            return new ListingHrEffectMembership.Member(ListingHrEffectMembership.Kind.REGISTERED_PROPERTY,previous.id(),previous.link(),receipt);
+        }
         var physical=existing(previous.id(),true);
         var prepared=HrHandoffCompletionEvidence.digest("listing-home-prepare:v1\n"+t.binding()+"\n"+previous.item().versionDigest()+"\n"+receiver);
         var id=previous.link().toString();var exact=t.source().caseRef();
@@ -163,6 +186,12 @@ final class ListingHrRegisteredProperty {
         tx.setIsolationLevel(org.springframework.transaction.TransactionDefinition.ISOLATION_SERIALIZABLE);
         tx.setReadOnly(true);tx.setTimeout(4);
         return Objects.requireNonNull(tx.execute(status->{
+            var chain=chain(target.listing(),false);
+            if(chain==null)throw missing();
+            successors.fence(chain,false);
+            var current=chain.head();
+            if(!current.caseRef().equals(target.caseRef())||current.version()!=target.caseVersion()||current.store()!=store
+                    ||current.current()!=actor||current.broker()!=broker)throw ListingHrScopeAdmission.denied();
             var rows=jdbc.query("""
                 SELECT h.original_actor,h.property_ref,h.target_digest,h.effect_id,l.broker_id
                   FROM listing_hr_registered_property_handler h
@@ -174,19 +203,19 @@ final class ListingHrRegisteredProperty {
                    AND o.broker_id=l.broker_id AND o.company_id=a.company_id AND o.current_store_org_id=h.original_store
                    AND o.listing_version=0 AND o.current_membership_id>0 AND o.current_mapping_version>0
                    AND o.current_store_business_id>0 AND o.verified_at_epoch>0
-                 WHERE h.listing_id=? AND h.case_ref=? AND h.version_no=? AND h.original_store=?
-                   AND h.next_actor=? AND h.next_broker=? AND h.effect_id IS NOT NULL
+                 WHERE h.listing_id=? AND h.original_store=? AND h.effect_id IS NOT NULL
                    AND LENGTH(a.authority_digest)=64 AND LENGTH(o.receipt_digest)=64 LIMIT 2
                 """,(r,n)->new Received(r.getLong(1),UUID.fromString(r.getString(2)),r.getString(3),r.getString(4),r.getLong(5)),
-                    target.listingVersion(),company,target.listing(),target.caseRef().toString(),target.caseVersion(),store,actor,broker);
+                    target.listingVersion(),company,target.listing(),store);
             if(rows.size()!=1)throw ListingHrScopeAdmission.denied();
             var found=rows.get(0);
             // 同版独立首审以及该笔物理成员同时正确；别案/缺成员不可由后续中央缓存或普通房源读补上。
             approvedFirst(store,found.original(),new Observed(target.listing(),null,target.listingVersion(),"ON_SALE",
                     found.broker(),null,null,null,null,null,null,null));
-            var member=new ListingHrEffectMembership.Member(ListingHrEffectMembership.Kind.REGISTERED_PROPERTY,target.listing(),found.property(),found.effect());
-            var aggregate=new ListingHrEffectMembership(jdbc).require(target.caseRef(),target.caseVersion(),found.target(),member);
-            var q=HrHandoffEffectiveVisibilityRpc.Query.sign(Domain.LISTING,target.caseRef(),target.caseVersion(),found.target(),
+            if(found.original()!=current.original()||found.broker()!=current.originalBroker())throw missing();
+            var member=current.receipt(current.effect());
+            var aggregate=new ListingHrEffectMembership(jdbc).require(target.caseRef(),target.caseVersion(),current.target(),member);
+            var q=HrHandoffEffectiveVisibilityRpc.Query.sign(Domain.LISTING,target.caseRef(),target.caseVersion(),current.target(),
                     aggregate,clock.instant(),listing.id(),key);
             var specific=HrHandoffEffectiveVisibilityRpc.StoreQuery.sign(q,target.run(),purpose,company,store,actor,broker,
                     AuthzCanonicalHash.signedContextHash(context),key);
@@ -205,7 +234,9 @@ final class ListingHrRegisteredProperty {
     private record Received(long original,UUID property,String target,String effect,long broker){ }
     void fence(long home){
         if(!TransactionSynchronizationManager.isActualTransactionActive()||TransactionSynchronizationManager.isCurrentTransactionReadOnly())throw missing();
-        lockParent(home);var h=existing(home,true);if(h==null)return;
+        lockParent(home);var chain=chain(home,true);
+        if(chain!=null){successors.fence(chain,true);return;}
+        var h=existing(home,true);if(h==null)return;
         var ids=jdbc.queryForList("SELECT property_ref FROM listing_hr_registered_property_handler WHERE listing_id=?",String.class,home);
         if(ids.size()!=1)throw missing();
         var ref=UUID.fromString(ids.get(0));var membership=new ListingHrEffectMembership(jdbc);
@@ -221,6 +252,22 @@ final class ListingHrRegisteredProperty {
     }
     private void lockParent(long home){
         if(!jdbc.queryForList("SELECT id FROM listing_info WHERE id=? AND deleted=0 FOR UPDATE",Long.class,home).equals(List.of(home)))throw missing();
+    }
+    private ListingHrSuccessorHandler.Chain chain(long home,boolean lock){
+        var rows=jdbc.query("""
+           SELECT h.case_ref,h.version_no,h.target_digest,h.property_ref,h.original_actor,l.broker_id,h.original_store,
+                  h.next_actor,h.next_broker,h.source_version,h.prepared_id,h.effect_id
+             FROM listing_hr_registered_property_handler h JOIN listing_info l ON l.id=h.listing_id AND l.owner_user_id=h.original_actor
+             WHERE h.listing_id=?
+           """+(lock?" FOR UPDATE":""),(r,n)->new ListingHrSuccessorHandler.Member(ListingHrEffectMembership.Kind.REGISTERED_PROPERTY,
+                Long.toString(home),home,UUID.fromString(r.getString(1)),r.getLong(2),r.getString(3),UUID.fromString(r.getString(4)),
+                r.getLong(5),r.getLong(6),r.getLong(7),r.getLong(8),r.getLong(9),r.getString(10),r.getString(11),r.getString(12)),home);
+        if(rows.size()>1)throw missing();
+        if(rows.isEmpty()){
+            if(exists("SELECT 1 FROM listing_hr_registered_property_handler WHERE listing_id=?",home))throw missing();
+            return null;
+        }
+        var root=rows.get(0);return root.effect()==null?null:successors.chain(root,lock);
     }
     private Handler existing(long home,boolean lock){
         var rows=jdbc.query("""

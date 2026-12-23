@@ -665,6 +665,89 @@ class DraftImageLibraryTest {
     }
 
     @Test
+    void successorPrivateImageTwoDistinctCasesKeepsNativeBytesAndFirstEffect() throws Exception {
+        var root=Path.of("scripts/verification/fixtures");
+        if(!Files.isDirectory(root))root=Path.of("../scripts/verification/fixtures");
+        for(String name:List.of("marketing-hr-handoff-ingress.sql","marketing-hr-handoff-case-workflow.sql",
+            "marketing-hr-private-import-origin.sql","marketing-hr-private-import-manager.sql","marketing-hr-private-import-prepare.sql","marketing-hr-bundle-claim.sql")){
+            for(var stmt:Files.readString(root.resolve(name)).replace(" CHARACTER SET ascii COLLATE ascii_bin","")
+                .replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4","").replace(" ENGINE=InnoDB","")
+                .replaceFirst("(?m),\\s*KEY ix_mhpio_author\\([^\\n]+\\)", "").split(";\\s*\\n"))
+                if(!stmt.isBlank())jdbc.execute(stmt);
+        }
+        var delta=Path.of("sql/migrations/20261223_marketing_hr_successor_responsibility.sql");
+        if(!Files.isRegularFile(delta))delta=Path.of("../sql/migrations/20261223_marketing_hr_successor_responsibility.sql");
+        for(var stmt:Files.readString(delta).replace(" CHARACTER SET ascii COLLATE ascii_bin","").replace(" ENGINE=InnoDB","").split(";\\s*\\n"))
+            if(!stmt.isBlank())jdbc.execute(stmt);
+        var env=new org.springframework.mock.env.MockEnvironment().withProperty("server.address","127.0.0.1")
+            .withProperty("handoff.hr-rehearsal.company-id","11");
+        library.bindHrPrivateImportOrigin(new MarketingHrPrivateImportOrigin(jdbc,env));
+        var a=Map.of("COMPANY",11L,"ORG_STORE",111L,"STORE",311L,"BROKER",71L);
+        var b=Map.of("COMPANY",11L,"ORG_STORE",111L,"STORE",311L,"BROKER",81L);
+        var c=Map.of("COMPANY",11L,"ORG_STORE",111L,"STORE",311L,"BROKER",91L);
+        byte[] sample=png(0x285977);
+        var reply=call("POST",BASE+"/imports?requestId=hr-private-successive-source",OWNER,a,List.of(WRITE),MediaType.IMAGE_PNG,sample)
+            .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        var image=json.treeToValue(json.readTree(reply).at("/data/image"),ImageRef.class);
+        var path=BASE+"/imports/"+image.imageUuid();
+        var oldBytes=jdbc.queryForObject("SELECT png_bytes FROM marketing_private_image_import WHERE image_uuid=?",byte[].class,image.imageUuid().toString());
+        var first=new com.bkanent.marketing.handoff.MarketingHrDirectSourceEffectFixture(jdbc,image.imageUuid(),OWNER,MEMBER,81,true);
+        com.bkanent.marketing.handoff.MarketingHrDirectSourceEffectFixture.installFixturePrivateOwnerFence(jdbc);
+        jdbc.update("INSERT INTO marketing_hr_private_scope_fence(actor_id,case_ref,version_no,target_digest) VALUES(?,?,1,?)",
+             OWNER,first.caseRef().toString(),first.targetDigest());
+        String p=first.prepare(),e=first.apply();
+        var aggregated=first.useExactPrivateV2FixtureReceipt(jdbc,p,e);
+        first.markAllFixtureEffects(aggregated);
+        var oldRow=jdbc.queryForMap("SELECT * FROM marketing_hr_private_import_manager WHERE image_uuid=?",image.imageUuid().toString());
+        var suspended=new TransactionTemplate(new DataSourceTransactionManager(source));
+        suspended.setPropagationBehavior(org.springframework.transaction.TransactionDefinition.PROPAGATION_NOT_SUPPORTED);
+        var manager=new MarketingHrPrivateImportManager(jdbc,(r,v,t,x)->suspended.executeWithoutResult(st->{
+            if(!first.persistedVisible(r,v,t,x))throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.PERMISSION_DENIED);
+        }),true,true);
+        manager.bindSuccessor(new com.bkanent.marketing.handoff.MarketingHrSuccessorResponsibility(jdbc));
+        library.bindCaseImportManager(manager);
+        get(path,MEMBER,b).andExpect(status().isOk());
+        get(path,9,c).andExpect(status().isNotFound());
+        var second=new com.bkanent.marketing.handoff.MarketingHrDirectSourceEffectFixture(jdbc,image.imageUuid(),MEMBER,9,91,true,false,first);
+        assertThat(second.caseRef()).isNotEqualTo(first.caseRef());
+        // 即使现场保留 COMPLETE，失去一域原回执也不可准备新案。只在测试库拆装这一条确切原收据。
+        String oldCase=first.caseRef().toString();
+        var original=jdbc.queryForMap("""
+                SELECT version_no,receipt_id FROM marketing_hr_case_domain_receipt
+                 WHERE case_ref=? AND domain_name='AGENT' AND effect_name='EFFECTIVE'
+                """,oldCase);
+        assertThat(jdbc.update("""
+                DELETE FROM marketing_hr_case_domain_receipt WHERE case_ref=? AND version_no=? AND domain_name='AGENT' AND effect_name='EFFECTIVE'
+                """,oldCase,original.get("version_no"))).isOne();
+        try { second.prepareDeniesChangedSnapshot(); }
+        finally {
+            assertThat(jdbc.update("""
+                INSERT INTO marketing_hr_case_domain_receipt(case_ref,version_no,domain_name,effect_name,receipt_id)
+                VALUES(?,?,'AGENT','EFFECTIVE',?)
+                """,oldCase,original.get("version_no"),original.get("receipt_id"))).isOne();
+        }
+        String p2=second.prepare();
+        get(path,MEMBER,b).andExpect(status().isOk());
+        get(path,9,c).andExpect(status().isNotFound());
+        String e2=second.apply();
+        var aggregated2=second.useExactPrivateV2FixtureReceipt(jdbc,p2,e2);
+        assertThat(e2).isNotEqualTo(e);
+        get(path,9,c).andExpect(status().isConflict());
+        second.markAllFixtureEffects(aggregated2);
+        get(exact(path,image),9,c).andExpect(status().isOk()).andExpect(content().bytes(oldBytes)).andExpect(header().string("Cache-Control","no-store"));
+        get(path,MEMBER,b).andExpect(status().isNotFound());
+        get(path,OWNER,a).andExpect(status().isForbidden());
+        get(path,9,Map.of("COMPANY",11L,"ORG_STORE",222L,"BROKER",91L)).andExpect(status().isNotFound());
+        assertThat(first.replay()).isEqualTo(e);
+        assertThat(second.replay()).isEqualTo(e2);
+        assertThat(jdbc.queryForMap("SELECT * FROM marketing_hr_private_import_manager WHERE image_uuid=?",image.imageUuid().toString())).isEqualTo(oldRow);
+        assertThat(count("marketing_hr_successor_transition")).isOne();
+        assertThat(count("marketing_hr_successor_head")).isOne();
+        assertThat(count("marketing_draft_image_share")).isZero();
+        assertThat(count("marketing_draft_image_publication")).isZero();
+    }
+
+    @Test
     @org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable(named="BK_HR_MARKETING_JDBC",matches="jdbc:mysql://127[.]0[.]0[.]1:[0-9]+/bk_marketing([?][^ ]*)?")
     void privateOnlyNativeScopeRequiresActualActorFenceAndKeepsOriginalBytesAfterRestart() throws Exception {
         // 必须是刚初始化且只在 127.0.0.1 的一次性原生库，不能以 H2 或无关库替代。

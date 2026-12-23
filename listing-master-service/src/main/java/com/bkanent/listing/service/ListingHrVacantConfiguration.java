@@ -38,7 +38,7 @@ class ListingHrVacantConfiguration {
     ListingHrAppointmentResponsibility hrFormalAppointments(JdbcTemplate jdbc,Environment e) {
         HandoffIsolatedAdminSupport.requireLoopback(e);
         return new ListingHrAppointmentResponsibility(jdbc,pin(e,"marketing"),pin(e,"auth"),
-            e.getRequiredProperty("handoff.hr-rehearsal.company-id",Long.class),pin(e,"source-listing").id(),key(e),visibility,Clock.systemUTC());
+            e.getRequiredProperty("handoff.hr-rehearsal.company-id",Long.class),pin(e,"source-listing").id(),key(e),visibility,Clock.systemUTC(),true);
     }
     @Bean
     @ConditionalOnProperty(name=ListingHrRegisteredProperty.SWITCH,havingValue="true")
@@ -85,7 +85,7 @@ class ListingHrVacantConfiguration {
                       ||waitlist(row.getValue().getMethod().getName())||row.getKey().getPatternValues().stream().anyMatch(ListingHrVacantConfiguration::waitlist)),formal.getIfAvailable(),homes,returned.getIfAvailable(),pending.getIfAvailable());
         if(e.getProperty("handoff.hr-rehearsal.listing-completed-trade-enabled",Boolean.class,false)){
             if(homes==null)throw new IllegalStateException("原成交凭证必须复用本域原挂牌原店证");
-            domain.bindCompletedTrade(new ListingHrCompletedTradeScope(jdbc,homes));
+            domain.bindCompletedTrade(new ListingHrCompletedTradeScope(jdbc,homes,visibility,pin(e,"source-listing"),pin(e,"marketing"),key(e),Clock.systemUTC()));
         }
         return domain;
     }

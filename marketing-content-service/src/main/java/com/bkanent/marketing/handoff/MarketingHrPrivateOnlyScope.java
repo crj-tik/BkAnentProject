@@ -16,11 +16,11 @@ final class MarketingHrPrivateOnlyScope {
     record Root(Family family, String table, List<String> actors) { }
     record Guard(String name,String event,String object,String body) { }
     record Cut(List<UUID> images,List<MarketingHrWorkflowSaveResponsibility.Draft> drafts,List<MarketingHrDirectSourceEffect.Direct> directs,
-            List<MarketingHrTradeCaseResponsibility.Draft> tradeDrafts,MarketingHrSiteLoss.Cut site,List<FamilyCut> families,String digest) {
+            List<MarketingHrTradeCaseResponsibility.Draft> tradeDrafts,MarketingHrSiteLoss.Cut site,List<FamilyCut> families,String digest,boolean inheritedPrivate,boolean inheritedStore) {
         UUID image(){return images.size()==1?images.get(0):null;}
         MarketingHrWorkflowSaveResponsibility.Draft draft(){return drafts.size()==1?drafts.get(0):null;}
         MarketingHrDirectSourceEffect.Direct direct(){return directs.size()==1?directs.get(0):null;}
-        boolean bundle(){return !site.losses().isEmpty()||!tradeDrafts.isEmpty()||drafts.stream().anyMatch(x->x.reviewTask()!=null)||directs.stream().anyMatch(d->d.source().draftOnly())||images.size()>1||drafts.size()>1||directs.size()>1||!directs.isEmpty()&&(images.isEmpty()||drafts.isEmpty());}
+        boolean bundle(){return inheritedPrivate||inheritedStore||!site.losses().isEmpty()||!tradeDrafts.isEmpty()||drafts.stream().anyMatch(x->x.reviewTask()!=null)||directs.stream().anyMatch(d->d.source().draftOnly())||images.size()>1||drafts.size()>1||directs.size()>1||!directs.isEmpty()&&(images.isEmpty()||drafts.isEmpty());}
     }
     record Holding(String ref,long version,String target) { }
     private static final String GATE="marketing_hr_private_scope_fence";
@@ -183,12 +183,17 @@ final class MarketingHrPrivateOnlyScope {
                 if(outside(root.table(),actor,"grant_id",who,siteCut.grants())||exists(root.table(),actor+"=? AND company_id<>?",who,company))throw unknown();
             }else if(!tradeDrafts.isEmpty()&&root.table().equals("marketing_trade_draft")){
                 if(outside(root.table(),actor,"draft_id",who,tradeDrafts.stream().map(MarketingHrTradeCaseResponsibility.Draft::id).toList()))throw unknown();
+            }else if(trade!=null&&root.table().equals("marketing_hr_trade_draft_handler")){
+                var known=trade.coveredHandlers(t,tradeDrafts);
+                if(known.isEmpty()?exists(root.table(),actor+"=?",who):outside(root.table(),actor,"old_draft_id",who,known))throw unknown();
             }else if(!batches.isEmpty()&&root.table().equals("marketing_draft_image_batch")){
                 if(outside(root.table(),actor,"batch_id",who,batches))throw unknown();
             }else if(!original.isEmpty()&&root.table().equals("marketing_draft_image_publication")){
                 if(outside(root.table(),actor,"image_uuid",who,original))throw unknown();
             }else if(!original.isEmpty()&&root.table().equals("marketing_publication_work_grant")&&"approver_user_id".equals(actor)){
                 if(outside(root.table(),actor,"work_uuid",who,original)||exists(root.table(),actor+"=? AND company_id<>?",who,company))throw unknown();
+            }else if(!directs.isEmpty()&&root.table().equals("marketing_hr_direct_source_responsibility")){
+                if(outside(root.table(),actor,"image_uuid",who,directs.stream().map(d->d.source().image().toString()).toList()))throw unknown();
             }else if(!derivatives.isEmpty()&&root.table().equals("marketing_root_derivative_draft")){
                 if(outside(root.table(),actor,"image_uuid",who,derivatives))throw unknown();
             }else if(!upstream.isEmpty()&&root.table().equals("marketing_derivative_application")){
@@ -196,8 +201,13 @@ final class MarketingHrPrivateOnlyScope {
                 if(outside(root.table(),actor,"application_id",who,upstream))throw unknown();
             }else if(exists(root.table(),actor+"=?",who))throw unknown();
         }
-        if(exists(MANAGED.table(),"manager_user_id=?",who))throw unknown();
-        var ids=jdbc.queryForList("SELECT image_uuid FROM marketing_private_image_import WHERE owner_user_id=? ORDER BY image_uuid LIMIT 65",String.class,who);
+        // 未接现行站内失权责任端的配置，不得漏掉已经接收的原事项。
+        if(writers.successivePrivateEnabled()&&site==null&&exists("marketing_hr_site_loss_handler","receiver_id=?",who))throw unknown();
+        var inherited=writers.inheritedPrivate(t);
+        if(!writers.successivePrivateEnabled()&&exists(MANAGED.table(),"manager_user_id=?",who))throw unknown();
+        var ids=new ArrayList<>(jdbc.queryForList("SELECT image_uuid FROM marketing_private_image_import WHERE owner_user_id=? ORDER BY image_uuid LIMIT 65",String.class,who));
+        for(var item:inherited)if(!ids.contains(item.image().toString()))ids.add(item.image().toString());else throw unknown();
+        ids.sort(String::compareTo);
         if(ids.size()+directs.size()>64||(ids.isEmpty()&&drafts.isEmpty()&&directs.isEmpty()&&tradeDrafts.isEmpty()&&siteCut.losses().isEmpty()))throw unknown();
         if(draftSource==null&&ids.size()>1)throw unknown(); // 未安装成员库的旧隔离配置不签新整版。
         var images=new ArrayList<UUID>();
@@ -214,7 +224,9 @@ final class MarketingHrPrivateOnlyScope {
         if(exists("marketing_campaign_publish_attempt a",
                 "NOT EXISTS(SELECT 1 FROM marketing_campaign_publish_request q JOIN marketing_campaign_plan p ON q.plan_id=p.plan_id"
                 +" AND p.owner_user_id=q.owner_user_id WHERE q.receipt_id=a.receipt_id AND q.plan_id=a.plan_id)"))throw unknown();
-        var observed=library.observeInSnapshot(t);
+        var inheritedAssets=new ArrayList<Item>();inheritedAssets.addAll(inherited.stream().map(MarketingHrDirectSourceEffect.PrivateSource::item).toList());
+        inheritedAssets.addAll(writers.inheritedDirectAssets(t,directs));
+        var observed=writers.successivePrivateEnabled()?library.observeInSnapshot(t,inheritedAssets):library.observeInSnapshot(t);
         var assets=new ArrayList<Item>();
         for(var image:images)assets.add(writers.requirePrivateSourceInSnapshot(t,image).item());
         for(var direct:directs){
@@ -246,7 +258,7 @@ final class MarketingHrPrivateOnlyScope {
             else rows.add(new FamilyCut(f,label,f==Family.MARKETING_MATERIALS?assets:
                     f==Family.MARKETING_MATERIAL_RIGHTS?directs.stream().filter(d->!d.source().draftOnly()).map(d->d.source().item()).sorted(Comparator.comparing(Item::opaqueRef)).toList():List.of()));
         }
-        var result=new Cut(List.copyOf(images),drafts,directs,tradeDrafts,siteCut,List.copyOf(rows),HrHandoffCompletionEvidence.sourceDigest(Domain.MARKETING,key,rows));
+        var result=new Cut(List.copyOf(images),drafts,directs,tradeDrafts,siteCut,List.copyOf(rows),HrHandoffCompletionEvidence.sourceDigest(Domain.MARKETING,key,rows),!inheritedAssets.isEmpty(),draftSource!=null&&drafts.stream().anyMatch(d->draftSource.inherited(t,d)));
         if(result.bundle()&&draftSource==null)throw unknown();
         return result;
     }

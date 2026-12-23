@@ -43,11 +43,16 @@ final class MarketingHrNativeRootSource {
         return Boolean.TRUE.equals(jdbc.queryForObject("SELECT EXISTS(SELECT 1 FROM marketing_draft_image_publication WHERE image_uuid=?)",Boolean.class,id.toString()));
     }
     MarketingHrDirectSourceEffect.Source privateSource(Target target,UUID id,boolean locking){
-        var proof=new MarketingHrNativeLibraryCoverage(jdbc,target.source().company()).exactPrivateAuthored(target,id,"ORIGINAL",locking);
+        return privateSource(target,id,locking,target.source().outgoing(),null);
+    }
+    MarketingHrDirectSourceEffect.Source privateSource(Target target,UUID id,boolean locking,long author,String previous){
+        var proof=new MarketingHrNativeLibraryCoverage(jdbc,target.source().company()).exactPrivateAuthored(target,id,"ORIGINAL",locking,author,previous);
         var head=proof.nativeEntry().head();
         return new MarketingHrDirectSourceEffect.Source(id,null,head.hash(),proof.item(),proof.batch(),head.version());
     }
-    MarketingHrDirectSourceEffect.Source cut(Target target, UUID work) {
+    MarketingHrDirectSourceEffect.Source cut(Target target,UUID work){return cut(target,work,target.source().outgoing(),List.of());}
+    MarketingHrDirectSourceEffect.Source cut(Target target, UUID work,long author,List<MarketingHrSuccessorMember.Head> history) {
+        var heads=new MarketingHrSuccessorMember(jdbc);
         var rows = jdbc.query("""
                 SELECT b.batch_id,s.item_id,s.image_hash,p.image_revision,p.image_hash,
                        x.ingress_digest,x.scope_digest,o.ingress_digest,o.scope_digest,o.source_digest
@@ -63,11 +68,11 @@ final class MarketingHrNativeRootSource {
                   AND NOT EXISTS (SELECT 1 FROM marketing_private_image_import i WHERE i.image_uuid=o.image_uuid)
                 """, (r,n) -> new Anchor(r.getString(1),r.getString(2),r.getString(3),r.getLong(4),r.getString(5),
                 r.getString(6),r.getString(7),r.getString(8),r.getString(9),r.getString(10)),
-                work.toString(), target.source().company(), target.originalStore(), target.source().outgoing());
+                work.toString(), target.source().company(), target.originalStore(), author);
         if (rows.size() != 1) throw unknown();
         var anchor = rows.get(0);
         if (anchor.revision()<1 || !anchor.validHashes()
-                || !exactEdition(work, anchor.revision(), anchor.currentHash(), anchor.baseHash(), target.source().outgoing()))
+                || !exactEdition(work, anchor.revision(), anchor.currentHash(), anchor.baseHash(), author))
             throw unknown();
         var witness = new StringBuilder();
         attach(witness, List.of(anchor.batch(),anchor.item(),anchor.baseHash(),Long.toString(anchor.revision()),anchor.currentHash(),
@@ -89,25 +94,33 @@ final class MarketingHrNativeRootSource {
         if (applications.size()>64) throw unknown();
         for(var a:applications) {
             if (!Long.toString(target.source().company()).equals(a.get(17)) || !a.get(1).equals(a.get(18))
-                    || a.get(19)!=null || (a.get(8)!=null&&!Long.toString(target.source().outgoing()).equals(a.get(9)))
-                    || !exactEdition(work,Long.parseLong(a.get(2)),a.get(3),anchor.baseHash(),target.source().outgoing())) throw unknown();
+                    || a.get(19)!=null || (a.get(8)!=null&&!Long.toString(author).equals(a.get(9))
+                       &&history.stream().noneMatch(h->heads.decision(h,work.toString(),a.get(8),Long.parseLong(a.get(9)))))
+                    || !exactEdition(work,Long.parseLong(a.get(2)),a.get(3),anchor.baseHash(),author)) throw unknown();
             attach(witness,a);
         }
         // 只有 2800 审计过且原人签发的该作品许可可纳入；其它作品、主体与旧证不参与本案。
         var grants = jdbc.query("""
                 SELECT g.grant_id,g.grantee_user_id,g.channel,g.grant_version,g.granted_at_ms,g.valid_from_ms,g.expires_at_ms,
-                       g.purpose_note,g.revoked_at_ms,q.grant_id,q.grant_source_ref,q.revoked_at_ms,q.revoked_by_user_id
+                       g.purpose_note,g.revoked_at_ms,q.grant_id,q.grant_source_ref,q.revoked_at_ms,q.revoked_by_user_id,
+                       g.approver_user_id,q.grant_authority_version,q.revoke_authority_version,q.revoke_source_ref
                 FROM marketing_publication_work_grant g
                 LEFT JOIN marketing_publication_work_grant_proof q ON q.grant_id=g.grant_id
                  AND q.company_id=g.company_id AND q.granted_by_user_id=g.approver_user_id
-                WHERE g.work_uuid=? AND g.company_id=? AND g.approver_user_id=? ORDER BY g.grant_id LIMIT 65
-                """,(r,n)->read(r,13),work.toString(),target.source().company(),target.source().outgoing());
+                WHERE g.work_uuid=? AND g.company_id=? ORDER BY g.grant_id LIMIT 65
+                """,(r,n)->read(r,17),work.toString(),target.source().company());
         if (grants.size()>64) throw unknown();
         for (var g:grants) {
-            if (!g.get(0).equals(g.get(9)) || !anchor.batch().concat("/").concat(anchor.item()).equals(g.get(10))
-                    || !java.util.Objects.equals(g.get(8),g.get(11))) throw unknown();
-            attach(witness,g);
+            String originalRef=anchor.batch().concat("/").concat(anchor.item());
+            boolean grantAuthority=Long.toString(author).equals(g.get(13))&&"1".equals(g.get(14))&&originalRef.equals(g.get(10))
+                ||history.stream().anyMatch(h->Long.toString(h.holder()).equals(g.get(13))&&Long.toString(heads.authorityVersion(h)).equals(g.get(14))&&heads.proofRef(h).equals(g.get(10)));
+            boolean revokeAuthority=g.get(11)==null&&g.get(12)==null&&g.get(15)==null&&g.get(16)==null
+                ||Long.toString(author).equals(g.get(12))&&"1".equals(g.get(15))&&originalRef.equals(g.get(16))
+                ||history.stream().anyMatch(h->Long.toString(h.holder()).equals(g.get(12))&&Long.toString(heads.authorityVersion(h)).equals(g.get(15))&&heads.proofRef(h).equals(g.get(16)));
+            if (!g.get(0).equals(g.get(9))||!grantAuthority||!revokeAuthority||!java.util.Objects.equals(g.get(8),g.get(11)))throw unknown();
+            attach(witness,history.isEmpty()?g.subList(0,13):g);
         }
+        if(!history.isEmpty())attach(witness,List.of(MarketingHrSuccessorMember.witness(history.get(history.size()-1))));
         var token=HrHandoffCompletionEvidence.digest("marketing-direct-native-root:item:v1\n"+
                 HrHandoffCompletionEvidence.caseKey(target.source(),target.originalStore())+"\n"+work);
         return new MarketingHrDirectSourceEffect.Source(work,work.toString(),anchor.currentHash(),

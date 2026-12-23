@@ -51,7 +51,8 @@ final class MarketingHrNativeLibraryCoverage {
         try{return Objects.requireNonNull(tx.execute(st->observeInSnapshot(t)));}
         catch(DataAccessException|TransactionException unavailable){throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);}
     }
-    Coverage observeInSnapshot(Target t){
+    Coverage observeInSnapshot(Target t){return observeInSnapshot(t,null);}
+    Coverage observeInSnapshot(Target t,List<Item> inherited){
         if(t==null||!TransactionSynchronizationManager.isActualTransactionActive()
                 ||!Objects.equals(TransactionSynchronizationManager.getCurrentTransactionIsolationLevel(),java.sql.Connection.TRANSACTION_SERIALIZABLE))
             throw denied();
@@ -75,44 +76,59 @@ final class MarketingHrNativeLibraryCoverage {
                 ||unknownOutside(refs,actor,"EXTERNAL_UPLOAD:","SELECT image_uuid FROM marketing_private_image_import WHERE owner_user_id=?")
                 ||unknownOutside(refs,actor,"","SELECT CONCAT(kind,':',image_uuid) FROM marketing_hr_image_origin WHERE author_user=?")
                 ||unknownOutside(refs,actor,"EXTERNAL_UPLOAD:","SELECT image_uuid FROM marketing_hr_private_import_origin WHERE original_author_id=?")
-                ||Boolean.TRUE.equals(jdbc.queryForObject("SELECT EXISTS(SELECT 1 FROM marketing_hr_private_import_manager WHERE manager_user_id=?)",Boolean.class,actor)))unknown++;
-        return new Coverage(!rows.isEmpty()&&unknown==0,rows.size(),unknown,List.copyOf(result.values()));
+                ||inherited==null&&Boolean.TRUE.equals(jdbc.queryForObject("SELECT EXISTS(SELECT 1 FROM marketing_hr_private_import_manager WHERE manager_user_id=?)",Boolean.class,actor)))unknown++;
+        if(inherited!=null)for(var item:inherited)if(result.put(item.opaqueRef(),item)!=null)throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        int count=rows.size()+(inherited==null?0:inherited.size());
+        if(count>64)throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        return new Coverage(count>0&&unknown==0,count,unknown,List.copyOf(result.values()));
     }
     record PrivateAuthored(Entry nativeEntry,Item item,String batch) { }
     PrivateAuthored exactPrivateAuthored(Target t,UUID id,String kind,boolean locking){
-        var rows=MarketingOwnedMaterialInventory.readExact(jdbc,t.source().outgoing(),id);
+        return exactPrivateAuthored(t,id,kind,locking,t.source().outgoing(),null);
+    }
+    Item exactInheritedAsset(Target t,UUID id,long author,String previous){
+        var rows=MarketingOwnedMaterialInventory.readExact(jdbc,author,id);
+        if(rows.size()!=1)throw denied();var e=rows.get(0);var checked=proof(t,e,author);
+        if(checked==null)throw denied();return item(t,e,checked,previous);
+    }
+    PrivateAuthored exactPrivateAuthored(Target t,UUID id,String kind,boolean locking,long author,String previous){
+        var rows=MarketingOwnedMaterialInventory.readExact(jdbc,author,id);
         if(rows.size()!=1||!rows.get(0).kind().equals(kind)||!rows.get(0).privateForReceipt())throw denied();
         var e=rows.get(0);
-        if(locking&&!MarketingOwnedMaterialInventory.lockPrivateReceiptCandidates(jdbc,t.source().outgoing(),e).equals(List.of(e)))throw denied();
-        var checked=proof(t,e);
+        if(locking&&!MarketingOwnedMaterialInventory.lockPrivateReceiptCandidates(jdbc,author,e).equals(List.of(e)))throw denied();
+        var checked=proof(t,e,author);
         if(checked==null)throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
         String batch=null;
         if("ORIGINAL".equals(kind)){
             var nativeBatch=jdbc.queryForList("""
                 SELECT b.batch_id FROM marketing_draft_image_success s JOIN marketing_draft_image_batch b ON b.batch_id=s.batch_id
                  WHERE s.image_uuid=? AND b.owner_user_id=? AND s.image_revision=1 AND b.draft_content_id IS NULL
-                """,String.class,id.toString(),t.source().outgoing());
+                """,String.class,id.toString(),author);
             if(nativeBatch.size()!=1)throw denied();
             batch=nativeBatch.get(0);
             if(e.head().version()>1&&!Integer.valueOf(1).equals(jdbc.queryForObject("""
                 SELECT COUNT(*) FROM marketing_draft_image_edit_content WHERE image_uuid=? AND image_revision=?
                 """,Integer.class,id.toString(),e.head().version())))throw denied();
         }
-        return new PrivateAuthored(e,item(t,e,checked),batch);
+        return new PrivateAuthored(e,item(t,e,checked,previous),batch);
     }
-    private static Item item(Target t,Entry e,Bound proof){
+    private static Item item(Target t,Entry e,Bound proof){return item(t,e,proof,null);}
+    private static Item item(Target t,Entry e,Bound proof,String previous){
         var alias=digest("marketing-hr-asset-item:v1\n"+HrHandoffCompletionEvidence.caseKey(t.source(),t.originalStore())+"\n"+e.ref());
         // 摘要绑定当前头版、历史独立来源和私有边界，不返回实际图、原会话或授权文本。
-        var version=digest("marketing-hr-asset-version:v1\n"+alias+"\n"+e.head().version()+"\n"+e.head().hash()+"\n"
+        String witness="marketing-hr-asset-version:v1\n"+alias+"\n"+e.head().version()+"\n"+e.head().hash()+"\n"
             +Objects.toString(e.published(),"-")+"\n"+e.scope()+"\n"+Objects.toString(e.organization(),"-")+"\n"
-            +Objects.toString(e.lineage(),"-")+"\n"+proof.hash()+"\n"+proof.ingress()+"\n"+proof.scope()+"\n"+proof.proof());
+            +Objects.toString(e.lineage(),"-")+"\n"+proof.hash()+"\n"+proof.ingress()+"\n"+proof.scope()+"\n"+proof.proof();
+        if(previous!=null)witness+="\n"+previous;
+        var version=digest(witness);
         return new Item(alias,version);
     }
     private boolean unknownOutside(Set<String> refs,long actor,String prefix,String template){
         var rows=jdbc.queryForList(template+" LIMIT 65",String.class,actor);
         return rows.size()>64||rows.stream().anyMatch(i->!refs.contains(prefix+i));
     }
-    private Bound proof(Target t,Entry e){
+    private Bound proof(Target t,Entry e){return proof(t,e,t.source().outgoing());}
+    private Bound proof(Target t,Entry e,long author){
         String q=switch(e.kind()){
             case "ORIGINAL" -> """
                 SELECT o.company_id,o.original_store,o.author_user,o.author_broker,o.base_hash,o.ingress_digest,o.scope_digest,o.source_digest
@@ -139,7 +155,7 @@ final class MarketingHrNativeLibraryCoverage {
         var xs=jdbc.query(q,(r,n)->new Bound(r.getLong(1),r.getLong(2),r.getLong(3),r.getLong(4),r.getString(5),r.getString(6),r.getString(7),r.getString(8)),e.id().toString());
         if(xs.size()!=1)return null;
         var b=xs.get(0);
-        return b.company()==company&&b.store()==t.originalStore()&&b.actor()==t.source().outgoing()&&b.broker()>0&&hash(b.hash())&&hash(b.ingress())
+        return b.company()==company&&b.store()==t.originalStore()&&b.actor()==author&&b.broker()>0&&hash(b.hash())&&hash(b.ingress())
                 &&hash(b.scope())&&hash(b.proof())?b:null;
     }
     private static boolean hash(String s){return s!=null&&s.matches("[a-f0-9]{64}");}

@@ -11,6 +11,7 @@ import java.util.UUID;
 public interface HrHandoffEffectiveVisibilityRpc {
     String GROUP="handoff-hr-case-effective-visibility-isolated-v1",VERSION="1.0",SWITCH="handoff.hr-rehearsal.case-visibility-enabled";
     Proof check(Query request);
+    default SuccessorProof checkSuccessor(SuccessorQuery request){throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);}
     default Proof checkStore(StoreQuery request){throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);}
     enum Purpose { VISIBLE_AFTER_COMPLETE, RELEASE_PREPARED }
     record Query(Purpose use,Domain domain,UUID caseRef,long version,String target,String receipt,UUID nonce,long issued,long expires,String keyId,String signature)
@@ -54,6 +55,53 @@ public interface HrHandoffEffectiveVisibilityRpc {
         public void verify(Pin pin,Instant now){
             base.verify(pin,now);require(PURPOSE,bytes(),base.issued(),base.expires(),base.keyId(),signature,pin,now);
         }
+    }
+    /**
+     * 已生效旧案项作为下一独立 HR 案的证据；只问确切旧案成员，不取得资料或办理权限。
+     * 本域仍须证明该原件和 B 的当前办理指针，不能用历史审批替代当前状态。
+     */
+    record SuccessorQuery(Query base,HrHandoffCustomerOriginRpc.CaseSource successor,long originalStore,
+                          long recipientBroker,Family priorFamily,Item priorItem,String signature) implements Serializable {
+        private static final String PURPOSE="bkanent:domain-to-marketing:hr-successor-member:v1";
+        public SuccessorQuery {
+            AuthzContract.require(base!=null && base.use()==Purpose.VISIBLE_AFTER_COMPLETE && successor!=null
+                    && !base.caseRef().equals(successor.caseRef()) && originalStore>0 && recipientBroker>0
+                    && priorFamily!=null && priorFamily.domain()==base.domain() && priorItem!=null);
+            AuthzContract.signature(AuthzContract.ALGORITHM,base.keyId(),signature);
+        }
+        public static SuccessorQuery sign(Query base,HrHandoffCustomerOriginRpc.CaseSource successor,long store,long broker,
+                                          Family family,Item item,PrivateKey key) {
+            var draft=new SuccessorQuery(base,successor,store,broker,family,item,null);
+            return new SuccessorQuery(base,successor,store,broker,family,item,signed(PURPOSE,draft.bytes(),key));
+        }
+        byte[] bytes() {
+            return ascii(base.binding()+"\n"+HrHandoffCompletionEvidence.caseKey(successor,originalStore)+"\n"+originalStore
+                    +"\n"+recipientBroker+"\n"+priorFamily.name()+"\n"+priorItem.opaqueRef()+"\n"+priorItem.versionDigest());
+        }
+        String binding(){return HrHandoffCompletionEvidence.digest(PURPOSE+"\n"+new String(bytes(),StandardCharsets.US_ASCII)+"\n"+signature);}
+        public void verify(Pin pin,Instant now) {
+            base.verify(pin,now);
+            require(PURPOSE,bytes(),base.issued(),base.expires(),base.keyId(),signature,pin,now);
+        }
+    }
+    record SuccessorProof(String query,boolean applies,long issued,long expires,String keyId,String signature)
+            implements Serializable {
+        private static final String PURPOSE="bkanent:marketing-to-domain:hr-successor-member:v1";
+        public SuccessorProof {
+            AuthzContract.hash(query);
+            AuthzContract.period(issued,expires,8);
+            AuthzContract.signature(AuthzContract.ALGORITHM,keyId,signature);
+        }
+        public static SuccessorProof sign(SuccessorQuery q,boolean applies,Instant now,String id,PrivateKey key) {
+            var p=new SuccessorProof(q.binding(),applies,now.getEpochSecond(),q.base().expires(),id,null);
+            return new SuccessorProof(p.query,applies,p.issued,p.expires,id,signed(PURPOSE,p.bytes(),key));
+        }
+        public void verifySuccessor(SuccessorQuery q,Pin pin,Instant now) {
+            AuthzContract.check(q!=null&&q.binding().equals(query)&&issued>=q.base().issued()&&expires<=q.base().expires(),
+                    AuthzErrorCode.PERMISSION_DENIED);
+            require(PURPOSE,bytes(),issued,expires,keyId,signature,pin,now);
+        }
+        private byte[] bytes() { return ascii(query+"\n"+applies+"\n"+issued+"\n"+expires+"\n"+keyId); }
     }
     record Proof(String query,long issued,long expires,String keyId,String signature) implements Serializable {
         private static final String PURPOSE="bkanent:marketing-to-domain:hr-case-visible:v1";

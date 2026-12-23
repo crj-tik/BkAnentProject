@@ -149,6 +149,37 @@ public interface HrHandoffAuthorityRpc {
         }
         return String.join("\n",rows);
     }
+    /** 只从已封的清单读取旧事项原版本；同哈希的别族项目或篡改/截断的清单均拒绝。 */
+    static boolean archivedMember(Target target,String archived,Family family,Item item) {
+        if(target==null||archived==null||family==null||item==null||archived.length()>42000
+                ||!target.manifestDigest().equals(HrHandoffCompletionEvidence.digest(archived)))return false;
+        var rows=archived.split("\n",-1);
+        if(rows.length<2||!rows[0].equals("HR_CASE_SET_V1:"+HrHandoffCompletionEvidence.caseKey(target.source(),target.originalStore())))return false;
+        int i=1,total=0;boolean found=false;
+        var seen=new java.util.HashSet<String>();
+        for(var domain:Domain.values()){
+            if(i>=rows.length||!rows[i++].matches(domain.name()+":[0-9a-f]{64}"))return false;
+            for(var f:Family.values()){
+                if(f.domain()!=domain)continue;
+                if(i>=rows.length)return false;
+                var header=rows[i++].split(":",-1);
+                if(header.length!=3||!header[0].equals(f.name())||!header[1].matches("[0-9a-f]{64}")
+                        ||!header[2].matches("0|[1-9][0-9]?"))return false;
+                int count=Integer.parseInt(header[2]);total+=count;
+                if(count>64||total>256||i+count>rows.length)return false;
+                String last="";
+                for(int n=0;n<count;n++){
+                    String row=rows[i++];
+                    if(!row.matches("[0-9a-f]{64}:[0-9a-f]{64}"))return false;
+                    String ref=row.substring(0,64);
+                    if(ref.compareTo(last)<=0||!seen.add(ref))return false;
+                    if(f==family&&ref.equals(item.opaqueRef())&&row.substring(65).equals(item.versionDigest()))found=true;
+                    last=ref;
+                }
+            }
+        }
+        return i==rows.length&&found;
+    }
     static UUID activationKey(Target t,UUID reviewRequest) { return UUID.nameUUIDFromBytes(ascii("activate:"+t.binding()+":"+reviewRequest)); }
     static boolean requiresLiveDomains(Action action) {
         return action==Action.RECIPIENT_ACCEPT || action==Action.INDEPENDENT_REVIEW || action==Action.ACTIVATE || manifestRead(action);

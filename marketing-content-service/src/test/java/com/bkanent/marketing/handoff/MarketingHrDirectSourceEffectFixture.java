@@ -42,11 +42,17 @@ public final class MarketingHrDirectSourceEffectFixture {
     }
     public MarketingHrDirectSourceEffectFixture(JdbcTemplate jdbc,UUID image,long outgoing,long receiver,long broker,boolean privateOnly,
             boolean nativeGuard) throws Exception {
+        this(jdbc,image,outgoing,receiver,broker,privateOnly,nativeGuard,null);
+    }
+    public MarketingHrDirectSourceEffectFixture(JdbcTemplate jdbc,UUID image,long outgoing,long receiver,long broker,boolean privateOnly,
+            boolean nativeGuard,MarketingHrDirectSourceEffectFixture predecessor) throws Exception {
         this.image=image;this.broker=broker;this.privateOnly=privateOnly;
-        var keys=KeyPairGenerator.getInstance("Ed25519");market=keys.generateKeyPair();auth=keys.generateKeyPair();
+        var keys=KeyPairGenerator.getInstance("Ed25519");market=predecessor==null?keys.generateKeyPair():predecessor.market;
+        auth=predecessor==null?keys.generateKeyPair():predecessor.auth;
         authPin=new Pin("fixture-auth",auth.getPublic());marketingPin=new Pin("fixture-market",market.getPublic());
         ledger=new MarketingHrCaseLedger(jdbc,11);
         effect=new MarketingHrDirectSourceEffect(jdbc,11,marketingPin,authPin,clock);
+        if(predecessor!=null)effect.bindSuccessor(new MarketingHrSuccessorResponsibility(jdbc));
         var root=MarketingHrNativeLibraryFixture.caseFixture(jdbc,outgoing,receiver);
         var item=privateOnly?effect.inspectPrivate(root,image).item():effect.inspect(root,image).item();
         var src=new EnumMap<Domain,String>(Domain.class);
@@ -147,6 +153,9 @@ public final class MarketingHrDirectSourceEffectFixture {
     public String useExactPrivateV2FixtureReceipt(JdbcTemplate jdbc,String prepared,String local){
         var rows=jdbc.queryForList("SELECT source_version FROM marketing_hr_private_import_prepare WHERE image_uuid=? AND effect_receipt=?",
                 String.class,image.toString(),local);
+        if(rows.isEmpty())rows=jdbc.queryForList("""
+            SELECT source_version FROM marketing_hr_successor_transition WHERE resource_kind='PRIVATE_PNG' AND resource_id=? AND member_effect=?
+            """,String.class,image.toString(),local);
         assertEquals(1,rows.size());
         var member=new MarketingHrBundleReceipt.Member(MarketingHrBundleReceipt.Kind.PRIVATE_PNG,image.toString(),rows.get(0));
         var repo=new MarketingHrBundleReceipt(jdbc);
@@ -164,7 +173,7 @@ public final class MarketingHrDirectSourceEffectFixture {
     public void markAllFixtureEffects(String actual){
         if(!privateOnly)throw new IllegalStateException();
         for(var d:Domain.values())ledger.recordVerifiedReceipt(target,d,Effect.EFFECTIVE,
-                d==Domain.MARKETING?actual:digest("fixture-no-live-effect:"+d));
+                d==Domain.MARKETING?actual:fixtureReceipt(d,Effect.EFFECTIVE));
     }
     public boolean persistedVisible(UUID ref,long version,String binding,String receipt){
         return ledger.effectiveForDomainReceipt(ref,version,binding,Domain.MARKETING,receipt);
@@ -180,10 +189,14 @@ public final class MarketingHrDirectSourceEffectFixture {
         assertEquals(prepared,execute(order(Effect.PREPARED_NO_EFFECT,scope,review.digest()),reviewed,image,null));
         return prepared;
     }
+    private String fixtureReceipt(Domain domain,Effect step){
+        // 三域隔离对手仍按确切案版签出各自的占位收据；同案重放稳定，不同案不能碰全局唯一键。
+        return digest("fixture-no-live-receipt:v1\n"+target.binding()+"\n"+domain.name()+"\n"+step.name());
+    }
     public String apply(){
         var receipts=new EnumMap<Domain,String>(Domain.class);
         for(var d:Domain.values()){
-            var r=d==Domain.MARKETING?prepared:digest("fixture-no-live-prepare:"+d);
+            var r=d==Domain.MARKETING?prepared:fixtureReceipt(d,Effect.PREPARED_NO_EFFECT);
             receipts.put(d,r);
             nativeParents.put(d,r);
             ledger.recordVerifiedReceipt(target,d,Effect.PREPARED_NO_EFFECT,r);

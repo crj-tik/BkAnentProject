@@ -24,7 +24,8 @@ public final class PackagedHrFullFixture {
         switch(args[0]){
             case "marketing-ddl" -> marketingDdl(w);
             case "scope" -> setupScope(w);
-            case "trigger" -> trigger(w);
+            case "trigger" -> trigger(w,false);
+            case "trigger-successor" -> trigger(w,true);
             case "root-media" -> {
                 if(!Files.isRegularFile(w.resolve("hr-shared-root")))throw new IllegalArgumentException("缺当次隔离作品标记");
                 var fact=new com.bkanent.common.model.MediaImageFact(args[4],args[5],1,args[6]);
@@ -99,11 +100,13 @@ public final class PackagedHrFullFixture {
             AuthzContract.ALGORITHM,kid,null),key);
         return AuthzRequestScope.verifyAndOpen(new AuthzResponse(signed,c,f),rb,token,"auth-service","POST",route,null,new byte[0],Map.of(kid,verifier),now);
     }
-    private static void trigger(Path w)throws Exception{
+    private static void trigger(Path w,boolean successor)throws Exception{
+        if(successor && !Files.isRegularFile(w.resolve("hr-full-successor-reuse")))throw new IllegalArgumentException("缺合成复用标识");
         var port=Integer.parseInt(Files.readString(w.resolve("hr-full-gateway-port")).strip());
         if(port<1024||port>65535)throw new IllegalArgumentException("非法隔离网关");
-        var body=new HrHandoffIngress.Request(UUID.nameUUIDFromBytes("one-isolated-forward-case-4.7".getBytes(StandardCharsets.US_ASCII)),
-            HrHandoffIngress.Kind.TRANSFER,103,105,"隔离合成业务交接");
+        var businessKey=successor?"ordinary-new-forward-case-4.7":"one-isolated-forward-case-4.7";
+        var body=new HrHandoffIngress.Request(UUID.nameUUIDFromBytes(businessKey.getBytes(StandardCharsets.US_ASCII)),
+            HrHandoffIngress.Kind.TRANSFER,successor?105:103,successor?236:105,"隔离合成业务交接");
         var k=ServiceIdentityCrypto.loadPrivateKey(w.resolve("hr-fixture.pem"));byte[] n=new byte[32];new SecureRandom().nextBytes(n);
         long now=Instant.now().getEpochSecond();
         var wire=HrHandoffIngress.sign(body,"hr-fixture-key",B64.encodeToString(n),now,now+25,k).wire();
@@ -117,6 +120,6 @@ public final class PackagedHrFullFixture {
         if(response.statusCode()!=202)throw new IllegalStateException("真实 HR 发起预期202，实际 "+response.statusCode());
         var answer=new ObjectMapper().readTree(response.body()).path("data");
         if(!"PENDING_SOURCE_VERIFICATION".equals(answer.path("state").textValue()))throw new IllegalStateException("HR 发起不能冒充业务办结");
-        Files.writeString(w.resolve("hr-full-one-case-ref"),UUID.fromString(answer.path("caseRef").asText()).toString(),StandardOpenOption.CREATE_NEW);
+        Files.writeString(w.resolve(successor?"hr-full-successor-case-ref":"hr-full-one-case-ref"),UUID.fromString(answer.path("caseRef").asText()).toString(),StandardOpenOption.CREATE_NEW);
     }
 }

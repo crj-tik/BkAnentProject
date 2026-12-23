@@ -42,8 +42,8 @@ public class ListingAppointmentLifecycleService {
 
     public Current current(Source source, long listing, UUID appointment) {
         long broker = authorize(READ, listing);
-        var adopted=hrAppointments!=null && hrAppointments.overrideActive(source,listing,appointment,AuthzRequestScope.actorId(),broker,false);
-        Row row = adopted ? findAdopted(source,listing,appointment,AuthzRequestScope.actorId(),broker) : find(source, listing, appointment, broker);
+        var access=appointmentAccess(source,listing,appointment,AuthzRequestScope.actorId(),broker,false);
+        Row row = access.adopted() ? findAdopted(source,listing,appointment,AuthzRequestScope.actorId(),broker,access.narrowListingRead()) : find(source, listing, appointment, broker);
         return new Current(appointment.toString(), listing, source, row.status(), at(row.plannedMs()),
                 at(row.createdMs()), row.cancelledMs() == null ? null : at(row.cancelledMs()));
     }
@@ -158,16 +158,16 @@ public class ListingAppointmentLifecycleService {
                     """, (r, n) -> new ListingOwner(r.getObject(1, Long.class), r.getObject(2, Long.class)), listing);
             if (listingRows.size() != 1) throw denied();
             authorize(CANCEL, listing);
-            requireListing(listingRows.get(0));
-            var adopted=hrAppointments!=null && hrAppointments.overrideActive(source,listing,appointment,actor,broker,true);
-            var locked=adopted
+            var access=appointmentAccess(source,listing,appointment,actor,broker,true);
+            if(!access.narrowListingRead())requireListing(listingRows.get(0));
+            var locked=access.adopted()
                     ? jdbc.queryForList("SELECT appointment_id FROM "+source.table+" WHERE appointment_id=? AND listing_id=? FOR UPDATE",
                         String.class,appointment.toString(),listing)
                     : jdbc.queryForList("SELECT appointment_id FROM " + source.table
                         + " WHERE appointment_id=? AND listing_id=? AND actor_user_id=? AND broker_id=? FOR UPDATE",
                         String.class,appointment.toString(),listing,actor,broker);
             if (locked.size()!=1) throw denied();
-            Row row=adopted ? findAdopted(source,listing,appointment,actor,broker) : find(source,listing,appointment,broker);
+            Row row=access.adopted()?findAdopted(source,listing,appointment,actor,broker,access.narrowListingRead()):find(source,listing,appointment,broker);
             Journal prior = journal(actor, input.requestId(), false);
             if (prior != null) return replay(prior, source, listing, appointment, broker, hash);
             if (!"SCHEDULED".equals(row.status())) throw conflict();
@@ -211,7 +211,10 @@ public class ListingAppointmentLifecycleService {
         return row;
     }
 
-    private Row findAdopted(Source source,long listing,UUID appointment,long actualActor,long actualBroker) {
+    private ListingHrAppointmentResponsibility.Access appointmentAccess(Source source,long listing,UUID appointment,long actor,long broker,boolean write){
+        return hrAppointments==null?new ListingHrAppointmentResponsibility.Access(false,false):hrAppointments.access(source,listing,appointment,actor,broker,write);
+    }
+    private Row findAdopted(Source source,long listing,UUID appointment,long actualActor,long actualBroker,boolean narrowListingRead) {
         // 原预约和签约自动取消仍引用原人；手工业务取消回执只取这次真正办理人。
         var found=jdbc.query("""
                 SELECT a.status,a.planned_ms,a.created_ms,l.owner_user_id,l.broker_id,COALESCE(c.cancelled_ms,sa.cancelled_ms)
@@ -224,7 +227,9 @@ public class ListingAppointmentLifecycleService {
                 """.formatted(source.table),(r,n)->new Row(r.getString(1),r.getLong(2),r.getLong(3),new ListingOwner(r.getObject(4,Long.class),r.getObject(5,Long.class)),
                 r.getObject(6,Long.class)),source.name(),actualActor,actualBroker,source.name(),listing,appointment.toString());
         if (found.size()!=1) throw denied();
-        var row=found.get(0); requireListing(row.owner()); return row;
+        var row=found.get(0);
+        // 仅由实际精确预约的正式后案办件校验建立的附带读取，不可复用为其它挂牌权限。
+        if(!narrowListingRead)requireListing(row.owner());return row;
     }
 
     private Journal journal(long actor, String request, boolean locked) {

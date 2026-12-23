@@ -23,14 +23,21 @@ final class ListingHrAppointmentResponsibility {
     private final PrivateKey listingKey;
     private final HrHandoffEffectiveVisibilityRpc visibility;
     private final Clock clock;
+    private final ListingHrSuccessorHandler successors;
+    private final boolean nativeSuccessor;
     private final TransactionTemplate tx;
     private ListingHrTemporaryAppointmentOrigin temporary;
     @org.springframework.beans.factory.annotation.Autowired(required=false)
     void bindHrTemporaryAppointmentOrigin(ListingHrTemporaryAppointmentOrigin origin){ this.temporary=origin; }
     ListingHrAppointmentResponsibility(JdbcTemplate jdbc,Pin marketing,Pin auth,long company,String listingId,PrivateKey listingKey,
             HrHandoffEffectiveVisibilityRpc visibility,Clock clock) {
+        this(jdbc,marketing,auth,company,listingId,listingKey,visibility,clock,false);
+    }
+    ListingHrAppointmentResponsibility(JdbcTemplate jdbc,Pin marketing,Pin auth,long company,String listingId,PrivateKey listingKey,
+            HrHandoffEffectiveVisibilityRpc visibility,Clock clock,boolean nativeSuccessor) {
         this.jdbc=jdbc;this.marketing=marketing;this.auth=auth;this.company=company;this.listingId=listingId;this.listingKey=listingKey;
-        this.visibility=visibility;this.clock=clock;
+        this.visibility=visibility;this.clock=clock;this.nativeSuccessor=nativeSuccessor;
+        successors=new ListingHrSuccessorHandler(jdbc,visibility,listingId,marketing,listingKey,clock);
         tx=new TransactionTemplate(new DataSourceTransactionManager(Objects.requireNonNull(jdbc.getDataSource())));
         tx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);tx.setIsolationLevel(TransactionDefinition.ISOLATION_SERIALIZABLE);tx.setTimeout(4);
     }
@@ -71,10 +78,25 @@ final class ListingHrAppointmentResponsibility {
     }
     // 总域订单已带本人、独审和实际四域准备原件；不在 Listing 复制 Marketing 的签名私钥。
     String persistFormalMember(HrHandoffListingVacantRpc.Order o,long listing,UUID appointment,String source,String prepared,long observed){
+        return persistFormalMember(o,listing,appointment,source,prepared,observed,null);
+    }
+    String persistFormalMember(HrHandoffListingVacantRpc.Order o,long listing,UUID appointment,String source,String prepared,long observed,String aggregate){
         var t=o.target();var at=clock.instant();long broker=o.verify(marketing,auth,at);
         var member=formalItem(t,listing,appointment)+":"+source;
         if(o.manifest().lines().filter(member::equals).count()!=1
                 ||(o.effect()==Effect.EFFECTIVE)!=(prepared!=null)||observed<=0||observed>clock.millis())throw fail();
+        var c=chain(listing,appointment,false);
+        if(c!=null&&!c.head().caseRef().equals(t.source().caseRef())){
+            ListingHrEffectMembership.writable();
+            if(!jdbc.queryForList("SELECT id FROM listing_info WHERE id=? AND deleted=0 FOR UPDATE",Long.class,listing).equals(List.of(listing))
+               ||jdbc.queryForList("SELECT appointment_id FROM listing_viewing_appointment WHERE appointment_id=? AND listing_id=? FOR UPDATE",String.class,appointment.toString(),listing).size()!=1)throw fail();
+            var locked=chain(listing,appointment,true);
+            if(locked==null||!c.equals(locked)||((prepared!=null)!=(aggregate!=null)))throw fail();
+            var fact=sourceFromCurrentShop(t,listing,appointment,observed);
+            if(fact==null||!source.equals(fact.version())||prepared!=null&&(locked.pending()==null||!prepared.equals(locked.pending().member().prepared())))throw fail();
+            var effect=successors.persist(t,locked,appointment,source,broker,aggregate,o.activation());
+            o.verify(marketing,auth,clock.instant());return effect;
+        }
         return persistMember(t,listing,appointment,source,prepared,broker,
             prepared==null?o.review():o.activation(), ListingAppointmentLifecycleService.Source.FORMAL,observed,true,
             ()->o.verify(marketing,auth,clock.instant()));
@@ -121,9 +143,17 @@ final class ListingHrAppointmentResponsibility {
     }
     SourceFact source(Target t,long listing,UUID appointment) { return source(t,listing,appointment,clock.millis(),false); }
     SourceFact sourceFromCurrentShop(Target t,long listing,UUID appointment,long observed) {
-        return source(t,listing,appointment,observed,true);
+        var c=chain(listing,appointment,false);
+        if(c==null)return source(t,listing,appointment,observed,true);
+        var old=c.head();
+        var raw=source(t,listing,appointment,observed,true,old.original());
+        if(raw==null||raw.originalBroker()!=old.originalBroker())throw fail();
+        return new SourceFact(raw.originalActor(),raw.originalBroker(),HrHandoffCompletionEvidence.digest(raw.version()+"\n"+successors.predecessor(t,c)));
     }
     private SourceFact source(Target t,long listing,UUID appointment,long observed,boolean currentListingOrigin) {
+        return source(t,listing,appointment,observed,currentListingOrigin,t.source().outgoing());
+    }
+    private SourceFact source(Target t,long listing,UUID appointment,long observed,boolean currentListingOrigin,long originalActor) {
         // 只读取挂牌时签名的即时办理门店；归属日店不产生新权限，缺原件绝不回填。
         String parent=currentListingOrigin?"""
                 JOIN listing_registration_day_store_origin p ON p.listing_id=a.listing_id AND p.company_id=o.company_id
@@ -156,10 +186,33 @@ final class ListingHrAppointmentResponsibility {
             if(request==null || request.length!=32 || !HexFormat.of().formatHex(request).equals(r.getString(9))) throw fail();
             for(int i=9;i<=13;i++) { String v=r.getString(i); if(!digest(v)) throw fail(); values.add(v); }
             return new SourceFact(r.getLong(1),r.getLong(2),HrHandoffCompletionEvidence.digest(String.join("\n",values)));
-        },t.originalStore(),company,appointment.toString(),listing,t.source().outgoing(),observed);
+        },t.originalStore(),company,appointment.toString(),listing,originalActor,observed);
         return rows.size()==1?rows.get(0):null;
     }
+    record Access(boolean adopted,boolean narrowListingRead) {}
     boolean overrideActive(ListingAppointmentLifecycleService.Source kind,long listing,UUID appointment,long actor,long broker,boolean write) {
+        return access(kind,listing,appointment,actor,broker,write).adopted();
+    }
+    Access access(ListingAppointmentLifecycleService.Source kind,long listing,UUID appointment,long actor,long broker,boolean write) {
+        if(kind==ListingAppointmentLifecycleService.Source.FORMAL&&nativeSuccessor){
+            var first=handler(kind,appointment,listing,write);
+            var c=chain(listing,appointment,write);
+            if(c!=null){
+                var h=c.head();
+                if(h.current()!=actor||h.broker()!=broker||!Long.valueOf(h.store()).equals(AuthzRequestScope.businessIdentity(AuthzContract.ORG_STORE_IDENTITY))
+                    ||!Long.valueOf(company).equals(AuthzRequestScope.businessIdentity(AuthzContract.COMPANY_IDENTITY)))throw deny();
+                if(!jdbc.queryForList("""
+                     SELECT a.appointment_id FROM listing_viewing_appointment a JOIN listing_info l ON l.id=a.listing_id AND l.deleted=0
+                      WHERE a.appointment_id=? AND a.listing_id=? AND a.actor_user_id=? AND a.broker_id=?
+                    """,String.class,appointment.toString(),listing,h.original(),h.originalBroker()).equals(List.of(appointment.toString())))throw deny();
+                // 仅本次预约域已真实生效的第二及后续案可替代本预约附带的挂牌本人读取，不授普通挂牌访问。
+                successors.fence(c,write);
+                return new Access(true,!h.caseRef().equals(first.exact()));
+            }
+        }
+        return new Access(originalAccess(kind,listing,appointment,actor,broker,write),false);
+    }
+    private boolean originalAccess(ListingAppointmentLifecycleService.Source kind,long listing,UUID appointment,long actor,long broker,boolean write) {
         if(kind==ListingAppointmentLifecycleService.Source.TEMPORARY&&temporary==null)return false;
         var row=handler(kind,appointment,listing,write);
         if (row==null) return false;
@@ -176,6 +229,37 @@ final class ListingHrAppointmentResponsibility {
         var proof=visibility.check(q); if (proof==null) throw fail(); proof.verify(q,marketing,clock.instant());
         return true;
     }
+    ListingHrSuccessorHandler.Chain chain(long listing,UUID appointment,boolean lock){
+        if(!nativeSuccessor)return null;
+        var h=handler(ListingAppointmentLifecycleService.Source.FORMAL,appointment,listing,lock);
+        if(h==null||h.effect()==null)return null;
+        return successors.chain(new ListingHrSuccessorHandler.Member(ListingHrEffectMembership.Kind.APPOINTMENT,appointment.toString(),listing,
+                h.exact(),h.version(),h.target(),appointment,h.originalActor(),h.originalBroker(),h.store(),h.nextActor(),h.nextBroker(),
+                h.source(),h.prepared(),h.effect()),lock);
+    }
+    void requireHistoricalCurrent(ListingHrSuccessorHandler.Chain c){successors.requireComplete(c.head());}
+    String prepareOf(Target t,long listing,UUID appointment){
+        var c=chain(listing,appointment,true);
+        if(c!=null&&!c.head().caseRef().equals(t.source().caseRef())){
+            successors.predecessor(t,c);var p=c.pending();if(p==null)throw fail();return p.member().prepared();
+        }
+        var h=handler(ListingAppointmentLifecycleService.Source.FORMAL,appointment,listing,true);
+        if(h==null||!h.exact().equals(t.source().caseRef())||h.version()!=t.version()||!h.target().equals(t.binding()))throw fail();
+        return h.prepared();
+    }
+    void requirePriorCoverage(Target t,List<UUID> enumerated){
+        if(!nativeSuccessor)return;
+        var prior=jdbc.query("""
+            SELECT DISTINCT listing_id,appointment_id FROM listing_hr_appointment_handler WHERE next_actor=?
+            UNION SELECT DISTINCT listing_id,stable_id FROM listing_hr_successor_handler WHERE member_kind='APPOINTMENT' AND next_actor=? LIMIT 65
+            """,(r,n)->new String[]{r.getString(1),r.getString(2)},t.source().outgoing(),t.source().outgoing());
+        if(prior.size()>64)throw fail();
+        for(var x:prior){
+            var id=UUID.fromString(x[1]);var c=chain(Long.parseLong(x[0]),id,false);if(c==null)throw fail();
+            successors.requireComplete(c.head());
+            if(c.head().current()==t.source().outgoing()&&c.head().store()==t.originalStore()&&!enumerated.contains(id))throw fail();
+        }
+    }
     void requireSigningDispositionOpen(ListingAppointmentLifecycleService.Source source,long listing,long cutoff){
         if(source==ListingAppointmentLifecycleService.Source.TEMPORARY&&temporary==null)return;
         if(!TransactionSynchronizationManager.isActualTransactionActive()||TransactionSynchronizationManager.isCurrentTransactionReadOnly())throw fail();
@@ -187,7 +271,10 @@ final class ListingHrAppointmentResponsibility {
             """.formatted(source.table(),table(source)),String.class,listing,cutoff);
         if(due.size()>64)throw fail();
         for(var value:due){
-            var id=UUID.fromString(value);var h=handler(source,id,listing,true);
+            var id=UUID.fromString(value);
+            var c=source==ListingAppointmentLifecycleService.Source.FORMAL?chain(listing,id,true):null;
+            if(c!=null){successors.fence(c,true);continue;}
+            var h=handler(source,id,listing,true);
             if(h==null)throw fail();
             var members=new ListingHrEffectMembership(jdbc);
             var m=new ListingHrEffectMembership.Member(source==ListingAppointmentLifecycleService.Source.FORMAL?
@@ -211,7 +298,9 @@ final class ListingHrAppointmentResponsibility {
              """,String.class,listing);
         if(rows.size()>64)throw fail();
         for(String raw:rows){
-            var id=UUID.fromString(raw);var h=handler(ListingAppointmentLifecycleService.Source.FORMAL,id,listing,true);
+            var id=UUID.fromString(raw);var c=chain(listing,id,true);
+            if(c!=null){successors.fence(c,true);continue;}
+            var h=handler(ListingAppointmentLifecycleService.Source.FORMAL,id,listing,true);
             if(h==null)throw fail();
             checkOrRelease(ListingAppointmentLifecycleService.Source.FORMAL,listing,id,h);
         }

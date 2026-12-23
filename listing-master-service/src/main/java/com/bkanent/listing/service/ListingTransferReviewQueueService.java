@@ -56,6 +56,17 @@ public class ListingTransferReviewQueueService {
             """) + """
               AND NOT EXISTS (SELECT 1 FROM listing_hr_transfer_handler m WHERE m.signing_id=r.signing_id AND m.listing_id=l.id AND m.next_actor=?)
             """;
+    private static final String CURRENT_TRANSFER_CASES="""
+            (SELECT signing_id,listing_id,case_ref,version_no,target_digest,effect_id,original_actor,original_broker,company_id,next_actor,next_broker
+               FROM listing_hr_transfer_handler
+             UNION ALL
+             SELECT h.stable_id,h.listing_id,h.case_ref,h.version_no,h.target_digest,h.effect_id,h.original_actor,h.original_broker,b.company_id,h.next_actor,h.next_broker
+               FROM listing_hr_successor_handler h JOIN listing_hr_transfer_handler b ON b.signing_id=h.stable_id AND b.listing_id=h.listing_id
+              WHERE h.member_kind='RETURNED_TRANSFER')
+            """;
+    private static final String SUCCESSOR_PENDING=CONTINUATION_PENDING
+            .replace("listing_hr_transfer_handler y",CURRENT_TRANSFER_CASES+" y")
+            .replace("listing_hr_transfer_handler m",CURRENT_TRANSFER_CASES+" m");
     private static final String TERMINATED_SCOPE = BOUND_REGISTRATION + """
             JOIN listing_transfer_termination t ON t.listing_id=l.id AND t.signing_id=r.signing_id
                 AND t.released_hold_id=r.initial_hold_id AND t.revision_after=r.registration_revision
@@ -115,7 +126,7 @@ public class ListingTransferReviewQueueService {
         if (hrReturned==null) return inCompanyScope(PENDING, listing, signing);
         var company=queueCompany(); long actor=AuthzRequestScope.actorId();
         hrReturned.excludeActualReviewer(listing,signing.toString(),actor);
-        return company!=null && Boolean.TRUE.equals(jdbc.queryForObject("SELECT EXISTS(SELECT 1 "+firstHandoffScope(CONTINUATION_PENDING)
+        return company!=null && Boolean.TRUE.equals(jdbc.queryForObject("SELECT EXISTS(SELECT 1 "+firstHandoffScope(hrReturned.successorEnabled()?SUCCESSOR_PENDING:CONTINUATION_PENDING)
                 +" AND l.id=? AND r.signing_id=?)",Boolean.class,company,actor,actor,actor,listing,signing.toString()));
     }
 
@@ -131,7 +142,7 @@ public class ListingTransferReviewQueueService {
         if (limit < 1 || limit > 50) throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
         long actor = AuthzRequestScope.actorId();
         boolean hr=hrReturned!=null;
-        String filtered=firstHandoffScope(hr?CONTINUATION_PENDING:PENDING);
+        String filtered=firstHandoffScope(hr?(hrReturned.successorEnabled()?SUCCESSOR_PENDING:CONTINUATION_PENDING):PENDING);
         var args = new ArrayList<Object>(List.of(company, actor, actor));
         if (hr) args.add(actor);
         String seek = "";

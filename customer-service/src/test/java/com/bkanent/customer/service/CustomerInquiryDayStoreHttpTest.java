@@ -390,13 +390,16 @@ class CustomerInquiryDayStoreHttpTest {
         var customerPin=new HrHandoffCompletionEvidence.Pin("signed-domain",customer.getPublic());
         var reader=new HrHandoffCustomerOriginReader(db,clock,50,marketPin.id(),marketPin.key(),customerPin.id(),customer.getPrivate(),receipts);
         var released=new java.util.concurrent.atomic.AtomicBoolean(false);
+        var formallyComplete=new java.util.HashMap<java.util.UUID,String>();
         HrHandoffEffectiveVisibilityRpc center=q->{
             q.verify(customerPin,clock.instant());
-            assertEquals(HrHandoffEffectiveVisibilityRpc.Purpose.RELEASE_PREPARED,q.use());
-            return released.get()?HrHandoffEffectiveVisibilityRpc.Proof.sign(q,clock.instant(),marketPin.id(),marketing.getPrivate()):null;
+            boolean canSee=q.use()==HrHandoffEffectiveVisibilityRpc.Purpose.RELEASE_PREPARED
+                    ?released.get():q.receipt().equals(formallyComplete.get(q.caseRef()));
+            return canSee?HrHandoffEffectiveVisibilityRpc.Proof.sign(q,clock.instant(),marketPin.id(),marketing.getPrivate()):null;
         };
         var caseFence=new CustomerHrCaseBusinessFence(db,center,marketPin,customerPin.id(),customer.getPrivate(),clock);
         caseFence.bindAdmission(new CustomerHrCaseAdmission(db,50,center,marketPin,customerPin.id(),customer.getPrivate(),clock));
+        reader.completedResponsibility(caseFence);
         // 真实签名原业务入口与真实 Customer 域 prepare 使用同一个 H2 事务/持久围栏；中心值是依赖夹具。
         org.springframework.test.util.ReflectionTestUtils.invokeMethod(management,"bindHrCaseFence",caseFence);
         org.springframework.test.util.ReflectionTestUtils.invokeMethod(following,"bindHrCaseFence",caseFence);
@@ -460,6 +463,60 @@ class CustomerInquiryDayStoreHttpTest {
         assertEquals(effect.receiptId(),provider.apply(commit).receiptId());
         System.out.println("HR_REAL_SIGNED_CUSTOMER_LIFECYCLE_SAME_SCOPE_SEAL_PHYSICAL_HANDLER_CAS_ORIGINALS_OK");
         System.out.println("HR_CUSTOMER_NATIVE_PREPARED_EXACT_OLD_SHOP_CREATION_FENCE_REAL_HTTP_OTHER_ORIGIN_STABLE_RELEASE_OK");
+        // H2 镜像实际 MySQL 触发器列；两案准备、生效、签名与回执走正式域入口。
+        entityTransferred(db,"PROFILE",9,9,null);
+        entityTransferred(db,"INQUIRY",live,9,"OPEN");
+        var secondSource=new HrHandoffCustomerOriginRpc.CaseSource(java.util.UUID.randomUUID(),50,125,126,"5".repeat(64));
+        var second=new HrHandoffCompletionEvidence.Target(secondSource,881,1,"6".repeat(64));
+        assertThrows(AuthzException.class,()->reader.issueNativeScope(second,java.util.UUID.randomUUID()));
+        formallyComplete.put(target.source().caseRef(),effect.receiptId());
+        var nextCut=reader.issueNativeScope(second,java.util.UUID.randomUUID());
+        assertEquals(List.of(1,1,0),nextCut.cuts().stream().map(f->f.items().size()).toList());
+        // 只排除能证明早已办结的原人问询；删掉原闭环证，不得以无关历史为由漏过。
+        var closedProof=db.queryForObject("""
+                SELECT ingress_body_digest FROM customer_hr_lifecycle_terminal WHERE item_kind='INQUIRY' AND resource_id=?
+                """,String.class,closing);
+        assertEquals(1,db.update("""
+                UPDATE customer_hr_lifecycle_terminal SET ingress_body_digest=? WHERE item_kind='INQUIRY' AND resource_id=?
+                ""","0".repeat(64),closing));
+        try {
+            assertEquals(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE,
+                    assertThrows(AuthzException.class,()->reader.issueNativeScope(second,java.util.UUID.randomUUID())).code());
+        } finally {
+            assertEquals(1,db.update("""
+                    UPDATE customer_hr_lifecycle_terminal SET ingress_body_digest=? WHERE item_kind='INQUIRY' AND resource_id=?
+                    """,closedProof,closing));
+        }
+        assertEquals(nextCut.stableDigest(),reader.issueNativeScope(second,java.util.UUID.randomUUID()).stableDigest());
+        assertNotEquals(seen.cuts().get(0).items().get(0),nextCut.cuts().get(0).items().get(0));
+        assertThrows(AuthzException.class,()->reader.issueNativeScope(
+                new HrHandoffCompletionEvidence.Target(secondSource,882,1,second.manifestDigest()),java.util.UUID.randomUUID()));
+        var oldFences=db.queryForList("SELECT * FROM customer_hr_case_fence WHERE case_ref=? ORDER BY resource_kind,resource_id",
+                target.source().caseRef().toString());
+        var nextReview=casSeal(auth,second,HrHandoffCompletionEvidence.Action.INDEPENDENT_REVIEW,prior,sec,43);
+        var nextDecision=HrHandoffCompletionEvidence.digest(nextReview.action().name()+"\n"+second.binding()+"\n"+nextReview.actor()
+                +"\n"+nextReview.request()+"\n"+prior);
+        var nextPrepared=provider.apply(HrHandoffCustomerDomainRpc.Write.sign(HrHandoffCompletionEvidence.Effect.PREPARED_NO_EFFECT,
+                second,nextDecision,nextCut.stableDigest(),null,nextReview,java.util.UUID.randomUUID(),clock.instant(),marketPin.id(),marketing.getPrivate()));
+        assertEquals(125,value(db,"SELECT owner_user_id FROM customer_profile WHERE id=9"));
+        var nextActivation=casSeal(auth,second,HrHandoffCompletionEvidence.Action.ACTIVATE,"8".repeat(64),sec,43);
+        var nextCommit=HrHandoffCustomerDomainRpc.Write.sign(HrHandoffCompletionEvidence.Effect.EFFECTIVE,second,nextDecision,
+                nextCut.stableDigest(),nextPrepared.receiptId(),nextActivation,java.util.UUID.randomUUID(),clock.instant(),marketPin.id(),marketing.getPrivate());
+        var nextEffect=provider.apply(nextCommit);
+        assertThrows(AuthzException.class,()->caseFence.profile(9,126L,43L));
+        formallyComplete.put(secondSource.caseRef(),nextEffect.receiptId());
+        assertTrue(caseFence.profile(9,126L,43L));
+        assertTrue(caseFence.inquiry(live,126L,43L));
+        assertThrows(AuthzException.class,()->caseFence.profile(9,125L,42L));
+        assertEquals(126,value(db,"SELECT owner_user_id FROM customer_profile WHERE id=9"));
+        assertEquals(126,value(db,"SELECT owner_user_id FROM customer_listing_inquiry WHERE id="+live));
+        assertEquals(facts,db.queryForList("SELECT * FROM customer_profile_original_store WHERE profile_id IN(9,10) ORDER BY profile_id"));
+        assertEquals(inquiriesBefore,db.queryForList("SELECT * FROM customer_inquiry_day_store_origin ORDER BY inquiry_id"));
+        assertEquals(oldFences,db.queryForList("SELECT * FROM customer_hr_case_fence WHERE case_ref=? ORDER BY resource_kind,resource_id",
+                target.source().caseRef().toString()));
+        assertEquals(effect.receiptId(),provider.apply(commit).receiptId());
+        assertEquals(nextEffect.receiptId(),provider.apply(nextCommit).receiptId());
+        System.out.println("HR_CUSTOMER_ORDINARY_INDEPENDENT_NEW_CASE_KEEPS_ORIGINALS_AND_OLD_RECEIPT_OK");
     }
     private static void fixtureDdl(JdbcTemplate db,String ddl) {
         var sql=ddl.replace(" CHARACTER SET ascii COLLATE ascii_bin", "").replaceAll("(?m) ENGINE=InnoDB[^;]*", "")
@@ -476,9 +533,19 @@ class CustomerInquiryDayStoreHttpTest {
                     after_profile_id,after_owner,after_broker,after_deleted,after_status) VALUES(?,?,'CHANGED',?,123,41,0,?,?,123,41,?,?)
                 """,kind,id,profile,before,profile,deleted,after);
     }
+    private static void entityTransferred(JdbcTemplate db,String kind,long id,long profile,String status) {
+        db.update("""
+            INSERT INTO customer_hr_lifecycle_event(item_kind,resource_id,edge,before_profile_id,before_owner,before_broker,before_deleted,before_status,
+                after_profile_id,after_owner,after_broker,after_deleted,after_status)
+            VALUES(?,?,'CHANGED',?,123,41,0,?,?,125,42,0,?)
+            """,kind,id,profile,status,profile,status);
+    }
     private static HrHandoffCompletionEvidence.UserSeal casSeal(java.security.KeyPair k,HrHandoffCompletionEvidence.Target t,HrHandoffCompletionEvidence.Action action,String prior,long ts) {
-        var u=new HrHandoffCompletionEvidence.UserSeal(action,t.binding(),java.util.UUID.randomUUID(),107,42,"c".repeat(64),prior,ts,ts+8,"auth",null);
-        return new HrHandoffCompletionEvidence.UserSeal(action,t.binding(),u.request(),107,42,u.originalRequestDigest(),prior,ts,ts+8,"auth",
+        return casSeal(k,t,action,prior,ts,42);
+    }
+    private static HrHandoffCompletionEvidence.UserSeal casSeal(java.security.KeyPair k,HrHandoffCompletionEvidence.Target t,HrHandoffCompletionEvidence.Action action,String prior,long ts,long broker) {
+        var u=new HrHandoffCompletionEvidence.UserSeal(action,t.binding(),java.util.UUID.randomUUID(),107,broker,"c".repeat(64),prior,ts,ts+8,"auth",null);
+        return new HrHandoffCompletionEvidence.UserSeal(action,t.binding(),u.request(),107,broker,u.originalRequestDigest(),prior,ts,ts+8,"auth",
                 casSign("bkanent:hr-handoff:completion:v1:auth:"+HrHandoffCompletionEvidence.purposeToken(action),u.bytes(),k));
     }
     private static String casSign(String purpose,byte[] bytes,java.security.KeyPair k) {

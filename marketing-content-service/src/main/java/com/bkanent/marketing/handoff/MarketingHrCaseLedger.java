@@ -21,8 +21,12 @@ final class MarketingHrCaseLedger {
     private final JdbcTemplate jdbc;
     private final long company;
     private final TransactionTemplate tx;
+    private final TransactionTemplate visibilityRead;
     private final com.bkanent.marketing.campaign.MarketingHrInternalCaseMq mq;
     private final boolean storeReview;
+    private MarketingHrSuccessorResponsibility successor;
+    private MarketingHrDirectSourceEffect predecessorVerifier;
+    void bindSuccessor(MarketingHrSuccessorResponsibility s,MarketingHrDirectSourceEffect v){this.successor=Objects.requireNonNull(s);this.predecessorVerifier=Objects.requireNonNull(v);}
     MarketingHrCaseLedger(JdbcTemplate jdbc,long company){this(jdbc,company,null);}
     MarketingHrCaseLedger(JdbcTemplate jdbc,long company,com.bkanent.marketing.campaign.MarketingHrInternalCaseMq mq) {
         this(jdbc,company,mq,false);
@@ -32,9 +36,14 @@ final class MarketingHrCaseLedger {
         this.mq=mq;
         this.storeReview=storeReview;
         this.jdbc=Objects.requireNonNull(jdbc); this.company=company;
-        tx=new TransactionTemplate(new DataSourceTransactionManager(Objects.requireNonNull(jdbc.getDataSource())));
+        var manager=new DataSourceTransactionManager(Objects.requireNonNull(jdbc.getDataSource()));
+        tx=new TransactionTemplate(manager);
         tx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         tx.setIsolationLevel(TransactionDefinition.ISOLATION_SERIALIZABLE); tx.setTimeout(4);
+        visibilityRead=new TransactionTemplate(manager);
+        visibilityRead.setReadOnly(true);
+        visibilityRead.setIsolationLevel(TransactionDefinition.ISOLATION_SERIALIZABLE);
+        visibilityRead.setTimeout(4);
     }
     CaseSource exact(UUID ref) { return MarketingHrCustomerOriginLookup.loadPendingCase(jdbc,company,ref); }
     record Cut(String manifest,Map<Domain,String> sources) {
@@ -121,23 +130,38 @@ final class MarketingHrCaseLedger {
             if(requireCurrent(t).phase()!=Phase.COMPLETE||actor!=t.source().receiver()||broker<1)throw denied();
             var four=phaseReceipts(t,Effect.EFFECTIVE);
             if(four.size()!=Domain.values().length)throw denied();
-            var work=jdbc.query("""
+            var work=new java.util.ArrayList<>(jdbc.query("""
                 SELECT loss_id,member_version,member_effect,original_cutoff_ms FROM marketing_hr_site_loss_handler
                 WHERE case_ref=? AND case_version=? AND target_digest=? AND outgoing_id=? AND receiver_id=?
                   AND receiver_broker=? AND original_store=? ORDER BY loss_id LIMIT 65
                 """,(r,n)->new SiteWork(r.getString(1),r.getString(2),r.getString(3),r.getLong(4)),
-                    t.source().caseRef().toString(),t.version(),t.binding(),t.source().outgoing(),actor,broker,t.originalStore());
+                    t.source().caseRef().toString(),t.version(),t.binding(),t.source().outgoing(),actor,broker,t.originalStore()));
+            var next=successor==null?null:new MarketingHrSuccessorMember(jdbc);
+            if(next!=null)for(var id:next.caseIds("SITE_LOSS",t)){
+                var root=next.siteBase(id);var current=next.current(root);
+                var historical=next.history(root).stream().filter(h->h.ref().equals(t.source().caseRef())&&h.version()==t.version()).toList();
+                if(historical.size()!=1)throw conflict();
+                var h=historical.get(0);
+                if(h.holder()!=actor||h.broker()!=broker||h.company()!=t.source().company()||h.store()!=t.originalStore())throw conflict();
+                var cutoffs=jdbc.queryForList("SELECT cutoff_ms FROM marketing_v2_publication_site_loss WHERE loss_id=?",Long.class,id);
+                if(cutoffs.size()!=1)throw conflict();work.add(new SiteWork(id,h.sourceVersion(),h.local(),cutoffs.get(0)));
+            }
             var refs=archived.stream().filter(x->x.family()==Family.MARKETING_RIGHTS_DISPOSITION).toList();
             if(work.size()!=refs.size()||work.size()>64)throw conflict();
-            var source=new MarketingHrSiteLoss(jdbc);var receipt=new MarketingHrBundleReceipt(jdbc);
+            var source=new MarketingHrSiteLoss(jdbc);if(predecessorVerifier!=null)source.bindSuccessor(predecessorVerifier);
+            var receipt=new MarketingHrBundleReceipt(jdbc);
             var res=new java.util.ArrayList<MarketingHrCaseWorkflow.StationResource>();
             for(var row:work){
-                var current=source.exact(t,row.loss(),false);
+                var current=source.historical(t,row.loss());
+                boolean currentHandler=true;
+                if(next!=null){var head=next.current(next.siteBase(row.loss()));
+                    currentHandler=head.ref().equals(t.source().caseRef())&&head.version()==t.version()&&head.holder()==actor;}
                 if(row.cutoff()!=current.cutoff()||!current.item().versionDigest().equals(row.member())
                      ||!refs.contains(new MarketingHrCaseWorkflow.ManifestItem(Family.MARKETING_RIGHTS_DISPOSITION,
                          current.item().opaqueRef(),row.member()))
                      ||!four.get(Domain.MARKETING).equals(receipt.aggregate(t.source().caseRef(),t.version(),t.binding(),
                          MarketingHrBundleReceipt.Kind.SITE_LOSS,row.loss(),row.receipt())))throw conflict();
+                if(!currentHandler)continue;
                 res.add(new MarketingHrCaseWorkflow.StationResource(current.item().opaqueRef(),"MARKETING_SITE_LOSS",
                     "/marketing/handoff/cases/"+t.source().caseRef()+"/versions/"+t.version()+"/participant-list?handoff=hr&view=work",
                     Map.of("state",current.withdrawn()==null?"PENDING":"WITHDRAWN","originalCutoffEpochMs",current.cutoff(),
@@ -174,6 +198,33 @@ final class MarketingHrCaseLedger {
                 """,(r,n)->new PrivateResource(r.getString(1),r.getString(2),r.getString(3),r.getString(4)),parameters);
             if(imported.size()+authored.size()>64)throw conflict();
             var all=new java.util.ArrayList<>(imported);all.addAll(authored);
+            if(successor!=null){
+                // 只返回当前办理链接；旧案清单与回执仍保留原历史，不能再次启用老经办。
+                var generic=new MarketingHrSuccessorMember(jdbc);
+                all.removeIf(item->{
+                    if(item.kind().equals("EXTERNAL_UPLOAD")){
+                        var current=successor.currentPrivate(UUID.fromString(item.image()));
+                        return current==null||!current.ref().equals(t.source().caseRef())||current.version()!=t.version();
+                    }
+                    var head=generic.current(generic.directBase(item.image()));
+                    return !head.ref().equals(t.source().caseRef())||head.version()!=t.version();
+                });
+                for(var id:generic.caseIds("DIRECT_SOURCE",t)){
+                    var head=generic.current(generic.directBase(id));
+                    if(!head.ref().equals(t.source().caseRef())||head.version()!=t.version())continue;
+                    var fact=generic.directFact(head);
+                    if(!fact.kind().endsWith("_DRAFT"))continue;
+                    if(head.holder()!=actor||head.broker()!=broker||head.company()!=t.source().company()||head.store()!=t.originalStore())throw conflict();
+                    all.add(new PrivateResource(id,fact.kind(),head.sourceVersion(),head.local()));
+                }
+                for(var h:successor.forCase(t)){
+                    var current=successor.currentPrivate(h.image());
+                    if(!h.equals(current))continue;
+                    if(h.holder()!=actor||h.broker()!=broker||h.company()!=t.source().company()||h.store()!=t.originalStore())throw conflict();
+                    all.add(new PrivateResource(h.image().toString(),"EXTERNAL_UPLOAD",h.sourceVersion(),h.local()));
+                }
+            }
+            if(all.size()>64)throw conflict();
             var mapped=new java.util.TreeMap<String,MarketingHrCaseWorkflow.StationResource>();
             var mixed=new MarketingHrMixedReceipt(jdbc);
             for(var item:all){
@@ -203,7 +254,7 @@ final class MarketingHrCaseLedger {
     }
     private record StoreRead(String content,long listing,String snapshot,String effect,String sourceVersion) { }
     private java.util.List<StoreRead> continuedStoreSources(Target t,long actor,long broker){
-        return jdbc.query("""
+        var first=jdbc.query("""
              SELECT h.content_id,o.listing_id,r.listing_snapshot_json,h.effective_receipt,h.source_version
                FROM marketing_hr_workflow_save_handler h
                JOIN marketing_hr_workflow_save_origin o ON o.content_id=h.content_id AND o.revision_no=h.revision_no
@@ -217,6 +268,27 @@ final class MarketingHrCaseLedger {
               ORDER BY h.content_id LIMIT 65
              """,(r,n)->new StoreRead(r.getString(1),r.getLong(2),r.getString(3),r.getString(4),r.getString(5)),
                t.source().company(),storeReview,t.source().caseRef().toString(),t.version(),t.binding(),t.originalStore(),t.source().outgoing(),actor,broker);
+        if(successor==null)return first;
+        var heads=new MarketingHrSuccessorMember(jdbc);
+        var out=new java.util.ArrayList<StoreRead>(first);
+        out.removeIf(x->{var base=heads.storeBase(x.content()); var current=heads.current(base);
+            return !current.ref().equals(t.source().caseRef())||current.version()!=t.version();});
+        for(var id:heads.caseIds("STORE_DRAFT",t)){
+            var base=heads.storeBase(id);var h=heads.current(base);
+            if(!h.ref().equals(t.source().caseRef())||h.version()!=t.version())continue;
+            if(h.holder()!=actor||h.broker()!=broker||h.company()!=t.source().company()||h.store()!=t.originalStore())throw conflict();
+            var values=jdbc.query("""
+                SELECT o.content_id,o.listing_id,r.listing_snapshot_json FROM marketing_hr_workflow_save_origin o
+                  JOIN marketing_workflow_draft_revision r ON r.content_id=o.content_id AND r.revision_no=o.revision_no AND r.content_hash=o.content_hash
+                  JOIN marketing_workflow_draft d ON d.content_id=r.content_id AND d.owner_user_id=o.author_user_id
+                  AND (d.current_revision=r.revision_no OR (? AND r.revision_no=1 AND d.current_revision=2))
+                WHERE o.content_id=? AND o.author_user_id=? AND o.company_id=? AND o.store_org_id=? AND o.revision_no=1
+                """,(r,n)->new StoreRead(r.getString(1),r.getLong(2),r.getString(3),h.local(),h.sourceVersion()),
+                storeReview,id,h.author(),h.company(),h.store());
+            if(values.size()!=1)throw conflict();out.add(values.get(0));
+        }
+        if(out.stream().map(StoreRead::content).distinct().count()!=out.size())throw conflict();
+        return java.util.List.copyOf(out);
     }
     private static long originalListingVersion(StoreRead x){
         try {
@@ -291,9 +363,11 @@ final class MarketingHrCaseLedger {
         var b=new MarketingHrBundleReceipt(jdbc);
         boolean withTrade=b.present(t)&&b.entries(t,false).stream().anyMatch(e->e.member().kind()==MarketingHrBundleReceipt.Kind.TRADE_DRAFT);
         // 复用原域同一份双链验据，不另发签名/授权；本 ledger 已持 SERIALIZABLE 锁。
-        var checked=new MarketingHrWorkflowSaveResponsibility(jdbc,new com.fasterxml.jackson.databind.ObjectMapper(),null,
-                java.time.Clock.systemUTC(),true).observeCommitted(t,withTrade);
-        if(checked.size()!=matches.size())throw conflict();
+        var reader=new MarketingHrWorkflowSaveResponsibility(jdbc,new com.fasterxml.jackson.databind.ObjectMapper(),null,
+                java.time.Clock.systemUTC(),true);
+        if(predecessorVerifier!=null)reader.bindSuccessor(predecessorVerifier);
+        var checked=reader.observeCommitted(t,withTrade);
+        if(checked.size()<matches.size())throw conflict();
         var byContent=new java.util.HashMap<String,MarketingHrWorkflowSaveResponsibility.Draft>();
         for(var member:checked)if(byContent.put(member.content(),member)!=null)throw conflict();
         for(var match:matches){
@@ -303,7 +377,7 @@ final class MarketingHrCaseLedger {
         return java.util.Map.copyOf(byContent);
     }
     private record TradeWork(String id,long revision,String source,String version,String basis,String digest,String domain,String memberVersion,
-                             long originalBroker,String originalAuth) { }
+                             long originalBroker,String originalAuth,long originalAuthor,String predecessor) { }
     private java.util.List<TradeWork> ownedTrade(Target t,long actor,long broker){
         if(requireCurrent(t).phase()!=Phase.COMPLETE||actor!=t.source().receiver()||broker<1)throw denied();
         var four=phaseReceipts(t,Effect.EFFECTIVE);
@@ -311,7 +385,7 @@ final class MarketingHrCaseLedger {
         String market=four.get(Domain.MARKETING);
         var list=jdbc.query("""
             SELECT h.old_draft_id,h.old_revision,r.source_id,r.listing_version,r.basis_ref,LOWER(HEX(r.content_digest)),
-                   h.domain_receipt,b.member_version,b.member_effect,o.author_broker_id,o.auth_digest
+                   h.domain_receipt,b.member_version,b.member_effect,o.author_broker_id,o.auth_digest,o.author_user_id
               FROM marketing_hr_trade_draft_handler h
               JOIN marketing_hr_trade_draft_store_origin o ON o.draft_id=h.old_draft_id AND o.revision_no=h.old_revision
                 AND o.author_user_id=h.outgoing_user_id AND o.company_id=h.company_id AND o.store_id=h.original_store
@@ -327,13 +401,34 @@ final class MarketingHrCaseLedger {
                        t.binding(),MarketingHrBundleReceipt.Kind.TRADE_DRAFT,key,r.getString(9));
                 if(!market.equals(actual)||!market.equals(r.getString(7)))throw conflict();
                 return new TradeWork(key,r.getLong(2),r.getString(3),r.getString(4),r.getString(5),r.getString(6),actual,r.getString(8),
-                    r.getLong(10),r.getString(11));
+                    r.getLong(10),r.getString(11),r.getLong(12),null);
             },t.source().caseRef().toString(),t.version(),t.manifestDigest(),t.binding(),t.source().company(),t.originalStore(),t.source().outgoing(),actor,broker);
-        if(list.size()>64)throw conflict();
-        var members=new MarketingHrBundleReceipt(jdbc);
-        if(members.present(t)&&members.entries(t,false).stream().filter(m->m.member().kind()==MarketingHrBundleReceipt.Kind.TRADE_DRAFT).count()!=list.size())
-            throw conflict();
-        return list;
+        var all=new java.util.ArrayList<>(list);
+        if(successor!=null){
+            var heads=new MarketingHrSuccessorMember(jdbc);
+            for(var id:heads.caseIds("TRADE_DRAFT",t)){
+                var base=heads.tradeBase(id);var historical=heads.history(base).stream().filter(h->h.ref().equals(t.source().caseRef())&&h.version()==t.version()).toList();
+                if(historical.size()!=1)throw conflict();var h=historical.get(0);
+                if(h.holder()!=actor||h.broker()!=broker||h.company()!=t.source().company()||h.store()!=t.originalStore())throw conflict();
+                var prior=heads.previousOf(base,t);
+                if(!market.equals(new MarketingHrBundleReceipt(jdbc).aggregate(t.source().caseRef(),t.version(),t.binding(),MarketingHrBundleReceipt.Kind.TRADE_DRAFT,id,h.local())))throw conflict();
+                var rows=jdbc.query("""
+                    SELECT o.draft_id,o.revision_no,r.source_id,r.listing_version,r.basis_ref,LOWER(HEX(r.content_digest)),o.author_broker_id,o.auth_digest,o.author_user_id
+                    FROM marketing_hr_trade_draft_store_origin o JOIN marketing_trade_draft d ON d.draft_id=o.draft_id AND d.current_revision=o.revision_no AND d.actor_user_id=o.author_user_id
+                    JOIN marketing_trade_draft_revision r ON r.draft_id=o.draft_id AND r.revision=o.revision_no AND r.content_digest=o.content_digest
+                    WHERE o.draft_id=? AND o.author_user_id=? AND o.company_id=? AND o.store_id=? AND r.source_system='legacy-local' AND r.marketing_use='COMPLETED_CASE'
+                    """,(r,n)->new TradeWork(r.getString(1),r.getLong(2),r.getString(3),r.getString(4),r.getString(5),r.getString(6),market,h.sourceVersion(),
+                        r.getLong(7),r.getString(8),r.getLong(9),MarketingHrSuccessorMember.witness(prior)),id,h.author(),h.company(),h.store());
+                if(rows.size()!=1)throw conflict();all.add(rows.get(0));
+            }
+            var members=new MarketingHrBundleReceipt(jdbc);
+            if(members.present(t)&&members.entries(t,false).stream().filter(m->m.member().kind()==MarketingHrBundleReceipt.Kind.TRADE_DRAFT).count()!=all.size())throw conflict();
+            all.removeIf(x->{var head=heads.current(heads.tradeBase(x.id()));return !head.ref().equals(t.source().caseRef())||head.version()!=t.version();});
+        }else {
+            var members=new MarketingHrBundleReceipt(jdbc);
+            if(members.present(t)&&members.entries(t,false).stream().filter(m->m.member().kind()==MarketingHrBundleReceipt.Kind.TRADE_DRAFT).count()!=all.size())throw conflict();
+        }
+        if(all.size()>64)throw conflict();return java.util.List.copyOf(all);
     }
     boolean tradeStationVisible(Target t,long actor,long broker){
         return locked(t.source(),()->!ownedTrade(t,actor,broker).isEmpty());
@@ -347,24 +442,28 @@ final class MarketingHrCaseLedger {
                     HrHandoffCompletionEvidence.caseKey(t.source(),t.originalStore())+"\n"+x.id());
                 if(archived.stream().filter(i->i.family()==Family.MARKETING_DRAFTS&&i.itemRef().equals(alias)
                         &&i.versionDigest().equals(x.memberVersion())).count()!=1)throw conflict();
-                var accepted=mq==null?null:mq.coveredDraft(x.id(),x.revision(),t.source().outgoing(),t.source().company(),t.originalStore()).orElse(null);
+                var accepted=mq==null?null:mq.coveredDraft(x.id(),x.revision(),x.originalAuthor(),t.source().company(),t.originalStore()).orElse(null);
                 if(accepted!=null){
                     String fact;
                     try{fact=HrHandoffStoreDraftJoin.completedListingPointer(t,Long.parseLong(x.source()),
                             Long.parseLong(x.version().substring("listing-v".length())),x.basis());}
                     catch(RuntimeException malformed){throw conflict();}
                     // 这是原域带收据的同版只读事项；不把原草稿、部门目标/经办人、确认或任何写链接交给接手人。
-                    if(!x.memberVersion().equals(MarketingHrTradeCaseResponsibility.memberVersion(alias,fact,x.revision(),
-                            x.originalBroker(),x.digest(),x.originalAuth(),accepted)))throw conflict();
+                    String currentVersion=MarketingHrTradeCaseResponsibility.memberVersion(alias,fact,x.revision(),x.originalBroker(),x.digest(),x.originalAuth(),accepted);
+                    if(x.predecessor()!=null)currentVersion=HrHandoffCompletionEvidence.digest(currentVersion+"\n"+x.predecessor());
+                    if(!x.memberVersion().equals(currentVersion))throw conflict();
                     links.add(new MarketingHrCaseWorkflow.StationResource(alias,"CASE_MQ_ORIGINAL_READ_ONLY",
                             "/marketing/handoff/cases/"+t.source().caseRef()+"/versions/"+t.version()+"/participant-list?handoff=hr&view=work",
                             java.util.Map.of("originalMessageKey",accepted.messageKey(),"originalReceiptId",accepted.receiptId(),
                                      "originalDeadline",accepted.originalDeadline().toString(),"status",accepted.status(),"externalPublished",false)));
                     continue;
-                }else if(!x.memberVersion().equals(MarketingHrTradeCaseResponsibility.memberVersion(alias,
+                }else {
+                    String currentVersion=MarketingHrTradeCaseResponsibility.memberVersion(alias,
                         HrHandoffStoreDraftJoin.completedListingPointer(t,Long.parseLong(x.source()),
-                             Long.parseLong(x.version().substring("listing-v".length())),x.basis()),x.revision(),
-                        x.originalBroker(),x.digest(),x.originalAuth(),null)))throw conflict();
+                             Long.parseLong(x.version().substring("listing-v".length())),x.basis()),x.revision(),x.originalBroker(),x.digest(),x.originalAuth(),null);
+                    if(x.predecessor()!=null)currentVersion=HrHandoffCompletionEvidence.digest(currentVersion+"\n"+x.predecessor());
+                    if(!x.memberVersion().equals(currentVersion))throw conflict();
+                }
                 var input=java.util.Map.<String,Object>of("expectedRevision",0,
                       "handoff",java.util.Map.of("caseRef",t.source().caseRef(),"caseVersion",t.version(),"manifestDigest",t.manifestDigest(),
                              "originalDraft",x.id(),"originalRevision",x.revision(),"originalContentDigest",x.digest()),
@@ -378,17 +477,18 @@ final class MarketingHrCaseLedger {
     boolean storeSaveStationVisible(Target t,long actor,long broker){
         return locked(t.source(),()->{
             if(requireCurrent(t).phase()!=Phase.COMPLETE||actor!=t.source().receiver()||broker<1)return false;
-            var owned=jdbc.queryForList("""
+            var owned=successor==null?jdbc.queryForList("""
                  SELECT h.effective_receipt FROM marketing_hr_workflow_save_handler h
                  WHERE h.case_ref=? AND h.case_version=? AND h.target_digest=? AND h.original_store=?
                    AND h.receiver_user_id=? AND h.receiver_broker_id=? AND h.author_user_id=? AND h.effective_receipt IS NOT NULL
-                 """,String.class,t.source().caseRef().toString(),t.version(),t.binding(),t.originalStore(),actor,broker,t.source().outgoing());
+                 """,String.class,t.source().caseRef().toString(),t.version(),t.binding(),t.originalStore(),actor,broker,t.source().outgoing()):
+                 continuedStoreSources(t,actor,broker).stream().map(StoreRead::effect).toList();
             var receipts=phaseReceipts(t,Effect.EFFECTIVE);
             if(receipts.size()!=Domain.values().length||owned.isEmpty())return false;
             String aggregate=receipts.get(Domain.MARKETING);
             var bundle=new MarketingHrBundleReceipt(jdbc);
             if(!bundle.present(t))return owned.size()==1&&(owned.get(0).equals(aggregate)||new MarketingHrMixedReceipt(jdbc).matchesDraft(t,owned.get(0),aggregate));
-            if(bundle.entries(t,false).stream().filter(x->x.member().kind()==MarketingHrBundleReceipt.Kind.STORE_DRAFT).count()!=owned.size())
+            if(bundle.entries(t,false).stream().filter(x->x.member().kind()==MarketingHrBundleReceipt.Kind.STORE_DRAFT).count()<owned.size())
                 return false;
             return owned.stream().allMatch(local->aggregate.equals(bundle.aggregate(t.source().caseRef(),t.version(),t.binding(),
                 MarketingHrBundleReceipt.Kind.STORE_DRAFT,null,local)));
@@ -484,6 +584,72 @@ final class MarketingHrCaseLedger {
             // 原预备回包丢失也可释放，但只在这份原业务版本已被独审撤回或确信已被取代。
             return selected.phase()==Phase.REJECTED || selected.phase()==Phase.STALE || (current!=null && current.target().version()>version);
         });
+    }
+    record PredecessorAction(ActorAction action,String wire) { }
+    record CompletedPredecessor(Target target,Map<Domain,String> prepared,Map<Domain,String> effective,
+                                Map<Action,PredecessorAction> actions) { }
+    CompletedPredecessor completedPredecessor(UUID ref,long version,String binding) {
+        if(ref==null||version<1||!valid(binding)||!TransactionSynchronizationManager.isActualTransactionActive()
+                ||!TransactionSynchronizationManager.hasResource(jdbc.getDataSource())
+                ||!Integer.valueOf(java.sql.Connection.TRANSACTION_SERIALIZABLE)
+                     .equals(TransactionSynchronizationManager.getCurrentTransactionIsolationLevel()))throw denied();
+        // 旧案 COMPLETE 不可反转；在本域同一可串行化快照核完整正本，不开新事务、不按倒序锁另一案。
+        var v=head(exact(ref));
+        if(v==null||v.phase()!=Phase.COMPLETE||v.target().version()!=version||!binding.equals(v.target().binding()))throw fail();
+        var target=v.target();
+        var prepared=phaseReceipts(target,Effect.PREPARED_NO_EFFECT);
+        var effective=phaseReceipts(target,Effect.EFFECTIVE);
+        if(prepared.size()!=Domain.values().length||effective.size()!=Domain.values().length)throw fail();
+        var actions=new EnumMap<Action,PredecessorAction>(Action.class);
+        for(var kind:java.util.List.of(Action.RECIPIENT_ACCEPT,Action.INDEPENDENT_REVIEW,Action.ACTIVATE)){
+            var rows=jdbc.query("""
+                 SELECT actor_id,request_id,action_digest,auth_wire FROM marketing_hr_case_user_action
+                 WHERE case_ref=? AND version_no=? AND action_name=?
+                 """,(rs,n)->new PredecessorAction(new ActorAction(rs.getLong(1),UUID.fromString(rs.getString(2)),rs.getString(3)),
+                       rs.getString(4)),ref.toString(),version,kind.name());
+            if(rows.size()!=1||rows.get(0).wire()==null||rows.get(0).wire().length()>1024)throw fail();
+            actions.put(kind,rows.get(0));
+        }
+        return new CompletedPredecessor(target,Map.copyOf(prepared),Map.copyOf(effective),Map.copyOf(actions));
+    }
+    CompletedPredecessor completedVisibility(HrHandoffEffectiveVisibilityRpc.Query q) {
+        if(q==null||q.use()!=HrHandoffEffectiveVisibilityRpc.Purpose.VISIBLE_AFTER_COMPLETE
+                ||TransactionSynchronizationManager.isActualTransactionActive())throw denied();
+        try {
+            return Objects.requireNonNull(visibilityRead.execute(status->{
+                // 只读固定同一库快照：COMPLETE 不再推进或改写，仍每次重新核最新案版、八收据和三份原签。
+                var v=head(exact(q.caseRef()));
+                if(v==null||v.phase()!=Phase.COMPLETE||v.target().version()!=q.version()||!q.target().equals(v.target().binding()))throw conflict();
+                var t=v.target();
+                var prepared=new EnumMap<Domain,String>(Domain.class);
+                var effective=new EnumMap<Domain,String>(Domain.class);
+                jdbc.query("""
+                    SELECT domain_name,effect_name,receipt_id FROM marketing_hr_case_domain_receipt
+                     WHERE case_ref=? AND version_no=?
+                    """,r->{
+                    var effect=Effect.valueOf(r.getString(2));
+                    var rows=effect==Effect.PREPARED_NO_EFFECT?prepared:effective;
+                    String value=r.getString(3);
+                    if(!valid(value)||rows.put(Domain.valueOf(r.getString(1)),value)!=null)throw fail();
+                },q.caseRef().toString(),q.version());
+                if(effective.size()!=Domain.values().length||!q.receipt().equals(effective.get(q.domain()))
+                        ||prepared.size()!=Domain.values().length)throw conflict();
+                var actions=new EnumMap<Action,PredecessorAction>(Action.class);
+                jdbc.query("""
+                    SELECT action_name,actor_id,request_id,action_digest,auth_wire
+                    FROM marketing_hr_case_user_action WHERE case_ref=? AND version_no=?
+                       AND action_name IN ('RECIPIENT_ACCEPT','INDEPENDENT_REVIEW','ACTIVATE')
+                    """,r->{
+                    var a=Action.valueOf(r.getString(1));
+                    String wire=r.getString(5);
+                    if(wire==null||wire.length()>1024)throw denied();
+                    if(actions.put(a,new PredecessorAction(new ActorAction(r.getLong(2),UUID.fromString(r.getString(3)),r.getString(4)),wire))!=null)
+                        throw fail();
+                },q.caseRef().toString(),q.version());
+                if(actions.size()!=3)throw conflict();
+                return new CompletedPredecessor(t,Map.copyOf(prepared),Map.copyOf(effective),Map.copyOf(actions));
+            }));
+        } catch(DataAccessException|TransactionException unavailable){throw fail();}
     }
     Target visibleTargetIfComplete(UUID ref,long version,String target) {
         if (ref==null || version<1 || !valid(target)) throw denied();

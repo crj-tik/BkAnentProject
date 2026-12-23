@@ -38,8 +38,7 @@ final class ListingHrEffectMembership {
         var keys=sorted.stream().map(Member::row).toList();
         var aggregate=HrHandoffCompletionEvidence.digest("listing-hr-domain-effect:v1\n"+t.binding()+"\n"+source+"\n"+String.join("\n",keys));
         for(var m:sorted){
-            if(!jdbc.queryForList("SELECT effect_id FROM "+m.kind().table+" WHERE "+m.kind().id+"=? AND listing_id=? AND case_ref=? AND version_no=? AND target_digest=? FOR UPDATE",
-                    String.class,m.item().toString(),m.listing(),c,t.version(),t.binding()).equals(List.of(m.effect())))throw conflict();
+            if(!physical(t,m,false))throw conflict();
         }
         var previous=jdbc.queryForList("SELECT domain_effect FROM listing_hr_domain_effect WHERE case_ref=? AND version_no=? FOR UPDATE",String.class,c,t.version());
         if(!previous.isEmpty()){
@@ -62,9 +61,7 @@ final class ListingHrEffectMembership {
         String ref=t.source().caseRef().toString();
         String receipt=HrHandoffCompletionEvidence.digest("listing-hr-domain-prepare:v1\n"+t.binding()+"\n"+source+"\n"+approval+"\n"+String.join("\n",keys));
         for(var m:ms){
-            if(!jdbc.queryForList("SELECT prepared_id FROM "+m.kind().table+" WHERE "+m.kind().id+
-                "=? AND listing_id=? AND case_ref=? AND version_no=? AND target_digest=? FOR UPDATE",
-                String.class,m.item().toString(),m.listing(),ref,t.version(),t.binding()).equals(List.of(m.effect())))throw conflict();
+            if(!physical(t,m,true))throw conflict();
         }
         var old=jdbc.queryForList("""
              SELECT domain_prepared FROM listing_hr_domain_prepare WHERE case_ref=? AND version_no=? AND target_digest=? FOR UPDATE
@@ -83,6 +80,19 @@ final class ListingHrEffectMembership {
              INSERT INTO listing_hr_domain_prepare_item(domain_prepared,member_key) VALUES(?,?)
              """,receipt,key)!=1)throw conflict();
         return receipt;
+    }
+    private boolean physical(Target t,Member m,boolean preparing){
+        String col=preparing?"prepared_id":"effect_id";
+        var args=new Object[]{m.item().toString(),m.listing(),t.source().caseRef().toString(),t.version(),t.binding()};
+        var direct=jdbc.queryForList("SELECT "+col+" FROM "+m.kind().table+" WHERE "+m.kind().id+
+                "=? AND listing_id=? AND case_ref=? AND version_no=? AND target_digest=? FOR UPDATE",String.class,args);
+        if(direct.equals(List.of(m.effect())))return true;
+        if(!direct.isEmpty())return false;
+        // 只有受管后续链的确切新成员才能组成新域回执。
+        if(m.kind()!=Kind.REGISTERED_PROPERTY&&m.kind()!=Kind.PENDING_SIGNING&&m.kind()!=Kind.APPOINTMENT
+                &&m.kind()!=Kind.RETURNED_TRANSFER&&m.kind()!=Kind.TRADE_COMPLETION_EVIDENCE)return false;
+        return jdbc.queryForList("SELECT "+col+" FROM listing_hr_successor_handler WHERE member_id=? AND listing_id=? AND case_ref=? AND version_no=? AND target_digest=? AND member_kind=? FOR UPDATE",
+                String.class,args[0],args[1],args[2],args[3],args[4],m.kind().name()).equals(List.of(m.effect()));
     }
     String requirePrepared(UUID c,long v,String target,Member m){
         var rows=jdbc.queryForList("""

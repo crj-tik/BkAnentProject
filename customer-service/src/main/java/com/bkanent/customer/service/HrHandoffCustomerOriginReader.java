@@ -38,6 +38,7 @@ public final class HrHandoffCustomerOriginReader implements HrHandoffCustomerOri
     private final long company;
     private final boolean mysql;
     private final CustomerInquiryCommandReceiptStore receipts;
+    private CustomerHrCaseBusinessFence completed;
 
     public HrHandoffCustomerOriginReader(JdbcTemplate jdbc,Clock clock,long company,String marketingId,PublicKey marketing,
             String customerId,PrivateKey customer) {
@@ -56,6 +57,16 @@ public final class HrHandoffCustomerOriginReader implements HrHandoffCustomerOri
         cut=new TransactionTemplate(manager);
         cut.setReadOnly(true); cut.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         cut.setIsolationLevel(TransactionDefinition.ISOLATION_SERIALIZABLE); cut.setTimeout(3);
+    }
+
+    HrHandoffCustomerOriginReader completedResponsibility(CustomerHrCaseBusinessFence fence) {
+        completed=fence;
+        return this;
+    }
+    private CustomerHrCompletedLineage.Reader completedSources() {
+        if(completed==null)return CustomerHrCompletedLineage.PRISTINE;
+        java.util.Map<String,Boolean> verified=new java.util.HashMap<>();
+        return (kind,id)->completed.completedResponsibility(kind,id,verified);
     }
 
     @Override public ChallengeResult read(Challenge request) {
@@ -78,20 +89,21 @@ public final class HrHandoffCustomerOriginReader implements HrHandoffCustomerOri
         if(challenge==null) throw denied(); requireCompany(challenge.source());
         challenge.verify(marketingId,marketing,clock.instant());
         var scope=challenge.source();
-        var combined=inCut(()->collectAssets(scope));
+        var combined=inCut(()->completed==null?collectAssets(scope):nativeAssets(scope,null,false).assets());
         var now=clock.instant(); challenge.verify(marketingId,marketing,now);
         return AssetResult.issue(challenge,combined.store()==null?AssetStatus.UNKNOWN:AssetStatus.OBSERVED_PROFILE_AND_OPEN_INQUIRY,
                 combined.store(),combined.profiles(),combined.inquiries(),now,customerId,customer);
     }
     private void requireCompany(CaseSource scope) { if(scope==null || scope.company()!=company) throw denied(); }
 
-    private Assets collectAssets(CaseSource scope) { return collectAssets(scope,false,false,null); }
-    private Assets collectAssets(CaseSource scope,boolean writing,boolean fullLifecycle,Long store) {
-        var profiles=fromSource(scope,true,store);
+    private Assets collectAssets(CaseSource scope) { return collectAssets(scope,false,null,null); }
+    private Assets collectAssets(CaseSource scope,boolean writing,Long store,CustomerHrLifecycleCut.LiveItems live) {
+        if(live!=null&&live.profiles().isEmpty())return Assets.unknown();
+        var profiles=fromSource(scope,true,store,live==null?null:live.profiles());
         if (profiles.store()==null) return Assets.unknown();
         var exact=caseHash(scope);
         // 查询并承诺两类原件在同一数据库事务，不拼接另一次快照。
-        var inquiries=fullLifecycle?CustomerHandoffInquiryCase.readUsingProvenLifecycle(jdbc,scope.company(),scope.outgoing(),profiles.store(),exact,receipts,writing,mysql)
+        var inquiries=live!=null?CustomerHandoffInquiryCase.readUsingProvenLifecycle(jdbc,scope.company(),scope.outgoing(),profiles.store(),exact,receipts,writing,mysql,live.inquiries())
                 :CustomerHandoffInquiryCase.readHrOpenAssets(jdbc,scope.company(),scope.outgoing(),profiles.store(),exact,receipts,mysql);
         if(inquiries==null) return Assets.unknown();
         var items=inquiries.stream().map(row->{
@@ -119,12 +131,24 @@ public final class HrHandoffCustomerOriginReader implements HrHandoffCustomerOri
         };
     }
     private record NativeScope(SourceSeal sealed,List<CustomerHrResponsibilityCas.LocalItem> rows) { }
+    private record NativeAssets(CustomerHrLifecycleCut.Observation lifecycle,Assets assets) { }
+    private NativeAssets nativeAssets(CaseSource source,Long shop,boolean writing) {
+        var captured=new java.util.concurrent.atomic.AtomicReference<>(Assets.unknown());
+        var lifecycle=new CustomerHrLifecycleCut(jdbc).readCurrent(source,caseHash(source),live->{
+            var assets=collectAssets(source,writing,shop,live);
+            captured.set(assets);
+            return assets.store()==null?null:HrHandoffCompletionEvidence.digest(String.join("\n",
+                    java.util.stream.Stream.concat(assets.profiles().stream(),assets.inquiries().stream())
+                         .map(v->v.opaqueRef()+":"+v.commitment()).toList()));
+        },shop,completedSources());
+        // 只返回全量物理核验成功的原店锚；旧案不可见或无法拼接时继续待核。
+        var assets=lifecycle.exactCurrentCustomerScope()?captured.get():Assets.unknown();
+        return new NativeAssets(lifecycle,assets);
+    }
     private NativeScope nativeScope(Target target,UUID nonce,boolean writing) {
-        var exact=target.source(); var assets=collectAssets(exact,writing,true,target.originalStore()); var key=caseHash(exact);
-        // 真实新增和真正关闭/软删除的本库生命周期；原资料缺失、旁路状态或归属漂移绝不是零。
-        var lifecycle=new CustomerHrLifecycleCut(jdbc).read(exact,key,()->assets.store()==null?null:
-                HrHandoffCompletionEvidence.digest(String.join("\n",java.util.stream.Stream.concat(assets.profiles().stream(),assets.inquiries().stream())
-                        .map(v->v.opaqueRef()+":"+v.commitment()).toList())),target.originalStore());
+        var exact=target.source();
+        var nativeAssets=nativeAssets(exact,target.originalStore(),writing);
+        var lifecycle=nativeAssets.lifecycle();var assets=nativeAssets.assets();
         if (!lifecycle.exactCurrentCustomerScope() || !Long.valueOf(target.originalStore()).equals(lifecycle.originalStore())) throw unavailable();
         int active=lifecycle.ongoingProfiles()+lifecycle.ongoingInquiries();
         if (active==0) {
@@ -219,8 +243,13 @@ public final class HrHandoffCustomerOriginReader implements HrHandoffCustomerOri
         }
     }
 
-    private Candidate fromSource(CaseSource scope,boolean versions) {return fromSource(scope,versions,null);}
-    private Candidate fromSource(CaseSource scope,boolean versions,Long oldStore) {
+    private Candidate fromSource(CaseSource scope,boolean versions) {return fromSource(scope,versions,null,null);}
+    private Candidate fromSource(CaseSource scope,boolean versions,Long oldStore,Set<Long> exactCurrent) {
+        if(exactCurrent!=null&&exactCurrent.isEmpty())return new Candidate(null,0,List.of());
+        var args=new ArrayList<Object>();args.add(scope.outgoing());args.add(scope.outgoing());
+        if(oldStore!=null)args.add(oldStore);
+        String only=exactCurrent==null?"":" AND p.id IN ("+String.join(",",Collections.nCopies(exactCurrent.size(),"?"))+") ";
+        if(exactCurrent!=null)args.addAll(exactCurrent);
         var extra=versions?"""
                 ,p.name,p.mobile,p.wechat_no,p.gender,p.intention,p.preferred_area,
                  p.preferred_layout,p.budget_min,p.budget_max,p.preferred_area_min,p.preferred_area_max,p.source_channel,
@@ -234,18 +263,20 @@ public final class HrHandoffCustomerOriginReader implements HrHandoffCustomerOri
                 FROM customer_profile p LEFT JOIN customer_profile_original_store o ON o.profile_id=p.id
                 WHERE (p.owner_user_id=? OR o.initial_owner_user_id=? OR p.owner_user_id IS NULL OR p.owner_user_id<=0)
                   AND (p.deleted IS NULL OR p.deleted<>1)
-                """+(oldStore==null?"":" AND (o.store_org_id IS NULL OR o.store_org_id=?) ")+" ORDER BY p.id LIMIT 65",(r,n)->{
+                """+(oldStore==null?"":" AND (o.store_org_id IS NULL OR o.store_org_id=?) ")+only+" ORDER BY p.id LIMIT 65",(r,n)->{
             String type=r.getString(1); long store=r.getLong(6),broker=r.getLong(2);
             var revision=r.getObject(3,Long.class); var original=r.getObject(9,Long.class);
             // 现与历史关系只用于枚举，原始签名才能定位原店；不滤掉旧未知和现经办漂移。
             boolean valid=Objects.equals(type,r.getString(4)) && ("CUSTOMER".equals(type) || "OWNER".equals(type))
-                    && broker>0 && r.getLong(5)==scope.company() && store>0 && r.getLong(7)==scope.outgoing()
-                    && r.getLong(8)==broker && original!=null && original>=0 && revision!=null && revision>=original && r.getLong(10)>0
+                    && broker>0 && r.getLong(5)==scope.company() && store>0 && r.getLong(7)>0
+                    && (exactCurrent==null?r.getLong(7)==scope.outgoing()&&r.getLong(8)==broker
+                                           :exactCurrent.contains(r.getLong(13))&&r.getLong(8)>0)
+                    && original!=null && original>=0 && revision!=null && revision>=original && r.getLong(10)>0
                     && digest(r.getString(11)) && digest(r.getString(12)) && r.getLong(13)>0
                     && r.getLong(14)==scope.outgoing() && Integer.valueOf(0).equals(r.getObject(15,Integer.class));
             return !valid?new Row(0,null):new Row(store,versions?item(scope,r):null);
-        },oldStore==null?new Object[]{scope.outgoing(),scope.outgoing()}:new Object[]{scope.outgoing(),scope.outgoing(),oldStore});
-        if (rows.isEmpty() || rows.size()>64 || rows.get(0).store()==0 || rows.stream().anyMatch(row->row.store()!=rows.get(0).store()))
+        },args.toArray());
+        if (rows.isEmpty() || rows.size()>64 || exactCurrent!=null&&rows.size()!=exactCurrent.size() || rows.get(0).store()==0 || rows.stream().anyMatch(row->row.store()!=rows.get(0).store()))
             return new Candidate(null,0,List.of());
         var items=versions?rows.stream().map(Row::version).sorted(Comparator.comparing(ItemVersion::opaqueRef)).toList():List.<ItemVersion>of();
         return new Candidate(rows.get(0).store(),rows.size(),items);

@@ -122,6 +122,78 @@ class CustomerHrResponsibilityCasTest {
         } finally {logger.detachAppender(events);events.stop();db.shutdown();}
     }
 
+    @Test void isolatedVisibilityReadinessUsesOnlyTheSameProxyEchoAndFailsClosed() {
+        interface Echoing extends HrHandoffEffectiveVisibilityRpc,org.apache.dubbo.rpc.service.EchoService { }
+        var calls=new java.util.concurrent.atomic.AtomicInteger();
+        var valid=new java.util.concurrent.atomic.AtomicBoolean(true);
+        Echoing wire=new Echoing(){
+            @Override public Proof check(Query query){throw new AssertionError("回声不得发业务请求");}
+            @Override public Object $echo(Object probe){
+                calls.incrementAndGet();
+                assertTrue(probe instanceof String s && s.startsWith("hr-isolated-visibility-transport:"));
+                return valid.get()?probe:"wrong";
+            }
+        };
+        CustomerHrCaseBusinessFenceConfiguration.requireTransportEcho(wire);
+        assertEquals(1,calls.get());
+        valid.set(false);
+        assertThrows(IllegalStateException.class,()->CustomerHrCaseBusinessFenceConfiguration.requireTransportEcho(wire));
+        assertEquals(2,calls.get());
+        assertThrows(IllegalStateException.class,()->CustomerHrCaseBusinessFenceConfiguration.requireTransportEcho(
+                q->{throw new AssertionError("缺回声接口不得降级为业务请求");}));
+    }
+
+    @Test void isolatedVisibilityEchoPollsOnlyTypedTimeoutWithinAttemptAndTimeLimits() {
+        interface Echoing extends HrHandoffEffectiveVisibilityRpc,org.apache.dubbo.rpc.service.EchoService { }
+        var clock=new java.util.concurrent.atomic.AtomicLong();
+        var latency=new java.util.concurrent.atomic.AtomicLong(950);
+        var pauses=new java.util.concurrent.atomic.AtomicInteger();
+        var first=new java.util.concurrent.atomic.AtomicReference<Object>();
+        var seen=new ArrayList<Object>();
+        var loopback=new java.net.InetSocketAddress(java.net.InetAddress.getLoopbackAddress(),1025);
+        var actualTimeout=new org.apache.dubbo.rpc.RpcException("synthetic",
+                new java.util.concurrent.ExecutionException(new org.apache.dubbo.remoting.TimeoutException(
+                        false,loopback,loopback,"synthetic")));
+        var failure=new java.util.concurrent.atomic.AtomicReference<RuntimeException>(actualTimeout);
+        var outcome=new java.util.concurrent.atomic.AtomicInteger();
+        Echoing wire=new Echoing(){
+            @Override public Proof check(Query query){throw new AssertionError("探活不发业务 GET/RPC");}
+            @Override public Object $echo(Object probe){
+                seen.add(probe);
+                clock.addAndGet(latency.get()*1_000_000L);
+                if(first.compareAndSet(null,probe) || outcome.get()==1)throw failure.get();
+                return outcome.get()==2?first.get():probe;
+            }
+        };
+        Runnable pause=()->{pauses.incrementAndGet();clock.addAndGet(250_000_000L);};
+        Runnable run=()->CustomerHrCaseBusinessFenceConfiguration.requireTransportEcho(wire,clock::get,pause);
+        Runnable reset=()->{first.set(null);seen.clear();clock.set(0);pauses.set(0);};
+        run.run();
+        assertEquals(2,seen.size());assertEquals(1,pauses.get());assertNotEquals(seen.get(0),seen.get(1));
+
+        reset.run();outcome.set(1);
+        assertThrows(IllegalStateException.class,run::run);
+        assertEquals(4,seen.size());assertEquals(3,pauses.get());
+
+        reset.run();outcome.set(2);
+        assertThrows(IllegalStateException.class,run::run);
+        assertEquals(2,seen.size());assertEquals(1,pauses.get());
+
+        reset.run();outcome.set(1);latency.set(8_000);
+        assertThrows(IllegalStateException.class,run::run);
+        assertEquals(1,seen.size());assertEquals(0,pauses.get());
+
+        reset.run();latency.set(1);
+        failure.set(new org.apache.dubbo.rpc.RpcException(org.apache.dubbo.rpc.RpcException.FORBIDDEN_EXCEPTION,actualTimeout));
+        assertThrows(IllegalStateException.class,run::run);
+        assertEquals(1,seen.size());assertEquals(0,pauses.get());
+
+        reset.run();failure.set(actualTimeout);
+        assertThrows(IllegalStateException.class,()->CustomerHrCaseBusinessFenceConfiguration.requireTransportEcho(
+                wire,clock::get,()->{throw new IllegalStateException("隔离探活已取消");}));
+        assertEquals(1,seen.size());
+    }
+
     private static long owner(JdbcTemplate jdbc,String table,long id) { return jdbc.queryForObject("SELECT owner_user_id FROM "+table+" WHERE id=?",Long.class,id); }
     private static CustomerHrResponsibilityCas.CommitOrder commit(KeyPair k,Target t,String d,String s,String receipt,UserSeal a,long sec) {
         var u=new CustomerHrResponsibilityCas.CommitOrder(t,d,s,receipt,a,UUID.randomUUID(),sec,sec+7,"case-marketing",null);

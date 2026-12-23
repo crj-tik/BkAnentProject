@@ -125,17 +125,108 @@ public final class AgentHrScopeAdmission {
         return true;
     }
     record DraftKey(String run,String request) { }
+    record Prior(String run,String request,String actor,long shop,long receiver,String ref,long version,
+                 String target,String receipt,String item,String itemVersion,boolean explicit,String prepared) {
+        String binding() {
+            return HrHandoffCompletionEvidence.digest(String.join("\n",ref,Long.toString(version),target,receipt,item,itemVersion));
+        }
+    }
+    record Lineage(Map<String,Prior> inherited,Set<String> retired) { }
+    private record Head(String ref,long version) { }
+    /** 已有原件的当前责任证明只认确切已生效回执；无登记或未办结不作为空。 */
+    Lineage lineage(Target t) {
+        long outgoing=t.source().outgoing();
+        var relevant=jdbc.queryForList("""
+            SELECT DISTINCT i.original_run FROM agent_hr_business_domain_items i
+            JOIN agent_hr_business_domain_state d ON d.case_ref=i.case_ref AND d.version_no=i.version_no
+            LEFT JOIN agent_supervised_draft_workflow w ON w.run_id=i.original_run
+            WHERE i.family='AGENT_RECOVERY_AND_OTHER_WORK' AND (d.receiver_user=? OR w.actor_id=?)
+            AND NOT(d.case_ref=? AND d.version_no=?) ORDER BY i.original_run LIMIT 65
+            """,String.class,outgoing,Long.toString(outgoing),t.source().caseRef().toString(),t.version());
+        if(relevant.size()>64)throw conflict();
+        var inherited=new TreeMap<String,Prior>();var retired=new TreeSet<String>();
+        for(String run:relevant){
+            var p=current(t,run);
+            if(p==null)continue; // 已获真实释放签名的未生效成员仍留历史，不算已接手。
+            if(p.receiver()==outgoing && p.shop()==t.originalStore())inherited.put(run,p);
+            else if(p.actor().equals(Long.toString(outgoing)))retired.add(run);
+        }
+        return new Lineage(Map.copyOf(inherited),Set.copyOf(retired));
+    }
+    private Prior current(Target t,String run) {
+        var heads=jdbc.query("""
+            SELECT case_ref,version_no FROM agent_hr_current_member WHERE original_run=? AND family='AGENT_RECOVERY_AND_OTHER_WORK'
+            """,(r,n)->new Head(r.getString(1),r.getLong(2)),run);
+        if(heads.size()>1)throw conflict();
+        // 升级前历史主键只允许一笔；缺少现行指针不允许猜测多笔历史的先后次序。
+        var rows=jdbc.query("""
+            SELECT d.case_ref,d.version_no,d.target_digest,d.effect_receipt,d.receiver_user,d.original_store,
+                   i.original_run,i.original_request,i.item_ref,i.item_version,w.actor_id,d.prepared_receipt
+              FROM agent_hr_business_domain_state d JOIN agent_hr_business_domain_items i
+               ON i.case_ref=d.case_ref AND i.version_no=d.version_no
+              JOIN agent_supervised_draft_workflow w ON w.run_id=i.original_run
+              JOIN agent_hr_draft_original_scope o ON o.run_id=i.original_run AND o.request_id=i.original_request
+               AND o.actor_id=w.actor_id AND o.company_id=? AND o.original_store=d.original_store
+             WHERE i.original_run=? AND i.family='AGENT_RECOVERY_AND_OTHER_WORK'
+               AND NOT(d.case_ref=? AND d.version_no=?) ORDER BY d.case_ref,d.version_no LIMIT 65
+            """,(r,n)->new Prior(r.getString(7),r.getString(8),r.getString(11),r.getLong(6),r.getLong(5),r.getString(1),
+                    r.getLong(2),r.getString(3),r.getString(4),r.getString(9),r.getString(10),!heads.isEmpty(),r.getString(12)),
+                    company,run,t.source().caseRef().toString(),t.version());
+        var exactCount=jdbc.queryForObject("""
+            SELECT COUNT(*) FROM agent_hr_business_domain_items i
+            WHERE i.original_run=? AND i.family='AGENT_RECOVERY_AND_OTHER_WORK' AND NOT(i.case_ref=? AND i.version_no=?)
+            """,Integer.class,run,t.source().caseRef().toString(),t.version());
+        if(!Integer.valueOf(rows.size()).equals(exactCount)||rows.size()>64)throw conflict();
+        for(var stale:rows)if(stale.receipt()==null){
+            var q=HrHandoffEffectiveVisibilityRpc.Query.sign(HrHandoffEffectiveVisibilityRpc.Purpose.RELEASE_PREPARED,Domain.AGENT,
+                    UUID.fromString(stale.ref()),stale.version(),stale.target(),stale.prepared(),clock.instant(),signer.id(),key);
+            var proof=visibility.check(q);
+            if(proof==null)throw conflict();
+            proof.verify(q,marketing,clock.instant());
+        }
+        rows=rows.stream().filter(p->p.receipt()!=null).toList();
+        if(rows.isEmpty()){if(!heads.isEmpty())throw conflict();return null;}
+        if(heads.isEmpty()&&rows.size()!=1)throw conflict();
+        var selected=heads.isEmpty()?rows:rows.stream().filter(p->p.ref().equals(heads.get(0).ref())&&p.version()==heads.get(0).version()).toList();
+        if(selected.size()!=1)throw conflict();
+        var p=selected.get(0);
+        var q=HrHandoffEffectiveVisibilityRpc.Query.sign(Domain.AGENT,UUID.fromString(p.ref()),p.version(),p.target(),
+                p.receipt(),clock.instant(),signer.id(),key);
+        var signed=visibility.check(q);
+        if(signed==null)throw conflict();
+        signed.verify(q,marketing,clock.instant());
+        if(!exists("SELECT 1 FROM agent_hr_scope_admission WHERE kind='SUPERVISED_DRAFT' AND "+
+                sameText("entry_id","?")+" AND actor_id=? AND company_id=? AND original_store=? AND CHAR_LENGTH(ingress_digest)=64",
+                p.run(),Long.parseLong(p.actor()),company,p.shop()))throw conflict();
+        return p;
+    }
+    void advance(Target t,AgentHrBusinessDomain.Row row,Prior prior) {
+        // 已锁住真实原运行；旧案和旧原始请求记录一律不改。
+        var here=t.source().caseRef().toString();
+        if(prior!=null&&(!row.run().equals(prior.run())||!row.request().equals(prior.request())
+                ||prior.receiver()!=t.source().outgoing()||prior.shop()!=t.originalStore()))throw conflict();
+        if(prior!=null&&prior.explicit()){
+            if(jdbc.update("""
+                UPDATE agent_hr_current_member SET case_ref=?,version_no=?
+                 WHERE original_run=? AND family=? AND case_ref=? AND version_no=?
+                """,here,t.version(),row.run(),row.family().name(),prior.ref(),prior.version())!=1)throw conflict();
+        }else if(jdbc.update("""
+            INSERT INTO agent_hr_current_member(original_run,family,case_ref,version_no) VALUES(?,?,?,?)
+            """,row.run(),row.family().name(),here,t.version())!=1)throw conflict();
+    }
     boolean vacant(Target t){return closedExceptDrafts(t,List.of());}
     boolean closedExceptDraft(Target t,String chosenRun,String chosenRequest){
         return chosenRun==null?closedExceptDrafts(t,List.of()):closedExceptDrafts(t,List.of(new DraftKey(chosenRun,chosenRequest)));
     }
-    boolean closedExceptDrafts(Target t,List<DraftKey> chosen){
+    boolean closedExceptDrafts(Target t,List<DraftKey> chosen){return closedExceptDrafts(t,chosen,lineage(t));}
+    boolean closedExceptDrafts(Target t,List<DraftKey> chosen,Lineage scope){
         if(t==null||t.source().company()!=company||!TransactionSynchronizationManager.isActualTransactionActive())throw denied();
         if(chosen.size()>64||chosen.stream().anyMatch(k->k.run()==null||k.request()==null)
             ||chosen.stream().map(DraftKey::run).distinct().count()!=chosen.size())return false;
         long actor=t.source().outgoing();String name=Long.toString(actor);long shop=t.originalStore();
         // 只从确切新写下的原店原件排除另店，老原件和没有归属的旁路保持未知。
-        for(var d:chosen)if(!exists("SELECT 1 FROM agent_hr_scope_admission WHERE kind='SUPERVISED_DRAFT' AND "+
+        if(!chosen.stream().map(DraftKey::run).collect(java.util.stream.Collectors.toSet()).containsAll(scope.inherited().keySet()))return false;
+        for(var d:chosen)if(!scope.inherited().containsKey(d.run())&&!exists("SELECT 1 FROM agent_hr_scope_admission WHERE kind='SUPERVISED_DRAFT' AND "+
             sameText("entry_id","?")+" AND actor_id=? AND company_id=? AND original_store=? AND CHAR_LENGTH(ingress_digest)=64",d.run(),actor,company,shop))return false;
         for(var k:Kind.values()){
             var args=new ArrayList<Object>(); args.add(name);
@@ -143,6 +234,9 @@ public final class AgentHrScopeAdmission {
             if(k==Kind.SUPERVISED_DRAFT)for(var d:chosen){
                 guards.add("("+sameText("n."+k.key,"?")+")");
                 args.add(d.run());
+            }
+            if(k==Kind.SUPERVISED_DRAFT)for(var retired:scope.retired()){
+                guards.add("("+sameText("n."+k.key,"?")+")");args.add(retired);
             }
             String prefix="SELECT 1 FROM "+k.table+" n WHERE n."+k.actor+"=?"+notAny(guards)+" AND NOT EXISTS ";
             String excluded="(SELECT 1 FROM agent_hr_scope_admission p WHERE p.kind=? AND "+sameText("p.entry_id","n."+k.key)
@@ -166,6 +260,9 @@ public final class AgentHrScopeAdmission {
                     sameText("x."+l.ref(),"?")+" AND "+sameText("x.request_id","?")+")");
                 args.add(d.run());args.add(d.request());
             }
+            if(k==Kind.SUPERVISED_DRAFT)for(var retired:scope.retired()){
+                guards.add("(x."+l.ref()+" IS NOT NULL AND "+sameText("x."+l.ref(),"?")+")");args.add(retired);
+            }
             String sql="SELECT 1 FROM "+l.table()+" x WHERE x."+l.actorColumn()+"=?"+notAny(guards)+" AND NOT EXISTS ("
                 +"SELECT 1 FROM "+k.table+" n JOIN agent_hr_scope_admission p ON p.kind=? AND "+sameText("p.entry_id","n."+k.key)
                 +" WHERE "+sameText("n."+k.key,"x."+l.ref())+" AND n."+k.actor+"=? AND p.actor_id=? AND p.company_id=? AND p.original_store<>?"
@@ -184,7 +281,7 @@ public final class AgentHrScopeAdmission {
           UNION ALL SELECT 1 FROM agent_async_workflow WHERE user_id IS NULL
           UNION ALL SELECT 1 FROM agent_hr_publication_follow_up WHERE receiver_user=?
           UNION ALL SELECT 1 FROM agent_hr_business_domain_state d JOIN agent_hr_business_domain_items i
-                   ON i.case_ref=d.case_ref AND i.version_no=d.version_no WHERE d.receiver_user=?
+                   ON i.case_ref=d.case_ref AND i.version_no=d.version_no WHERE d.receiver_user=? AND i.family<>'AGENT_RECOVERY_AND_OTHER_WORK'
           """,actor,actor);
     }
     private static String notAny(List<String> exact){

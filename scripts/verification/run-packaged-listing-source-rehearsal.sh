@@ -81,6 +81,9 @@ hr_complete_probe="${BK_HANDOFF_HR_COMPLETE_NATIVE:-0}"
 hr_nonempty_probe="${BK_HANDOFF_HR_NONEMPTY_NATIVE:-0}"
 hr_linked_probe="${BK_HANDOFF_HR_LINKED_SAVE_NATIVE:-0}"
 hr_combined_probe="${BK_HANDOFF_HR_COMBINED_NATIVE:-0}"
+hr_repeat_probe="${BK_HANDOFF_HR_SUCCESSOR_REUSE_NATIVE:-0}"
+hr_repeat_visibility_only="${BK_HANDOFF_HR_REPEAT_VISIBILITY_ONLY:-0}"
+[[ "$hr_repeat_visibility_only" == 0 || ( "$hr_repeat_visibility_only" == 1 && "$hr_repeat_probe" == 1 ) ]] || exit 64
 hr_station_rights_probe="${BK_HANDOFF_HR_STATION_SIGNING_RIGHTS_NATIVE:-0}"
 hr_shared_root_probe="${BK_HANDOFF_HR_SHARED_ROOT_NATIVE:-0}"
 hr_legacy_work_grant_probe="${BK_WORK_GRANT_LEGACY_NATIVE:-0}"
@@ -125,6 +128,9 @@ if [[ "$hr_station_precommit_probe" != 0 && "$hr_station_precommit_probe" != 1 ]
    [[ "$hr_station_precommit_probe" == 1 && "$hr_station_rights_probe" != 1 ]]; then
     printf '%s\n' '站内作废前置负例必须使用同一隔离营销交接候选' >&2; exit 2
 fi
+[[ "$hr_repeat_probe" == 0 || ( "$hr_repeat_probe" == 1 && "$hr_combined_probe" == 1
+    && "$hr_station_rights_probe" == 0 && "$hr_shared_root_probe" == 0 && "$hr_multimember_probe" == 0
+    && "$hr_completed_trade_probe" == 0 && "$hr_site_display_probe" == 0 && "$mode" == --source-only ) ]] || exit 64
 [[ "$hr_station_rights_probe" == 0 || ( "$hr_station_rights_probe" == 1 && "$hr_combined_probe" == 1 && "$mode" == --source-only ) ]] || exit 64
 [[ "$hr_combined_probe" == 0 || ( "$hr_combined_probe" == 1 && "$hr_linked_probe" == 1 && "$mode" == --source-only ) ]] || exit 64
 [[ "$hr_linked_probe" == 0 || ( "$hr_linked_probe" == 1 && "$hr_complete_probe" == 1 && "$hr_nonempty_probe" == 0 && "$mode" == --source-only ) ]] || exit 64
@@ -311,7 +317,15 @@ launch_packaged_app() {
     local name="$1"
     shift
     local -n stored="packaged_${name}_argv"
-    "${stored[@]}" "$@" > "$logs/$name$app_stage.log" 2>&1 & app_pids["$name"]=$!
+    local probe_args=()
+    if [[ "$name" == customer && "${hr_repeat_probe:-0}" == 1 ]]; then
+        # 只限合成双案；各进程阶段用自己的日志目录，不写认证头、请求体或查询参数。
+        probe_args=(--handoff.hr-rehearsal.customer-cold-visibility-diagnostic=true
+            --server.tomcat.accesslog.enabled=true "--server.tomcat.accesslog.directory=$logs"
+            --server.tomcat.accesslog.prefix=customer-hr-cold-business-access --server.tomcat.accesslog.file-date-format=
+            "--server.tomcat.accesslog.pattern=%m %U %s" --server.tomcat.accesslog.buffered=false)
+    fi
+    "${stored[@]}" "${probe_args[@]}" "$@" > "$logs/$name$app_stage.log" 2>&1 & app_pids["$name"]=$!
 }
 wait_frontend_mq_app_rpc() {
     local name="$1" port
@@ -408,7 +422,7 @@ stop() {
     local original=$? pid
     if [[ "${hr_site_display_probe:-0}" == 1 || "${application_v2_loss_probe:-0}" == 1 || "${derivative_site_probe:-0}" == 1 ||
           "${hr_derivative_manager_probe:-0}" == 1 || "${hr_store_first_image_probe:-0}" == 1 ||
-          "${hr_trade_void_probe:-0}" == 1 ]]; then stop_site_native "$original"; fi
+          "${hr_trade_void_probe:-0}" == 1 || "${hr_repeat_probe:-0}" == 1 ]]; then stop_site_native "$original"; fi
     for pid in "${app_pids[@]}" "${pids[@]}" ${redis_pid:-} ${broker:-} ${ns:-} ${sale_mysql_pid:-}; do kill "$pid" 2>/dev/null || true; done
     wait 2>/dev/null || true
     rm -rf -- "$w"

@@ -31,7 +31,8 @@ class CustomerHrDomainConfiguration {
         var market=pin(env,"marketing");var auth=pin(env,"auth");var customer=pin(env,"source-customer");
         var key=ServiceIdentityCrypto.loadPrivateKey(Path.of(env.getRequiredProperty(P+"source-customer.private-key-file")));
         var clock=Clock.systemUTC();
-        var source=new HrHandoffCustomerOriginReader(jdbc,clock,company,market.id(),market.key(),customer.id(),key,receipts);
+        var source=new HrHandoffCustomerOriginReader(jdbc,clock,company,market.id(),market.key(),customer.id(),key,receipts)
+                .completedResponsibility(actualFence);
         var writer=new CustomerHrResponsibilityCas(jdbc,company,market,auth,source.nativeOwnerCasAuthority(),clock,actualFence);
         var service=new ServiceBean<HrHandoffCustomerDomainRpc>(ctx);
         service.setInterface(HrHandoffCustomerDomainRpc.class);service.setRef(provider(company,market,auth,customer,key,source,writer,clock));

@@ -229,14 +229,18 @@ final class CustomerHandoffInquiryCase {
     /** HR 只读子集专用原件读取。沿用已在外层建立的真实同库快照，不借旧用户目的或新起事务。 */
     static List<HrAssetItem> readHrOpenAssets(JdbcTemplate jdbc,long company,long actor,long originalStore,String caseDigest,
             CustomerInquiryCommandReceiptStore receipts,boolean mysql) {
-        return readHrAssets(jdbc,company,actor,originalStore,caseDigest,receipts,false,false,mysql);
+        return readHrAssets(jdbc,company,actor,originalStore,caseDigest,receipts,false,false,mysql,null);
     }
     static List<HrAssetItem> readUsingProvenLifecycle(JdbcTemplate jdbc,long company,long actor,long originalStore,String caseDigest,
             CustomerInquiryCommandReceiptStore receipts,boolean writing,boolean mysql) {
-        return readHrAssets(jdbc,company,actor,originalStore,caseDigest,receipts,writing,true,mysql);
+        return readHrAssets(jdbc,company,actor,originalStore,caseDigest,receipts,writing,true,mysql,null);
+    }
+    static List<HrAssetItem> readUsingProvenLifecycle(JdbcTemplate jdbc,long company,long actor,long originalStore,String caseDigest,
+            CustomerInquiryCommandReceiptStore receipts,boolean writing,boolean mysql,java.util.Set<Long> exactCurrent) {
+        return readHrAssets(jdbc,company,actor,originalStore,caseDigest,receipts,writing,true,mysql,exactCurrent);
     }
     private static List<HrAssetItem> readHrAssets(JdbcTemplate jdbc,long company,long actor,long originalStore,String caseDigest,
-            CustomerInquiryCommandReceiptStore receipts,boolean writing,boolean excludeTerminal,boolean mysql) {
+            CustomerInquiryCommandReceiptStore receipts,boolean writing,boolean excludeTerminal,boolean mysql,java.util.Set<Long> exactCurrent) {
         if (company<1 || actor<1 || originalStore<1 || !digest(caseDigest) || receipts==null
                 || !org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()
                 || org.springframework.transaction.support.TransactionSynchronizationManager.isCurrentTransactionReadOnly()==writing
@@ -246,6 +250,11 @@ final class CustomerHandoffInquiryCase {
             throw unavailable();
         // 只有更强的同事务寿命查验保证逐项核真实收尾后，才允许不走活跃内容解码。
         String terminal=excludeTerminal?(mysql?" AND (i.status IS NULL OR CAST(i.status AS BINARY)<>CAST('CLOSED' AS BINARY)) ":" AND (i.status IS NULL OR i.status<>'CLOSED') "):"";
+        if(exactCurrent!=null&&exactCurrent.isEmpty())return List.of();
+        var args=new ArrayList<Object>(List.of(actor,actor,actor,actor));
+        if(excludeTerminal)args.add(originalStore);
+        String only=exactCurrent==null?"":" AND i.id IN ("+String.join(",",java.util.Collections.nCopies(exactCurrent.size(),"?"))+") ";
+        if(exactCurrent!=null)args.addAll(exactCurrent);
         var rows=jdbc.query("""
                 SELECT i.id,i.customer_id,i.listing_id,i.owner_user_id,i.broker_id,i.deleted,i.status,i.validation_state,
                     i.checked_listing_version,i.inquiry_channel,i.inquiry_content,i.updated_at,i.checked_at,i.verification_generation,
@@ -260,12 +269,12 @@ final class CustomerHandoffInquiryCase {
                 LEFT JOIN customer_inquiry_day_store_origin o ON o.inquiry_id=i.id
                 LEFT JOIN customer_profile p ON p.id=i.customer_id
                 LEFT JOIN customer_profile_original_store a ON a.profile_id=i.customer_id
-                LEFT JOIN customer_inquiry_command_receipt r ON r.inquiry_id=i.id AND r.actor_user_id=i.owner_user_id
+                LEFT JOIN customer_inquiry_command_receipt r ON r.inquiry_id=i.id AND r.actor_user_id=%s
                     AND r.operation='customer.inquiry.create' AND r.request_id=o.command_id AND r.status='COMPLETED'
                 WHERE (i.deleted IS NULL OR i.deleted<>1)
                   AND (i.owner_user_id=? OR o.actor_user_id=? OR p.owner_user_id=? OR a.initial_owner_user_id=?
                     OR i.owner_user_id IS NULL OR i.owner_user_id<=0)
-                """+terminal+(excludeTerminal?" AND (a.store_org_id IS NULL OR a.store_org_id=?) ":"")+" ORDER BY i.id LIMIT 65"
+                """.formatted(exactCurrent==null?"i.owner_user_id":"o.actor_user_id")+terminal+(excludeTerminal?" AND (a.store_org_id IS NULL OR a.store_org_id=?) ":"")+only+" ORDER BY i.id LIMIT 65"
                 ,(r,n)->{
             long inquiry=r.getLong("id"),profile=r.getLong("customer_id"),listing=r.getLong("listing_id"),broker=r.getLong("broker_id");
             long created=r.getLong("created_ms"),verified=r.getLong("verified_at_epoch");
@@ -278,8 +287,10 @@ final class CustomerHandoffInquiryCase {
             if (inquiry<1 || profile<1 || listing<1 || broker<1 || r.getLong("owner_user_id")!=actor
                     || !Integer.valueOf(0).equals(r.getObject("deleted",Integer.class)) || !Integer.valueOf(0).equals(r.getObject("profile_deleted",Integer.class))
                     || r.getLong("inquiry_company")!=company || r.getLong("asset_company")!=company || r.getLong("asset_store")!=originalStore
-                    || r.getLong("inquiry_actor")!=actor || r.getLong("profile_owner")!=actor || r.getLong("initial_owner_user_id")!=actor
-                    || r.getLong("inquiry_broker")!=broker || r.getLong("profile_broker")!=broker || r.getLong("initial_broker_id")!=broker
+                    || r.getLong("profile_owner")!=actor || r.getLong("profile_broker")!=broker
+                    || (exactCurrent==null?r.getLong("inquiry_actor")!=actor || r.getLong("initial_owner_user_id")!=actor
+                            || r.getLong("inquiry_broker")!=broker || r.getLong("initial_broker_id")!=broker
+                            :!exactCurrent.contains(inquiry)||r.getLong("inquiry_actor")<1||r.getLong("inquiry_broker")<1)
                     || r.getLong("inquiry_listing")!=listing || !"CUSTOMER".equals(r.getString("profile_type")) || !"CUSTOMER".equals(r.getString("origin_type"))
                     || initial==null || initial<0 || revision==null || revision<initial || created<1 || verified<1 || created/1000>verified || date==null
                     || r.getLong("current_store_org_id")<1 || r.getLong("attributed_store_org_id")<1
@@ -303,8 +314,8 @@ final class CustomerHandoffInquiryCase {
                     r.getString("operation_digest"),r.getString("ingress_body_hash"),r.getString("receipt_digest"),Long.toString(generation),
                     String.valueOf(r.getString("updated_at")),String.valueOf(r.getString("checked_at"))).getBytes(StandardCharsets.US_ASCII));
             return new HrAssetRow(inquiry,new HrAssetItem(inquiry,commitment));
-        },excludeTerminal?new Object[]{actor,actor,actor,actor,originalStore}:new Object[]{actor,actor,actor,actor});
-        if(rows.size()>64) return null;
+        },args.toArray());
+        if(rows.size()>64||exactCurrent!=null&&rows.size()!=exactCurrent.size()) return null;
         var distinct=new java.util.HashSet<Long>(); var result=new ArrayList<HrAssetItem>();
         // 无来源或碰到不能解释的项，绝不把它排除以营造“空”。
         for (var row:rows) {

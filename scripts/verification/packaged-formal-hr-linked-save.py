@@ -11,6 +11,7 @@ from collections import Counter
 from datetime import datetime,timezone,timedelta
 
 combined=(w/'hr-full-combined').is_file()
+successor_reuse=(w/'hr-full-successor-reuse').is_file()
 station=(w/'hr-full-station-rights').is_file()
 derivative_manager=(w/'hr-direct-derivative-manager').is_file()
 assert not derivative_manager or station
@@ -405,15 +406,16 @@ def station_checks(data,old,receiver,outsider,effective,actual=False):
 
 
 
-def exact_cold_customer_read(path,receiver):
+def exact_customer_visibility_read(path,receiver):
     """一条真实获准读请求证明业务授权可用；503 本身从不等于拒绝。"""
     import os
+    from pathlib import Path
     service=Path(os.environ['BK_HR_SHARED_CUSTOMER_COLD_LOG'])
     access=Path(os.environ['BK_HR_SHARED_CUSTOMER_COLD_ACCESS'])
     off=service.stat().st_size
     access_off=access.stat().st_size if access.exists() else 0
     status,reply=raw('GET',path,receiver)
-    if status==503:
+    if status==503 and not successor_reuse:
         def tail(p,offset):
             if not p.exists():return ''
             with p.open('rb') as f:
@@ -436,13 +438,13 @@ def exact_cold_customer_read(path,receiver):
             '冷客户授权不可用，未证实该可见性RPC超时',reached_customer,verified_timeout)
         print('HR_SHARED_COLD_CUSTOMER_VISIBILITY_TIMEOUT_ONE_READ_RETRY',flush=True)
         status,reply=raw('GET',path,receiver)
-    assert status==200,('冷客户获准读取必须成功',status)
+    assert status==200,('客户获准读取必须成功',status)
     parsed=json.loads(reply)
     assert parsed.get('success') is True and 'data' in parsed
     return parsed['data']
 
 
-def combined_checks(data,previous,receiver,outsider,effective,act_now=False):
+def combined_checks(data,previous,receiver,outsider,effective,act_now=False,previous_private_status=403):
     buyer='/customers/'+str(data['buyer']); inquiries=buyer+'/inquiries'
     app=f"/listings/{data['vhome']}/viewing-appointments/{data['appointment']}"
     submit=data['return_reg']+'/transfer-submissions'
@@ -453,24 +455,32 @@ def combined_checks(data,previous,receiver,outsider,effective,act_now=False):
         pre_status,pre_bytes=raw('GET',exact,previous)
         assert pre_status==200 and hashlib.sha256(pre_bytes).hexdigest()==data['image']['contentHash'],('原作者私图不应提前失权',pre_status)
         return
-    cold_customer=shared and phase=='cold'
-    if cold_customer:
-        profile=exact_cold_customer_read(buyer,receiver)['profile']
-        assert int(profile['id'])==data['buyer'] and int(profile['brokerId'])==403
+    customer_probe=(shared and phase=='cold') or (
+        successor_reuse and phase in ('resume','cold','successor-warm','successor-cold') and not act_now)
+    if customer_probe:
+        # RPC 端口已就绪并不等于本条惰性证据链已连接；用本案获准人真实 GET，之后仍分别要求前经办和外人403。
+        profile=exact_customer_visibility_read(buyer,receiver)['profile']
+        expected_broker=436 if phase in ('successor-warm','successor-cold') else 403
+        assert int(profile['id'])==data['buyer'] and int(profile['brokerId'])==expected_broker
         assert any(int(i['id'])==data['inquiry'] and i['status']=='OPEN'
                    for i in call('GET',inquiries,receiver))
         # 在同一已生效业务链路下逐一验原人/他人真的403，错误响应不计入通过。
         for path in (buyer,inquiries):
             call('GET',path,previous,expect=403);call('GET',path,outsider,expect=403)
-        print('HR_SHARED_COLD_CUSTOMER_EFFECTIVE_READS_AND_ACTUAL_DENIALS_OK',flush=True)
-    for path in ((app,submit+'/current') if cold_customer else (buyer,inquiries,app,submit+'/current')):
+        marker='HR_SHARED_COLD_CUSTOMER_EFFECTIVE_READS_AND_ACTUAL_DENIALS_OK'
+        if successor_reuse:
+            case='SECOND' if phase.startswith('successor-') else 'FIRST'
+            temperature='COLD' if phase.endswith('cold') else 'WARM'
+            marker='HR_REPEAT_'+case+'_CASE_CUSTOMER_'+temperature+'_REAL_READ_AND_DENIALS_OK'
+        print(marker,flush=True)
+    for path in ((app,submit+'/current') if customer_probe else (buyer,inquiries,app,submit+'/current')):
         call('GET',path,previous,expect=403);call('GET',path,outsider,expect=403)
-    call('GET',pic,previous,expect=403);call('GET',pic,outsider,expect=404)
+    call('GET',pic,previous,expect=previous_private_status);call('GET',pic,outsider,expect=404)
     actual=call('GET',pic,receiver)
     assert actual['visibility']=='PRIVATE' and actual['publishable'] is False and actual['image']==data['image']
     status,png_body=raw('GET',exact,receiver)
     assert status==200 and hashlib.sha256(png_body).hexdigest()==data['image']['contentHash']
-    if not cold_customer:
+    if not customer_probe:
         assert call('GET',buyer,receiver)
         assert any(int(i['id'])==data['inquiry'] and i['status']=='OPEN' for i in call('GET',inquiries,receiver))
     booking=call('GET',app,receiver)
@@ -678,6 +688,8 @@ if phase in ('trade-void-warm','trade-void-cold'):
 elif phase=='seed':
     seed=login('pilot-admin')
     people=((103,881),(105,881),(214,882))+(((215,881),(216,881)) if station else (((216,881),) if shared else ()))
+    if (w/'hr-full-successor-reuse').is_file():
+        people+=((236,881),)
     for person,shop in people:
         call('POST',f'/auth/authorization/organizations/{shop}/members',seed,{'userId':person,'primary':True})
     # 任职按微秒生效，网关签名以整秒记时；首次挂牌的签名要晚于已响应的合成任职。
@@ -752,7 +764,8 @@ elif phase=='seed':
 else:
     assert phase in ('prepare-negative','resume','cold','combined-actions','committed-negative','revoke-while-committed',
                      'activation-rollback','revoke-before-commit','precommit-cold','store-continuation','trade-continuation',
-                     'generated-warm-material','generated-warm-save','generated-cold-replay')
+                     'generated-warm-material','generated-warm-save','generated-cold-replay',
+                     'successor-seed','successor-warm','successor-observe-approved','successor-cold')
     old=login(old_login);receiver=login(recipient_login);reviewer=login('pilot-hr-custodian');outsider=login('pilot-hr-outsider')
     case=str(uuid.UUID((w/'hr-full-one-case-ref').read_text()))
     data=json.loads((w/'hr-full-data').read_text());versions=f'/marketing/handoff/cases/{case}/versions/'
@@ -761,7 +774,138 @@ else:
             raw_body=(str(key)+'\n'+(manifest or data['manifest'])+'\n').encode('ascii'),mime='text/plain')
     def read(version,token,status=200):
         return call('GET',versions+str(version)+'/participant-list?handoff=hr',token,expect=status)
-    if phase.startswith('generated-'):
+    if phase.startswith('successor-'):
+        from pathlib import Path
+        after=Path(w/'hr-successor-data')
+        current=login('pilot-hr-repeat-successor')
+        if phase=='successor-seed':
+            # 已办结清单只用原店当时现经办 B 的既有站内 GET；独审不借权限读取办结清单。
+            prior=read(data['version'],receiver)
+            assert prior['state']=='COMPLETE' and prior['listDigest']==data['manifest']
+            combined_checks(data,old,receiver,outsider,True)
+            # B 本人使用原店现经办档案产生新问询；必须进入下一真案，不补造冻结历史。
+            house=int(data['vhome'])
+            added=call('POST',f"/customers/{data['buyer']}/inquiries",receiver,{'listingId':house,
+                'requestId':'hr-successor-native-new-inquiry','inquiryChannel':'OTHER','inquiryContent':'合成接手任期新增问询'})
+            assert added['validationState']=='CONFIRMED' and added['status']=='OPEN'
+            own=call('POST',library+'?requestId=hr-successor-own-private',receiver,raw_body=png(0x47),mime='image/png')
+            assert own['visibility']=='PRIVATE' and own['publishable'] is False and own['image']!=data['image']
+            ordinary_listing,_=raw('GET',f"/listings/{data['vhome']}",current)
+            assert ordinary_listing in (200,403,404)
+            # 真同公司调店通过原 Auth 权限入口，原店历史不能被当前新店替代。
+            moved=call('PUT','/auth/authorization/organizations/881/members/105/organization',login('pilot-admin'),{'targetOrgId':882})
+            assert moved['userId']==105 and moved['orgId']==882 and moved['eventId']
+            with after.open('x',encoding='utf8') as out:
+                json.dump({'newInquiry':int(added['id']),'newPrivate':own['image'],
+                           'ordinaryListingStatus':ordinary_listing},out)
+        else:
+            z=json.loads(after.read_text())
+            read(data['version'],current,403)
+            new_ref=str(uuid.UUID((w/'hr-full-successor-case-ref').read_text()))
+            assert new_ref!=case
+            root='/marketing/handoff/cases/'+new_ref+'/versions/'
+            def here_get(v,actor,expected=200):
+                return call('GET',root+str(v)+'/participant-list?handoff=hr',actor,expect=expected)
+            def here_act(v,op,actor,key,manifest,expected=200):
+                return call('POST',root+str(v)+'/'+op,actor,expect=expected,
+                    raw_body=(str(key)+'\n'+manifest+'\n').encode('ascii'),mime='text/plain')
+            last=login(recipient_login)
+            def ordinary():
+                # 上一接手人不是原作者；对继承的私图恢复匿名不存在，原作者切断才返回403。
+                combined_checks(data,last,current,outsider,True,previous_private_status=404)
+                current_items=call('GET',f"/customers/{data['buyer']}/inquiries",current)
+                assert {int(i['id']) for i in current_items if i['status']=='OPEN'} >= {data['inquiry'],z['newInquiry']}
+                own=z['newPrivate']; good='/marketing/draft-images/library/imports/'+own['imageUuid']
+                val=call('GET',good,current)
+                assert val['visibility']=='PRIVATE' and val['publishable'] is False and val['image']==own
+                status,payload=raw('GET',good+'/versions/1/'+own['contentHash'],current)
+                assert status==200 and hashlib.sha256(payload).hexdigest()==own['contentHash']
+                call('GET',good,last,expect=403)
+                call('GET',command_route.removesuffix('/commands'),current,expect=404)
+                baseline,_=raw('GET',f"/listings/{data['vhome']}",current)
+                assert baseline==z['ordinaryListingStatus']
+            def successor_done(v,digest):
+                done=here_get(v,current)
+                assert done['caseRef']==new_ref and done['archiveVersion']==v and done['listDigest']==digest
+                assert done['state']=='COMPLETE' and done['confirmable'] is False
+                z.update(case=new_ref,version=v,manifest=digest,view=done)
+                with (w/'hr-successor-expected').open('x',encoding='utf8') as out:json.dump(z,out)
+                ordinary()
+                print('HR_NEW_ORDINARY_SUCCESSOR_CASE_REAL_AUTH_READ_AND_NO_GENERAL_LISTING_AUTH_OK',flush=True)
+            if phase=='successor-warm':
+                import os
+                end=time.monotonic()+60
+                auth_cold_log=Path(os.environ['BK_HR_REPEAT_MARKETING_AUTH_LOG'])
+                has_read_retry=False
+                while True:
+                    offset=auth_cold_log.stat().st_size
+                    code,reply=raw('GET',root+'0/participant-list?handoff=hr',current)
+                    if code==200:
+                        result=json.loads(reply)
+                        assert result.get('success') is True and 'data' in result
+                        view=result['data']
+                        break
+                    if code==500:
+                        with auth_cold_log.open('rb') as log:
+                            log.seek(offset)
+                            event=log.read(262144).decode('utf-8',errors='replace')
+                        known=('Waiting server-side response timeout' in event or
+                               'Sending request timeout in client-side by scan timer' in event)
+                        assert not has_read_retry and known and all(s in event for s in (
+                            'Failed to invoke the method authorize in the service com.bkanent.common.authz.HrHandoffAuthorityRpc',
+                            'MarketingHrCaseWorkflow.preview')), '新案清单 GET 失败不是已证的 Auth RPC 冷超时'
+                        has_read_retry=True
+                        print('HR_REPEAT_NEW_CASE_AUTH_TIMEOUT_ONE_READ_RETRY',flush=True)
+                        code,reply=raw('GET',root+'0/participant-list?handoff=hr',current)
+                        assert code==200,('新案只读重查须真实成功',code)
+                        result=json.loads(reply)
+                        assert result.get('success') is True and 'data' in result
+                        view=result['data']
+                        break
+                    assert code in (403,409,503) and time.monotonic()<end,('新的原店完整真案未出清单',code)
+                    time.sleep(.8)
+                assert view['state']=='FROZEN' and view['confirmable'] is True and len(view['coveredFamilies'])==19
+                expected={'CUSTOMER_PROFILES':4,'CUSTOMER_OPEN_INQUIRIES':2,'LISTING_APPOINTMENTS_AND_OTHER_WORK':3,
+                    'LISTING_RETURNED_TRANSFER':1,'MARKETING_MATERIALS':2,'MARKETING_DRAFTS':1,'AGENT_RECOVERY_AND_OTHER_WORK':1}
+                assert Counter(x['family'] for x in view['items'])==expected
+                v=view['archiveVersion']; h=view['listDigest']
+                assert h!=data['manifest']
+                here_get(v+1,current,403); here_get(v,outsider,403)
+                buyer='/customers/'+str(data['buyer'])
+                call('GET',buyer,current,expect=403)
+                accept=str(uuid.uuid4()); approve=str(uuid.uuid4())
+                here_act(v,'accept',last,uuid.uuid4(),h,403)
+                here_act(v,'accept',current,uuid.uuid4(),'0'*64,409)
+                here_act(v,'approve',reviewer,uuid.uuid4(),h,409)
+                assert here_act(v,'accept',current,accept,h)['state']=='ACCEPTED'
+                here_act(v,'approve',outsider,uuid.uuid4(),h,403)
+                # 先封存唯一真实请求；客户端读超时不等于未提交，后续只从原案读证。
+                with (w/'hr-successor-approval-sent').open('x',encoding='ascii') as out:
+                    out.write(f'{new_ref} {v} {h} {accept} {approve}\n')
+                started=time.monotonic()
+                try:
+                    result=here_act(v,'approve',reviewer,approve,h)
+                except TimeoutError:
+                    print(f'HR_REPEAT_SECOND_APPROVAL_HTTP_SOCKET_TIMEOUT elapsed_ms={int((time.monotonic()-started)*1000)}',flush=True)
+                    raise SystemExit(79) from None
+                assert result['state']=='COMPLETE'
+                successor_done(v,h)
+            elif phase=='successor-observe-approved':
+                # 只有执行器以原键核实已提交及八份回执后才启动该只读阶段，不再提交审核。
+                saved,v,digest,_,_=(w/'hr-successor-approval-sent').read_text().split()
+                assert saved==new_ref and int(v)>0
+                successor_done(int(v),digest)
+            elif phase=='successor-cold':
+                z=json.loads((w/'hr-successor-expected').read_text())
+                assert z['case']==new_ref
+                # 两案原审批键和四域回执由物理快照精确核对；冷启只读同版，不再提交审批。
+                assert here_get(z['version'],current)==z['view']
+                ordinary()
+                combined_checks(data,last,current,outsider,True,act_now=True,previous_private_status=404)
+                print('HR_NEW_ORDINARY_SUCCESSOR_CASE_REAL_COLD_APPOINTMENT_AND_TRANSFER_OK',flush=True)
+            else:
+                raise ValueError('未知隔离阶段')
+    elif phase.startswith('generated-'):
         assert first_image_review and read(data['version'],receiver)['state']=='COMPLETE'
         # 真实接手人已持同案涉及的自有挂牌；不取旧人的私有模型工作、会话或批准。
         session='formal-first-image-generated-session'
@@ -972,7 +1116,10 @@ else:
         assert read(data['version'],receiver)['state']=='APPROVED'
     else:
         if phase=='resume':act('approve',reviewer,uuid.uuid4(),409)
-        if shared and phase=='cold':
+        if successor_reuse and phase=='cold':
+            # 初案原审批已在暖态故障恢复真实重放，当前只冷读同版办结；不再发审批。
+            pass
+        elif shared and phase=='cold':
             # 冷启动首次惰性 RPC 建连超时，只允许证据明确的原号回放一次；不放宽服务端验权。
             import os
             coldlog=Path(os.environ['BK_HR_SHARED_COLD_LOG'])

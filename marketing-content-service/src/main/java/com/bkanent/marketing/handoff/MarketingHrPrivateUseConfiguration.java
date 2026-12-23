@@ -32,22 +32,26 @@ class MarketingHrPrivateUseConfiguration {
         });
     }
     @Bean MarketingHrPrivateImportManager hrPrivateImportManager(JdbcTemplate jdbc,MarketingHrPrivateImportManager.CompletedEffect effect,Environment env) {
-        return new MarketingHrPrivateImportManager(jdbc,effect,
+        var manager=new MarketingHrPrivateImportManager(jdbc,effect,
             env.getProperty("handoff.hr-rehearsal.marketing-private-only-domain-enabled",Boolean.class,false),
             env.getProperty(MarketingHrWorkflowSaveResponsibility.SWITCH,Boolean.class,false));
+        manager.bindSuccessor(new MarketingHrSuccessorResponsibility(jdbc));
+        return manager;
     }
     @Bean
     @ConditionalOnProperty(name="handoff.hr-rehearsal.marketing-direct-source-enabled",havingValue="true")
     com.bkanent.marketing.draft.MarketingHrDirectSourceManagement hrDirectSourceManagement(
             JdbcTemplate jdbc,MarketingHrPrivateImportManager.CompletedEffect committed,Environment env){
-        return new com.bkanent.marketing.draft.MarketingHrDirectSourceManagement(jdbc,committed,
+        var management=new com.bkanent.marketing.draft.MarketingHrDirectSourceManagement(jdbc,committed,
                 env.getProperty("handoff.hr-rehearsal.marketing-linked-direct-case-enabled",Boolean.class,false));
+        management.bindSuccessor(new MarketingHrSuccessorMember(jdbc));return management;
     }
     @Bean MarketingHrTradeContinuation hrTradeContinuation(JdbcTemplate jdbc,MarketingHrPrivateImportManager.CompletedEffect effect,
             org.springframework.beans.factory.ObjectProvider<MarketingHrTradeContinuation.CompletedSource> source,Environment env) {
         var actual=source.getIfAvailable();
         if(env.getProperty("handoff.hr-rehearsal.marketing-completed-trade-case-enabled",Boolean.class,false)&&actual==null)
             throw new IllegalStateException("原成交稿功能没有真实 Listing 来源");
-        return new MarketingHrTradeContinuation(jdbc,effect,actual);
+        var continuation=new MarketingHrTradeContinuation(jdbc,effect,actual);
+        continuation.bindSuccessor(new MarketingHrSuccessorMember(jdbc));return continuation;
     }
 }

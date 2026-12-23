@@ -32,9 +32,11 @@ class MarketingHrPrivateOnlyDomainBinding {
         var auth=pin(env,"auth");
         var key=ServiceIdentityCrypto.loadPrivateKey(Path.of(env.getRequiredProperty(P+"source-marketing.private-key-file")));
         var clock=Clock.systemUTC();var writer=new MarketingHrDirectSourceEffect(jdbc,company,market,auth,clock);
+        writer.bindSuccessor(new MarketingHrSuccessorResponsibility(jdbc));
         boolean reviews=env.getProperty(HrHandoffStoreDraftJoin.REVIEW_SWITCH,Boolean.class,false);
         var drafts=env.getProperty(MarketingHrWorkflowSaveResponsibility.SWITCH,Boolean.class,false)
                 ?new MarketingHrWorkflowSaveResponsibility(jdbc,json,market,clock,reviews):null;
+        if(drafts!=null)drafts.bindSuccessor(writer);
         if(reviews&&(drafts==null||!env.getProperty("handoff.hr-rehearsal.workflow-review-origin-enabled",Boolean.class,false)))
             throw new IllegalStateException("原 STORE 双端审核账未启用");
         if(drafts!=null&&!env.getProperty("handoff.hr-rehearsal.workflow-save-origin-enabled",Boolean.class,false))
@@ -43,12 +45,12 @@ class MarketingHrPrivateOnlyDomainBinding {
             env.getProperty("handoff.hr-rehearsal.marketing-linked-direct-case-enabled",Boolean.class,false));
         if(env.getProperty("handoff.hr-rehearsal.marketing-completed-trade-case-enabled",Boolean.class,false)){
             if(drafts==null)throw new IllegalStateException("成交稿接续需要现有多成员正式回执库");
-            scope.bindTrade(new MarketingHrTradeCaseResponsibility(jdbc,internalMq.getIfAvailable()));
+            var trade=new MarketingHrTradeCaseResponsibility(jdbc,internalMq.getIfAvailable());trade.bindSuccessor(writer);scope.bindTrade(trade);
         }
         if(env.getProperty("handoff.hr-rehearsal.marketing-site-loss-enabled",Boolean.class,false)){
             if(drafts==null||!env.getProperty("marketing.publication.application-v2-site.enabled",Boolean.class,false))
                 throw new IllegalStateException("同案站内失权必须接实际展示与整版回执");
-            scope.bindSite(new MarketingHrSiteLoss(jdbc));
+            var site=new MarketingHrSiteLoss(jdbc);site.bindSuccessor(writer);scope.bindSite(site);
         }
         return new MarketingHrCaseWorkflow.DomainBinding(local,port(scope,writer,local,market,auth,key,clock,drafts));
     }

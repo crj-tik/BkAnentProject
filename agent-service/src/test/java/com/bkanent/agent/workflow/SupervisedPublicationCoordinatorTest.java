@@ -221,6 +221,7 @@ class SupervisedPublicationCoordinatorTest {
                     .replace(",KEY ix_agent_hr_scope_actor(actor_id,company_id,original_store)","").split(";\\s*\\n"))
                 if(!statement.isBlank())jdbc.execute(statement);
         }
+        jdbc.execute("CREATE TABLE agent_hr_current_member(original_run VARCHAR(128),family VARCHAR(32),case_ref VARCHAR(36),version_no BIGINT,PRIMARY KEY(original_run,family))");
         for(String name:List.of("agent_workflow_approval_claim","agent_task_artifact"))jdbc.execute("CREATE TABLE "+name+"(task_id VARCHAR(128))");
         for(String name:List.of("agent_tool_invocation","agent_skill_snapshot"))jdbc.execute("CREATE TABLE "+name+"(run_id VARCHAR(128))");
         var base=java.nio.file.Files.readString(java.nio.file.Path.of("../sql/migrations/20261013_mysql_init_bootstrap.sql"));

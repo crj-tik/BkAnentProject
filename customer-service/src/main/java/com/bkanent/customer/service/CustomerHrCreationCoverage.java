@@ -26,6 +26,11 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 @ConditionalOnProperty(name="handoff.hr-rehearsal.customer-creation-coverage-enabled",havingValue="true")
 public final class CustomerHrCreationCoverage {
     private final JdbcTemplate jdbc;
+    private CustomerHrCaseBusinessFence completed;
+    @org.springframework.beans.factory.annotation.Autowired
+    void completedResponsibility(org.springframework.beans.factory.ObjectProvider<CustomerHrCaseBusinessFence> source) {
+        completed=source.getIfAvailable();
+    }
 
     public CustomerHrCreationCoverage(JdbcTemplate jdbc,Environment environment) {
         if (!"127.0.0.1".equals(environment.getProperty("server.address")))
@@ -60,6 +65,11 @@ public final class CustomerHrCreationCoverage {
         var found=jdbc.query("""
                 SELECT p.owner_user_id AS profile_owner,p.broker_id AS profile_broker,p.deleted AS profile_deleted,
                   p.profile_type,a.initial_owner_user_id,a.initial_broker_id,a.company_id AS asset_company,a.store_org_id AS asset_store,
+                  EXISTS(SELECT 1 FROM customer_hr_creation_coverage c WHERE c.item_kind='PROFILE' AND c.resource_id=p.id
+                    AND c.profile_id=p.id AND c.company_id=a.company_id AND c.original_store_id=a.store_org_id
+                    AND c.operation_actor_id=a.initial_owner_user_id AND c.asset_owner_at_create=a.initial_owner_user_id
+                    AND c.ingress_digest=a.ingress_binding_sha256 AND c.source_primary_digest=a.ingress_binding_sha256
+                    AND c.source_secondary_digest=a.signed_scope_sha256) AS exact_original_profile,
                   i.owner_user_id AS inquiry_owner,i.broker_id AS inquiry_broker,i.deleted AS inquiry_deleted,i.status,i.listing_id AS inquiry_listing,
                   i.checked_listing_version,o.company_id AS origin_company,o.actor_user_id,o.broker_id AS origin_broker,
                   o.listing_id AS origin_listing,o.listing_version AS origin_listing_version,o.current_store_org_id,
@@ -72,19 +82,19 @@ public final class CustomerHrCreationCoverage {
                     AND r.operation='customer.inquiry.create' AND r.request_id=o.command_id
                 WHERE i.id=? AND p.id=?
                 """,(r,n)->new InquirySource(r.getObject("profile_owner",Long.class),r.getObject("asset_store",Long.class),
-                        r.getString("command_digest"),r.getString("receipt_digest"),matchesInquiry(r,frame,requestId,requestHash)),inquiry,profile);
+                        r.getString("command_digest"),r.getString("receipt_digest"),matchesInquiry(r,frame,requestId,requestHash,profile)),inquiry,profile);
         if (found.size()!=1) throw conflict();
         var x=found.get(0);
         // 归属店来自档案原件；只有签过的真正办理店一致才给前向正证，不看 attributed_*。
         append("INQUIRY",inquiry,profile,inquiry,frame,x.owner(),x.exact()?x.store():null,x.exact()?x.primary():null,x.exact()?x.secondary():null);
     }
 
-    private static boolean matchesInquiry(ResultSet r,Frame frame,String requestId,byte[] requestHash) throws SQLException {
+    private boolean matchesInquiry(ResultSet r,Frame frame,String requestId,byte[] requestHash,long profile) throws SQLException {
         if (!frame.qualified() || requestId==null || requestHash==null || requestHash.length!=32) return false;
         return r.getInt("profile_deleted")==0 && "CUSTOMER".equals(r.getString("profile_type"))
             && r.getInt("inquiry_deleted")==0 && "OPEN".equals(r.getString("status"))
             && same(r,"profile_owner",frame.actor()) && same(r,"inquiry_owner",frame.actor()) && same(r,"actor_user_id",frame.actor())
-            && same(r,"initial_owner_user_id",frame.actor()) && same(r,"initial_broker_id",frame.broker())
+
             && same(r,"profile_broker",frame.broker()) && same(r,"inquiry_broker",frame.broker()) && same(r,"origin_broker",frame.broker())
             && same(r,"asset_company",frame.company()) && same(r,"origin_company",frame.company())
             && same(r,"asset_store",frame.orgStore()) && same(r,"current_store_org_id",frame.orgStore())
@@ -94,7 +104,16 @@ public final class CustomerHrCreationCoverage {
             && "customer.inquiry.create".equals(r.getString("operation")) && "COMPLETED".equals(r.getString("receipt_status"))
             && r.getBytes("request_hash")!=null && MessageDigest.isEqual(requestHash,r.getBytes("request_hash"))
             && HexFormat.of().formatHex(requestHash).equals(r.getString("command_digest"))
-            && frame.body().equals(r.getString("ingress_body_hash")) && sha(r.getString("receipt_digest"));
+            && frame.body().equals(r.getString("ingress_body_hash")) && sha(r.getString("receipt_digest"))
+            && originalOrCurrentProfile(r,frame,profile);
+    }
+    private boolean originalOrCurrentProfile(ResultSet row,Frame frame,long profile) throws SQLException {
+        if(same(row,"initial_owner_user_id",frame.actor())&&same(row,"initial_broker_id",frame.broker()))return true;
+        // 新咨询仍由本次签名操作人创建，原档来源不改。无正式前案不能补认原档或新增正证。
+        return completed!=null&&row.getBoolean("exact_original_profile")
+                &&completed.sameCompletedHolder("PROFILE",profile,
+                    new CustomerHrCompletedLineage.Party(row.getLong("initial_owner_user_id"),row.getLong("initial_broker_id")),
+                    new CustomerHrCompletedLineage.Party(frame.actor(),frame.broker()));
     }
 
     private static boolean same(ResultSet row,String field,Long expected) throws SQLException {

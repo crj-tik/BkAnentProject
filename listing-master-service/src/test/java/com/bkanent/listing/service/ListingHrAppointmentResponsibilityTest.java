@@ -105,6 +105,74 @@ class ListingHrAppointmentResponsibilityTest {
             System.out.println("HR_FORMAL_APPOINTMENT_REAL_SIGNED_HTTP_CANCELER_DISTINCT_FROM_ORIGINAL_FIXTURE_OK");
         } finally { db.shutdown(); }
     }
+    @Test void exactSecondAppointmentMembershipDoesNotGrantOrdinaryListingRead() throws Exception {
+        var db=new EmbeddedDatabaseBuilder().setName("hr-ap-successor-"+UUID.randomUUID()+";MODE=MySQL").setType(EmbeddedDatabaseType.H2).build();
+        try{
+            var jdbc=new JdbcTemplate(db);
+            jdbc.execute("CREATE TABLE listing_info(id BIGINT PRIMARY KEY,owner_user_id BIGINT,broker_id BIGINT,version BIGINT,status VARCHAR(20),deleted INT)");
+            jdbc.execute("CREATE TABLE listing_viewing_appointment(appointment_id VARCHAR(36) PRIMARY KEY,listing_id BIGINT,listing_version BIGINT,inquiry_id BIGINT,buyer_id BIGINT,actor_user_id BIGINT,broker_id BIGINT,request_id VARCHAR(96),request_hash BINARY(32),planned_ms BIGINT,created_ms BIGINT,status VARCHAR(20))");
+            jdbc.execute("CREATE TABLE listing_signing_appointment_cancellation(source_type VARCHAR(16),appointment_id VARCHAR(36),listing_id BIGINT,appointment_actor_user_id BIGINT,broker_id BIGINT,cancelled_ms BIGINT)");
+            for(var f:List.of("../sql/migrations/20261209_listing_appointment_cancellation.sql","../scripts/verification/fixtures/listing-hr-appointment-responsibility.sql",
+                    "../scripts/verification/fixtures/listing-hr-effect-membership.sql","../sql/migrations/20261223_listing_hr_successor_handler.sql")){
+                var ddl=Files.readString(Path.of(f)).replace(" CHARACTER SET ascii COLLATE ascii_bin","").replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4","")
+                    .replace(" ENGINE=InnoDB","").replaceAll("(?m)^\\s*UNIQUE KEY \\w+","    UNIQUE").replaceAll("(?m)^\\s*KEY \\w+\\([^\\n]+\\),\\s*","");
+                for(String statement:ddl.split(";\\s*\\n"))if(!statement.isBlank())jdbc.execute(statement);
+            }
+            var gen=KeyPairGenerator.getInstance("Ed25519");var market=gen.generateKeyPair();var auth=gen.generateKeyPair();var listing=gen.generateKeyPair();
+            var marketPin=new Pin("marketing-hr",market.getPublic());var clock=Clock.systemUTC();
+            var complete=Set.of("b".repeat(64));var allVisible=new AtomicBoolean(false);
+            HrHandoffEffectiveVisibilityRpc visibility=q->{
+                q.verify(new Pin("listing-hr",listing.getPublic()),clock.instant());
+                if(!complete.contains(q.receipt())&&!allVisible.get())throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+                return HrHandoffEffectiveVisibilityRpc.Proof.sign(q,clock.instant(),marketPin.id(),market.getPrivate());
+            };
+            long now=clock.millis();var ap=UUID.randomUUID();var unrelated=UUID.randomUUID();var earlier=UUID.randomUUID();var current=UUID.randomUUID();
+            jdbc.update("INSERT INTO listing_info VALUES(11,124,42,5,'ON_SALE',0)");
+            jdbc.update("INSERT INTO listing_info VALUES(12,124,42,5,'ON_SALE',0)");
+            for(var id:List.of(ap,unrelated))jdbc.update("INSERT INTO listing_viewing_appointment VALUES(?,?,?,?,?,?,?,?,?,?,?,'SCHEDULED')",
+                id.toString(),11,5,18,19,123,41,"appt-"+id,new byte[32],now+600000,now-120000);
+            var kind=ListingHrEffectMembership.Kind.APPOINTMENT;
+            String firstTarget="1".repeat(64),firstPrep="2".repeat(64),firstEffect="3".repeat(64);
+            String nextTarget="4".repeat(64),nextPrep="5".repeat(64),nextEffect="6".repeat(64);
+            jdbc.update("""
+                INSERT INTO listing_hr_appointment_handler(appointment_id,listing_id,case_ref,version_no,target_digest,source_digest,
+                  original_actor,original_broker,next_actor,next_broker,original_store,prepared_id,effect_id)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,ap.toString(),11,earlier.toString(),1,firstTarget,"7".repeat(64),123,41,124,42,881,firstPrep,firstEffect);
+            jdbc.update("""
+                INSERT INTO listing_hr_successor_handler(member_kind,stable_id,case_ref,version_no,target_digest,member_id,listing_id,original_actor,original_broker,original_store,
+                  previous_effect,previous_actor,previous_broker,next_actor,next_broker,source_digest,prepared_id,effect_id)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,kind.name(),ap.toString(),current.toString(),1,nextTarget,ap.toString(),11,123,41,881,firstEffect,124,42,125,43,
+                "8".repeat(64),nextPrep,nextEffect);
+            for(int i=0;i<2;i++){
+                var c=i==0?earlier:current;var t=i==0?firstTarget:nextTarget;var effect=i==0?firstEffect:nextEffect;var aggregate=(i==0?"b":"c").repeat(64);
+                jdbc.update("INSERT INTO listing_hr_domain_effect(case_ref,version_no,target_digest,domain_effect) VALUES(?,?,?,?)",c.toString(),1,t,aggregate);
+                jdbc.update("INSERT INTO listing_hr_domain_effect_item(domain_effect,member_key) VALUES(?,?)",aggregate,
+                    new ListingHrEffectMembership.Member(kind,11,ap,effect).row());
+            }
+            var scope=new ListingHrAppointmentResponsibility(jdbc,marketPin,new Pin("listing-auth",auth.getPublic()),50,
+                    "listing-hr",listing.getPrivate(),visibility,clock,true);
+            var service=new ListingAppointmentLifecycleService(jdbc,new DataSourceTransactionManager(db));service.bindHrAppointmentResponsibility(scope);
+            var mvc=MockMvcBuilders.standaloneSetup(new ListingAppointmentLifecycleController(service)).setControllerAdvice(new AuthzRestExceptionHandler()).build();
+            String path="/listings/11/viewing-appointments/"+ap;
+            // 这里造的是局部物理成员，实际四域生效仍由整案真实入口验证；无中央本案证明不得提前放行。
+            invoke(mvc,auth,125,43,881,path,null,false,409);
+            allVisible.set(true);
+            invoke(mvc,auth,124,42,881,path,null,false,403);
+            invoke(mvc,auth,125,43,882,path,null,false,403);
+            invoke(mvc,auth,125,43,881,"/listings/11/viewing-appointments/"+unrelated,null,false,403);
+            invoke(mvc,auth,125,43,881,"/listings/12/viewing-appointments/"+ap,null,false,403);
+            invoke(mvc,auth,125,43,881,path,null,false,200);
+            invoke(mvc,auth,125,43,881,path,"next-one",false,200);
+            invoke(mvc,auth,125,43,881,path,"next-one",false,200);
+            assertEquals(124L,jdbc.queryForObject("SELECT owner_user_id FROM listing_info WHERE id=11",Long.class));
+            assertEquals(123L,jdbc.queryForObject("SELECT actor_user_id FROM listing_viewing_appointment WHERE appointment_id=?",Long.class,ap.toString()));
+            assertEquals(firstEffect,jdbc.queryForObject("SELECT effect_id FROM listing_hr_appointment_handler WHERE case_ref=?",String.class,earlier.toString()));
+            assertEquals(125L,jdbc.queryForObject("SELECT actor_user_id FROM listing_viewing_appointment_cancellation WHERE appointment_id=?",Long.class,ap.toString()));
+            assertEquals(1,jdbc.queryForObject("SELECT COUNT(*) FROM listing_viewing_appointment_cancellation",Integer.class));
+        }finally{db.shutdown();}
+    }
     @Test void temporaryAppointmentUsesRealSignedCreationThenLocalPreparedAndCurrentCancel() throws Exception {
         var db=new EmbeddedDatabaseBuilder().setName("hr-temp-"+UUID.randomUUID()+";MODE=MySQL").setType(EmbeddedDatabaseType.H2).build();
         try{

@@ -80,7 +80,7 @@ final class ListingHrVacantDomain {
     }
     List<FamilyCut> source(Target t){
         outside(t);
-        try{return Objects.requireNonNull(read.execute(tx->coverage(t,clock.millis()).families()));}
+        try{return Objects.requireNonNull(read.execute(tx->ListingHrSuccessorHandler.withinSourceRead(jdbc,()->coverage(t,clock.millis()).families())));}
         catch(org.springframework.dao.DataAccessException|org.springframework.transaction.TransactionException err){throw missing();}
     }
     ListingHrCompletedTradeScope.Closed completedTrade(HrHandoffListingVacantRpc.CompletedTradeRead q){
@@ -93,10 +93,10 @@ final class ListingHrVacantDomain {
                 """,String.class,t.source().caseRef().toString(),t.version(),t.binding(),q.broker(),q.listingEffect());
             if(!exact.equals(List.of(q.listingEffect())))throw missing();
             String pointer=HrHandoffStoreDraftJoin.completedListingPointer(t,q.listing(),q.listingVersion(),q.basis());
-            var actual=completedTrade.closed(t,false).stream().filter(x->x.listing()==q.listing()&&x.item().opaqueRef().equals(pointer)).toList();
-            if(actual.size()!=1)throw missing();
-            completedTrade.requireEffective(t,actual.get(0),q.listingEffect());
-            return actual.get(0);
+            var actual=completedTrade.effectiveClosed(t,q.listing());
+            if(!actual.item().opaqueRef().equals(pointer))throw missing();
+            completedTrade.requireEffective(t,actual,q.listingEffect());
+            return actual;
         }));
     }
     private Cut coverage(Target t,long observed){return coverage(t,observed,false);}
@@ -152,8 +152,10 @@ final class ListingHrVacantDomain {
             args.addAll(List.of(w.kind().name(),actor,company,t.originalStore()));
             if(exists(sql,args.toArray()))throw missing();
         }
-        for(var p:ACTIVE_PROJECTIONS)
+        for(var p:ACTIVE_PROJECTIONS){
+            if((pending!=null&&p.equals("listing_hr_signing_followup"))||(returned!=null&&p.equals("listing_hr_transfer_handler"))||(formal!=null&&p.equals("listing_hr_appointment_handler")))continue; // typed bounded() 已逐笔核前案现经办。
             if(exists("SELECT 1 FROM "+p+" WHERE next_actor=?",actor))throw missing();
+        }
         var appArgs=new ArrayList<Object>();appArgs.add(actor);appArgs.add(t.originalStore());
         var extra=exceptKnown("application_id",closed,appArgs);
         var sideArgs=new ArrayList<Object>();sideArgs.add(actor);sideArgs.add(t.originalStore());
@@ -197,23 +199,33 @@ final class ListingHrVacantDomain {
               LEFT JOIN listing_hr_scope_admission p ON p.kind='FORMAL' AND p.entry_id=a.appointment_id
                    AND p.actor_id=a.actor_user_id AND p.company_id=?
               LEFT JOIN listing_info l ON l.id=a.listing_id AND l.deleted=0
-             WHERE a.actor_user_id=? ORDER BY a.listing_id,a.appointment_id LIMIT 65
+             WHERE a.actor_user_id=? OR EXISTS(SELECT 1 FROM listing_hr_appointment_handler h WHERE h.appointment_id=a.appointment_id AND h.next_actor=?)
+                    OR EXISTS(SELECT 1 FROM listing_hr_successor_handler h WHERE h.member_kind='APPOINTMENT' AND h.stable_id=a.appointment_id AND h.next_actor=?)
+             ORDER BY a.listing_id,a.appointment_id LIMIT 65
             """,(r,n)->new AppointmentCandidate(r.getString(1),r.getLong(2),r.getLong(3),
-                r.getObject(4,Long.class),r.getString(5),r.getObject(6,Long.class)),company,actor);
+                r.getObject(4,Long.class),r.getString(5),r.getObject(6,Long.class)),company,actor,actor,actor);
         if(rows.size()>64)throw missing();
         var out=new ArrayList<Appointment>();
         for(var r:rows){
             if(r.store()==null||r.store()<=0||!ListingHrEffectMembership.hash(r.authority()))throw missing();
             if(r.store()!=t.originalStore())continue; // 原创建事务证，只用来排除另一实际门店。
-            // 只接原本就有本房权限的同案接手人；不能用预约转交代替房源授权。
-            if(!Long.valueOf(t.source().receiver()).equals(r.owner())||r.planned()<=observed||r.listing()<=0)throw missing();
+            if(r.listing()<=0)throw missing();
             final UUID id;try{id=UUID.fromString(r.id());}catch(RuntimeException bad){throw missing();}
             if(!id.toString().equals(r.id()))throw missing();
+            var c=formal.chain(r.listing(),id,false);
+            if(c!=null&&c.head().current()!=actor){
+                // 已有确切生效成员且当前经办已经另转，不把旧历史视为待交接。
+                formal.requireHistoricalCurrent(c);continue;
+            }
+            if(r.planned()<=observed)throw missing();
+            // 首案继续保持原挂牌本人约束；后案只接受当前真实预约的完整来源证明。
+            if(c==null&&!Long.valueOf(t.source().receiver()).equals(r.owner()))throw missing();
             var fact=formal.sourceFromCurrentShop(t,r.listing(),id,observed);
-            if(fact==null||fact.originalActor()!=actor)throw missing();
+            if(fact==null||c==null&&fact.originalActor()!=actor||c!=null&&fact.originalActor()!=c.head().original())throw missing();
             out.add(new Appointment(r.listing(),id,r.planned(),fact.version()));
         }
         if(out.stream().map(Appointment::id).distinct().count()!=out.size())throw missing();
+        formal.requirePriorCoverage(t,out.stream().map(Appointment::id).toList());
         return List.copyOf(out);
     }
     private record AppointmentCandidate(String id,long listing,long planned,Long store,String authority,Long owner){ }
@@ -235,7 +247,7 @@ final class ListingHrVacantDomain {
     String apply(HrHandoffListingVacantRpc.Order q){
         if(q==null)throw ListingHrScopeAdmission.denied();var t=q.target();outside(t);
         long broker=q.verify(marketing,auth,clock.instant());
-        try{return Objects.requireNonNull(write.execute(state->{
+        try{return Objects.requireNonNull(write.execute(state->ListingHrSuccessorHandler.withinCaseApply(jdbc,t,()->{
             scope.locks(t.source().outgoing());
             boolean prepare=q.effect()==Effect.PREPARED_NO_EFFECT;
             var rows=jdbc.query("""
@@ -269,17 +281,12 @@ final class ListingHrVacantDomain {
                     // 已提交恢复可跨预约的自然截止，但批准时必须有效；绝不续期。
                     long activationEnd=Math.multiplyExact(Math.addExact(q.activation().issued(),1),1000);
                     if(activationEnd>a.planned())throw ListingHrScopeAdmission.conflict();
-                    var p=jdbc.queryForList("""
-                        SELECT prepared_id FROM listing_hr_appointment_handler WHERE appointment_id=? AND listing_id=?
-                         AND case_ref=? AND version_no=? AND target_digest=? FOR UPDATE
-                        """,String.class,a.id().toString(),a.listing(),t.source().caseRef().toString(),t.version(),t.binding());
-                    if(p.size()!=1)throw ListingHrScopeAdmission.conflict();
-                    localPrepare=p.get(0);
+                    localPrepare=formal.prepareOf(t,a.listing(),a.id());
                     if(!stored.prepared().equals(members.requirePrepared(t.source().caseRef(),t.version(),t.binding(),
                         new ListingHrEffectMembership.Member(ListingHrEffectMembership.Kind.APPOINTMENT,a.listing(),a.id(),localPrepare))))
                         throw ListingHrScopeAdmission.conflict();
                 }
-                String applied=formal.persistFormalMember(q,a.listing(),a.id(),a.version(),localPrepare,observed);
+                String applied=formal.persistFormalMember(q,a.listing(),a.id(),a.version(),localPrepare,observed,prepare?null:stored.prepared());
                 local.add(new ListingHrEffectMembership.Member(ListingHrEffectMembership.Kind.APPOINTMENT,a.listing(),a.id(),applied));
             }
             for(var signed:cut.signings()){
@@ -290,7 +297,7 @@ final class ListingHrVacantDomain {
                     if(!stored.prepared().equals(members.requirePrepared(t.source().caseRef(),t.version(),t.binding(),
                             new ListingHrEffectMembership.Member(kind,o.listing(),o.signing(),predecessor))))throw missing();
                 }
-                String applied=pending.persistVerified(t,o,broker,predecessor,!prepare);
+                String applied=pending.persistVerified(t,o,broker,predecessor,!prepare,prepare?null:stored.prepared(),prepare?null:q.activation());
                 local.add(new ListingHrEffectMembership.Member(kind,o.listing(),o.signing(),applied));
             }
             for(var handed:cut.transfers()){
@@ -298,12 +305,11 @@ final class ListingHrVacantDomain {
                 var kind=ListingHrEffectMembership.Kind.RETURNED_TRANSFER;
                 String checked=null;
                 if(!prepare){
-                    var h=returned.lookup(item.listing(),item.signing(),true);if(h==null)throw missing();
-                    checked=h.preparedId();
+                    checked=returned.preparedId(t,item);
                     if(!stored.prepared().equals(members.requirePrepared(t.source().caseRef(),t.version(),t.binding(),
                             new ListingHrEffectMembership.Member(kind,item.listing(),id,checked))))throw missing();
                 }
-                String applied=returned.persistVerified(t,item,broker,checked,!prepare);
+                String applied=returned.persistVerified(t,item,broker,checked,!prepare,prepare?null:stored.prepared(),prepare?null:q.activation());
                 local.add(new ListingHrEffectMembership.Member(kind,item.listing(),id,applied));
             }
             if(prepare){
@@ -325,7 +331,7 @@ final class ListingHrVacantDomain {
                         AND binding_digest=? AND prepare_digest=? AND effect_digest IS NULL
                     """,effect,t.source().caseRef().toString(),t.version(),t.binding(),p)!=1)throw ListingHrScopeAdmission.conflict();
             q.verify(marketing,auth,clock.instant());return effect;
-        }));}
+        })));}
         catch(org.springframework.dao.DataAccessException|org.springframework.transaction.TransactionException failed){
             // 只保留底层错误类别，不写案件、操作数据、查询参数或签名。
             for(Throwable cause=failed;cause!=null;cause=cause.getCause())if(cause instanceof java.sql.SQLException sql){

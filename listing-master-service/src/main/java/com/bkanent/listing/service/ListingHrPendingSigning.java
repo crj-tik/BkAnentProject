@@ -19,6 +19,7 @@ final class ListingHrPendingSigning {
     private final String keyId;
     private final PrivateKey key;
     private final Clock clock;
+    private final ListingHrSuccessorHandler successors;
     ListingHrPendingSigning(JdbcTemplate j,HrHandoffEffectiveVisibilityRpc c,Pin m,String id,PrivateKey k,Clock t){
         this(j,c,m,id,k,t,false);
     }
@@ -27,6 +28,7 @@ final class ListingHrPendingSigning {
     }
     ListingHrPendingSigning(JdbcTemplate j,HrHandoffEffectiveVisibilityRpc c,Pin m,String id,PrivateKey k,Clock t,boolean nativeDay,boolean dualEnabled){
         jdbc=j;central=c;marketing=m;keyId=id;key=k;clock=t;this.nativeDay=nativeDay;
+        this.successors=new ListingHrSuccessorHandler(j,c,id,m,k,t);
         if(dualEnabled&&!nativeDay)throw conflict();
         this.dual=dualEnabled?new ListingHrRegisteredDualPending(j):null;
     }
@@ -36,6 +38,14 @@ final class ListingHrPendingSigning {
         }
     }
     Origin origin(Target t,long listing,UUID signing){
+        var chain=chain(listing,signing,false);
+        if(chain!=null){
+            var h=chain.head();
+            var raw=origin(t.source().company(),t.originalStore(),h.original(),listing,signing);
+            if(raw==null||raw.broker()!=h.originalBroker()||raw.dual()!=null&&raw.dual().buyer()==t.source().receiver())throw conflict();
+            return new Origin(listing,signing,raw.actor(),raw.broker(),raw.listingVersion(),
+                    digest(raw.version()+"\n"+successors.predecessor(t,chain)),raw.dual());
+        }
         var candidate=origin(t.source().company(),t.originalStore(),t.source().outgoing(),listing,signing);
         if(candidate!=null&&candidate.dual()!=null&&candidate.dual().buyer()==t.source().receiver())throw conflict();
         return candidate;
@@ -94,22 +104,42 @@ final class ListingHrPendingSigning {
         var rows=jdbc.query("""
             SELECT r.signing_id,COALESCE(d.listing_id,0) FROM listing_signing_registration r
                  LEFT JOIN listing_signing_draft d ON d.draft_id=r.draft_id
-               WHERE r.actor_user_id=? AND r.status='PENDING_REVIEW' ORDER BY r.signing_id LIMIT 65
-            """,(r,n)->new String[]{r.getString(1),r.getString(2)},t.source().outgoing());
-        if(rows.isEmpty())return List.of();
-        if(rows.size()>64||properties==null)throw conflict();
+               WHERE (r.actor_user_id=? OR EXISTS(SELECT 1 FROM listing_hr_signing_followup h
+                    WHERE h.signing_id=r.signing_id AND h.next_actor=?)
+                  OR EXISTS(SELECT 1 FROM listing_hr_successor_handler h WHERE h.member_kind='PENDING_SIGNING'
+                    AND h.stable_id=r.signing_id AND h.next_actor=?))
+                 AND r.status='PENDING_REVIEW' ORDER BY r.signing_id LIMIT 65
+            """,(r,n)->new String[]{r.getString(1),r.getString(2)},t.source().outgoing(),t.source().outgoing(),t.source().outgoing());
+        if(rows.size()>64||properties==null&&!rows.isEmpty())throw conflict();
         var exact=new ArrayList<Admitted>();
         for(var k:rows){
             long house=Long.parseLong(k[1]);
+            var chain=chain(house,UUID.fromString(k[0]),false);
+            if(chain!=null&&chain.head().current()!=t.source().outgoing()){
+                successors.requireComplete(chain.head());continue;
+            }
             var observed=origin(t,house,UUID.fromString(k[0]));
             if(observed==null)throw conflict();
             if(observed.dual()!=null){
-                exact.add(new Admitted(observed,observed.dual().draft(),properties.closedApplicationForReturned(t,house)));
+                exact.add(new Admitted(observed,observed.dual().draft(),properties.closedOriginalApplication(t,house,observed.actor())));
             }else{
-                var origin=forward(t.source().company(),t.originalStore(),t.source().outgoing(),observed);
+                var origin=forward(t.source().company(),t.originalStore(),observed.actor(),observed);
                 if(origin==null)throw conflict();
-                exact.add(new Admitted(observed,origin.get(0),properties.closedApplicationForReturned(t,house)));
+                exact.add(new Admitted(observed,origin.get(0),properties.closedOriginalApplication(t,house,observed.actor())));
             }
+        }
+        // 非当前实际待审的历史成员不得被静默假定为可交接。
+        var previous=jdbc.query("""
+            SELECT DISTINCT listing_id,signing_id FROM listing_hr_signing_followup WHERE next_actor=?
+            UNION SELECT DISTINCT listing_id,stable_id FROM listing_hr_successor_handler
+             WHERE member_kind='PENDING_SIGNING' AND next_actor=? LIMIT 65
+            """,(r,n)->new String[]{r.getString(1),r.getString(2)},t.source().outgoing(),t.source().outgoing());
+        if(previous.size()>64)throw conflict();
+        for(var h:previous){
+            var c=chain(Long.parseLong(h[0]),UUID.fromString(h[1]),false);
+            if(c==null)throw conflict();
+            if(c.head().current()==t.source().outgoing()&&exact.stream().noneMatch(x->x.origin().signing().toString().equals(h[1])))throw conflict();
+            successors.requireComplete(c.head());
         }
         return exact.stream().sorted(Comparator.comparingLong(x->x.origin().listing())).toList();
     }
@@ -137,6 +167,13 @@ final class ListingHrPendingSigning {
         return rows.size()==1?rows.get(0):null;
     }
     String preparedId(Target target,Origin o){
+        var chain=chain(o.listing(),o.signing(),true);
+        if(chain!=null){
+            successors.predecessor(target,chain);
+            var pending=chain.pending();
+            if(pending==null||!pending.member().source().equals(o.version()))throw conflict();
+            return pending.member().prepared();
+        }
         var p=find(o.listing(),o.signing(),true);
         if(p==null||!p.exact().equals(target.source().caseRef())||p.version()!=target.version()||!p.target().equals(target.binding())
              ||!p.source().equals(o.version()))throw conflict();
@@ -144,10 +181,19 @@ final class ListingHrPendingSigning {
     }
     // 上层同案活授权、真实整域准备及执行阶段均需先核；本方法不签票。
     String persistVerified(Target t,Origin old,long broker,String prepared,boolean applying){
+        return persistVerified(t,old,broker,prepared,applying,null,null);
+    }
+    String persistVerified(Target t,Origin old,long broker,String prepared,boolean applying,String aggregate,UserSeal activation){
         writable();
         if(t==null||old==null||broker<=0||broker==old.broker()
                 ||(old.dual()!=null&&(broker==old.dual().buyerBroker()||t.source().receiver()==old.dual().buyer()))||
                 !jdbc.queryForList("SELECT id FROM listing_info WHERE id=? AND deleted=0 FOR UPDATE",Long.class,old.listing()).equals(List.of(old.listing())))throw conflict();
+        var chain=chain(old.listing(),old.signing(),true);
+        if(chain!=null&&!chain.head().caseRef().equals(t.source().caseRef())){
+            if(!old.equals(origin(t,old.listing(),old.signing()))||applying!=(aggregate!=null))throw conflict();
+            if(applying&&(chain.pending()==null||!prepared.equals(chain.pending().member().prepared())))throw conflict();
+            return successors.persist(t,chain,old.signing(),old.version(),broker,aggregate,activation);
+        }
         var h=find(old.listing(),old.signing(),true);
         var p=digest("listing-hr-pending-prep:v1\n"+t.binding()+"\n"+old.version()+"\n"+broker);
         var e=digest("listing-hr-pending-effect:v1\n"+p);
@@ -169,6 +215,18 @@ final class ListingHrPendingSigning {
         return e;
     }
     private record Handler(UUID exact,long version,String target,String source,long company,long store,long outgoing,long receiver,long broker,String prepared,String effect){ }
+    private ListingHrSuccessorHandler.Chain chain(long listing,UUID signing,boolean lock){
+        if(!nativeDay)return null;
+        var base=find(listing,signing,lock);if(base==null||base.effect()==null)return null;
+        var broker=jdbc.queryForList("""
+            SELECT d.broker_id FROM listing_signing_registration r JOIN listing_signing_draft d ON d.draft_id=r.draft_id AND d.actor_user_id=r.actor_user_id
+             WHERE d.listing_id=? AND r.signing_id=? AND r.actor_user_id=? AND r.registered_company_id=?
+            """,Long.class,listing,signing.toString(),base.outgoing(),base.company());
+        if(broker.size()!=1||broker.get(0)<1)throw conflict();
+        var root=new ListingHrSuccessorHandler.Member(Kind.PENDING_SIGNING,signing.toString(),listing,base.exact(),base.version(),base.target(),
+            signing,base.outgoing(),broker.get(0),base.store(),base.receiver(),base.broker(),base.source(),base.prepared(),base.effect());
+        return successors.chain(root,lock);
+    }
     private Handler find(long listing,UUID signing,boolean lock){
         var rows=jdbc.query("""
             SELECT case_ref,version_no,target_digest,source_digest,company_id,original_store,original_actor,next_actor,next_broker,prepared_id,effect_id
@@ -180,6 +238,8 @@ final class ListingHrPendingSigning {
     void requireMutationOpen(long listing,UUID signing){
         if(!org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()
                 ||org.springframework.transaction.support.TransactionSynchronizationManager.isCurrentTransactionReadOnly())throw conflict();
+        var chain=chain(listing,signing,true);
+        if(chain!=null){successors.fence(chain,true);return;}
         var h=find(listing,signing,true);
         if(h==null)return;
         var membership=new ListingHrEffectMembership(jdbc);
@@ -197,7 +257,11 @@ final class ListingHrPendingSigning {
              """,signing.toString(),listing,h.exact().toString(),h.version(),h.target(),h.prepared())!=1)throw conflict();
         // 释放仅解绑失效准备行；历史成员、已发生的主位、原签约及审核动作不跟着改。
     }
-    boolean designated(long listing,UUID signing,long actor){var h=find(listing,signing,false);return h!=null&&h.receiver()==actor;}
+    boolean designated(long listing,UUID signing,long actor){
+        var c=chain(listing,signing,false);
+        if(c!=null){successors.requireComplete(c.head());return c.head().current()==actor;}
+        var h=find(listing,signing,false);return h!=null&&h.receiver()==actor;
+    }
     boolean handlesOriginalDual(){return dual!=null;}
     boolean requireOriginalDualReceipt(long listing,UUID signing,UUID collaboration,long actor,long broker,long company,String originalHash){
         if(dual==null)return false;
@@ -242,6 +306,31 @@ final class ListingHrPendingSigning {
                 """,Boolean.class,signing.toString(),listing));
     }
     ListingSigningCurrentVersionService.Projection current(long listing,UUID signing){
+        if(!nativeDay)return legacyCurrent(listing,signing);
+        var h=find(listing,signing,false);if(h==null||h.effect()==null)return null;
+        var chain=chain(listing,signing,false);if(chain==null)throw conflict();
+        var current=chain.head();
+        long actor=AuthzRequestScope.actorId();
+        if(h.outgoing()==actor){
+            // 已办终态的历史依原入口规则；退出的是待审办理，不能注销原登记回执。
+            if(hasDualRegister(listing,signing)&&!jdbc.queryForList("SELECT status FROM listing_signing_registration WHERE signing_id=?",
+                    String.class,signing.toString()).equals(List.of(ListingSigningRevisionJournal.PENDING)))return null;
+            throw denied();
+        }
+        if(current.current()!=actor)return null;
+        AuthzRequestScope.requireOperation(ListingSigningRegistrationService.WRITE);
+        if(!Objects.equals(h.company(),AuthzRequestScope.businessIdentity(AuthzContract.COMPANY_IDENTITY))
+                ||!Objects.equals(h.store(),AuthzRequestScope.businessIdentity(AuthzContract.ORG_STORE_IDENTITY))
+                ||current.broker()!=AuthzRequestScope.requireBrokerIdentity())throw denied();
+        successors.fence(chain,false);
+        var live=origin(h.company(),h.store(),h.outgoing(),listing,signing);
+        if(live==null||!h.source().equals(live.version()))throw conflict();
+        AuthzRequestScope.requireCurrent();
+        long v=live.listingVersion();
+        return new ListingSigningCurrentVersionService.Projection(listing,signing.toString(),null,true,ListingSigningRevisionJournal.PENDING,
+                1,1,v,v,"ON_SALE",true,null,null,null,null,null,null,null,false);
+    }
+    private ListingSigningCurrentVersionService.Projection legacyCurrent(long listing,UUID signing){
         var h=find(listing,signing,false);if(h==null||h.effect()==null)return null;
         long actor=AuthzRequestScope.actorId();
         if(h.outgoing()==actor){
