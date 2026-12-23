@@ -6,11 +6,15 @@ cd "$(dirname "$0")/../.."
 root=$PWD
 p="$root/scripts/verification"
 mode="${1:---both}"
-[[ $# -le 1 && ( "$mode" == --both || "$mode" == --simulated || "$mode" == --http-source-denied ) ]] || exit 64
+[[ $# -le 1 && ( "$mode" == --both || "$mode" == --simulated || "$mode" == --http-source-denied || "$mode" == --analytics-compat ) ]] || exit 64
 [[ "${BK_REVIEW73_ISOLATED_NATIVE:-0}" == 1 ]] || { echo '拒绝：仅限已获准隔离回环验收。' >&2; exit 64; }
 artifact_root="$(realpath "${BK_REVIEW73_ARTIFACT_ROOT:-$root}")"
 front=
-if [[ "$mode" != --http-source-denied ]]; then
+if [[ "$mode" == --analytics-compat ]]; then
+    analytics_callbacks="$(realpath "${BK_REVIEW72_CALLBACK_RESULT:?提供受控工具回调 JSON 结果}")"
+    [[ -s "$analytics_callbacks" && -f "$analytics_callbacks" ]]
+fi
+if [[ "$mode" != --http-source-denied && "$mode" != --analytics-compat ]]; then
     front="$(realpath "${BK_REVIEW73_FRONTEND_DIR:?提供已验复盘前端候选}")"
     [[ -s "$front/tests/store-review-73-signed-gateway.browser.mjs" && -f "$front/node_modules/vite/bin/vite.js" ]]
     : "${PLAYWRIGHT_MODULE:?需要本机 Playwright 入口}" "${CHROMIUM_BIN:?需要本机 Chromium}"
@@ -120,6 +124,18 @@ diff -u <(printf '87007301\t%s\n87007302\tbusiness.review.read.store\n87007303\t
  (SELECT COUNT(*) FROM auth_org_membership m JOIN auth_org_unit o ON o.id=m.org_id
   WHERE m.user_id=87007304 AND m.status='ACTIVE' AND o.org_type='STORE'))")" == '1:1:0:0' ]]
 echo 'UREVIEW73_PURE_ROLE_EXACT_REAL_ADMIN_FIXTURE_OK'
+if [[ "$mode" == --analytics-compat ]]; then
+    # 在本轮 fresh 库内追加合成分析账号；保留原来的纯角色验证及权限点。
+    test "$(
+      (
+        "${java_env[@]}" BK_REVIEW73_ISOLATED_NATIVE=1 "$java_bin" -cp "$w/auth-lib/BOOT-INF/lib/*" \
+          "$p/StoreReview73SeedPassword.java" "$w/review73-pass"
+        cat "$p/store-review72-analytics-auth.sql"
+      ) | sale_mysql_root bk_auth
+    )" = '8:7:6:2:0'
+    sale_mysql_root bk_platform_operations < "$p/store-review72-analytics-fixture.sql"
+    echo 'UREVIEW72_PURE_EXISTING_ANALYTICS_PERMISSION_FIXTURE_OK'
+fi
 [[ "$(sale_mysql_root bk_platform_operations -e 'SELECT COUNT(*) FROM store_review_matter')" == 0 ]]
 platform_pw="$(openssl rand -hex 32)"
 source_pw="$(openssl rand -hex 32)"
@@ -153,6 +169,13 @@ user authz-writer on >$redis_writer ~authz:*:head ~authz:*:snapshot:* ~authz:*:f
 user agent-authz-reader on >$redis_reader ~authz:*:head &authz:versions +get +mget +subscribe +unsubscribe +ping +hello +client|setname
 user review73-token on >$token_redis ~auth:token:revoked:* +exists +set +ping +hello +client|setname
 REDIS
+if [[ "$mode" == --analytics-compat ]]; then
+    ranking_secret="$(openssl rand -hex 32)"
+    printf '%s\n' "$ranking_secret" > "$w/review72-ranking-pass"
+    cat >> "$w/redis.conf" <<REDIS
+user review72-ranking on >$ranking_secret ~platform-operations:review72:* +exists +del +zadd +zcard +zrevrange +expire +pexpire +ttl +pttl +ping +hello +select +client|setname
+REDIS
+fi
 start_sale_redis warm
 
 cat > "$w/auth.yml" <<YML
@@ -295,6 +318,30 @@ a2a:
     key-id: platform-rehearsal
     private-key-file: $w/platform.pem
 YML
+if [[ "$mode" == --analytics-compat ]]; then
+    # 只开启本轮已存在的分析 REST 验签和回环排行 Redis，不配置 Supervisor/Memory 调用。
+    cat > "$w/analytics.yml" <<YML
+spring:
+  data:
+    redis:
+      host: 127.0.0.1
+      port: $redisport
+      username: review72-ranking
+      password: $ranking_secret
+platform-operations:
+  analytics:
+    authorization:
+      enabled: true
+      audience: platform-operations-service
+      authority-public-keys: {auth-rehearsal: $(cat "$w/auth.pub")}
+    ranking:
+      use-redis: true
+    redis:
+      enabled: true
+      ranking-key-prefix: "platform-operations:review72:"
+      ranking-ttl-hours: 24
+YML
+fi
 cat > "$w/listing.yml" <<YML
 listing:
   authorization:
@@ -438,9 +485,9 @@ stop_one() {
     unset 'children[$name]'
 }
 boot_platform() {
-    local source_mode="$1"
+    local source_mode="$1"; shift
     boot platform platform-operations-service "$platformport" "$platformrpc" "$source_mode" "${auth_rpc_args[@]}" \
-      "--spring.config.location=file:$w/platform.yml" "--platform-operations.review.sources.mode=$source_mode"
+      "--spring.config.location=file:$w/platform.yml" "--platform-operations.review.sources.mode=$source_mode" "$@"
     wait_http platform "$platformport" /actuator/health/liveness
 }
 # 本机 Auth 的签名与普通 principal RPC 使用同一受控构造器编解码；不改生产协议或任何验证规则。
@@ -463,6 +510,27 @@ done
 echo 'UREVIEW73_REAL_AUTH_PRINCIPAL_AND_AUTHORIZATION_CODEC_MATCH'
 boot gateway gateway "$gwport" "$gwrpc" main "${auth_rpc_args[@]}" "--spring.config.location=file:$w/gateway.yml"
 wait_http gateway "$gwport" /auth/health
+
+if [[ "$mode" == --analytics-compat ]]; then
+    record_analytics_facts() {
+        local table
+        for table in employee_kpi_stat employee_daily_workload listing_turnover_stat store_dashboard_snapshot; do
+            sale_mysql_root bk_platform_operations -e "SELECT * FROM $table ORDER BY id" || return
+        done
+    }
+    cold_facts="$(record_analytics_facts | sha256sum)"
+    boot_platform fixture "--spring.config.additional-location=file:$w/analytics.yml"
+    python3 "$p/store-review72-analytics-gateway.py" --gateway-port "$gwport" --redis-port "$redisport" \
+      --auth-secret-file "$w/review73-pass" --ranking-secret-file "$w/review72-ranking-pass" \
+      --callback-result "$analytics_callbacks" | tee "$logs/analytics-compat.log"
+    [[ "$(record_analytics_facts | sha256sum)" == "$cold_facts" ]]
+    [[ "$(sale_mysql_root bk_platform_operations -e 'SELECT COUNT(*) FROM store_review_matter WHERE data_mode="SIMULATED"')" == 1 ]]
+    [[ "$(sale_mysql_root bk_platform_operations -e 'SELECT COUNT(*) FROM store_review_action')" == 1 ]]
+    [[ "$(sale_mysql_root bk_platform_operations -e 'SELECT COUNT(*) FROM store_review_action_receipt')" == 1 ]]
+    echo 'UREVIEW72_REVIEW_AND_ANALYTICS_MYSQL_FACTS_UNCHANGED'
+    printf 'UREVIEW72_CAPTURED_EXACT_TEST_MODE %s\n' "$mode"
+    exit 0
+fi
 
 probe() {
     python3 "$p/store-review73-signed-gateway.py" "$w/review73-pass" --gateway-port "$gwport" --mode "$1"
