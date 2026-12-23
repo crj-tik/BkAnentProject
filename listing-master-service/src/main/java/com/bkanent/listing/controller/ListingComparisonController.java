@@ -8,6 +8,7 @@ import com.bkanent.listing.comparison.ListingComparisonService;
 import com.bkanent.listing.comparison.model.ListingComparisonReportResponse;
 import com.bkanent.listing.source.ListingBusinessApiException;
 import org.springframework.core.io.Resource;
+import org.springframework.http.CacheControl;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -34,13 +35,15 @@ public class ListingComparisonController {
     }
 
     @GetMapping("/{reportId}")
-    public ApiResponse<ListingComparisonReportResponse> get(@PathVariable(name = "reportId") String reportId) {
-        return ApiResponse.ok(service.getOwned(reportId));
+    public ResponseEntity<ApiResponse<ListingComparisonReportResponse>> get(
+            @PathVariable(name = "reportId") String reportId) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(service.getOwned(reportId)));
     }
 
     @GetMapping("/{reportId}/pdf")
     public ResponseEntity<Resource> pdf(@PathVariable(name = "reportId") String reportId) {
-        return ResponseEntity.ok().contentType(MediaType.APPLICATION_PDF)
+        // 私有报告每次读取都由服务复验当前本人、来源和版本，不能由客户端缓存替代。
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).contentType(MediaType.APPLICATION_PDF)
                 .header(HttpHeaders.CONTENT_DISPOSITION,
                         "inline; filename=\"listing-comparison-" + reportId + ".pdf\"")
                 .body(service.loadPdf(reportId));

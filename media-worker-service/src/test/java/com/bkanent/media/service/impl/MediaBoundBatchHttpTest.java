@@ -75,6 +75,7 @@ import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.request;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -155,7 +156,8 @@ class MediaBoundBatchHttpTest {
         signed(HttpMethod.GET, EVIDENCE, "", OWNER, List.of("media.task.read.all"))
                 .andExpect(status().isForbidden());
         var response = signed(HttpMethod.GET, EVIDENCE, "", OWNER, OWN_READ)
-                .andExpect(status().isOk()).andExpect(jsonPath("$.data.length()").value(1))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.data.length()").value(1))
                 .andReturn().getResponse().getContentAsString();
         assertThat(response).doesNotContain("fixture-store", "assetUrl", "coverImageUrl");
         var evidence = JSON.treeToValue(JSON.readTree(response).at("/data/0"), MediaImageEvidence.class);
@@ -266,6 +268,7 @@ class MediaBoundBatchHttpTest {
         signed(HttpMethod.GET, ITEMS, "", "74", List.of("media.task.read.own", "media.task.read.all"))
                 .andExpect(status().isForbidden());
         var itemResponse = signed(HttpMethod.GET, ITEMS, "", OWNER, OWN_READ).andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store"))
                 .andExpect(jsonPath("$.data.length()").value(2))
                 .andExpect(jsonPath("$.data[0].status").value("SUCCEEDED"))
                 .andReturn().getResponse().getContentAsString();

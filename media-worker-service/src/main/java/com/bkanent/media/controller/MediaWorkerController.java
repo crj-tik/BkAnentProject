@@ -12,7 +12,9 @@ import com.bkanent.media.service.MediaGenerationTaskService;
 import com.bkanent.media.service.MediaGenerationTaskService.BatchItem;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.http.CacheControl;
 import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -51,8 +53,10 @@ public class MediaWorkerController {
     }
 
     @GetMapping("/batches/{batchId}/items")
-    public ApiResponse<List<BatchItem>> items(@PathVariable(name = "batchId") String batchId) {
-        return ApiResponse.ok(mediaGenerationTaskService.getBatchItems(batchId));
+    public ResponseEntity<ApiResponse<List<BatchItem>>> items(@PathVariable(name = "batchId") String batchId) {
+        // 只有通过本次本人批次权限核验的进度才可显示，不复用旧缓存。
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .body(ApiResponse.ok(mediaGenerationTaskService.getBatchItems(batchId)));
     }
 
     @PostMapping(path = "/batches/{batchId}/items/{imageUuid}/regenerate", consumes = MediaType.APPLICATION_JSON_VALUE)
@@ -75,8 +79,10 @@ public class MediaWorkerController {
     }
 
     @GetMapping("/batches/{batchId}/evidence")
-    public ApiResponse<List<MediaImageEvidence>> evidence(@PathVariable(name = "batchId") String batchId) {
-        return ApiResponse.ok(mediaGenerationTaskService.getBatchEvidence(batchId));
+    public ResponseEntity<ApiResponse<List<MediaImageEvidence>>> evidence(
+            @PathVariable(name = "batchId") String batchId) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .body(ApiResponse.ok(mediaGenerationTaskService.getBatchEvidence(batchId)));
     }
 
     @GetMapping("/{taskId}")

@@ -6,9 +6,12 @@ cd "$(dirname "$0")/../.."
 root=$PWD
 p="$root/scripts/verification"
 mode="${1:---both}"
-[[ $# -le 1 && ( "$mode" == --both || "$mode" == --simulated || "$mode" == --http-source-denied || "$mode" == --analytics-compat || "$mode" == --studio-entry-identity || "$mode" == --studio-interview-turns ) ]] || exit 64
+[[ $# -le 1 && ( "$mode" == --both || "$mode" == --simulated || "$mode" == --http-source-denied || "$mode" == --analytics-compat || "$mode" == --studio-entry-identity || "$mode" == --studio-interview-turns || "$mode" == --studio-protected-assets ) ]] || exit 64
 [[ "${BK_REVIEW73_ISOLATED_NATIVE:-0}" == 1 ]] || { echo '拒绝：仅限已获准隔离回环验收。' >&2; exit 64; }
 artifact_root="$(realpath "${BK_REVIEW73_ARTIFACT_ROOT:-$root}")"
+if [[ "$mode" == --studio-protected-assets ]]; then
+    [[ "${BK_STUDIO53_PROTECTED_NATIVE:-0}" == 1 ]] || exit 64
+fi
 front=
 if [[ "$mode" == --studio-interview-turns ]]; then
     [[ "${BK_STUDIO52_INTERVIEW_NATIVE:-0}" == 1 ]] || exit 64
@@ -21,7 +24,7 @@ if [[ "$mode" == --analytics-compat ]]; then
     analytics_callbacks="$(realpath "${BK_REVIEW72_CALLBACK_RESULT:?提供受控工具回调 JSON 结果}")"
     [[ -s "$analytics_callbacks" && -f "$analytics_callbacks" ]]
 fi
-if [[ "$mode" != --http-source-denied && "$mode" != --analytics-compat && "$mode" != --studio-entry-identity && "$mode" != --studio-interview-turns ]]; then
+if [[ "$mode" != --http-source-denied && "$mode" != --analytics-compat && "$mode" != --studio-entry-identity && "$mode" != --studio-interview-turns && "$mode" != --studio-protected-assets ]]; then
     front="$(realpath "${BK_REVIEW73_FRONTEND_DIR:?提供已验复盘前端候选}")"
     [[ -s "$front/tests/store-review-73-signed-gateway.browser.mjs" && -f "$front/node_modules/vite/bin/vite.js" ]]
     : "${PLAYWRIGHT_MODULE:?需要本机 Playwright 入口}" "${CHROMIUM_BIN:?需要本机 Chromium}"
@@ -29,6 +32,7 @@ if [[ "$mode" != --http-source-denied && "$mode" != --analytics-compat && "$mode
 fi
 products=(auth-service agent-service platform-operations-service gateway listing-master-service)
 [[ "$mode" != --studio-interview-turns ]] || products=(auth-service gateway interview-service)
+[[ "$mode" != --studio-protected-assets ]] || products=(auth-service gateway agent-service listing-master-service marketing-content-service interview-service)
 for pkg in "${products[@]}"; do
     [[ -s "$artifact_root/$pkg/target/$pkg-1.0.0-SNAPSHOT.jar" ]] || { printf '缺少本地打包制品 %s\n' "$pkg" >&2; exit 66; }
 done
@@ -190,6 +194,10 @@ if [[ "$mode" == --studio-interview-turns ]]; then
     source "$p/packaged-studio52-native.sh"
     interview52_prepare
 fi
+if [[ "$mode" == --studio-protected-assets ]]; then
+    source "$p/packaged-studio53-native.sh"
+    studio53_prepare
+fi
 
 cat > "$w/auth.yml" <<YML
 spring:
@@ -227,7 +235,7 @@ auth:
         service: gateway
         public-key: $(cat "$w/gateway.pub")
         operations: [RESOLVE_REQUEST_AUTHORIZATION]
-        audiences: [auth-service, agent-service, platform-operations-service, listing-master-service${interview52_audience:-}]
+        audiences: [auth-service, agent-service, platform-operations-service, listing-master-service${interview52_audience:-}${studio53_audiences:-}]
       agent-rehearsal:
         service: agent-service
         public-key: $(cat "$w/agent.pub")
@@ -396,6 +404,7 @@ gateway:
       agent-service: agent-service
       platform-operations-service: platform-operations-service
 ${interview52_gateway_audience:-}
+${studio53_gateway_audiences:-}
   rate-limit:
     enabled: false
 spring:
@@ -414,6 +423,7 @@ spring:
               uri: http://127.0.0.1:$platformport
               predicates: [Path=/platform-operations/**]
 ${interview52_gateway_route:-}
+${studio53_gateway_routes:-}
 dubbo:
   reference:
     com.bkanent.common.rpc.AuthPermissionRpcService:
@@ -527,6 +537,10 @@ boot gateway gateway "$gwport" "$gwrpc" main "${auth_rpc_args[@]}" "--spring.con
 wait_http gateway "$gwport" /auth/health
 if [[ "$mode" == --studio-interview-turns ]]; then
     interview52_run
+    exit 0
+fi
+if [[ "$mode" == --studio-protected-assets ]]; then
+    studio53_run
     exit 0
 fi
 

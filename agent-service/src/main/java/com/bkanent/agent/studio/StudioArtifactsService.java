@@ -7,6 +7,12 @@ import java.util.*;
 
 @Service
 public class StudioArtifactsService {
+    private static final String MEDIA_HISTORY_TYPE = "media.task";
+    private static final String MEDIA_HISTORY_TITLE = "媒体任务历史";
+    private static final Set<String> MEDIA_HISTORY_STATUSES = Set.of(
+            "QUEUED", "RUNNING", "PROCESSING", "SUCCESS", "COMPLETED", "PARTIAL_SUCCESS", "FAILED");
+    private static final Set<String> LEGACY_MEDIA_DETAIL_KEYS = Set.of(
+            "mediaTaskId", "prompt", "status", "publishReady", "coverImageUrl", "videoUrl", "generatedAt");
     private final StudioRepository repository;
     private final StudioJson json;
     private final SupervisorWorkflowQueryService queries;
@@ -68,6 +74,9 @@ public class StudioArtifactsService {
         } else if (Set.of("contract_summary", "contract_review_detail").contains(oldType)) {
             type = "contract.status-check"; title = "合同办理检查"; content.put("summary", raw.getOrDefault("summary", "已保留合同相关结果；当前未提供可验证的条款定位。"));
             content.put("checks", List.of(Map.of("title", "办理状态", "status", json.text(raw.get("contractStatus")), "description", "该结果不等于完整条款审查，请核对合同资料。")));
+        } else if (knownMediaArtifact(oldType)) {
+            type = MEDIA_HISTORY_TYPE; title = MEDIA_HISTORY_TITLE;
+            content.putAll(mediaHistory(raw));
         } else {
             Object safe = sanitize(raw);
             content.put("body", raw.get("summary") instanceof String summary ? summary : "已保存一份工作结果，可以展开核对其内容。"); content.put("data", safe);
@@ -115,8 +124,12 @@ public class StudioArtifactsService {
             if (json.number(base.get("current_version")) != json.number(dependency.get("version"))) staleDependency = true;
         }
         boolean stale = staleSource || staleDependency || json.number(revision.get("context_revision")) != json.number(work.get("context_revision"));
-        Map<String, Object> result = new LinkedHashMap<>(); result.put("seriesId", seriesId); result.put("revisionId", revision.get("revision_id")); result.put("version", version); result.put("sourceArtifactId", series.get("source_artifact_id")); result.put("workId", series.get("work_id")); result.put("taskId", revision.get("task_id")); result.put("type", series.get("artifact_type")); result.put("schemaVersion", series.get("schema_version")); result.put("title", series.get("title")); result.put("content", json.read(json.text(revision.get("content_json")))); result.put("contextRevision", revision.get("context_revision")); result.put("origin", revision.get("origin")); result.put("sourceRefs", sources); result.put("createdAt", json.instant(json.number(revision.get("created_at_ms"))));
-        result.put("freshness", Map.of("status", stale ? "STALE" : sources.isEmpty() ? "UNKNOWN" : "CURRENT", "reasons", stale ? List.of(staleSource ? "引用房源已更新" : staleDependency ? "引用成果已有新版本" : "工作条件已有新版本") : List.of()));
+        String type = json.text(series.get("artifact_type"));
+        var legacyMedia = legacyMediaData(type, revision.get("origin"), content);
+        boolean media = MEDIA_HISTORY_TYPE.equals(type) || !legacyMedia.isEmpty();
+        Map<String, Object> result = new LinkedHashMap<>(); result.put("seriesId", seriesId); result.put("revisionId", revision.get("revision_id")); result.put("version", version); result.put("sourceArtifactId", series.get("source_artifact_id")); result.put("workId", series.get("work_id")); result.put("taskId", revision.get("task_id")); result.put("type", media ? MEDIA_HISTORY_TYPE : type); result.put("schemaVersion", series.get("schema_version")); result.put("title", media ? MEDIA_HISTORY_TITLE : series.get("title")); result.put("content", media ? mediaHistory(legacyMedia.isEmpty() ? content : legacyMedia) : content); result.put("contextRevision", revision.get("context_revision")); result.put("origin", revision.get("origin")); result.put("sourceRefs", sources); result.put("createdAt", json.instant(json.number(revision.get("created_at_ms"))));
+        result.put("freshness", media ? Map.of("status", "UNKNOWN", "reasons", List.of())
+                : Map.of("status", stale ? "STALE" : sources.isEmpty() ? "UNKNOWN" : "CURRENT", "reasons", stale ? List.of(staleSource ? "引用房源已更新" : staleDependency ? "引用成果已有新版本" : "工作条件已有新版本") : List.of()));
         List<Map<String, Object>> actions = new ArrayList<>();
         if ("listing.candidates".equals(series.get("artifact_type"))) actions.add(Map.of("actionId", "compare:" + seriesId, "kind", "COMPARE_LISTINGS", "label", "比较差异", "availability", "AVAILABLE"));
         result.put("actions", actions); return result;
@@ -173,6 +186,24 @@ public class StudioArtifactsService {
     Map<String, Object> series(String owner, String id, boolean lock) {
         var rows = repository.queryForList("SELECT * FROM studio_artifact_series WHERE series_id=? AND owner_id=?" + (lock ? " FOR UPDATE" : ""), id, owner);
         if (rows.isEmpty()) throw StudioException.missing(); return rows.get(0);
+    }
+    private static boolean knownMediaArtifact(Object value) {
+        return value instanceof String type
+                && ("video_task".equalsIgnoreCase(type) || "media_task_detail".equalsIgnoreCase(type));
+    }
+    private Map<String, Object> legacyMediaData(String type, Object origin, Map<String, Object> content) {
+        if (!"text.result".equals(type) || !"AGENT".equals(origin)) return Map.of();
+        var data = json.object(content.get("data"));
+        // 旧主成果保留 contentType；旧派生详情没有类型，但只存原制品的固定字段组合。
+        boolean exactDetail = LEGACY_MEDIA_DETAIL_KEYS.containsAll(data.keySet())
+                && (data.containsKey("mediaTaskId") || data.containsKey("coverImageUrl")
+                    || data.containsKey("videoUrl") || data.containsKey("publishReady"));
+        return knownMediaArtifact(data.get("contentType")) || exactDetail ? data : Map.of();
+    }
+    private static Map<String, Object> mediaHistory(Map<String, Object> data) {
+        Object status = data.get("status");
+        // Studio 原成果仅证明历史状态，不证明当前 Media 权限；不返回域编号、正文或文件地址。
+        return Map.of("status", status instanceof String s && MEDIA_HISTORY_STATUSES.contains(s) ? s : "UNKNOWN");
     }
     private Object sanitize(Object value) {
         if (value instanceof Map<?, ?> map) { Map<String, Object> safe = new LinkedHashMap<>(); map.forEach((key, item) -> { String name = String.valueOf(key); if (!name.toLowerCase(Locale.ROOT).matches(".*(ticket|token|secret|credential|password|authorization|endpoint|baseurl).*$")) safe.put(name, sanitize(item)); }); return safe; }

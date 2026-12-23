@@ -229,9 +229,11 @@ class ListingComparisonServiceTest {
         String reportPath = createPath + "/" + reportId;
         byte[] empty = new byte[0];
         mvc.perform(signed(get(reportPath), authority, "123", "GET", reportPath, empty, ALL_OPERATIONS))
-                .andExpect(status().isOk()).andExpect(jsonPath("$.data.reportId").value(reportId));
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.data.reportId").value(reportId));
         mvc.perform(signed(get(reportPath + "/pdf"), authority, "123", "GET", reportPath + "/pdf", empty, ALL_OPERATIONS))
-                .andExpect(status().isOk()).andExpect(content().contentType(MediaType.APPLICATION_PDF));
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(content().contentType(MediaType.APPLICATION_PDF));
         mvc.perform(signed(get(reportPath), authority, "124", "GET", reportPath, empty, ALL_OPERATIONS))
                 .andExpect(status().isForbidden());
         mvc.perform(signed(get(reportPath + "/pdf"), authority, "124", "GET", reportPath + "/pdf", empty, ALL_OPERATIONS))

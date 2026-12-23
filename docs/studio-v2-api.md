@@ -139,6 +139,10 @@ baseArtifactRefs 由服务端检查 owner/work/series/version/revisionId并装�
 
 访谈使用现行本人的授权场次列表、按用途领取内存凭据，并从 `GET /interviews/{sessionId}/replies/{reqId}` 读取原请求。新话轮优先读取持久回执；旧话轮只读现有原答复或原有会话缓存，未完成事实不补造。查询不会推进状态或调用模型；找不到或结果未明不能换新编号盲重发。见[客户端契约](interview-credential-client-contract.md)及[实际验收](../openspec/changes/implement-studio-v2/interview-receipt-acceptance.md)。本轮未建立 Work 与访谈场次绑定，5.2 尚未关闭。
 
+## 现行私有资料和媒体历史
+
+工作内 `media.task` 是本人旧媒体成果的只读状态视图，不提供文件、真实生成任务授权或可执行动作。不能用普通 Studio 工件号访问媒体对象库；当前真实媒体批次仍在营销素材流程按已绑定批次读取。本人 Listing 对比报告/PDF、营销确切私有 PNG 和访谈私有资料维持各自保护入口，见[5.3 隔离证据](../openspec/changes/implement-studio-v2/protected-assets-acceptance.md)。访谈资料 POST 是结构化 JSON，不提供原文下载；尚未提供通用工作附件。
+
 ## 发布、验证与回退
 
 新增 manifest 版本 `studio-workspace-20261015-v1`，采用原 `scripts/deploy/run-init-manifest.sh` 流程及规范 LF SHA-256/schema check。未修改任何已应用版本校验值，未应用运行数据库迁移。上线前先备份并检查目标库权限和历史版本，再执行新增版本。公用 RPC 声明 RagException 需消费者/提供者使用匹配 common 制品，保留 STRICT，不放宽包白名单。
