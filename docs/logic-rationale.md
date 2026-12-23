@@ -4873,3 +4873,11 @@
 **根因**　用较小配额原样重查可能只得到首轮前几条。补检期间，首轮候选可能撤回、删除或换版，新增结果为空也不能证明原许可仍成立。复用原结论会把失效正文交给重排。按文档及修订统计留存、剔除和新增，可以识别同一文档换版后数量不变的情况。
 
 **位置与关联**　`RagListingGap`、`RagListingBudget.reserveSupplement`、`RagListingRound`、`RagRetrievalService.recallListing`、`ElasticsearchProjectionStore.searchExcluding`、`SpringAiMilvusDocumentStore.searchExcluding`。参见[补检闭环](rag-listing-functional-flow.md#补检闭环)、LR-559、LR-560、LR-561。
+
+## LR-563 旧客户端联调须隔离两版公共契约，并验证反向许可回调
+
+**结论**　从冻结提交单独构建 Agent、Listing、Memory，加载其制品和原版 common。当前 RAG 只用自己的 common。正向调用与反向回调均核对方法签名，用两端各自的 `fastjson2ctor` 编解码。旧端独立登记评分版本。验证撤回时只改 Memory 真源，保持检索侧的已应用投影可召回。
+
+**根因**　共用当前 DTO 或从服务端复制评分版本会掩盖旧客户端解析、验签或版本拒绝的问题。私有检索中 RAG 同时是许可接口的调用方。若在撤回真源的同时删除搜索投影，空结果无法证明 Memory 的复核拦住了正文。须检查回调收到候选、拒绝许可和未再重排三个环节。
+
+**位置与关联**　`rag-service/src/test/resources/t19/` 下的 `run.py`、`LegacyConsumers`、`CurrentProvider`、`Wire`。见[旧客户端联调](rag-listing-functional-flow.md#t19-旧客户端联调)、LR-31、LR-38、LR-84、LR-144、KI-113。
