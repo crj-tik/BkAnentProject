@@ -2,6 +2,8 @@ package com.bkanent.listing.rpc;
 
 import com.bkanent.common.authz.AuthzRequestScope;
 import com.bkanent.common.authz.AuthzResponse;
+import com.bkanent.common.authz.RequestBinding;
+import com.bkanent.common.rag.ListingOwnerEntrustCheck;
 import com.bkanent.common.rag.ListingDirectInquiryVerifyRequest;
 import com.bkanent.common.rag.RagAuthEnvelope;
 import com.bkanent.common.rag.RagContextAuthorizedListingInquiryVerifyRequest;
@@ -73,6 +75,21 @@ public class ListingInquiryVerifyRpcServiceImpl implements ListingInquiryVerifyR
         return new ListingInquiryVerifyResponse(requestId, ListingInquiryVerifyResponse.ACCESSIBLE,
                 listing.getId(), listing.getStatus(), String.valueOf(version));
     }
+    @Override
+    public boolean checkOwnerEntrust(ListingOwnerEntrustCheck check, RagAuthEnvelope envelope,
+                                     AuthzResponse authorization, RequestBinding ingress) {
+        if (!authorizationProperties.isEnabled()) throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
+        try (var scope = identity.openOwnerEntrustScope(check, envelope, authorization, ingress,
+                authorizationProperties.decodedAuthorityPublicKeys())) {
+            var listing = domain.getById(check.listingId());
+            // 存量缺归属、错客户、错 UCID 及删除房源统一失败；挂牌不以委托为前置。
+            return listing != null && Long.valueOf(check.listingId()).equals(listing.getId())
+                    && Integer.valueOf(0).equals(listing.getDeleted())
+                    && Long.valueOf(check.customerId()).equals(listing.getOwnerCustomerId())
+                    && Long.valueOf(check.ownerUserId()).equals(listing.getOwnerUserId());
+        }
+    }
+
     @Override
     public ListingInquiryVerifyResponse verifyDirectInquiry(ListingDirectInquiryVerifyRequest request,
             RagAuthEnvelope envelope, AuthzResponse authorization) {

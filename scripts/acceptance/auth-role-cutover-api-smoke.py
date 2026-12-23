@@ -60,35 +60,13 @@ def move_member(base, token, org_id, user_id, target_id):
 
 
 def verify_admin_cutover(base, admin_token, actor_id, users, roles, catalog):
-    baseline_source = (ROOT / "common/src/main/java/com/bkanent/common/authz/AuthzOperationPolicy.java").read_text(
-        encoding="utf-8")
-    import re
-    match = re.search(r"BASELINE_OPERATIONS\s*=\s*Set\.of\((.*?)\);", baseline_source, re.S)
-    if not match:
-        raise RuntimeError("cannot read the explicit baseline operation set")
-    baseline = set(re.findall(r'"([a-z0-9._-]+)"', match.group(1)))
-    restricted = {item["code"] for item in catalog
-                  if item.get("active") and item["code"] not in baseline}
     role_map = {role["code"]: set(role.get("permissionCodes", [])) for role in roles}
-    if role_map.get("PLATFORM_ADMIN") != restricted:
-        raise RuntimeError("prepared administrator role differs from the active restricted catalog")
+    active = {item["code"] for item in catalog if item.get("active")}
+    if not ({"auth.users.manage","auth.roles.manage"} <= role_map.get("PLATFORM_ADMIN", set()) & active):
+        raise RuntimeError("administrator role lacks the two required registered management capabilities")
 
-    active_admins = [user for user in users if user.get("businessAdmin")
-                     and user.get("accountStatus") == "ACTIVE"]
-    for user in active_admins:
-        if "PLATFORM_ADMIN" in (user.get("roles") or []):
-            continue
-        status, body = call(base, f"/auth/authorization/users/{user['userId']}/platform-administrator",
-                            admin_token, {"enabled": True}, "PUT")
-        data(status, body, "administrator role migration")
-
-    # The API itself checks that no legacy administrator remains and that at least one
-    # role-based administrator has the exact active catalog before switching policy.
-    status, body = call(base, "/auth/authorization/policy/role-only", admin_token, method="PUT")
-    data(status, body, "role-only authorization cutover")
-
-    current = all_users(base, admin_token)
-    admins = [user for user in current if user.get("businessAdmin")
+    # 全部迁移动作由无监听的一次性维护程序完成；此 API 验收不得写策略或按目录扩权。
+    admins = [user for user in users if user.get("businessAdmin")
               and user.get("accountStatus") == "ACTIVE"]
     if not admins or any("PLATFORM_ADMIN" not in (user.get("roles") or []) for user in admins):
         raise RuntimeError("role-only cutover did not preserve all active administrators")
@@ -232,7 +210,7 @@ def main():
     admins = verify_admin_cutover(base, admin_token, actor_id, all_users(base, admin_token), roles, catalog)
     elapsed = verify_revocation_freshness(base, admin_token, config)
     moved, restored = verify_membership_versions(base, admin_token, config)
-    print(f"Auth API 验收通过：{admins} 名管理员切换到显式角色并启用 role-only；最后管理员保护拒绝生效；"
+    print(f"Auth API 验收通过：{admins} 名当前管理员均来自显式角色；最后管理员保护拒绝生效；"
           f"权限撤销在 {elapsed:.2f}s 内生效；成员移动与恢复均递增授权版本并写入 outbox。")
 
 

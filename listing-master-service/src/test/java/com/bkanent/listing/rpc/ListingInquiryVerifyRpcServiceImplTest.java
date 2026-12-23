@@ -10,6 +10,8 @@ import com.bkanent.common.authz.AuthorizationContext;
 import com.bkanent.common.authz.AuthorizationStatus;
 import com.bkanent.common.authz.AuthzSignature;
 import com.bkanent.common.rag.ListingDirectInquiryVerifyRequest;
+import com.bkanent.common.rag.ListingOwnerEntrustCheck;
+import com.bkanent.common.authz.RequestBinding;
 import com.bkanent.common.rag.RagActorMode;
 import com.bkanent.common.rag.RagAuthEnvelope;
 import com.bkanent.common.rag.RagCanonicalHash;
@@ -134,6 +136,84 @@ class ListingInquiryVerifyRpcServiceImplTest {
         assertNull(blocked.listingId());
         verify(domain, never()).getById(11L);
         assertFalse(AuthzRequestScope.present());
+    }
+
+    @Test
+    void entrustBindsOnlyTheLiveListingAndExactCustomerAndUcidUnderItsOwnSignedIngress() throws Exception {
+        var keys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var domain = mock(ListingDomainService.class);
+        var provider = rpc(keys, domain, true);
+        var valid = entrustProof(keys, List.of(ListingOwnerEntrustCheck.OWN), 15L, 42L);
+        var row = listing("DRAFT", 3L);
+        row.setOwnerCustomerId(15L);
+        row.setOwnerUserId(42L);
+        when(domain.getById(11L)).thenReturn(row);
+        assertTrue(provider.checkOwnerEntrust(valid.check(), valid.envelope(), valid.auth(), valid.ingress()));
+        row.setOwnerCustomerId(16L);
+        assertFalse(provider.checkOwnerEntrust(valid.check(), valid.envelope(), valid.auth(), valid.ingress()));
+        row.setOwnerCustomerId(15L);
+        row.setOwnerUserId(null);
+        assertFalse(provider.checkOwnerEntrust(valid.check(), valid.envelope(), valid.auth(), valid.ingress()));
+        row.setOwnerUserId(99L);
+        assertFalse(provider.checkOwnerEntrust(valid.check(), valid.envelope(), valid.auth(), valid.ingress()));
+        row.setOwnerUserId(42L);
+        row.setDeleted(1);
+        assertFalse(provider.checkOwnerEntrust(valid.check(), valid.envelope(), valid.auth(), valid.ingress()));
+        when(domain.getById(11L)).thenReturn(null);
+        assertFalse(provider.checkOwnerEntrust(valid.check(), valid.envelope(), valid.auth(), valid.ingress()));
+        assertFalse(AuthzRequestScope.present());
+        verify(domain, never()).findProspectListing(anyLong());
+    }
+
+    @Test
+    void wrongEntranceDifferentRequestAndInquiryPermissionCannotAuthorizeOwnerEntrust() throws Exception {
+        var keys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var domain = mock(ListingDomainService.class);
+        var provider = rpc(keys, domain, true);
+        var valid = entrustProof(keys, List.of(ListingOwnerEntrustCheck.OWN), 15L, 42L);
+        var other = entrustProof(keys, List.of(ListingOwnerEntrustCheck.OWN), 16L, 42L);
+        var inquiry = entrustProof(keys, List.of("customer.inquiry.write.own", "listing.read"), 15L, 42L);
+        var notOwner = entrustProof(keys, List.of(ListingOwnerEntrustCheck.OWN), 15L, 99L);
+        assertEquals(RagErrorCode.AUTHENTICATION_FAILED, assertThrows(RagException.class,
+                () -> provider.checkOwnerEntrust(valid.check(), valid.envelope(), valid.auth(), other.ingress())).code());
+        assertEquals(RagErrorCode.AUTHENTICATION_FAILED, assertThrows(RagException.class,
+                () -> provider.checkOwnerEntrust(other.check(), valid.envelope(), other.auth(), other.ingress())).code());
+        assertEquals(RagErrorCode.FORBIDDEN, assertThrows(RagException.class,
+                () -> provider.checkOwnerEntrust(inquiry.check(), inquiry.envelope(), inquiry.auth(), inquiry.ingress())).code());
+        assertEquals(RagErrorCode.FORBIDDEN, assertThrows(RagException.class,
+                () -> provider.checkOwnerEntrust(notOwner.check(), notOwner.envelope(), notOwner.auth(), notOwner.ingress())).code());
+        verifyNoInteractions(domain);
+        assertFalse(AuthzRequestScope.present());
+    }
+
+    private record EntrustProof(ListingOwnerEntrustCheck check, AuthzResponse auth, RequestBinding ingress,
+                                RagAuthEnvelope envelope) {}
+
+    private EntrustProof entrustProof(KeyPair keys, List<String> operations, long customer, long owner) {
+        var url = ListingOwnerEntrustCheck.path(customer);
+        long now = Instant.now().getEpochSecond();
+        String nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
+        String id = java.util.UUID.randomUUID().toString();
+        String body = "a".repeat(64);
+        var ingress = new RequestBinding("gateway", "customer-service", "POST", url, url, List.of(),
+                id, null, null, body, body, nonce, now, now + 30);
+        var identities = Map.of("BROKER", 84L);
+        var snapshot = AuthzSignature.sign(new AuthorizationSnapshot("42", 10, 1, false,
+                operations, null, identities, AuthzContract.ALGORITHM, AUTH_KEY_ID, null), keys.getPrivate());
+        String hash = AuthzCanonicalHash.snapshotHash(snapshot);
+        String credentialDigest = AuthzCanonicalHash.credentialDigest("synthetic-entrust-signed");
+        var context = AuthzSignature.sign(new AuthorizationContext("42", 10, 1, hash, operations,
+                "customer-service", id, null, null, body, AuthzCanonicalHash.resolveRequestHashFromDigest(credentialDigest, ingress),
+                nonce, now, now + 30, now + 300, identities, AuthzContract.ALGORITHM, AUTH_KEY_ID, null), keys.getPrivate());
+        var freshness = AuthzSignature.sign(new AuthzFreshness("42", 10, 1, AuthorizationStatus.ACTIVE,
+                hash, now, now + 25, nonce, AuthzContract.ALGORITHM, AUTH_KEY_ID, null), keys.getPrivate());
+        var auth = new AuthzResponse(snapshot, context, freshness);
+        var check = new ListingOwnerEntrustCheck(1, java.util.UUID.randomUUID().toString(), customer, owner, 80L,
+                11L, AuthzCanonicalHash.signedResponseHash(auth), AuthzCanonicalHash.requestBindingHash(ingress), credentialDigest);
+        var envelope = RagRequestSigner.sign(new RagAuthEnvelope(1, KEY_ID, ListingRagIdentity.SERVICE,
+                "customer-service", RagOperation.READ, check.requestId(), RagCanonicalHash.requestHash(check),
+                RagActorMode.USER, "42", now, now + 10, null, null), SECRET.getBytes(StandardCharsets.UTF_8));
+        return new EntrustProof(check, auth, ingress, envelope);
     }
 
     private AuthzResponse directAuthorization(KeyPair authority, List<String> operations) {

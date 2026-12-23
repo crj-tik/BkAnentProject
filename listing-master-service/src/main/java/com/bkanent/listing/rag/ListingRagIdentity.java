@@ -423,6 +423,42 @@ public class ListingRagIdentity {
                 "listing.read", "listing.read.all");
     }
 
+    public com.bkanent.common.authz.AuthzRequestScope.Scope openOwnerEntrustScope(
+            com.bkanent.common.rag.ListingOwnerEntrustCheck check, RagAuthEnvelope envelope,
+            com.bkanent.common.authz.AuthzResponse authorization, com.bkanent.common.authz.RequestBinding ingress,
+            java.util.Map<String, java.security.PublicKey> authorityKeys) {
+        var caller = com.bkanent.common.rag.ListingOwnerEntrustCheck.CUSTOMER;
+        if (check == null || envelope == null || authorization == null || ingress == null
+                || !caller.equals(envelope.callerService()) || !caller.equals(ingress.audience())
+                || !"gateway".equals(ingress.callerService()) || !"POST".equals(ingress.method()) || !ingress.query().isEmpty())
+            throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
+        var path = com.bkanent.common.rag.ListingOwnerEntrustCheck.path(check.customerId());
+        var context = authorization.context();
+        // 双向绑定实际网关入口及转发的四个确切业务编号，不把咨询权限或历史会话当委托权限。
+        if (!path.equals(ingress.originalPath()) || !path.equals(ingress.targetPath())
+                || ingress.runId() != null || ingress.sessionId() != null || context.runId() != null || context.sessionId() != null
+                || !context.requestId().equals(ingress.requestId()) || !context.nonce().equals(ingress.nonce())
+                || !check.ingressHash().equals(com.bkanent.common.authz.AuthzCanonicalHash.requestBindingHash(ingress))
+                || !context.requestHash().equals(com.bkanent.common.authz.AuthzCanonicalHash.resolveRequestHashFromDigest(check.credentialDigest(), ingress))
+                || envelope.expiresAtEpochSecond() > com.bkanent.common.authz.AuthzDeadlines.effectiveDeadline(
+                    context, authorization.snapshot(), authorization.freshness()))
+            throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
+        var scope = openAuthorizedOperationScope(check, check.requestId(), check.authorizationEvidenceHash(),
+                envelope, authorization, authorityKeys, com.bkanent.common.rag.ListingOwnerEntrustCheck.OWN,
+                com.bkanent.common.rag.ListingOwnerEntrustCheck.ALL);
+        try {
+            com.bkanent.common.authz.AuthzRequestScope.requireUserOrLegacyBrokerOwnership(check.ownerUserId(), null,
+                    com.bkanent.common.rag.ListingOwnerEntrustCheck.OWN, com.bkanent.common.rag.ListingOwnerEntrustCheck.ALL);
+            return scope;
+        } catch (com.bkanent.common.authz.AuthzException failure) {
+            scope.close();
+            throw toRagException(failure);
+        } catch (RuntimeException failure) {
+            scope.close();
+            throw failure;
+        }
+    }
+
     /** 校验普通咨询的原入口签名及两种用途权限，不把它降级为 Agent 或通用房源读取。 */
     public com.bkanent.common.authz.AuthzRequestScope.Scope openDirectInquiryScope(
             com.bkanent.common.rag.ListingDirectInquiryVerifyRequest request, RagAuthEnvelope envelope,

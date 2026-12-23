@@ -565,6 +565,48 @@ class CampaignLifecycleIntegrationTest {
     }
 
     @Test
+    void existingSimulatedPendingPlanSurvivesObjectOrderOnlyWithoutRewritingItsDigest() throws Exception {
+        var prepared = campaigns.prepare(new CampaignPlanPrepareRequest(5L, List.of(),
+                List.of(new CampaignTargetRequest("douyin", 1L, Map.of())), null));
+        var original = repository.findPlan(prepared.planId());
+        var json = new ObjectMapper();
+        var snapshot = json.readTree(original.contentSnapshotJson()).path("listingSnapshot");
+        var facts = snapshot.path("facts");
+        var keys = new java.util.ArrayList<String>();
+        facts.fieldNames().forEachRemaining(keys::add);
+        java.util.Collections.reverse(keys);
+        var reorderedFacts = json.createObjectNode();
+        keys.forEach(name -> reorderedFacts.set(name, facts.get(name)));
+        assertNotEquals(facts.toString(), reorderedFacts.toString());
+        var reordered = (com.fasterxml.jackson.databind.node.ObjectNode) snapshot.deepCopy();
+        reordered.set("facts", reorderedFacts);
+        var nextProcess = mock(CampaignListingSnapshotClient.class);
+        when(nextProcess.read(50L, CampaignDataMode.SIMULATED)).thenReturn(reordered);
+        ReflectionTestUtils.setField(campaigns, "listingSnapshots", nextProcess);
+        var command = new CampaignConfirmRequest("cross-jvm-original-snapshot", 1, prepared.snapshotHash());
+        var accepted = campaigns.confirm(prepared.planId(), command);
+        assertEquals(accepted, campaigns.confirm(prepared.planId(), command));
+        var after = repository.findPlan(prepared.planId());
+        assertEquals(original.contentHash(), after.contentHash());
+        assertEquals(original.snapshotHash(), after.snapshotHash());
+        assertEquals(original.contentSnapshotJson(), after.contentSnapshotJson());
+
+        var pending = campaigns.prepare(new CampaignPlanPrepareRequest(5L, List.of(),
+                List.of(new CampaignTargetRequest("douyin", 1L, Map.of())), null));
+        reordered.put("revision", "different-source-version");
+        assertEquals(com.bkanent.common.marketing.campaign.CampaignErrorCode.PLAN_VERSION_CONFLICT,
+                assertThrows(CampaignDomainException.class, () -> campaigns.confirm(pending.planId(),
+                        new CampaignConfirmRequest("changed-snapshot-version", 1, pending.snapshotHash()))).code());
+        reordered.put("revision", snapshot.path("revision").asText());
+        jdbc.update("UPDATE marketing_campaign_plan SET content_hash=? WHERE plan_id=?",
+                "f".repeat(64), pending.planId());
+        assertEquals(com.bkanent.common.marketing.campaign.CampaignErrorCode.PLAN_VERSION_CONFLICT,
+                assertThrows(CampaignDomainException.class, () -> campaigns.confirm(pending.planId(),
+                        new CampaignConfirmRequest("mismatched-frozen-bytes", 1, pending.snapshotHash()))).code());
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM marketing_campaign_publish_attempt", Integer.class));
+    }
+
+    @Test
     void contentChangeAndExpiredPlanRequireFreshPreparation() {
         var prepared = campaigns.prepare(new CampaignPlanPrepareRequest(5L, List.of(),
                 List.of(new CampaignTargetRequest("douyin", 1L, Map.of())), null));

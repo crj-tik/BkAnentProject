@@ -26,6 +26,7 @@ import java.util.Arrays;
 
 /** Dedicated opt-in connection: non-default candidates leave token-revocation auto-configuration intact. */
 @Configuration(proxyBeanMethods = false)
+@org.springframework.context.annotation.Profile("!" + AuthRoleCutoverProcess.PROFILE)
 @EnableScheduling
 @EnableConfigurationProperties(AuthAuthorizationRedisProperties.class)
 @ConditionalOnProperty(prefix = "auth.authorization.redis", name = "enabled", havingValue = "true")

@@ -140,13 +140,11 @@ public class RoleAuthorizationManagementService {
         });
     }
 
-    /** One-way global cutover after legacy users are migrated and the reserved role matches the active catalog. */
+    /** 只有旧管理员逐人对账后才能单向切换；目录与角色从不要求全量相等。 */
     public ManagementResult enableRoleOnlyMode(String accessToken) {
         return authenticated(accessToken, "auth.users.manage", actor -> {
             if (!actor.businessAdmin()) throw error(HttpStatus.FORBIDDEN, "Platform administrator required");
-            int roleOnly = repository.jdbc().queryForObject(
-                    "SELECT role_only_mode FROM auth_authorization_policy WHERE policy_id=1", Integer.class);
-            if (roleOnly == 1) return new ManagementResult(1, null, List.of(), false);
+            if (repository.roleOnlyMode()) return new ManagementResult(1, null, List.of(), false);
             int legacyAdmins = repository.jdbc().queryForObject("""
                     SELECT COUNT(*) FROM user_account
                     WHERE business_admin=1 AND deleted=0 AND account_status='ACTIVE'
@@ -154,11 +152,10 @@ public class RoleAuthorizationManagementService {
             if (legacyAdmins != 0) {
                 throw error(HttpStatus.CONFLICT, "Migrate or revoke every active legacy administrator first");
             }
-            long adminRoleId = requirePreparedAdministratorRole();
+            requireConfiguredAdministratorPermissions(requirePreparedAdministratorRole());
             if (repository.countActiveAdministratorsExcept(0, clock.instant()) == 0) {
                 throw error(HttpStatus.CONFLICT, "At least one active role-based administrator must remain");
             }
-            requireEquivalentAdministratorPermissions(adminRoleId, actor.userId());
             var result = repository.mutateCatalog("AUTHZ_ROLE_ONLY_MODE_ENABLED", jdbc -> {
                 if (jdbc.update("UPDATE auth_authorization_policy SET role_only_mode=1,updated_at=CURRENT_TIMESTAMP "
                                 + "WHERE policy_id=1 AND role_only_mode=0") != 1) {
@@ -207,7 +204,9 @@ public class RoleAuthorizationManagementService {
 
     public ManagementResult setBusinessAdmin(String accessToken, long userId, boolean enabled) {
         return authenticated(accessToken, "auth.users.manage", actor -> {
-            // Delegated user management does not include granting the independent global-admin flag.
+            if (repository.roleOnlyMode())
+                throw error(HttpStatus.CONFLICT, "Legacy administrator flag is retired; use the administrator role");
+            // 兼容维护只允许撤旧标记，不能新增独立账号权限。
             if (!actor.businessAdmin() || !legacyAdministrator(actor.userId()))
                 throw error(HttpStatus.FORBIDDEN, "Legacy business administrator required during migration");
             requireExistingUser(userId);
@@ -241,19 +240,25 @@ public class RoleAuthorizationManagementService {
             if (enabled) requireActiveUser(userId); else requireExistingUser(userId);
             long roleId = requirePreparedAdministratorRole();
             boolean roleGrant = hasActivePlatformAdminGrant(userId, clock.instant());
-            boolean legacy = legacyAdministrator(userId);
+            boolean legacy = !repository.roleOnlyMode() && legacyAdministrator(userId);
             if (enabled && roleGrant && !legacy || !enabled && !roleGrant && !legacy) {
                 return new ManagementResult(userId, null, List.of(), false);
             }
-            if (enabled) requireEquivalentAdministratorPermissions(roleId, userId);
-            else if (repository.countActiveAdministratorsExcept(userId, clock.instant()) == 0) {
+            if (enabled) {
+                var rolePermissions = requireConfiguredAdministratorPermissions(roleId);
+                if (legacy) requireLegacyAdministratorParity(roleId, userId, roleGrant, rolePermissions);
+            } else if (repository.countActiveAdministratorsExcept(userId, clock.instant()) == 0) {
                 throw error(HttpStatus.CONFLICT, "At least one active administrator must remain");
             }
             var result = repository.mutateUsers(List.of(userId), enabled
                     ? "PLATFORM_ADMIN_MIGRATED" : "PLATFORM_ADMIN_REVOKED", false, jdbc -> {
                 if (enabled) {
-                    if (!roleGrant) jdbc.update("INSERT INTO auth_user_role(user_id,role_id,valid_from,valid_until,active) "
-                            + "VALUES (?,?,NULL,NULL,1)", userId, roleId);
+                    if (!roleGrant) {
+                        // 只有原专用角色授予入口可显式替换未生效的同一条授予；不延长在效授予。
+                        jdbc.update("DELETE FROM auth_user_role WHERE user_id=? AND role_id=?", userId, roleId);
+                        jdbc.update("INSERT INTO auth_user_role(user_id,role_id,valid_from,valid_until,active) "
+                                + "VALUES (?,?,NULL,NULL,1)", userId, roleId);
+                    }
                     jdbc.update("UPDATE user_account SET business_admin=0,updated_at=CURRENT_TIMESTAMP WHERE id=?", userId);
                 } else {
                     jdbc.update("DELETE FROM auth_user_role WHERE user_id=? AND role_id=?", userId, roleId);
@@ -426,23 +431,36 @@ public class RoleAuthorizationManagementService {
         return ids.get(0);
     }
 
-    private void requireEquivalentAdministratorPermissions(long roleId, long userId) {
-        Instant now = clock.instant();
-        var facts = repository.loadFacts(userId, now)
-                .orElseThrow(() -> error(HttpStatus.NOT_FOUND, "Active user not found"));
-        var expected = facts.catalog().stream().filter(AuthorizationFacts.Permission::active)
-                .filter(permission -> !com.bkanent.common.authz.AuthzOperationPolicy.isBaseline(permission.code()))
-                .map(AuthorizationFacts.Permission::code).collect(java.util.stream.Collectors.toCollection(TreeSet::new));
-        var actual = repository.jdbc().queryForList("""
+    private java.util.Set<String> requireConfiguredAdministratorPermissions(long roleId) {
+        var configured = new TreeSet<>(repository.jdbc().queryForList("""
                 SELECT rp.permission_code FROM auth_role_permission rp
                 JOIN auth_permission p ON p.permission_code=rp.permission_code
                 WHERE rp.role_id=? AND p.active=1 ORDER BY rp.permission_code
-                """, String.class, roleId).stream()
-                .filter(code -> !com.bkanent.common.authz.AuthzOperationPolicy.isBaseline(code))
-                .collect(java.util.stream.Collectors.toCollection(TreeSet::new));
-        if (!expected.equals(actual)) {
-            throw error(HttpStatus.CONFLICT, "Prepared administrator role does not match the current permission catalog");
+                """, String.class, roleId));
+        if (!configured.contains("auth.users.manage"))
+            throw error(HttpStatus.CONFLICT, "Administrator role is missing its registered management capability");
+        return java.util.Set.copyOf(configured);
+    }
+
+    private void requireLegacyAdministratorParity(long roleId, long userId, boolean roleGrant,
+                                                  java.util.Set<String> rolePermissions) {
+        Instant now = clock.instant();
+        var facts = repository.loadFacts(userId, now)
+                .orElseThrow(() -> error(HttpStatus.NOT_FOUND, "Active user not found"));
+        var calculator = new EffectivePermissionService();
+        var before = calculator.calculate(facts, now);
+        var grants = new java.util.ArrayList<>(facts.grants());
+        if (!roleGrant) {
+            // 不把其他具名角色有时限的专项转成共享管理员的永久授权。
+            if (rolePermissions.stream().anyMatch(EffectivePermissionService::requiresExplicitGrant))
+                throw error(HttpStatus.CONFLICT, "Do not migrate an explicit specialty into the shared administrator role");
+            grants.add(new AuthorizationFacts.RoleGrant(roleId, "PLATFORM_ADMIN", true, false,
+                    true, null, null, rolePermissions));
         }
+        var shadow = calculator.roleProjection(new AuthorizationFacts(facts.user(), facts.catalog(), grants,
+                facts.businessIdentities(), true, facts.organizationIdentityDeadline()), now);
+        if (!shadow.platformAdministrator() || !before.permissions().equals(shadow.permissions()))
+            throw error(HttpStatus.CONFLICT, "Explicit administrator role changes the legacy effective permission set");
     }
 
     private Role requireRole(long roleId, boolean assignable) {

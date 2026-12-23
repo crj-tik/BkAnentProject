@@ -33,7 +33,7 @@ management:
 # Additional trusted-keys entries can be supplied by secret-managed config for rotation.
 auth:
   authorization:
-    enabled: ${AUTH_AUTHORIZATION_ENABLED:false}
+    enabled: ${AUTH_AUTHORIZATION_ENABLED:true}
     # Roll out compatible verifiers and coordinate a snapshot revision cutover before enabling.
     library-org-identities-enabled: ${AUTH_AUTHORIZATION_LIBRARY_ORG_IDENTITIES_ENABLED:false}
     response-key-id: ${AUTH_SERVICE_IDENTITY_KEY_ID:auth-service-current}

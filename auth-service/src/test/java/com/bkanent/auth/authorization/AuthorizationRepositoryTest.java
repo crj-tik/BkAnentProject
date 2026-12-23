@@ -113,6 +113,28 @@ class AuthorizationRepositoryTest {
     }
 
     @Test
+    void runtimeRepositoryFailsClosedBeforeCutoverAndIfOldDatabaseModeIsRestored() {
+        var runtime = new AuthorizationRepository(jdbc,new DataSourceTransactionManager(jdbc.getDataSource()),false,true);
+        assertEquals("AUTH_ROLE_CUTOVER_REQUIRED",assertThrows(IllegalStateException.class,runtime::verifyStartupRolePolicy).getMessage());
+        assertEquals(com.bkanent.common.authz.AuthzErrorCode.AUTHORIZATION_UNAVAILABLE,assertThrows(
+                com.bkanent.common.authz.AuthzException.class,()->runtime.snapshot(3,now)).code());
+        jdbc.update("UPDATE auth_authorization_policy SET role_only_mode=1 WHERE policy_id=1");
+        assertThrows(IllegalStateException.class,runtime::verifyStartupRolePolicy);
+        jdbc.update("INSERT INTO auth_role(id,role_code,role_name,role_type,active,assignable,deleted) "
+                + "VALUES(50,'PLATFORM_ADMIN','Administrator','MANAGEMENT',1,0,0)");
+        jdbc.update("INSERT INTO auth_role_permission(role_id,permission_code) VALUES(50,'auth.users.manage')");
+        grant(1,50,1,null,null);
+        runtime.verifyStartupRolePolicy();
+        assertFalse(runtime.snapshot(3,now).orElseThrow().businessAdmin());
+        assertTrue(runtime.snapshot(3,now).orElseThrow().permissions().isEmpty());
+        assertEquals(1,runtime.countActiveAdministratorsExcept(0,now));
+        jdbc.update("UPDATE auth_authorization_policy SET role_only_mode=0 WHERE policy_id=1");
+        assertEquals(com.bkanent.common.authz.AuthzErrorCode.AUTHORIZATION_UNAVAILABLE,assertThrows(
+                com.bkanent.common.authz.AuthzException.class,()->runtime.snapshot(3,now)).code());
+        assertEquals(1,runtime.countActiveAdministratorsExcept(0,now));
+    }
+
+    @Test
     void roleOnlyModeRemovesLegacyExpansionAndPreservesExplicitPlatformAdministratorPermissions() {
         jdbc.update("INSERT INTO auth_role(id,role_code,role_name,role_type,active,assignable,deleted) "
                 + "VALUES (50,'PLATFORM_ADMIN','Platform administrator','MANAGEMENT',1,0,0)");
@@ -200,6 +222,13 @@ class AuthorizationRepositoryTest {
     @Test
     void libraryOrgClaimsAreDefaultOffAndUseOrganizationIdsWithoutChangingOperations() {
         organizationFixture();
+        // 装配正式授权 Bean 的夹具先具备同一真实启动前置；普通门店人员不取得该角色。
+        jdbc.update("INSERT INTO auth_role(id,role_code,role_name,role_type,active,assignable,deleted) "
+                + "VALUES(50,'PLATFORM_ADMIN','Administrator','MANAGEMENT',1,0,0)");
+        jdbc.update("INSERT INTO auth_role_permission(role_id,permission_code) VALUES(50,'auth.users.manage')");
+        grant(3,50,1,null,null);
+        jdbc.update("UPDATE user_account SET business_admin=0 WHERE id=3");
+        jdbc.update("UPDATE auth_authorization_policy SET role_only_mode=1 WHERE policy_id=1");
         jdbc.update("UPDATE auth_org_unit SET store_business_id=901 WHERE id=101");
         jdbc.update("INSERT INTO auth_org_membership(user_id,org_id,is_primary) VALUES (1,101,1),(2,201,1)");
         var runner = new ApplicationContextRunner().withUserConfiguration(AuthAuthorizationConfiguration.class)

@@ -470,7 +470,8 @@ services:
     environment:
       <<: *app-environment
       SERVICE_ARTIFACT: auth-service-1.0.0-SNAPSHOT.jar
-      AUTH_AUTHORIZATION_ENABLED: ${AUTH_AUTHORIZATION_ENABLED:-false}
+      # 新版 Auth 只运行纯角色。目标库未完成对账切换时服务会拒启，不回退旧标记。
+      AUTH_AUTHORIZATION_ENABLED: ${AUTH_AUTHORIZATION_ENABLED:-true}
       AUTH_AUTHORIZATION_REDIS_ENABLED: ${AUTH_AUTHORIZATION_REDIS_ENABLED:-false}
       AUTHZ_REDIS_WRITER_CONFIGURED: ${AUTHZ_REDIS_WRITER_CONFIGURED:-false}
       AUTHZ_REDIS_HOST: ${AUTHZ_REDIS_HOST:-redis}

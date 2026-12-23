@@ -7,6 +7,7 @@ import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzRequestScope;
 import com.bkanent.common.rag.ListingDirectInquiryVerifyRequest;
+import com.bkanent.common.rag.ListingOwnerEntrustCheck;
 import com.bkanent.common.rag.RagCanonicalHash;
 import com.bkanent.common.rag.RagActorMode;
 import com.bkanent.common.rag.RagAuthEnvelope;
@@ -108,6 +109,39 @@ public class ListingInquiryVerifyClient {
         }
         return response;
     }
+    public void requireOwnerEntrust(long customerId, long ownerUserId, long entrustId, long listingId) {
+        var auth = AuthzRequestScope.requireCurrent();
+        var origin = AuthzRequestScope.requireOriginalIngress();
+        AuthzRequestScope.requireOperation(AuthzRequestScope.hasOperation(ListingOwnerEntrustCheck.ALL)
+                ? ListingOwnerEntrustCheck.ALL : ListingOwnerEntrustCheck.OWN);
+        if (listings == null || secret == null || secret.getBytes(StandardCharsets.UTF_8).length < 32 || secret.isBlank())
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        long now = Instant.now().getEpochSecond();
+        long expires = Math.min(now + 15,
+                AuthzDeadlines.effectiveDeadline(auth.context(), auth.snapshot(), auth.freshness()) - 1);
+        if (expires <= now) throw new AuthzException(AuthzErrorCode.EXPIRED);
+        var check = new ListingOwnerEntrustCheck(ListingOwnerEntrustCheck.VERSION, UUID.randomUUID().toString(),
+                customerId, ownerUserId, entrustId, listingId, AuthzCanonicalHash.signedResponseHash(auth),
+                AuthzCanonicalHash.requestBindingHash(origin.binding()), origin.credentialDigest());
+        var envelope = RagRequestSigner.sign(new RagAuthEnvelope(1, keyId, LISTING_SERVICE, CALLER_SERVICE,
+                RagOperation.READ, check.requestId(), RagCanonicalHash.requestHash(check), RagActorMode.USER,
+                auth.context().actorId(), now, expires, null, null), secret.getBytes(StandardCharsets.UTF_8));
+        try {
+            if (!listings.checkOwnerEntrust(check, envelope, auth, origin.binding()))
+                throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        } catch (RagException failure) {
+            throw new AuthzException(switch (failure.code()) {
+                case FORBIDDEN -> AuthzErrorCode.PERMISSION_DENIED;
+                case AUTHENTICATION_EXPIRED -> AuthzErrorCode.EXPIRED;
+                default -> AuthzErrorCode.AUTHORIZATION_UNAVAILABLE;
+            });
+        } catch (AuthzException failure) {
+            throw failure;
+        } catch (RuntimeException unavailable) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+    }
+
     private ListingInquiryVerifyResponse verifyDirect(long listingId) {
         var auth = AuthzRequestScope.requireCurrent();
         var context = auth.context();

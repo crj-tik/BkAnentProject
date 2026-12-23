@@ -1,7 +1,7 @@
 package com.bkanent.auth.config;
 
 import com.bkanent.auth.authorization.AuthorizationRepository;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.core.env.Environment;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -10,12 +10,16 @@ import org.springframework.transaction.PlatformTransactionManager;
 
 @Configuration
 @EnableConfigurationProperties(AuthAuthorizationProperties.class)
-@ConditionalOnProperty(prefix = "auth.authorization", name = "enabled", havingValue = "true")
 public class AuthAuthorizationConfiguration {
     @Bean
     public AuthorizationRepository authorizationRepository(JdbcTemplate jdbc,
                                                             PlatformTransactionManager transactionManager,
-                                                            AuthAuthorizationProperties properties) {
-        return new AuthorizationRepository(jdbc, transactionManager, properties.isLibraryOrgIdentitiesEnabled());
+                                                            AuthAuthorizationProperties properties,
+                                                            Environment environment) {
+        boolean maintenance = AuthRoleCutoverProcess.checkProcess(environment, properties.isEnabled());
+        var repository = new AuthorizationRepository(jdbc, transactionManager,
+                properties.isLibraryOrgIdentitiesEnabled(), !maintenance);
+        repository.verifyStartupRolePolicy();
+        return repository;
     }
 }

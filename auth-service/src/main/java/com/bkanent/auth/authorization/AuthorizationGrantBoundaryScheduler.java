@@ -10,6 +10,7 @@ import java.time.Instant;
 /** Only publishes durable change facts; actual Redis publication belongs to the outbox dispatcher. */
 @Configuration(proxyBeanMethods = false)
 @EnableScheduling
+@org.springframework.context.annotation.Profile("!" + com.bkanent.auth.config.AuthRoleCutoverProcess.PROFILE)
 @ConditionalOnProperty(prefix = "auth.authorization", name = "enabled", havingValue = "true")
 public class AuthorizationGrantBoundaryScheduler {
     private final AuthorizationRepository repository;

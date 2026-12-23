@@ -42,6 +42,30 @@ start_live_sale_dependencies() {
     user authz-writer on >$redis_writer ~authz:*:head ~authz:*:snapshot:* ~authz:*:fence ~authz:{active}:actors &authz:versions +eval +evalsha +time +hmget +get +exists +set +expireat +hset +zremrangebyscore +zscore +zcard +zadd +expire +zrange +publish +ping +hello +client|setname
     user agent-authz-reader on >$redis_reader ~authz:*:head &authz:versions +get +mget +subscribe +unsubscribe +ping +hello +client|setname
 REDIS
+    if [[ "${ucid45_pure_role:-0}" == 1 ]]; then
+        local ucid45_token_redis ucid45_token_signing
+        ucid45_token_redis="$(openssl rand -hex 32)"
+        ucid45_token_signing="$(openssl rand -hex 48)"
+        printf 'user ucid45-token on >%s ~auth:token:revoked:* +exists +set +ping +hello +client|setname\n' \
+            "$ucid45_token_redis" >> "$w/redis.conf"
+        # 仅本轮旧/新/离线 Auth 共用同一回环吊销源；不扩大 authz 写入账号的 ACL。
+        cat > "$w/auth-ucid-role-token.yaml" <<TOKEN
+spring:
+  data:
+    redis:
+      host: 127.0.0.1
+      port: $redisport
+      username: ucid45-token
+      password: $ucid45_token_redis
+auth:
+  token:
+    secret: $ucid45_token_signing
+    allow-random-secret: false
+    revocation:
+      provider: redis
+TOKEN
+        chmod 600 "$w/auth-ucid-role-token.yaml"
+    fi
     start_sale_redis warm
     openssl req -x509 -newkey rsa:2048 -nodes -keyout "$w/proxy.key" -out "$w/proxy.pem" -days 1 \
       -subj /CN=127.0.0.1 -addext subjectAltName=IP:127.0.0.1 >"$logs/proxy-cert.log" 2>&1

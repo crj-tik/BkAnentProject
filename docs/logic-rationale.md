@@ -1262,7 +1262,7 @@
 
 ## LR-152 版本化鉴权秘密只经 Compose 注入，Nacos仅保存占位符
 
-**结论**：Auth/Agent 新授权开关分别使用 `AUTH_AUTHORIZATION_ENABLED` 与 `AGENT_AUTHORIZATION_ENABLED`，默认均为false。Compose仅把Auth Redis writer密码传给Auth、reader密码传给Agent，并把TLS设置传给两者；Nacos只保留环境变量占位符，绝不保存密码明文。开发栈普通业务Redis继续使用6379；版本化授权读写使用独立TLS端口6380、独立JVM信任库与Git忽略的持久ACL文件，Auth/Agent各自只持有自己的ACL凭据。Auth Redis启用和writer/reader就绪声明仍是独立开关，只有服务端ACL持久化、TLS hostname验证和正反权限验收后才能设为true。Nacos发布成功与容器配置更新是两个不同动作；运行中容器需按部署流程重新创建才会接收新的Compose环境值。
+**结论**：此处旧版 Auth/Agent 新授权开关分别使用 `AUTH_AUTHORIZATION_ENABLED` 与 `AGENT_AUTHORIZATION_ENABLED`，当时默认均为 false。按 2026-12-23 的纯角色决策，新版 Auth 的模板改为 true，并在真实对账、策略 1 和签名配置未就绪时拒启；Agent 和 Redis 独立开关不变。Compose仅把Auth Redis writer密码传给Auth、reader密码传给Agent，并把TLS设置传给两者；Nacos只保留环境变量占位符，绝不保存密码明文。开发栈普通业务Redis继续使用6379；版本化授权读写使用独立TLS端口6380、独立JVM信任库与Git忽略的持久ACL文件，Auth/Agent各自只持有自己的ACL凭据。Auth Redis启用和writer/reader就绪声明仍是独立开关，只有服务端ACL持久化、TLS hostname验证和正反权限验收后才能设为true。Nacos发布成功与容器配置更新是两个不同动作；运行中容器需按部署流程重新创建才会接收新的Compose环境值。
 
 **根因**：Nacos模板是可共享配置，不是容器秘密存储；Compose若不显式透传，`.env`值不会进入应用进程，而把值写进Nacos会扩大凭据读取面。主授权开关、Redis ACL就绪声明和密码各表达独立事实，合并或自动推导会导致不完整部署被误判为安全就绪。专用TLS端口将新增授权传输保护与现有业务Redis客户端隔离，避免让没有TLS配置的既有客户端被隐式切换。
 
@@ -1781,7 +1781,7 @@
 
 **代码位置**：`scripts/migrations/rollback-user-owner-ledger.sql`、`AuthzRequestScope.requireUserOrLegacyBrokerOwnership`、`VerifiedDomainAuthorization.requireUserOrLegacyBrokerOwnership`。
 
-**关联**：LR-185；KI-272；change `unify-user-organization-and-role-authorization` 任务 4.5。当前对账脚本只读，服务版本切换及回退演练仍待逐域验证。
+**关联**：LR-185；KI-272；change `unify-user-organization-and-role-authorization` 任务 4.5。对账脚本保持只读。2026-12-23 已完成受控隔离三域切换、实际兼容制品回退与恢复冷读；目标环境历史、其他消费者与全局退役仍需分别验证。
 
 ## LR-196 房源管理查看与下游选用各有状态条件
 
@@ -4802,3 +4802,12 @@
 **根因与边界**：签收不等于获得投递权限；Broker ACK 不等于真实展示或外部已发。未领取、已领取、确证未发、结果未知分别认原事实；无来源不计为空。准备前按当下事实核同案版本；中央承诺后只恢复同版本已准备的经办归属，不重新领取队列，不因合法的原尝试后续状态变化重做原授权。新请求仍按既有完整核权办理。原部门执行入口、站内失权入口和原作者已完成命令回执分别保留。
 
 **位置与关联**：`PublicationFollowUpEvidence`、`MarketingHrPublicationV2FollowUp`、Agent 对各确切已受理申请三跳的只读核对、受管迁移 3000、[新版隔离验收](acceptance/marketing-handoff-evidence.md#新版营销未结事项连续交接2026-12-23隔离联验)。关联营销 4.7、6.3、6.4、KI-373、LR-551；默认关闭，不新增角色或外部渠道。
+
+
+## LR-554 纯角色切换与委托后绑定分别保留原有权证
+
+**结论**：新版 Auth 的业务运行必须使用已审核、确实启用的纯角色策略；旧账号标记不是授权，新增权限必须显式配置到角色。离线切换逐人比较旧权限，不把具名专项变为共享永久权限。业务归属回退保留可信 UCID 和历史原件，不倒回旧标记。业主委托可先录不绑定，后绑定只接受同一真实业主档案与明确可信 UCID 的房源原证；已绑定历史不被重写。
+
+**根因**：切换标志、管理员旧标记和经纪业务编号都不是独立、可持续的资源授权。一个共享角色只有在不改变计划内各原管理员有效范围时才可替代旧标记；旧经纪业务编号发生迁移不应转交旧资源。把房源变成委托创建前置会造成流程死锁，把编号相同当归属则可能错绑。
+
+**代码位置与关联**：`AuthRoleCutoverOffline`、`AuthRoleCutoverProcess`、`AuthorizationRepository.verifyStartupRolePolicy`、`CustomerManagementServiceImpl.saveEntrust`、Listing 的 `checkOwnerEntrust`、受管 3010/3020；LR-145/146/185/195、KI-39/260/274/413。见[实际隔离验收](acceptance/user-organization-role-authorization.md#2026-12-23-任务-45隔离真实联验)；不表示生产或全消费者已迁移。

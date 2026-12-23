@@ -19,6 +19,8 @@ public record OwnerEntrustUpsertRequest(
         /** 业务属性：status。 */
         String status,
         /** 业务属性：remark。 */
-        String remark
+        String remark,
+        /** 指定原委托；首次创建省略，绑定和显式更新必填。 */
+        Long entrustId
 ) {
 }

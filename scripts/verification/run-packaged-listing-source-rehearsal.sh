@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 mode="${1:---source-only}"
+ucid45_probe="${BK_UCID45_CUTOVER_NATIVE:-0}"
 [[ $# -le 1 && ( "$mode" == --source-only || "$mode" == --case-rights || "$mode" == --case-mq || "$mode" == --actual-sale-mq || "$mode" == --actual-sale-mq-mysql-marketing || "$mode" == --actual-sale-mq-mysql-listing-marketing || "$mode" == --actual-sale-mq-mysql-business || "$mode" == --actual-sale-mq-mysql-auth || "$mode" == --actual-sale-mq-mysql-full || "$mode" == --actual-sale-mq-mysql-cold-api || "$mode" == --actual-sale-mq-mysql-rollback ) ]] || exit 64
 cd "$(dirname "$0")/../.."
 umask 077
@@ -297,12 +298,21 @@ if [[ "$registration_day_probe" == 1 || "$viewing_inbox_chain" == 1 || "$derivat
     native_auth=true; native_customer=true; native_listing=true; native_marketing=true
     source "$p/packaged-sale-native-mysql.sh"
 fi
-if [[ "$store_save_probe" == 1 || "$hr_complete_probe" == 1 ]]; then
+if [[ "$ucid45_probe" != 0 ]]; then
+    [[ "$ucid45_probe" == 1 && "$mode" == --source-only && "$hr_ingress_probe" == 0 && "$store_save_probe" == 0 &&
+       "$independent_text_probe" == 0 && "$appointment_inbox" == 0 && "$registration_day_probe" == 0 &&
+       "$application_v2_probe" == 0 && "$derivative_inbox" == 0 && -z "${BK_ONSALE_FRONTEND_DIR:-}" &&
+       "$(awk -F: 'NR>2 {gsub(/ /,"",$1);print $1}' /proc/net/dev)" == lo &&
+       -z "$(awk 'NR>1 && $1!="lo"{print $1}' /proc/net/route)" &&
+       -z "$(awk 'NF && $NF!="lo"{print $NF}' /proc/net/ipv6_route)" ]] || exit 64
+    source "$p/packaged-ucid45-cutover.sh"
+fi
+if [[ "$store_save_probe" == 1 || "$hr_complete_probe" == 1 || "$ucid45_probe" == 1 ]]; then
     native_auth=true; native_customer=true; native_listing=true; native_marketing=true; native_internal=true
     source "$p/packaged-sale-native-mysql.sh"
 fi
 live_sale=false
-if [[ "$mode" == --actual-sale-mq || "$store_save_probe" == 1 || "$hr_complete_probe" == 1 ]]; then
+if [[ "$mode" == --actual-sale-mq || "$store_save_probe" == 1 || "$hr_complete_probe" == 1 || "$ucid45_probe" == 1 ]]; then
     live_sale=true
     source "$p/packaged-sale-runtime.sh"
 fi
@@ -340,7 +350,7 @@ wait_frontend_mq_app_rpc() {
         customer) port="$customerrpc" ;;
         listing) port="$listingrpc" ;;
         notification) port="$notificationrpc" ;;
-        gateway) [[ "$appointment_inbox" == 1 || "$application_v2_probe" == 1 || "$hr_v2_publication_probe" == 1 ]] || return 0; port="$gwport" ;;
+        gateway) [[ "$appointment_inbox" == 1 || "$application_v2_probe" == 1 || "$hr_v2_publication_probe" == 1 || "$ucid45_probe" == 1 ]] || return 0; port="$gwport" ;;
         marketing) port="$marketingrpc" ;;
         memory) port="$memoryrpc" ;;
         agent) port="$agentrpc" ;;
@@ -374,7 +384,7 @@ register_packaged_app() {
     stored=("$@")
     app_names+=("$name")
     launch_packaged_app "$name"
-    if [[ -n "${BK_ONSALE_FRONTEND_DIR:-}" || "$appointment_inbox" == 1 || "$registration_day_probe" == 1 || "$store_save_probe" == 1 || "$hr_complete_probe" == 1 ]]; then wait_frontend_mq_app_rpc "$name"; fi
+    if [[ -n "${BK_ONSALE_FRONTEND_DIR:-}" || "$appointment_inbox" == 1 || "$registration_day_probe" == 1 || "$store_save_probe" == 1 || "$hr_complete_probe" == 1 || "$ucid45_probe" == 1 ]]; then wait_frontend_mq_app_rpc "$name"; fi
 }
 stop_packaged_apps() {
     local name
@@ -428,7 +438,7 @@ stop() {
     local original=$? pid
     if [[ "${hr_site_display_probe:-0}" == 1 || "${application_v2_loss_probe:-0}" == 1 || "${derivative_site_probe:-0}" == 1 ||
           "${hr_derivative_manager_probe:-0}" == 1 || "${hr_store_first_image_probe:-0}" == 1 ||
-          "${hr_trade_void_probe:-0}" == 1 || "${hr_repeat_probe:-0}" == 1 ]]; then stop_site_native "$original"; fi
+          "${hr_trade_void_probe:-0}" == 1 || "${hr_repeat_probe:-0}" == 1 || "$ucid45_probe" == 1 ]]; then stop_site_native "$original"; fi
     for pid in "${app_pids[@]}" "${pids[@]}" ${redis_pid:-} ${broker:-} ${ns:-} ${sale_mysql_pid:-}; do kill "$pid" 2>/dev/null || true; done
     wait 2>/dev/null || true
     rm -rf -- "$w"
@@ -443,6 +453,18 @@ if [[ -n "${BK_ONSALE_FRONTEND_DIR:-}" || "$appointment_inbox" == 1 || "$registr
     java_local+=(-Xmx512m -XX:ActiveProcessorCount=3 -XX:+UseSerialGC)
 fi
 authjar="$root/auth-service/target/auth-service-1.0.0-SNAPSHOT.jar"
+ucid45_pure_role="${BK_UCID45_PURE_ROLE_NATIVE:-0}"
+if [[ "$ucid45_pure_role" == 1 ]]; then
+    [[ "$ucid45_probe" == 1 && "$mode" == --source-only && -f "$authjar" ]] || exit 64
+    ucid45_auth_candidate="$authjar"
+    ucid45_auth_original="$(realpath "${BK_UCID45_AUTH_ORIGINAL_JAR:?请提供已封签的旧 Auth 制品}")"
+    ucid45_auth_original_sha="${BK_UCID45_AUTH_ORIGINAL_SHA256:?请提供旧 Auth SHA256}"
+    [[ "$ucid45_auth_original" != "$ucid45_auth_candidate" && "$ucid45_auth_original_sha" =~ ^[a-f0-9]{64}$ ]]
+    printf '%s  %s\n' "$ucid45_auth_original_sha" "$ucid45_auth_original" | sha256sum --check --status
+    ! cmp -s "$ucid45_auth_candidate" "$ucid45_auth_original"
+    authjar="$ucid45_auth_original"
+    printf 'UCID45_COMPATIBLE_AUTH_BEFORE_AND_ROLLBACK_PINNED %s\n' "$ucid45_auth_original_sha"
+fi
 (cd "$w/lib"; "$jar_bin" xf "$authjar" BOOT-INF/lib)
 if [[ "$registration_day_probe" == 1 ]]; then (cd "$w/lib"; "$jar_bin" xf "$authjar" BOOT-INF/classes); fi
 cp="$w/lib/BOOT-INF/lib/*"
@@ -574,6 +596,7 @@ fi
 seed_java=("${java_local[@]}")
 if "$native_auth"; then seed_java=("${java_env[@]}" BK_SALE_AUTH_APP_PW="$auth_app_pw" "$java_bin"); fi
 "${seed_java[@]}" -cp "$cp" "$p/GatewayAuthProbe.java" seed "$db" "$root/auth-service/src/main/resources/db/schema-h2.sql" "$w/pass" "$auth_fixture" "${auth_args[@]}" > "$logs/seed.log" 2>&1
+if [[ "$ucid45_probe" == 1 ]]; then ucid45_seed_authority; fi
 if [[ "$onsale_mq_probe" == 1 || "$same_house_mq_probe" == 1 ]]; then
     # 用已有权限点给本轮合成经纪角色开计划与读回；不改变业务默认授权或账号绑定。
     sale_mysql_root bk_auth <<'SQL'
@@ -1049,6 +1072,10 @@ $(cat "$w/auth-a2a.yaml")
 YML
 auth_configs="file:$w/auth.yml"
 if "$native_auth"; then auth_configs+=",file:$w/auth-db.yaml"; fi
+if [[ "$ucid45_pure_role" == 1 ]]; then
+    [[ -s "$w/auth-ucid-role-token.yaml" ]]
+    auth_configs+=",file:$w/auth-ucid-role-token.yaml"
+fi
 case_mq=false
 namesrv=
 topic=
@@ -1238,7 +1265,7 @@ if [[ "$appointment_probe" == 1 || "$case_selection" == 1 || "$appointment_inbox
         printf 'isolated\n' > "$w/appointment-enabled"
     fi
 else
-    if [[ "$inquiry_day_probe" == 1 || "$hr_nonempty_probe" == 1 || "$hr_combined_probe" == 1 ]]; then
+    if [[ "$inquiry_day_probe" == 1 || "$hr_nonempty_probe" == 1 || "$hr_combined_probe" == 1 || "$ucid45_probe" == 1 ]]; then
         auth_rpc=com.bkanent.common.authz.AuthAuthorizationRpcService
         unused+=("-D$inquiry_rpc=dubbo://[::1]:$listingrpc/$inquiry_rpc?serialization=fastjson2ctor"
                  "-D$auth_rpc=dubbo://[::1]:$authrpc/$auth_rpc?serialization=fastjson2ctor")
@@ -1293,10 +1320,15 @@ else
 fi
 if [[ "$appointment_inbox" == 1 ]]; then boot_appointment_inbox; fi
 name=com.bkanent.common.rpc.CustomerProfileVerifyRpcService
+ucid45_listing_protocol=()
+if [[ "$ucid45_probe" == 1 ]]; then
+    # 仅此回环联验固定两端构造器编解码；ListingMaster 提供方也必须公布同一白名单。
+    ucid45_listing_protocol=(--dubbo.protocol.serialization=fastjson2ctor --dubbo.protocol.prefer-serialization=fastjson2ctor)
+fi
 boot listing-master-service listing "$listingdb" "$listingport" "$listingrpc" "${unused[@]}" "${beacon_override[@]}" "${notice_rpc_args[@]}" "${hr_listing_rpc[@]}" \
   "-D$name=dubbo://[::1]:$customerrpc/$name?serialization=fastjson2ctor" \
   "-Dcom.bkanent.common.rpc.ListingSigningIdentityRpcService=dubbo://[::1]:$customerrpc/com.bkanent.common.rpc.ListingSigningIdentityRpcService?serialization=fastjson2ctor" \
-  "-Dcom.bkanent.common.authz.AuthAuthorizationRpcService=dubbo://[::1]:$authrpc/com.bkanent.common.authz.AuthAuthorizationRpcService?serialization=fastjson2ctor" "${hr_listing_props[@]}"
+  "-Dcom.bkanent.common.authz.AuthAuthorizationRpcService=dubbo://[::1]:$authrpc/com.bkanent.common.authz.AuthAuthorizationRpcService?serialization=fastjson2ctor" "${hr_listing_props[@]}" "${ucid45_listing_protocol[@]}"
 boot_packaged_gateway() {
 agent_audience_yaml=
 agent_route_yaml=
@@ -1554,6 +1586,7 @@ $derivative_marketing_yaml
     authority-public-keys:
       auth-rehearsal: $(cat "$w/auth.pub")
   campaign:
+    mode: $([[ "$ucid45_probe" == 1 ]] && echo SIMULATED || echo REAL)
     dispatch-enabled: false
     publication-mq:
       enabled: $case_mq
@@ -1577,7 +1610,13 @@ a2a:
     key-id: marketing-rehearsal
     private-key-file: $w/gateway.pem
 YML
-mapfile -t unused < <(names ListingMasterRpcService AuthPermissionRpcService MediaWorkerRpcService MemoryRpcService MemoryV2RpcService NotificationRpcService)
+if [[ "$ucid45_probe" == 1 ]]; then
+    mapfile -t unused < <(names AuthPermissionRpcService MediaWorkerRpcService MemoryRpcService MemoryV2RpcService NotificationRpcService)
+    name=com.bkanent.common.rpc.ListingMasterRpcService
+    unused+=("-D$name=dubbo://[::1]:$listingrpc/$name?serialization=fastjson2ctor")
+else
+    mapfile -t unused < <(names ListingMasterRpcService AuthPermissionRpcService MediaWorkerRpcService MemoryRpcService MemoryV2RpcService NotificationRpcService)
+fi
 name=com.bkanent.common.rpc.ListingBusinessSourceRpcService
 boot marketing-content-service marketing "$marketingdb" "$marketingport" "$marketingrpc" "${unused[@]}" "${beacon_override[@]}" "${derivative_marketing_rpcs[@]}" "${participant_market_rpcs[@]}" "${isolated_marketing_rpcs[@]}" \
   "${hr_marketing_rpc[@]}" "${trade_void_notice_rpc[@]}" "${image_java[@]}" "-D$name=dubbo://[::1]:$listingrpc/$name?serialization=fastjson2ctor" "${image_props[@]}" "${isolated_marketing_args[@]}" "${hr_marketing_props[@]}"
@@ -1629,6 +1668,10 @@ if [[ "$derivative_inbox" == 1 && "$derivative_site_probe" == 0 ]]; then
     exit 0
 fi
 if [[ -z "${BK_ONSALE_FRONTEND_DIR:-}" ]]; then boot_packaged_gateway; fi
+if [[ "$ucid45_probe" == 1 ]]; then
+    verify_ucid45_cutover > >(tee -a "$logs/result.log")
+    exit 0
+fi
 
 if [[ "$application_v2_probe" == 1 ]]; then
     # 单栈：先使用默认制品，再用同一隔离库按开关串行重启，无外部渠道。

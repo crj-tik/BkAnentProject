@@ -2,7 +2,7 @@
 
 ### Requirement: RPC authorization SHALL verify the account exists and is active
 
-授权RPC SHALL 在建立新外部请求或新业务执行上下文时验证真实凭据、账号存在、活跃且未删除，再提供包含身份和当前受限操作集合的版本化上下文。普遍基础操作不要求权限码；普通用户的受限权限来自有效角色并集，业务管理员不依赖角色取得全部已登记有效受限权限，但不能绕过业务状态或个人Memory owner。普通userId和权限码非空 MUST NOT 代替认证或跨服务受限委托。有效执行上下文可在规定期限和最多30秒失效兼容窗口内本地复用，之后按版本通知和对账失效，而非每节点重查账号；已知失效、硬到期或新入口不能使用旧上下文。
+授权 RPC SHALL 在建立新外部请求或新业务执行上下文时验证真实凭据或有效受限委托，并核对账号存在、活跃且未删除，再提供包含可信身份和当前受限操作集合的版本化上下文。普遍基础操作仅要求有效身份及各自原有业务条件，不要求单独权限码；所有用户的受限权限均来自当前在效角色已显式授予的有效权限并集。正常运行中的管理员身份只来自在效的显式 `PLATFORM_ADMIN` 角色，不凭历史账号标记、请求声明或角色名称取得全量权限，也不得绕过真实业务状态或个人 Memory owner。仅凭 userId 和权限码的兼容资格查询 MUST NOT 建立请求主体、代替认证或受限委托，或作为业务资源范围许可。已接受签名执行上下文保留原主体、范围与硬截止，可在规定期限和最多 30 秒失效兼容窗口内供 Graph 与 subAgent 本地验签复用，按版本通知和对账失效，而非每节点重查账号；已知失效、硬到期或新入口不能使用旧上下文。
 
 #### Scenario: Unknown user requests permission
 - **WHEN** 新授权请求引用未知、停用或已删除用户
@@ -15,6 +15,14 @@
 #### Scenario: Legacy user ID is presented without authenticated context
 - **WHEN** 普通调用只提供userId和权限码，没有真实凭据或有效受限委托
 - **THEN** 不得建立新执行授权，管理员身份也不能由请求声明取得
+
+#### Scenario: User ID alone is insufficient
+- **WHEN** a request contains only a userId and permission code without authenticated credentials or valid delegation
+- **THEN** the RPC SHALL deny authorization
+
+#### Scenario: Repeated subAgent calls use the bound identity
+- **WHEN** an authenticated graph invokes multiple subAgents under a valid bound context
+- **THEN** each transport boundary verifies the signed request locally and SHALL NOT replace the actor from generated content or require an Auth RPC for every node
 
 ## ADDED Requirements
 
@@ -34,9 +42,9 @@ Gateway SHALL 清除客户端伪造身份与授权头，对受保护请求一次
 - **WHEN** Gateway已授权请求的body、HTTP方法、目标路径、query或audience被替换
 - **THEN** 下游在解析/执行前核对实际转发请求绑定并拒绝，无业务副作用，不能只验证固定身份头
 
-#### Scenario: Business administrator authenticates without a role
-- **WHEN** 有效businessAdmin无角色或普通用户具有多个有效登记角色执行login/refresh/me
-- **THEN** 身份与授权使用可信管理员标记和角色集合，不被旧ADMIN/BROKER白名单误拒绝；Token签名与撤销验证保留
+#### Scenario: Authentication does not imply administrator or restricted permissions
+- **WHEN** 有效账号仅有历史管理员标记且没有在效角色，或有多个在效角色的用户调用 login、refresh 或 me
+- **THEN** 保留合法账号认证及 Token 签名、到期和撤销验证，不按旧 ADMIN/BROKER 白名单拒绝认证；历史标记不授予管理员身份或受限权限，在效角色仅提供其明确授权的权限
 
 #### Scenario: Logout invalidates running contexts without promising all-device logout
 - **WHEN** 用户注销提交token而其他设备仍有有效access/refresh

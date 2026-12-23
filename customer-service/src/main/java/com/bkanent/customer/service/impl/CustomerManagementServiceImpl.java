@@ -1,6 +1,10 @@
 package com.bkanent.customer.service.impl;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
+import com.bkanent.common.rag.ListingOwnerEntrustCheck;
+import com.bkanent.customer.service.ListingInquiryVerifyClient;
+import java.util.Objects;
 import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzRequestScope;
@@ -94,6 +98,11 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
     public void setHrCreationCoverage(com.bkanent.customer.service.CustomerHrCreationCoverage coverage) {
         this.hrCreationCoverage=coverage;
     }
+
+    private ListingInquiryVerifyClient entrustListings;
+
+    @Autowired
+    void bindEntrustListings(ListingInquiryVerifyClient listings) { this.entrustListings = listings; }
 
     private CustomerProfileCreationOrigin profileCreationOrigin;
 
@@ -238,36 +247,96 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
     @Override
     @Transactional(rollbackFor = Exception.class)
     public OwnerEntrustResponse saveEntrust(Long customerId, OwnerEntrustUpsertRequest request) {
-        CustomerEntity customer = requireCustomer(customerId, "customer.entrust.write.own", "customer.entrust.write.all");
-        if (!CustomerProfileTypeEnum.OWNER.name().equalsIgnoreCase(customer.getProfileType())) {
-            throw new IllegalArgumentException("只有业主档案才允许维护委托书");
-        }
-        if (!EntrustStatusEnum.contains(request.status())) {
-            throw new IllegalArgumentException("委托状态不合法: " + request.status());
-        }
-        if (request.listingId() != null) deny();
+        // 同一客户锁串行化创建、精确重放、更新和绑定；HR 已有写围栏仍在同一事务内。
+        CustomerEntity customer = requireCustomer(customerId, ListingOwnerEntrustCheck.OWN,
+                ListingOwnerEntrustCheck.ALL, true);
+        if (!CustomerProfileTypeEnum.OWNER.name().equalsIgnoreCase(customer.getProfileType())) deny();
+        if (request == null || request.entrustId() != null && request.entrustId() <= 0
+                || request.listingId() != null && request.listingId() <= 0)
+            throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+        if (request.entrustId() == null && request.listingId() != null) deny();
 
-        OwnerEntrustRecordEntity entity = ownerEntrustRecordDomainService.getOne(
-                new LambdaQueryWrapper<OwnerEntrustRecordEntity>()
-                        .eq(OwnerEntrustRecordEntity::getCustomerId, customerId)
-                        .eq(request.listingId() != null, OwnerEntrustRecordEntity::getListingId, request.listingId())
-                        .last("limit 1")
-        );
-        if (entity == null) {
+        OwnerEntrustRecordEntity entity = request.entrustId() == null ? null : ownerEntrustRecordDomainService.getOne(
+                new LambdaQueryWrapper<OwnerEntrustRecordEntity>().eq(OwnerEntrustRecordEntity::getId, request.entrustId())
+                        .eq(OwnerEntrustRecordEntity::getCustomerId, customerId).last("FOR UPDATE"));
+        if (request.entrustId() != null && entity == null) deny();
+
+        if (request.listingId() != null) {
+            if (request.contractNo() != null || request.entrustStartDate() != null || request.entrustEndDate() != null
+                    || request.reminderDays() != null || request.status() != null || request.remark() != null)
+                throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+            if (entity.getListingId() != null) {
+                // 原绑定回执只读；从不解除、替换或重新使用这条委托。
+                if (!entity.getListingId().equals(request.listingId())) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+                return customerConverter.toEntrustResponse(entity);
+            }
+            if (customer.getOwnerUserId() == null || customer.getOwnerUserId() <= 0) deny();
+            if (entrustListings == null) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+            entrustListings.requireOwnerEntrust(customerId, customer.getOwnerUserId(), entity.getId(), request.listingId());
+            AuthzRequestScope.requireCurrent();
+            boolean bound = ownerEntrustRecordDomainService.update(new LambdaUpdateWrapper<OwnerEntrustRecordEntity>()
+                    .eq(OwnerEntrustRecordEntity::getId, entity.getId()).eq(OwnerEntrustRecordEntity::getCustomerId, customerId)
+                    .isNull(OwnerEntrustRecordEntity::getListingId).set(OwnerEntrustRecordEntity::getListingId, request.listingId()));
+            if (!bound) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+            entity.setListingId(request.listingId());
+            return customerConverter.toEntrustResponse(entity);
+        }
+
+        if (!StringUtils.hasText(request.contractNo()) || request.contractNo().length() > 64
+                || !EntrustStatusEnum.contains(request.status())
+                || request.remark() != null && request.remark().length() > 255
+                || request.reminderDays() != null && request.reminderDays() < 0
+                || request.entrustStartDate() != null && request.entrustEndDate() != null
+                    && request.entrustEndDate().isBefore(request.entrustStartDate()))
+            throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+        String status = request.status().toUpperCase(java.util.Locale.ROOT);
+        var matching = ownerEntrustRecordDomainService.list(new LambdaQueryWrapper<OwnerEntrustRecordEntity>()
+                .eq(OwnerEntrustRecordEntity::getCustomerId, customerId)
+                .eq(OwnerEntrustRecordEntity::getContractNo, request.contractNo()).last("LIMIT 2 FOR UPDATE"));
+        if (entity == null && !matching.isEmpty()) {
+            // 未指定委托号永远不能改历史；只有唯一、原文完全相同的重试返回原记录。
+            if (matching.size() == 1 && sameEntrust(matching.get(0), request, status))
+                return customerConverter.toEntrustResponse(matching.get(0));
+            throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        }
+        if (entity != null && !Objects.equals(entity.getContractNo(), request.contractNo())
+                && matching.stream().anyMatch(row -> !row.getId().equals(request.entrustId())))
+            throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        final boolean created = entity == null;
+        if (created) {
             entity = new OwnerEntrustRecordEntity();
             entity.setCustomerId(customerId);
+        } else if (sameEntrust(entity, request, status)) {
+            return customerConverter.toEntrustResponse(entity);
         }
-        entity.setListingId(request.listingId());
         entity.setContractNo(request.contractNo());
         entity.setEntrustStartDate(request.entrustStartDate());
         entity.setEntrustEndDate(request.entrustEndDate());
         entity.setReminderDays(request.reminderDays());
-        entity.setStatus(request.status().toUpperCase());
+        entity.setStatus(status);
         entity.setRemark(request.remark());
-
-        ownerEntrustRecordDomainService.saveOrUpdate(entity);
+        if (created) {
+            if (!ownerEntrustRecordDomainService.save(entity))
+                throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        } else if (!ownerEntrustRecordDomainService.update(new LambdaUpdateWrapper<OwnerEntrustRecordEntity>()
+                .eq(OwnerEntrustRecordEntity::getId, entity.getId()).eq(OwnerEntrustRecordEntity::getCustomerId, customerId)
+                .set(OwnerEntrustRecordEntity::getContractNo, request.contractNo())
+                .set(OwnerEntrustRecordEntity::getEntrustStartDate, request.entrustStartDate())
+                .set(OwnerEntrustRecordEntity::getEntrustEndDate, request.entrustEndDate())
+                .set(OwnerEntrustRecordEntity::getReminderDays, request.reminderDays())
+                .set(OwnerEntrustRecordEntity::getStatus, status).set(OwnerEntrustRecordEntity::getRemark, request.remark()))) {
+            throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        }
         log.info("保存业主委托记录成功，customerId={}，entrustId={}", customerId, entity.getId());
         return customerConverter.toEntrustResponse(entity);
+    }
+
+    private static boolean sameEntrust(OwnerEntrustRecordEntity previous, OwnerEntrustUpsertRequest request, String status) {
+        return Objects.equals(previous.getContractNo(), request.contractNo())
+                && Objects.equals(previous.getEntrustStartDate(), request.entrustStartDate())
+                && Objects.equals(previous.getEntrustEndDate(), request.entrustEndDate())
+                && Objects.equals(previous.getReminderDays(), request.reminderDays())
+                && Objects.equals(previous.getStatus(), status) && Objects.equals(previous.getRemark(), request.remark());
     }
 
     @Override
@@ -388,6 +457,11 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
     }
 
     private CustomerEntity requireCustomer(Long customerId, String ownOperation, String businessWideOperation) {
+        return requireCustomer(customerId, ownOperation, businessWideOperation, false);
+    }
+
+    private CustomerEntity requireCustomer(Long customerId, String ownOperation, String businessWideOperation,
+                                           boolean lockCustomer) {
         com.bkanent.common.authz.AuthzRequestScope.requireCurrent();
         boolean businessWide = com.bkanent.common.authz.AuthzRequestScope.hasOperation(businessWideOperation);
         if (businessWide) {
@@ -395,14 +469,18 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
         } else {
             com.bkanent.common.authz.AuthzRequestScope.requireOperation(ownOperation);
         }
-        CustomerEntity customer = loadCustomer(customerId);
+        CustomerEntity customer = loadCustomer(customerId, lockCustomer);
         com.bkanent.common.authz.AuthzRequestScope.requireUserOrLegacyBrokerOwnership(
                 customer.getOwnerUserId(), customer.getBrokerId(), ownOperation, businessWideOperation);
         return customer;
     }
 
     private CustomerEntity loadCustomer(Long customerId) {
-        boolean lock=caseFence!=null && org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()
+        return loadCustomer(customerId, false);
+    }
+
+    private CustomerEntity loadCustomer(Long customerId, boolean lockCustomer) {
+        boolean lock=(lockCustomer || caseFence!=null) && org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()
                 && !org.springframework.transaction.support.TransactionSynchronizationManager.isCurrentTransactionReadOnly();
         CustomerEntity customer = lock ? customerDomainService.getOne(new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<CustomerEntity>()
                     .eq(CustomerEntity::getId,customerId).last("FOR UPDATE")) : customerDomainService.getById(customerId);

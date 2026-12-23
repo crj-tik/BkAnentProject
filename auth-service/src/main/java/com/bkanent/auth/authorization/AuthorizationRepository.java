@@ -29,6 +29,7 @@ public final class AuthorizationRepository {
     private final JdbcTemplate jdbc;
     private final PlatformTransactionManager transactionManager;
     private final boolean libraryOrgIdentitiesEnabled;
+    private final boolean requireRoleOnly;
     private final EffectivePermissionService calculator = new EffectivePermissionService();
 
     public AuthorizationRepository(JdbcTemplate jdbc, PlatformTransactionManager transactionManager) {
@@ -37,9 +38,25 @@ public final class AuthorizationRepository {
 
     public AuthorizationRepository(JdbcTemplate jdbc, PlatformTransactionManager transactionManager,
                                    boolean libraryOrgIdentitiesEnabled) {
+        this(jdbc, transactionManager, libraryOrgIdentitiesEnabled, false);
+    }
+
+    public AuthorizationRepository(JdbcTemplate jdbc, PlatformTransactionManager transactionManager,
+                                   boolean libraryOrgIdentitiesEnabled, boolean requireRoleOnly) {
         this.jdbc = Objects.requireNonNull(jdbc);
         this.transactionManager = Objects.requireNonNull(transactionManager);
         this.libraryOrgIdentitiesEnabled = libraryOrgIdentitiesEnabled;
+        this.requireRoleOnly = requireRoleOnly;
+    }
+
+    public boolean roleOnlyMode() {
+        return Integer.valueOf(1).equals(jdbc.queryForObject(
+                "SELECT role_only_mode FROM auth_authorization_policy WHERE policy_id=1", Integer.class));
+    }
+
+    public void verifyStartupRolePolicy() {
+        if (requireRoleOnly && (!roleOnlyMode() || countActiveAdministratorsExcept(0, Instant.now())==0))
+            throw new IllegalStateException("AUTH_ROLE_CUTOVER_REQUIRED");
     }
 
     public Optional<EffectivePermissionService.Snapshot> snapshot(long userId, Instant now) {
@@ -53,7 +70,7 @@ public final class AuthorizationRepository {
                 JOIN auth_user_authorization_state s ON s.user_id=u.id
                 JOIN auth_authorization_policy policy ON policy.policy_id=1
                 WHERE u.id<>? AND u.deleted=0 AND u.account_status='ACTIVE' AND s.status='ACTIVE'
-                  AND ((policy.role_only_mode=0 AND u.business_admin=1) OR EXISTS (
+                  AND ((?=1 AND policy.role_only_mode=0 AND u.business_admin=1) OR EXISTS (
                     SELECT 1 FROM auth_user_role ur JOIN auth_role r ON r.id=ur.role_id
                     JOIN auth_role_permission rp ON rp.role_id=r.id
                     JOIN auth_permission p ON p.permission_code=rp.permission_code
@@ -62,7 +79,7 @@ public final class AuthorizationRepository {
                       AND (ur.valid_from IS NULL OR ur.valid_from<=?)
                       AND (ur.valid_until IS NULL OR ur.valid_until>?)
                   ))
-                """, Integer.class, excludedUserId, timestamp(now), timestamp(now));
+                """, Integer.class, excludedUserId, requireRoleOnly ? 0 : 1, timestamp(now), timestamp(now));
         return count == null ? 0 : count;
     }
 
@@ -95,8 +112,10 @@ public final class AuthorizationRepository {
                     """, (rs, row) -> new AuthorizationFacts.Permission(rs.getString("permission_code"),
                     rs.getString("domain"), rs.getString("operation"), rs.getInt("active") == 1,
                     rs.getLong("version")));
-            boolean roleOnlyMode = jdbc.queryForObject(
-                    "SELECT role_only_mode FROM auth_authorization_policy WHERE policy_id=1", Integer.class) == 1;
+            boolean roleOnlyMode = roleOnlyMode();
+            // 在正式运行中，即使策略行后来异常回退也失败关闭，不重新启用旧标记扩权。
+            if (requireRoleOnly && !roleOnlyMode)
+                throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
             List<AuthorizationFacts.RoleGrant> grants = jdbc.query("""
                     SELECT r.id, r.role_code, ur.valid_from, ur.valid_until
                     FROM auth_user_role ur JOIN auth_role r ON r.id = ur.role_id
@@ -596,6 +615,15 @@ public final class AuthorizationRepository {
     public <T> T withWriterLock(Supplier<T> work) {
         return transaction(TransactionDefinition.ISOLATION_READ_COMMITTED).execute(status -> {
             lockWriter();
+            return work.get();
+        });
+    }
+
+    /** 计划可运行真实权限计算及到期处理，但不提交任何状态或 outbox。 */
+    <T> T inspectRoleCutover(Supplier<T> work) {
+        return transaction(TransactionDefinition.ISOLATION_READ_COMMITTED).execute(status -> {
+            lockWriter();
+            status.setRollbackOnly();
             return work.get();
         });
     }

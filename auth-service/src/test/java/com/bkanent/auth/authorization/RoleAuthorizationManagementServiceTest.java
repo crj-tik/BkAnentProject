@@ -237,6 +237,68 @@ class RoleAuthorizationManagementServiceTest {
     }
 
     @Test
+    void offlineCutoverPreservesExactLegacyPermissionsAndNeverPromotesADedicatedTemporaryGrant() {
+        String specialty = "marketing.campaign.rights.review";
+        fixture.jdbc.update("INSERT INTO auth_permission VALUES (?,'marketing','campaign.rights.review',1,8,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)", specialty);
+        fixture.jdbc.update("INSERT INTO auth_role(id,role_code,role_name,active,assignable,deleted,role_type) "
+                + "VALUES (50,'PLATFORM_ADMIN','平台管理员',1,0,0,'MANAGEMENT')");
+        fixture.jdbc.update("INSERT INTO auth_role_permission(role_id,permission_code) VALUES (20,?)", specialty);
+        fixture.jdbc.update("INSERT INTO auth_user_role(user_id,role_id,valid_until,active) VALUES (3,20,?,1)",
+                java.sql.Timestamp.from(now.plusSeconds(1000)));
+        var before = fixture.repository.snapshot(3, now).orElseThrow();
+        assertTrue(before.permissions().contains(specialty));
+        var expectedShared = before.permissions().stream().filter(code -> !code.equals(specialty)).toList();
+        var offline = new AuthRoleCutoverOffline(fixture.repository, service, new com.fasterxml.jackson.databind.ObjectMapper());
+        var plan = offline.execute(new AuthRoleCutoverOffline.Command("plan",admin,null,null));
+        assertEquals(java.util.Set.copyOf(expectedShared), plan.get("proposedStandingRolePermissions"));
+        status(HttpStatus.FORBIDDEN, () -> offline.execute(new AuthRoleCutoverOffline.Command("plan",ordinary,null,null)));
+        status(HttpStatus.CONFLICT, () -> offline.execute(
+                new AuthRoleCutoverOffline.Command("apply",admin,List.of(3L),before.permissions())));
+        assertEquals(0,fixture.jdbc.queryForObject("SELECT COUNT(*) FROM auth_role_permission WHERE role_id=50",Integer.class));
+        var omitted = expectedShared.stream().filter(code -> !code.equals("auth.business-identity.manage")).toList();
+        status(HttpStatus.CONFLICT, () -> offline.execute(
+                new AuthRoleCutoverOffline.Command("apply",admin,List.of(3L),omitted)));
+        assertFalse(fixture.repository.roleOnlyMode());
+        assertEquals(before.permissions(), fixture.repository.snapshot(3, now).orElseThrow().permissions());
+        assertEquals(0,fixture.jdbc.queryForObject("SELECT COUNT(*) FROM auth_authorization_outbox",Integer.class));
+
+        var migrated = offline.execute(new AuthRoleCutoverOffline.Command("apply",admin,List.of(3L),expectedShared));
+        assertEquals(true,migrated.get("roleOnly"));
+        assertNotNull(migrated.get("eventId"));
+        assertEquals(before.permissions(), fixture.repository.snapshot(3, now).orElseThrow().permissions());
+        assertFalse(fixture.repository.snapshot(3, now.plusSeconds(1000)).orElseThrow().permissions().contains(specialty));
+        assertEquals(0,fixture.jdbc.queryForObject("SELECT COUNT(*) FROM auth_role_permission WHERE role_id=50 AND permission_code=?",Integer.class,specialty));
+        assertEquals(1,fixture.jdbc.queryForObject("SELECT COUNT(*) FROM auth_authorization_audit WHERE action='AUTHZ_ROLE_ONLY_MODE_ENABLED'",Integer.class));
+        assertEquals(1,fixture.jdbc.queryForObject("SELECT COUNT(*) FROM auth_authorization_outbox WHERE reason='AUTHZ_ROLE_ONLY_MODE_ENABLED'",Integer.class));
+    }
+
+    @Test
+    void pureRoleAdministratorsOnlyGainNewPermissionWhenTheirRoleIsExplicitlyChanged() {
+        prepareAdministratorRole();
+        service.setPlatformAdministrator(admin,3,true);
+        service.enableRoleOnlyMode(admin);
+        service.setPlatformAdministrator(admin,2,true);
+        fixture.jdbc.update("UPDATE user_account SET business_admin=1 WHERE id=1");
+        String newPermission = "authz-cutover-fixture.new-permission";
+        fixture.repository.mutatePermission(newPermission, "TEST_WRITE_CATALOG", jdbc -> jdbc.update(
+                "INSERT INTO auth_permission VALUES (?,'fixture','new-permission',1,10,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)", newPermission));
+        assertFalse(fixture.repository.snapshot(1,now).orElseThrow().businessAdmin());
+        assertFalse(fixture.repository.snapshot(2,now).orElseThrow().hasPermission(newPermission,now));
+        assertFalse(fixture.repository.snapshot(3,now).orElseThrow().hasPermission(newPermission,now));
+        status(HttpStatus.FORBIDDEN, () -> service.roles(ordinary));
+        var current = service.roles(admin).stream().filter(r -> "PLATFORM_ADMIN".equals(r.code())).findFirst().orElseThrow();
+        var codes = new java.util.ArrayList<>(current.permissionCodes());
+        codes.add(newPermission);
+        service.updatePreparedAdministratorPermissions(admin,codes);
+        assertTrue(fixture.repository.snapshot(2,now).orElseThrow().hasPermission(newPermission,now));
+        assertTrue(fixture.repository.snapshot(3,now).orElseThrow().hasPermission(newPermission,now));
+        assertFalse(fixture.repository.snapshot(1,now).orElseThrow().hasPermission(newPermission,now));
+        status(HttpStatus.CONFLICT, () -> service.setBusinessAdmin(admin,1,false));
+        service.setPlatformAdministrator(admin,2,false);
+        status(HttpStatus.CONFLICT, () -> service.setPlatformAdministrator(admin,3,false));
+    }
+
+    @Test
     void brokerIdentityIsExplicitUniqueAuditedAndVersionsAffectedUser() {
         var first = service.setBrokerIdentity(admin, 1, 8101L);
         assertEquals(2, first.versions().get(0).permissionRevision());

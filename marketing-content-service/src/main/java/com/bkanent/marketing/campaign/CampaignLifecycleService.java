@@ -412,8 +412,13 @@ public class CampaignLifecycleService {
         JsonNode previousListing = prior.path("listingSnapshot");
         JsonNode currentListing = listingSnapshots.read(plan.contentId() == current.getId() ? current.getListingId() : plan.contentId(), plan.dataMode());
         Map<String, Object> currentSnapshot = contentSnapshot(current, currentListing);
-        String currentHash = CampaignHash.sha256(CampaignHash.canonicalJson(currentSnapshot, objectMapper));
-        if (!currentHash.equals(plan.contentHash()) || !previousListing.path("revision").asText().equals(currentListing.path("revision").asText())
+        String currentJson = CampaignHash.canonicalJson(currentSnapshot, objectMapper);
+        String currentHash = CampaignHash.sha256(currentJson);
+        // 旧隔离计划的事实 ObjectNode 顺序可能随 JVM 改变；旧字节摘要先验真，值及数组顺序仍须完全一致。
+        boolean sameContent = CampaignHash.sha256(plan.contentSnapshotJson()).equals(plan.contentHash())
+                && (currentHash.equals(plan.contentHash())
+                    || plan.dataMode() == CampaignDataMode.SIMULATED && prior.equals(readJson(currentJson)));
+        if (!sameContent || !previousListing.path("revision").asText().equals(currentListing.path("revision").asText())
                 || !previousListing.path("contentHash").asText().equals(currentListing.path("contentHash").asText())) {
             throw CampaignDomainException.conflict(CampaignErrorCode.PLAN_VERSION_CONFLICT, "content or listing snapshot changed after preparation");
         }
