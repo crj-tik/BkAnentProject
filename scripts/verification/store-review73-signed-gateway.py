@@ -7,13 +7,14 @@ import os
 import pathlib
 import re
 import urllib.error
+from urllib.parse import urlencode
 import urllib.request
 import uuid
 
 parser = argparse.ArgumentParser()
 parser.add_argument("owner_pass_file", type=pathlib.Path)
 parser.add_argument("--gateway-port", type=int, required=True)
-parser.add_argument("--mode", choices=("simulated", "http-source-denied", "studio-entry-identity"), required=True)
+parser.add_argument("--mode", choices=("simulated", "http-source-denied", "studio-entry-identity", "studio54-review-pagination"), required=True)
 args = parser.parse_args()
 if os.environ.get("BK_REVIEW73_ISOLATED_NATIVE") != "1" or not 1024 <= args.gateway_port <= 65535:
     raise SystemExit("必须使用显式授权的本机隔离验收栈")
@@ -180,6 +181,36 @@ if args.mode == "studio-entry-identity":
     raise SystemExit(0)
 
 owner = login("manager", 87007301)
+if args.mode == "studio54-review-pagination":
+    assert os.environ.get("BK_STUDIO54_REVIEW_PAGINATION_NATIVE") == "1"
+    reader = login("reader", 87007302)
+    foreign = login("foreign", 87007303)
+    admin = login("admin", 87007304)
+    self_caps(owner, ("READ", write, confirm))
+    self_caps(reader, ("READ",))
+    self_caps(admin, ())
+    # 只用真实入口登记明确标为 SIMULATED 的隔离复盘，不确认计划或冒造真经营事实。
+    own_ids = set()
+    for _ in range(2):
+        created, _ = call("POST", root, owner, {"datasetId": "store-review-demo-v1", "storeId": store})
+        assert created["dataMode"] == "SIMULATED" and created["storeId"] == store
+        own_ids.add(created["reviewId"])
+    assert len(own_ids) == 2
+    route = root + "?" + urlencode({"storeId": store, "limit": 1})
+    first, _ = call("GET", route, owner)
+    assert len(first["items"]) == 1 and first["nextCursor"]
+    next_route = route + "&" + urlencode({"cursor": first["nextCursor"]})
+    last, _ = call("GET", next_route, owner)
+    assert len(last["items"]) == 1 and last["nextCursor"] is None
+    items = first["items"] + last["items"]
+    assert {x["reviewId"] for x in items} == own_ids and all(x["dataMode"] == "SIMULATED" for x in items)
+    call("GET", next_route, reader, status=400, code="INVALID_CURSOR")
+    readable, _ = call("GET", route, reader)
+    assert len(readable["items"]) == 1 and readable["nextCursor"]
+    call("GET", route, foreign, status=403)
+    call("GET", route, admin, status=403)
+    print("STUDIO54_NATIVE_REAL_REVIEW_CURSOR_STORE_AUTH_AND_SIMULATED_PROVENANCE_OK")
+    raise SystemExit(0)
 if args.mode == "http-source-denied":
     # Platform 应已显式切到真实 Listing 回环 HTTP；只接受 typed 拒绝，不接受连接错、模拟回退或成功空集。
     call("POST", root, owner, {"datasetId": "domain-parallel-v1", "storeId": store}, status=403, code="SOURCE_ACCESS_DENIED")

@@ -67,6 +67,7 @@ def checked_original_receipt(receipt):
 
 
 studio41 = (w / "studio41-approval-binding").is_file()
+studio54 = (w / "studio54-pagination").is_file()
 studio41_state = w / "studio41-approval-witness.json"
 
 
@@ -217,6 +218,9 @@ if mode == "cold":
     print("PROMOTION76_NATIVE_COLD_ORIGINAL_RECEIPT_AND_ROLE_REVOKED_STILL_EFFECTIVE_OK", flush=True)
     if studio41:
         studio41_after_revocation(cold=True)
+    if studio54:
+        from packaged_studio54_pagination import observe
+        observe(w, call, login, owner, peer, studio41_callback, studio41_decide)
     sys.exit(0)
 
 assert mode == "warm"
@@ -345,6 +349,10 @@ if text_only:
 
 if studio41:
     studio41_warm(lid, receipt)
+if studio54:
+    from packaged_studio54_pagination import seed, observe
+    seed(w, call, login, owner, peer, profile, receipt, studio41_start)
+    observe(w, call, login, owner, peer)
 
 definition = {"code": "PROMO76_OWNER", "name": "推广隔离经办员", "active": True, "assignable": True,
               "permissionCodes": ["marketing.content.read.own", "marketing.campaign.read"]}

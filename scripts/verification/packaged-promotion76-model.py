@@ -72,7 +72,7 @@ class Model(BaseHTTPRequestHandler):
             messages = query["messages"]
             user = next(m["content"] for m in reversed(messages)
                         if m.get("role") == "user" and isinstance(m.get("content"), str))
-            is_studio = (w / "studio41-approval-binding").is_file() and user.startswith("STUDIO41 ")
+            is_studio = ((w / "studio41-approval-binding").is_file() or (w / "studio54-pagination").is_file()) and user.startswith("STUDIO41 ")
             if is_studio:
                 sequence = json.loads(user[len("STUDIO41 "):])
                 assert isinstance(sequence, list) and 1 <= len(sequence) <= 2

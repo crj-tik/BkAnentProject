@@ -585,6 +585,14 @@ YML
        (SELECT COUNT(*) FROM studio_run),(SELECT COUNT(*) FROM studio_message))")" == '2:1:2:2:2:2:0:0' ]]
     [[ "$(sale_mysql_root bk_listing -e       'SELECT * FROM listing_info WHERE id IN (87007311,87007312) ORDER BY id' | sha256sum)" == "$listing_before" ]]
     echo 'STUDIO13_NATIVE_TWO_OWNER_READ_RECEIPTS_ZERO_UNAUTHORIZED_WRITES_AND_ORIGINAL_LISTINGS_UNCHANGED_OK'
+    if [[ "${BK_STUDIO54_REVIEW_PAGINATION_NATIVE:-0}" == 1 ]]; then
+        python3 "$p/store-review73-signed-gateway.py" "$w/review73-pass" --gateway-port "$gwport" \
+          --mode studio54-review-pagination | tee "$logs/studio54-review.log"
+        [[ "$(sale_mysql_root bk_platform_operations -e "SELECT CONCAT_WS(':',
+           (SELECT COUNT(*) FROM store_review_matter WHERE data_mode='SIMULATED'),
+           (SELECT COUNT(*) FROM store_review_action),(SELECT COUNT(*) FROM store_review_action_receipt))")" == '2:0:0' ]]
+        echo 'STUDIO54_NATIVE_PHYSICAL_SIMULATED_REVIEW_ROWS_ZERO_ACTIONS_OK'
+    fi
     exit 0
 fi
 

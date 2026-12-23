@@ -57,7 +57,10 @@ promotion76_text_only="${BK_MARKETING_PROMOTION_TEXT_NATIVE:-0}"
 [[ "$promotion76_text_only" == 0 || ( "$promotion76_text_only" == 1 && "$promotion76_native" == 1 ) ]] || exit 64
 studio44_direct_write="${BK_STUDIO44_DIRECT_WRITE_NATIVE:-0}"
 [[ "$studio44_direct_write" == 0 || ( "$studio44_direct_write" == 1 && "$promotion76_native" == 1 && "$mode" == --source-only ) ]] || exit 64
+studio54_pagination="${BK_STUDIO54_PAGINATION_NATIVE:-0}"
 studio41_approval_binding="${BK_STUDIO41_APPROVAL_BINDING_NATIVE:-0}"
+[[ "$studio54_pagination" == 0 || ( "$studio54_pagination" == 1 && "$studio44_direct_write" == 0 &&
+    "$studio41_approval_binding" == 0 && "$promotion76_native" == 1 && "$mode" == --source-only ) ]] || exit 64
 [[ "$studio41_approval_binding" == 0 || ( "$studio41_approval_binding" == 1 && "$promotion76_native" == 1 &&
     "$promotion76_text_only" == 1 && "$studio44_direct_write" == 0 && "$mode" == --source-only ) ]] || exit 64
 if [[ "$studio41_approval_binding" == 1 ]]; then
@@ -1101,7 +1104,7 @@ case_mq=false
 namesrv=
 topic=
 studio41_auth_protocol=()
-if [[ "$studio41_approval_binding" == 1 ]]; then
+if [[ "$studio41_approval_binding" == 1 || "$studio54_pagination" == 1 ]]; then
     # Studio 本人认证复用已有 principal RPC；隔离 Auth 与已验证的 Studio 1.3 编解码一致。
     studio41_auth_protocol=(--dubbo.protocol.serialization=fastjson2ctor --dubbo.protocol.prefer-serialization=fastjson2ctor)
 fi

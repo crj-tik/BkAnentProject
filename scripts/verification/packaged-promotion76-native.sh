@@ -5,6 +5,7 @@ promotion76_start_model(){
        -z "$(awk 'NF && $NF!="lo"{print $NF}' /proc/net/ipv6_route)" ]] || return 64
     : > "$w/promotion76-isolated"
     [[ "${studio41_approval_binding:-0}" == 0 ]] || : > "$w/studio41-approval-binding"
+    [[ "${studio54_pagination:-0}" == 0 ]] || : > "$w/studio54-pagination"
     [[ "$studio44_direct_write" == 0 ]] || : > "$w/studio44-direct-write"
     [[ "$promotion76_text_only" == 0 ]] || : > "$w/promotion76-text-only"
     python3 "$p/packaged-promotion76-model.py" "$w" > "$logs/promotion76-model.log" 2>&1 &
