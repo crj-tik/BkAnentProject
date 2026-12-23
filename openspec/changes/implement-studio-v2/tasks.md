@@ -23,8 +23,8 @@
 ## 4. P3 Controlled business actions
 
 - [ ] 4.1 Extend command receipts and actual hashed invocation arguments with immutable plan/version bindings.
-- [ ] 4.2 Implement publish prepare/read/confirm with exact content/material/account versions and unavailable-provider handling.
-- [ ] 4.3 Implement selected-settlement preview/confirm and distinguish batch creation from payment bookkeeping.
+- [x] 4.2 按现行首版验收营销发布：工作台与对话复用同一 V2 面板；本人从原已审领域稿明确申请，原部门具名有权人员复核冻结申请、稿件与素材确切版本及当前权限后明确确认内部入队；未配置不写，未知按原键核对，不重发。真实 Broker ACK 仅表示已入队，不要求外部账号、平台发布或旧 Studio 通用发布命令。[现行证据与边界](current-entry-audit.md#42-可复核的现行发布合同)。
+- [ ] 4.3 Implement selected-settlement preview/confirm and distinguish batch creation from payment bookkeeping. （历史方案已由[合同与结算退役](../../specs/contract-settlement-retirement/spec.md)替代，未按旧方案交付，不重建或计为通过。）
 - [ ] 4.4 Enforce equivalent action/principal/approval checks on retained direct business write paths.
 
 ## 5. P4 Domain integration
@@ -42,6 +42,6 @@
 
 ## Implementation handoff
 
-P0/P1/P2 source and the frontend are delivered in this batch; full P3/P4 remains explicit work under KI-114. Publish preparation currently stores an INCOMPLETE/NOT_CONFIGURED snapshot only, and persisted interview-response lookup is a partial KI-12 improvement. No deployment or schema application has been performed. Current-work keyword/cursor history is implemented; status/needsDecision filtering remains part of the outstanding metadata work (5.4). See docs/studio-v2-api.md and the sibling frontend backend-integration-prompts-v2.md for concrete continuation instructions.
+P0/P1/P2 source and the frontend are delivered in this batch; full P3/P4 remains explicit work under KI-114. The retired generic Studio publish-plan action is closed; current V2 publication acceptance follows 4.2. Persisted interview-response lookup is a partial KI-12 improvement. No deployment or schema application has been performed. Current-work keyword/cursor history is implemented; status/needsDecision filtering remains part of the outstanding metadata work (5.4). See docs/studio-v2-api.md and the sibling frontend backend-integration-prompts-v2.md for concrete continuation instructions.
 
 Source delivery commit 35afd8d was pushed to origin/dev-fix with explicit user authorization after automatic approval initially rejected the unverified destination. Frontend production build and affected backend module compile succeeded; no test suite or runtime migration was executed. Unrelated working-tree changes remain outside this delivery.

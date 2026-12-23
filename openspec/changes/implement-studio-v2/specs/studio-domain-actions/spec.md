@@ -19,8 +19,16 @@ Controlled side effects SHALL bind immutable plan/content/material versions in a
 - **THEN** it is rejected as stale instead of publishing dynamically resolved latest content
 
 ### Requirement: Provider and evidence limits SHALL remain visible
-The API SHALL distinguish simulated publishing/effects, internal payout bookkeeping, status-only contract checks and protected media/files from real external execution or clause evidence.
+The API SHALL preserve the current Marketing application and internal queue boundary without exposing retired account-based publication, contract or settlement actions. An accepted application, an original queue attempt with unknown outcome, a genuine internal Broker acknowledgment and an external publication SHALL NOT be treated as equivalent. Historical contract status and protected media or files SHALL NOT be represented as current clause evidence or external execution.
 
-#### Scenario: No publishing provider is configured
-- **WHEN** a user prepares or executes publication
-- **THEN** a plan can be stored but no real publication success is claimed
+#### Scenario: Internal queue provider is not configured
+- **WHEN** a user tries to confirm internal enqueue without an enabled, available provider
+- **THEN** the operation SHALL NOT create a new delivery or claim success
+
+#### Scenario: Workbench and dialogue use the same authorized marketing flow
+- **WHEN** the original applicant explicitly submits an exact approved draft and a named operator with current authority for the original department confirms the associated frozen application
+- **THEN** both surfaces SHALL use the same current domain operations, preserving the original key and receipt without granting cross-actor access or sending to an external platform
+
+#### Scenario: The old generic Studio action is requested
+- **WHEN** a caller requests a new generic publish-plan command
+- **THEN** the retired command SHALL be unavailable and SHALL NOT write a plan, confirm an application or enqueue a message
