@@ -86,7 +86,9 @@ class MarketingRpcReferenceConfigurationTest {
             assertThat(context.getBeansOfType(ListingMasterRpcService.class))
                     .containsOnlyKeys("listingMasterRpcServiceBridge");
             assertThat(context.getBean(ListingMasterRpcService.class)).isSameAs(listing);
-            assertThat(context.getBean(MediaWorkerRpcService.class)).isSameAs(media);
+            assertThat(context.getBeansOfType(MediaWorkerRpcService.class))
+                    .containsOnlyKeys("mediaWorkerRpcServiceBridge")
+                    .containsEntry("mediaWorkerRpcServiceBridge", media);
             for (String bridge : Set.of("listingMasterRpcServiceBridge", "mediaWorkerRpcServiceBridge",
                     "authPermissionRpcServiceBridge")) {
                 assertThat(context.getBeanFactory().getBeanDefinition(bridge).isPrimary()).isTrue();
@@ -99,8 +101,12 @@ class MarketingRpcReferenceConfigurationTest {
             assertThat(ReflectionTestUtils.getField(context.getBean(MarketingTools.class), "listingReadClient"))
                     .isSameAs(client);
             var mcp = context.getBean(MarketingMcpTools.class);
-            assertThat(ReflectionTestUtils.getField(mcp, "mediaWorkerRpcService")).isSameAs(media);
-            assertThat(ReflectionTestUtils.getField(mcp, "campaignLifecycleService")).isNotNull();
+            // 文案工具不连图片 Worker；独立媒体能力仍由上面的分布式桥保留。
+            assertThat(ReflectionUtils.findField(MarketingMcpTools.class, null, MediaWorkerRpcService.class)).isNull();
+            assertThat(ReflectionTestUtils.getField(mcp, "marketingAssetService"))
+                    .isSameAs(context.getBean(MarketingAssetService.class));
+            assertThat(ReflectionTestUtils.getField(mcp, "campaignLifecycleService"))
+                    .isSameAs(context.getBean(CampaignLifecycleService.class));
 
             RequestContextHolder.resetRequestAttributes();
             assertThat(A2aCredentialContext.snapshot()).isNull();
