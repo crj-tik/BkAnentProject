@@ -39,6 +39,7 @@ flowchart TD
     PLAN & FIXED & EVIDENCE -.-> FIRST["多因素首轮联调通过<br/>两种授权各 120 题，无补检"]
     FIRST -.-> GAP["T18 补检闭环本地通过<br/>一次双路补检、合池复核、一次重排"]
     GAP & LEGACY -.-> MATRIX["T20 兼容与安全本地通过<br/>两种授权、旧客户端与补检路径"]
+    GAP & LEGACY -.-> LOAD["T22 本地负载与故障已联调<br/>正常拒绝已修复，记忆延迟待复核"]
     T06 --> DEV["T05-DEV 未通过<br/>最近一次 12 题前五不一致"]
     DEV --> T07[T07 中文规范化] & T08[T08 查询理解] & T09[T09 账本批读]
     DEV --> T10[T10 预算与取消] & T11[T11 策略开关] & T12[T12 证据覆盖]
@@ -64,7 +65,7 @@ flowchart TD
     classDef pending fill:#f1f5f9,stroke:#94a3b8,color:#334155
     class T01,T02,T04,T03,T06 passed
     class DEV blocked
-    class FLOW,FIXED,UNDERSTAND,PLAN,EVIDENCE,FIRST,GAP,LEGACY,MATRIX local
+    class FLOW,FIXED,UNDERSTAND,PLAN,EVIDENCE,FIRST,GAP,LEGACY,MATRIX,LOAD local
     class LIVE,T07,T08,T09,T10,T11,T12,T13,T14,T15,T16,T17,T18,T19,T20,T21,T22,T23,T24,T25,T26,CI,Merge,Main,Done pending
 ~~~
 
@@ -128,6 +129,8 @@ flowchart TD
 ## 6. 同一候选制品的三组独立验收
 
 **2026-12-23 T20 本地联调**　T18 补检与 T19 默认路径本地通过后，在测试进程让同一批旧客户端调用增强路径。每种授权各测 12 种模式与失败策略组合、4 类召回前拒绝、6 类依赖异常，以及授权范围交集、补取、真源变化、账号撤回和重排前私有许可。结果与边界见[兼容与安全联调](../../../docs/rag-listing-functional-flow.md#t20-兼容与安全联调)。真实 T05、T13 和正式 T18、T19 仍待通过。本地结果不计正式验收，不消耗独立备用复验机会。
+
+**2026-12-23 T22 本地联调**　复用 T03 的三轮负载与两种授权，对照冻结原版和本地补检路径。双路改为成对申请名额后，混合负载中两版均无非预期拒绝。慢任务、取消、补检限额、私有记忆隔离与故障恢复已验证。记忆尾延迟超出本地参考线，保留 KI-430，详见[本地性能与故障记录](../../../docs/rag-t22-local-load.md)。正式 T22、T23 保持待验。
 
 - [ ] 6.1 T20（依赖 T18、T19）执行 F 与原版客户端的兼容和安全矩阵。两种授权配置分别验证，覆盖请求签名不符、授权撤回、私有候选禁止外发、越权和硬过滤、领域补取与真源变化。对外字段和异常符合 T01，安全违例为零。
 - [ ] 6.2 T21（依赖 T18）由评测方按 D7 在独立封存集对照 A 至 F，出具分组覆盖、无依据判满、排名、置信区间和损失归因。结论必须标通过、失败或样本不足，不得剔除失败请求。

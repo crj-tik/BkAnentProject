@@ -10,16 +10,19 @@ import java.util.concurrent.*;
 
 /** 按计划逐批调度双路。调用线程负责协调，工作池内的任务绝不等待同池的其他任务。 */
 final class RagListingDispatcher {
+    private static final long MAX_ADMISSION_NANOS = TimeUnit.MILLISECONDS.toNanos(50);
     record Timed<T>(T value, long millis) { }
     record Recall(Timed<List<RecallHit>> keywords, Timed<List<RecallHit>> vectors) { }
 
     private final ThreadPoolExecutor workers;
     private final Semaphore slots;
+    private final Semaphore waiting;
 
     RagListingDispatcher(ThreadPoolExecutor workers) {
         this.workers = workers;
         // 所有试点请求共享上限，至少留一个工作线程给其他空间。
-        slots = new Semaphore(workers.getMaximumPoolSize() - 1);
+        slots = new Semaphore(workers.getMaximumPoolSize() - 1, true);
+        waiting = new Semaphore(workers.getMaximumPoolSize());
     }
 
     Recall recall(RagListingBudget budget, Callable<List<RecallHit>> keyword, Callable<List<RecallHit>> vector) {
@@ -29,39 +32,70 @@ final class RagListingDispatcher {
                     one(budget, RagStage.VECTOR, deadline, vector));
         }
         var completed = new LinkedBlockingQueue<Job<List<RecallHit>>>();
-        var k = submit(budget, RagStage.KEYWORD, deadline, keyword, completed);
+        // KI-429 两路一起取得名额，避免临时只剩一个名额时先派发再丢弃关键词结果。
+        long queued = acquire(budget, deadline, 2);
+        Job<List<RecallHit>> k = null;
         Job<List<RecallHit>> v = null;
         try {
-            v = submit(budget, RagStage.VECTOR, deadline, vector, completed);
+            k = submit(budget, RagStage.KEYWORD, deadline, keyword, completed, queued);
+            v = submit(budget, RagStage.VECTOR, deadline, vector, completed, System.nanoTime());
             // 先处理已完成的一路，避免慢关键词路掩盖向量路的权限或依赖错误。
             var first = take(budget, deadline, completed);
             var firstResult = first.result();
             var secondResult = take(budget, deadline, completed).result();
             return first == k ? new Recall(firstResult, secondResult) : new Recall(secondResult, firstResult);
-        } catch (RuntimeException failure) {
+        } catch (RuntimeException | Error failure) {
             budget.stop();
-            k.abort(budget);
-            if (v != null) v.abort(budget);
+            abort(k, budget);
+            abort(v, budget);
             throw failure;
         }
     }
 
     <T> Timed<T> one(RagListingBudget budget, RagStage stage, long deadline, Callable<T> action) {
         var completed = new LinkedBlockingQueue<Job<T>>();
-        var task = submit(budget, stage, deadline, action, completed);
+        long queued = acquire(budget, deadline, 1);
+        Job<T> task = null;
         try {
+            task = submit(budget, stage, deadline, action, completed, queued);
             return take(budget, deadline, completed).result();
-        } catch (RuntimeException failure) {
+        } catch (RuntimeException | Error failure) {
             budget.stop();
-            task.abort(budget);
+            abort(task, budget);
             throw failure;
         }
     }
 
-    private <T> Job<T> submit(RagListingBudget budget, RagStage stage, long deadline, Callable<T> action,
-                              BlockingQueue<Job<T>> completed) {
+    private long acquire(RagListingBudget budget, long deadline, int count) {
         budget.remaining(deadline);
-        long enqueued = System.nanoTime();
+        long queued = System.nanoTime();
+        try {
+            // 仅协调线程等待。限时、限人数，已排队的双路请求不被后来的单任务抢占。
+            if (slots.tryAcquire(count, 0, TimeUnit.NANOSECONDS)) return queued;
+            if (!waiting.tryAcquire()) throw rejected(budget);
+            try {
+                long wait = Math.min(MAX_ADMISSION_NANOS, budget.remaining(deadline));
+                if (slots.tryAcquire(count, wait, TimeUnit.NANOSECONDS)) return queued;
+                budget.remaining(deadline);
+                throw rejected(budget);
+            } finally {
+                waiting.release();
+            }
+        } catch (InterruptedException failure) {
+            Thread.currentThread().interrupt();
+            throw new RagException(RagErrorCode.TIMEOUT);
+        }
+    }
+
+    private void abort(Job<?> task, RagListingBudget budget) {
+        // 只有提交成功才转交名额。未提交的由协调线程归还，运行中的仍等实际退出。
+        if (task == null) slots.release();
+        else task.abort(budget);
+    }
+
+    private <T> Job<T> submit(RagListingBudget budget, RagStage stage, long deadline, Callable<T> action,
+                              BlockingQueue<Job<T>> completed, long enqueued) {
+        budget.remaining(deadline);
         var job = new Job<>(() -> {
             long start = System.nanoTime();
             try (var ignored = RagHttpDeadline.until(deadline, () -> budget.remaining(deadline))) {
@@ -79,12 +113,10 @@ final class RagListingDispatcher {
                 }
             }
         }, completed);
-        if (!slots.tryAcquire()) throw rejected(budget);
         try {
             workers.execute(job);
             return job;
         } catch (RejectedExecutionException failure) {
-            slots.release();
             throw rejected(budget);
         }
     }

@@ -5,6 +5,7 @@ import com.bkanent.rag.storage.RagSpaceDefinition.Limits;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.util.List;
 import java.util.concurrent.*;
@@ -103,10 +104,65 @@ class RagListingDispatcherTest {
             assertTrue(interrupted.await(2, SECONDS));
             assertEquals(1, budget.stats().cancelled());
             var next = budget();
+            var partial = new AtomicInteger();
             assertEquals(RagErrorCode.DEPENDENCY_UNAVAILABLE, assertThrows(RagException.class,
-                    () -> dispatcher.recall(next, () -> { release.await(); return keyword; }, () -> vector)).code());
+                    () -> dispatcher.recall(next, () -> { partial.incrementAndGet(); return keyword; }, () -> vector)).code());
             assertEquals(1, next.stats().rejected());
+            assertEquals(0, partial.get());
             assertEquals("other", workers.submit(() -> "other").get(2, SECONDS));
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
+    void pairWaitUsesTheOriginalDeadlineAndReturnsBothPermitsBeforeSubmit() {
+        var budget = budget();
+        var entered = new AtomicInteger();
+        // 只余一个名额。模拟等到另一个名额释放时请求已过期，不能再派发任一路。
+        var slots = new Semaphore(1, true) {
+            @Override public boolean tryAcquire(int permits, long timeout, TimeUnit unit) throws InterruptedException {
+                assertEquals(2, permits);
+                if (timeout > 0) {
+                    assertTrue(unit.toMillis(timeout) <= 50);
+                    now.set(budget.recall());
+                    release();
+                }
+                return super.tryAcquire(permits, timeout, unit);
+            }
+        };
+        ReflectionTestUtils.setField(dispatcher, "slots", slots);
+        var error = assertThrows(RagException.class, () -> dispatcher.recall(budget,
+                () -> { entered.incrementAndGet(); return keyword; }, () -> vector));
+        assertEquals(RagErrorCode.TIMEOUT, error.code());
+        assertEquals(0, entered.get());
+        assertEquals(0, workers.getTaskCount());
+        assertEquals(2, slots.availablePermits());
+        assertEquals(0, budget.stats().rejected());
+    }
+
+    @Test
+    void rejectingSecondSubmissionRollsBackOnlyTheUnstartedPair() throws Exception {
+        var ready = new CountDownLatch(3);
+        var release = new CountDownLatch(1);
+        var slots = (Semaphore) ReflectionTestUtils.getField(dispatcher, "slots");
+        try {
+            for (int i = 0; i < 3; i++) workers.submit(() -> { ready.countDown(); release.await(); return null; });
+            assertTrue(ready.await(2, SECONDS));
+            // 队列只剩一个位置。首路已经提交，第二路被执行器拒绝，两者归还路径不同。
+            var filler = workers.submit(() -> { });
+            for (int i = 0; i < 2; i++) {
+                var budget = budget();
+                assertEquals(RagErrorCode.DEPENDENCY_UNAVAILABLE, assertThrows(RagException.class,
+                        () -> dispatcher.recall(budget, () -> keyword, () -> vector)).code());
+                assertEquals(1, budget.stats().cancelled());
+                assertEquals(1, budget.stats().rejected());
+                assertEquals(2, slots.availablePermits());
+                assertEquals(1, workers.getQueue().size());
+            }
+            release.countDown();
+            filler.get(2, SECONDS);
+            assertEquals(vector, dispatcher.recall(budget(), () -> keyword, () -> vector).vectors().value());
         } finally {
             release.countDown();
         }

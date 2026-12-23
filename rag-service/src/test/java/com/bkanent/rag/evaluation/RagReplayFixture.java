@@ -136,6 +136,9 @@ final class RagReplayFixture implements AutoCloseable, RagSpaceRegistry {
         }
     }
 
+    /** 供本地负载测试对只读账本逐次计数，仍使用本轮的隔离 H2 数据库。 */
+    javax.sql.DataSource ledgerSource() { return db; }
+
     long ledgerReads() {
         return jdbc.queryForObject("""
                 SELECT COALESCE(SUM(EXECUTION_COUNT),0) FROM INFORMATION_SCHEMA.QUERY_STATISTICS
