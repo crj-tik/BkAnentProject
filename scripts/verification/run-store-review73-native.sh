@@ -6,21 +6,30 @@ cd "$(dirname "$0")/../.."
 root=$PWD
 p="$root/scripts/verification"
 mode="${1:---both}"
-[[ $# -le 1 && ( "$mode" == --both || "$mode" == --simulated || "$mode" == --http-source-denied || "$mode" == --analytics-compat || "$mode" == --studio-entry-identity ) ]] || exit 64
+[[ $# -le 1 && ( "$mode" == --both || "$mode" == --simulated || "$mode" == --http-source-denied || "$mode" == --analytics-compat || "$mode" == --studio-entry-identity || "$mode" == --studio-interview-turns ) ]] || exit 64
 [[ "${BK_REVIEW73_ISOLATED_NATIVE:-0}" == 1 ]] || { echo '拒绝：仅限已获准隔离回环验收。' >&2; exit 64; }
 artifact_root="$(realpath "${BK_REVIEW73_ARTIFACT_ROOT:-$root}")"
 front=
+if [[ "$mode" == --studio-interview-turns ]]; then
+    [[ "${BK_STUDIO52_INTERVIEW_NATIVE:-0}" == 1 ]] || exit 64
+    old_interview="$(realpath "${BK_STUDIO52_OLD_INTERVIEW_JAR:?提供独立原 Interview 制品}")"
+    [[ -f "$old_interview" && "$old_interview" != "$(realpath "$artifact_root/interview-service/target/interview-service-1.0.0-SNAPSHOT.jar")" ]]
+    [[ "${BK_STUDIO52_OLD_INTERVIEW_SHA:-}" =~ ^[0-9a-f]{64}$ &&
+       "$(sha256sum "$old_interview" | cut -d' ' -f1)" == "$BK_STUDIO52_OLD_INTERVIEW_SHA" ]]
+fi
 if [[ "$mode" == --analytics-compat ]]; then
     analytics_callbacks="$(realpath "${BK_REVIEW72_CALLBACK_RESULT:?提供受控工具回调 JSON 结果}")"
     [[ -s "$analytics_callbacks" && -f "$analytics_callbacks" ]]
 fi
-if [[ "$mode" != --http-source-denied && "$mode" != --analytics-compat && "$mode" != --studio-entry-identity ]]; then
+if [[ "$mode" != --http-source-denied && "$mode" != --analytics-compat && "$mode" != --studio-entry-identity && "$mode" != --studio-interview-turns ]]; then
     front="$(realpath "${BK_REVIEW73_FRONTEND_DIR:?提供已验复盘前端候选}")"
     [[ -s "$front/tests/store-review-73-signed-gateway.browser.mjs" && -f "$front/node_modules/vite/bin/vite.js" ]]
     : "${PLAYWRIGHT_MODULE:?需要本机 Playwright 入口}" "${CHROMIUM_BIN:?需要本机 Chromium}"
     [[ -r "${PLAYWRIGHT_MODULE#file://}" && -x "$CHROMIUM_BIN" ]]
 fi
-for pkg in auth-service agent-service platform-operations-service gateway listing-master-service; do
+products=(auth-service agent-service platform-operations-service gateway listing-master-service)
+[[ "$mode" != --studio-interview-turns ]] || products=(auth-service gateway interview-service)
+for pkg in "${products[@]}"; do
     [[ -s "$artifact_root/$pkg/target/$pkg-1.0.0-SNAPSHOT.jar" ]] || { printf '缺少本地打包制品 %s\n' "$pkg" >&2; exit 66; }
 done
 logs_parent="$(realpath "${BK_REVIEW73_LOG_PARENT:-/tmp}")"
@@ -177,6 +186,10 @@ user review72-ranking on >$ranking_secret ~platform-operations:review72:* +exist
 REDIS
 fi
 start_sale_redis warm
+if [[ "$mode" == --studio-interview-turns ]]; then
+    source "$p/packaged-studio52-native.sh"
+    interview52_prepare
+fi
 
 cat > "$w/auth.yml" <<YML
 spring:
@@ -214,7 +227,7 @@ auth:
         service: gateway
         public-key: $(cat "$w/gateway.pub")
         operations: [RESOLVE_REQUEST_AUTHORIZATION]
-        audiences: [auth-service, agent-service, platform-operations-service, listing-master-service]
+        audiences: [auth-service, agent-service, platform-operations-service, listing-master-service${interview52_audience:-}]
       agent-rehearsal:
         service: agent-service
         public-key: $(cat "$w/agent.pub")
@@ -382,6 +395,7 @@ gateway:
       auth-service: auth-service
       agent-service: agent-service
       platform-operations-service: platform-operations-service
+${interview52_gateway_audience:-}
   rate-limit:
     enabled: false
 spring:
@@ -399,6 +413,7 @@ spring:
             - id: platform-operations-service
               uri: http://127.0.0.1:$platformport
               predicates: [Path=/platform-operations/**]
+${interview52_gateway_route:-}
 dubbo:
   reference:
     com.bkanent.common.rpc.AuthPermissionRpcService:
@@ -510,6 +525,10 @@ done
 echo 'UREVIEW73_REAL_AUTH_PRINCIPAL_AND_AUTHORIZATION_CODEC_MATCH'
 boot gateway gateway "$gwport" "$gwrpc" main "${auth_rpc_args[@]}" "--spring.config.location=file:$w/gateway.yml"
 wait_http gateway "$gwport" /auth/health
+if [[ "$mode" == --studio-interview-turns ]]; then
+    interview52_run
+    exit 0
+fi
 
 if [[ "$mode" == --analytics-compat ]]; then
     record_analytics_facts() {

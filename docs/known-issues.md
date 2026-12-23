@@ -415,6 +415,8 @@
 
 **2026-10-15部分修正**：回复查询先按sessionId/原reqId读取已持久化INTERVIEWER脱敏正文及CLOSE动作，之后才查询会话命名空间内的15分钟缓存，避免原全局reqId查到另一会话响应。未找到时不再提示换新编号重试。WAIT/处理中/失败仍无完整持久回执，保持OPEN；前端保留原请求与回答并先查回执。本次仅增加只读查询，不新增transition、不推进状态、不调用模型；compile通过不代替运行/并发验证。
 
+**2026-12-23隔离补证**：[Studio 5.2 R2](../openspec/changes/implement-studio-v2/interview-receipt-acceptance.md)已由同库两实例和真实冷启证明新话轮可查原编号的完整状态及已知正文，不再依赖单实例终态缓存。保留旧件只读事实，不补造旧 WAIT、处理中或失败回执；旧历史入口范围、Work 至场次关联及正式部署仍未完成，本条不关闭。
+
 ## KI-13 [OPEN·P3] 行业大脑 Milvus 集合未建设
 
 **现象**：访前预读缓存（`interview_session.industry_brain_cache`）无填充来源，访中「听懂」能力完全依赖 live-probe 技能 prompt 自身。接口先行、语料运营未启动（见 design.md Open Questions）。

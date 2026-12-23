@@ -135,9 +135,9 @@ baseArtifactRefs 由服务端检查 owner/work/series/version/revisionId并装�
 
 ## 未完成对接
 
-旧版账号发布和选定结算不再作为实施范围；现行 V2 发布证据与原计划差异见 [Studio 核对表](../openspec/changes/implement-studio-v2/current-entry-audit.md)。尚待核对保留直写路径的等价检查、工作到原访谈的可信关联与耐久话轮回执、明确的受保护文件及媒体投影、实际领域列表和权限状态。`/works/{id}/interview-entry`、`/files/{id}/content` 当前不存在；不得提供公开存储或 ticket URL 作为替代。
+旧版账号发布和选定结算不再作为实施范围；现行 V2 发布证据与原计划差异见 [Studio 核对表](../openspec/changes/implement-studio-v2/current-entry-audit.md)。保留直写的现行范围见核对表；Studio 到原访谈的可信关联、明确的受保护文件及媒体投影、工作和待决策的列表边界仍按各自待定范围处理。`/works/{id}/interview-entry`、`/files/{id}/content` 当前不存在；不得提供公开存储或 ticket URL 作为替代。
 
-访谈 `/interviews/{sessionId}/replies/{reqId}` 已改为先查本场持久 INTERVIEWER 回答，再查会话命名空间内的15分钟缓存。它不会推进状态或调用模型。WAIT/处理中/失败的完整回执仍未持久化，保持 KI-12 未完成状态。前端找不到回执时保留原请求，禁止提示换新编号盲重发。
+访谈使用现行本人的授权场次列表、按用途领取内存凭据，并从 `GET /interviews/{sessionId}/replies/{reqId}` 读取原请求。新话轮优先读取持久回执；旧话轮只读现有原答复或原有会话缓存，未完成事实不补造。查询不会推进状态或调用模型；找不到或结果未明不能换新编号盲重发。见[客户端契约](interview-credential-client-contract.md)及[实际验收](../openspec/changes/implement-studio-v2/interview-receipt-acceptance.md)。本轮未建立 Work 与访谈场次绑定，5.2 尚未关闭。
 
 ## 发布、验证与回退
 

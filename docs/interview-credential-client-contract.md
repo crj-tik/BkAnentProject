@@ -34,4 +34,8 @@ Content-Type: application/json
 
 浏览器原生 `EventSource` 无法设置 `Authorization` 和 `X-Ticket` 自定义请求头，因此应使用 `fetch` 与 `ReadableStream` 读取流，并在请求头中同时传入登录访问令牌和 `X-Ticket`。`POST /interviews/{sessionId}/turns` 的事件流和 `GET /interviews/{sessionId}/stream` 都遵守同一凭据规则。长连接会在凭据撤销或到期后停止；客户端应关闭 reader 并要求用户重新领取。
 
-本仓库没有 Interview 浏览器 UI，故此文描述服务端已实现的调用契约；真实页面的领取、内存态保存、fetch 流解析及到期恢复仍需由前端仓库完成并验收。
+话轮 POST 使用客户端原请求号，既有请求头/请求体优先级不变。对新话轮，使用有效 READ 凭据 GET `/interviews/{sessionId}/replies/{reqId}` 可读取 `reqId`、`reply`、`closed`、`status` 与可选 `errorCode`。状态为 `PROCESSING`、`WAIT`、`COMPLETED`、`FAILED` 或 `OUTCOME_UNKNOWN`。旧已知正文仍可按旧回执形状读取；没有完成证据的旧记录不补造新状态。GET 不执行模型或推进访谈。断线、未找到或结果未知时保留原请求号，只读查询，不自动重提原文字，也不换号发送；拟开展有意的新话轮前仍检查当前会话状态与操作权限。
+
+SSE 保留旧消息、WAIT、结束与错误形状。话轮已受理后仍复核原 RESPOND 再发送私人回复；若凭据在生成中失效，原流不交付正文，原事务和回执不因此重放。仍获授权的人可重新领取 READ 来检查原结果。当前已完成旧记录的授权内 POST 回显只读，不再次执行业务（兼容范围尚未调整）。
+
+本仓库没有 Interview 浏览器 UI。[Studio 5.2 隔离验收](../openspec/changes/implement-studio-v2/interview-receipt-acceptance.md)分别记录受控浏览器和真实 Gateway 后端证据；不宣称浏览器已经与目标 Gateway 联机或已部署。

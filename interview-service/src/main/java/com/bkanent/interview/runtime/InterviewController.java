@@ -28,15 +28,12 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import reactor.core.publisher.Flux;
-import reactor.core.publisher.Sinks;
 
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentMap;
 
 /**
  * 运行面 REST/SSE：前端经 gateway `/interviews/**` 直连，不经过 Supervisor。
@@ -49,9 +46,6 @@ import java.util.concurrent.ConcurrentMap;
 @RequestMapping("/interviews")
 public class InterviewController {
 
-    /** SSE 终态暂存时长（断线续取窗口，对齐 supervisor_stream_events 惯例）。 */
-    private static final Duration TERMINAL_TTL = Duration.ofMinutes(15);
-
     private final InterviewRuntimeService runtimeService;
     private final InterviewSessionStateMachine stateMachine;
     private final InterviewSessionMapper sessionMapper;
@@ -63,8 +57,7 @@ public class InterviewController {
     private final com.bkanent.interview.service.InterviewAuthorizationService authorizationService;
     private final InterviewParticipantTicketService participantTicketService;
 
-    /** 断线续取：reqId → 终态响应（含过期时间，惰性清理）。 */
-    private final ConcurrentMap<String, TerminalReply> terminalReplies = new ConcurrentHashMap<>();
+    private final InterviewTurnReceiptService turnReceipts;
 
     @org.springframework.beans.factory.annotation.Autowired
     public InterviewController(InterviewRuntimeService runtimeService,
@@ -76,7 +69,8 @@ public class InterviewController {
                                InterviewParticipantService participantService,
                                InterviewAuthorizationProperties authorizationProperties,
                                com.bkanent.interview.service.InterviewAuthorizationService authorizationService,
-                               InterviewParticipantTicketService participantTicketService) {
+                               InterviewParticipantTicketService participantTicketService,
+                               InterviewTurnReceiptService turnReceipts) {
         this.runtimeService = runtimeService;
         this.stateMachine = stateMachine;
         this.sessionMapper = sessionMapper;
@@ -87,6 +81,21 @@ public class InterviewController {
         this.authorizationProperties = authorizationProperties;
         this.authorizationService = authorizationService;
         this.participantTicketService = participantTicketService;
+        this.turnReceipts = turnReceipts;
+    }
+
+    public InterviewController(InterviewRuntimeService runtimeService,
+                               InterviewSessionStateMachine stateMachine,
+                               InterviewSessionMapper sessionMapper,
+                               InterviewPrepService prepService,
+                               InterviewDirectorCommandMapper directorCommandMapper,
+                               com.bkanent.interview.service.InterviewReportService reportService,
+                               InterviewParticipantService participantService,
+                               InterviewAuthorizationProperties authorizationProperties,
+                               com.bkanent.interview.service.InterviewAuthorizationService authorizationService,
+                               InterviewParticipantTicketService participantTicketService) {
+        this(runtimeService, stateMachine, sessionMapper, prepService, directorCommandMapper, reportService,
+                participantService, authorizationProperties, authorizationService, participantTicketService, null);
     }
 
     public InterviewController(InterviewRuntimeService runtimeService,
@@ -218,10 +227,6 @@ public class InterviewController {
         } catch (AuthzException denied) {
             return ApiResponse.fail(denied.code().name(), "当前身份不能邀请受访者");
         }
-    }
-
-    /** SSE 终态暂存条目。 */
-    private record TerminalReply(String reply, boolean closed, Instant expiresAt) {
     }
 
     // ---------- 双入口之一：表单式开台（与 A2A 共用 InterviewPrepService） ----------
@@ -423,7 +428,7 @@ public class InterviewController {
 
     /**
      * 受访者话轮提交（x-req-id 幂等；SSE 流式回复）。
-     * 终态响应按 reqId 暂存 15 分钟：流断后经 GET /{sessionId}/replies/{reqId} 取回。
+     * 流中断只能读取同场原请求回执，不因再次连接重新推进话轮。
      */
     @PostMapping(value = "/{sessionId}/turns", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public Flux<ServerSentEvent<String>> submitTurn(
@@ -435,61 +440,62 @@ public class InterviewController {
         if (authFailure != null) {
             return reject(authFailure);
         }
-        if (Sanitizer.containsCredentialShape(reqId)
-                || request != null && Sanitizer.containsCredentialShape(request.idempotencyKey())) {
+        if (request == null || request.content() == null || request.content().isBlank()
+                || Sanitizer.containsCredentialShape(reqId) || Sanitizer.containsCredentialShape(request.idempotencyKey())) {
             return reject("INTERVIEW_REQUEST_ID_INVALID");
         }
         String idempotencyKey = (reqId != null && !reqId.isBlank()) ? reqId
                 : (request.idempotencyKey() != null && !request.idempotencyKey().isBlank()
                 ? request.idempotencyKey() : UUID.randomUUID().toString());
-
-        InterviewRuntimeService.TurnResult result = runtimeService.handleRespondentTurn(
-                sessionId, request.content(), idempotencyKey);
-
-        // 终态暂存（断线续取）：TTL 内前端可凭 reqId 重取
-        terminalReplies.put(sessionId + ":" + idempotencyKey, new TerminalReply(
-                result.reply() == null ? "" : result.reply(),
-                result.sessionClosed(), Instant.now().plus(TERMINAL_TTL)));
-
-        Sinks.Many<String> sink = Sinks.many().unicast().onBackpressureBuffer();
-        sink.tryEmitNext(result.reply() == null ? "" : result.reply());
-        if (result.sessionClosed()) {
-            sink.tryEmitNext("[CLOSED]");
+        if (idempotencyKey.length() > 200) return reject("INTERVIEW_REQUEST_ID_INVALID");
+        if (turnReceipts == null) return reject("INTERVIEW_AUTHORIZATION_UNAVAILABLE");
+        InterviewTurnReceiptService.Receipt receipt;
+        try {
+            receipt = turnReceipts.submit(sessionId, InterviewAuthorizationScope.requireActorId(),
+                    idempotencyKey, request.content(), () -> currentTurnAuthorizationFailure(sessionId, ticket));
+            // 原事务已完成仍保留；旧凭据在模型运行期间失效时不向旧流播出私密正文。
+            String currentFailure = currentTurnAuthorizationFailure(sessionId, ticket);
+            if (currentFailure != null) return reject(currentFailure);
+        } catch (InterviewTurnReceiptService.Conflict wrong) {
+            return reject("INTERVIEW_TURN_REQUEST_CONFLICT");
+        } catch (AuthzException expired) {
+            return reject("INTERVIEW_AUTHORIZATION_DENIED");
+        } catch (org.springframework.dao.DataAccessException | org.springframework.transaction.TransactionException unavailable) {
+            return reject("INTERVIEW_TURN_OUTCOME_UNKNOWN");
         }
-        sink.tryEmitComplete();
-        return sink.asFlux()
-                .map(data -> ServerSentEvent.<String>builder()
-                        .event("message")
-                        .data(data)
-                        .build());
+        return switch (receipt.status()) {
+            case FAILED, OUTCOME_UNKNOWN -> reject(receipt.errorCode());
+            case PROCESSING -> reject("INTERVIEW_TURN_PROCESSING");
+            // 保留现有 SSE message、空 WAIT 与 [CLOSED] 形状；真正状态从鉴权回执读取。
+            case WAIT, COMPLETED -> (receipt.closed() ? Flux.just(receipt.reply(), "[CLOSED]") : Flux.just(receipt.reply()))
+                    .map(data -> ServerSentEvent.<String>builder().event("message").data(data).build());
+        };
     }
 
-    /**
-     * 断线续取：按 reqId 取回暂存的终态响应（15 分钟窗口；未命中返回 404 语义）。
-     */
+    /** 同场同原键只读恢复；有 READ 票据也不能推进状态或调用模型。 */
     @GetMapping("/{sessionId}/replies/{reqId}")
     public ApiResponse<Map<String, Object>> reply(
             @PathVariable(name = "sessionId") Long sessionId,
             @PathVariable(name = "reqId") String reqId,
             @RequestHeader(value = "x-ticket", required = false) String ticket) {
-        if (Sanitizer.containsCredentialShape(reqId)) {
+        if (Sanitizer.containsCredentialShape(reqId) || reqId.length() > 200) {
             return ApiResponse.fail("INTERVIEW_REQUEST_ID_INVALID", "回执编号格式无效");
         }
         String authFailure = sessionAuthorizationFailure(sessionId, ticket, SessionPolicy.READ);
         if (authFailure != null) return ApiResponse.fail(authFailure, "当前身份不能读取此访谈回执");
-        // 惰性清理过期条目
-        terminalReplies.entrySet().removeIf(e -> e.getValue().expiresAt().isBefore(Instant.now()));
-        InterviewRuntimeService.TurnResult persisted = runtimeService.completedTurn(sessionId, reqId);
-        if (persisted != null) return ApiResponse.ok(Map.of("reqId", reqId, "reply", persisted.reply() == null ? "" : persisted.reply(), "closed", persisted.sessionClosed()));
-        TerminalReply cached = terminalReplies.get(sessionId + ":" + reqId);
-        if (cached == null) {
-            return ApiResponse.fail("INTERVIEW_REPLY_NOT_FOUND",
-                    "尚未找到本场原请求的完整回执，请保留原请求编号核对，不要重新提交");
+        if (turnReceipts == null) return ApiResponse.fail("INTERVIEW_AUTHORIZATION_UNAVAILABLE", "回执读取暂不可用");
+        try {
+            var durable = turnReceipts.read(sessionId, reqId);
+            if (durable != null) return ApiResponse.ok(durable.publicView());
+            InterviewRuntimeService.TurnResult persisted = runtimeService.completedTurn(sessionId, reqId);
+            if (persisted != null) return ApiResponse.ok(Map.of("reqId", reqId,
+                    "reply", persisted.reply() == null ? "" : persisted.reply(), "closed", persisted.sessionClosed()));
+        } catch (InterviewTurnReceiptService.Conflict wrongKey) {
+            return ApiResponse.fail("INTERVIEW_REPLY_NOT_FOUND", "未找到此场次的确切原请求");
+        } catch (org.springframework.dao.DataAccessException unavailable) {
+            return ApiResponse.fail("INTERVIEW_TURN_OUTCOME_UNKNOWN", "未能核对存储，请以原号码查询");
         }
-        return ApiResponse.ok(Map.of(
-                "reqId", reqId,
-                "reply", cached.reply(),
-                "closed", cached.closed()));
+        return ApiResponse.fail("INTERVIEW_REPLY_NOT_FOUND", "尚未找到本场原请求的完整回执，请保留原请求编号核对，不要重新提交");
     }
 
     /**
@@ -639,6 +645,12 @@ public class InterviewController {
                 .event("error")
                 .data(message)
                 .build());
+    }
+
+    private String currentTurnAuthorizationFailure(Long sessionId, String ticket) {
+        if (Instant.now().getEpochSecond() >= InterviewAuthorizationScope.expiresAtEpochSecond())
+            return "INTERVIEW_AUTHORIZATION_DENIED";
+        return sessionAuthorizationFailure(sessionId, ticket, SessionPolicy.RESPOND);
     }
 
     private String sessionAuthorizationFailure(Long sessionId, String ticket, SessionPolicy policy) {

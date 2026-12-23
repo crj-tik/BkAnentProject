@@ -387,7 +387,7 @@ public class InterviewRuntimeService {
             String response = chatModel.call(new Prompt(messages)).getResult().getOutput().getText();
             return response == null ? "" : response;
         } catch (Exception e) {
-            log.warn("Non-streaming retry failed for session {}: {}", session.getId(), e.getMessage());
+            log.warn("Non-streaming retry failed for session {} ({})", session.getId(), e.getClass().getSimpleName());
             return "";
         }
     }
@@ -404,7 +404,7 @@ public class InterviewRuntimeService {
             flux.doOnNext(sb::append).blockLast();
             return sb.toString();
         } catch (Exception e) {
-            log.warn("Streaming synthesis failed: {}", e.getMessage());
+            log.warn("Streaming synthesis failed ({})", e.getClass().getSimpleName());
             return "";
         }
     }
@@ -540,8 +540,11 @@ public class InterviewRuntimeService {
         turn.setPersistRetries(0);
         try {
             turnMapper.insert(turn);
-        } catch (org.springframework.dao.DuplicateKeyException e) {
-            log.debug("Duplicate turn persist ignored (session={}, key={})", sessionId, idempotencyKey);
+        } catch (org.springframework.dao.DuplicateKeyException duplicate) {
+            // 新回执事务必须证明原话轮确切落库，不把唯一键冲突吞掉再写作成功。
+            if (org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive())
+                throw duplicate;
+            log.debug("Duplicate interview turn persist ignored for session {}", sessionId);
         }
     }
 }
