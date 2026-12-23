@@ -2,6 +2,9 @@ package com.bkanent.agent.service.impl;
 
 import com.bkanent.agent.mcp.AgentMcpClient;
 import com.bkanent.agent.mcp.AgentMcpNames;
+import com.bkanent.agent.mcp.AgentMcpAuthorizationScope;
+import com.bkanent.common.authz.AuthzErrorCode;
+import com.bkanent.common.authz.AuthzException;
 import com.bkanent.agent.mcp.model.AgentMcpCallResult;
 import com.bkanent.agent.service.AgentCapabilityService;
 import com.bkanent.agent.service.AgentChatService;
@@ -60,6 +63,20 @@ public class AgentCapabilityServiceImpl implements AgentCapabilityService {
                 || request.platforms().stream().anyMatch(platform -> platform == null || platform.isBlank())
                 || request.prompt() == null || request.prompt().isBlank()) {
             throw new IllegalArgumentException("listingId, platforms and prompt are required to create a marketing draft");
+        }
+        // 旧接口没有会话委托，不能在远端拒绝前先占用模型或处理业务文案。
+        var invocation = AgentMcpAuthorizationScope.current();
+        if (invocation == null || !invocation.delegated()
+                || !AgentMcpNames.MARKETING_SERVER.equals(invocation.serverName())
+                || !AgentMcpNames.CREATE_MARKETING_CONTENT_DRAFT.equals(invocation.toolName())
+                || !"marketing.content.create.own".equals(invocation.operation())
+                || !AgentMcpNames.firstPartyAudience(AgentMcpNames.MARKETING_SERVER).equals(invocation.audience())) {
+            throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
+        }
+        invocation.entry().requireRunAssociation();
+        invocation.entry().session().requirePermission(invocation.operation());
+        if (!agentMcpClient.supportsUserDelegation(invocation.serverName())) {
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
         }
         String copywriting = agentChatService.call(
                 MARKETING_COPY_SYSTEM_PROMPT,

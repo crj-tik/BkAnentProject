@@ -15,7 +15,16 @@ public class MarketingAuthorizationIngressFilter extends AuthzIngressFilter {
 
     @Override protected boolean shouldNotFilter(jakarta.servlet.http.HttpServletRequest request) {
         // 精确服务路径由独立的 HR 验签控制器承接；关闭时没有路由，不授权任何用户动作。
-        return (request.getContextPath().isEmpty()
-                && com.bkanent.common.authz.HrHandoffIngress.PATH.equals(request.getRequestURI())) || super.shouldNotFilter(request);
+        if (request.getContextPath().isEmpty()
+                && com.bkanent.common.authz.HrHandoffIngress.PATH.equals(request.getRequestURI())) {
+            return true;
+        }
+        // 旧路由仍由网关按其原路径签名；别名也要打开相同的签名域上下文。
+        String path = com.bkanent.common.authz.AuthzWireCodec.validatePath(
+                request.getRequestURI().substring(request.getContextPath().length()));
+        if (path.equals("/promotions") || path.startsWith("/promotions/")) {
+            return false;
+        }
+        return super.shouldNotFilter(request);
     }
 }

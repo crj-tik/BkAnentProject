@@ -3,6 +3,7 @@ import hashlib
 from concurrent.futures import ThreadPoolExecutor
 import http.client
 import json
+import os
 import pathlib
 import struct
 import subprocess
@@ -25,6 +26,7 @@ finally:
 call,login=fixture['call'],fixture['login']
 target=(w/'application-v2-target').read_text().strip()
 queue_mode=(w/'application-v2-queue-probe').is_file()
+promotion76_mode=os.getenv('BK_MARKETING_PROMOTION_AUTH_NATIVE')=='1'
 loss_mode=(w/'application-v2-loss-probe').is_file()
 restore_mode=(w/'application-v2-site-restore-probe').is_file()
 derivative_site_mode=(w/'application-v2-derivative-site-probe').is_file()
@@ -144,6 +146,21 @@ def auth_up(value):
 def queue_uri(application, command):
     return '/marketing/publication/v2/applications/'+application+'/queue-confirmations/'+command
 
+def queue_preview(application,actor,expected=200):
+    data=call('/marketing/publication/v2/applications/'+application['applicationId']+'/queue-confirmation',
+              token=actor,expected=expected)
+    if expected!=200:
+        return data
+    assert data['applicationId']==application['applicationId']
+    assert data['applicationVersion']==application['applicationVersion']
+    assert data['draft']==application['draft'] and data['targetRef']==application['targetRef']
+    assert data['departmentId']==str(application['targetEvidence']['department'])
+    assert data['checkedAt']==application['acceptedAt']
+    assert data['materials']==[{k:x[k] for k in ('slot','version','contentHash')} for x in application['materials']]
+    assert set(data)==set(('applicationId','applicationVersion','draft','targetRef','departmentId','checkedAt',
+                            'materials','canConfirm','receipt'))
+    return data
+
 def queue_call(uri, actor, codes, body=None):
     # 验收要同时检查真实 HTTP 状态和原回执；未知不能经通用 helper 被误读为成功。
     conn=http.client.HTTPConnection('127.0.0.1',int(port),timeout=20)
@@ -165,7 +182,9 @@ readiness('/agent/supervisor/marketing-draft-runs/application-v2-isolated-no-suc
 if stage=='disabled':
     call(route,{'confirm':True},operator,method='PUT',expected=404)
     if queue_mode:
-        queue_call(queue_uri(str(uuid.uuid4()),str(uuid.uuid4())),operator,{404})
+        absent={'applicationId':str(uuid.uuid4())}
+        queue_call(queue_uri(absent['applicationId'],str(uuid.uuid4())),operator,{404})
+        if promotion76_mode:queue_preview(absent,operator,404)
         print('PUBLICATION_V2_QUEUE_NATIVE_DEFAULT_OFF_NO_WRITE_OK',flush=True)
     if loss_mode:
         call(loss_uri(str(uuid.uuid4())),token=operator,expected=404)
@@ -222,6 +241,13 @@ if queue_mode and stage in ('queue-not-sent','queue-fresh-retry','queue-unknown'
             _,replay=queue_call(item['route'],operator,{code},item.get('body'))
             assert replay.get('success') is (code==200) and replay['data']==item['receipt']
         queue_call(records['enqueued']['route'],broker,{403})
+        if promotion76_mode:
+            for item in records.values():
+                if isinstance(item,dict) and 'application' in item and 'receipt' in item:
+                    display=queue_preview(item['application'],operator)
+                    assert display['canConfirm'] is False and display['receipt']==item['receipt']
+            queue_preview(records['enqueued']['application'],broker,403)
+            print('PROMOTION76_NATIVE_V2_QUEUE_PREVIEW_ORIGINAL_ACK_UNKNOWN_AND_NOT_SENT_COLD_GET_ONLY_OK',flush=True)
         print('PUBLICATION_V2_QUEUE_NATIVE_COLD_ORIGINAL_RECEIPTS_AND_NO_ROLE_INHERITANCE_OK',flush=True)
         if loss_mode:
             site=json.loads((w/'application-v2-loss-warm.json').read_text())
@@ -412,6 +438,13 @@ if queue_mode:
     time.sleep(max(0,(expiry-datetime.now(timezone.utc)).total_seconds()+.10))
     records={}
     enqueued=queue_uri(first_application['applicationId'],str(uuid.uuid4()))
+    if promotion76_mode:
+        read_one=queue_preview(first_application,operator)
+        assert read_one['canConfirm'] is True and read_one['receipt'] is None
+        assert queue_preview(first_application,operator)==read_one
+        for forbidden in (broker,artist,reviewer):
+            queue_preview(first_application,forbidden,403)
+        print('PROMOTION76_NATIVE_V2_APPROVED_DRAFT_ACCEPTED_EXACT_REVIEW_AND_NAMED_DEPARTMENT_GET_ONLY_OK',flush=True)
     for forbidden in (broker,artist,reviewer):
         queue_call(enqueued,forbidden,{403})
     # 两个到达同一个原动作，最多一个握手。并发响应允许明确原键待核，完成后必须重放同一真回执。
@@ -423,6 +456,9 @@ if queue_mode:
     receipt=exact['data']
     assert exact.get('success') is True and receipt==got[0] and receipt['externalPublished'] is False
     assert receipt['status']=='ENQUEUED' and receipt['brokerAck'] is not None and receipt['brokerAck']['offset']==0
+    if promotion76_mode:
+        after_preview=queue_preview(first_application,operator)
+        assert after_preview['canConfirm'] is False and after_preview['receipt']==receipt
     for code,r in attempts:
         if code==409:
             assert r.get('code')=='QUEUE_OUTCOME_UNKNOWN' and r['data']['messageKey']==receipt['messageKey']

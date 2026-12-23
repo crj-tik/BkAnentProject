@@ -106,6 +106,9 @@ public class HttpAgentMcpClient implements AgentMcpClient {
         }
         McpSyncClient client = getRequiredClient(serverName);
         McpSchema.CallToolResult result = client.callTool(new McpSchema.CallToolRequest(toolName, arguments == null ? Map.of() : arguments));
+        if (MarketingMcpResult.supports(serverName, toolName)) {
+            return MarketingMcpResult.read(objectMapper, serverName, toolName, arguments, result);
+        }
         if (Boolean.TRUE.equals(result.isError())) {
             throw new IllegalStateException(extractText(result));
         }

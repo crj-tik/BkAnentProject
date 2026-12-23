@@ -28,6 +28,7 @@ import static com.bkanent.marketing.campaign.PublicationApplicationV2.*;
 @ConditionalOnProperty(name="marketing.publication.application-v2-queue.enabled",havingValue="true")
 public class AcceptedPublicationQueue {
     static final String ROUTE=ListingAcceptedPublicationCheck.ROOT+"{applicationId}/queue-confirmations/{commandId}";
+    private static final String PREVIEW=ListingAcceptedPublicationCheck.ROOT+"{applicationId}/queue-confirmation";
     private static final long CLAIM_MS=12_000;
     private final JdbcTemplate jdbc;
     private final ObjectMapper json;
@@ -53,6 +54,28 @@ public class AcceptedPublicationQueue {
         tx.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
         this.outside=new TransactionTemplate(manager);
         outside.setPropagationBehavior(TransactionDefinition.PROPAGATION_NOT_SUPPORTED);
+    }
+
+    @GetMapping(path=PREVIEW)
+    public ResponseEntity<ApiResponse<QueuePreview>> preview(@PathVariable("applicationId") String rawApp) {
+        var app=uuid(rawApp);
+        String path=ListingAcceptedPublicationCheck.ROOT+app+"/queue-confirmation";
+        var actor=scope(DEPT,"GET",path);
+        var accepted=ledger.readAccepted(app,actor.company());
+        var proof=accepted.value().evidence();
+        requireTarget(proof,actor);
+        var existing=byApplication(app.toString(),false);
+        if(existing.isPresent()&&!existing.get().evidenceHash().equals(accepted.digest()))throw conflict();
+        // 原具名部门只可核对本件冻结材料；不返回正文、图片、个人身份或可用于代办的票据。
+        var materials=proof.authorizations().stream().map(a->new MaterialVersion(a.material().slot().name(),
+                a.material().version(),a.material().contentHash())).toList();
+        var ref=proof.input().draft();
+        if(!actor.equals(scope(DEPT,"GET",path)))throw denied();
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(new QueuePreview(
+                app.toString(),accepted.value().applicationVersion(),proof.scope().targetRef(),
+                Long.toString(proof.targetEvidence().department()),proof.checkedAt().toString(),
+                new DraftVersion(ref.contentId(),ref.revision(),ref.contentHash()),materials,
+                existing.isEmpty()&&queues.getIfUnique()!=null,existing.map(Attempt::receipt).orElse(null))));
     }
 
     @PutMapping(path=ROUTE,consumes="application/json")
@@ -244,6 +267,10 @@ public class AcceptedPublicationQueue {
                 receipt.status(),"NOT_SENT".equals(receipt.status())?"原尝试未发送，重新核权后可申请确认":"原键结果未知，不重发",receipt));
     }
 
+    public record DraftVersion(String contentId,long revision,String contentHash) { }
+    public record MaterialVersion(String slot,long version,String contentHash) { }
+    public record QueuePreview(String applicationId,long applicationVersion,String targetRef,String departmentId,
+            String checkedAt,DraftVersion draft,List<MaterialVersion> materials,boolean canConfirm,Receipt receipt) { }
     public record BrokerAck(String topic,String broker,String id,int queue,long offset) { }
     public record Receipt(String applicationId,String messageKey,String receiptId,String status,boolean externalPublished,BrokerAck brokerAck) { }
     private record Proposal(String previous) { }

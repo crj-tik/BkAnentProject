@@ -34,7 +34,6 @@ import java.security.KeyPairGenerator;
 import com.bkanent.common.mcp.authz.McpAuthorizationContract;
 import com.bkanent.common.mcp.authz.McpAuthorizationScope;
 import com.bkanent.common.model.MarketingContentDTO;
-import com.bkanent.common.rpc.MediaWorkerRpcService;
 import com.bkanent.common.rag.RagCredentialContext;
 import com.bkanent.common.rpc.AuthPermissionRpcService;
 import com.bkanent.common.rpc.AuthenticatedPrincipal;
@@ -283,7 +282,7 @@ class CampaignLifecycleIntegrationTest {
         var own = List.of("marketing.campaign.prepare", "marketing.campaign.publish",
                 "marketing.content.read.own", "marketing.channel.douyin.publish");
         var mapper = new ObjectMapper().findAndRegisterModules();
-        var tools = new com.bkanent.marketing.mcp.MarketingMcpTools(marketingAssets, mediaProvider(), campaigns, mapper);
+        var tools = new com.bkanent.marketing.mcp.MarketingMcpTools(marketingAssets, campaigns, mapper);
         String targets = mapper.writeValueAsString(List.of(new CampaignTargetRequest("DOUYIN", accountId("DOUYIN"), Map.of())));
         com.bkanent.common.marketing.campaign.CampaignPlanResponse plan;
         try (var ignored = McpAuthorizationScope.open(verifiedMarketingContext(own, "marketing.campaign.prepare"))) {
@@ -352,6 +351,59 @@ class CampaignLifecycleIntegrationTest {
         assertEquals(200, mvc.perform(signedCampaignPost(preparePath, "42", 7L, own, prepare, key)).andReturn().getResponse().getStatus());
     }
 
+    @Test
+    void signedPromotionAliasPreservesOwnerPermissionsAndOriginalReceiptWithoutChangingLegacyDto() throws Exception {
+        var content = marketingAssets.getById(5L);
+        content.setOwnerUserId(42L);
+        content.setOwnerBrokerId(7L);
+        var key = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var mvc = listingEffectsMvc(key);
+        var mapper = new ObjectMapper().findAndRegisterModules();
+        byte[] draft = mapper.writeValueAsBytes(new CampaignPlanPrepareRequest(5L, List.of(),
+                List.of(new CampaignTargetRequest("douyin", 1L, Map.of())), null));
+        var permissions = List.of("marketing.campaign.prepare", "marketing.campaign.publish",
+                "marketing.campaign.read", "marketing.content.read.own", "marketing.channel.douyin.publish");
+        String alias = "/promotions/publish";
+
+        assertEquals(401, mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(alias)
+                .contentType(org.springframework.http.MediaType.APPLICATION_JSON).content(draft)
+                .header("X-User-Id", "42")).andReturn().getResponse().getStatus());
+        assertEquals(403, mvc.perform(signedCampaignPost(alias, "43", 7L, permissions, draft, key))
+                .andReturn().getResponse().getStatus());
+        assertEquals(403, mvc.perform(signedCampaignPost(alias, "42", 7L,
+                List.of("marketing.campaign.read", "marketing.content.read.own"), draft, key))
+                .andReturn().getResponse().getStatus());
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM marketing_campaign_plan", Integer.class));
+
+        byte[] legacy = "{\"listingId\":50,\"platforms\":[\"douyin\"]}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        var obsolete = mvc.perform(signedCampaignPost(alias, "42", 7L, permissions, legacy, key))
+                .andReturn().getResponse();
+        assertEquals(410, obsolete.getStatus());
+        assertEquals("LEGACY_CONTRACT_UNSUPPORTED", mapper.readTree(obsolete.getContentAsByteArray()).path("code").asText());
+        var prepared = mvc.perform(signedCampaignPost(alias, "42", 8L, permissions, draft, key))
+                .andReturn().getResponse();
+        assertEquals(200, prepared.getStatus(), prepared.getContentAsString());
+        var plan = mapper.readTree(prepared.getContentAsByteArray()).path("data");
+        assertEquals("SIMULATED", plan.path("dataMode").asText());
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM marketing_campaign_publish_attempt", Integer.class));
+
+        String confirm = "/promotions/" + plan.path("planId").asText() + "/confirm";
+        byte[] command = mapper.writeValueAsBytes(new CampaignConfirmRequest("signed-alias",
+                plan.path("planVersion").asInt(), plan.path("snapshotHash").asText()));
+        var accepted = mvc.perform(signedCampaignPost(confirm, "42", 8L, permissions, command, key))
+                .andReturn().getResponse();
+        assertEquals(200, accepted.getStatus(), accepted.getContentAsString());
+        var original = mapper.readTree(accepted.getContentAsByteArray()).path("data");
+        assertEquals("ACCEPTED", original.path("status").asText());
+        String receipt = "/promotions/receipts/" + original.path("receiptId").asText();
+        var same = mvc.perform(signedListingRequest(receipt, "42", false, key)).andReturn().getResponse();
+        assertEquals(200, same.getStatus(), same.getContentAsString());
+        assertEquals(original, mapper.readTree(same.getContentAsByteArray()).path("data"));
+        assertEquals(403, mvc.perform(signedListingRequest(receipt, "43", false, key))
+                .andReturn().getResponse().getStatus());
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM marketing_campaign_publish_attempt", Integer.class));
+    }
+
     private MockHttpServletRequestBuilder signedCampaignPost(String path, String actor, Long broker,
             List<String> permissions, byte[] body, KeyPair key) {
         long now = Instant.now().getEpochSecond();
@@ -382,7 +434,8 @@ class CampaignLifecycleIntegrationTest {
         var properties = new MarketingAuthorizationProperties();
         properties.setAuthorityPublicKeys(Map.of("auth-key", Base64.getEncoder().encodeToString(key.getPublic().getEncoded())));
         return MockMvcBuilders.standaloneSetup(new CampaignController(campaigns, campaignAssets,
-                        new CampaignContentReviewService(actorResolver, authorization, marketingAssets)))
+                        new CampaignContentReviewService(actorResolver, authorization, marketingAssets)),
+                        new LegacyPromotionsController(campaigns, campaignAssets, new ObjectMapper().findAndRegisterModules()))
                 .setControllerAdvice(new AuthzRestExceptionHandler(), new CampaignExceptionHandler())
                 .addFilters(new MarketingAuthorizationIngressFilter(properties)).build();
     }
@@ -424,9 +477,7 @@ class CampaignLifecycleIntegrationTest {
                     draft.contentType(), draft.copywriting(), draft.assetUrls(), draft.coverImageUrl(), draft.videoUrl(),
                     draft.versionNo(), draft.platformVariant(), draft.tags(), "DRAFT", "DRAFT"));
         });
-        @SuppressWarnings("unchecked") ObjectProvider<MediaWorkerRpcService> mediaProvider = mock(ObjectProvider.class);
-        when(mediaProvider.getIfAvailable()).thenReturn(null);
-        var marketingMcp = new com.bkanent.marketing.mcp.MarketingMcpTools(marketingAssets, mediaProvider, campaigns,
+        var marketingMcp = new com.bkanent.marketing.mcp.MarketingMcpTools(marketingAssets, campaigns,
                 new ObjectMapper().findAndRegisterModules());
         MarketingContentDraftsResponse drafts;
         try (var ignored = McpAuthorizationScope.open(marketingCreateContext())) {
@@ -648,7 +699,7 @@ class CampaignLifecycleIntegrationTest {
         assertTrue(campaigns.dispatchOne());
         assertEquals("OUTCOME_UNKNOWN", campaigns.findReceipt(unknownPlan.planId(), "unknown-request").status());
         var reconciled = new com.bkanent.marketing.mcp.MarketingMcpTools(marketingAssets,
-                mediaProvider(), campaigns, new ObjectMapper().findAndRegisterModules())
+                campaigns, new ObjectMapper().findAndRegisterModules())
                 .reconcileMarketingCampaignAttempt(originalAttemptId);
         assertEquals("SUCCESS", reconciled.status());
         assertEquals(originalAttemptId, reconciled.attempts().get(0).attemptId());
@@ -845,13 +896,6 @@ class CampaignLifecycleIntegrationTest {
 
     private long accountId(String platform) {
         return jdbc.queryForObject("SELECT id FROM marketing_campaign_account WHERE platform=?", Long.class, platform);
-    }
-
-    @SuppressWarnings("unchecked")
-    private ObjectProvider<MediaWorkerRpcService> mediaProvider() {
-        ObjectProvider<MediaWorkerRpcService> provider = mock(ObjectProvider.class);
-        when(provider.getIfAvailable()).thenReturn(null);
-        return provider;
     }
 
     private McpAuthorizationContract.Verified marketingCreateContext() {

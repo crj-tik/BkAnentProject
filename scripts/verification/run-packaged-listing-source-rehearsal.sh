@@ -51,6 +51,11 @@ dual_resubmit_day_probe="${BK_DUAL_RESUBMIT_DAY_STORE_PROBE:-0}"
 [[ "$registration_day_probe" == 0 || ( "$registration_day_probe" == 1 && "$mode" == --source-only ) ]] || exit 64
 root="$PWD"
 p="$root/scripts/verification"
+promotion76_native="${BK_MARKETING_PROMOTION_AUTH_NATIVE:-0}"
+promotion76_text_only="${BK_MARKETING_PROMOTION_TEXT_NATIVE:-0}"
+[[ "$promotion76_native" == 0 || ( "$promotion76_native" == 1 && "$application_v2_queue_probe" == 1 && "$application_v2_loss_probe" == 0 ) ]] || exit 64
+[[ "$promotion76_text_only" == 0 || ( "$promotion76_text_only" == 1 && "$promotion76_native" == 1 ) ]] || exit 64
+if [[ "$promotion76_native" == 1 ]]; then source "$p/packaged-promotion76-native.sh"; fi
 native_marketing=false
 native_listing=false
 native_customer=false
@@ -438,7 +443,7 @@ stop() {
     local original=$? pid
     if [[ "${hr_site_display_probe:-0}" == 1 || "${application_v2_loss_probe:-0}" == 1 || "${derivative_site_probe:-0}" == 1 ||
           "${hr_derivative_manager_probe:-0}" == 1 || "${hr_store_first_image_probe:-0}" == 1 ||
-          "${hr_trade_void_probe:-0}" == 1 || "${hr_repeat_probe:-0}" == 1 || "$ucid45_probe" == 1 ]]; then stop_site_native "$original"; fi
+          "${hr_trade_void_probe:-0}" == 1 || "${hr_repeat_probe:-0}" == 1 || "$ucid45_probe" == 1 || "$promotion76_native" == 1 ]]; then stop_site_native "$original"; fi
     for pid in "${app_pids[@]}" "${pids[@]}" ${redis_pid:-} ${broker:-} ${ns:-} ${sale_mysql_pid:-}; do kill "$pid" 2>/dev/null || true; done
     wait 2>/dev/null || true
     rm -rf -- "$w"
@@ -655,6 +660,10 @@ PY
 )
 for fragment in auth-redis auth-agent-trust auth-a2a listing-a2a marketing-a2a; do : > "$w/$fragment.yaml"; done
 if "$live_sale"; then start_live_sale_dependencies; prepare_live_sale_yaml; fi
+if [[ "$promotion76_native" == 1 ]]; then
+    promotion76_start_model
+    promotion76_prepare_pure_role
+fi
 hr_auth_props=(); hr_customer_props=(); hr_listing_props=(); hr_agent_props=(); hr_marketing_props=()
 hr_customer_rpc=(); hr_listing_rpc=(); hr_agent_rpc=(); hr_marketing_rpc=()
 if [[ "$hr_complete_probe" == 1 ]]; then
@@ -1087,7 +1096,7 @@ base=(--server.address=127.0.0.1 --spring.sql.init.mode=never
     --spring.cloud.nacos.config.import-check.enabled=false --spring.cloud.service-registry.auto-registration.enabled=false
     --spring.autoconfigure.exclude=com.alibaba.cloud.ai.a2a.autoconfigure.nacos.NacosA2aRegistryAutoConfiguration,com.alibaba.cloud.ai.a2a.autoconfigure.nacos.NacosA2aDiscoveryAutoConfiguration
     --dubbo.registry.address=N/A --dubbo.consumer.check=false --dubbo.consumer.lazy=true --dubbo.application.qos-enable=false
-    --spring.ai.deepseek.api-key=synthetic-loopback --spring.ai.deepseek.base-url=http://127.0.0.1:1
+    --spring.ai.deepseek.api-key=synthetic-loopback
     --management.health.elasticsearch.enabled=false)
 boot(){
     local mod="$1" config="$2" envdb="$3" http="$4" rpc="$5"; shift 5
@@ -1120,10 +1129,23 @@ boot(){
     # MySQL 配置只由本次临时实例生成，不允许沿用 H2 凭据或现有部署配置。
     if [[ -s "$w/$config-db.yaml" ]]; then defaults=(--spring.config.additional-location="file:$w/$config-db.yaml"); fi
     while [[ "${1:-}" == -D* ]]; do args+=("$1"); shift; done
+    local promotion76_provider_args=()
+    if [[ "$promotion76_native" == 1 && "$config" == marketing ]]; then
+        # 真 Dubbo 反例须先完成解码；保留默认编解码顺序，仅在隔离栈公布探针已有的精确格式。
+        promotion76_provider_args=(--dubbo.protocol.prefer-serialization=fastjson2,hessian2,fastjson2ctor)
+    fi
+    local model_url=http://127.0.0.1:1
+    if [[ "$config" == agent && "$promotion76_native" == 1 ]]; then
+        # Spring CLI 会把同名长选项串成列表；每个进程仅允许一个回环模型 URI。
+        [[ "$promotion76_model_port" =~ ^[1-9][0-9]{3,4}$ ]] &&
+          (( promotion76_model_port >= 1024 && promotion76_model_port <= 65535 )) || return 64
+        model_url="http://127.0.0.1:$promotion76_model_port"
+    fi
     register_packaged_app "$config" "${java_local[@]}" "${args[@]}" "-Dloader.path=$loader" \
       -cp "$root/$mod/target/$mod-1.0.0-SNAPSHOT.jar" org.springframework.boot.loader.launch.PropertiesLauncher \
-      "${base[@]}" "${defaults[@]}" --spring.config.location="file:$w/$config.yml" --spring.application.name="$mod" \
-      --server.port="$http" --dubbo.application.name="$mod" --dubbo.protocol.port="$rpc" --spring.datasource.url="$envdb" "$@"
+      "${base[@]}" "--spring.ai.deepseek.base-url=$model_url" "${defaults[@]}" --spring.config.location="file:$w/$config.yml" --spring.application.name="$mod" \
+      --server.port="$http" --dubbo.application.name="$mod" --dubbo.protocol.port="$rpc" --spring.datasource.url="$envdb" \
+      "${promotion76_provider_args[@]}" "$@"
 }
 viewing_month_customer_yaml=
 if [[ "$viewing_month_probe" == 1 || "$viewing_inbox_chain" == 1 ]]; then
@@ -1321,7 +1343,7 @@ fi
 if [[ "$appointment_inbox" == 1 ]]; then boot_appointment_inbox; fi
 name=com.bkanent.common.rpc.CustomerProfileVerifyRpcService
 ucid45_listing_protocol=()
-if [[ "$ucid45_probe" == 1 ]]; then
+if [[ "$ucid45_probe" == 1 || "$promotion76_native" == 1 ]]; then
     # 仅此回环联验固定两端构造器编解码；ListingMaster 提供方也必须公布同一白名单。
     ucid45_listing_protocol=(--dubbo.protocol.serialization=fastjson2ctor --dubbo.protocol.prefer-serialization=fastjson2ctor)
 fi
@@ -1330,6 +1352,14 @@ boot listing-master-service listing "$listingdb" "$listingport" "$listingrpc" "$
   "-Dcom.bkanent.common.rpc.ListingSigningIdentityRpcService=dubbo://[::1]:$customerrpc/com.bkanent.common.rpc.ListingSigningIdentityRpcService?serialization=fastjson2ctor" \
   "-Dcom.bkanent.common.authz.AuthAuthorizationRpcService=dubbo://[::1]:$authrpc/com.bkanent.common.authz.AuthAuthorizationRpcService?serialization=fastjson2ctor" "${hr_listing_props[@]}" "${ucid45_listing_protocol[@]}"
 boot_packaged_gateway() {
+promotion76_audience=
+promotion76_route=
+if [[ "$promotion76_native" == 1 ]]; then
+    promotion76_audience='      marketing-promotion-compat: marketing-content-service'
+    promotion76_route="            - id: marketing-promotion-compat
+              uri: http://127.0.0.1:$marketingport
+              predicates: [Path=/promotions/**]"
+fi
 agent_audience_yaml=
 agent_route_yaml=
 if "$live_sale"; then
@@ -1368,6 +1398,7 @@ gateway:
       listing-master-service: listing-master-service
       customer-service: customer-service
       marketing-content-service: marketing-content-service
+$promotion76_audience
 $agent_audience_yaml
 $notification_gateway_audience
       auth-service: auth-service
@@ -1385,6 +1416,7 @@ spring:
             - id: marketing-content-service
               uri: http://127.0.0.1:$marketingport
               predicates: [Path=/marketing/**]
+$promotion76_route
             - id: customer-service
               uri: http://127.0.0.1:$customerport
               predicates: [Path=/customers/**]
@@ -1586,7 +1618,7 @@ $derivative_marketing_yaml
     authority-public-keys:
       auth-rehearsal: $(cat "$w/auth.pub")
   campaign:
-    mode: $([[ "$ucid45_probe" == 1 ]] && echo SIMULATED || echo REAL)
+    mode: $([[ "$ucid45_probe" == 1 || "$promotion76_native" == 1 ]] && echo SIMULATED || echo REAL)
     dispatch-enabled: false
     publication-mq:
       enabled: $case_mq
@@ -1610,7 +1642,20 @@ a2a:
     key-id: marketing-rehearsal
     private-key-file: $w/gateway.pem
 YML
-if [[ "$ucid45_probe" == 1 ]]; then
+promotion76_marketing_args=()
+if [[ "$promotion76_native" == 1 ]]; then
+    promotion76_marketing_args=(--spring.ai.mcp.server.enabled=true --spring.ai.mcp.server.protocol=STREAMABLE
+      --spring.ai.mcp.server.name=marketing-mcp-server --spring.ai.mcp.server.streamable-http.mcp-endpoint=/mcp
+      --mcp.authorization.server.enabled=true --mcp.authorization.server.caller-service=agent-service
+      "--mcp.authorization.server.authority-public-keys.auth-rehearsal=$(cat "$w/auth.pub")"
+      "--mcp.authorization.server.caller-public-keys.agent-rehearsal=$(cat "$w/agent.pub")"
+      '--mcp.authorization.server.tool-operations[createMarketingContentDraft]=marketing.content.create.own'
+      '--mcp.authorization.server.tool-operations[getMarketingCampaignReceipt]=marketing.campaign.read'
+      '--mcp.authorization.server.tool-operations[prepareMarketingCampaign]=marketing.campaign.prepare'
+      '--mcp.authorization.server.tool-operations[confirmMarketingCampaign]=marketing.campaign.publish'
+      '--mcp.authorization.server.tool-operations[reconcileMarketingCampaignAttempt]=marketing.campaign.effects.read')
+fi
+if [[ "$ucid45_probe" == 1 || "$promotion76_native" == 1 ]]; then
     mapfile -t unused < <(names AuthPermissionRpcService MediaWorkerRpcService MemoryRpcService MemoryV2RpcService NotificationRpcService)
     name=com.bkanent.common.rpc.ListingMasterRpcService
     unused+=("-D$name=dubbo://[::1]:$listingrpc/$name?serialization=fastjson2ctor")
@@ -1619,7 +1664,7 @@ else
 fi
 name=com.bkanent.common.rpc.ListingBusinessSourceRpcService
 boot marketing-content-service marketing "$marketingdb" "$marketingport" "$marketingrpc" "${unused[@]}" "${beacon_override[@]}" "${derivative_marketing_rpcs[@]}" "${participant_market_rpcs[@]}" "${isolated_marketing_rpcs[@]}" \
-  "${hr_marketing_rpc[@]}" "${trade_void_notice_rpc[@]}" "${image_java[@]}" "-D$name=dubbo://[::1]:$listingrpc/$name?serialization=fastjson2ctor" "${image_props[@]}" "${isolated_marketing_args[@]}" "${hr_marketing_props[@]}"
+  "${hr_marketing_rpc[@]}" "${trade_void_notice_rpc[@]}" "${image_java[@]}" "-D$name=dubbo://[::1]:$listingrpc/$name?serialization=fastjson2ctor" "${image_props[@]}" "${isolated_marketing_args[@]}" "${hr_marketing_props[@]}" "${promotion76_marketing_args[@]}"
 if [[ "$hr_complete_probe" == 1 ]]; then
     boot_live_sale_agent_and_memory "${hr_agent_rpc[@]}" "${hr_agent_props[@]}"
     boot_packaged_gateway
@@ -1739,6 +1784,7 @@ SQL
         [[ "$local_loss_control_epoch" =~ ^[1-9][0-9]*$ ]]
         sale_mysql_root bk_marketing -e "INSERT INTO marketing_independent_text_department_target VALUES ('$local_loss_control_target',50,893,1,1); INSERT INTO marketing_independent_text_department_grant VALUES ('$local_loss_control_target',229,1,1,$local_loss_control_epoch,1)"
     fi
+    if [[ "$promotion76_native" == 1 ]]; then promotion76_seed; fi
     python3 "$p/packaged-publication-application-v2-probe.py" "$gwport" "$w" disabled | tee -a "$logs/result.log"
     if [[ "$application_v2_queue_probe" == 1 ]]; then
         [[ "$(sale_mysql_root bk_marketing -e 'SELECT CONCAT((SELECT COUNT(*) FROM marketing_v2_publication_queue_attempt),":",(SELECT COUNT(*) FROM marketing_v2_publication_queue_grant))')" == 0:0 ]]
@@ -1755,8 +1801,16 @@ SQL
             *) launch_packaged_app "$service" ;;
         esac
         wait_frontend_mq_app_rpc "$service"
+        if [[ "$promotion76_native" == 1 && "$service" == marketing ]]; then promotion76_wait_marketing_http; fi
     done
     python3 "$p/packaged-publication-application-v2-probe.py" "$gwport" "$w" warm | tee -a "$logs/result.log"
+    if [[ "$promotion76_native" == 1 ]]; then
+        python3 "$p/packaged-promotion76-native.py" "$gwport" "$w" warm "$marketingport" | tee -a "$logs/result.log"
+        "${java_local[@]}" -cp "$cp" "$p/fixtures/PackagedPromotion76Rpc.java" "$marketingrpc" |
+            tee -a "$logs/result.log"
+        promotion76_physical warm | tee -a "$logs/result.log"
+        promotion76_snapshot > "$w/promotion76.before"
+    fi
     application_snapshot() {
         sale_mysql_root bk_marketing -e '
          SELECT application_id,state,checked_at_ms,SHA2(outcome_json,256) FROM marketing_v2_publication_application ORDER BY application_id;
@@ -1910,8 +1964,14 @@ SQL
             *) launch_packaged_app "$service" ;;
         esac
         wait_frontend_mq_app_rpc "$service"
+        if [[ "$promotion76_native" == 1 && "$service" == marketing ]]; then promotion76_wait_marketing_http; fi
     done
     python3 "$p/packaged-publication-application-v2-probe.py" "$gwport" "$w" cold | tee -a "$logs/result.log"
+    if [[ "$promotion76_native" == 1 ]]; then
+        python3 "$p/packaged-promotion76-native.py" "$gwport" "$w" cold "$marketingport" | tee -a "$logs/result.log"
+        promotion76_physical cold | tee -a "$logs/result.log"
+        diff -q "$w/promotion76.before" <(promotion76_snapshot)
+    fi
     diff -q "$w/application-v2.before" <(application_snapshot)
     if [[ "$application_v2_queue_probe" == 1 ]]; then
         diff -q "$w/application-v2-queue.before" <(v2_application_queue_snapshot)

@@ -1,5 +1,6 @@
 package com.bkanent.marketing.rpc;
 
+import com.bkanent.common.a2a.VerifiedDomainAuthorization;
 import com.bkanent.common.model.MarketingContentDTO;
 import com.bkanent.common.rpc.MarketingContentRpcService;
 import com.bkanent.marketing.model.MarketingPublishStatusUpdateRequest;
@@ -32,6 +33,8 @@ public class MarketingContentRpcServiceImpl implements MarketingContentRpcServic
                                     String coverImageUrl,
                                     String videoUrl,
                                     String updateMessage) {
+        // 裸 RPC 或只有服务身份不能在授权前按内容编号查库。
+        VerifiedDomainAuthorization.requireActorScope("marketing.assets.bind.own", "marketing.assets.bind.all");
         marketingAssetService.bindGeneratedAssets(contentId, assetUrls, coverImageUrl, videoUrl, updateMessage);
     }
 

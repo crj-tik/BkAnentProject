@@ -44,15 +44,15 @@ public class LegacyPromotionsController {
             throw com.bkanent.marketing.campaign.CampaignDomainException.legacyContractUnsupported(
                     "旧 /promotions/publish 请求体已停止支持；请迁移到营销内容草稿、审核、campaign prepare、confirm 和 receipt/reconcile 流程");
         }
+        CampaignPlanPrepareRequest request;
         try {
-            CampaignPlanPrepareRequest request = objectMapper.treeToValue(body, CampaignPlanPrepareRequest.class);
-            return ApiResponse.ok(campaigns.prepare(request));
-        } catch (com.bkanent.marketing.campaign.CampaignDomainException failure) {
-            throw failure;
-        } catch (Exception failure) {
+            request = objectMapper.treeToValue(body, CampaignPlanPrepareRequest.class);
+        } catch (com.fasterxml.jackson.core.JsonProcessingException | IllegalArgumentException failure) {
             throw com.bkanent.marketing.campaign.CampaignDomainException.invalid(
                     "营销计划请求体无效；请使用 contentId、brandAssetIds、targets 和 requestId");
         }
+        // 只翻译 DTO 解码错误；权限拒绝与业务状态冲突由原处理器返回。
+        return ApiResponse.ok(campaigns.prepare(request));
     }
 
     @PostMapping("/{planId}/confirm")

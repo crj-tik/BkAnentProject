@@ -1,0 +1,145 @@
+# 只给当前隔离原生栈装配既有受签入口，不给正式服务自动开 MCP 或权限。
+promotion76_start_model(){
+    [[ "$(awk -F: 'NR>2 {gsub(/ /,"",$1);print $1}' /proc/net/dev)" == lo &&
+       -z "$(awk 'NR>1 && $1!="lo"{print $1}' /proc/net/route)" &&
+       -z "$(awk 'NF && $NF!="lo"{print $NF}' /proc/net/ipv6_route)" ]] || return 64
+    : > "$w/promotion76-isolated"
+    [[ "$promotion76_text_only" == 0 ]] || : > "$w/promotion76-text-only"
+    python3 "$p/packaged-promotion76-model.py" "$w" > "$logs/promotion76-model.log" 2>&1 &
+    local pid=$!
+    pids+=("$pid")
+    local attempt
+    for attempt in $(seq 1 40); do
+        [[ ! -s "$w/promotion76-model-port" ]] || break
+        kill -0 "$pid" || return 1
+        sleep .1
+    done
+    promotion76_model_port="$(cat "$w/promotion76-model-port")"
+    [[ "$promotion76_model_port" =~ ^[0-9]{1,5}$ ]]
+}
+promotion76_prepare_pure_role(){
+    [[ -f "$w/promotion76-isolated" && "$(sale_mysql_root -e 'SELECT @@bind_address')" == 127.0.0.1 ]]
+    [[ "$(sale_mysql_root bk_auth -e "SELECT CONCAT((SELECT role_only_mode FROM auth_authorization_policy WHERE policy_id=1),
+      ':',(SELECT COUNT(*) FROM auth_role WHERE role_code='PLATFORM_ADMIN' AND active=1 AND deleted=0 AND assignable=0),
+      ':',(SELECT COUNT(*) FROM auth_user_role g JOIN auth_role r ON r.id=g.role_id WHERE r.role_code='PLATFORM_ADMIN'),
+      ':',(SELECT COUNT(*) FROM user_account u JOIN auth_user_authorization_state s ON s.user_id=u.id
+             WHERE u.id=101 AND u.username='pilot-admin' AND u.tenant_code='rehearsal' AND u.deleted=0
+               AND u.account_status='ACTIVE' AND s.status='ACTIVE'))")" == 0:1:0:1 ]]
+    # 这里只生成已经处于纯角色状态的空白目标夹具；不代表已有环境的迁移/授权。
+    # 准备角色的历史预置清单不直接继承给合成管理员，只保留本轮真实组织与角色管理两项。
+    sale_mysql_root bk_auth >/dev/null <<'SQL'
+START TRANSACTION;
+SELECT lock_id FROM auth_authorization_writer_lock WHERE lock_id=1 FOR UPDATE;
+DELETE p FROM auth_role_permission p JOIN auth_role r ON r.id=p.role_id
+ WHERE r.role_code='PLATFORM_ADMIN' AND p.permission_code NOT IN ('auth.users.manage','auth.roles.manage');
+INSERT INTO auth_role_permission(role_id,permission_code)
+ SELECT r.id,p.permission_code FROM auth_role r JOIN auth_permission p
+  ON p.permission_code IN ('auth.users.manage','auth.roles.manage') AND p.active=1
+ WHERE r.role_code='PLATFORM_ADMIN' AND r.active=1 AND r.deleted=0
+ ON DUPLICATE KEY UPDATE permission_code=VALUES(permission_code);
+INSERT INTO auth_user_role(user_id,role_id)
+ SELECT u.id,r.id FROM user_account u CROSS JOIN auth_role r
+ WHERE u.id=101 AND u.username='pilot-admin' AND u.tenant_code='rehearsal' AND r.role_code='PLATFORM_ADMIN';
+UPDATE user_account SET business_admin=0 WHERE id=101 AND username='pilot-admin' AND tenant_code='rehearsal';
+UPDATE auth_authorization_policy SET role_only_mode=1 WHERE policy_id=1 AND role_only_mode=0
+ AND (SELECT COUNT(*) FROM auth_user_role g JOIN auth_role r ON r.id=g.role_id
+       WHERE g.user_id=101 AND g.active=1 AND r.role_code='PLATFORM_ADMIN')=1;
+COMMIT;
+SQL
+    [[ "$(sale_mysql_root bk_auth -e "SELECT CONCAT((SELECT role_only_mode FROM auth_authorization_policy WHERE policy_id=1),
+      ':',(SELECT GROUP_CONCAT(p.permission_code ORDER BY p.permission_code) FROM auth_role_permission p
+            JOIN auth_role r ON r.id=p.role_id WHERE r.role_code='PLATFORM_ADMIN'),
+      ':',(SELECT COUNT(*) FROM auth_user_role g JOIN auth_role r ON r.id=g.role_id
+            JOIN user_account u ON u.id=g.user_id WHERE r.role_code='PLATFORM_ADMIN'
+              AND g.active=1 AND u.id=101 AND u.business_admin=0))")" == '1:auth.roles.manage,auth.users.manage:1' ]]
+    echo PROMOTION76_NATIVE_FRESH_ROLE_ONLY_EXACT_SYNTHETIC_ADMIN_NOT_A_TARGET_MIGRATION_OK | tee -a "$logs/result.log"
+}
+promotion76_seed(){
+    [[ "$(sale_mysql_root -e 'SELECT @@bind_address')" == 127.0.0.1 ]]
+    local retired owner_grants peer_grants
+    # 基线动作由 Auth 签名上下文给出，不是角色权限；不能为夹具重新启用目录码。
+    retired="$(sale_mysql_root bk_auth -e "SELECT GROUP_CONCAT(permission_code ORDER BY permission_code)
+      FROM auth_permission WHERE active=0 AND permission_code IN ('customer.create','customer.read','listing.create','listing.read')")"
+    [[ "$retired" == 'customer.create,customer.read,listing.create,listing.read' ]] ||
+      { echo PROMOTION76_NATIVE_FIXTURE_BASELINE_CATALOG_MISMATCH >&2; return 1; }
+    sale_mysql_root bk_auth <<'SQL'
+INSERT INTO auth_role(id,role_code,role_name) VALUES
+ (230,'PROMO76_OWNER','推广隔离经办员'),(231,'PROMO76_PEER','推广隔离同店对照人');
+INSERT INTO user_account(id,username,password_hash,display_name,role_code,tenant_code,business_admin)
+ SELECT 230,'pilot-promotion76-owner',password_hash,'推广隔离合成经办','PROMO76_OWNER',tenant_code,0 FROM user_account WHERE id=103;
+INSERT INTO user_account(id,username,password_hash,display_name,role_code,tenant_code,business_admin)
+ SELECT 231,'pilot-promotion76-peer',password_hash,'推广隔离合成同店对照','PROMO76_PEER',tenant_code,0 FROM user_account WHERE id=103;
+INSERT INTO auth_user_authorization_state(user_id,status) VALUES (230,'ACTIVE'),(231,'ACTIVE');
+INSERT INTO auth_user_role(user_id,role_id) VALUES (230,230),(231,231);
+INSERT INTO auth_org_membership(user_id,org_id,is_primary) VALUES (230,881,1),(231,881,1);
+INSERT INTO auth_user_business_identity(user_id,identity_type,identity_id) VALUES (230,'BROKER',9301),(231,'BROKER',9302);
+INSERT INTO auth_role_permission(role_id,permission_code)
+ SELECT 230,permission_code FROM auth_permission WHERE active=1 AND permission_code IN
+ ('marketing.content.create.own','marketing.content.read.own','marketing.content.review.own','marketing.campaign.prepare',
+  'marketing.campaign.read','marketing.campaign.publish','marketing.channel.douyin.publish','listing.status.update.own');
+INSERT INTO auth_role_permission(role_id,permission_code)
+ SELECT 231,permission_code FROM auth_permission WHERE active=1 AND permission_code IN
+ ('marketing.content.read.own','marketing.campaign.read','marketing.campaign.prepare');
+SQL
+    # 只给合成原作者确切专有限权；实际创建/读取仍走签名基线、归属和本单状态。
+    owner_grants="$(sale_mysql_root bk_auth -e "SELECT GROUP_CONCAT(permission_code ORDER BY permission_code)
+       FROM auth_role_permission WHERE role_id=230")"
+    peer_grants="$(sale_mysql_root bk_auth -e "SELECT GROUP_CONCAT(permission_code ORDER BY permission_code)
+       FROM auth_role_permission WHERE role_id=231")"
+    [[ "$owner_grants" == 'listing.status.update.own,marketing.campaign.prepare,marketing.campaign.publish,marketing.campaign.read,marketing.channel.douyin.publish,marketing.content.create.own,marketing.content.read.own,marketing.content.review.own' &&
+       "$peer_grants" == 'marketing.campaign.prepare,marketing.campaign.read,marketing.content.read.own' ]] ||
+      { echo PROMOTION76_NATIVE_FIXTURE_RESTRICTED_ROLE_MISMATCH >&2; return 1; }
+    # 旧兼容流程只允许明确的模拟目标且禁止启动 dispatcher，真实 Broker 另由 V2 严格验收。
+    sale_mysql_root bk_marketing -e "INSERT INTO marketing_campaign_account(id,platform,external_account_ref,permission_code,data_mode,active,default_account)
+      VALUES(9876,'DOUYIN','promotion76-isolated-not-an-external-account','marketing.channel.douyin.publish','SIMULATED',1,0)"
+    echo PROMOTION76_NATIVE_EXACT_FIXTURE_ROLE_AND_UNGRANTED_BASELINE_OK | tee -a "$logs/result.log"
+}
+promotion76_physical(){
+    local phase="$1" expected_text="$promotion76_text_only"
+    case "$phase" in warm|cold) ;; *) return 64 ;; esac
+    local expected_reads=1
+    [[ "$phase" == warm ]] || expected_reads=2
+    # 以真工具调用和原对象表对账，不能凭模型的完成文本声称写入成功。
+    [[ "$(sale_mysql_root bk_agent -e "
+       SELECT COUNT(*) FROM agent_tool_invocation i JOIN agent_orchestration_run r ON r.run_id=i.run_id
+        WHERE i.run_id IN ('promotion76-mcp-receipt-warm','promotion76-mcp-receipt-cold') AND r.user_id='230'
+          AND i.capability_id='mcp:marketing-mcp-server:getMarketingCampaignReceipt'
+          AND i.status='COMPLETED' AND i.result_json IS NOT NULL;")" == "$expected_reads" ]]
+    [[ "$(sale_mysql_root bk_agent -e "
+       SELECT COUNT(*) FROM agent_tool_invocation i JOIN agent_orchestration_run r ON r.run_id=i.run_id
+        WHERE i.run_id='promotion76-mcp-draft' AND r.user_id='230'
+          AND i.capability_id='mcp:marketing-mcp-server:createMarketingContentDraft'
+          AND i.status='COMPLETED' AND i.result_json IS NOT NULL;")" == "$expected_text" ]]
+    [[ "$(sale_mysql_root bk_agent -e "
+       SELECT COUNT(*) FROM agent_tool_invocation WHERE run_id='promotion76-mcp-after-revoke' AND capability_id LIKE 'mcp:%';")" == 0 ]]
+    [[ "$(sale_mysql_root bk_auth -e "SELECT COUNT(*) FROM auth_role_permission WHERE role_id=230 AND permission_code IN ('marketing.content.read.own','marketing.campaign.read')")" == 2 ]]
+    [[ "$(sale_mysql_root bk_auth -e 'SELECT COUNT(*) FROM auth_role_permission WHERE role_id=230')" == 2 ]]
+    [[ "$(sale_mysql_root bk_marketing -e "
+        SELECT CONCAT((SELECT COUNT(*) FROM marketing_content WHERE owner_user_id=230 AND owner_broker_id=9301
+                  AND copywriting='PROMOTION_76_TEXT_ONLY' AND title='PROMOTION_76_TEXT_ONLY'
+                  AND status='DRAFT' AND audit_status='DRAFT'
+                  AND asset_urls IS NULL
+                  AND cover_image_url IS NULL AND video_url IS NULL),
+          ':',(SELECT COUNT(*) FROM marketing_campaign_plan WHERE owner_user_id=230 AND data_mode='SIMULATED'),
+          ':',(SELECT COUNT(*) FROM marketing_campaign_publish_attempt WHERE data_mode='SIMULATED' AND status='ACCEPTED' AND external_publish_id IS NULL),
+          ':',(SELECT COUNT(*) FROM marketing_campaign_outbox WHERE state='PENDING'))")" == "$expected_text:1:1:1" ]]
+    echo "PROMOTION76_NATIVE_EXACT_DB_OWNER_ORIGINAL_SIMULATED_RECEIPT_AND_NO_LEGACY_SEND_OK $phase"
+}
+promotion76_snapshot(){
+    sale_mysql_root bk_marketing -e "
+      SELECT id,listing_id,owner_user_id,owner_broker_id,audit_status,status,SHA2(copywriting,256)
+        FROM marketing_content WHERE owner_user_id IN (230,231) ORDER BY id;
+      SELECT plan_id,owner_user_id,plan_version,snapshot_hash,status FROM marketing_campaign_plan ORDER BY plan_id;
+      SELECT receipt_id,plan_id,request_id,status,data_mode FROM marketing_campaign_publish_receipt ORDER BY receipt_id;
+      SELECT receipt_id,attempt_id,target_index,attempt_version,status,data_mode,external_publish_id
+        FROM marketing_campaign_publish_attempt ORDER BY attempt_id;
+      SELECT attempt_id,state FROM marketing_campaign_outbox ORDER BY attempt_id;"
+}
+
+promotion76_wait_marketing_http(){
+    local deadline=$((SECONDS+120))
+    until curl --noproxy '*' --max-time 2 -fsS "http://127.0.0.1:$marketingport/marketing/health" >/dev/null 2>&1; do
+        kill -0 "${app_pids[marketing]}" && (( SECONDS < deadline )) || return 1
+        sleep .25
+    done
+}

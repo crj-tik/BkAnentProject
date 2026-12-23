@@ -91,8 +91,37 @@ start_sale_redis() {
 }
 
 boot_live_sale_agent_and_memory() {
+    local promotion76_memory=
+    local promotion76_memory_rpc=()
+    local promotion76_agent_yaml=
+    local promotion76_agent_args=()
+    if [[ "${promotion76_native:-0}" == 1 ]]; then
+        promotion76_wait_marketing_http
+        promotion76_memory="      v2:
+        authorization-context-enabled: true
+        authz-authority-public-keys:
+          auth-rehearsal: $(cat "$w/auth.pub")
+        trusted-callers:
+          agent-service:
+            public-keys:
+              agent-rehearsal: $(cat "$w/agent.pub")
+            service-delivery: true
+            allowed-agents-by-domain:
+              supervisor: [supervisor-agent]"
+        promotion76_memory_rpc=("-Dcom.bkanent.common.memory.MemoryV2RpcService=dubbo://[::1]:$memoryrpc/com.bkanent.common.memory.MemoryV2RpcService?serialization=fastjson2ctor&group=bkanent-memory&version=2.3.0")
+        promotion76_agent_yaml='        capability-permissions:
+          "[mcp:marketing-mcp-server:createMarketingContentDraft]": marketing.content.create.own
+          "[mcp:marketing-mcp-server:getMarketingCampaignReceipt]": marketing.campaign.read
+        mcp-target-audiences:
+          marketing-mcp-server: marketing-content-service'
+        promotion76_agent_args=(--spring.ai.model.chat=deepseek
+          --spring.ai.mcp.client.enabled=true --spring.ai.mcp.client.type=SYNC --spring.ai.mcp.client.initialized=true
+          "--spring.ai.mcp.client.streamable-http.connections.marketing-mcp-server.url=http://127.0.0.1:$marketingport"
+          --spring.ai.mcp.client.streamable-http.connections.marketing-mcp-server.endpoint=/mcp)
+    fi
     cat > "$w/memory.yml" <<YML
     memory:
+$promotion76_memory
       system-constraint-bootstrap:
         enabled: false
       rag:
@@ -138,6 +167,7 @@ $store_witness_yaml
         audience: agent-service
         authority-public-keys:
           auth-rehearsal: $(cat "$w/auth.pub")
+$promotion76_agent_yaml
         redis:
           protected-reader-configured: true
           host: 127.0.0.1
@@ -168,11 +198,11 @@ $store_witness_yaml
         private-key-file: $w/agent.pem
 YML
     mapfile -t unused < <(names ListingMasterRpcService ListingBusinessSourceRpcService RagRetrievalRpcService RagSpaceAdminRpcService RagListingDomainRpcService MemoryRagRpcService)
-    boot agent-service agent "$agentdb" "$agentport" "$agentrpc" "${unused[@]}" "${store_witness_dubbo[@]}" \
+    boot agent-service agent "$agentdb" "$agentport" "$agentrpc" "${unused[@]}" "${store_witness_dubbo[@]}" "${promotion76_memory_rpc[@]}" \
       "-Dcom.bkanent.common.rpc.AuthPermissionRpcService=dubbo://[::1]:$authrpc/com.bkanent.common.rpc.AuthPermissionRpcService?serialization=fastjson2ctor" \
       "-Dcom.bkanent.common.authz.AuthAuthorizationRpcService=dubbo://[::1]:$authrpc/com.bkanent.common.authz.AuthAuthorizationRpcService?serialization=fastjson2ctor" \
       "-Dcom.bkanent.common.rpc.A2aBeaconRpcService=dubbo://[::1]:$authrpc/com.bkanent.common.rpc.A2aBeaconRpcService?serialization=fastjson2ctor" \
-      "-Djavax.net.ssl.trustStore=$w/agent-trust.p12" -Djavax.net.ssl.trustStorePassword=changeit "${store_witness_profile[@]}" "$@"
+      "-Djavax.net.ssl.trustStore=$w/agent-trust.p12" -Djavax.net.ssl.trustStorePassword=changeit "${store_witness_profile[@]}" "${promotion76_agent_args[@]}" "$@"
 }
 
 prepare_live_sale_yaml() {
@@ -180,6 +210,10 @@ prepare_live_sale_yaml() {
     # 只有确实执行在售发布的隔离演习，才给 Agent 到 Marketing 的签名链授这两项。
     if [[ "$onsale_mq_probe" == 1 || "$same_house_mq_probe" == 1 ]]; then
         publication_operations=", marketing.campaign.prepare, marketing.campaign.publish"
+    fi
+    if [[ "${promotion76_native:-0}" == 1 ]]; then
+        # 通用工作流绑定原人的完整签名操作集；补齐现有 Auth 服务模板已登记的挂牌操作。
+        publication_operations=", listing.status.update.own, marketing.content.create.own, marketing.content.read.own, marketing.content.review.own, marketing.campaign.prepare, marketing.campaign.read, marketing.campaign.publish, marketing.channel.douyin.publish"
     fi
     cat > "$w/auth-redis.yaml" <<YML
     redis:

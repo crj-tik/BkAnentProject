@@ -15,13 +15,11 @@ import com.bkanent.common.authz.DelegationBinding;
 import com.bkanent.common.mcp.authz.McpAuthorizationContract;
 import com.bkanent.common.mcp.authz.McpAuthorizationScope;
 import com.bkanent.common.model.MarketingContentDTO;
-import com.bkanent.common.rpc.MediaWorkerRpcService;
 import com.bkanent.marketing.campaign.CampaignDomainException;
 import com.bkanent.marketing.campaign.CampaignLifecycleService;
 import com.bkanent.marketing.service.MarketingAssetService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
-import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.ai.tool.method.MethodToolCallbackProvider;
 
 import java.time.Instant;
@@ -32,7 +30,6 @@ import java.util.Map;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -40,11 +37,9 @@ import static org.mockito.Mockito.when;
 
 class MarketingMcpToolsTest {
 
-    @SuppressWarnings("unchecked")
-    private final ObjectProvider<MediaWorkerRpcService> mediaWorkerProvider = mock(ObjectProvider.class);
     private final MarketingAssetService assets = mock(MarketingAssetService.class);
     private final CampaignLifecycleService campaigns = mock(CampaignLifecycleService.class);
-    private final MarketingMcpTools tools = new MarketingMcpTools(assets, mediaWorkerProvider, campaigns, new ObjectMapper());
+    private final MarketingMcpTools tools = new MarketingMcpTools(assets, campaigns, new ObjectMapper());
 
     @Test
     void publishedMcpToolDirectoryMatchesSupervisorAllowlistNames() {
@@ -72,18 +67,32 @@ class MarketingMcpToolsTest {
     }
 
     @Test
-    void unavailableListingStopsDraftToolBeforeMediaOrPersistence() throws Exception {
-        var media = mock(MediaWorkerRpcService.class);
-        when(mediaWorkerProvider.getIfAvailable()).thenReturn(media);
-        var toolWithMedia = new MarketingMcpTools(assets, mediaWorkerProvider, campaigns, new ObjectMapper());
-        doThrow(CampaignDomainException.invalid("房源不可选用")).when(assets).requireDraftListing(9L);
-
+    void textOnlyDraftRetainsDomainRefusalAndNeverCallsCampaign() throws Exception {
+        when(assets.saveContents(any())).thenThrow(CampaignDomainException.invalid("房源不可选用"));
         try (var ignored = McpAuthorizationScope.open(marketingCreateContext())) {
             assertThrows(CampaignDomainException.class,
-                    () -> toolWithMedia.createMarketingContentDraft(9L, "DOUYIN", "draft text"));
+                    () -> tools.createMarketingContentDraft(9L, "DOUYIN", "draft text"));
         }
-        verifyNoInteractions(media);
-        verify(assets, org.mockito.Mockito.never()).saveContents(any());
+        verifyNoInteractions(campaigns);
+        verify(assets).saveContents(org.mockito.ArgumentMatchers.argThat(rows -> rows.size() == 1
+                && rows.get(0).assetUrls().isEmpty()));
+    }
+
+    @Test
+    void textOnlyDraftSuppliesTheRequiredTitleWithoutChangingOriginalUnicodeCopy() throws Exception {
+        String first = "稿😀".repeat(70);
+        String copy = "\n  " + first + "\n稍后续写。";
+        when(assets.saveContents(any())).thenReturn(List.of(content(41L, "DOUYIN")));
+        try (var ignored = McpAuthorizationScope.open(marketingCreateContext())) {
+            tools.createMarketingContentDraft(9L, "DOUYIN", copy);
+            assertThrows(CampaignDomainException.class,
+                    () -> tools.createMarketingContentDraft(9L, "DOUYIN", "  \n"));
+            assertThrows(CampaignDomainException.class,
+                    () -> tools.createMarketingContentDraft(9L, "DOUYIN", "\u200B\u00A0\uFE0F"));
+        }
+        verify(assets).saveContents(org.mockito.ArgumentMatchers.argThat(rows -> rows.size() == 1
+                && rows.get(0).title().equals("稿😀".repeat(64))
+                && rows.get(0).copywriting().equals(copy) && rows.get(0).assetUrls().isEmpty()));
     }
 
     @Test

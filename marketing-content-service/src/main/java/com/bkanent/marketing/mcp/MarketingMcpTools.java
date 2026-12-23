@@ -9,7 +9,6 @@ import com.bkanent.common.marketing.campaign.CampaignReceiptResponse;
 import com.bkanent.common.marketing.campaign.CampaignTargetRequest;
 import com.bkanent.common.marketing.campaign.MarketingContentDraftResponse;
 import com.bkanent.common.marketing.campaign.MarketingContentDraftsResponse;
-import com.bkanent.common.rpc.MediaWorkerRpcService;
 import com.bkanent.common.tool.McpTool;
 import com.bkanent.marketing.campaign.CampaignDomainException;
 import com.bkanent.marketing.campaign.CampaignLifecycleService;
@@ -18,7 +17,6 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.ai.tool.annotation.Tool;
 import org.springframework.ai.tool.annotation.ToolParam;
-import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Component;
 
 import java.util.Arrays;
@@ -28,36 +26,30 @@ import java.util.List;
 public class MarketingMcpTools implements McpTool {
 
     private final MarketingAssetService marketingAssetService;
-    private final MediaWorkerRpcService mediaWorkerRpcService;
     private final CampaignLifecycleService campaignLifecycleService;
     private final ObjectMapper objectMapper;
 
     public MarketingMcpTools(MarketingAssetService marketingAssetService,
-                             ObjectProvider<MediaWorkerRpcService> mediaWorkerRpcServiceProvider,
                              CampaignLifecycleService campaignLifecycleService,
                              ObjectMapper objectMapper) {
         this.marketingAssetService = marketingAssetService;
-        this.mediaWorkerRpcService = mediaWorkerRpcServiceProvider.getIfAvailable();
         this.campaignLifecycleService = campaignLifecycleService;
         this.objectMapper = objectMapper;
     }
 
-    @Tool(description = "生成并保存营销内容草稿。此工具不会发布；必须先准备并由用户确认确切计划。")
+    @Tool(description = "保存独立营销文案草稿。不会生成图片、送审或发布；如需图片，请另行调用有权的素材能力。")
     public MarketingContentDraftsResponse createMarketingContentDraft(
             @ToolParam(description = "Listing ID") Long listingId,
             @ToolParam(description = "Comma-separated platforms, e.g. 'douyin,wechat,xiaohongshu'") String platforms,
             @ToolParam(description = "Marketing copywriting text") String copywriting) {
         VerifiedDomainAuthorization.requireOperation("marketing.content.create.own");
         VerifiedDomainAuthorization.requireBrokerIdentity();
+        String title = draftTitle(copywriting);
         List<String> platformList = parsePlatforms(platforms);
-        if (mediaWorkerRpcService != null) {
-            marketingAssetService.requireDraftListing(listingId);
-        }
-        List<String> assets = mediaWorkerRpcService == null
-                ? List.of() : mediaWorkerRpcService.generateAssets(listingId, copywriting);
+        // 文案独立保存；领域保存仍核真实房源，图片仅由独立授权的显式操作创建。
         List<MarketingContentDTO> contents = platformList.stream()
-                .map(platform -> new MarketingContentDTO(null, listingId, platform, null, "TEXT", copywriting,
-                        assets, null, null, 1, "DEFAULT", List.of("agent-generated"), "DRAFT", "DRAFT"))
+                .map(platform -> new MarketingContentDTO(null, listingId, platform, title, "TEXT", copywriting,
+                        List.of(), null, null, 1, "DEFAULT", List.of("agent-generated"), "DRAFT", "DRAFT"))
                 .toList();
         List<MarketingContentDTO> savedContents = marketingAssetService.saveContents(contents);
         List<MarketingContentDraftResponse> drafts = savedContents.stream()
@@ -98,6 +90,30 @@ public class MarketingMcpTools implements McpTool {
     public CampaignReceiptResponse reconcileMarketingCampaignAttempt(
             @ToolParam(description = "Original attempt ID whose outcome is OUTCOME_UNKNOWN") String attemptId) {
         return campaignLifecycleService.reconcile(attemptId);
+    }
+
+    private static String draftTitle(String copywriting) {
+        String headline = copywriting == null ? "" : copywriting.lines().map(MarketingMcpTools::visibleLine)
+                .filter(line -> !line.isEmpty()).findFirst().orElse("");
+        if (headline.isEmpty()) throw CampaignDomainException.invalid("文案不能为空");
+        // 内容表标题非空且最多 128 个字符。只派生标题，原文逐字保留。
+        return headline.substring(0, headline.offsetByCodePoints(0,
+                Math.min(128, headline.codePointCount(0, headline.length()))));
+    }
+
+    private static String visibleLine(String line) {
+        String text = line.strip();
+        int start = 0;
+        while (start < text.length()) {
+            int cp = text.codePointAt(start);
+            int type = Character.getType(cp);
+            if (!Character.isSpaceChar(cp) && !Character.isWhitespace(cp)
+                    && type != Character.FORMAT && type != Character.CONTROL && type != Character.SURROGATE
+                    && type != Character.NON_SPACING_MARK && type != Character.ENCLOSING_MARK
+                    && type != Character.COMBINING_SPACING_MARK && type != Character.UNASSIGNED) break;
+            start += Character.charCount(cp);
+        }
+        return text.substring(start);
     }
 
     private List<String> parsePlatforms(String platforms) {
