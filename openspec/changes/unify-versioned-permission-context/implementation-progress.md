@@ -287,3 +287,6 @@ Postman API验收共**19项断言通过**：登录和可信`/auth/me` actor、�
 新增受管Marketing授权目录迁移630及schema check，注册权限目录项但不向全体BROKER或全渠道发布授权自动授予高风险操作。根目录 `.env` 中本次统一授权主开关及Authz Redis writer/reader门禁已配置为开启；此配置尚未由Compose实际装载到容器，`.env` 保持本机忽略文件。应用 `APP_VERSION` 将在源代码提交后同步为新commit SHA。
 
 验证：全仓 `mvn -gs .mvn-settings.xml -s .mvn-settings.xml test` 成功；`python scripts/deploy/test_init_manifest.py` 通过（64项清单的目标与规范SHA-256）；`openspec validate unify-versioned-permission-context --strict` 通过；`git diff --check` 通过。未运行Docker、未对运行数据库应用迁移，也没有执行Postman/live API或真实跨服务验收。8.3/8.4、11.1、11.4、11.6仍保持未完成；新Broker账号及身份映射须在更新后的Auth服务可用且取得权威Broker身份后创建，不能用猜测ID代替。
+## 访谈浏览器真实联验（2026-12-24，任务8.3）
+
+[8.3 最终 R3](interview-browser-authorization-acceptance.md)真实隔离浏览器、Gateway/Auth/Interview、MySQL/Redis验收 exit0，297 项受管迁移；完整相关 Maven reactor 612/611 通过、1 条件跳过。修复实际非 UTC 服务端裸本地截止在 UTC 浏览器误拒已有短票的问题，仅以原服务时钟输出 ISO UTC instant，不改变票有效期、权限或存储。R1 真实协议缺陷、R2 浏览器流观察夹具失败均保留，R3 实际本人签发、流中撤销、自然到期、刷新重领及原回执，一回执一模型零重放。8.3 完成，**61/65**；8.4、11.1、11.4、11.6 继续未勾，正式部署另验。

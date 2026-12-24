@@ -1677,13 +1677,15 @@
 
 **关联**：LR-1/89/145；KI-157；change `unify-versioned-permission-context`任务8.4/8.5。
 
-## KI-203 [OPEN·P2] Interview 浏览器领取与自定义头流消费尚无前端仓库验收
+## KI-203 [OPEN·P2] Interview 浏览器入口已隔离验收，ReactAgent/归档凭据排除仍待验证
 
 **发现日期与依据**：2026-10-26，实施任务8.3/8.4。当前仓库没有 Interview 浏览器应用源码；服务端已实现登录用户的 credentials 领取、`no-store` 响应、`X-Ticket` 请求头和 query-ticket 拒绝，但无法验证真实页面领取后只在内存保存、使用 `fetch`/`ReadableStream` 消费 SSE、票据到期/撤销后重新领取的完整链路。
 
 **当前处置**：契约记录在 `docs/interview-credential-client-contract.md`。Compose中的 `INTERVIEW_AUTHORIZATION_ENABLED` 默认关闭；2026-10-28本地开发栈显式开启后，真实API流程19项断言通过，覆盖可信actor开台、票据领取/用途隔离/撤销、query拒绝和SSE自定义头。该API流程不包含真实浏览器、成功答题或ReactAgent归档，未将其当作浏览器集成证据。
 
-**后续验收**：前端接入后增加登录态领取、不同用途/关系拒绝、页面刷新重领、query拒绝、fetch SSE自定义头、撤销/过期中止和错误恢复用例，并验证票据不出现在URL、日志、持久化、prompt、Memory、progress或artifact。
+**2026-12-24 实际浏览器补证**：[8.3 R3](../openspec/changes/unify-versioned-permission-context/interview-browser-authorization-acceptance.md)在真实隔离 Gateway/Auth/Interview、MySQL/Redis 和当前前端 Chromium 中完成真实登录、本人场次、用途隔离、只内存票、旧query拒绝、真实话轮流与原回执、撤销及一分钟真实自然到期、重领和外人拒绝；R1 发现无时区过期字段导致异时区浏览器误拒，修正为同一服务时钟的绝对 UTC 截止，真实 TTL 与核验边界不变。原生 R3 退出0，物理一回执、一回环模型调用、零重放。8.3 浏览器缺项已闭合。
+
+**后续验收**：仍需 8.4 的真实 ReactAgent 工具后 prompt、Memory、progress、终态 artifact 和日志的凭据排除证据，正式目标部署也未验。不以浏览器无持久化或回环话轮证明完整 Agent 归档链，本条其余范围保持 OPEN。
 
 **关联**：LR-1/89/145；KI-166；change `unify-versioned-permission-context`任务8.2–8.4。
 

@@ -64,7 +64,7 @@
 
 - [x] 8.1 新建绑定user/session/purpose/hash/expiry/revoked/version的短期参与票；默认15分钟且不代替登录，独立重签/撤销不作废其他用户资格。
 - [x] 8.2 A2A/REST开台和启动仅返回安全导航/领取引用，新增认证POST credentials领取及no-store响应；票只专用请求头，不经模型转述。
-- [ ] 8.3 monitor/turns/replies/协助与stream核可信actor+purpose，删除query-ticket入口并公告迁移；浏览器fetch流携headers，票到期/撤销后拒绝后续访问。（冻结：等待前端项目；真实浏览器领取、fetch/ReadableStream和票据到期/撤销恢复需在前端接入后验收。）
+- [x] 8.3 monitor/turns/replies/协助与stream核可信actor+purpose，删除query-ticket入口并公告迁移；浏览器fetch流携headers，票到期/撤销后拒绝后续访问。[实际隔离浏览器与原生授权验收](interview-browser-authorization-acceptance.md)：真实本人领票、提交、回执恢复、自然到期/主动撤销与重领、外人拒绝，协助沿用已实证的真实领域入口。无正式部署；8.4 独立的真实 ReactAgent/归档凭据排除链仍未验。
 - [ ] 8.4 在工具入模和归档入口彻底排除ticket/token/授权证明，保留共享sanitizer不放行票；验证真实ReactAgent工具后prompt、Memory、progress、终态artifact和前端领取链。（冻结：等待前端项目；需以前端真实ReactAgent链路验收凭据不会进入prompt、Memory、progress或artifact。）
 - [x] 8.5 扫描存量消息/摘要/副本的凭据形状只输出计数，受权撤销并清理可恢复票副本，处理未完成状态不宣称全删；不日志回显秘密。
 

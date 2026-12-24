@@ -275,7 +275,8 @@ public class InterviewController {
             body.put("credentialId", issued.credentialId());
             body.put("credential", issued.credential());
             body.put("purpose", issued.purpose());
-            body.put("expiresAt", issued.expiresAt().toString());
+            // 按原服务时区转换为明确时间点，浏览器所在时区不影响凭据剩余期限。
+            body.put("expiresAt", issued.expiresAt().atZone(java.time.ZoneId.systemDefault()).toInstant().toString());
             body.put("headerName", "X-Ticket");
             return ResponseEntity.ok().headers(headers).body(ApiResponse.ok(body));
         } catch (AuthzException denied) {

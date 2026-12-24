@@ -163,6 +163,32 @@ class InterviewControllerTest {
     }
 
     @Test
+    @org.junit.jupiter.api.parallel.ResourceLock("default-time-zone")
+    void credentialExpiryIsAbsoluteInNonUtcServerTimezone() {
+        java.util.TimeZone original = java.util.TimeZone.getDefault();
+        try {
+            java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("America/Los_Angeles"));
+            // 复用真实签发时钟的本地时间，HTTP 输出必须是同一绝对截止，而非浏览器解释的无时区字符串。
+            LocalDateTime localExpiry = LocalDateTime.of(2026, 1, 15, 12, 34, 56);
+            when(ticketService.issue(12L, InterviewParticipantTicketService.READ))
+                    .thenReturn(new InterviewParticipantTicketService.IssuedCredential(44L, "A".repeat(43),
+                            InterviewParticipantTicketService.READ, localExpiry));
+
+            var response = controller.issueParticipantCredential(12L,
+                    new InterviewController.ParticipantCredentialRequest(InterviewParticipantTicketService.READ));
+
+            assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+            assertThat(response.getHeaders().getCacheControl()).contains("no-store");
+            assertThat(response.getBody().data()).containsEntry("expiresAt", "2026-01-15T20:34:56Z");
+            assertThat(java.time.Instant.parse((String) response.getBody().data().get("expiresAt")))
+                    .isEqualTo(localExpiry.atZone(java.time.ZoneId.systemDefault()).toInstant());
+            verify(ticketService).issue(12L, InterviewParticipantTicketService.READ);
+        } finally {
+            java.util.TimeZone.setDefault(original);
+        }
+    }
+
+    @Test
     void respondentTurnRequiresRespondPurposeBeforeCallingRuntime() {
         when(ticketService.validate(12L, "read-ticket", InterviewParticipantTicketService.RESPOND))
                 .thenReturn(null);

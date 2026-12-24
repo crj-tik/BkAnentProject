@@ -61,6 +61,11 @@ interview52_app() {
             flags+=("--spring.ai.deepseek.base-url=http://127.0.0.1:$agentport")
         else flags+=("$flag"); fi
     done
+    # 只在本次浏览器独占验收用已支持的最短真实 TTL，实际等待自然到期；产品默认不变。
+    if [[ "${mode:-}" == --interview-browser-auth ]]; then
+        [[ "${BK_UVPC83_INTERVIEW_BROWSER_NATIVE:-0}" == 1 ]]
+        flags+=(--interview.authorization.participant-ticket-ttl-minutes=1)
+    fi
     "${java_local[@]}" "${auth_rpc_args[@]}" "$unused_memory_ref" -jar "$jarfile" "${flags[@]}" "$no_nacos_a2a" \
       --spring.application.name=interview-service "--server.port=$http" "--dubbo.protocol.port=$rpc" \
       "--spring.config.location=file:$w/interview52.yml" > "$logs/$name-$phase.log" 2>&1 &

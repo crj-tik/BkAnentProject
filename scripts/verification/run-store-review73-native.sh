@@ -6,7 +6,7 @@ cd "$(dirname "$0")/../.."
 root=$PWD
 p="$root/scripts/verification"
 mode="${1:---both}"
-[[ $# -le 1 && ( "$mode" == --both || "$mode" == --simulated || "$mode" == --http-source-denied || "$mode" == --analytics-compat || "$mode" == --studio-entry-identity || "$mode" == --studio-interview-turns || "$mode" == --studio-protected-assets ) ]] || exit 64
+[[ $# -le 1 && ( "$mode" == --both || "$mode" == --simulated || "$mode" == --http-source-denied || "$mode" == --analytics-compat || "$mode" == --studio-entry-identity || "$mode" == --studio-interview-turns || "$mode" == --interview-browser-auth || "$mode" == --studio-protected-assets ) ]] || exit 64
 [[ "${BK_REVIEW73_ISOLATED_NATIVE:-0}" == 1 ]] || { echo '拒绝：仅限已获准隔离回环验收。' >&2; exit 64; }
 artifact_root="$(realpath "${BK_REVIEW73_ARTIFACT_ROOT:-$root}")"
 if [[ "$mode" == --studio-protected-assets ]]; then
@@ -24,14 +24,21 @@ if [[ "$mode" == --analytics-compat ]]; then
     analytics_callbacks="$(realpath "${BK_REVIEW72_CALLBACK_RESULT:?提供受控工具回调 JSON 结果}")"
     [[ -s "$analytics_callbacks" && -f "$analytics_callbacks" ]]
 fi
-if [[ "$mode" != --http-source-denied && "$mode" != --analytics-compat && "$mode" != --studio-entry-identity && "$mode" != --studio-interview-turns && "$mode" != --studio-protected-assets ]]; then
+if [[ "$mode" == --interview-browser-auth ]]; then
+    [[ "${BK_UVPC83_INTERVIEW_BROWSER_NATIVE:-0}" == 1 ]] || exit 64
+    front="$(realpath "${BK_REVIEW73_FRONTEND_DIR:?提供确切前端验收源码}")"
+    [[ -s "$front/src/views/InterviewSessionView.vue" && -f "$front/node_modules/vite/bin/vite.js" ]]
+    : "${PLAYWRIGHT_MODULE:?需要已验证的本机 Playwright 入口}" "${CHROMIUM_BIN:?需要本机 Chromium}"
+    [[ -r "${PLAYWRIGHT_MODULE#file://}" && -x "$CHROMIUM_BIN" ]]
+fi
+if [[ "$mode" != --http-source-denied && "$mode" != --analytics-compat && "$mode" != --studio-entry-identity && "$mode" != --studio-interview-turns && "$mode" != --interview-browser-auth && "$mode" != --studio-protected-assets ]]; then
     front="$(realpath "${BK_REVIEW73_FRONTEND_DIR:?提供已验复盘前端候选}")"
     [[ -s "$front/tests/store-review-73-signed-gateway.browser.mjs" && -f "$front/node_modules/vite/bin/vite.js" ]]
     : "${PLAYWRIGHT_MODULE:?需要本机 Playwright 入口}" "${CHROMIUM_BIN:?需要本机 Chromium}"
     [[ -r "${PLAYWRIGHT_MODULE#file://}" && -x "$CHROMIUM_BIN" ]]
 fi
 products=(auth-service agent-service platform-operations-service gateway listing-master-service)
-[[ "$mode" != --studio-interview-turns ]] || products=(auth-service gateway interview-service)
+[[ "$mode" != --studio-interview-turns && "$mode" != --interview-browser-auth ]] || products=(auth-service gateway interview-service)
 [[ "$mode" != --studio-protected-assets ]] || products=(auth-service gateway agent-service listing-master-service marketing-content-service interview-service)
 for pkg in "${products[@]}"; do
     [[ -s "$artifact_root/$pkg/target/$pkg-1.0.0-SNAPSHOT.jar" ]] || { printf '缺少本地打包制品 %s\n' "$pkg" >&2; exit 66; }
@@ -190,7 +197,7 @@ user review72-ranking on >$ranking_secret ~platform-operations:review72:* +exist
 REDIS
 fi
 start_sale_redis warm
-if [[ "$mode" == --studio-interview-turns ]]; then
+if [[ "$mode" == --studio-interview-turns || "$mode" == --interview-browser-auth ]]; then
     source "$p/packaged-studio52-native.sh"
     interview52_prepare
 fi
@@ -535,6 +542,11 @@ done
 echo 'UREVIEW73_REAL_AUTH_PRINCIPAL_AND_AUTHORIZATION_CODEC_MATCH'
 boot gateway gateway "$gwport" "$gwrpc" main "${auth_rpc_args[@]}" "--spring.config.location=file:$w/gateway.yml"
 wait_http gateway "$gwport" /auth/health
+if [[ "$mode" == --interview-browser-auth ]]; then
+    source "$p/packaged-uvpc83-browser.sh"
+    uvpc83_browser_run
+    exit 0
+fi
 if [[ "$mode" == --studio-interview-turns ]]; then
     interview52_run
     exit 0

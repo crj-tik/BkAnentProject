@@ -140,6 +140,17 @@ def receipt(sid,key,ticket,use=port):
     return get(f"/interviews/{sid}/replies/{key}",respondent,ticket,use=use)
 
 
+if phase=="browser-seed":
+    # 复用真实开台、本人接受、按用途签发的既有合成流程，不写入凭据原文或直接插业务行。
+    sid,_=session()
+    assert sid in {x["sessionId"] for x in get("/interviews",respondent)}
+    assert sid not in {x["sessionId"] for x in get("/interviews",outsider)}
+    http(f"/interviews/{sid}/credentials",outsider,{"purpose":"READ"},status=403,failure="PERMISSION_DENIED")
+    http(f"/interviews/{sid}/credentials",owner,{"purpose":"RESPOND"},status=403,failure="PERMISSION_DENIED")
+    state.write_text(json.dumps({"browserSid":sid},ensure_ascii=False))
+    print("UVPC83_NATIVE_AUTHORIZED_REAL_PARTICIPANT_AND_OUTSIDER_DENIAL_OK")
+    sys.exit(0)
+
 if phase=="old":
     sid,_=session()
     send=claim(sid,respondent,"RESPOND")["credential"]
