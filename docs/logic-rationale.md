@@ -4969,3 +4969,11 @@
 **根因**　领域补取会换请求编号，按编号分流会拆开一次业务请求。重复请求能暴露路由错误，却不能增加独立效果证据。重跑完整的 T25 开启步骤会在异常刚发生后再次打开增强，掩盖关闭或账本接续失败。
 
 **位置与关联**　`rag-service/src/test/resources/t26/` 下的 `PilotScope.java`、`PilotProbe.java`、`monitor.py` 与 `run.py`，见[分档监测](rag-t26-local-pilot.md)。关联 LR-564、LR-571、LR-573。
+
+## LR-575 自部署双模型按同一清单切换，分开核对向量空间和评分版本
+
+**结论**　房源联调实例单独启动。根据模型、制品、精度、推理配置及数值语义生成两项版本，连同受管地址确认组合。两轮合成探针全量比对后，能力检查仍重新验证向量与原分摘要。使用专用凭据、独立空账本和新物理目标。原实例保留原配置，失败停止，不跨服务转发正文。
+
+**根因**　同名、同维、同排名都可能隐藏数值变化。重排变化不必更改向量空间，旧账本的已完成标记却可能遮蔽新集合缺数。共用的模型客户端会同时改变记忆空间的处理条件。当前受管账本没有向量版本，不能安全认领已有数据，联调实例不支持带数据重启。合成探针也无法证明两轮完整候选一致。
+
+**位置与关联**　`rag-service` 的 `model/ListingModelPlan`、`ListingModelCheck`、`ListingModelSwitch`、`SelfHostedModels` 及 `RagRuntimeConfiguration`、`BgeRerankService`、`SpringAiMilvusDocumentStore`。见[接入流程](rag-self-hosted-models.md)。关联 LR-540、LR-541、LR-556、KI-425、KI-433。

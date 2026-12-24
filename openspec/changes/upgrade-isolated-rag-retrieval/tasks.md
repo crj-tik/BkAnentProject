@@ -44,6 +44,7 @@ flowchart TD
     AUDIT -.-> CLOSED["T24 默认关闭本地预检<br/>原版与候选隔离回放，未部署"]
     CLOSED -.-> SWITCH["T25 本地回切演练<br/>关闭增强、旧包接续、恢复关闭候选"]
     SWITCH -.-> TRIAL["T26 本地分档演练<br/>监测、停止和回切，未实际放量"]
+    T06 -.-> MODEL["自部署双模型本地联调<br/>清单、两轮合成探针、隔离切换与回退"]
     T06 --> DEV["T05-DEV 未通过<br/>最近一次 12 题前五不一致"]
     DEV --> T07[T07 中文规范化] & T08[T08 查询理解] & T09[T09 账本批读]
     DEV --> T10[T10 预算与取消] & T11[T11 策略开关] & T12[T12 证据覆盖]
@@ -69,7 +70,7 @@ flowchart TD
     classDef pending fill:#f1f5f9,stroke:#94a3b8,color:#334155
     class T01,T02,T04,T03,T06 passed
     class DEV blocked
-    class FLOW,FIXED,UNDERSTAND,PLAN,EVIDENCE,FIRST,GAP,LEGACY,MATRIX,LOAD,AUDIT,CLOSED,SWITCH,TRIAL local
+    class FLOW,FIXED,UNDERSTAND,PLAN,EVIDENCE,FIRST,GAP,LEGACY,MATRIX,LOAD,AUDIT,CLOSED,SWITCH,TRIAL,MODEL local
     class LIVE,T07,T08,T09,T10,T11,T12,T13,T14,T15,T16,T17,T18,T19,T20,T21,T22,T23,T24,T25,T26,CI,Merge,Main,Done pending
 ~~~
 
@@ -88,6 +89,8 @@ flowchart TD
 - [x] 1.5 T06（依赖 T03）逐组核对配额、引用、逻辑状态和可答性，独立复算标注，拒绝组间泄漏。按 D6 手算三项漏一项为 2/3。交付分组摘要与数据准入记录。任一项失败只允许返回 T03 纠正数据。
 
 ## 2. 先执行旧版基线
+
+**2026-12-24 自部署准备**　T06 后独立完成[房源双模型本地接入及切换演练](../../../docs/rag-self-hosted-models.md)。开发组真实回放仍停在 KI-425。新条件须重新冻结并复核。本地合成探针未解锁 T07～T12，未改变 T05-LIVE 及后续前置。
 
 **2026-12-22 首次实测未通过**　r01 旧授权下两轮各 120 题，融合后重排输入、重排输出、最终返回分别有 57、75、9 题不一致。[首次报告](../../../docs/rag-t05-dev-r01-report.md)使用工具 `4b378b8a`，当时未采集查询向量摘要，无法补录。
 

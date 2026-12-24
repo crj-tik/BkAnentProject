@@ -3,9 +3,11 @@ package com.bkanent.rag.config;
 import com.bkanent.common.rag.*;
 import com.bkanent.common.rpc.RagPrincipalRpcService;
 import com.bkanent.rag.index.*;
+import com.bkanent.rag.model.ListingModelSwitch;
 import com.bkanent.rag.rerank.*;
 import com.bkanent.rag.security.RagAccessControl;
 import com.bkanent.rag.security.http.RagHttpDeadline;
+import com.bkanent.rag.security.http.RagEndpointPolicy;
 import com.bkanent.rag.storage.*;
 import io.milvus.client.MilvusServiceClient;
 import io.milvus.param.ConnectParam;
@@ -23,6 +25,8 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.beans.factory.config.BeanFactoryPostProcessor;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.*;
+import org.springframework.core.env.Environment;
+import org.springframework.web.client.RestClient;
 
 @Configuration(proxyBeanMethods = false)
 @EnableConfigurationProperties({RagProperties.class, RagSecurityProperties.class, RagMemoryCandidateAuthorizationProperties.class})
@@ -34,8 +38,12 @@ public class RagRuntimeConfiguration {
 
     @Bean Clock ragClock() { return Clock.systemUTC(); }
 
-    @Bean ManagedRagSpaceRegistry ragSpaceRegistry(RagProperties properties, ObjectProvider<RagCapabilityProbe> probes, Clock clock) {
-        return new ManagedRagSpaceRegistry(properties, () -> probes.orderedStream().toList(), clock);
+    @Bean ListingModelSwitch listingModelSwitch(Environment environment, RagProperties properties, DataSource dataSource,
+            ObjectProvider<RagEndpointPolicy> policy, @Qualifier("ragProtectedRestClientBuilder") ObjectProvider<RestClient.Builder> clients) {
+        return ListingModelSwitch.select(environment, properties, dataSource, policy, clients);
+    }
+    @Bean ManagedRagSpaceRegistry ragSpaceRegistry(ListingModelSwitch selection, ObjectProvider<RagCapabilityProbe> probes, Clock clock) {
+        return new ManagedRagSpaceRegistry(selection.spaces(), () -> probes.orderedStream().toList(), clock);
     }
     @Bean RagAccessControl ragAccessControl(ManagedRagSpaceRegistry registry, RagSecurityProperties security, Clock clock) {
         return new RagAccessControl(registry, security, () -> auth, clock);
@@ -64,7 +72,10 @@ public class RagRuntimeConfiguration {
             if (factory.containsBeanDefinition("openAiEmbeddingModel")) factory.getBeanDefinition("openAiEmbeddingModel").setLazyInit(true);
         };
     }
-    @Bean @Primary EmbeddingModel ragEmbeddingModel(@Lazy @Qualifier("openAiEmbeddingModel") EmbeddingModel target) { return target; }
+    @Bean @Primary EmbeddingModel ragEmbeddingModel(@Lazy @Qualifier("openAiEmbeddingModel") EmbeddingModel target,
+            ListingModelSwitch selection) {
+        return selection.models() == null ? target : selection.models();
+    }
 
     /** The actual OpenAI embedding auto-configuration injects this template; retrieval owns bounded retry. */
     @Bean @Primary org.springframework.retry.support.RetryTemplate ragEmbeddingRetryTemplate() {
@@ -136,12 +147,18 @@ public class RagRuntimeConfiguration {
             public void provision(RagSpaceDefinition space) { store.provision(space.spaceId()); }
         };
     }
-    @Bean RagCapabilityProbe embeddingCapability(EmbeddingModel model, @Value("${spring.ai.openai.embedding.options.model:}") String modelVersion) {
+    @Bean RagCapabilityProbe embeddingCapability(EmbeddingModel model, ListingModelSwitch selection,
+            @Value("${spring.ai.openai.embedding.options.model:}") String configuredVersion) {
+        String modelVersion = selection.models() == null ? configuredVersion : selection.models().vectorVersion();
         return new RagCapabilityProbe() {
             public RagStage stage() { return RagStage.EMBEDDING; }
             public void inspect(RagSpaceDefinition space) {
                 if (!space.vectorSchema().modelVersion().equals(modelVersion)) throw new RagException(RagErrorCode.SPACE_NOT_READY, "embeddingModelVersion");
                 try (var ignored = RagHttpDeadline.open(Duration.ofMillis(Math.min(5000, space.limits().recallTimeoutMillis())))) {
+                    if (selection.proof() != null) {
+                        selection.proof().inspectEmbedding(model);
+                        return;
+                    }
                     float[] embedding = model.embed("RAG capability diagnostic");
                     if (embedding == null || embedding.length != space.vectorSchema().dimension()) throw new RagException(RagErrorCode.SPACE_NOT_READY, "embeddingDimension");
                     for (float value : embedding) if (!Float.isFinite(value)) throw new RagException(RagErrorCode.SPACE_NOT_READY, "embeddingDimension");
@@ -149,7 +166,7 @@ public class RagRuntimeConfiguration {
             }
         };
     }
-    @Bean RagCapabilityProbe rerankCapability(BgeRerankService service) {
+    @Bean RagCapabilityProbe rerankCapability(BgeRerankService service, ListingModelSwitch selection) {
         return new RagCapabilityProbe() {
             public RagStage stage() { return RagStage.RERANK; }
             public void inspect(RagSpaceDefinition space) {
@@ -159,6 +176,10 @@ public class RagRuntimeConfiguration {
                         1, space.schemaVersion(), List.of(RagRecallMode.KEYWORD), null, null, null, null, null,
                         RagScoreKind.RANK_SINGLE, "diagnostic", Map.of());
                 try (var ignored = RagHttpDeadline.open(Duration.ofMillis(Math.min(8000, space.limits().rerankTimeoutMillis())))) {
+                    if (selection.proof() != null) {
+                        selection.proof().inspectRerank(service::rerank, space.rerankProfile());
+                        return;
+                    }
                     List<RagCandidate> result = service.rerank("RAG capability diagnostic", List.of(fixture), space.rerankProfile());
                     if (result.size() != 1 || result.get(0).scoreKind() != RagScoreKind.SEMANTIC_NORMALIZED) throw new RagException(RagErrorCode.RERANK_PROTOCOL_ERROR);
                 }

@@ -1,0 +1,39 @@
+# 仅用于独立的房源联调实例。地址、网段、别名和制品信息按部署清单修改，密钥由进程环境分别提供。
+dubbo:
+  registry:
+    address: N/A
+spring:
+  cloud:
+    nacos:
+      discovery:
+        enabled: false
+rag:
+  http:
+    mode: MANAGED_INTERNAL
+    # Spring 合并基础模板的内网映射，保留该模板已有的宿主机条目。
+    allowed-hosts: [elasticsearch, host.docker.internal, embedding.internal, rerank.internal]
+    internal-networks:
+      elasticsearch: [172.24.0.0/16]
+      '[host.docker.internal]': [192.168.65.254/32]
+      '[embedding.internal]': [10.20.0.11/32]
+      '[rerank.internal]': [10.20.0.12/32]
+  listing-models:
+    mode: self-hosted
+    dimension: 1024
+    normalization: UNIT_L2
+    metric: COSINE
+    score-scale: BOUNDED_0_1
+    embedding:
+      endpoint: https://embedding.internal/v1/embeddings
+      model: listing-embedding-v1
+      revision: v1
+      precision: fp16
+      artifact-sha256: ${RAG_LISTING_EMBEDDING_ARTIFACT_SHA256}
+      inference-sha256: ${RAG_LISTING_EMBEDDING_INFERENCE_SHA256}
+    rerank:
+      endpoint: https://rerank.internal/v1/rerank
+      model: listing-rerank-v1
+      revision: v1
+      precision: fp16
+      artifact-sha256: ${RAG_LISTING_RERANK_ARTIFACT_SHA256}
+      inference-sha256: ${RAG_LISTING_RERANK_INFERENCE_SHA256}

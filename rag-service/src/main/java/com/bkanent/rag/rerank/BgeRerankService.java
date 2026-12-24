@@ -1,10 +1,13 @@
 package com.bkanent.rag.rerank;
 
 import com.bkanent.common.rag.*;
+import com.bkanent.rag.model.ListingModelSwitch;
+import com.bkanent.rag.model.SelfHostedModels;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
@@ -19,13 +22,25 @@ public class BgeRerankService {
 
     private final RestClient client;
     private final RerankEndpoint endpoint;
+    private final SelfHostedModels selfHosted;
     private final RerankValidator validator = new RerankValidator();
-    public BgeRerankService(@Qualifier("ragProtectedRestClientBuilder") RestClient.Builder builder, RerankEndpoint endpoint) {
+    public BgeRerankService(RestClient.Builder builder, RerankEndpoint endpoint) {
+        this(builder, endpoint, Optional.empty());
+    }
+    @Autowired
+    public BgeRerankService(@Qualifier("ragProtectedRestClientBuilder") RestClient.Builder builder, RerankEndpoint endpoint,
+            Optional<ListingModelSwitch> selection) {
         this.client = builder.build();
         this.endpoint = endpoint;
+        this.selfHosted = selection.map(ListingModelSwitch::models).orElse(null);
     }
     public List<RagCandidate> rerank(String query, List<RagCandidate> candidates, RerankProfile profile) {
         if (candidates.isEmpty()) return List.of();
+        // 独立实例只允许清单中的评分版本，任何异常都不能退回云端发送正文。
+        if (selfHosted != null) return selfHosted.rerank(query, candidates, profile);
+        if (profile != null && "self-hosted".equals(profile.provider())) {
+            throw new RagException(RagErrorCode.SCORING_PROFILE_MISMATCH);
+        }
         if (profile == null || endpoint.uri() == null || endpoint.protocol() == null || !Objects.equals(endpoint.model(), profile.modelVersion())) {
             throw new RagException(RagErrorCode.SCORING_PROFILE_MISMATCH);
         }

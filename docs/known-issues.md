@@ -3453,3 +3453,8 @@ Auth、Gateway Docker readiness 均为健康；运行容器实际装载的 Auth/
 
 - **发现**　2026-12-24 执行 `openspec validate --all --strict` 时，工具提示 `unify-user-organization-and-role-authorization` 将认证管理端点的身份与能力要求列为修改，但 `openspec/specs/authentication-baseline/spec.md` 中缺少同名要求，当前直接归档会被拒绝。
 - **范围**　请在该权限变更归档前核实基线与增量类别。T24 未改动权限规格或执行归档，RAG 专项校验独立通过。
+
+## KI-433 [自部署联调路径已修·本提交，实库待验] Milvus 字段检查不能证明索引度量、类型和状态一致
+
+- **发现**　2026-12-24 接入自部署模型时核实，原集合检查只描述字段与维度。相同维度下，度量错误或索引未完成仍会通过这一步。历史 T05 数据没有证据表明发生过这种情况。
+- **处理**　自部署房源实例额外按剩余时限只读查询索引，核对唯一向量字段索引、完成状态、度量和类型。任何缺失或冲突均拒绝就绪。原云端路径保持原有调用预算。见 `SpringAiMilvusDocumentStore.verifyIndex` 与 `ListingModelSwitchTest` 的 SDK 替身回归，关联 LR-575。

@@ -2,18 +2,23 @@ package com.bkanent.rag.storage;
 
 import com.bkanent.common.rag.*;
 import com.bkanent.rag.index.*;
+import com.bkanent.rag.model.SelfHostedModels;
 import com.bkanent.rag.retrieval.RecallHit;
+import com.bkanent.rag.security.http.RagHttpDeadline;
 import com.google.gson.JsonObject;
 import io.milvus.client.MilvusServiceClient;
 import io.milvus.common.clientenum.ConsistencyLevelEnum;
 import io.milvus.grpc.DataType;
+import io.milvus.grpc.IndexState;
 import io.milvus.param.*;
 import io.milvus.param.collection.DescribeCollectionParam;
 import io.milvus.param.dml.QueryParam;
+import io.milvus.param.index.DescribeIndexParam;
 import io.milvus.response.DescCollResponseWrapper;
 import io.milvus.response.QueryResultsWrapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
 import org.springframework.ai.document.Document;
 import org.springframework.ai.embedding.EmbeddingModel;
 import org.springframework.ai.vectorstore.SearchRequest;
@@ -62,10 +67,27 @@ public class SpringAiMilvusDocumentStore implements IndexSink {
                                             int limit, Set<String> excluded) {
         SearchRequest request = SearchRequest.builder().query(query).topK(limit).similarityThresholdAll()
                 .filterExpression(ProjectionFilters.vector(filters, excluded)).build();
-        return store(space).similaritySearch(request).stream()
+        var store = store(space);
+        var documents = embeddingModel instanceof SelfHostedModels
+                ? observedSearch(store, request, limit) : store.similaritySearch(request);
+        return documents.stream()
                 .map(d -> ProjectionCodec.hit(d.getId(), d.getText(), d.getMetadata(), d.getScore(), RagRecallMode.VECTOR, space))
                 .filter(hit -> !excluded.contains(hit.candidate().documentId()))
                 .filter(hit -> ProjectionFilters.matches(hit.candidate().metadata(), filters)).toList();
+    }
+
+    private static List<Document> observedSearch(MilvusVectorStore store, SearchRequest request, int limit) {
+        // 关联同步 Spring AI 查询内的向量调用。此处只能观察客户端整体结果，不能推断 SDK 内部重试。
+        String search = UUID.randomUUID().toString();
+        try (var ignored = MDC.putCloseable(SelfHostedModels.SEARCH_ID, search)) {
+            log.info("listing-vector search={} topK={} status=started", search, limit);
+            var results = store.similaritySearch(request);
+            log.info("listing-vector search={} status=returned count={}", search, results.size());
+            return results;
+        } catch (RuntimeException failure) {
+            log.warn("listing-vector search={} status=failed", search);
+            throw failure;
+        }
     }
 
     /** Only a separately authorized provision operation calls this; search/upsert never initializes. */
@@ -82,13 +104,13 @@ public class SpringAiMilvusDocumentStore implements IndexSink {
     public void verifySchema(RagSpaceDefinition space) {
         bind(space);
         var schema = space.vectorSchema();
-        long deadline = com.bkanent.rag.security.http.RagHttpDeadline.capture(java.time.Duration.ofMillis(
+        long deadline = RagHttpDeadline.capture(java.time.Duration.ofMillis(
                 Math.min(5000, space.limits().recallTimeoutMillis())));
         // Configure retry first: SDK 2.5.8 withRetry copies base stubs, so applying it after withTimeout loses the interceptor.
         // Use a fresh RetryParam: withRetry(int) mutates the shared original parameter in this SDK version.
         var inspectionClient = client.withRetry(RetryParam.newBuilder().withMaxRetryTimes(1).build())
-                .withTimeout(com.bkanent.rag.security.http.RagHttpDeadline.remainingNanos(deadline), java.util.concurrent.TimeUnit.NANOSECONDS);
-        com.bkanent.rag.security.http.RagHttpDeadline.remainingNanos(deadline);
+                .withTimeout(RagHttpDeadline.remainingNanos(deadline), java.util.concurrent.TimeUnit.NANOSECONDS);
+        RagHttpDeadline.remainingNanos(deadline);
         var response = inspectionClient.describeCollection(DescribeCollectionParam.newBuilder()
                 .withDatabaseName(schema.database()).withCollectionName(schema.collection()).build());
         checkSchemaDescribeResponse(response);
@@ -102,6 +124,31 @@ public class SpringAiMilvusDocumentStore implements IndexSink {
                 || vector.getDimension() != schema.dimension() || content == null || content.getDataType() != DataType.VarChar
                 || metadata == null || metadata.getDataType() != DataType.JSON) {
             throw new RagException(RagErrorCode.SPACE_NOT_READY, "vectorSchema");
+        }
+        if (embeddingModel instanceof SelfHostedModels) verifyIndex(schema, deadline);
+    }
+
+    private void verifyIndex(RagSpaceDefinition.VectorSchema schema, long deadline) {
+        // KI-433 字段同维不能证明已按本次约定建索引。复用本阶段剩余时限，不重试或重建。
+        RagHttpDeadline.checkDispatch();
+        var response = client.withRetry(RetryParam.newBuilder().withMaxRetryTimes(1).build())
+                .withTimeout(RagHttpDeadline.remainingNanos(deadline), java.util.concurrent.TimeUnit.NANOSECONDS)
+                .describeIndex(DescribeIndexParam.newBuilder().withDatabaseName(schema.database())
+                        .withCollectionName(schema.collection()).withFieldName(schema.vectorField()).build());
+        checkResponse(response);
+        var indexes = response.getData().getIndexDescriptionsList().stream()
+                .filter(i -> schema.vectorField().equals(i.getFieldName())).toList();
+        if (indexes.size() != 1 || indexes.get(0).getState() != IndexState.Finished) {
+            throw new RagException(RagErrorCode.SPACE_NOT_READY, "vectorIndex");
+        }
+        var params = new HashMap<String, String>();
+        for (var p : indexes.get(0).getParamsList()) {
+            if (params.putIfAbsent(p.getKey(), p.getValue()) != null) {
+                throw new RagException(RagErrorCode.SPACE_NOT_READY, "vectorIndex");
+            }
+        }
+        if (!schema.metricType().equals(params.get("metric_type")) || !schema.indexType().equals(params.get("index_type"))) {
+            throw new RagException(RagErrorCode.SPACE_NOT_READY, "vectorIndex");
         }
     }
 
@@ -131,6 +178,11 @@ public class SpringAiMilvusDocumentStore implements IndexSink {
 
     private SchemaIdentity bind(RagSpaceDefinition space) {
         var v = space.vectorSchema();
+        if (embeddingModel instanceof SelfHostedModels models) {
+            models.requireTarget(space);
+        } else if (v.collection().startsWith("rag_listing_sh_") || v.modelVersion().startsWith("sh-emb-v1-")) {
+            throw new RagException(RagErrorCode.SPACE_NOT_READY, "embeddingModelVersion");
+        }
         for (String name : List.of(v.idField(), v.contentField(), v.metadataField(), v.vectorField(), v.sourceTypeField(), v.sourceIdField())) {
             if (!name.matches("[A-Za-z][A-Za-z0-9_]{0,63}")) throw new RagException(RagErrorCode.SPACE_NOT_READY);
         }
