@@ -117,7 +117,7 @@ baseArtifactRefs 由服务端检查 owner/work/series/version/revisionId并装�
 
 比较成果仍写入 Studio 自己的 `listing.comparison` 工件并保留幂等回执，含 columns/rows/snapshots/snapshotHash/analysisMode/generatedAt；列及快照补充 `sourceSystem/sourceId/sourceRevision/contentHash/dataMode`，金额明确使用 CNY 元、面积使用平方米，未知事实标为未知。来源经精确 `listing.read` 签名 RPC 读取并在报告前后核验，不使用旧无凭据比较 RPC。共享 `ListingComparisonFacts` 负责元/㎡计算和稳定版本指纹。房源域独立的报告与 PDF 读取使用 `/listings/comparisons/{reportId}` 及其 `/pdf` 路径，须复核当前 owner 与来源权限；旧 `/compare` 和匿名分享都不再提供。
 
-`publish-plan:<草稿seriesId>` 是已关闭的旧通用命令，当前返回 503 `CAPABILITY_UNAVAILABLE`，不新增计划、快照或执行。原已存快照或命令回执只作历史，原 `COMPLETED` 只表示当时准备记录写入。现行工作台和 Studio 对话共用 V2 面板：本人从真实已审稿按原运行提交 `APPLY_PUBLICATION`；具名有权的原部门人员从同一应用的 `GET /marketing/publication/v2/applications/{applicationId}/queue-confirmation` 核原件，另行明确确认入队。现行合同、原键与暖冷边界见 [Studio 源码及已有证据核对](../openspec/changes/implement-studio-v2/current-entry-audit.md#42-可复核的现行发布合同)。真实 Broker ACK 仅表示已入队，不是展示或外发。
+`publish-plan:<草稿seriesId>` 是已关闭的旧通用命令，当前返回 503 `CAPABILITY_UNAVAILABLE`，不新增计划、快照或执行。原已存快照或命令回执只作历史，原 `COMPLETED` 只表示当时准备记录写入。现行工作台和 Studio 对话共用 V2 面板：本人从真实已审稿按原运行提交 `APPLY_PUBLICATION`；具名有权的原部门人员从同一应用的 `GET /marketing/publication/v2/applications/{applicationId}/queue-confirmation` 核原件，另行明确确认入队。现行合同、原键与暖冷边界见 [Studio 源码及已有证据核对](../openspec/changes/archive/2026-12-23-implement-studio-v2/current-entry-audit.md#42-可复核的现行发布合同)。真实 Broker ACK 仅表示已入队，不是展示或外发。
 
 正文保存 input 为 requestId/expectedVersion/content.body/可选content.headline/note；恢复带 derivedFromVersion，从服务端历史读取正文并追加，忽略客户端伪造历史内容。依赖的条件、房源或基准成果变化标记 STALE；来源不全标记 UNKNOWN。发布计划不能直接编辑。
 
@@ -135,19 +135,19 @@ baseArtifactRefs 由服务端检查 owner/work/series/version/revisionId并装�
 
 ## 未完成对接
 
-旧版账号发布和选定结算不再作为实施范围；现行 V2 发布证据与原计划差异见 [Studio 核对表](../openspec/changes/implement-studio-v2/current-entry-audit.md)。保留直写的现行范围见核对表；Studio 到访谈场次的正式关联与其他领域对象统一留后续设计；工作和待决策按已确认的独立数据源及独立列表入口处理；受保护文件和媒体投影按确认的现行领域入口处理。`/works/{id}/interview-entry`、`/files/{id}/content` 当前不存在；不得提供公开存储或 ticket URL 作为替代。
+旧版账号发布和选定结算不再作为实施范围；现行 V2 发布证据与原计划差异见 [Studio 核对表](../openspec/changes/archive/2026-12-23-implement-studio-v2/current-entry-audit.md)。保留直写的现行范围见核对表；Studio 到访谈场次的正式关联与其他领域对象统一留后续设计；工作和待决策按已确认的独立数据源及独立列表入口处理；受保护文件和媒体投影按确认的现行领域入口处理。`/works/{id}/interview-entry`、`/files/{id}/content` 当前不存在；不得提供公开存储或 ticket URL 作为替代。
 
-访谈使用现行本人的授权场次列表、按用途领取内存凭据，并从 `GET /interviews/{sessionId}/replies/{reqId}` 读取原请求。本版统一新旧回执标准：能核实来源的旧历史迁移到统一回执，只读 GET，明确未知的事实不造；原历史号 POST 返回 `INTERVIEW_TURN_LEGACY_READ_ONLY`，不回显正文或重执行。查询不会推进状态或调用模型；找不到或结果未明不能换新编号盲重发。见[客户端契约](interview-credential-client-contract.md)及[实际验收](../openspec/changes/implement-studio-v2/interview-receipt-acceptance.md)。5.2 按此现行入口验收；统一 Work 与业务对象关联属后续设计，不在本版实施。
+访谈使用现行本人的授权场次列表、按用途领取内存凭据，并从 `GET /interviews/{sessionId}/replies/{reqId}` 读取原请求。本版统一新旧回执标准：能核实来源的旧历史迁移到统一回执，只读 GET，明确未知的事实不造；原历史号 POST 返回 `INTERVIEW_TURN_LEGACY_READ_ONLY`，不回显正文或重执行。查询不会推进状态或调用模型；找不到或结果未明不能换新编号盲重发。见[客户端契约](interview-credential-client-contract.md)及[实际验收](../openspec/changes/archive/2026-12-23-implement-studio-v2/interview-receipt-acceptance.md)。5.2 按此现行入口验收；统一 Work 与业务对象关联属后续设计，不在本版实施。
 
 ## 本人工作和独立待决策
 
 `GET /agent/studio/v1/works` 使用现行本人标题/目标关键词与游标。独立待决策用现行 `/agent/supervisor/approvals/pending` 等各域实际授权分页，摘要缺字段不能当作未有待办；处理时按原任务/运行、会话、审批及 subjectVersion 复核。不新增工作列表的 `status` 或 `needsDecision` 组合筛选，当前仍返回 400。其他专业入口仅按服务端真实分页或数组及来源模式展示。
 
-当前 Studio Work 已有多 Run 关联，但创建 Work 时分配新 Session，原工作表的 `session_id` 仍为唯一。已确认的后续设计方向是一个 Session 可容纳多个 Work，Work 可关联多个类型化业务对象（访谈一/多场同一列表），同一目标追加 Run，独立目标新建 Work，待决策关联实际运行节点；最新显式选择决定当前 Work，后台旧 Run 结束不抢视图。跨 Work 对话自动拆分及可信关联尚未实现，不作为本版 5.2/5.4 已接通的能力，不改变现行唯一约束或身份权限。见[5.4 实证](../openspec/changes/implement-studio-v2/professional-pagination-acceptance.md)。
+当前 Studio Work 已有多 Run 关联，但创建 Work 时分配新 Session，原工作表的 `session_id` 仍为唯一。已确认的后续设计方向是一个 Session 可容纳多个 Work，Work 可关联多个类型化业务对象（访谈一/多场同一列表），同一目标追加 Run，独立目标新建 Work，待决策关联实际运行节点；最新显式选择决定当前 Work，后台旧 Run 结束不抢视图。跨 Work 对话自动拆分及可信关联尚未实现，不作为本版 5.2/5.4 已接通的能力，不改变现行唯一约束或身份权限。见[5.4 实证](../openspec/changes/archive/2026-12-23-implement-studio-v2/professional-pagination-acceptance.md)。
 
 ## 现行私有资料和媒体历史
 
-工作内 `media.task` 是本人旧媒体成果的只读状态视图，不提供文件、真实生成任务授权或可执行动作。不能用普通 Studio 工件号访问媒体对象库；当前真实媒体批次仍在营销素材流程按已绑定批次读取。本人 Listing 对比报告/PDF、营销确切私有 PNG 和访谈私有资料维持各自保护入口，见[5.3 隔离证据](../openspec/changes/implement-studio-v2/protected-assets-acceptance.md)。访谈资料 POST 是结构化 JSON，不提供原文下载；首版按用户确认不新增通用工作附件；实存储和目标 Media 运行验收仍为独立部署门禁（KI-239），不由 Studio 历史状态和签名投影测试替代。
+工作内 `media.task` 是本人旧媒体成果的只读状态视图，不提供文件、真实生成任务授权或可执行动作。不能用普通 Studio 工件号访问媒体对象库；当前真实媒体批次仍在营销素材流程按已绑定批次读取。本人 Listing 对比报告/PDF、营销确切私有 PNG 和访谈私有资料维持各自保护入口，见[5.3 隔离证据](../openspec/changes/archive/2026-12-23-implement-studio-v2/protected-assets-acceptance.md)。访谈资料 POST 是结构化 JSON，不提供原文下载；首版按用户确认不新增通用工作附件；实存储和目标 Media 运行验收仍为独立部署门禁（KI-239），不由 Studio 历史状态和签名投影测试替代。
 
 ## 发布、验证与回退
 

@@ -10,7 +10,7 @@
 
 ## 2026-12-23 R2 实际结果
 
-精确基线后端 `0b3fff1f21bcd4ac422e383aa4ec47ebd3b51fb2`。复用已有 [营销待办](../../../docs/acceptance/marketing-studio-domain-approvals.md)、[营销 7.6 当前入口](../archive/2026-12-23-consolidate-marketing-promotion-domain/evidence/7.6-current-authorized-entries.md)和[复盘本人确认](../archive/2026-12-23-implement-store-business-review/evidence/7.3-owner-confirmation.md)对各领域的验收；此次不重跑这些业务。
+精确基线后端 `0b3fff1f21bcd4ac422e383aa4ec47ebd3b51fb2`。复用已有 [营销待办](../../../../docs/acceptance/marketing-studio-domain-approvals.md)、[营销 7.6 当前入口](../2026-12-23-consolidate-marketing-promotion-domain/evidence/7.6-current-authorized-entries.md)和[复盘本人确认](../2026-12-23-implement-store-business-review/evidence/7.3-owner-confirmation.md)对各领域的验收；此次不重跑这些业务。
 
 | 当前入口或边界 | 已核结果 |
 | --- | --- |

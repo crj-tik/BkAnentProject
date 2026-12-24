@@ -28,7 +28,7 @@
 
 运行摘要（SHA-256）：原生 runner `47c18cf6ae699e8f4149be5fe2ec02b7b9b86b28e1ec3c06bffaa976781196a7`，迁移 `9b34510b3cf33015a1f4eb7a1b246d3348c5c7a57faee037ae213793501dcb33`，旧包阶段 `7be0f2a320566b9d76b193bda315c88fb0991586d5a1833d2ec2d8d5514fd8af`，暖实例 `d488a9949b7845d50362b3b2bd79c079551aa349780b7700500ac9672815bcb5`，冷实例 `d63aabc062098fdf7aacf0dd5e0e1b91570a4c3bc572449a6e53f596caad53b3`，前端构建 `09ba512e35e676343972f1b45c7822937ef33803cce3838d52e9f29ce3aca761`、受控 Chromium `fd0be245dc846af496e1856a5a8010ac85461f031fd77b02fcab914990e885f8`。
 
-复验：使用本仓库 [访谈原生入口](../../../scripts/verification/run-store-review73-native.sh) 的 `--studio-interview-turns` 子模式，按其隔离参数提供旧 JAR 与 SHA、当前 JAR 以及 MySQL/Redis/JDK；禁止借用生产数据库、登录凭据、模型地址或历史导出。依实际判定检查跨进程原编号、旧件摘要和冷启物理计数，不以 401/403、断流或未查到来代替正向原回复。
+复验：使用本仓库 [访谈原生入口](../../../../scripts/verification/run-store-review73-native.sh) 的 `--studio-interview-turns` 子模式，按其隔离参数提供旧 JAR 与 SHA、当前 JAR 以及 MySQL/Redis/JDK；禁止借用生产数据库、登录凭据、模型地址或历史导出。依实际判定检查跨进程原编号、旧件摘要和冷启物理计数，不以 401/403、断流或未查到来代替正向原回复。
 
 
 ## 统一历史 R1 实测（2026-12-24）

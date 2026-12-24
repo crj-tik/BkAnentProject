@@ -38,4 +38,4 @@ Content-Type: application/json
 
 SSE 保留旧消息、WAIT、结束与错误形状。话轮已受理后仍复核原 RESPOND 再发送私人回复；若凭据在生成中失效，原流不交付正文，原事务和回执不因此重放。仍获授权的人可重新领取 READ 来检查原结果。原历史编号 POST 一律拒绝旧重放/回显，以 SSE `error`、`INTERVIEW_TURN_LEGACY_READ_ONLY` 表示（缺合法编号等仍按原输入校验）；只允许实际有权 READ 后通过新标准 GET 查询。不得根据旧三字段响应、未知、缺字段或失败包络认定话轮完成。
 
-本仓库没有 Interview 浏览器 UI。[Studio 5.2 隔离验收](../openspec/changes/implement-studio-v2/interview-receipt-acceptance.md)分别记录受控浏览器和真实 Gateway 后端证据；不宣称浏览器已经与目标 Gateway 联机或已部署。
+本仓库没有 Interview 浏览器 UI。[Studio 5.2 隔离验收](../openspec/changes/archive/2026-12-23-implement-studio-v2/interview-receipt-acceptance.md)分别记录受控浏览器和真实 Gateway 后端证据；不宣称浏览器已经与目标 Gateway 联机或已部署。
