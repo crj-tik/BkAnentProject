@@ -11,6 +11,12 @@ mode="${1:---both}"
 [[ "${BK_UVPC114_NATIVE:-0}" != 1 || "$mode" == --interview-agent-privacy ]] || exit 64
 [[ "${BK_UVPC114_CONTROL_NATIVE:-0}" != 1 || ( "${BK_UVPC114_NATIVE:-0}" == 1 && "$mode" == --interview-agent-privacy ) ]] || exit 64
 artifact_root="$(realpath "${BK_REVIEW73_ARTIFACT_ROOT:-$root}")"
+if [[ "${BK_UVPC116_NATIVE:-0}" == 1 ]]; then
+    [[ "$mode" == --interview-agent-privacy && "${BK_UVPC114_NATIVE:-0}" == 1 && "${BK_UVPC114_CONTROL_NATIVE:-0}" == 1 ]]
+    source "$p/packaged-uvpc116-native.sh"
+    uvpc116_verify_groups
+    artifact_root="$uvpc116_old_root"
+fi
 if [[ "$mode" == --studio-protected-assets ]]; then
     [[ "${BK_STUDIO53_PROTECTED_NATIVE:-0}" == 1 ]] || exit 64
 fi
@@ -118,6 +124,12 @@ native_auth=true; native_listing=true; native_customer=false; native_internal=tr
 source "$p/packaged-sale-native-mysql.sh"
 source "$p/packaged-sale-runtime.sh"
 start_sale_mysql
+if [[ "${BK_UVPC116_FRESH_ONLY:-0}" == 1 ]]; then
+    [[ "${BK_UVPC116_NATIVE:-0}" == 1 ]]
+    [[ "$(sale_mysql_root bk_agent < "$root/docker/mysql/checks/agent-original-authorization-stop.sql")" == 1 ]]
+    echo UVPC116_REAL_FULL_FRESH_300_MANIFEST_AND_NEW_NULLABLE_COLUMN_OK
+    exit 0
+fi
 # 确认仅为本轮 fresh 受管库：初始纯角色未切换，真实管理员角色已准备且无人绑定。
 [[ "$(sale_mysql_root bk_auth -e "SELECT CONCAT_WS(':',@@bind_address,
  (SELECT role_only_mode FROM auth_authorization_policy WHERE policy_id=1),
@@ -550,26 +562,30 @@ boot_platform() {
       "--spring.config.location=file:$w/platform.yml" "--platform-operations.review.sources.mode=$source_mode" "$@"
     wait_http platform "$platformport" /actuator/health/liveness
 }
-# 本机 Auth 的签名与普通 principal RPC 使用同一受控构造器编解码；不改生产协议或任何验证规则。
-boot auth auth-service "$authport" "$authrpc" main "--spring.profiles.active=local" "--spring.datasource.url=$db" \
-  --dubbo.protocol.serialization=fastjson2ctor --dubbo.protocol.prefer-serialization=fastjson2ctor \
-  "--spring.config.additional-location=file:$w/auth.yml,file:$w/auth-db.yaml"
-wait_http auth "$authport" /auth/health
-wait_auth_rpc
-# 不是 TCP 探活即算通过。两个正式接口均须由真实 Auth 发布预期编解码。
-for interface in "$auth_endpoint" "$principal_endpoint"; do
-    until grep -F "Export dubbo service $interface to url dubbo://[::1]:$authrpc/$interface?" "$logs/auth-main.log" \
-      | grep -Eq '[?&]prefer.serialization=fastjson2ctor(&|,| )'; do
-        [[ -v review73_codec_deadline ]] || review73_codec_deadline=$((SECONDS+25))
-        kill -0 "${children[auth]}" 2>/dev/null && (( SECONDS < review73_codec_deadline )) || {
-            printf '复盘隔离协议未就绪：%s\n' "$interface" >&2; exit 1;
-        }
-        sleep 1
+boot_auth_gateway() {
+    local stage="$1" review73_codec_deadline
+    # 本机 Auth 的签名与普通 principal RPC 使用同一受控构造器编解码；不改生产协议或任何验证规则。
+    boot auth auth-service "$authport" "$authrpc" "$stage" "--spring.profiles.active=local" "--spring.datasource.url=$db" \
+      --dubbo.protocol.serialization=fastjson2ctor --dubbo.protocol.prefer-serialization=fastjson2ctor \
+      "--spring.config.additional-location=file:$w/auth.yml,file:$w/auth-db.yaml"
+    wait_http auth "$authport" /auth/health
+    wait_auth_rpc
+    # 不是 TCP 探活即算通过。两个正式接口均须由真实 Auth 发布预期编解码。
+    for interface in "$auth_endpoint" "$principal_endpoint"; do
+        until grep -F "Export dubbo service $interface to url dubbo://[::1]:$authrpc/$interface?" "$logs/auth-$stage.log" \
+          | grep -Eq '[?&]prefer.serialization=fastjson2ctor(&|,| )'; do
+            [[ -v review73_codec_deadline ]] || review73_codec_deadline=$((SECONDS+25))
+            kill -0 "${children[auth]}" 2>/dev/null && (( SECONDS < review73_codec_deadline )) || {
+                printf '复盘隔离协议未就绪：%s\n' "$interface" >&2; exit 1;
+            }
+            sleep 1
+        done
     done
-done
-echo 'UREVIEW73_REAL_AUTH_PRINCIPAL_AND_AUTHORIZATION_CODEC_MATCH'
-boot gateway gateway "$gwport" "$gwrpc" main "${auth_rpc_args[@]}" "--spring.config.location=file:$w/gateway.yml"
-wait_http gateway "$gwport" /auth/health
+    echo 'UREVIEW73_REAL_AUTH_PRINCIPAL_AND_AUTHORIZATION_CODEC_MATCH'
+    boot gateway gateway "$gwport" "$gwrpc" "$stage" "${auth_rpc_args[@]}" "--spring.config.location=file:$w/gateway.yml"
+    wait_http gateway "$gwport" /auth/health
+}
+boot_auth_gateway main
 if [[ "$mode" == --interview-agent-privacy ]]; then
     uvpc84_run
     exit 0

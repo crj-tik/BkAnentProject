@@ -418,6 +418,8 @@ public class SupervisorToolLoopGraph {
 
     private Map<String, Object> execute(OverAllState raw) throws Exception {
         ToolLoopState state = stateOf(raw);
+        // 只有下方真实决定与冻结批次均校验通过才会派发；保留该次已通过审批的原只读关联。
+        var approved = state.pendingApproval;
         if (state.pendingApproval != null) {
             ApprovalDecision decision = raw.value(LATEST_APPROVAL_DECISION).map(value -> mapper.convertValue(value, ApprovalDecision.class)).orElse(null);
             // 执行边界再次核对审批原版和原调用批次，旧缺证决定不重新下发副作用。
@@ -455,7 +457,7 @@ public class SupervisorToolLoopGraph {
                 futures.add(CompletableFuture.completedFuture(response(call, recorded.result())));
                 continue;
             }
-            try { futures.add(workers.submit(() -> executeCall(state, call))); }
+            try { futures.add(workers.submit(() -> executeCall(state, call, approved))); }
             catch (RejectedExecutionException exception) {
                 boolean rejected = store.reject(state.runId, call.id(), "EXECUTOR_BUSY: 未执行");
                 var latest = store.find(state.runId, call.id());
@@ -534,14 +536,14 @@ public class SupervisorToolLoopGraph {
         return current;
     }
 
-    private ToolResponseMessage.ToolResponse executeCall(ToolLoopState state, AssistantMessage.ToolCall call) {
+    private ToolResponseMessage.ToolResponse executeCall(ToolLoopState state, AssistantMessage.ToolCall call, ApprovalRequest approved) {
         try (var ignored = ragCredentials == null ? (AutoCloseable) () -> { } : ragCredentials.openLease(state.runId, state.userId)) {
             if (ragCredentials != null) ragCredentials.credentials(state.userId);
-            return executeAuthenticatedCall(state, call);
+            return executeAuthenticatedCall(state, call, approved);
         } catch (RuntimeException exception) { throw exception; }
         catch (Exception exception) { throw new IllegalStateException("credential scope cleanup failed"); }
     }
-    private ToolResponseMessage.ToolResponse executeAuthenticatedCall(ToolLoopState state, AssistantMessage.ToolCall call) {
+    private ToolResponseMessage.ToolResponse executeAuthenticatedCall(ToolLoopState state, AssistantMessage.ToolCall call, ApprovalRequest approved) {
         SupervisorCapability capability;
         try { capability = validateCall(state, call, available(state)); }
         catch (Exception exception) {
@@ -604,7 +606,8 @@ public class SupervisorToolLoopGraph {
                 var terminal = store.completeKnowledgeRead(state.runId, call.id(), failure, AgentToolContextHolder.snapshot());
                 return response(call, terminal.result());
             }
-            store.unknown(state.runId, call.id());
+            var stop = OriginalAuthorizationStop.capture(state.userId, state.runId, state.sessionId, approved, exception);
+            store.unknownAfterAuthorizationStop(state.runId, call.id(), stop);
             return response(call, "OUTCOME_UNKNOWN: " + exception.getClass().getSimpleName() + "; 未重新发送，需核对原调用");
         } finally { AgentToolContextHolder.clear(); }
     }

@@ -117,7 +117,8 @@ public class StudioWorkspaceService {
             state.ifPresent(view -> {
                 result.put("pendingInput", view.orchestration().get("pendingInput"));
                 result.put("pendingDecisions", view.pendingApproval() == null ? List.of() : List.of(view.pendingApproval()));
-                if (view.finalAnswer() != null && !view.finalAnswer().isBlank()) {
+                // 动态授权诊断仅显示于当前运行，不冒充模型正文，也不覆盖已有助手历史。
+                if (!view.orchestration().containsKey("authorizationStop") && view.finalAnswer() != null && !view.finalAnswer().isBlank()) {
                     String requestId = json.text(runs.get(0).get("request_id"));
                     var existing = repository.queryForList("SELECT message_id FROM studio_message WHERE work_id=? AND request_id=? AND role='assistant'", id, requestId);
                     if (existing.isEmpty()) {
@@ -277,7 +278,11 @@ public class StudioWorkspaceService {
         String taskId = json.text(row.get("run_id"));
         var state = queries.findWorkflow(taskId, owner);
         Map<String, Object> run = new LinkedHashMap<>(); run.put("runId", taskId); run.put("taskId", taskId); run.put("asyncWorkflowId", row.get("async_workflow_id")); run.put("sessionId", work.get("session_id")); run.put("contextRevision", row.get("context_revision")); run.put("createdAt", json.instant(json.number(row.get("created_at_ms"))));
-        if (state.isPresent()) { run.put("rawStatus", state.get().workflowStatus()); run.put("errorCode", state.get().orchestration().get("errorCode")); run.put("finalAnswer", publicText(state.get().finalAnswer())); }
+        if (state.isPresent()) {
+            run.put("rawStatus", state.get().workflowStatus()); run.put("errorCode", state.get().orchestration().get("errorCode")); run.put("finalAnswer", publicText(state.get().finalAnswer()));
+            if (state.get().orchestration().containsKey("authorizationStop"))
+                run.put("authorizationStop", state.get().orchestration().get("authorizationStop"));
+        }
         else { var status = workflows.queryStatus(json.text(row.get("async_workflow_id")), owner); run.put("rawStatus", status == null ? "UNKNOWN" : status.status()); }
         return run;
     }

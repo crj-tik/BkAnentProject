@@ -141,7 +141,7 @@ public class OrchestrationStore {
         var rows = jdbc.query("SELECT * FROM agent_tool_invocation WHERE run_id=? AND call_id=?", (result, row) ->
                 new Invocation(runId, callId, result.getString("capability_id"), result.getString("arguments_hash"),
                         result.getString("status"), result.getString("result_json"), result.getString("remote_association_json"),
-                        result.getString("execution_metadata_json")), runId, callId);
+                        result.getString("execution_metadata_json"), result.getString("authorization_stop_json")), runId, callId);
         return rows.isEmpty() ? null : rows.get(0);
     }
     public boolean claim(String runId, String callId) {
@@ -172,6 +172,13 @@ public class OrchestrationStore {
     public void unknown(String runId, String callId) {
         jdbc.update("UPDATE agent_tool_invocation SET status='OUTCOME_UNKNOWN',updated_at_ms=? WHERE run_id=? AND call_id=? AND status NOT IN ('COMPLETED','REJECTED')",
                 System.currentTimeMillis(), runId, callId);
+    }
+    /** 只对同一已接受、尚未确认结果的原调用原子留存首次实际授权停止证据。 */
+    public void unknownAfterAuthorizationStop(String runId, String callId, OriginalAuthorizationStop stop) {
+        if (stop == null || !runId.equals(stop.runId())) { unknown(runId, callId); return; }
+        int updated = jdbc.update("UPDATE agent_tool_invocation SET status='OUTCOME_UNKNOWN',authorization_stop_json=COALESCE(authorization_stop_json,?),updated_at_ms=? WHERE run_id=? AND call_id=? AND remote_association_json IS NOT NULL AND status IN ('EXECUTING','OUTCOME_UNKNOWN')",
+                json(stop), System.currentTimeMillis(), runId, callId);
+        if (updated == 0) unknown(runId, callId);
     }
     public void remoteAccepted(String runId, String callId, Object association) {
         String original = json(association);
@@ -211,5 +218,6 @@ public class OrchestrationStore {
         try { return mapper.readValue(json, type); } catch (Exception exception) { throw new IllegalStateException(exception); }
     }
     public record Invocation(String runId, String callId, String capabilityId, String argumentsHash,
-                             String status, String result, String remoteAssociation, String executionMetadata) {}
+                             String status, String result, String remoteAssociation, String executionMetadata,
+                             String authorizationStop) {}
 }

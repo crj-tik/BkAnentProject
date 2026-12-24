@@ -34,14 +34,25 @@ SH
     chmod u+x "$w/mysql-bin/mysql"
     # 先走真实受管清单（包含约束及触发器），不从 H2 改写 DDL。
     local init_root="$root"
-    if [[ "${mode:-}" == --studio-interview-turns && "${BK_STUDIO52_INTERVIEW_NATIVE:-0}" == 1 ]]; then
+    if [[ "${BK_UVPC116_NATIVE:-0}" == 1 ]]; then
+        # 完整 fresh300 单独验证；主链先由真实旧299制品写入本次原业务，再迁移。
+        [[ "$(awk -F '\t' '$1 ~ /^[0-9]+$/ {last=$1} END{print last}' "$root/docker/mysql/init-manifest.tsv")" == 3080 ]]
+        [[ "$(awk -F '\t' '$1 ~ /^[0-9]+$/ {n++} END{print n}' "$root/docker/mysql/init-manifest.tsv")" == 300 ]]
+        if [[ "${BK_UVPC116_FRESH_ONLY:-0}" != 1 ]]; then
+            init_root="$w/uvpc116-original-manifest"
+            mkdir -p "$init_root/docker/mysql"
+            ln -s "$root/sql" "$init_root/sql"
+            ln -s "$root/docker/mysql/checks" "$init_root/docker/mysql/checks"
+            awk -F '\t' '$1!=3080' "$root/docker/mysql/init-manifest.tsv" > "$init_root/docker/mysql/init-manifest.tsv"
+        fi
+    elif [[ "${mode:-}" == --studio-interview-turns && "${BK_STUDIO52_INTERVIEW_NATIVE:-0}" == 1 ]]; then
         # 本轮访谈历史迁移验收排除3050；已独立登记的3060及3070仅涉及 Agent 审计列，保持其受管执行。
         init_root="$w/interview52-baseline-manifest"
         mkdir -p "$init_root/docker/mysql"
         ln -s "$root/sql" "$init_root/sql"
         ln -s "$root/docker/mysql/checks" "$init_root/docker/mysql/checks"
         [[ "$(awk -F '\t' '$1==3050 && $3=="interview-turn-receipt-history-20261224-v1" {n++} END{print n+0}' "$root/docker/mysql/init-manifest.tsv")" == 1 ]]
-        [[ "$(awk -F '\t' '$1 ~ /^[0-9]+$/ {last=$1} END{print last}' "$root/docker/mysql/init-manifest.tsv")" == 3070 ]]
+        [[ "$(awk -F '\t' '$1 ~ /^[0-9]+$/ {last=$1} END{print last}' "$root/docker/mysql/init-manifest.tsv")" == 3080 ]]
         awk -F '\t' '$1!=3050' "$root/docker/mysql/init-manifest.tsv" > "$init_root/docker/mysql/init-manifest.tsv"
     elif [[ "${mode:-}" == --interview-agent-privacy && "${BK_UVPC84_INTERVIEW_AGENT_NATIVE:-0}" == 1 && "${BK_UVPC114_NATIVE:-0}" == 1 ]]; then
         # 本轮只验真实旧298项到3070；已登记3060保持原SHA/顺序。
@@ -50,8 +61,8 @@ SH
         ln -s "$root/sql" "$init_root/sql"
         ln -s "$root/docker/mysql/checks" "$init_root/docker/mysql/checks"
         [[ "$(awk -F '\t' '$1==3070 && $3=="agent-event-audit-async-task-capacity-20261224-v1" {n++} END{print n+0}' "$root/docker/mysql/init-manifest.tsv")" == 1 ]]
-        [[ "$(awk -F '\t' '$1 ~ /^[0-9]+$/ {last=$1} END{print last}' "$root/docker/mysql/init-manifest.tsv")" == 3070 ]]
-        awk -F '\t' '$1!=3070' "$root/docker/mysql/init-manifest.tsv" > "$init_root/docker/mysql/init-manifest.tsv"
+        [[ "$(awk -F '\t' '$1 ~ /^[0-9]+$/ {last=$1} END{print last}' "$root/docker/mysql/init-manifest.tsv")" == 3080 ]]
+        awk -F '\t' '$1!=3070 && $1!=3080' "$root/docker/mysql/init-manifest.tsv" > "$init_root/docker/mysql/init-manifest.tsv"
     elif [[ "${mode:-}" == --interview-agent-privacy && "${BK_UVPC84_INTERVIEW_AGENT_NATIVE:-0}" == 1 ]]; then
         # 先用真实旧297项清单，随后用同一自有库验证3060及后续3070受管升级和重跑。
         init_root="$w/uvpc84-baseline-manifest"
@@ -59,8 +70,8 @@ SH
         ln -s "$root/sql" "$init_root/sql"
         ln -s "$root/docker/mysql/checks" "$init_root/docker/mysql/checks"
         [[ "$(awk -F '\t' '$1==3060 && $3=="agent-event-audit-identifier-capacity-20261224-v1" {n++} END{print n+0}' "$root/docker/mysql/init-manifest.tsv")" == 1 ]]
-        [[ "$(awk -F '\t' '$1 ~ /^[0-9]+$/ {last=$1} END{print last}' "$root/docker/mysql/init-manifest.tsv")" == 3070 ]]
-        awk -F '\t' '$1!=3060 && $1!=3070' "$root/docker/mysql/init-manifest.tsv" > "$init_root/docker/mysql/init-manifest.tsv"
+        [[ "$(awk -F '\t' '$1 ~ /^[0-9]+$/ {last=$1} END{print last}' "$root/docker/mysql/init-manifest.tsv")" == 3080 ]]
+        awk -F '\t' '$1!=3060 && $1!=3070 && $1!=3080' "$root/docker/mysql/init-manifest.tsv" > "$init_root/docker/mysql/init-manifest.tsv"
     fi
     env -i PATH="$w/mysql-bin:/usr/bin:/bin" HOME="$w/mysql-home" LD_LIBRARY_PATH="$mysql_aio" \
         BK_LOCAL_MYSQL_BIN="$mysql_base/bin/mysql" BK_LOCAL_MYSQL_PORT="$mysql_port" BK_INIT_ROOT="$init_root" \
@@ -70,7 +81,12 @@ SH
     diff -u <(awk -F '\t' '$1 ~ /^[0-9]+$/ {print $3}' "$init_root/docker/mysql/init-manifest.tsv" | LC_ALL=C sort) \
       <(sed -nE 's/^Verified (retired migration |previously applied )?([a-z0-9-]+)$/\2/p' "$logs/mysql-migrations.log" | LC_ALL=C sort)
     echo "PACKAGED_SALE_MYSQL_MANIFEST_OK $(awk -F '\t' '$1 ~ /^[0-9]+$/ {n++} END{print n}' "$init_root/docker/mysql/init-manifest.tsv")"
-    if [[ "${mode:-}" == --interview-agent-privacy && "${BK_UVPC84_INTERVIEW_AGENT_NATIVE:-0}" == 1 && "${BK_UVPC114_NATIVE:-0}" == 1 ]]; then
+    if [[ "${BK_UVPC116_NATIVE:-0}" == 1 ]]; then
+        if [[ "${BK_UVPC116_FRESH_ONLY:-0}" != 1 ]]; then
+            [[ "$(sale_mysql_root bk_agent -e "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='bk_agent' AND TABLE_NAME='agent_tool_invocation' AND COLUMN_NAME='authorization_stop_json'")" == 0 ]]
+            echo UVPC116_REAL_ORIGINAL_299_MANIFEST_BEFORE_APPLICATIONS_OK
+        fi
+    elif [[ "${mode:-}" == --interview-agent-privacy && "${BK_UVPC84_INTERVIEW_AGENT_NATIVE:-0}" == 1 && "${BK_UVPC114_NATIVE:-0}" == 1 ]]; then
         # 真实旧298结构及旧索引；这里只放入合成旧审计用于迁移保留验证，不冒充真实A2A。
         [[ "$(sale_mysql_root bk_agent < "$root/docker/mysql/checks/agent-event-audit-identifier-capacity.sql")" == 1 ]]
         [[ "$(sale_mysql_root bk_agent -e "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='bk_agent' AND TABLE_NAME='agent_event_audit' AND COLUMN_NAME='async_task_id' AND DATA_TYPE='varchar' AND CHARACTER_MAXIMUM_LENGTH=64 AND IS_NULLABLE='YES' AND COLUMN_DEFAULT IS NULL")" == 1 ]]

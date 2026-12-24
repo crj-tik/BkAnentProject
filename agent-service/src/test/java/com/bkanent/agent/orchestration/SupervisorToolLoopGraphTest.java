@@ -600,6 +600,7 @@ class SupervisorToolLoopGraphTest {
         assertThat(journal.status()).isEqualTo("OUTCOME_UNKNOWN");
         assertThat(journal.remoteAssociation()).isEqualTo(store.json(accepted));
         assertThat(journal.result()).isNull();
+        assertThat(journal.authorizationStop()).isNull(); // 无真实已验证原scope时不补造具体撤权证据。
         verify(model, times(1)).call(anyList(), anyList());
         assertThat(effects).hasValue(1);
     }

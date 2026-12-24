@@ -1,0 +1,10 @@
+SELECT
+ (SELECT COUNT(*) FROM information_schema.COLUMNS
+  WHERE TABLE_SCHEMA='bk_agent' AND TABLE_NAME='agent_tool_invocation'
+    AND COLUMN_NAME='authorization_stop_json' AND DATA_TYPE='longtext'
+    AND IS_NULLABLE='YES' AND COLUMN_DEFAULT IS NULL AND EXTRA='')=1
+ AND (SELECT COUNT(*) FROM information_schema.STATISTICS
+  WHERE TABLE_SCHEMA='bk_agent' AND TABLE_NAME='agent_tool_invocation'
+    AND INDEX_NAME='PRIMARY' AND NON_UNIQUE=0
+    AND ((SEQ_IN_INDEX=1 AND COLUMN_NAME='run_id') OR (SEQ_IN_INDEX=2 AND COLUMN_NAME='call_id'))
+    AND SUB_PART IS NULL)=2;

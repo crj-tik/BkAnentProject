@@ -14,6 +14,7 @@ MANIFEST = ROOT / "docker/mysql/init-manifest.tsv"
 RUNNER = ROOT / "scripts/deploy/run-init-manifest.sh"
 
 EXPECTED_AUTHZ_MIGRATIONS = {
+    ("agent-original-authorization-stop-20261224-v1", "bk_agent", "sql/migrations/20261224_agent_original_authorization_stop.sql"),
     ("agent-event-audit-identifier-capacity-20261224-v1", "bk_agent", "sql/migrations/20261224_agent_event_audit_identifier_capacity.sql"),
     ("agent-event-audit-async-task-capacity-20261224-v1", "bk_agent", "sql/migrations/20261224_agent_event_audit_async_task_capacity.sql"),
     ("auth-store-identity-20261029-v1", "bk_auth", "sql/migrations/20261029_auth_store_identity.sql"),

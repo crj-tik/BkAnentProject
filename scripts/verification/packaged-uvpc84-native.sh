@@ -85,7 +85,41 @@ spring:
     url: "jdbc:mysql://127.0.0.1:$mysql_port/bk_agent?sslMode=DISABLED&allowPublicKeyRetrieval=true&connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true"
 YML
 }
+uvpc84_boot_memory_interview() {
+    boot memory memory-service "$listingport" "$listingrpc" "$uvpc84_stage" "${auth_rpc_args[@]}" "${unused[@]}" \
+      "-Dcom.bkanent.common.rpc.RagPrincipalRpcService=dubbo://[::1]:$authrpc/com.bkanent.common.rpc.RagPrincipalRpcService?serialization=fastjson2ctor" \
+      --dubbo.protocol.serialization=fastjson2ctor --dubbo.protocol.prefer-serialization=fastjson2ctor \
+      "--spring.config.location=file:$w/uvpc84-memory.yml"
+    wait_http memory "$listingport" /actuator/health/liveness
+    local -a uvpc114_guard_debug=()
+    if [[ "${BK_UVPC114_CONTROL_NATIVE:-0}" == 1 ]]; then
+      uvpc114_guard_debug+=(--logging.level.com.bkanent.common.a2a.A2aAuthenticatedRequestGuard=DEBUG)
+    fi
+    boot interview interview-service "$platformport" "$platformrpc" "$uvpc84_stage" "${auth_rpc_args[@]}" "$uvpc84_memory_ref" "$no_nacos_a2a" "${uvpc114_guard_debug[@]}" \
+      "--spring.config.location=file:$w/interview52.yml" --spring.ai.model.chat=deepseek \
+      --spring.ai.alibaba.a2a.server.enabled=true --spring.ai.alibaba.a2a.server.message-url=/a2a \
+      --spring.ai.alibaba.a2a.server.card.name=interview-agent "--spring.ai.alibaba.a2a.server.card.url=http://127.0.0.1:$platformport/a2a" \
+      --spring.ai.alibaba.a2a.server.card.capabilities.streaming=true \
+      --agent.a2a.authorization.enabled=true "--agent.a2a.authorization.authority-public-keys.auth-rehearsal=$(cat "$w/auth.pub")" \
+      "--agent.a2a.authorization.trusted-caller-public-keys.agent-rehearsal=$(cat "$w/agent.pub")" \
+      --service.identity.key-id=interview-rehearsal "--service.identity.private-key-file=$w/interview.pem" \
+      --a2a.memory.key-id=interview-rehearsal "--a2a.memory.private-key-file=$w/interview.pem"
+    wait_http interview "$platformport" /actuator/health/liveness
+    curl --noproxy '*' --max-time 5 -fsS "http://127.0.0.1:$platformport/.well-known/agent.json" \
+      | python3 -c 'import json,sys; x=json.load(sys.stdin); assert x["name"]=="interview-agent" and x["capabilities"]["streaming"] is True'
+}
+uvpc84_boot_agent() {
+    local -a uvpc114_agent_debug=()
+    [[ "${BK_UVPC114_CONTROL_NATIVE:-0}" != 1 ]] || uvpc114_agent_debug+=(--logging.level.com.bkanent.agent.controller.AgentController=DEBUG)
+    boot agent agent-service "$agentport" "$agentrpc" "$uvpc84_stage" "${auth_rpc_args[@]}" "${agent_unused_rpc_args[@]}" \
+      "--spring.config.location=file:$w/uvpc84-agent.yml,file:$w/uvpc84-agent-db.yml" --spring.ai.model.chat=deepseek "${uvpc114_agent_debug[@]}"
+    wait_http agent "$agentport" /agent/health
+    # 静态健康可早于应用启动完成；等待原Spring readiness，避免在首次真实绑定前与启动争抢。
+    wait_http agent "$agentport" /actuator/health/readiness
+    echo UVPC84_NATIVE_AGENT_APPLICATION_READY_BEFORE_OWNER_REQUEST
+}
 uvpc84_run() {
+    local uvpc84_stage=uvpc84
     local -a base_new=() unused=()
     local flag
     for flag in "${base[@]}"; do
@@ -99,27 +133,7 @@ uvpc84_run() {
     children[uvpc84model]=$!
     wait_http uvpc84model "$viteport" /fixture-ready
     mapfile -t unused < <(unused_review_rpcs RagIndexRpcService RagRetrievalRpcService MemoryRagRetrievalRpcService)
-    boot memory memory-service "$listingport" "$listingrpc" uvpc84 "${auth_rpc_args[@]}" "${unused[@]}" \
-      "-Dcom.bkanent.common.rpc.RagPrincipalRpcService=dubbo://[::1]:$authrpc/com.bkanent.common.rpc.RagPrincipalRpcService?serialization=fastjson2ctor" \
-      --dubbo.protocol.serialization=fastjson2ctor --dubbo.protocol.prefer-serialization=fastjson2ctor \
-      "--spring.config.location=file:$w/uvpc84-memory.yml"
-    wait_http memory "$listingport" /actuator/health/liveness
-    local -a uvpc114_guard_debug=()
-    if [[ "${BK_UVPC114_CONTROL_NATIVE:-0}" == 1 ]]; then
-      uvpc114_guard_debug+=(--logging.level.com.bkanent.common.a2a.A2aAuthenticatedRequestGuard=DEBUG)
-    fi
-    boot interview interview-service "$platformport" "$platformrpc" uvpc84 "${auth_rpc_args[@]}" "$uvpc84_memory_ref" "$no_nacos_a2a" "${uvpc114_guard_debug[@]}" \
-      "--spring.config.location=file:$w/interview52.yml" --spring.ai.model.chat=deepseek \
-      --spring.ai.alibaba.a2a.server.enabled=true --spring.ai.alibaba.a2a.server.message-url=/a2a \
-      --spring.ai.alibaba.a2a.server.card.name=interview-agent "--spring.ai.alibaba.a2a.server.card.url=http://127.0.0.1:$platformport/a2a" \
-      --spring.ai.alibaba.a2a.server.card.capabilities.streaming=true \
-      --agent.a2a.authorization.enabled=true "--agent.a2a.authorization.authority-public-keys.auth-rehearsal=$(cat "$w/auth.pub")" \
-      "--agent.a2a.authorization.trusted-caller-public-keys.agent-rehearsal=$(cat "$w/agent.pub")" \
-      --service.identity.key-id=interview-rehearsal "--service.identity.private-key-file=$w/interview.pem" \
-      --a2a.memory.key-id=interview-rehearsal "--a2a.memory.private-key-file=$w/interview.pem"
-    wait_http interview "$platformport" /actuator/health/liveness
-    curl --noproxy '*' --max-time 5 -fsS "http://127.0.0.1:$platformport/.well-known/agent.json" \
-      | python3 -c 'import json,sys; x=json.load(sys.stdin); assert x["name"]=="interview-agent" and x["capabilities"]["streaming"] is True'
+    uvpc84_boot_memory_interview
     python3 "$p/packaged-studio52-native.py" agent-privacy-seed "$w" "$gwport" "$viteport" | tee "$logs/uvpc84-seed.log"
     local tickets_before
     tickets_before="$(sale_mysql_root bk_interview -e 'SELECT COUNT(*) FROM interview_participant_ticket')"
@@ -138,14 +152,7 @@ if sys.argv[4]=="1":
     a=a.replace("        supported-domains: [interview]\n","        supported-domains: [interview]\n        supports-async-task: true\n")
 Path(sys.argv[2]).write_text(a)
 PY
-    local -a uvpc114_agent_debug=()
-    [[ "${BK_UVPC114_CONTROL_NATIVE:-0}" != 1 ]] || uvpc114_agent_debug+=(--logging.level.com.bkanent.agent.controller.AgentController=DEBUG)
-    boot agent agent-service "$agentport" "$agentrpc" uvpc84 "${auth_rpc_args[@]}" "${agent_unused_rpc_args[@]}" \
-      "--spring.config.location=file:$w/uvpc84-agent.yml,file:$w/uvpc84-agent-db.yml" --spring.ai.model.chat=deepseek "${uvpc114_agent_debug[@]}"
-    wait_http agent "$agentport" /agent/health
-    # 静态健康可早于应用启动完成；等待原Spring readiness，避免在首次真实绑定前与启动争抢。
-    wait_http agent "$agentport" /actuator/health/readiness
-    echo UVPC84_NATIVE_AGENT_APPLICATION_READY_BEFORE_OWNER_REQUEST
+    uvpc84_boot_agent
     if [[ "${BK_UVPC114_NATIVE:-0}" == 1 ]]; then
         python3 "$p/packaged-studio52-native.py" uvpc114-report "$w" "$gwport" "$viteport" | tee "$logs/uvpc114-report.log"
         # 实际领域报告账源只验证本轮原材料及原请求关联，不导出正文。
@@ -185,13 +192,16 @@ PY
         [[ "$(sale_mysql_root bk_interview -e "SELECT COUNT(*) FROM a2a_task_owner WHERE actor_id=87007301 AND run_id IN ('uvpc114-report-1','uvpc114-report-2')")" == 2 ]]
         echo UVPC114_NATIVE_ACTUAL_OFFICIAL_SEND_GET_TWO_ORIGINAL_REMOTE_TASKS_OK
         echo UVPC114_NATIVE_REAL_SAME_CASE_REPORT_AND_NORMAL_ASYNC_PATH_OK
+        if [[ "${BK_UVPC116_NATIVE:-0}" == 1 ]]; then
+            uvpc116_upgrade_and_start_candidate
+        fi
         if [[ "${BK_UVPC114_CONTROL_NATIVE:-0}" == 1 ]]; then
             # 仅本轮独占只读观察：SDK Flux 真订阅后，原调用仍EXECUTING且原远端关联已持久。
             (
                 local until=$((SECONDS+100)) acknowledged
                 while (( SECONDS < until )); do
-                    if grep -Fq 'A2A_ORIGINAL_RESUBSCRIBE_FLUX_SUBSCRIBED' "$logs/interview-uvpc84.log"; then
-                        [[ "$(grep -Fc 'A2A_ORIGINAL_RESUBSCRIBE_FLUX_SUBSCRIBED' "$logs/interview-uvpc84.log")" == 1 ]]
+                    if grep -Fq 'A2A_ORIGINAL_RESUBSCRIBE_FLUX_SUBSCRIBED' "$logs/interview-$uvpc84_stage.log"; then
+                        [[ "$(grep -Fc 'A2A_ORIGINAL_RESUBSCRIBE_FLUX_SUBSCRIBED' "$logs/interview-$uvpc84_stage.log")" == 1 ]]
                         acknowledged="$(sale_mysql_root bk_agent -e "SELECT COUNT(*) FROM agent_tool_invocation WHERE run_id='uvpc114-reconnect' AND capability_id='a2a:interview-agent' AND status='EXECUTING' AND remote_association_json IS NOT NULL")"
                         [[ "$acknowledged" == 1 ]]
                         printf '1\n' > "$w/uvpc114-reconnect-original-executing.tmp"
@@ -261,6 +271,9 @@ PY
             [[ "$(sale_mysql_root bk_interview -e "SELECT CONCAT_WS(':',(SELECT COUNT(*) FROM interview_asset),(SELECT COUNT(*) FROM interview_report_task),(SELECT COUNT(*) FROM interview_report),(SELECT COUNT(*) FROM interview_report_task WHERE asset_id=$revoked_asset),(SELECT COUNT(*) FROM interview_report_task WHERE id=$rid AND report_id=$report_id AND status='SUCCEEDED'))")" == '2:1:1:0:1' ]]
             echo UVPC114_PHYSICAL_REVOKED_INFLIGHT_NO_REPORT_ORIGINAL_REPORT_IMMUTABLE_OK
             echo UVPC114_NATIVE_FULL_NORMAL_CURRENT_SCOPE_SEND_STREAM_GET_CANCEL_RESUBSCRIBE_REPORT_AND_REVOCATION_OK
+            if [[ "${BK_UVPC116_NATIVE:-0}" == 1 ]]; then
+                uvpc116_rollback_and_return
+            fi
         fi
         return 0
     fi

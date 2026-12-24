@@ -35,6 +35,9 @@ public class SupervisorApprovalTodoService {
 
     private final AgentWorkflowCheckpointMapper checkpointMapper;
     private final ObjectMapper objectMapper;
+    private SupervisorWorkflowQueryService workflows;
+    @org.springframework.beans.factory.annotation.Autowired
+    void setWorkflows(SupervisorWorkflowQueryService workflows) { this.workflows = workflows; }
 
     public SupervisorApprovalTodoService(AgentWorkflowCheckpointMapper checkpointMapper,
                                          ObjectMapper objectMapper) {
@@ -98,6 +101,10 @@ public class SupervisorApprovalTodoService {
                     && !userId.equals(view.get("ownerUserId"))) {
                 continue; // 非本人工作流的待办不可见（与单任务查询 owner 制一致）
             }
+            // 只排除已获本人原批准、实际派发后失权停止的滞后待办；与同一原工作只读投影一致。
+            if (workflows != null && userId != null && !userId.isBlank()
+                    && workflows.findWorkflow(entity.getTaskId(), userId).filter(workflow ->
+                    workflow.pendingApproval() == null && workflow.orchestration().containsKey("authorizationStop")).isPresent()) continue;
             items.add(view);
         }
 

@@ -4,6 +4,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import datetime as dt
 import json
+import os
 import sys
 import time
 import urllib.error
@@ -409,6 +410,8 @@ if phase=="uvpc114-controls":
                     after=[r for r in get("/auth/authorization/roles",admin) if r["id"]==87007325]
                     assert len(after)==1 and after[0]["permissionCodes"]==["interview.asset.submit"]
                     assert all(after[0].get(k)==definition[k] for k in ("code","name","description","active","assignable","roleType"))
+                    if os.environ.get("BK_UVPC116_NATIVE")=="1":
+                        (w/"uvpc116-event.json").write_text(json.dumps({"eventId":event["eventId"],"revision":current_owner["permissionRevision"]}))
                     print("UVPC114_NATIVE_REAL_EXACT_ROLE_MUTATION_AND_OWNER_REVISION_OK",flush=True)
                     # 使用原30秒真实签名新鲜度上限；等待期间不改钟、票、状态或执行期限。
                     deadline=time.monotonic()+31.0
@@ -424,7 +427,7 @@ if phase=="uvpc114-controls":
             status=view["workflowStatus"]
             if scenario=="reconnect" and status=="COMPLETED":break
             if scenario=="cancel" and status in {"CANCELED","CANCELLED"}:break
-            if scenario=="revoke" and status in {"FAILED","CANCELED","CANCELLED","RUNNING","WAITING_USER_APPROVAL"}:break
+            if scenario=="revoke" and (status=="FAILED" if os.environ.get("BK_UVPC116_NATIVE")=="1" else status in {"FAILED","CANCELED","CANCELLED","RUNNING","WAITING_USER_APPROVAL"}):break
             assert time.monotonic()<deadline,("原工作实际状态",scenario,status)
             time.sleep(.25)
         current=[x for x in get("/interviews",owner) if x["sessionId"]==sid];assert len(current)==1
@@ -446,6 +449,20 @@ if phase=="uvpc114-controls":
                 assert status in {"FAILED","CANCELED","CANCELLED"}
             else:
                 assert outcome["failure"] in {"401","403","409","503","AUTHORIZATION_UNAVAILABLE","CONTEXT_CONFLICT","PERMISSION_DENIED","EXPIRED","AUTHENTICATION_REQUIRED","AUTHENTICATION_FAILED","AUTHENTICATION_EXPIRED","AUTHORIZATION_EXPIRED"}
+            if os.environ.get("BK_UVPC116_NATIVE")=="1":
+                assert not outcome["success"] and outcome["failure"]=="PERMISSION_DENIED"
+                assert view["taskId"]==run and view["sessionId"]==scene and status=="FAILED"
+                assert view.get("pendingApproval") is None and view["orchestration"]["errorCode"]=="OUTCOME_UNKNOWN"
+                diagnosis=view["orchestration"]["authorizationStop"]
+                assert diagnosis["kind"]=="AUTHORIZATION_INVALIDATED" and diagnosis["approvalConfirmed"] is True
+                assert diagnosis["revokedPermissionCodes"]==["interview.report.generate"]
+                assert diagnosis["originalCallOutcome"]=="OUTCOME_UNKNOWN"
+                actual_call=[x for x in view["orchestration"]["calls"] if x["capabilityId"]=="a2a:interview-agent"]
+                assert len(actual_call)==1 and actual_call[0]["status"]=="OUTCOME_UNKNOWN"
+                assert "interview.report.generate" in view["finalAnswer"] and "结果未知" in view["finalAnswer"]
+                todo=get("/agent/supervisor/approvals/pending",owner)
+                assert all(x["taskId"]!=run for x in todo["approvals"])
+                print("UVPC116_REAL_OWNER_APPROVED_UPSTREAM_FAILED_CURRENT_EXACT_REVOKED_PERMISSION_AND_UNKNOWN_OK")
             # 原授权已拒绝后允许保留旧工作检查点，但仅在下方独立物理验收原调用确为UNKNOWN时，
             # 才能证明本次真实工作退出；绝不把旧WAITING/RUNNING误当成功或完成。
             print("UVPC114_SAFE_REVOKED_ORIGINAL_RESPONSE",status,
@@ -458,6 +475,77 @@ if phase=="uvpc114-controls":
     for scenario in ("reconnect","cancel","revoke"):run_control(scenario)
     (w/"uvpc114-controls-witness.json").write_text(json.dumps(witness))
     print("UVPC114_NATIVE_ORIGINAL_CONTROL_NORMAL_LIFECYCLE_OK")
+    sys.exit(0)
+
+if phase=="uvpc116-cross-group":
+    assert os.environ.get("BK_UVPC116_NATIVE")=="1"
+    sid,_=session()
+    original=claim(sid,respondent,"READ")
+    revoked=claim(sid,respondent,"READ")
+    sender=claim(sid,respondent,"RESPOND")
+    assert original["credential"]!=revoked["credential"]
+    (w/"uvpc116-turn-active").touch()
+    try:
+        body="我把实际记录分为两个批次并逐条核对。"
+        result=submit(sid,"uvpc116-original-turn",body,sender["credential"])
+        assert "你当时怎么核对这条具体记录？" in result
+    finally:
+        (w/"uvpc116-turn-active").unlink()
+    before=receipt(sid,"uvpc116-original-turn",original["credential"])
+    assert before["status"]=="COMPLETED" and before["reply"]=="你当时怎么核对这条具体记录？" and before["closed"] is False
+    assert get(f"/interviews/{sid}/credentials/{revoked['credentialId']}",respondent,method="DELETE")["revoked"]
+    report=json.loads((w/"uvpc114-report-receipt.json").read_text())
+    report_before=get(f"/interviews/reports/tasks/{report['reportTaskId']}",owner)
+    def read_run(run):
+        x=get("/agent/supervisor/workflows/state?taskId="+run,owner)
+        assert x["taskId"]==run
+        return x
+    stable_fields=("workflowStatus","sessionId","taskId","artifactIds","finalAnswer","latestApprovalDecision")
+    def immutable(x):return {k:x.get(k) for k in stable_fields}
+    old_work={r:immutable(read_run(r)) for r in ("uvpc114-report-1","uvpc114-report-2")}
+    old_artifacts={r:get("/agent/supervisor/workflows/artifacts?taskId="+r,owner) for r in old_work}
+    assert all(v["workflowStatus"]=="COMPLETED" for v in old_work.values())
+    (w/"uvpc116-original-ticket-witness.json").write_text(json.dumps({"sessionId":sid,"credentialId":original["credentialId"],"revokedCredentialId":revoked["credentialId"]}))
+    def observe(stage):
+        # 每一组重启后重新登录当前原人；读取同一未过期/已撤销票，不补签原票，也不重新执行。
+        own,_=login("manager")
+        reader,rid=login("reader")
+        foreign,_=login("foreign")
+        assert str(rid)==str(respondent_id)
+        assert dt.datetime.now(dt.timezone.utc) < dt.datetime.fromisoformat(original["expiresAt"])
+        assert get(f"/interviews/{sid}",reader,original["credential"])["sessionId"]==sid
+        assert get(f"/interviews/{sid}/replies/uvpc116-original-turn",reader,original["credential"])==before
+        http(f"/interviews/{sid}",reader,ticket=revoked["credential"],failure="INTERVIEW_INVALID_CREDENTIAL")
+        http(f"/interviews/{sid}/credentials",foreign,{"purpose":"READ"},status=403,failure="PERMISSION_DENIED")
+        assert sid not in {x["sessionId"] for x in get("/interviews",foreign)}
+        assert get(f"/interviews/reports/tasks/{report['reportTaskId']}",own)==report_before
+        http(f"/interviews/reports/tasks/{report['reportTaskId']}",foreign,failure="INTERVIEW_TASK_NOT_FOUND")
+        for run,before_work in old_work.items():
+            http("/agent/supervisor/workflows/state?taskId="+run,foreign,failure="PERMISSION_DENIED")
+            assert immutable(get("/agent/supervisor/workflows/state?taskId="+run,own))==before_work
+            assert get("/agent/supervisor/workflows/artifacts?taskId="+run,own)==old_artifacts[run]
+        if stage in ("rollback","returned"):
+            x=get("/agent/supervisor/workflows/state?taskId=uvpc114-revoke",own)
+            assert x["taskId"]=="uvpc114-revoke" and x["sessionId"]=="uvpc114-control-revoke"
+            if stage=="rollback":
+                # 旧的已验安全组仅有旧checkpoint，不能将其误作原业务当前结果。
+                assert x["workflowStatus"] in {"WAITING_USER_APPROVAL","RUNNING","FAILED"}
+                assert "authorizationStop" not in x["orchestration"]
+            else:
+                assert x["workflowStatus"]=="FAILED" and x.get("pendingApproval") is None
+                diagnosis=x["orchestration"]["authorizationStop"]
+                assert diagnosis["approvalConfirmed"] is True and diagnosis["originalCallOutcome"]=="OUTCOME_UNKNOWN"
+                assert diagnosis["revokedPermissionCodes"]==["interview.report.generate"] and x["orchestration"]["errorCode"]=="OUTCOME_UNKNOWN"
+                assert "interview.report.generate" in x["finalAnswer"] and "结果未知" in x["finalAnswer"]
+        (w/("uvpc116-"+stage+"-ack")).touch()
+        print("UVPC116_REAL_ORIGINAL_TICKET_AND_HISTORY_READ_OK",stage,flush=True)
+    observe("baseline")
+    for stage in ("candidate","rollback","returned"):
+        end=time.monotonic()+600
+        while not (w/("uvpc116-"+stage+"-ready")).exists():
+            assert time.monotonic()<end,"原制品组未就绪"
+            time.sleep(.25)
+        observe(stage)
     sys.exit(0)
 
 if phase=="agent-privacy-seed":

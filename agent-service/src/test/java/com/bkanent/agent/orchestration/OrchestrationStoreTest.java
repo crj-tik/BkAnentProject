@@ -52,6 +52,34 @@ class OrchestrationStoreTest {
         assertThat(store.find("run", "sent").status()).isEqualTo("OUTCOME_UNKNOWN");
     }
 
+    @Test
+    void originalAuthorizationStopIsImmutableAndOnlyRecordedForAcceptedUnknownCall() throws Exception {
+        var store = database(new ObjectMapper());
+        store.register("run", new SupervisorTaskRequest("session", "1", "run", "trace", "find", Map.of(), "api", false));
+        var stop = new OriginalAuthorizationStop("1", "run", "session", 1L, "DIRTY", "CONTEXT_CONFLICT",
+                List.of("interview.report.generate"), "approval", 1, "a".repeat(64));
+        var newer = new OriginalAuthorizationStop("1", "run", "session", 2L, "EXPIRED", "EXPIRED",
+                List.of(), "approval", 1, "a".repeat(64));
+        store.prepare("run", "not-sent", "a2a:interview-agent", "{}");
+        store.claim("run", "not-sent");
+        store.unknownAfterAuthorizationStop("run", "not-sent", stop);
+        assertThat(store.find("run", "not-sent").authorizationStop()).isNull();
+        store.prepare("run", "accepted", "a2a:interview-agent", "{}");
+        store.claim("run", "accepted");
+        store.remoteAccepted("run", "accepted", Map.of("original", "accepted"));
+        store.unknownAfterAuthorizationStop("run", "accepted", stop);
+        store.unknownAfterAuthorizationStop("run", "accepted", newer);
+        var original = store.find("run", "accepted");
+        assertThat(original.status()).isEqualTo("OUTCOME_UNKNOWN");
+        assertThat(original.result()).isNull();
+        assertThat(store.read(original.authorizationStop(), OriginalAuthorizationStop.class)).isEqualTo(stop);
+        store.completeRemoteIfPending("run", "accepted", original.remoteAssociation(), "confirmed original outcome");
+        store.unknownAfterAuthorizationStop("run", "accepted", newer);
+        assertThat(store.find("run", "accepted").status()).isEqualTo("COMPLETED");
+        assertThat(store.find("run", "accepted").result()).isEqualTo("confirmed original outcome");
+        assertThat(store.find("run", "accepted").authorizationStop()).isEqualTo(original.authorizationStop());
+    }
+
     static OrchestrationStore database(ObjectMapper mapper) throws Exception {
         JdbcTemplate jdbc = fixtureJdbc();
         applyProductionMigrations(jdbc);
@@ -69,7 +97,7 @@ class OrchestrationStoreTest {
     private static void applyProductionMigrations(JdbcTemplate jdbc) throws Exception {
         Path root = Path.of("").toAbsolutePath();
         while (!Files.exists(root.resolve("sql/migrations/20261004_supervisor_orchestration.sql"))) root = root.getParent();
-        for (String file : List.of("20261004_supervisor_orchestration.sql", "20261004_supervisor_run_control.sql")) {
+        for (String file : List.of("20261004_supervisor_orchestration.sql", "20261004_supervisor_run_control.sql", "20261224_agent_original_authorization_stop.sql")) {
             H2MigrationFixture.apply(jdbc, Files.readString(root.resolve("sql/migrations/" + file)));
         }
     }
@@ -81,7 +109,7 @@ class OrchestrationStoreTest {
         private static final Pattern CONDITIONAL_ALTER = Pattern.compile(
                 "SET @bk_ddl = IF\\(EXISTS\\(SELECT 1 FROM information_schema\\.columns WHERE table_schema='bk_agent' "
                         + "AND table_name='(agent_orchestration_run|agent_tool_invocation)' "
-                        + "AND column_name='(cancel_requested|execution_metadata_json)'\\), 'SELECT 1', "
+                        + "AND column_name='(cancel_requested|execution_metadata_json|authorization_stop_json)'\\), 'SELECT 1', "
                         + "'(ALTER TABLE bk_agent\\.\\1 ADD COLUMN \\2 (?:INTEGER NOT NULL DEFAULT 0|LONGTEXT))'\\)");
 
         static void apply(JdbcTemplate jdbc, String script) {
@@ -123,7 +151,8 @@ class OrchestrationStoreTest {
         assertThat(jdbc.queryForList("SELECT column_name FROM information_schema.columns WHERE table_schema='BK_AGENT' AND table_name='AGENT_ORCHESTRATION_RUN' ORDER BY ordinal_position", String.class))
                 .containsExactly("RUN_ID", "USER_ID", "REQUEST_JSON", "LEASE_OWNER", "LEASE_UNTIL_MS", "CANCEL_REQUESTED");
         assertThat(jdbc.queryForList("SELECT column_name FROM information_schema.columns WHERE table_schema='BK_AGENT' AND table_name='AGENT_TOOL_INVOCATION' ORDER BY ordinal_position", String.class))
-                .containsExactly("RUN_ID", "CALL_ID", "CAPABILITY_ID", "ARGUMENTS_HASH", "ARGUMENTS_JSON", "STATUS", "RESULT_JSON", "REMOTE_ASSOCIATION_JSON", "UPDATED_AT_MS", "EXECUTION_METADATA_JSON");
+                .containsExactly("RUN_ID", "CALL_ID", "CAPABILITY_ID", "ARGUMENTS_HASH", "ARGUMENTS_JSON", "STATUS", "RESULT_JSON", "REMOTE_ASSOCIATION_JSON", "UPDATED_AT_MS", "EXECUTION_METADATA_JSON", "AUTHORIZATION_STOP_JSON");
+        assertThat(jdbc.queryForObject("SELECT is_nullable FROM information_schema.columns WHERE table_schema='BK_AGENT' AND table_name='AGENT_TOOL_INVOCATION' AND column_name='AUTHORIZATION_STOP_JSON'", String.class)).isEqualTo("YES");
         assertThat(jdbc.queryForList("SELECT column_name FROM information_schema.columns WHERE table_schema='BK_AGENT' AND table_name='AGENT_SKILL_SNAPSHOT' ORDER BY ordinal_position", String.class))
                 .containsExactly("RUN_ID", "SNAPSHOT_ID", "OWNER", "SKILL_NAME", "SKILL_VERSION", "CONTENT_HASH", "SNAPSHOT_JSON");
         assertThat(jdbc.queryForList("SELECT table_name FROM information_schema.indexes WHERE table_schema='BK_AGENT' AND index_type_name='PRIMARY KEY' ORDER BY table_name", String.class))
@@ -134,6 +163,7 @@ class OrchestrationStoreTest {
         assertThat(jdbc.queryForObject("SELECT cancel_requested FROM agent_orchestration_run WHERE run_id='fixture'", Integer.class)).isZero();
         jdbc.update("INSERT INTO agent_tool_invocation(run_id,call_id,capability_id,arguments_hash,arguments_json,status,updated_at_ms,execution_metadata_json) VALUES ('fixture','call','local:search','hash','{}','PENDING',0,'metadata')");
         assertThat(jdbc.queryForObject("SELECT execution_metadata_json FROM agent_tool_invocation WHERE run_id='fixture'", String.class)).isEqualTo("metadata");
+        assertThat(jdbc.queryForObject("SELECT authorization_stop_json FROM agent_tool_invocation WHERE run_id='fixture'", String.class)).isNull();
     }
 
     @Test

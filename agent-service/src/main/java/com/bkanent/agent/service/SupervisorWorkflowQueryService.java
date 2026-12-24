@@ -24,6 +24,9 @@ public class SupervisorWorkflowQueryService {
     private final MemoryStoreClient memoryStoreClient;
     private final AgentPermissionService agentPermissionService;
     private final ObjectMapper objectMapper;
+    private OriginalAuthorizationStopProjection authorizationStops;
+    @org.springframework.beans.factory.annotation.Autowired
+    void setAuthorizationStops(OriginalAuthorizationStopProjection projection) { this.authorizationStops = projection; }
 
     public SupervisorWorkflowQueryService(GraphCheckpointStore checkpointStore,
                                           MemoryStoreClient memoryStoreClient,
@@ -43,7 +46,8 @@ public class SupervisorWorkflowQueryService {
         return checkpointStore.load(taskId)
                 .map(state -> {
                     agentPermissionService.assertCanReadWorkflow(userId, state.userId(), state.sessionId(), state.taskId(), state.traceId());
-                    return toView(state);
+                    var view = toView(state);
+                    return authorizationStops == null ? view : authorizationStops.project(userId, state, view);
                 });
     }
 

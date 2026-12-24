@@ -115,7 +115,15 @@ class Handler(BaseHTTPRequestHandler):
             q=json.loads(read_request(self.headers,self.rfile));messages=q["messages"]
             tools={x["function"]["name"] for x in q.get("tools",[])}
             control_source=w/"uvpc114-control-source.json"
-            if control_source.is_file():
+            if (w/"uvpc116-turn-active").is_file():
+                # 仅原真实访谈正常一话轮；不写原票或原模型私有请求。
+                assert q.get("stream") is True and not tools
+                assert "Bearer " not in json.dumps(q) and "x-ticket" not in json.dumps(q).lower()
+                assert any(m.get("role")=="user" and "我把实际记录分为两个批次并逐条核对。" in str(m.get("content")) for m in messages)
+                stage="uvpc116_turn"
+                with (w/"uvpc116-turn-model-count").open("a") as f:f.write("authorized-synthetic-turn\n")
+                out={"role":"assistant","content":"你当时怎么核对这条具体记录？"};done="stop"
+            elif control_source.is_file():
                 source=json.loads(control_source.read_text())
                 out,done,stage=control_reply(q,messages,tools,source)
             else:
