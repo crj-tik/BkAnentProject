@@ -3448,3 +3448,8 @@ Auth、Gateway Docker readiness 均为健康；运行容器实际装载的 Auth/
 
 - **发现**　2026-12-24 复用连接前每次借连接只执行一条查询，旧统计在取连接时加一。复用后该口径会把同连接中的多次查询误记为一次，无法证明两次可见性检查都执行。
 - **处理**　`RagLoadTrace.LedgerStatements` 按 H2 语句完成事件逐请求计数，继续逐组对照 H2 查询统计。单独记录业务借连接和物理建连，监测自身的连接不计入负载。回归核实私有请求均有两次查账、一次许可和一次重排。关联 LR-568、KI-430。
+
+## KI-432 [待核·独立权限变更] OpenSpec 全量校验通过仍有认证基线归档提示
+
+- **发现**　2026-12-24 执行 `openspec validate --all --strict` 时，工具提示 `unify-user-organization-and-role-authorization` 将认证管理端点的身份与能力要求列为修改，但 `openspec/specs/authentication-baseline/spec.md` 中缺少同名要求，当前直接归档会被拒绝。
+- **范围**　请在该权限变更归档前核实基线与增量类别。T24 未改动权限规格或执行归档，RAG 专项校验独立通过。

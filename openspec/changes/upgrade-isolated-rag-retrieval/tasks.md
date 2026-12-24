@@ -40,7 +40,8 @@ flowchart TD
     FIRST -.-> GAP["T18 补检闭环本地通过<br/>一次双路补检、合池复核、一次重排"]
     GAP & LEGACY -.-> MATRIX["T20 兼容与安全本地通过<br/>两种授权、旧客户端与补检路径"]
     GAP & LEGACY -.-> LOAD["T22 本地负载与故障已联调<br/>KI-430 三组本地复核通过，正式待验"]
-    MATRIX & LOAD -.-> AUDIT["T23 本地核对已联调<br/>T21 等证据缺失，禁止进入 T24"]
+    MATRIX & LOAD -.-> AUDIT["T23 本地核对已联调<br/>T21 等证据缺失，禁止正式部署"]
+    AUDIT -.-> CLOSED["T24 默认关闭本地预检<br/>原版与候选隔离回放，未部署"]
     T06 --> DEV["T05-DEV 未通过<br/>最近一次 12 题前五不一致"]
     DEV --> T07[T07 中文规范化] & T08[T08 查询理解] & T09[T09 账本批读]
     DEV --> T10[T10 预算与取消] & T11[T11 策略开关] & T12[T12 证据覆盖]
@@ -66,7 +67,7 @@ flowchart TD
     classDef pending fill:#f1f5f9,stroke:#94a3b8,color:#334155
     class T01,T02,T04,T03,T06 passed
     class DEV blocked
-    class FLOW,FIXED,UNDERSTAND,PLAN,EVIDENCE,FIRST,GAP,LEGACY,MATRIX,LOAD,AUDIT local
+    class FLOW,FIXED,UNDERSTAND,PLAN,EVIDENCE,FIRST,GAP,LEGACY,MATRIX,LOAD,AUDIT,CLOSED local
     class LIVE,T07,T08,T09,T10,T11,T12,T13,T14,T15,T16,T17,T18,T19,T20,T21,T22,T23,T24,T25,T26,CI,Merge,Main,Done pending
 ~~~
 
@@ -140,6 +141,8 @@ flowchart TD
 ## 7. 串行发布与回切
 
 **2026-12-24 T23 本地联调**　对 `4899a430` 串行重跑 T20、T22，核对单号、轮次、源与目标、编译产物、开发集和实际计量。两项本地核对通过。未取得独立 T21、真实基线、冻结物理预算、正式前置和环境隔离回执，判定 `BLOCKED`。独立用合成回执演练达标、缺项、一次修正、备用复验与停止，未开封、未扣减正式机会、未授权 T24。详见[证据与复跑](../../../docs/rag-t23-local-review.md)。
+
+**2026-12-24 T24 本地预检**　重新核对 T23 原始记录后，保留冻结版 A、同一模板及开发组逐文档水位，分进程从两个 RAG 包验证默认关闭。两种授权下逐条查账、原句双路、一次重排、有序候选与水位一致。旧客户端仅向本地候选回放。未接入真实环境，保留 T02、T05 现场待核项。正式 T23 仍阻塞，未执行部署或回切。详见[关闭态预检记录](../../../docs/rag-t24-local-preflight.md)。
 
 - [ ] 7.1 T23（依赖 T20、T21、T22）按单号与轮次核对源和目标 SHA、环境隔离证据及原任务前后状态，排除被争用干扰的结果。审核三份报告的制品、配置、数据及身份模式是否相同，按 D7 做通过或停止决定。首次失败只允许一次范围内修正和备用组独立复验。候选制品有变须重做三组验收，复验仍失败或证据不足则保持关闭并归档，不追加任务。
 - [ ] 7.2 T24（依赖 T23）在受控开发环境保留旧制品、配置和水位，关闭增强后仅部署新 RAG。核实 T02、T05 待核项、实际 Nacos 来源、双后端、重排、原客户端、空间状态和读写水位。实况与冻结前提不符则停在关闭状态，重做受影响验证。
