@@ -1,20 +1,20 @@
 ## Purpose
 
-建立访谈三协议面的操作和数据授权，使同一普通用户在不同场次中的创建、受访关系随资源确定，而非永久角色；同时定义业务管理员的业务全读、可信场次凭据交付以及私有记录和明确公开资产的不同访问边界。
+建立访谈三协议面的操作和数据授权，使同一普通用户在不同场次中的创建、受访关系随资源确定，而非永久角色；同时定义在效角色明确授予的业务全读操作、可信场次凭据交付以及私有记录和明确公开资产的不同访问边界。
 
 ## ADDED Requirements
 
 ### Requirement: Interview participation is a resource relationship
 
-访谈 SHALL 持久绑定经认证的创建用户与经服务端验证的受访用户；创建、受访是场次关系，不新增发起人、受访者或导演系统角色。工号、姓名、组织文字及模型参数 MUST NOT 直接成为认证或归属证明。只有产品策略限制发起资格时，普通用户发起才要求有效 `interview.initiate`；普遍开放的创建、本人参与记录读取和回答不逐项要求权限码，但必须校验有效身份、场次参与关系及状态。创建用户可协助自己创建的场次，受访用户可回答自己的场次；业务管理员不得因访谈管理权读取其他用户的 Agent 私有记忆。
+访谈 SHALL 持久绑定经认证的创建用户与经服务端验证的受访用户；创建、受访是场次关系，不新增发起人、受访者或导演系统角色。工号、姓名、组织文字及模型参数 MUST NOT 直接成为认证或归属证明。现行发起 `interview.initiate` 是基础动作；普遍开放的创建、本人参与记录读取和回答不逐项要求角色权限码，但必须校验有效身份、场次参与关系及状态。若后续明确改变产品发起资格须另行决策，不在本次归档新增限制。创建用户可协助自己创建的场次，受访用户可回答自己的场次；业务管理员不得因访谈管理权读取其他用户的 Agent 私有记忆。
 
 #### Scenario: A user initiates one session and responds in another
 - **WHEN** 同一普通用户有发起权限并创建场次A，同时在场次B被确认是受访用户
 - **THEN** 可读取A与B及获准结果，协助操作只根据各场次关系和具体许可决定，不创建永久参与者角色
 
 #### Scenario: A respondent has no initiate permission
-- **WHEN** 普通用户没有发起权限但与场次有可信受访关系
-- **THEN** 允许本人受访记录及相关結果读取和有效场次答题，拒绝发起新访谈
+- **WHEN** 普通用户没有单独的发起角色授予但与场次有可信受访关系
+- **THEN** 允许本人受访记录及相关结果读取和有效场次答题；现行基础发起动作不以有无单独角色授予决定，仍须核身份及实际业务条件，不因此取得该受访场次的CREATE写操作。
 
 #### Scenario: Model supplies another creator work number
 - **WHEN** 模型或请求声明另一个创建人工号或伪造受访用户
@@ -22,15 +22,15 @@
 
 ### Requirement: Private interview records and business administrator scope
 
-场次、题单、原始话轮、未公开逐字稿、报告任务和相关结果 SHALL 以可信创建/受访关系限定普通用户读取；可选 creator 过滤和持有 ID 不授予权限。业务管理员 SHALL 可读取未删除业务访谈及相关结果，写动作仍需具体操作与业务条件。关系核查 SHALL 适用于 REST、A2A 工具、列表/详情/搜索/回执及源结果复用，不只在前端过滤。
+场次、题单、原始话轮、未公开逐字稿、报告任务和相关结果 SHALL 以可信创建/受访关系限定普通用户读取；可选 creator 过滤和持有 ID 不授予权限。持当前在效角色显式授予 `interview.read.all` 的用户 SHALL 可按领域现行业务全读范围读取未删除业务访谈及相关结果；管理员身份、历史标记或角色名称本身不得授予全读，写动作仍需具体操作、原资源关系与业务条件。关系核查 SHALL 适用于 REST、A2A 工具、列表/详情/搜索/回执及源结果复用，不只在前端过滤。
 
 #### Scenario: Ordinary user queries an unrelated report by ID
 - **WHEN** 普通用户查询与其没有创建或受访关系的私有报告、任务或逐字稿
 - **THEN** 在正文返回前拒绝，列表/搜索也不显示该私有对象或其摘要和内部错误
 
 #### Scenario: Administrator views all business interview results
-- **WHEN** 业务管理员查询未删除场次及其结果
-- **THEN** 可按业务全读范围返回，但不能扩展为其相关其他owner的Memory工作集或偏好读取
+- **WHEN** 用户通过当前在效角色明确获授 `interview.read.all` 后查询未删除场次及其结果
+- **THEN** 可按业务全读范围返回，但不能扩展为其相关其他owner的Memory工作集或偏好读取；管理员身份若没有该操作许可不取得全读范围。
 
 ### Requirement: Collaboration actions remain distinct from state-machine authority
 
@@ -50,7 +50,7 @@
 
 ### Requirement: Session credential delivery never passes through the model
 
-场次资格 SHALL 从真实用户与资源关系派生，票据只作为认证后的短期场次参与绑定，不代替Gateway登录凭据。开台/启动工具 SHALL 只返回非凭据场次引用；授权前端通过受鉴权领取接口获取自己的场次凭据，不经模型转述或A2A业务结果携票。票据 SHALL 绑定用户、场次、用途、截止与撤销版本，支持独立重签/撤销，原文只在领取响应和专用请求头中使用，不进入URL、prompt、普通metadata、Memory、checkpoint、日志或SSE。认证上下文到期/撤销采用统一失效语义，场次关系和票据状态仍本域核查。
+场次资格 SHALL 从真实用户与资源关系派生，票据只作为认证后的短期场次参与绑定，不代替Gateway登录凭据。开台/启动工具 SHALL 只返回非凭据场次引用；授权前端通过受鉴权领取接口获取自己的场次凭据，不经模型转述或A2A业务结果携票。票据 SHALL 绑定用户、场次、用途、截止与撤销版本，支持按现行合法用途重新领取和指定凭据独立撤销；主动撤销 MUST 由当前真实已认证且通过现行 `interview.initiate` 操作及本场已确认CREATE关系检查的发起人执行，持票者、受访关系和管理员/业务全读身份本身均不授予撤销权限。系统按原有效期自动失效，不新增管理员跨场次撤票能力。原文只在领取响应和专用请求头中使用，不进入URL、prompt、普通metadata、Memory、checkpoint、日志或SSE。认证上下文到期/撤销采用统一失效语义，场次关系和票据状态仍本域核查。
 
 领取契约固定为 `POST /interviews/{sessionId}/credentials`，由当前Gateway签名actor领取 `MANAGE`、`RESPOND` 或 `READ` 用途；响应 MUST 设置 `Cache-Control: no-store`，仅回传本次随机凭据和领取元数据。会话 REST 与 SSE 请求 MUST 通过 `X-Ticket` 头提交票据，并继续携带登录认证；任何 query-ticket 形式 MUST 在业务解析前拒绝。浏览器 SSE SHALL 使用可携带自定义请求头的 fetch/stream API，不使用不能设置认证头的原生 `EventSource`。
 
@@ -67,8 +67,16 @@
 - **THEN** 目标入口拒绝，不因持有票据或相同工号放行
 
 #### Scenario: Ticket is revoked while the session remains active
-- **WHEN** 创建用户或受权管理员撤销指定票据
-- **THEN** 后续该票据访问被拒绝，其他参与资格不受无关重签影响，密钥轮换不会被误认为自动完成票据撤销
+- **WHEN** 当前已授权的本场真实CREATE发起人撤销本场指定票据
+- **THEN** 后续该票据访问被拒绝，其他参与资格不受无关重签影响，密钥轮换不会被误认为自动完成票据撤销；不得凭持票关系、受访关系、管理员身份或业务全读绕过当前发起人检查
+
+#### Scenario: Respondent leaves the page and returns
+- **WHEN** 当前真实受访用户离开访谈页面、之后仍有权返回
+- **THEN** 仅终止本地页面请求并清除页面内存凭据，不调用撤票、不改变场次状态、CREATE/RESPOND关系、已受理话轮或原回执；返回时经原登录与资源关系核验，按真实用途重新领取短期凭据并读取原进度/回执，不自动重放原话轮；结束访谈仍由原业务状态机决定，不与离开页面混同
+
+#### Scenario: Respondent or administrator tries to revoke a ticket without creator relation
+- **WHEN** 票持有人、受访目标、其他场次的创建人或管理员/业务全读用户没有本场真实已授权CREATE关系而请求撤销本场指定凭据
+- **THEN** 在任何票据查询及写入前拒绝；原票有效性、撤销版本、原参与关系与业务状态不因此改变。
 
 #### Scenario: Browser sends a session credential
 - **WHEN** 已登录的浏览器调用受保护会话 REST/SSE
@@ -84,7 +92,7 @@
 
 #### Scenario: Private high-grade transcript has not been published
 - **WHEN** 一个L2/L3资产尚未显式获准发布
-- **THEN** 只有本人参与关系或业务管理员可读，公开能力面不显示该对象
+- **THEN** 只有本人参与关系或具有有效 `interview.read.all` 明确业务全读范围的用户可读，公开能力面不显示该对象
 
 #### Scenario: Source asset is withdrawn after a report was generated
 - **WHEN** 公开报告的源资产被删除、降级或撤销发布

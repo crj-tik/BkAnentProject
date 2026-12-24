@@ -270,6 +270,11 @@ PY
             [[ "$(sale_mysql_root bk_auth -e "SELECT GROUP_CONCAT(permission_code ORDER BY permission_code) FROM auth_role_permission WHERE role_id=87007325")" == 'interview.asset.submit' ]]
             [[ "$(sale_mysql_root bk_interview -e "SELECT CONCAT_WS(':',(SELECT COUNT(*) FROM interview_asset),(SELECT COUNT(*) FROM interview_report_task),(SELECT COUNT(*) FROM interview_report),(SELECT COUNT(*) FROM interview_report_task WHERE asset_id=$revoked_asset),(SELECT COUNT(*) FROM interview_report_task WHERE id=$rid AND report_id=$report_id AND status='SUCCEEDED'))")" == '2:1:1:0:1' ]]
             echo UVPC114_PHYSICAL_REVOKED_INFLIGHT_NO_REPORT_ORIGINAL_REPORT_IMMUTABLE_OK
+            if [[ "${BK_UVPC_TICKET_SCOPE_NATIVE:-0}" == 1 ]]; then
+                [[ "$(sale_mysql_root bk_agent -e "SELECT COUNT(*) FROM agent_tool_invocation WHERE run_id='uvpc114-revoke' AND status='OUTCOME_UNKNOWN' AND result_json IS NULL AND authorization_stop_json IS NOT NULL")" == 1 ]]
+                [[ "$(sale_mysql_root bk_agent -e "SELECT COUNT(*) FROM agent_tool_invocation WHERE authorization_stop_json IS NOT NULL")" == 1 ]]
+                echo UVPC_TICKET_NATIVE_ORIGINAL_AUTHORIZATION_STOP_CURRENT_PROJECTION_AND_UNKNOWN_OK
+            fi
             echo UVPC114_NATIVE_FULL_NORMAL_CURRENT_SCOPE_SEND_STREAM_GET_CANCEL_RESUBSCRIBE_REPORT_AND_REVOCATION_OK
             if [[ "${BK_UVPC116_NATIVE:-0}" == 1 ]]; then
                 uvpc116_rollback_and_return

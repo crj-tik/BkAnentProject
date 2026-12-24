@@ -285,7 +285,7 @@ public class InterviewController {
         }
     }
 
-    /** A caller may revoke its own credential; a session initiator may revoke a credential for that session. */
+    /** 仅已授权的当前场次发起人可撤销本场指定凭据；受访者离开页面与撤票无关。 */
     @org.springframework.web.bind.annotation.DeleteMapping("/{sessionId}/credentials/{credentialId}")
     public ApiResponse<Map<String, Object>> revokeParticipantCredential(
             @PathVariable(name = "sessionId") Long sessionId,

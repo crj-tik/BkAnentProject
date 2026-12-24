@@ -4,7 +4,7 @@
 
 本项只验现行受认证访谈入口和短票/流生命周期，不改角色、实际资源授权、不扩大可见范围、不启用外部模型或生产环境。后端基线 `e42158991432bd57d5847098558e0b4198e5cca9`，前端实际源码 `3a9e7ea6b101a076d805610f511cc98adb520167`（tree `88399da359363a1a24f77d145beb96d1c7f44b29`），只使用本次独占回环服务、合成账号和真实已授权场次。
 
-此前 [Studio 5.2 统一历史验收](../archive/2026-12-23-implement-studio-v2/interview-receipt-acceptance.md#统一历史r1实测2026-12-24) 已通过真实 Gateway/Auth/Interview 双实例、现行用途/参与关系/原回执/撤销及冷启；原管理人真实 MANAGE 凭据和原协助权限完成 PINNED_QUESTION 原协助和受访原回执。此证据保留，不重复开拓协助业务。8.3 剩余是真实当前前端浏览器与合法签名目标服务完整联验，不把原受控浏览器当作已联机。
+此前 [Studio 5.2 统一历史验收](../2026-12-23-implement-studio-v2/interview-receipt-acceptance.md#统一历史r1实测2026-12-24) 已通过真实 Gateway/Auth/Interview 双实例、现行用途/参与关系/原回执/撤销及冷启；原管理人真实 MANAGE 凭据和原协助权限完成 PINNED_QUESTION 原协助和受访原回执。此证据保留，不重复开拓协助业务。8.3 剩余是真实当前前端浏览器与合法签名目标服务完整联验，不把原受控浏览器当作已联机。
 
 ## 真实问题、最小修复与本轮实证
 
@@ -23,7 +23,7 @@
 
 完整 Interview 相关 Maven reactor package 退出 0：612 用例，611 通过，1 项既有条件跳过，零失败/错误。日志 SHA-256：package `90184443c4e6bb0ccf80ea6f7a89e7c63b1a8b9456d0f48b358c348be51438fd`；R1 `f14522c2de6debb21dfa9a786e02eff1dfd0840bc33f19b48e5ad731280da357`；R2 `106aaa96c95a78f3bf1b92f632a22046f035ec209ea603289de56da197547a6e`；R3 `e5775bf246eead56a670d152664c91624f35cee60772aafa514432525037e5aa`；fresh migration `f4e8b7b3363d7c91c99e8eb23d0236402245e114eb7e0aefafd0969e8ac5a11b`；R3 浏览器 `8f93a308e99711746e2864b74dc99567e639a4634fb7397b058af8db293939f2`。
 
-复验：本仓 [隔离 runner](../../../scripts/verification/run-store-review73-native.sh) 使用 `--interview-browser-auth`，显式 `BK_REVIEW73_ISOLATED_NATIVE=1` 与 `BK_UVPC83_INTERVIEW_BROWSER_NATIVE=1`，提供已验证当前制品、前端源码及本地 Chromium/Playwright/JDK/MySQL/Redis，其他条件使用既有独占回环设置。无需旧制品，不连接生产数据、模型或服务，不改已有用户。实际失败保持失败记录，不接受非零退出作为完成。
+复验：本仓 [隔离 runner](../../../../scripts/verification/run-store-review73-native.sh) 使用 `--interview-browser-auth`，显式 `BK_REVIEW73_ISOLATED_NATIVE=1` 与 `BK_UVPC83_INTERVIEW_BROWSER_NATIVE=1`，提供已验证当前制品、前端源码及本地 Chromium/Playwright/JDK/MySQL/Redis，其他条件使用既有独占回环设置。无需旧制品，不连接生产数据、模型或服务，不改已有用户。实际失败保持失败记录，不接受非零退出作为完成。
 
 ## 结论和剩余门禁
 

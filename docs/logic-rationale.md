@@ -1357,7 +1357,7 @@
 
 **根因**：把每个接口操作都登记为权限码会造成目录和角色授予膨胀，并将普通 Graph/subAgent 调用耦合到多余的授权判断；反过来，把“免权限码”理解为免认证会让用户身份与业务数据隔离失守。将精确权限码限定为受限能力，同时保留始终执行的 actor、owner/关系和状态检查，能减小目录且不放松数据和状态边界。
 
-**代码位置**：`docs/auth-authorization-permission-system.md`；OpenSpec delta specs `openspec/changes/unify-versioned-permission-context/specs/versioned-authorization-context/spec.md`、`specs/authentication-baseline/spec.md`、`specs/domain-authorization-adoption/spec.md`；本次已完成精确分类与目录退役，见LR-155。
+**代码位置**：`docs/auth-authorization-permission-system.md`；OpenSpec delta specs `openspec/changes/archive/2026-12-24-unify-versioned-permission-context/specs/versioned-authorization-context/spec.md`、`specs/authentication-baseline/spec.md`、`specs/domain-authorization-adoption/spec.md`；本次已完成精确分类与目录退役，见LR-155。
 
 **关联**：LR-139/140/145/146/155；KI-170；change `unify-versioned-permission-context`。权限码边界原则与本轮已确认清单分开记录，防止把“普遍基础”误解为免认证。
 

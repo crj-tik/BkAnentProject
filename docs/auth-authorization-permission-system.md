@@ -2,7 +2,7 @@
 
 本文把当前仓库中的 Auth v2 权限模型、Agent 请求身份传递、业务域授权边界和验收状态放在一处，供后续实现与前端需求复用。它描述当前设计和代码证据，不代表所有业务服务已在生产启用。
 
-状态口径以 `openspec/changes/unify-versioned-permission-context/tasks.md` 的当前勾选和 `implementation-progress.md` 最后追加的 2026-10-28 开发栈验收为准；历史章节可能保留当时的状态。
+状态口径以 `openspec/changes/archive/2026-12-24-unify-versioned-permission-context/tasks.md` 的当前勾选和 `implementation-progress.md` 最后追加的 2026-10-28 开发栈验收为准；历史章节可能保留当时的状态。
 
 ## 1. 设计结论
 
@@ -438,11 +438,11 @@ memory.search
 
 ## 9. 参考源
 
-- [Auth 基线与 Gateway 入口规范](../openspec/changes/unify-versioned-permission-context/specs/authentication-baseline/spec.md)
-- [业务域准入与跨协议授权规范](../openspec/changes/unify-versioned-permission-context/specs/domain-authorization-adoption/spec.md)
-- [逐域实现与资源/状态矩阵](../openspec/changes/unify-versioned-permission-context/implementation-inventory.md)
-- [当前实施进度与验收证据](../openspec/changes/unify-versioned-permission-context/implementation-progress.md)
-- [逐任务状态](../openspec/changes/unify-versioned-permission-context/tasks.md)
+- [Auth 基线与 Gateway 入口规范](../openspec/changes/archive/2026-12-24-unify-versioned-permission-context/specs/authentication-baseline/spec.md)
+- [业务域准入与跨协议授权规范](../openspec/changes/archive/2026-12-24-unify-versioned-permission-context/specs/domain-authorization-adoption/spec.md)
+- [逐域实现与资源/状态矩阵](../openspec/changes/archive/2026-12-24-unify-versioned-permission-context/implementation-inventory.md)
+- [当前实施进度与验收证据](../openspec/changes/archive/2026-12-24-unify-versioned-permission-context/implementation-progress.md)
+- [逐任务状态](../openspec/changes/archive/2026-12-24-unify-versioned-permission-context/tasks.md)
 - [版本化鉴权发布与回滚](authz-versioned-rollout-rollback.md)
 - [Auth 基础权限迁移](../sql/migrations/20261023_versioned_authorization.sql)
 - [业务域权限目录迁移](../sql/migrations/20261026_auth_business_identity_mapping.sql)

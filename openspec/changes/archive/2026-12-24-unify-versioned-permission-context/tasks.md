@@ -7,7 +7,7 @@
 
 ## 2. 显式角色权限与MySQL真源
 
-现行授权口径按用户确认的[纯角色正式方案](../../../docs/acceptance/user-organization-role-authorization.md)收敛；原历史完成状态和迁移事实保留，历史字段不作为当前授权依据。本次文档同步不表示独立 RAG 消费或目标部署验收已通过。
+现行授权口径按用户确认的[纯角色正式方案](../../../../docs/acceptance/user-organization-role-authorization.md)收敛；原历史完成状态和迁移事实保留，历史字段不作为当前授权依据。本次文档同步不表示独立 RAG 消费或目标部署验收已通过。
 
 - [x] 2.1 增量创建权限目录、role_permission、user_role有效期和business_admin字段迁移；ADMIN/BROKER受控映射，fresh/upgrade/repeat不删除用户或未知角色数据。
 - [x] 2.2 实现显式权限计算：多角色去重并集、有效期、停用/删除、所有用户仅获在效角色明确授予的有效权限（含管理员，新增目录项不自动授予）、未知码拒绝；增加任意前后缀及自提权反例。

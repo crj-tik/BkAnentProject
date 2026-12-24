@@ -27,7 +27,7 @@
 
 两种可续订的事件流均优先使用非空白 `afterEventId`，否则使用 `Last-Event-ID`；`afterSequence` 是独立的可选序号。现行版本化授权下，用户明确确认的本人原运行控制已接入 `/runs/cancel`、`/runs/reconcile`：以当前认证主体和权限核实原持久 run/session、原调用及下游原任务关联，不从 taskId 生成身份。活动原任务恢复只观察原官方 resubscribe，不重发原消息或另建运行；本地 SSE 重连只是原事件读取，并不等同远端恢复。活动取消可返回 `CANCEL_REQUESTED`，原未知或未确认结果不能被解释为已取消；已办结原运行只读回显。异步取消仅在现有外层记录与本人原通用运行/会话精确对应时进入同一控制守卫；创建替代运行的旧 `/workflows/async/retry` 在新模式保持拒绝。此次实际原生验收原运行控制入口，异步外层兼容是受控回归，不仅凭映射推定部署可用。
 
-已知撤权或原 freshness 到期，原消费者实际拒绝且不继续流消费；原下游已接受但无可信终态时，持久调用可为 `OUTCOME_UNKNOWN`。旧工作查询 checkpoint 可能仍为 WAITING_USER_APPROVAL 或 RUNNING，不应被前端解释为原已拒绝消费者还在执行或触发自动重试。最终原生 R9 观察到旧 WAITING_USER_APPROVAL、实际原回复 PERMISSION_DENIED、原调用物理 UNKNOWN，无下游成功或新增报告；当前旧 checkpoint 查询并不保证逐项反映最新原调用账本。参见[11.4 隔离验收](../openspec/changes/unify-versioned-permission-context/a2a-original-control-acceptance.md)。
+已知撤权或原 freshness 到期，原消费者实际拒绝且不继续流消费；原下游已接受但无可信终态时，持久调用可为 `OUTCOME_UNKNOWN`。旧工作查询 checkpoint 可能仍为 WAITING_USER_APPROVAL 或 RUNNING，不应被前端解释为原已拒绝消费者还在执行或触发自动重试。最终原生 R9 观察到旧 WAITING_USER_APPROVAL、实际原回复 PERMISSION_DENIED、原调用物理 UNKNOWN，无下游成功或新增报告；当前旧 checkpoint 查询并不保证逐项反映最新原调用账本。参见[11.4 隔离验收](../../openspec/changes/archive/2026-12-24-unify-versioned-permission-context/a2a-original-control-acceptance.md)。
 
 ## 审批
 

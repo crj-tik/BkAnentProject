@@ -11,11 +11,14 @@ mode="${1:---both}"
 [[ "${BK_UVPC114_NATIVE:-0}" != 1 || "$mode" == --interview-agent-privacy ]] || exit 64
 [[ "${BK_UVPC114_CONTROL_NATIVE:-0}" != 1 || ( "${BK_UVPC114_NATIVE:-0}" == 1 && "$mode" == --interview-agent-privacy ) ]] || exit 64
 artifact_root="$(realpath "${BK_REVIEW73_ARTIFACT_ROOT:-$root}")"
-if [[ "${BK_UVPC116_NATIVE:-0}" == 1 ]]; then
+# 旧041e7分组曾真实通过原政策11.6；新策略收紧持票人撤票后不再是同等安全回滚组。
+# 即使当前为合成隔离，也不得把该旧制品重新启动作为新策略回滚验收。
+if [[ "${BK_UVPC116_NATIVE:-0}" == 1 || "${BK_UVPC116_FRESH_ONLY:-0}" == 1 ]]; then
+    echo 'UVPC116_HISTORICAL_ROLLBACK_GROUP_NOT_EQUAL_UNDER_CREATOR_ONLY_TICKET_POLICY' >&2
+    exit 64
+fi
+if [[ "${BK_UVPC_TICKET_SCOPE_NATIVE:-0}" == 1 ]]; then
     [[ "$mode" == --interview-agent-privacy && "${BK_UVPC114_NATIVE:-0}" == 1 && "${BK_UVPC114_CONTROL_NATIVE:-0}" == 1 ]]
-    source "$p/packaged-uvpc116-native.sh"
-    uvpc116_verify_groups
-    artifact_root="$uvpc116_old_root"
 fi
 if [[ "$mode" == --studio-protected-assets ]]; then
     [[ "${BK_STUDIO53_PROTECTED_NATIVE:-0}" == 1 ]] || exit 64

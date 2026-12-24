@@ -32,7 +32,7 @@
 - fresh 297 `f4e8b7b3363d7c91c99e8eb23d0236402245e114eb7e0aefafd0969e8ac5a11b`；3060 upgrade `cd21c6a7c9754952f6a529564951ab155311fc06a0f78d367d5de6fdbac652f4`；repeat `e4a4d4e3971a4be4a17f3a4e659fe89ce961e441ebb809fa86348461b7a4c0c2`。
 - 已留存失败 R2 `b911496deeb3a64fb5cf723a3e44af066fb967e22b14158c8fc5b4f7c0ea8b2e`、R5 `66f908a188d5a86b1d6e1fdec1fffc54efc3209457712faeaaab3a6e20b576e2`。
 
-复验入口：[隔离 runner](../../../scripts/verification/run-store-review73-native.sh) 的 `--interview-agent-privacy` 模式，显式 `BK_REVIEW73_ISOLATED_NATIVE=1` 及 `BK_UVPC84_INTERVIEW_AGENT_NATIVE=1`，使用当前五服务制品、既有独占本地依赖与新建合成数据库。无正式部署、真实第三方用户、真实外部模型调用或其他域启用。
+复验入口：[隔离 runner](../../../../scripts/verification/run-store-review73-native.sh) 的 `--interview-agent-privacy` 模式，显式 `BK_REVIEW73_ISOLATED_NATIVE=1` 及 `BK_UVPC84_INTERVIEW_AGENT_NATIVE=1`，使用当前五服务制品、既有独占本地依赖与新建合成数据库。无正式部署、真实第三方用户、真实外部模型调用或其他域启用。
 
 ## 完成边界
 

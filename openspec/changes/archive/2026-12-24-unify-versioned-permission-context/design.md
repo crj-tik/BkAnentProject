@@ -1,6 +1,6 @@
 ## Context
 
-动机与范围见 proposal.md。本设计对应九份差量规范。原历史调查、迁移及验收事实保留。按用户后续确认的[纯角色正式方案](../../../docs/acceptance/user-organization-role-authorization.md)收敛冲突的规范性规则；旧 RAG 差量规范同步不代表其代码、实际消费者、部署或目标权限迁移已经验证。
+动机与范围见 proposal.md。本设计对应九份差量规范。原历史调查、迁移及验收事实保留。按用户后续确认的[纯角色正式方案](../../../../docs/acceptance/user-organization-role-authorization.md)收敛冲突的规范性规则；旧 RAG 差量规范同步不代表其代码、实际消费者、部署或目标权限迁移已经验证。
 
 已核源码基线为 `dbc13db`：Auth 一般 principal 只有userId，权限判定混用精确码与前后缀；Gateway一次解析后Agent入口继续重复解析；Graph每节点、目录、工具和A2A输出存在真实Auth往返。Auth/Agent已有Redis依赖，但权限缓存、变更outbox和广播尚未接线；A2A beacon是Auth进程内Map。服务Ed25519密钥原语可以复用，LR-98要求协议标签隔离，独立RAG HMAC不能一起删除。
 
@@ -132,24 +132,24 @@ InterviewMcpTools当前6个普通@Tool无真实provider bean，先完成明确To
 
 ### D10. 访谈主体关系与操作矩阵
 
-在case/session增加可信created_by_user_id；新增 `interview_participant(session_id,user_id,relation,confirmed_at,revision,state)`，relation仅CREATE/RESPOND资源关系，不是Auth角色。只有产品策略限制发起资格时才要求 `interview.initiate`；普遍开放的创建及本人参与操作由已认证actor、参与关系和状态控制。受访绑定通过已认证用户接受邀请确认（邀请引用非认证票，不替代登录）。创建人录入工号只能作为业务metadata，服务端映射需可靠身份来源；没有员工目录时用平台userId明确选择+受访接受，不靠姓名猜测。第一版不支持匿名受访者。
+在case/session增加可信created_by_user_id；新增 `interview_participant(session_id,user_id,relation,confirmed_at,revision,state)`，relation仅CREATE/RESPOND资源关系，不是Auth角色。现行 `interview.initiate` 为基础动作，不需单独角色授予；普遍开放的创建及本人参与操作由已认证actor、参与关系和状态控制，未来改变发起资格须另行产品决定。受访绑定通过已认证用户接受邀请确认（邀请引用非认证票，不替代登录）。创建人录入工号只能作为业务metadata，服务端映射需可靠身份来源；没有员工目录时用平台userId明确选择+受访接受，不靠姓名猜测。第一版不支持匿名受访者。
 
 | 动作 | 操作条件 | 资源条件 | 业务条件 |
 |---|---|---|---|
-| 发起 | 普遍开放时无需权限码；若限制发起资格则用`interview.initiate` | actor成为created_by | 要素校验，不代建他人owner |
-| 本人列表/详情/结果/回执 | 基础参与读取无需权限码；跨参与者读取需受限权限 | CREATE或RESPOND；业务管理员显式业务范围 | 未删；结果确属于该session |
-| 提交回答 | 普遍开放给参与者时无需权限码；若限制则用`interview.respond` | 已确认RESPOND；创建人自访时明确自受访 | IN_PROGRESS，原幂等键 |
-| 题目创建/确认、启动 | 普遍开放给创建者时按关系/状态校验；限制时用对应受限码 | CREATE；管理员明确操作 | DRAFT/QUESTIONS_CONFIRMED；禁止运行后写题单 |
-| 协助加问/下一题/收束 | 创建者基础操作按关系/状态校验；限制时才用`interview.assist` | CREATE；管理员明确业务管理 | IN_PROGRESS；不设导演用户 |
-| 主动结束 | 创建者基础操作按关系/状态校验；限制时才用`interview.end` | CREATE；管理员明确业务管理 | 入原运行结束指令，不从工具冒用RUNTIME |
-| 报告生成 | 普遍开放时无需权限码；若被限制则用`interview.report.generate` | CREATE或获准管理员 | case/asset/session同源且源可用 |
-| 上传/发布/重评级 | 敏感发布/重评级使用各自受限权限码；普通上传按关系授权 | 自身资料/获准管理 | 脱敏、metadata、grade及发布审查 |
+| 发起 | 现行基础 `interview.initiate` 不需单独角色授予 | actor成为created_by | 要素校验，不代建他人owner |
+| 本人列表/详情/结果/回执 | 基础参与读取无需权限码；跨参与者业务全读须角色明确授予 `interview.read.all` | CREATE或RESPOND；明确业务全读只读范围，不由管理员身份授予 | 未删；结果确属于该session |
+| 提交回答 | 现行基础 `interview.respond` 不需单独角色授予 | 已确认RESPOND；创建人自访时明确自受访 | IN_PROGRESS，原幂等键 |
+| 题目创建/确认、启动 | 现行基础动作按身份、关系及状态校验 | 已确认CREATE，不由业务全读或管理员身份扩写 | DRAFT/QUESTIONS_CONFIRMED；禁止运行后写题单 |
+| 协助加问/下一题/收束 | 现行明确受限 `interview.assist` 及状态校验 | 已确认CREATE，不由业务全读或管理员身份扩写 | IN_PROGRESS；不设导演用户 |
+| 主动结束 | 现行基础 `interview.end` 按身份、关系及状态校验 | 已确认CREATE，不由业务全读或管理员身份扩写 | 入原运行结束指令，不从工具冒用RUNTIME |
+| 报告生成 | 现行明确受限 `interview.report.generate` | 已确认CREATE，不由业务全读或管理员身份扩写 | case/asset/session同源且源可用 |
+| 上传/发布/重评级 | 现行各自受限 `interview.asset.submit` / `interview.asset.publish` / `interview.asset.regrade` | 对应case的已确认CREATE关系，不由业务全读或管理员身份扩写 | 脱敏、metadata、grade及发布审查 |
 
 权限通过不跳状态。`transition`先验组件actor和目标合法性再返回已目标状态的幂等值，不能让重复调用绕过；工具内部mode更新/重签与start分开。题目服务在任何写前核状态及关系，批次原子校验，非法questionIds不能先反确认再报错。协助指令保存actor/permission revision/来源场次并在消费前核当前关系，关闭行为保持纯运行管线。
 
 ### D11. 票据从模型结果迁至认证前端领取
 
-A2A open/start工具只返回sessionId/caseId/entryPath/status/claimPath，不返回ticket；REST开台同样返回安全领取路径。新增 `POST /interviews/{id}/credentials`，消费Gateway可信context和参与关系，创建256-bit随机不透明票。存 `ticket_hash,user_id,session_id,purpose,expires_at,revoked_at,revision`；票有效期默认15分钟且具体请求仍要求有效登录上下文，不把业务票变成跨用户授权。创建/受访各有purpose（MANAGE/RESPOND/READ），同用户可有多条，重签/撤销只针对指定凭据，不覆盖所有人的票。
+A2A open/start工具只返回sessionId/caseId/entryPath/status/claimPath，不返回ticket；REST开台同样返回安全领取路径。新增 `POST /interviews/{id}/credentials`，消费Gateway可信context和参与关系，创建256-bit随机不透明票。存 `ticket_hash,user_id,session_id,purpose,expires_at,revoked_at,revision`；票有效期默认15分钟且具体请求仍要求有效登录上下文，不把业务票变成跨用户授权。创建/受访各有purpose（MANAGE/RESPOND/READ），同用户可有多条，按原用途重新领取不影响其他人的票；主动撤销只允许当前实际本场CREATE发起人且核现行 `interview.initiate`，只针对本场指定票。受访目标离开页面只中止本地请求并丢弃内存票，可在仍获授权时返回，既不撤票也不增加持久退出终态；持票者/受访者及管理员、全读身份不自动获撤票能力（管理员也不得跨场次操作）。原15分钟内有效期及系统到期检查不变。
 
 GET monitor/replies和POST turns等用专用x-ticket头+可信context核user/purpose；长期SSE用可带请求头的fetch流，不把票放query。GET stream删除query-ticket后有明确兼容期公告：旧query票拒绝，不redirect转发。撤销票在本域立即核查，Auth失效按统一版本处理；密钥更换不被当作自动票撤销。票原文领取响应标Cache-Control:no-store，并禁止应用访问日志记录授权header/body。导航引用不是票，不能仅凭引用取票。
 

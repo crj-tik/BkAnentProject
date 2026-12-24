@@ -40,6 +40,23 @@
 - 最终223项Maven `29d5b1e5a0daeac067c7ce6e0a1971d683c43a11de51d7c7c21c3766e3ed75ef`；前端build `168c2a781c234727ff641ef137677e29c7b814368993a56157d973950d807532`、受控浏览器 `7af463a5ca9ccd37a5d003471bd7d01313006873f9bc2bef31ec678a7d0f5801`。
 - 保留失败记录，不冒称历史通过：R1 `76ad4f1ac9b1200ac397687f94c0aee097ae8e1b662de44d38898712e9abd030`，既有原合成角色中的精确 interview.assist 被观察预期遗漏；R2 `6e74e75a5c997b8c0766fd55c07446c693d02d749ef8f67dc2056339c742f2fe`，真实新投影等业务门禁已过，Interview正常关闭超过旧脚本30秒等待，未完整切换；R3 `df6b3bf72d869a6dfd8112eb81c3963c76e3e228fbd3b6b17c54a778c38951eb`，真实旧组读取/停机已过，唯整表安全审计摘要不等，不能追认具体差异；R4严验保留原行及精确追加拒绝事件，实际完整退出0。
 
-复验入口：[隔离 runner](../../../scripts/verification/run-store-review73-native.sh) 现行 `--interview-agent-privacy` 模式，明确已封原组和真实候选制品 SHA 清单、独占依赖及本轮批准的合成角色；先 `BK_UVPC116_FRESH_ONLY=1` 真实全量fresh，后同一现行组回滚模式正常运行。独立私有环境、密钥和旧制品封存只由授权维护者管理。脚本没有生产资源入口授权，也不启用未验域。
+历史R4当时的验收入口：[隔离 runner](../../../../scripts/verification/run-store-review73-native.sh) 的 `--interview-agent-privacy` 模式，当时明确已封原组和真实候选制品 SHA 清单、独占依赖及本轮批准的合成角色；先 `BK_UVPC116_FRESH_ONLY=1` 真实全量fresh，后同组回滚模式正常运行。该旧组重启模式现已被新策略明确禁止，不得用此历史参数复跑旧策略。独立私有环境、密钥和旧制品封存只由授权维护者管理。脚本没有生产资源入口授权，也不启用未验域。
 
-**完成与保留门禁**：11.6 已在当前用户明确范围的独立开发目标实际验收，任务65/65。正式目标部署仍须逐域维护真实 consumer/ACL/密钥及受管迁移和备份、KI-202历史凭据归属/清理、11.1真实异常组合独立门禁，未运行业务域及其他未验证目标入口必须保持关闭；不能回滚到更弱版本、旧账号标记、匿名、审计旁路、票入模或旧query-ticket。本次没有关闭 KI-117 等无关恢复问题。
+**完成与保留门禁**：11.6 已在当时用户明确范围的独立开发目标实际验收，任务65/65。后续用户明确只允许已授权的本场CREATE发起人管理指定凭据，受访者离开可返回且管理身份不得跨场次撤票；上面实际R4、原封存制品和结果仍为当时规则下真实历史，不能改写为新策略的回滚验收。原041e7旧组和44b465均含当时持票人可自撤能力，在新策略下不得作为等安全回滚目标，当前runner拒绝启动旧组。新策略的实际现行正常入口和原授权撤回状态复验见下方；正式上线前须再明确符合新边界的真实同策略安全兼容制品组和现场演练，不伪造新旧版本、不为演练恢复旧规则。正式目标部署仍须逐域维护真实 consumer/ACL/密钥及受管迁移和备份、KI-202历史凭据归属/清理、11.1真实异常组合独立门禁，未运行业务域及其他未验证目标入口必须保持关闭；不能回滚到更弱版本、旧账号标记、匿名、审计旁路、票入模或旧query-ticket。本次没有关闭 KI-117 等无关恢复问题。
+
+
+## 2026-12-24 用户进一步确认：离开可返回，仅本场发起人管理凭据
+
+用户确认受访目标离开访谈而不是管理凭据：页面离开可返回；主动撤销仅由经真实认证、当前现行操作及本场已确认 CREATE 关系的发起人实施，管理员跨场次撤票也不允许。只修现有撤票入口的授权前置检查，在读取票之前先核真实发起人，不增新权限点/身份/接口/数据库字段/退出终态，不改变原领票、用途、到期、数据、答题及回执。前端 `5f2e29737ab5c0197e14a733b544330033815113` 已实现离开时终止页面请求并清内存票，本次未修改前端产品。
+
+- **当前真实浏览器 R1 退出0**：真实fresh300项清单、Auth/Gateway/Interview、独立真实MySQL/Redis及现行前端 Chromium。受访者尝试管理本场自有票与不具CREATE关系的管理员实际拒绝；真实页面离开再返回、原READ票及场次进度仍有效，离开没有发出撤票请求；按用途真实重新领票。实际发起人撤销原话轮在途RESPOND票和另一条READ流票，失效流拒绝私人正文、原回执仍真实可读，独立短票自然到期，外人无本场私有读取/撤票。物理仅两条受访者票被指定撤销且各revision=2，其他未撤票revision=1，1原答题回执/1回环模型/零重放。验收标记 `UVPC_TICKET_NATIVE_RESPONDENT_AND_ADMIN_DENIED_LEAVE_RETURN_ORIGINAL_SCOPE_OK`、`UVPC_TICKET_NATIVE_TWO_CREATOR_ONLY_REVOCATIONS_AND_ALL_UNRELATED_TICKETS_UNCHANGED_OK`、`UVPC83_NATIVE_REAL_BROWSER_FETCH_READ_STREAM_REVOKED_EXPIRED_RECLAIM_OK`、`UVPC83_NATIVE_REAL_BROWSER_ORIGINAL_ONE_RECEIPT_ONE_MODEL_ZERO_REPLAY_OK`。
+- **当前五服务 R1 退出0**：不启动旧弱制品，独立真实298项旧结构到300项受管3070/3080升级及重复；同案真实报告、真实官方 send/stream/get/cancel/resubscribe、原回执复用、本人原批准后真实角色权限撤回，原请求明确 PERMISSION_DENIED，当前本人真实查询 FAILED、上游原批准、确证原 `interview.report.generate` 已撤，原下游物理 OUTCOME_UNKNOWN 无结果且不重执；原报告不变、无新报告、原取消不启动访谈。标记 `UVPC116_REAL_OWNER_APPROVED_UPSTREAM_FAILED_CURRENT_EXACT_REVOKED_PERMISSION_AND_UNKNOWN_OK`、`UVPC_TICKET_NATIVE_ORIGINAL_AUTHORIZATION_STOP_CURRENT_PROJECTION_AND_UNKNOWN_OK`、`UVPC114_NATIVE_FULL_NORMAL_CURRENT_SCOPE_SEND_STREAM_GET_CANCEL_RESUBSCRIBE_REPORT_AND_REVOCATION_OK`。
+- 实际231项相关五服务和依赖Maven回归全部通过，零失败/错误/跳过；清单300项；同一现行前端真实构建通过。两段最终自身清理退出0，浏览器段一个、五服务段两个本轮登记JVM在正常停止等待后由自身清理强制结束；这是隔离测试清理，不冒称五组安全回滚演练或正常成组关停证据。旧R4所有当时实测不篡改；本次没有重新执行旧弱制品，系统当前拒绝以旧策略组进行回退。
+- 相关5.2及8.3原自撤夹具已明确改为当前真实发起人撤票；5.2历史旧版迁移/双实例接受结论保留为当时证据，本轮直接重验现行浏览器活动撤销、原结果只读恢复及当前正常五服务原工作链，不声称再次运行旧弱历史制品。
+
+实测摘要 SHA-256：
+- 当前231项定向 `3c0ae2ebe31eea9af5490af000fcffe45169582cb382959befb59e0f1cbd8c1a`；实际同版前端构建 `2f39809534778ea35f2f616b777585d91c5c936fe439857adba5a43af623cb82`。
+- 当前真实浏览器 R1 `5c40d3972dd3557f8d8b610f66a6e6091bd6a028a00924ca2bb1b0caeba328bf`，真实浏览器子证据 `1a76ed139fc4df98ab44af84246ebe0229fc73b491f0d40bfc0689b5ff7e1dd3`。
+- 当前五服务 R1 `83776d12ca79f2b7ace68946026d2cf5b8858efb6703e2ffa72f9b830bd92653`，3070/3080受管upgrade `3f839d3266ab51e016717bf9a8003dcc6c1c06bb457b409e8da5b3b8297f3fec`，repeat `b157d87aff5bd7db78c21d97711e9c1c5f8c3a4a885ba5472d3de71d41b0bb6d`。
+
+当前复验为同一独立新策略候选的真实 `--interview-browser-auth`（`BK_UVPC83_INTERVIEW_BROWSER_NATIVE=1`）及 `--interview-agent-privacy`（当前 `BK_UVPC84_INTERVIEW_AGENT_NATIVE=1`、`BK_UVPC114_NATIVE=1`、`BK_UVPC114_CONTROL_NATIVE=1`、`BK_UVPC_TICKET_SCOPE_NATIVE=1`）两段正常业务。必须显式 `BK_REVIEW73_ISOLATED_NATIVE=1`；旧 `BK_UVPC116_NATIVE` / `BK_UVPC116_FRESH_ONLY` 启动器直接拒绝。本次验收闭合用户新增的本场凭据管理职责及已完成任务的当前入口回归，原65/65历史事实不变；新策略正式部署须有独立真实同策略安全制品组及目标成组回滚门禁，未执行、不能借以前R4宣称已验，不为归档制造第二组或恢复旧权限。无生产部署、无外部业务/RAG调用，无新增角色授予或能力范围。

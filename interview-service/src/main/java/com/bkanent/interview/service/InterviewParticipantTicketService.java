@@ -99,16 +99,14 @@ public class InterviewParticipantTicketService {
     public boolean revoke(Long sessionId, Long credentialId) {
         requireEnabled();
         if (sessionId == null || credentialId == null) return false;
-        long actorId = InterviewAuthorizationScope.requireActorId();
+        // 离开页面不管理凭据。撤销只允许当前真实场次发起人，先核CREATE及现行操作，再查询指定票。
+        authorizationService.requireInitiator(sessionId, InterviewAuthorizationService.INITIATE);
         InterviewParticipantTicketEntity row = mapper.selectOne(new LambdaQueryWrapper<InterviewParticipantTicketEntity>()
                 .eq(InterviewParticipantTicketEntity::getId, credentialId)
                 .eq(InterviewParticipantTicketEntity::getSessionId, sessionId)
                 .eq(InterviewParticipantTicketEntity::getDeleted, 0)
                 .last("LIMIT 1"));
         if (row == null) return false;
-        if (!actorIdEquals(row.getUserId(), actorId)) {
-            authorizationService.requireInitiator(sessionId, InterviewAuthorizationService.INITIATE);
-        }
         int changed = mapper.update(null, new LambdaUpdateWrapper<InterviewParticipantTicketEntity>()
                 .set(InterviewParticipantTicketEntity::getRevokedAt, LocalDateTime.now())
                 .setSql("revision = revision + 1")
@@ -134,7 +132,6 @@ public class InterviewParticipantTicketService {
         if (!properties.isEnabled()) throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
     }
 
-    private static boolean actorIdEquals(Long left, long right) { return left != null && left == right; }
 
     private static AuthzException denied() { return new AuthzException(AuthzErrorCode.PERMISSION_DENIED); }
 

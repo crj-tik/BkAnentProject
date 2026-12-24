@@ -61,9 +61,13 @@ async function invalid(page, credential) {
     const x=await api(page,scene,"GET",null,credential);
     assert.ok(x.status===200 && x.value?.success===false && x.value.code==="INTERVIEW_INVALID_CREDENTIAL");
 }
-async function revoke(page,grant) {
-    const x=await api(page,scene+"/credentials/"+grant.credentialId,"DELETE");
+async function revoke(creatorPage,grant) {
+    const x=await api(creatorPage,scene+"/credentials/"+grant.credentialId,"DELETE");
     assert.ok(ok(x).revoked===true);
+}
+async function cannotRevoke(page,grant) {
+    const denied=await api(page,scene+"/credentials/"+grant.credentialId,"DELETE");
+    assert.ok(denied.status===200&&denied.value?.success===false&&denied.value.code==="PERMISSION_DENIED");
 }
 // 监播流是现有 GET 公开合同；当前访谈页面实际使用 POST 话轮 fetch 流，此处用同真实 browser 的 fetch 直接补测已有 READ 长流。
 async function startReadStream(page,grant) {
@@ -113,12 +117,15 @@ async function noPersistentTicket(page, grants) {
     assert.ok(!found,"票据或原回答不应持久化");
 }
 try {
+    // 各自真实登录，发起人管理本场；系统管理员及受访者都不因此取得跨关系撤票能力。
+    const creator=await ui("manager");
+    const administrator=await ui("admin");
     const {page}=await ui("reader");
     const legitimateRead=page.waitForResponse(r=>new URL(r.url()).pathname===scene+"/credentials" &&
         r.request().method()==="POST" && r.request().postDataJSON()?.purpose==="READ");
     await page.getByRole("link",{name:"访谈会话 "+sid}).click();
     const readResponse=await legitimateRead;
-    const readGrant=(await readResponse.json()).data;
+    let readGrant=(await readResponse.json()).data;
     assert.ok(readResponse.status()===200 && readResponse.headers()["cache-control"]?.includes("no-store") && readGrant.purpose==="READ");
     // 只记录失败类别，不打印真实票据、原返回体或登录信息。服务器与浏览器采用不同的真实时区。
     assert.ok(typeof readGrant.expiresAt==="string" && readGrant.expiresAt.endsWith("Z"),"短票未返回绝对UTC截止");
@@ -129,6 +136,35 @@ try {
     const wrong=await api(page,scene+"/credentials","POST",{purpose:"MANAGE"});
     assert.ok(wrong.status===403 && wrong.value.success===false);
     await noPersistentTicket(page,[readGrant]);
+    await cannotRevoke(page,readGrant);
+    await cannotRevoke(administrator.page,readGrant);
+    assert.equal(String(ok(await api(page,scene,"GET",null,readGrant.credential)).sessionId),sid);
+    // 浏览器正常离场仅关闭本次页面请求；原READ票、场次和参与关系仍有效。
+    const priorRead=readGrant;
+    let navigationDeletes=0;
+    const observeNavigation=request=>{
+        if(new URL(request.url()).pathname.startsWith(scene+"/credentials/")&&request.method()==="DELETE") navigationDeletes++;
+    };
+    page.on("request",observeNavigation);
+    await page.goBack();
+    await page.waitForURL(url=>url.pathname==="/interviews");
+    await page.getByRole("link",{name:"访谈会话 "+sid}).waitFor();
+    const priorProgress=ok(await api(page,scene,"GET",null,priorRead.credential));
+    assert.equal(String(priorProgress.sessionId),sid);
+    const reenter=page.waitForResponse(r=>new URL(r.url()).pathname===scene+"/credentials"&&
+        r.request().method()==="POST"&&r.request().postDataJSON()?.purpose==="READ");
+    await page.getByRole("link",{name:"访谈会话 "+sid}).click();
+    const reentered=await reenter;
+    readGrant=(await reentered.json()).data;
+    assert.ok(reentered.status()===200&&readGrant.purpose==="READ"&&readGrant.credential!==priorRead.credential);
+    await page.getByText("上一次登记时你先做了什么？",{exact:true}).waitFor();
+    assert.ok(await input.isEnabled());
+    const currentProgress=ok(await api(page,scene,"GET",null,priorRead.credential));
+    assert.equal(currentProgress.status,priorProgress.status);
+    page.off("request",observeNavigation);
+    assert.equal(navigationDeletes,0);
+    await noPersistentTicket(page,[priorRead,readGrant]);
+    console.log("UVPC_TICKET_NATIVE_RESPONDENT_AND_ADMIN_DENIED_LEAVE_RETURN_ORIGINAL_SCOPE_OK");
     // 仅使用无凭据含义的探测文本核既有 query 入口已关闭，绝不把实际票放进 URL。
     const oldQuery=await api(page,scene+"?ticket=fixture-no-credential");
     assert.ok(oldQuery.status===400&&oldQuery.value?.success===false);
@@ -170,7 +206,7 @@ try {
     await invalid(page,send.credential); // RESPOND 票不能替代 READ。
     const stop=Date.now()+7000;
     while(!existsSync(countFile)){assert.ok(Date.now()<stop,"实际模型未开始");await delay(25);}
-    try {await revoke(page,send);} finally {writeFileSync(release,"release\n");}
+    try {await revoke(creator.page,send);} finally {writeFileSync(release,"release\n");}
     const turn=await page.evaluate(async ()=>{
         const ob=window.__uvpc83TurnObserved;
         const deadline=Date.now()+18000;
@@ -193,7 +229,7 @@ try {
     await noPersistentTicket(page,[readGrant,send]);
     console.log("UVPC83_NATIVE_REAL_UI_LOGIN_OWN_SCENE_PURPOSE_AND_REVOKED_TURN_RECOVERY_OK");
     const rev=await claim(page,"READ"); await startReadStream(page,rev);
-    await revoke(page,rev);
+    await revoke(creator.page,rev);
     const revoked=await finishReadStream(page);
     assert.ok(revoked.closed&&revoked.onlyHeartbeats&&revoked.remaining===0);
     await invalid(page,rev.credential);
@@ -215,14 +251,20 @@ try {
     assert.ok(fresh.purpose==="READ"&&fresh.credential!==expired.credential);
     const readAgain=ok(await api(page,scene+"/replies/"+reqId,"GET",null,fresh.credential));
     assert.ok(readAgain.reqId===reqId&&readAgain.status==="COMPLETED"&&readAgain.reply===verified.reply);
-    await noPersistentTicket(page,[readGrant,send,rev,expired,fresh]);
+    await noPersistentTicket(page,[priorRead,readGrant,send,rev,expired,fresh]);
     console.log("UVPC83_NATIVE_REAL_BROWSER_FETCH_READ_STREAM_REVOKED_EXPIRED_RECLAIM_OK");
     const foreign=await ui("foreign");
     await foreign.page.getByText("当前没有有权查看的访谈会话。",{exact:true}).waitFor();
     assert.equal(await foreign.page.getByRole("link",{name:"访谈会话 "+sid}).count(),0);
     const denied=await api(foreign.page,scene+"/credentials","POST",{purpose:"READ"});
     assert.ok(denied.status===403&&denied.value.success===false);
+    await cannotRevoke(foreign.page,fresh);
     await foreign.context.close();
+    // 精确仅两个实际发起人撤票的合成业务编号供物理对账，不落任何票原值。
+    assert.ok(/^[1-9][0-9]*$/.test(String(send.credentialId))&&/^[1-9][0-9]*$/.test(String(rev.credentialId)));
+    writeFileSync(path.join(dir,"uvpc-ticket-creator-revocations.json"),JSON.stringify([String(send.credentialId),String(rev.credentialId)]));
+    await creator.context.close();
+    await administrator.context.close();
     assert.ok(readFileSync(countFile,"utf8").trim().split("\n").length===1);
     console.log("UVPC83_NATIVE_REAL_BROWSER_OUTSIDER_NO_SCENE_OR_PRIVATE_CREDENTIAL_OK");
 } finally {

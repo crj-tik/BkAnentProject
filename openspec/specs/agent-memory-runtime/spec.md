@@ -2,9 +2,7 @@
 
 ## Purpose
 定义 Supervisor 与所有官方领域 Agent 在可信身份与当前授权下必须接入并管理会话热工作集的行为，包括跨模型调用复用、事项起始与继续、局部刷新、并发版本和重启恢复。压缩、偏好/经验加工及 RAG 投影是附加能力；它们的开关不能关闭基础记忆读取、授权复核或本轮归档，也不能改变既有业务路由、审批及执行事实。
-
 ## Requirements
-
 ### Requirement: Trusted owner and domain agent context identity
 
 系统 SHALL 将每份工作集绑定到经认证的 owner、可信 domain、可信 agent 和已验证归属的 conversation/context 组合身份；准入条件 MUST 同时满足 owner 归属与 domain、agent、context 范围授权，任何一个条件不满足均不得访问。domain 和 agent SHALL 来源于可信能力映射及经验证的调用身份，不得由模型或普通请求字段自行授予。事项、执行、远端任务和领域会话的关联标识 MUST 保持各自语义，不得相互替代身份或权限证明。
@@ -119,23 +117,27 @@
 
 ### Requirement: Restart recovery and credential separation
 
-系统 SHALL 在重启或冷恢复后依据已可靠记录的会话材料和原执行事实重建获准工作集，恢复未确认的增量交付而不重复增加消息。重建的 context MUST 重新验证当前 owner、domain、agent 和每份来源授权；包含已撤回来源的派生摘要及锚点必须失效或从剩余获准证据重建，checkpoint 中的执行事实不得自动成为可入模的获准正文。持久化的 owner/context/任务标识不得代替重新认证。真实用户凭据、认证信标及身份租约 MUST 不进入记忆、摘要、普通 metadata 或执行快照；重启后不得从身份标识自动签发或还原用户凭据。
+系统 SHALL 在重启或冷恢复后依据可靠会话材料和原执行事实重建获准工作集、继续未确认交付而不重复消息。用户读取须原actor重新认证并取得当前版本授权，重新验证owner/domain/agent与各来源；持久owner/context/任务及版本不代替凭据。来源撤回使摘要和锚点失效或从获准证据重建，checkpoint中的执行事实不得自动成为可入模的获准正文。账号与粗权限可使用统一有效上下文和通知窗口，来源/grant/删除和writer事实仍由领域实时核查。真实token、授权证明、A2A信标、访谈ticket和身份租约 MUST NOT 进入记忆、摘要、普通metadata、执行快照或日志，不能由恢复标识换发。
 
 #### Scenario: Restart reconstructs memory without duplicate delivery
-- **WHEN** 进程在消息可靠记录后、远程记忆交付确认前重启
-- **THEN** 系统在当前认证和授权成立时恢复原 context 并继续同一消息的交付，不重复追加，也不丢弃原已记录消息
+- **WHEN** 已记录消息的交付未确认时进程重启
+- **THEN** 当前身份和领域授权成立后恢复原context并继续同一消息，不重复追加
 
 #### Scenario: Durable delivery is distinct from resumed user access
-- **WHEN** 已获准且可靠记录的事件在用户租约失效后仍待交付
-- **THEN** 服务仅凭当前服务认证及可核验精确事件接收事实补交付，不重放用户信标、不取得通用用户搜索权；用户恢复读取仍需原 actor 重新认证，删除或撤回策略仍被执行
+- **WHEN** 原用户凭据失效而可靠事件仍待交付
+- **THEN** SERVICE仅按精确事件许可补交付，不能搜索用户记忆或恢复票据；来源删除/撤回仍有效
 
 #### Scenario: Expired credentials require authentication again
-- **WHEN** 恢复材料保留原 owner 和执行标识，但当前用户凭据不存在或已失效
-- **THEN** 系统要求重新认证，不从记忆或执行快照中的标识推导可用凭据
+- **WHEN** checkpoint仅保留owner和运行标识而无当前有效授权
+- **THEN** 要求原用户重新认证，不从快照身份/版本生成凭据
 
 #### Scenario: Recovery preserves accepted task association
-- **WHEN** 重启前远端任务已被接受且原关联已可靠记录
-- **THEN** 恢复继续使用原任务及调用关联，不因重新装配记忆而新建替代任务或更换执行身份
+- **WHEN** 原远端任务已接受且关联可靠保存
+- **THEN** 继续原任务，不因重建工作集更换运行或重发副作用
+
+#### Scenario: Interview tool returns an entry reference
+- **WHEN** 访谈开台或启动工具返回给模型及归档
+- **THEN** 只包含非凭据业务引用，Memory消息、历史恢复和摘要均不含ticket原文
 
 ### Requirement: Core memory is mandatory; auxiliary enrichment is isolated
 
@@ -180,3 +182,19 @@
 #### Scenario: Optional processing cannot weaken artifact persistence ordering
 - **WHEN** 偏好、经验或索引加工尚未完成，而业务生成成果需要按既有规则保存并发布成果事件
 - **THEN** 系统保持成果保存成功后才发布对应成果事件的原约束，并保留生成成果与人工修订的原来源关系
+
+### Requirement: Cached user authorization does not replace current memory resource checks
+
+Memory SHALL 在新用户执行边界独立验证统一委托并复用其有效身份/粗权限，内部操作、模型、工具及流事件不逐次查询Auth。Auth通知、规划核版本及有界对账控制账号/角色失效；私有owner/domain/agent/context交集、共享purpose/recipient/有效期、来源revision/hash/撤回/删除、writer fence和消息幂等继续依据当前领域真源验证。角色明确授予的业务操作权限及管理员身份均不豁免个人Memory owner边界。数据缓存命中不授权陈旧来源，SERVICE精确补交付不变；基础Memory必需接入与失败关闭不被性能优化移除。
+
+#### Scenario: Account grant changes while private source stays active
+- **WHEN** 用户授权变更通知尚在30秒兼容窗内且旧执行上下文尚未到期
+- **THEN** 仅按原许可和有效上下文继续，收到失效或达到期限后停止新读取，不能跨owner扩权
+
+#### Scenario: Shared source is revoked despite unchanged Auth version
+- **WHEN** Auth操作权限版本不变但共享grant或个人来源已撤回
+- **THEN** 下一领域使用/输出边界阻止正文，不能等待Auth通知或用操作快照放行
+
+#### Scenario: Model or tool uses a warm working set
+- **WHEN** Supervisor或子Agent以热缓存进入新的模型/工具/输出边界
+- **THEN** 本地授权状态和当前来源约束仍核验，新增Auth远程复验为零；依赖无法核验的私有正文不得使用

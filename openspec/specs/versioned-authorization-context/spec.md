@@ -1,9 +1,8 @@
+# versioned-authorization-context Specification
+
 ## Purpose
-
 定义平台用户操作权限、可信运行上下文和跨服务委托的统一行为，使授权集合能够由中心服务维护、在运行内安全复用并在变更后有界失效，同时不把缓存、模型参数或业务管理员身份变成个人资源访问的旁路。
-
-## ADDED Requirements
-
+## Requirements
 ### Requirement: Restricted operations use registered permissions and role-derived grants
 
 系统 SHALL 只为默认不向所有有效登录用户开放、必须显式授予的受限拦截点登记唯一权限码；普遍开放的基础操作不要求权限码，但 MUST 使用有效身份上下文，并在适用时验证资源owner/参与关系和业务状态。`AuthorizationContext.allowedOperations` SHALL 携带当前有效受限权限与固定的基础动作标识以绑定已签名的业务动作；`AuthorizationSnapshot.permissions` SHALL 只包含受限权限，基础动作标识 MUST NOT 被解释为角色授予或权限快照成员。所有用户对受限操作的有效权限 SHALL 来自其在效角色明确授予的有效权限去重并集，用户与角色支持多对多关联及有效期。正常运行的管理员身份 SHALL 仅由在效显式 PLATFORM_ADMIN 角色派生；历史账号标记和角色字面值不能代替真实在效角色关系。新增权限登记 MUST NOT 自动授予任何账号或角色，受限拦截点引用不存在、停用或未授予权限 MUST 被拒绝。业务管理员身份及角色授予的权限 MUST NOT 绕过实际领域资源范围、个人 Memory owner 规则、业务状态、参数校验、审批或幂等。授权管理操作 MUST 同时核实 Auth 派生的在效显式管理员角色身份及入口精确管理权限并审计，未获双重条件的用户不得变更管理员角色或角色授权。
@@ -170,7 +169,7 @@ Auth SHALL maintain explicit, typed mappings from a platform actor to business i
 
 ### Requirement: Explicit failure and safe compatibility
 
-首次认证、首次域验证、未知版本、已知撤回或超出新鲜度/硬有效期无法核验时 MUST 失败关闭，且区分401身份无效、403无权限、409版本或上下文冲突、503授权依赖不可用。暂时依赖故障时仅已验证且未收到失效的上下文 SHALL 在规定兼容窗口内继续。授权失败 MUST NOT 自动换用户、提权、切匿名或重试未知副作用；未执行的无权限工具可作为结构化结果返回模型选择其他获准动作。旧协议兼容 MUST 同等受资源与期限约束，且新旧验证路径不会形成较弱回退。
+首次认证、首次域验证、未知版本、已知撤回或超出新鲜度/硬有效期无法核验时 MUST 失败关闭，且区分401身份无效、403无权限、409版本或上下文冲突、503授权依赖不可用。暂时依赖故障时仅已验证且未收到失效的上下文 SHALL 在规定兼容窗口内继续。授权失败 MUST NOT 自动换用户、提权、切匿名或重试未知副作用；未执行的无权限工具可作为结构化结果返回模型选择其他获准动作。旧协议兼容 MUST 同等受资源与期限约束，且新旧验证路径不会形成较弱回退。成组回滚目标须按当前版本的真实用户、业务资源、凭据管理及输入输出安全策略独立核验；历史已完成隔离证据与当时制品不能被视作之后收紧安全策略的新回滚许可。
 
 #### Scenario: Local snapshot exists during a brief cache outage
 - **WHEN** 有效上下文已建立、没有已知失效且最近成功核对仍在30秒内，分布式缓存短暂不可用

@@ -3,9 +3,12 @@ package com.bkanent.interview.service;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
+import com.bkanent.common.authz.AuthzErrorCode;
+import com.bkanent.common.authz.AuthzException;
 import com.bkanent.interview.config.InterviewAuthorizationProperties;
 import com.bkanent.interview.entity.InterviewParticipantTicketEntity;
 import com.bkanent.interview.mapper.InterviewParticipantTicketMapper;
+import com.bkanent.interview.mapper.InterviewSessionMapper;
 import com.bkanent.interview.security.InterviewAuthorizationScope;
 import com.bkanent.interview.security.InterviewAuthzFixture;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
@@ -126,7 +129,7 @@ class InterviewParticipantTicketServiceTest {
     }
 
     @Test
-    void revokeChangesOnlyTheNamedCredentialAndItsRevision() {
+    void creatorRevokesEvenOwnCredentialOnlyAfterRealInitiatorGateAndExactRevision() {
         InterviewParticipantTicketEntity row = new InterviewParticipantTicketEntity();
         row.setId(44L);
         row.setSessionId(12L);
@@ -144,7 +147,34 @@ class InterviewParticipantTicketServiceTest {
         assertTrue(update.getValue().getParamNameValuePairs().containsValue(44L));
         assertTrue(update.getValue().getParamNameValuePairs().containsValue(12L));
         assertTrue(update.getValue().getParamNameValuePairs().containsValue(3));
-        verifyNoInteractions(authorization);
+        verify(authorization).requireInitiator(12L, InterviewAuthorizationService.INITIATE);
+    }
+
+    @Test
+    void respondentCannotManageEvenOwnCredentialBeforeAnyTicketLookup() {
+        doThrow(new AuthzException(AuthzErrorCode.PERMISSION_DENIED)).when(authorization)
+                .requireInitiator(12L, InterviewAuthorizationService.INITIATE);
+        AuthzException denied = assertThrows(AuthzException.class, () -> service.revoke(12L, 44L));
+        assertEquals(AuthzErrorCode.PERMISSION_DENIED, denied.code());
+        verify(authorization).requireInitiator(12L, InterviewAuthorizationService.INITIATE);
+        verifyNoInteractions(mapper);
+    }
+
+    @Test
+    void explicitBusinessWideReadDoesNotGrantCredentialManagementWithoutCreatorRelation() {
+        scope.close();
+        scope = InterviewAuthorizationScope.open(InterviewAuthzFixture.response("202",
+                List.of(InterviewAuthorizationService.READ_ALL, InterviewAuthorizationService.INITIATE)));
+        InterviewAuthorizationProperties properties = new InterviewAuthorizationProperties();
+        properties.setEnabled(true);
+        InterviewParticipantService participants = mock(InterviewParticipantService.class);
+        var current = new InterviewAuthorizationService(properties, mock(InterviewSessionMapper.class), participants);
+        assertTrue(current.isBusinessWideReader());
+        var tickets = new InterviewParticipantTicketService(mapper, properties, current);
+        AuthzException denied = assertThrows(AuthzException.class, () -> tickets.revoke(12L, 44L));
+        assertEquals(AuthzErrorCode.PERMISSION_DENIED, denied.code());
+        verify(participants).hasConfirmedRelation(12L, 202L, InterviewParticipantService.CREATE);
+        verifyNoInteractions(mapper);
     }
 
     @Test
@@ -159,6 +189,9 @@ class InterviewParticipantTicketServiceTest {
 
         assertTrue(service.revoke(12L, 44L));
 
-        verify(authorization).requireInitiator(12L, InterviewAuthorizationService.INITIATE);
+        var order = inOrder(authorization, mapper);
+        order.verify(authorization).requireInitiator(12L, InterviewAuthorizationService.INITIATE);
+        order.verify(mapper).selectOne(any());
+        order.verify(mapper).update(isNull(), any(LambdaUpdateWrapper.class));
     }
 }

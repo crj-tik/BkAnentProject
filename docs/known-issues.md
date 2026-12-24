@@ -1653,7 +1653,7 @@
 
 **修复**：prompt载入时冻结该轮实际使用的Memory来源依赖，模型调用/流、工具调用及最终输出边界都核对同一冻结集合。来源失效或无法核验时清除缓存并拒绝继续，不把更新后的快照当成旧prompt的授权。已绑定的Auth context和freshness随Memory v3 proof逐请求本地验证，撤权检查不依赖等待Auth通知。
 
-**验证与边界**：新增回归使撤回后的模型与工具处理器均为零调用，输出许可和消息交付均不发生；Memory/A2A/Agent关联模块完整回归结果见`openspec/changes/unify-versioned-permission-context/implementation-progress.md`。该功能仍由默认关闭的Memory签名上下文开关控制，未部署；未替代SQL owner、grant、source hash/revision、writer fence及permit真源检查。
+**验证与边界**：新增回归使撤回后的模型与工具处理器均为零调用，输出许可和消息交付均不发生；Memory/A2A/Agent关联模块完整回归结果见`openspec/changes/archive/2026-12-24-unify-versioned-permission-context/implementation-progress.md`。该功能仍由默认关闭的Memory签名上下文开关控制，未部署；未替代SQL owner、grant、source hash/revision、writer fence及permit真源检查。
 
 **关联**：LR-63/89/133/142；任务6.4。
 
@@ -1683,13 +1683,13 @@
 
 **当前处置**：契约记录在 `docs/interview-credential-client-contract.md`。Compose中的 `INTERVIEW_AUTHORIZATION_ENABLED` 默认关闭；2026-10-28本地开发栈显式开启后，真实API流程19项断言通过，覆盖可信actor开台、票据领取/用途隔离/撤销、query拒绝和SSE自定义头。该API流程不包含真实浏览器、成功答题或ReactAgent归档，未将其当作浏览器集成证据。
 
-**2026-12-24 实际浏览器补证**：[8.3 R3](../openspec/changes/unify-versioned-permission-context/interview-browser-authorization-acceptance.md)在真实隔离 Gateway/Auth/Interview、MySQL/Redis 和当前前端 Chromium 中完成真实登录、本人场次、用途隔离、只内存票、旧query拒绝、真实话轮流与原回执、撤销及一分钟真实自然到期、重领和外人拒绝；R1 发现无时区过期字段导致异时区浏览器误拒，修正为同一服务时钟的绝对 UTC 截止，真实 TTL 与核验边界不变。原生 R3 退出0，物理一回执、一回环模型调用、零重放。8.3 浏览器缺项已闭合。
+**2026-12-24 实际浏览器补证**：[8.3 R3](../openspec/changes/archive/2026-12-24-unify-versioned-permission-context/interview-browser-authorization-acceptance.md)在真实隔离 Gateway/Auth/Interview、MySQL/Redis 和当前前端 Chromium 中完成真实登录、本人场次、用途隔离、只内存票、旧query拒绝、真实话轮流与原回执、撤销及一分钟真实自然到期、重领和外人拒绝；R1 发现无时区过期字段导致异时区浏览器误拒，修正为同一服务时钟的绝对 UTC 截止，真实 TTL 与核验边界不变。原生 R3 退出0，物理一回执、一回环模型调用、零重放。8.3 浏览器缺项已闭合。
 
-**2026-12-24 实际对话补证**：[8.4 R7](../openspec/changes/unify-versioned-permission-context/interview-agent-privacy-acceptance.md)在真实隔离的五服务中完成签名本人审批、官方 A2A/ReactAgent 原工具及后模型调用、真实本人 SSE 固定阶段与完整终态、本人 API 和真实 Memory 原成果对账；受管3060仅扩展原事件审计 ID 必需容量，实际升级/重复及原历史不变。定向164/164，最终原生退出0。8.3 与8.4 当前已确认入口的隔离联验闭合。本条实现/验收缺项关闭；真实目标部署、11.4/11.6 及 KI-202 历史凭据归属复核仍独立保留，不宣称历史日志/备份全部无凭据。
+**2026-12-24 实际对话补证**：[8.4 R7](../openspec/changes/archive/2026-12-24-unify-versioned-permission-context/interview-agent-privacy-acceptance.md)在真实隔离的五服务中完成签名本人审批、官方 A2A/ReactAgent 原工具及后模型调用、真实本人 SSE 固定阶段与完整终态、本人 API 和真实 Memory 原成果对账；受管3060仅扩展原事件审计 ID 必需容量，实际升级/重复及原历史不变。定向164/164，最终原生退出0。8.3 与8.4 当前已确认入口的隔离联验闭合。本条实现/验收缺项关闭；真实目标部署、11.4/11.6 及 KI-202 历史凭据归属复核仍独立保留，不宣称历史日志/备份全部无凭据。
 
-**2026-12-24 后续11.4实际补证**：[R9](../openspec/changes/unify-versioned-permission-context/a2a-original-control-acceptance.md)真实本人原运行控制、五种官方操作、同案原报告与实际合法撤权验收通过，旧工作checkpoint仍可滞后，原已接受调用物理UNKNOWN且无新报告；未确认远端业务终态，不把原消费者退出当作取消或成功。11.6真实成组回滚及KI-202历史处置仍独立；不关闭KI-117等其他恢复缺口。
+**2026-12-24 后续11.4实际补证**：[R9](../openspec/changes/archive/2026-12-24-unify-versioned-permission-context/a2a-original-control-acceptance.md)真实本人原运行控制、五种官方操作、同案原报告与实际合法撤权验收通过，旧工作checkpoint仍可滞后，原已接受调用物理UNKNOWN且无新报告；未确认远端业务终态，不把原消费者退出当作取消或成功。11.6真实成组回滚及KI-202历史处置仍独立；不关闭KI-117等其他恢复缺口。
 
-**2026-12-24 后续11.6实际补证**：[R4](../openspec/changes/unify-versioned-permission-context/original-authorization-stop-rollback-acceptance.md)真实旧299→新300/重复、完整五服务旧→新→旧→新同库成组停启，原短票与真实答题回执、当前角色签名版本、原outbox/permit/任务及报告保持。当前本人原工作准确显示审批已完成、当前授权撤回错误、原已接受下游UNKNOWN且零重放。独立fresh300、223/223及前端受控浏览器通过；仍不称正式部署，KI-202历史凭据清理及KI-117其他恢复缺口继续保留。
+**2026-12-24 后续11.6实际补证**：[R4](../openspec/changes/archive/2026-12-24-unify-versioned-permission-context/original-authorization-stop-rollback-acceptance.md)真实旧299→新300/重复、完整五服务旧→新→旧→新同库成组停启，原短票与真实答题回执、当前角色签名版本、原outbox/permit/任务及报告保持。当前本人原工作准确显示审批已完成、当前授权撤回错误、原已接受下游UNKNOWN且零重放。独立fresh300、223/223及前端受控浏览器通过；仍不称正式部署，KI-202历史凭据清理及KI-117其他恢复缺口继续保留。
 
 **关联**：LR-1/89/145；KI-166；change `unify-versioned-permission-context`任务8.2–8.4。
 
@@ -1837,7 +1837,7 @@ Auth、Gateway Docker readiness 均为健康；运行容器实际装载的 Auth/
 
 **后续门槛**：由 `unify-versioned-permission-context` task 10.3 与本 change task 7.6 完成受管迁移应用、有效账号/内容归属核对、跨协议正反例和目标环境启用验收。
 
-**关联**：LR-131/135；`openspec/changes/unify-versioned-permission-context/tasks.md` task 10.3；本 change task 7.6。
+**关联**：LR-131/135；`openspec/changes/archive/2026-12-24-unify-versioned-permission-context/tasks.md` task 10.3；本 change task 7.6。
 
 ## KI-194 [FIXED·2dbd4550·P1] 营销生命周期部署工件与默认访问范围未对齐
 

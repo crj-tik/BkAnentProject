@@ -25,5 +25,12 @@ uvpc83_browser_run() {
         FROM interview_turn")" == 2:1:1 ]]
     [[ "$(sale_mysql_root bk_interview -e "SELECT COUNT(*) FROM interview_participant_ticket WHERE ticket_hash NOT REGEXP '^[a-f0-9]{64}$'")" == 0 ]]
     [[ "$(wc -l < "$w/interview52-model-count")" == 1 ]]
+    local first second
+    read -r first second < <(python3 -c 'import json,sys;a=json.load(open(sys.argv[1])); assert len(a)==2 and len(set(a))==2; print(*a)' "$w/uvpc-ticket-creator-revocations.json")
+    [[ "$first" =~ ^[1-9][0-9]*$ && "$second" =~ ^[1-9][0-9]*$ ]]
+    [[ "$(sale_mysql_root bk_interview -e "SELECT COUNT(*) FROM interview_participant_ticket WHERE revoked_at IS NOT NULL")" == 2 ]]
+    [[ "$(sale_mysql_root bk_interview -e "SELECT COUNT(*) FROM interview_participant_ticket WHERE id IN ($first,$second) AND user_id=87007302 AND revision=2 AND revoked_at IS NOT NULL")" == 2 ]]
+    [[ "$(sale_mysql_root bk_interview -e "SELECT COUNT(*) FROM interview_participant_ticket WHERE revoked_at IS NULL AND revision<>1")" == 0 ]]
+    echo UVPC_TICKET_NATIVE_TWO_CREATOR_ONLY_REVOCATIONS_AND_ALL_UNRELATED_TICKETS_UNCHANGED_OK
     echo UVPC83_NATIVE_REAL_BROWSER_ORIGINAL_ONE_RECEIPT_ONE_MODEL_ZERO_REPLAY_OK
 }

@@ -14,7 +14,7 @@
 | agent-service 的 AgentMemoryMilvusService、AgentMilvusTool、ListingMilvusService | 分别代理知识、记忆与房源；知识工具主要格式化分数和正文。兼容别名不代表空间已注册 | 原调用方式和输出解析有效，工具禁用时零检索，未注册空间继续拒绝 |
 | RagIndexRpcService、RagSpaceAdminRpcService、scripts/verification/RagRerankClientProbe.java | 写入、状态、重放和空间管理独立，探针直接引用 BGE 类及构造器 | 旧入口与探针仍可用，不改变构造约定、索引写路径和能力判定 |
 
-**约束来源**　沿用 [isolated-rag-retrieval](../../specs/isolated-rag-retrieval/spec.md)、[domain-rag-consumption](../../specs/domain-rag-consumption/spec.md)、[rag-index-lifecycle](../../specs/rag-index-lifecycle/spec.md) 和 [rag-service-runtime](../../specs/rag-service-runtime/spec.md)。授权迁移中的 [unify-versioned-permission-context](../unify-versioned-permission-context/specs/isolated-rag-retrieval/spec.md) 与既有规格对管理员判定口径有差异。本次只消费现有鉴权结果，分别验证当前支持的两种授权配置，不新增角色推断，不混合两种请求证明。
+**约束来源**　沿用 [isolated-rag-retrieval](../../specs/isolated-rag-retrieval/spec.md)、[domain-rag-consumption](../../specs/domain-rag-consumption/spec.md)、[rag-index-lifecycle](../../specs/rag-index-lifecycle/spec.md) 和 [rag-service-runtime](../../specs/rag-service-runtime/spec.md)。授权迁移中的 [unify-versioned-permission-context](../archive/2026-12-24-unify-versioned-permission-context/specs/isolated-rag-retrieval/spec.md) 与既有规格对管理员判定口径有差异。本次只消费现有鉴权结果，分别验证当前支持的两种授权配置，不新增角色推断，不混合两种请求证明。
 
 ## Goals / Non-Goals
 

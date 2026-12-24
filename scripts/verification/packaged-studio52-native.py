@@ -11,6 +11,7 @@ import urllib.error
 import urllib.request
 
 _, phase, directory, port, other = sys.argv
+current_projection = os.environ.get("BK_UVPC_TICKET_SCOPE_NATIVE")=="1" or os.environ.get("BK_UVPC116_NATIVE")=="1"
 w = Path(directory)
 assert w.is_dir() and all(x.isdecimal() and 1024 < int(x) < 65536 for x in (port, other))
 state = w / "interview52-witness.json"
@@ -410,7 +411,7 @@ if phase=="uvpc114-controls":
                     after=[r for r in get("/auth/authorization/roles",admin) if r["id"]==87007325]
                     assert len(after)==1 and after[0]["permissionCodes"]==["interview.asset.submit"]
                     assert all(after[0].get(k)==definition[k] for k in ("code","name","description","active","assignable","roleType"))
-                    if os.environ.get("BK_UVPC116_NATIVE")=="1":
+                    if current_projection:
                         (w/"uvpc116-event.json").write_text(json.dumps({"eventId":event["eventId"],"revision":current_owner["permissionRevision"]}))
                     print("UVPC114_NATIVE_REAL_EXACT_ROLE_MUTATION_AND_OWNER_REVISION_OK",flush=True)
                     # 使用原30秒真实签名新鲜度上限；等待期间不改钟、票、状态或执行期限。
@@ -427,7 +428,7 @@ if phase=="uvpc114-controls":
             status=view["workflowStatus"]
             if scenario=="reconnect" and status=="COMPLETED":break
             if scenario=="cancel" and status in {"CANCELED","CANCELLED"}:break
-            if scenario=="revoke" and (status=="FAILED" if os.environ.get("BK_UVPC116_NATIVE")=="1" else status in {"FAILED","CANCELED","CANCELLED","RUNNING","WAITING_USER_APPROVAL"}):break
+            if scenario=="revoke" and (status=="FAILED" if current_projection else status in {"FAILED","CANCELED","CANCELLED","RUNNING","WAITING_USER_APPROVAL"}):break
             assert time.monotonic()<deadline,("原工作实际状态",scenario,status)
             time.sleep(.25)
         current=[x for x in get("/interviews",owner) if x["sessionId"]==sid];assert len(current)==1
@@ -449,7 +450,7 @@ if phase=="uvpc114-controls":
                 assert status in {"FAILED","CANCELED","CANCELLED"}
             else:
                 assert outcome["failure"] in {"401","403","409","503","AUTHORIZATION_UNAVAILABLE","CONTEXT_CONFLICT","PERMISSION_DENIED","EXPIRED","AUTHENTICATION_REQUIRED","AUTHENTICATION_FAILED","AUTHENTICATION_EXPIRED","AUTHORIZATION_EXPIRED"}
-            if os.environ.get("BK_UVPC116_NATIVE")=="1":
+            if current_projection:
                 assert not outcome["success"] and outcome["failure"]=="PERMISSION_DENIED"
                 assert view["taskId"]==run and view["sessionId"]==scene and status=="FAILED"
                 assert view.get("pendingApproval") is None and view["orchestration"]["errorCode"]=="OUTCOME_UNKNOWN"
@@ -493,7 +494,9 @@ if phase=="uvpc116-cross-group":
         (w/"uvpc116-turn-active").unlink()
     before=receipt(sid,"uvpc116-original-turn",original["credential"])
     assert before["status"]=="COMPLETED" and before["reply"]=="你当时怎么核对这条具体记录？" and before["closed"] is False
-    assert get(f"/interviews/{sid}/credentials/{revoked['credentialId']}",respondent,method="DELETE")["revoked"]
+    http(f"/interviews/{sid}/credentials/{revoked['credentialId']}",respondent,method="DELETE",failure="PERMISSION_DENIED")
+    assert get(f"/interviews/{sid}",respondent,revoked["credential"])["sessionId"]==sid
+    assert get(f"/interviews/{sid}/credentials/{revoked['credentialId']}",owner,method="DELETE")["revoked"]
     report=json.loads((w/"uvpc114-report-receipt.json").read_text())
     report_before=get(f"/interviews/reports/tasks/{report['reportTaskId']}",owner)
     def read_run(run):
@@ -596,7 +599,9 @@ if phase=="warm":
     http(f"/interviews/{failed_sid}",respondent,ticket=r1["credential"],failure="INTERVIEW_INVALID_CREDENTIAL")
     assert get(f"/interviews/{sid}",respondent,r1["credential"],use=other)["sessionId"]==sid
     assert "INTERVIEW_INVALID_CREDENTIAL" in submit(sid,"not-authorized","不得保存",r1["credential"])
-    assert get(f"/interviews/{sid}/credentials/{r1['credentialId']}",respondent,method="DELETE")["revoked"]
+    http(f"/interviews/{sid}/credentials/{r1['credentialId']}",respondent,method="DELETE",failure="PERMISSION_DENIED")
+    assert get(f"/interviews/{sid}",respondent,r1["credential"])["sessionId"]==sid
+    assert get(f"/interviews/{sid}/credentials/{r1['credentialId']}",owner,method="DELETE")["revoked"]
     http(f"/interviews/{sid}",respondent,ticket=r1["credential"],failure="INTERVIEW_INVALID_CREDENTIAL")
     read=r2["credential"]
     old_read=claim(witness["oldSid"],respondent,"READ")["credential"]
@@ -633,7 +638,7 @@ if phase=="warm":
             assert "INTERVIEW_TURN_PROCESSING" in submit(sid,"studio52-model",answer,send,other)
             assert "INTERVIEW_TURN_REQUEST_CONFLICT" in submit(sid,"studio52-model","同键不同正文",send,other)
             # 在另一个真实节点撤销原执行票。不取消或重跑原事务，只禁止失效流再次暴露正文。
-            assert get(f"/interviews/{sid}/credentials/{send_credential['credentialId']}",respondent,
+            assert get(f"/interviews/{sid}/credentials/{send_credential['credentialId']}",owner,
                        method="DELETE", use=other)["revoked"]
         finally:
             release.touch()

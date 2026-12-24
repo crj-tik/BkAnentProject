@@ -2,9 +2,7 @@
 
 ## Purpose
 本能力将 Agent 间实时协作输出与长期可复用记忆分开管理，在不增加前端 SSE 串行记忆读取的前提下，使协作记录具有可信参与者授权、稳定版本和可核验就绪状态，避免实时展示权限被误当作全域私有历史访问权。
-
 ## Requirements
-
 ### Requirement: 实时内容与持久记忆采用双轨交付
 
 A2A Agent 只有在请求入口完成必需的 Memory 身份、工作集和授权/版本预检后才可执行；预检失败 MUST 在模型或业务工具执行前拒绝该任务，不允许绕过 Memory。预检通过后，A2A SHALL 继续直接交付获准展示的进度、正文及本次结构化结果，Supervisor SHALL 能直接将已收到且获准使用的协作内容纳入当前推理及前端 SSE。长期记忆记录 SHALL 独立持久化；实时事件链 MUST NOT 要求先持久化每个 delta、回取 memory 正文或等待语义索引，MUST NOT 为已具备的本次必要结果重复读取记忆。可选索引或经验加工延迟不得阻塞实时事件链，也不得关闭基础 Memory 生命周期。
@@ -71,12 +69,36 @@ A2A Agent 只有在请求入口完成必需的 Memory 身份、工作集和授�
 
 ### Requirement: 认证与延迟观测不进入记忆正文
 
-认证材料 SHALL 只沿受支持专用传输流转，MUST NOT 进入 prompt、普通 metadata、记忆记录、checkpoint、日志或 SSE。验收 SHALL 在相同 fixture 下分别验证首个可见事件、A2A 终态展示、成果持久可读、共享记忆可读、索引可检索和 Studio 可读性，并记录功能结果及必要 I/O；不能把其中一项完成误报为其他项完成。验收 MUST NOT 要求记录延迟分布、改造前性能基线或前后性能对比。Studio 前端仍在设计、当前无可执行实例时 SHALL 明确标记浏览器验收为未测，并在可用后补验。
+认证材料 SHALL 仅经专用传输使用，包含token、版本化授权证明、A2A请求级签名上下文和访谈ticket；MUST NOT 出现在prompt、普通metadata、工具业务参数/响应、记忆、checkpoint、日志、URL或SSE。A2A send/stream/get/cancel/resubscribe 使用已绑定 Auth context、当前 freshness 与绑定实际 JSON-RPC body 的 Agent 请求证明；接收端在官方 handler 触及 TaskStore/queue 前本地验签与核操作/owner，稳定 run 内不逐请求向 Auth 验证，权限刷新只在 Supervisor 规划边界联系 Auth。A2A 工具和流事件复用本地 lease，不逐事件增加 Auth/Redis调用；硬截止、已知撤回、Memory 来源/grant 和业务资源失效仍阻止新动作或未获准输出。访谈授权前端通过独立受鉴权领取取得票据，业务A2A只交付非凭据入口引用，不靠LLM转述或泛化sanitizer放行。验收在相同fixture下分别记录首事件、终态、成果可读、共享记忆、索引、Studio和必要I/O，不将某一阶段完成视为全部完成，不要求改造前延迟分布或前后性能对比。Studio实例未就绪如实标记未验，并在可用后补验。
 
 #### Scenario: 专用认证信标与共享引用同时存在
-- **WHEN** 一个 A2A 调用携带有效专用身份及获准共享引用
-- **THEN** 认证只用于传输校验，前端/记忆仅见获准业务内容与非凭据引用，不能凭引用绕过认证
+- **WHEN** A2A携有效身份和获准共享引用
+- **THEN** 身份只用于专用校验，前端/记忆仅见业务内容和非凭据引用，不能凭引用取身份
 
 #### Scenario: 分阶段故障验收
-- **WHEN** 故障注入使记忆持久化或索引延迟，但 A2A 输出和既有成果链正常
-- **THEN** 报告分别展示各阶段真实状态及延迟，不宣称端到端记忆已完成，也不移除现有认证校验来降低 SSE 延迟
+- **WHEN** 记忆或索引延迟而A2A输出及成果链正常
+- **THEN** 各阶段状态分别展示，不移除认证、来源或成果持久边界来降低延迟
+
+#### Scenario: Interview entry remains usable without a ticket in artifacts
+- **WHEN** 合法访谈启动结果进入A2A进度、终态、Supervisor模型与归档
+- **THEN** 所有路径无ticket原文，前端仍可用受鉴权入口引用领取自己的票据，不因过滤删票而失去正式交付能力
+
+#### Scenario: Repeated Agent-to-Agent calls reuse a bound context
+- **WHEN** 一个有效 Supervisor run 多次调用子 Agent，且授权尚未到 Graph 规划刷新边界
+- **THEN** 每个 A2A JSON-RPC 请求由 Agent 使用同一 Auth 签名 actor/run/session context 产生新的短期请求证明，接收端在 Store/Queue 前本地核验精确 body、目标、操作、owner 与期限；这些调用和 SSE 项不新增 Auth RPC，模型正文里的 userId/role/admin 字段不能改变 actor
+
+#### Scenario: Authorization refresh is required at a planning boundary
+- **WHEN** Agent 的规划版本检查发现 context DIRTY 或 freshness 到期
+- **THEN** 由已绑定的 Supervisor/Auth 刷新边界处理；刷新成功前不产生新的 A2A 请求证明，子 Agent 不自行用 userId 或旧 context 换发授权
+
+#### Scenario: Task owner and replay state survive an A2A instance change
+- **WHEN** 同一 JSON-RPC proof 被另一服务实例重放，或原 owner 在同一 run/session 内重新认证后查询、取消或重连已有 task
+- **THEN** 共享持久状态原子消费 nonce 并核验 taskId 的 actor/caller/context/run/session；未知 task owner 与不匹配的tuple在SDK Store/Queue前拒绝，taskId本身永不恢复身份。本地在途预留只能由创建它的nonce条件释放，并需等待原请求转发与执行命令都结束
+
+#### Scenario: Original accepted stream loses current authorization while waiting
+- **WHEN** 已接受原A2A流在等待终态时暂时没有新事件，且当前原已绑定授权已知撤回、失效或原freshness到期
+- **THEN** 现行版本化消费者在本地核同一原授权并停止本次流消费，以实际认证或授权失败退出，不逐次向Auth续签、不延长原期限或重发业务。未获权威原远端终态时保留同一原已接受关联和未知结果；不能将本地退出当成远端成功、失败或取消，也不回显未获准输出。
+
+#### Scenario: Service restart clears execution lease without recreating task identity
+- **WHEN** 服务重启后本地 Agent lease、TaskStore 或 Queue 不存在，但数据库仍保留 task owner
+- **THEN** 新请求仍须提供当前有效签名上下文并匹配原owner；系统不从taskId或持久owner记录重建lease，SDK缺少task/queue时返回not-found。认证状态库不可用或未迁移时，版本化A2A模式不得启动

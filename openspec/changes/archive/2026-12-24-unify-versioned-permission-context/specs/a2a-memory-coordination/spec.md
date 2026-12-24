@@ -2,7 +2,7 @@
 
 ### Requirement: 认证与延迟观测不进入记忆正文
 
-认证材料 SHALL 仅经专用传输使用，包含token、版本化授权证明、A2A请求级签名上下文和访谈ticket；MUST NOT 出现在prompt、普通metadata、工具业务参数/响应、记忆、checkpoint、日志、URL或SSE。A2A send/stream/get/cancel/resubscribe 使用已绑定 Auth context、当前 freshness 与绑定实际 JSON-RPC body 的 Agent 请求证明；接收端在官方 handler 触及 TaskStore/queue 前本地验签与核操作/owner，稳定 run 内不逐请求向 Auth 验证，权限刷新只在 Supervisor 规划边界联系 Auth。A2A 工具和流事件复用本地 lease，不逐事件增加 Auth/Redis调用；硬截止、已知撤回、Memory 来源/grant 和业务资源失效仍阻止新动作或未获准输出。访谈授权前端通过独立受鉴权领取取得票据，业务A2A只交付非凭据入口引用，不靠LLM转述或泛化sanitizer放行。验收分别记录首事件、终态、成果可读、共享记忆、索引、Studio和必要I/O，不将某一阶段完成视为全部完成，不要求改造前延迟分布或前后性能对比。Studio实例未就绪如实标记未验。
+认证材料 SHALL 仅经专用传输使用，包含token、版本化授权证明、A2A请求级签名上下文和访谈ticket；MUST NOT 出现在prompt、普通metadata、工具业务参数/响应、记忆、checkpoint、日志、URL或SSE。A2A send/stream/get/cancel/resubscribe 使用已绑定 Auth context、当前 freshness 与绑定实际 JSON-RPC body 的 Agent 请求证明；接收端在官方 handler 触及 TaskStore/queue 前本地验签与核操作/owner，稳定 run 内不逐请求向 Auth 验证，权限刷新只在 Supervisor 规划边界联系 Auth。A2A 工具和流事件复用本地 lease，不逐事件增加 Auth/Redis调用；硬截止、已知撤回、Memory 来源/grant 和业务资源失效仍阻止新动作或未获准输出。访谈授权前端通过独立受鉴权领取取得票据，业务A2A只交付非凭据入口引用，不靠LLM转述或泛化sanitizer放行。验收在相同fixture下分别记录首事件、终态、成果可读、共享记忆、索引、Studio和必要I/O，不将某一阶段完成视为全部完成，不要求改造前延迟分布或前后性能对比。Studio实例未就绪如实标记未验，并在可用后补验。
 
 #### Scenario: 专用认证信标与共享引用同时存在
 - **WHEN** A2A携有效身份和获准共享引用

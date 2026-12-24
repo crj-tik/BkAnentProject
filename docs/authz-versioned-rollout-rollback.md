@@ -1,6 +1,6 @@
 # 版本化鉴权发布与回滚
 
-本文约束 `unify-versioned-permission-context` 的开发/生产发布。代码测试与清单 dry-run 不能代替真实 MySQL/Redis、跨服务或浏览器验收；8.3 已完成隔离真实浏览器验收，8.4 已完成现行访谈对话与归档隔离联验，11.1 已按用户确认的分层口径完成，11.4 已完成[本人原任务五操作、报告与撤权的真实隔离联验](../openspec/changes/unify-versioned-permission-context/a2a-original-control-acceptance.md)。11.6 已实际完成[同等安全制品成组回滚与原授权停止投影隔离验收](../openspec/changes/unify-versioned-permission-context/original-authorization-stop-rollback-acceptance.md)，旧组与实际不同源码候选组在同一数据库和Redis内按相同安全边界停启、回退和返回；真实目标历史凭据处置（KI-202）、未验业务域、正式目标制品配置与11.1真实异常组合的独立后续部署门禁仍须各自实证。未满足相应条件前，不得启用对应的消费端或其他可选授权开关。新版 Auth 运行前置另按 [纯角色正式切换](acceptance/user-organization-role-authorization.md#纯角色正式切换前置2026-12-23-已确认) 验证；不能用旧关停值启动新版 Auth。
+本文约束 `unify-versioned-permission-context` 的开发/生产发布。代码测试与清单 dry-run 不能代替真实 MySQL/Redis、跨服务或浏览器验收；8.3 已完成隔离真实浏览器验收，8.4 已完成现行访谈对话与归档隔离联验，11.1 已按用户确认的分层口径完成，11.4 已完成[本人原任务五操作、报告与撤权的真实隔离联验](../openspec/changes/archive/2026-12-24-unify-versioned-permission-context/a2a-original-control-acceptance.md)。11.6 已实际完成[同等安全制品成组回滚与原授权停止投影隔离验收](../openspec/changes/archive/2026-12-24-unify-versioned-permission-context/original-authorization-stop-rollback-acceptance.md)，旧组与实际不同源码候选组在同一数据库和Redis内按相同安全边界停启、回退和返回；真实目标历史凭据处置（KI-202）、未验业务域、正式目标制品配置与11.1真实异常组合的独立后续部署门禁仍须各自实证。未满足相应条件前，不得启用对应的消费端或其他可选授权开关。新版 Auth 运行前置另按 [纯角色正式切换](acceptance/user-organization-role-authorization.md#纯角色正式切换前置2026-12-23-已确认) 验证；不能用旧关停值启动新版 Auth。
 
 ## 开发 Compose 配置
 
@@ -29,5 +29,7 @@ Auth、Gateway、Agent/Supervisor、`common` 鉴权契约、受保护的 A2A/MCP
 3. **保留数据库事实**：鉴权迁移是 forward-only，没有 down migration。保留 `auth_authorization_migration`、角色/权限、授权版本、业务身份映射、Auth outbox 与执行绑定，以及每个 A2A provider 的 nonce、task owner 和 reservation 表。保留原有 permit、审批/幂等账本、session/run/checkpoint、任务和副作用回执；不清空缓存来“复位”版本，不删除或重放 outbox，不手工释放其他请求的 reservation。
 4. **保留凭据验证能力**：不恢复 query-ticket，也不把 ticket/token/proof 写回模型上下文。若回退制品不能继续识别已签上下文，先让旧请求在原硬截止内完成或拒绝续接，并由原 owner 重新认证。旧/新验签公钥在所有相应上下文、permit 和短期票据过期或已撤销前保持可验证；票据原值不落库。
 5. **核对恢复结果**：只核对计数、版本和状态，不输出敏感正文。确认 outbox 可继续发布、版本没有倒退；原 owner 仍能读取其任务状态，其他 actor 仍被拒绝；未确认副作用不自动重放，审批与 permit 仍绑定原 actor/资源/hash/截止；未迁移域继续关闭。
+
+后续用户已确认访谈凭据仅由当前真实本场CREATE发起人按原操作管理，受访者仅离开可返回，管理员不具备跨场次撤票能力。11.6 当时的041e7旧组及44b465均包含此前持票者自撤许可，不是该更严格规则下的同等安全回滚制品；不得用于新策略回退。[当前正常合成入口两段真实联验](../openspec/changes/archive/2026-12-24-unify-versioned-permission-context/original-authorization-stop-rollback-acceptance.md)已通过，实际受访者/非创建管理员拒绝、合法发起人撤票、页面离开可返回、原工作当前撤权停止及UNKNOWN事实保留；231项定向通过。该正常联验不替代新策略另有两套确实符合当前边界的完整安全制品组与实际目标回滚演练。
 
 回滚目标、制品 digest、配置版本、停流时间、未完成副作用清单、数据库备份点及核对结果必须留在受限运维记录。不得将本地 fixture、源码默认关闭或 manifest dry-run 记作真实回滚演练。

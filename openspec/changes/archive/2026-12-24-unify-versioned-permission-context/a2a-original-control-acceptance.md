@@ -33,7 +33,7 @@
 - 299项受管迁移 `8fe385a20074c8ebd5ee1303fa43003f5420eef6fbc769f25e345a66371b0898`；3070 upgrade `255d99c01650cb5170b69ad03d21353fc98734fa7bff3f7c3432d2a0e546c1bb`；repeat `4906255240887a1b2a12ba9a897cc1cb20095126854ff273782d1fe1d8714fa5`。
 - 历次结果保留：R2 exit0（正常报告），`90837a2883cb1d6ac05bdee00704ea095c887c069221dc02319602c8ab628a59`；R3–R8非零：`a9d2a3833278ced27c1a94b2942ec206c56e86a66197bbf57df6939511c9dbcd`、`b816a994245d5a4dee055e49fba7ac96184f5171af4e64b134192e4a5ea5963b`、R5固定拒绝未通过、`7360212cd190716e18987b0372f105dceb351223490c06496fb51a97df03059f`、`e60f6f13d69711776b782d2a3b2947381fdc53a0321583d48c90b83995051150`、`7da4435657e73a5aac142dd930356f19085ca3eefcaafbd9b74dcd88a2e0e8f0`。
 
-复验入口：[隔离 runner](../../../scripts/verification/run-store-review73-native.sh) 的 `--interview-agent-privacy` 模式，当前封存五服务制品、独占本地依赖及清晰标记的新合成数据；显式 `BK_REVIEW73_ISOLATED_NATIVE=1`、`BK_UVPC84_INTERVIEW_AGENT_NATIVE=1`、`BK_UVPC114_NATIVE=1`、`BK_UVPC114_CONTROL_NATIVE=1`。不开外部渠道、第三方业务或真实模型。
+复验入口：[隔离 runner](../../../../scripts/verification/run-store-review73-native.sh) 的 `--interview-agent-privacy` 模式，当前封存五服务制品、独占本地依赖及清晰标记的新合成数据；显式 `BK_REVIEW73_ISOLATED_NATIVE=1`、`BK_UVPC84_INTERVIEW_AGENT_NATIVE=1`、`BK_UVPC114_NATIVE=1`、`BK_UVPC114_CONTROL_NATIVE=1`。不开外部渠道、第三方业务或真实模型。
 
 ## 完成与保留门禁
 
