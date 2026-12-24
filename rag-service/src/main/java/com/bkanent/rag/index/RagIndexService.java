@@ -123,7 +123,7 @@ public final class RagIndexService {
     public boolean visible(String spaceId, RagCandidate candidate) {
         IndexPayloadCodec.identifier(spaceId, 128, "spaceId");
         if (candidate == null) { return false; }
-        return database(() -> repository.document(spaceId, candidate.documentId())
+        return database(() -> repository.visibility(spaceId, candidate.documentId())
                 .map(d -> matches(d, candidate)).orElse(false));
     }
 
@@ -156,14 +156,14 @@ public final class RagIndexService {
         var hits = List.copyOf(candidates);
         var keys = hits.stream().map(RagCandidate::documentId).distinct().toList();
         return database(() -> {
-            Map<String, LedgerDocument> rows = new HashMap<>();
+            Map<String, JdbcRagIndexRepository.VisibilityRow> rows = new HashMap<>();
             int size = JdbcRagIndexRepository.VISIBILITY_BATCH_SIZE;
             for (int start = 0; start < keys.size(); start += size) {
                 if (Thread.currentThread().isInterrupted()) throw new RagException(RagErrorCode.TIMEOUT);
                 var batch = keys.subList(start, Math.min(keys.size(), start + size));
                 beforeRead.run();
-                for (var row : repository.documents(spaceId, batch)) {
-                    if (!spaceId.equals(row.spaceId) || rows.putIfAbsent(row.documentId, row) != null) {
+                for (var row : repository.visibleRows(spaceId, batch)) {
+                    if (!spaceId.equals(row.spaceId()) || rows.putIfAbsent(row.documentId(), row) != null) {
                         throw ledgerUnavailable();
                     }
                 }
@@ -172,13 +172,13 @@ public final class RagIndexService {
         });
     }
 
-    private static boolean matches(LedgerDocument d, RagCandidate candidate) {
+    private static boolean matches(JdbcRagIndexRepository.VisibilityRow d, RagCandidate candidate) {
         RagValue hash = candidate.metadata() == null ? null : candidate.metadata().get("contentHash");
-        return d != null && d.state == RagIndexState.APPLIED && !d.tombstone && d.revision > 0
-                && d.keywordRevision == d.revision && d.vectorRevision == d.revision
-                && candidate.projectionVersion() == d.revision
-                && Objects.equals(candidate.schemaVersion(), d.schemaVersion)
-                && hash != null && hash.type() == RagValueType.STRING && Objects.equals(hash.scalar(), d.hash);
+        return d != null && d.state() == RagIndexState.APPLIED && !d.tombstone() && d.revision() > 0
+                && d.keywordRevision() == d.revision() && d.vectorRevision() == d.revision()
+                && candidate.projectionVersion() == d.revision()
+                && Objects.equals(candidate.schemaVersion(), d.schemaVersion())
+                && hash != null && hash.type() == RagValueType.STRING && Objects.equals(hash.scalar(), d.hash());
     }
 
     private JdbcRagIndexRepository.EventRow selected(String space, String eventId, String documentId) {

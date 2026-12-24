@@ -81,7 +81,8 @@ final class RagLoadTrace {
     /** 每次实际执行都由本地 H2 独立计数，包括同一条预编译语句的再次执行。 */
     public static final class LedgerStatements implements org.h2.api.DatabaseEventListener {
         @Override public void setProgress(int state, String sql, long current, long max) {
-            if (state != STATE_STATEMENT_END || !sql.startsWith("SELECT * FROM rag_document_state WHERE space_id=")) return;
+            if (state != STATE_STATEMENT_END || !sql.startsWith("SELECT ")
+                    || !sql.contains(" FROM rag_document_state WHERE space_id=? AND document_id")) return;
             var trace = CURRENT.get();
             if (trace != null) trace.add("sql", 1);
         }

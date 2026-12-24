@@ -146,14 +146,15 @@ final class RagReplayFixture implements AutoCloseable, RagSpaceRegistry {
     long pointReads() {
         return jdbc.queryForObject("""
                 SELECT COALESCE(SUM(EXECUTION_COUNT),0) FROM INFORMATION_SCHEMA.QUERY_STATISTICS
-                WHERE SQL_STATEMENT = 'SELECT * FROM rag_document_state WHERE space_id=? AND document_id=?'
+                WHERE SQL_STATEMENT LIKE 'SELECT % FROM rag_document_state WHERE space_id=? AND document_id=?'
                 """, Long.class);
     }
 
     long ledgerReads() {
         return jdbc.queryForObject("""
                 SELECT COALESCE(SUM(EXECUTION_COUNT),0) FROM INFORMATION_SCHEMA.QUERY_STATISTICS
-                WHERE SQL_STATEMENT LIKE 'SELECT * FROM rag_document_state WHERE space_id=%'
+                WHERE SQL_STATEMENT LIKE 'SELECT % FROM rag_document_state WHERE space_id=? AND document_id%'
+                  AND SQL_STATEMENT NOT LIKE '%INFORMATION_SCHEMA.QUERY_STATISTICS%'
                 """, Long.class);
     }
 

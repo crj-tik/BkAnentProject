@@ -23,6 +23,11 @@ import org.springframework.transaction.support.TransactionTemplate;
 public final class JdbcRagIndexRepository {
     static final int VISIBILITY_BATCH_SIZE = 100;
     private static final String DOCUMENT_SQL = "SELECT * FROM rag_document_state WHERE space_id=? AND document_id=?";
+    // KI-430 可见性读取不需要事件、载荷、重试和对账时间。状态变更及管理查询仍读取完整账本。
+    private static final String VISIBILITY_SQL = "SELECT space_id,document_id,latest_revision,latest_hash,"
+            + "schema_version,tombstone,state,keyword_applied_revision,vector_applied_revision,keyword_error,vector_error"
+            + " FROM rag_document_state WHERE space_id=? AND document_id";
+    private static final String VISIBILITY_POINT = VISIBILITY_SQL + "=?";
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transaction;
 
@@ -52,43 +57,62 @@ public final class JdbcRagIndexRepository {
         return jdbc.query(DOCUMENT_SQL, DOCUMENT_MAPPER, space, id).stream().findFirst();
     }
 
-    List<Optional<LedgerDocument>> readIndividually(String space, List<String> ids) {
+    record VisibilityRow(String spaceId, String documentId, long revision, String hash, String schemaVersion,
+                         boolean tombstone, RagIndexState state, long keywordRevision, long vectorRevision) { }
+
+    private static final RowMapper<VisibilityRow> VISIBILITY_MAPPER = (rs, row) -> {
+        // 保留原有错误枚举校验，损坏的账本行不能因裁剪列而放行。
+        try {
+            error(rs.getString(10));
+            error(rs.getString(11));
+            return new VisibilityRow(rs.getString(1), rs.getString(2), rs.getLong(3), rs.getString(4),
+                    rs.getString(5), rs.getBoolean(6), RagIndexState.valueOf(rs.getString(7)), rs.getLong(8), rs.getLong(9));
+        } catch (IllegalArgumentException invalid) {
+            throw RagIndexService.ledgerUnavailable();
+        }
+    };
+
+    Optional<VisibilityRow> visibility(String space, String id) {
+        return jdbc.query(VISIBILITY_POINT, VISIBILITY_MAPPER, space, id).stream().findFirst();
+    }
+
+    List<Optional<VisibilityRow>> readIndividually(String space, List<String> ids) {
         if (ids.isEmpty()) return List.of();
-        if (ids.size() == 1) return List.of(document(space, ids.get(0)));
+        if (ids.size() == 1) return List.of(visibility(space, ids.get(0)));
         if (ids.size() > VISIBILITY_BATCH_SIZE) throw new IllegalArgumentException("账本读取超出单批上限");
-        PreparedStatementCallback<List<Optional<LedgerDocument>>> read = statement -> {
+        PreparedStatementCallback<List<Optional<VisibilityRow>>> read = statement -> {
             // KI-430 只在自动提交时复用连接。不建立跨命中的事务快照，每次执行前关闭上一份结果集。
             int count = statement.getConnection().getAutoCommit() ? ids.size() : 1;
-            var rows = new ArrayList<Optional<LedgerDocument>>(ids.size());
+            var rows = new ArrayList<Optional<VisibilityRow>>(ids.size());
             statement.setString(1, space);
             for (int i = 0; i < count; i++) {
                 if (Thread.currentThread().isInterrupted()) throw new RagException(RagErrorCode.TIMEOUT);
                 statement.setString(2, ids.get(i));
                 try (var rs = statement.executeQuery()) {
-                    rows.add(rs.next() ? Optional.of(DOCUMENT_MAPPER.mapRow(rs, 0)) : Optional.empty());
+                    rows.add(rs.next() ? Optional.of(VISIBILITY_MAPPER.mapRow(rs, 0)) : Optional.empty());
                 }
             }
             return rows;
         };
-        var rows = java.util.Objects.requireNonNull(jdbc.execute(DOCUMENT_SQL, read));
+        var rows = java.util.Objects.requireNonNull(jdbc.execute(VISIBILITY_POINT, read));
         // 非自动提交只读首条，归还连接后沿用逐次借还。任何一条执行失败都不回退重试。
         for (int i = rows.size(); i < ids.size(); i++) {
             if (Thread.currentThread().isInterrupted()) throw new RagException(RagErrorCode.TIMEOUT);
-            rows.add(document(space, ids.get(i)));
+            rows.add(visibility(space, ids.get(i)));
         }
         return rows;
     }
 
-    List<LedgerDocument> documents(String space, List<String> ids) {
+    List<VisibilityRow> visibleRows(String space, List<String> ids) {
         if (ids.isEmpty()) return List.of();
         if (ids.size() > VISIBILITY_BATCH_SIZE) throw new IllegalArgumentException("账本读取超出单批上限");
         // 只有占位符数量随批次改变，空间和文档标识始终按参数绑定。
         String placeholders = String.join(",", Collections.nCopies(ids.size(), "?"));
-        return jdbc.query("SELECT * FROM rag_document_state WHERE space_id=? AND document_id IN ("
+        return jdbc.query(VISIBILITY_SQL + " IN ("
                 + placeholders + ")", statement -> {
             statement.setString(1, space);
             for (int i = 0; i < ids.size(); i++) statement.setString(i + 2, ids.get(i));
-        }, DOCUMENT_MAPPER);
+        }, VISIBILITY_MAPPER);
     }
 
     Optional<EventRow> event(String eventId) {

@@ -395,6 +395,36 @@ class RagIndexLifecycleTest {
     }
 
     @Test
+    void visibilityReadsOnlyRequiredColumnsAndStillRejectsCorruptStatus() {
+        var event = upsert("first", "listing:1", 1, "current");
+        service.submit(event);
+        worker.runBatch(10);
+        var hit = candidate(event);
+        jdbc.execute("SET QUERY_STATISTICS TRUE");
+        assertTrue(service.visible(event.spaceId(), hit));
+        assertEquals(List.of(true, true), service.visibleIndividually(event.spaceId(), List.of(hit, hit)));
+        assertEquals(List.of(true), service.visibleBatch(event.spaceId(), List.of(hit)));
+        var sql = jdbc.queryForList("""
+                SELECT SQL_STATEMENT FROM INFORMATION_SCHEMA.QUERY_STATISTICS
+                WHERE SQL_STATEMENT LIKE 'SELECT % FROM rag_document_state WHERE space_id=? AND document_id%'
+                  AND SQL_STATEMENT NOT LIKE '%INFORMATION_SCHEMA.QUERY_STATISTICS%'
+                """, String.class);
+        assertEquals(2, sql.size());
+        for (String query : sql) {
+            assertTrue(query.startsWith("SELECT space_id,document_id,latest_revision,latest_hash,schema_version,"
+                    + "tombstone,state,keyword_applied_revision,vector_applied_revision,keyword_error,vector_error FROM "));
+        }
+        assertEquals(event.eventId(), repository.document(event.spaceId(), event.documentId()).orElseThrow().eventId);
+        jdbc.update("UPDATE rag_document_state SET vector_error='INVALID_STATUS' WHERE document_id=?", event.documentId());
+        assertEquals(RagErrorCode.DEPENDENCY_UNAVAILABLE,
+                assertThrows(RagException.class, () -> service.visible(event.spaceId(), hit)).code());
+        assertEquals(RagErrorCode.DEPENDENCY_UNAVAILABLE,
+                assertThrows(RagException.class, () -> service.visibleBatch(event.spaceId(), List.of(hit))).code());
+        assertEquals(RagErrorCode.DEPENDENCY_UNAVAILABLE,
+                assertThrows(RagException.class, () -> service.visibleIndividually(event.spaceId(), List.of(hit, hit))).code());
+    }
+
+    @Test
     void batchChecksEveryVersionAndRefreshesAfterDeletion() {
         var old = upsert("first", "listing:1", 1, "old");
         var latest = upsert("second", old.documentId(), 2, "latest");
@@ -412,6 +442,7 @@ class RagIndexLifecycleTest {
         worker.runBatch(10);
         var observed = service.visibleBatch(old.spaceId(), hits);
         assertEquals(List.of(false, true, false, false, false, true, false), observed);
+        assertEquals(observed, service.visibleIndividually(old.spaceId(), hits));
         assertEquals(hits.stream().map(c -> service.visible(old.spaceId(), c)).toList(), observed);
         assertFalse(service.visibleBatch("another.space", hits).contains(true));
         service.submit(deletion("withdraw", old.documentId(), 3));
@@ -441,7 +472,8 @@ class RagIndexLifecycleTest {
     private long batchReads() {
         return jdbc.queryForObject("""
                 SELECT COALESCE(SUM(EXECUTION_COUNT),0) FROM INFORMATION_SCHEMA.QUERY_STATISTICS
-                WHERE SQL_STATEMENT LIKE 'SELECT * FROM rag_document_state WHERE space_id=? AND document_id IN (%'
+                WHERE SQL_STATEMENT LIKE 'SELECT % FROM rag_document_state WHERE space_id=? AND document_id IN (%'
+                  AND SQL_STATEMENT NOT LIKE '%INFORMATION_SCHEMA.QUERY_STATISTICS%'
                 """, Long.class);
     }
 

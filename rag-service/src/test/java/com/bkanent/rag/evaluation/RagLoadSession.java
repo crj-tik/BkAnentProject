@@ -263,6 +263,10 @@ final class RagLoadSession implements AutoCloseable {
     }
 
     List<RagLoadTrace> run(List<Step> steps) throws Exception {
+        return run(steps, null);
+    }
+
+    List<RagLoadTrace> run(List<Step> steps, Runnable afterWindow) throws Exception {
         var traces = new ArrayList<RagLoadTrace>();
         long before = fixture.ledgerReads();
         long connections = connections();
@@ -275,6 +279,8 @@ final class RagLoadSession implements AutoCloseable {
                 wave.add(callers.submit(() -> execute(step)));
             }
             for (var result : wave) traces.add(result.get(25, SECONDS));
+            // 千次边界位于完整并发批次之后。不得拆开同一批请求或在请求计时内做对照。
+            if (afterWindow != null && i % 1000 == 0) afterWindow.run();
         }
         workers.drain();
         traces.forEach(RagLoadTrace::check);

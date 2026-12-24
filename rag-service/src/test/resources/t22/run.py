@@ -1,6 +1,7 @@
 """T22 本地诊断。离线构建原版 A，同序驱动三个负载轮次，不连接部署环境。"""
 import argparse
 from collections import Counter
+from contextlib import ExitStack
 from datetime import date, datetime
 import hashlib
 import io
@@ -17,6 +18,7 @@ import xml.etree.ElementTree as ET
 
 HERE = Path(__file__).resolve().parent
 TOOLS = runpy.run_path(str(HERE.parent / "t19/run.py"))
+cpu_scope = runpy.run_path(str(HERE / "cpu_scope.py"))["cpu_scope"]
 ROOT, BASE = TOOLS["ROOT"], TOOLS["BASE"]
 MODULE = "rag-service"
 EVAL = Path(MODULE) / "src/test/java/com/bkanent/rag/evaluation"
@@ -106,16 +108,32 @@ def cycle_stats(rows):
     # 只做定位，不剔除整段或单条慢请求。所有分位数均从逐请求明细重算。
     result = {}
     for space in ("listing", "memory"):
-        ns = [r["metrics"]["totalNs"] for r in rows if r["space"] == space]
-        result[space] = dict(n=len(ns), ms=pct(ns))
+        group = [r for r in rows if r["space"] == space]
+        ns = [r["metrics"]["totalNs"] for r in group]
+        result[space] = dict(n=len(ns), ms=pct(ns),
+                             singleMs=pct([r["metrics"]["totalNs"] for r in group if r["concurrency"] == 1]),
+                             stages={k: pct([r["metrics"][k] for r in group if k in r["metrics"]])
+                                     for k in STAGES if k != "totalNs"})
     return result
+
+
+def verify_windows(windows, cycles, processors):
+    require(len(windows) == cycles, "千次窗口缺失")
+    for index, sample in enumerate(windows):
+        require(min(sample["wallNs"], sample["beforeNs"], sample["afterNs"], sample["processors"]) > 0,
+                "缺少有效的独立计时")
+        require(sample["processors"] == processors, "测量期间可用核心数变化")
+        if index:
+            require(windows[index - 1]["afterNs"] == sample["beforeNs"], "窗口边界漂移")
 
 
 def report(folder, direct=False, preheat=POINT_WARMUP, cycles=1, warm_service=True, versioned_first=False):
     order = [versioned_first, not versioned_first]
+    cpu = json.loads((folder / "cpu.json").read_text(encoding="utf-8"))
+    processors = cpu["processors"]
     summary = {"baseline": BASE, "percentiles": [50, 95, 99], "rounds": {}, "combined": {},
                "memoryOnly": {}, "reference": {}, "byConcurrency": {}, "direct": direct, "pointWarmup": preheat,
-               "cycles": cycles, "startup": {}, "authOrder": order, "byAuthorization": {}}
+               "cycles": cycles, "startup": {}, "authOrder": order, "byAuthorization": {}, "cpu": cpu}
     pooled = {"A": [], "gap": []}
     control = {"A": [], "gap": []}
     for number in range(1, 4):
@@ -141,6 +159,12 @@ def report(folder, direct=False, preheat=POINT_WARMUP, cycles=1, warm_service=Tr
                                                 r["space"], r["concurrency"]) for r in rows]))
             for index, auth in enumerate(order):
                 group = [r for r in rows if r["versioned"] == auth]
+                ledger = dict(batch["ledger"][index])
+                timing = ledger.pop("windows")
+                if not processors and timing:
+                    processors = timing[0]["processors"]
+                    cpu["processors"] = processors
+                verify_windows(timing, cycles, processors)
                 windows = []
                 for cycle in range(cycles):
                     part = group[cycle * 1000:(cycle + 1) * 1000]
@@ -148,8 +172,7 @@ def report(folder, direct=False, preheat=POINT_WARMUP, cycles=1, warm_service=Tr
                             and [r["sequence"] for r in part] == list(range(1, 1001)), "缺少序号或顺序漂移")
                     require(Counter(r["fault"] for r in part) == dict(none=997, es=1, vector=1, rerank=1), "故障配额不符")
                     require(sum(r["space"] == "memory" for r in part) == 100, "私有请求配额不符")
-                    windows.append(dict(cycle=cycle + 1, **cycle_stats(part)))
-                ledger = batch["ledger"][index]
+                    windows.append(dict(cycle=cycle + 1, timing=timing[cycle], **cycle_stats(part)))
                 require(ledger["poolSize"] == (0 if direct else 10), "连接池大小不符")
                 reads = sum(r["metrics"].get("sql", 0) for r in group)
                 borrows = sum(r["metrics"].get("borrows", 0) for r in group)
@@ -223,6 +246,7 @@ def memory_report(folder, direct, preheat):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--same-class", action="store_true", help="Windows 仅在最高性能类别的可用核心上做独立对照")
     parser.add_argument("--direct", action="store_true", help="按旧夹具每次读账本新建 H2 连接")
     parser.add_argument("--startup", action="store_true", help="单独复查启动阶段，不先预热整条业务链")
     parser.add_argument("--versioned-first", action="store_true", help="仅交换两种授权的混合测量顺序")
@@ -240,17 +264,21 @@ def main():
     folder = ROOT / MODULE / "target/t22" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     folder.mkdir(parents=True)
     print("T22 output", folder, flush=True)
-    with tempfile.TemporaryDirectory(prefix="t22-", dir=day) as name:
+    with tempfile.TemporaryDirectory(prefix="t22-", dir=day) as name, ExitStack() as runtime:
         work = Path(name).resolve()
         require(work.parent == day and work.name.startswith("t22-"), "临时目录异常")
         original(work)
         paths = {"A": build(work, "A"), "gap": build(ROOT, "gap")}
+        cpu = runtime.enter_context(cpu_scope(args.same_class))
+        (folder / "cpu.json").write_text(json.dumps(cpu, indent=2), encoding="utf-8")
+        print("T22 cpu", cpu, flush=True)
         for number, order in enumerate((("A", "gap"), ("gap", "A"), ("A", "gap")), 1):
             for label in order:
                 print("T22 run", label, number, flush=True)
                 file = folder / f"{label}-{number}.json"
                 # 相同工作目录和配置模板。每轮独立 JVM，只有经过审核的开发组输入在轮间复用。
                 TOOLS["java"]("java", ["-Dfile.encoding=UTF-8", "-Dt22.direct=" + str(args.direct).lower(),
+                              "-Dt22.processors=" + str(cpu["processors"]),
                               "-Dt22.versionedFirst=" + str(args.versioned_first).lower(),
                               "-Dt22.warmService=" + str(not args.startup).lower(),
                               "-Dt22.extended=" + str(args.extended).lower(),
