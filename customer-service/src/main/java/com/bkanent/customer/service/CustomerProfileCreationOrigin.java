@@ -43,7 +43,8 @@ public final class CustomerProfileCreationOrigin {
         }
         if (!"gateway".equals(binding.callerService()) || !"customer-service".equals(binding.audience())
                 || !"POST".equals(binding.method()) || !binding.query().isEmpty()
-                || !"/customers".equals(binding.originalPath()) || !"/customers".equals(binding.targetPath())) return;
+                || !binding.originalPath().equals(binding.targetPath())
+                || !java.util.Set.of("/customers","/customers/registrations").contains(binding.originalPath())) return;
         if (!TransactionSynchronizationManager.isActualTransactionActive()
                 || !TransactionSynchronizationManager.hasResource(Objects.requireNonNull(jdbc.getDataSource()))) {
             throw new IllegalStateException("客户建档与原证据必须同一事务");

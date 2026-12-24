@@ -140,8 +140,11 @@ public final class CustomerHrCreationCoverage {
         RequestBinding binding=null;
         try { binding=AuthzRequestScope.requireOriginalIngress().binding(); }
         catch (AuthzException denied) { if (denied.code()!=AuthzErrorCode.PERMISSION_DENIED) throw denied; }
-        boolean original=binding!=null && "gateway".equals(binding.callerService()) && "customer-service".equals(binding.audience())
-                && "POST".equals(binding.method()) && binding.query().isEmpty() && path.equals(binding.originalPath()) && path.equals(binding.targetPath());
+        boolean exactPath=binding!=null && binding.originalPath().equals(binding.targetPath())
+                && (path.equals(binding.originalPath()) || ("/customers".equals(path)
+                    && "/customers/registrations".equals(binding.originalPath())));
+        boolean original=exactPath && "gateway".equals(binding.callerService()) && "customer-service".equals(binding.audience())
+                && "POST".equals(binding.method()) && binding.query().isEmpty();
         boolean qualified=original && company!=null && broker!=null && org!=null && !auth.snapshot().businessAdmin()
                 && AuthzRequestScope.hasOperation(operation);
         return new Frame(actor,company,broker,org,qualified,original?AuthzCanonicalHash.requestBindingHash(binding):null,

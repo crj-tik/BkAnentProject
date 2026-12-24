@@ -104,6 +104,11 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
     @Autowired
     void bindEntrustListings(ListingInquiryVerifyClient listings) { this.entrustListings = listings; }
 
+    private com.bkanent.customer.service.CustomerPersonStore personStore;
+
+    @Autowired
+    void bindPersonStore(com.bkanent.customer.service.CustomerPersonStore store) { this.personStore=store; }
+
     private CustomerProfileCreationOrigin profileCreationOrigin;
 
     @Autowired
@@ -126,6 +131,7 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
         if (!customerDomainService.save(entity))
             throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
         customerDomainService.confirmSignedProfileCreation(entity);
+        if(personStore!=null) personStore.initialize(entity.getId(),entity.getProfileType());
         if (profileCreationOrigin != null) profileCreationOrigin.record(entity);
         if (hrCreationCoverage != null) hrCreationCoverage.profile(entity.getId());
         log.info("新增客户档案成功，customerId={}，姓名={}", entity.getId(), entity.getName());
@@ -144,6 +150,7 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
             throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
         applyProfile(entity, request);
         customerDomainService.updateById(entity);
+        if(personStore!=null) personStore.syncUnsharedBasics(entity.getId(),entity.getProfileType());
         log.info("更新客户档案成功，customerId={}", customerId);
         return customerConverter.toProfile(entity);
     }

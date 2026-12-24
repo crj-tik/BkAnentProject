@@ -1,0 +1,262 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Customer identity registration v1",
+  "$defs": {
+    "request": {
+      "type": "object",
+      "required": [
+        "requestId",
+        "roleCode",
+        "mode"
+      ],
+      "properties": {
+        "requestId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._:-]{1,96}$"
+        },
+        "roleCode": {
+          "enum": [
+            "CUSTOMER",
+            "OWNER"
+          ]
+        },
+        "mode": {
+          "enum": [
+            "ORDINARY",
+            "TEMPORARY",
+            "ATTEST"
+          ]
+        },
+        "profile": {
+          "type": "object",
+          "required": [
+            "profileType",
+            "name",
+            "mobile"
+          ],
+          "properties": {
+            "profileType": {
+              "enum": [
+                "CUSTOMER",
+                "OWNER"
+              ]
+            },
+            "name": {
+              "type": "string"
+            },
+            "mobile": {
+              "type": "string"
+            },
+            "wechatNo": {
+              "type": "string"
+            },
+            "gender": {
+              "type": "string"
+            },
+            "intention": {
+              "type": "string"
+            },
+            "preferredArea": {
+              "type": "string"
+            },
+            "preferredLayout": {
+              "type": "string"
+            },
+            "budgetMin": {
+              "type": "number"
+            },
+            "budgetMax": {
+              "type": "number"
+            },
+            "preferredAreaMin": {
+              "type": "number"
+            },
+            "preferredAreaMax": {
+              "type": "number"
+            },
+            "brokerId": {
+              "type": "integer"
+            },
+            "sourceChannel": {
+              "type": "string"
+            },
+            "remark": {
+              "type": "string"
+            }
+          }
+        },
+        "sourceProfileId": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "name": {
+          "type": "string",
+          "writeOnly": true
+        },
+        "telephone": {
+          "type": "string",
+          "writeOnly": true
+        },
+        "documentNumber": {
+          "type": "string",
+          "writeOnly": true
+        },
+        "originalChecked": {
+          "const": true
+        }
+      },
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "properties": {
+            "mode": {
+              "const": "ORDINARY"
+            }
+          },
+          "required": [
+            "profile"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "sourceProfileId"
+                ]
+              },
+              {
+                "required": [
+                  "name"
+                ]
+              },
+              {
+                "required": [
+                  "telephone"
+                ]
+              },
+              {
+                "required": [
+                  "documentNumber"
+                ]
+              },
+              {
+                "required": [
+                  "originalChecked"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "properties": {
+            "mode": {
+              "const": "TEMPORARY"
+            },
+            "roleCode": {
+              "const": "CUSTOMER"
+            }
+          },
+          "required": [
+            "name",
+            "telephone",
+            "originalChecked"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "profile"
+                ]
+              },
+              {
+                "required": [
+                  "sourceProfileId"
+                ]
+              },
+              {
+                "required": [
+                  "documentNumber"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "properties": {
+            "mode": {
+              "const": "ATTEST"
+            }
+          },
+          "required": [
+            "sourceProfileId",
+            "name",
+            "documentNumber",
+            "originalChecked"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "profile"
+                ]
+              },
+              {
+                "required": [
+                  "telephone"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "receipt": {
+      "type": "object",
+      "required": [
+        "receiptId",
+        "roleCode",
+        "status",
+        "recordedAt"
+      ],
+      "properties": {
+        "receiptId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "roleCode": {
+          "enum": [
+            "CUSTOMER",
+            "OWNER"
+          ]
+        },
+        "status": {
+          "enum": [
+            "ORDINARY_REGISTERED",
+            "TEMPORARY_CONTACT_CHECKED",
+            "IDENTITY_CONFIRMED",
+            "IDENTITY_ARCHIVED"
+          ]
+        },
+        "sourceProfileId": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "temporaryBuyerRef": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "recordedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "$ref": "#/$defs/request"
+}

@@ -106,6 +106,11 @@ customer_role11_probe="${BK_CUSTOMER_ROLE11_NATIVE:-0}"
 customer_match12_probe="${BK_CUSTOMER_MATCH12_NATIVE:-0}"
 customer_identity13_probe="${BK_CUSTOMER_IDENTITY13_NATIVE:-0}"
 customer_mobile14_probe="${BK_CUSTOMER_MOBILE14_NATIVE:-0}"
+customer_person15_probe="${BK_CUSTOMER_PERSON15_NATIVE:-0}"
+[[ "$customer_person15_probe" == 0 || ( "$customer_person15_probe" == 1 && "$customer_mobile14_probe" == 0
+   && "$customer_identity13_probe" == 0 && "$customer_match12_probe" == 0 ) ]] || exit 64
+# 新统一登记和已验1.3的旧路径按顺序在同一独占四应用验收。
+if [[ "$customer_person15_probe" == 1 ]]; then customer_identity13_probe=1; fi
 [[ "$customer_mobile14_probe" == 0 || ( "$customer_mobile14_probe" == 1 && "$customer_identity13_probe" == 0 && "$customer_match12_probe" == 0 ) ]] || exit 64
 # 只复用已验证的四应用独占运行身份/startup，不运行 1.2 匹配或 1.3 归档。
 if [[ "$customer_mobile14_probe" == 1 ]]; then customer_match12_probe=1; fi
@@ -707,6 +712,10 @@ if [[ "$customer_match12_probe" == 1 ]]; then
     if [[ "$customer_identity13_probe" == 1 ]]; then
         source "$p/packaged-customer-identity13-native.sh"
         customer_identity13_prepare
+        if [[ "$customer_person15_probe" == 1 ]]; then
+            source "$p/packaged-customer-person15-native.sh"
+            customer_person15_prepare
+        fi
     fi
 elif "$live_sale"; then start_live_sale_dependencies; prepare_live_sale_yaml; fi
 if [[ "$promotion76_native" == 1 ]]; then
@@ -1567,6 +1576,10 @@ if [[ "$customer_match12_probe" == 1 ]]; then
         customer_mobile14_verify
     elif [[ "$customer_identity13_probe" == 1 ]]; then
         customer_identity13_verify
+        if [[ "$customer_person15_probe" == 1 ]]; then
+            source "$p/packaged-customer-person15-native.sh"
+            customer_person15_verify
+        fi
     else
         customer_match12_verify
     fi

@@ -48,20 +48,84 @@ public class CustomerIdentityAttestationService {
         this.key = decode(encodedKey);
     }
 
+    private CustomerPersonStore people;
+    @org.springframework.beans.factory.annotation.Autowired
+    void bindPersonStore(CustomerPersonStore store) { this.people=store; }
+
+    byte[] registrationDigest(String... fields) {
+        checkKey(true);
+        String[] parts=new String[fields.length+1];
+        parts[0]="CUSTOMER_REGISTRATION:v1";
+        System.arraycopy(fields,0,parts,1,fields.length);
+        return mac(parts);
+    }
+
+    void requireRegistrationSource(long id,String role,String operation) {
+        if(people==null) throw unavailable();
+        var profile=ownProfile(id,operation,false);
+        if(!role.equals(profile.role())) throw conflict();
+        people.requireOwnSource(id,role);
+    }
+
+    /** 本人源证件核验，命中已存在的人仅归档本人源，不复制交易证明或返回对方资料。 */
+    @Transactional
+    public String registerPersonIdentity(long id,String role,Check request) {
+        requireRegistrationSource(id,role,ATTEST);
+        if(request==null || !Boolean.TRUE.equals(request.originalChecked())) throw invalid();
+        String observed=name(request.documentName());
+        String number=document(request.documentNumber());
+        if(observed.isEmpty()) throw invalid();
+        // 全部新旧证件写先取得唯一查重 guard，再锁定源档，避免彼此持有对方档案再争用 guard。
+        checkKey(true);
+        var profile=ownProfile(id,ATTEST,true);
+        if(!role.equals(profile.role()) || !observed.equals(name(profile.name()))) throw conflict();
+        people.requireOwnSource(id,role);
+        byte[] lookup=mac("CN_RESIDENT_ID:v1",number);
+        var matched=jdbc.queryForList("SELECT profile_id FROM customer_identity_attestation WHERE document_lookup_key=? FOR UPDATE",Long.class,lookup);
+        if(matched.isEmpty() || (matched.size()==1 && matched.get(0)==id)) {
+            // 保留旧证明唯一键、指纹、旧合同及其复查语义。
+            attest(id,request);
+            return "IDENTITY_CONFIRMED";
+        }
+        if(matched.size()!=1 || find(id,true)!=null) throw conflict();
+        long target=matched.get(0);
+        var targets=jdbc.query("""
+            SELECT name,profile_type,identity_revision FROM customer_profile
+            WHERE id=? AND deleted=0 AND profile_type IN ('CUSTOMER','OWNER') FOR UPDATE
+            """,(r,n)->new Profile(r.getString(1),r.getString(2),r.getLong(3)),target);
+        if(targets.size()!=1) throw conflict();
+        var targetProfile=targets.get(0);
+        var proof=find(target,true);
+        if(proof==null || !MessageDigest.isEqual(proof.document(),lookup)
+                || !MessageDigest.isEqual(proof.profile(),fingerprint(target,targetProfile))
+                || !observed.equals(name(targetProfile.name()))) throw conflict();
+        var targetRole=people.currentRole(target,targetProfile.role());
+        people.requireSameCompany(id,target,targetRole);
+        people.archiveOwnSource(id,role,target,targetProfile.role(),proof.id());
+        AuthzRequestScope.requireOperation(ATTEST);
+        return "IDENTITY_ARCHIVED";
+    }
+
     @Transactional
     public Evidence attest(long id, Check request) {
+        // 原权限先核；身份登记统一使用 guard→源档锁次序。
+        ownProfile(id, ATTEST, false);
+        if (request == null || !Boolean.TRUE.equals(request.originalChecked())) throw invalid();
+        checkKey(true);
         var profile = ownProfile(id, ATTEST, true);
+        if(people!=null) people.refuseArchivedProofChange(id,profile.role());
         if (request == null || !Boolean.TRUE.equals(request.originalChecked())) throw invalid();
         String observedName = name(request.documentName());
         if (observedName.isEmpty() || !observedName.equals(name(profile.name()))) throw invalid();
         String number = document(request.documentNumber());
-        checkKey(true);
         byte[] lookup = mac("CN_RESIDENT_ID:v1", number);
         byte[] fingerprint = fingerprint(id, profile);
-        var existing = find(id);
+        // 预检可能已开启 MySQL 一致性读快照；取得 guard 后必须读取当前已提交证明。
+        var existing = find(id,true);
         if (existing != null) {
             if (!MessageDigest.isEqual(existing.document(), lookup)) throw conflict();
             if (MessageDigest.isEqual(existing.profile(), fingerprint)) {
+                if(people!=null) people.recordCanonical(id,profile.role(),existing.id());
                 AuthzRequestScope.requireOperation(ATTEST);
                 return evidence(existing, profile);
             }
@@ -69,10 +133,10 @@ public class CustomerIdentityAttestationService {
         var row = new Row(UUID.randomUUID().toString(), lookup, fingerprint,
                 AuthzRequestScope.actorId(), System.currentTimeMillis());
         if (existing == null) {
-            // The key-guard row serializes enrollment; the unique constraint also protects other writers.
-            if (Boolean.TRUE.equals(jdbc.queryForObject("""
-                    SELECT EXISTS(SELECT 1 FROM customer_identity_attestation WHERE document_lookup_key=?)
-                    """, Boolean.class, lookup))) throw conflict();
+            // guard 串行化证件登记，唯一键是最终防线。不能用旧快照 EXISTS 看漏前一事务。
+            if (!jdbc.queryForList("""
+                    SELECT profile_id FROM customer_identity_attestation WHERE document_lookup_key=? FOR UPDATE
+                    """, Long.class, lookup).isEmpty()) throw conflict();
             jdbc.update("""
                     INSERT INTO customer_identity_attestation(profile_id,attestation_id,document_lookup_key,profile_fingerprint,
                         verified_by_user_id,verified_at_ms) VALUES (?,?,?,?,?,?)
@@ -88,6 +152,7 @@ public class CustomerIdentityAttestationService {
                         verified_by_user_id=?,verified_at_ms=? WHERE profile_id=? AND attestation_id=?
                     """, row.id(), row.profile(), row.actor(), row.at(), id, existing.id());
         }
+        if(people!=null) people.recordCanonical(id,profile.role(),row.id());
         AuthzRequestScope.requireOperation(ATTEST);
         return evidence(row, profile);
     }

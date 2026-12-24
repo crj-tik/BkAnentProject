@@ -28,9 +28,9 @@
 
 ### 客源负责人和查看权限
 
-首次以买方用途登记人员档案时，买方角色负责人取当前经纪人的可信 Auth 用户。`broker_id` 保存已验证的经纪人映射。人员身份以同一个档案编号维持唯一，业务角色允许同时包含 `CUSTOMER` 和 `OWNER`，每套房源保存自己的负责经纪人。已核实归属的旧记录沿用现有证据和兼容路径。
+1.1 已验证的现行单源登记仍从可信 Auth 用户记录原经办及 `broker_id`，1.2 现行同步匹配按实际单源角色和独立授权；旧历史不重写。用户 2026-12-24 23:48–2026-12-25 00:03 确认重设计目标：独立人员身份可以同时有买方、业主资料，但没有全局负责人。买方当前业务经办按本人+真实楼盘首次有效咨询/交易建立，同楼盘后续不同经纪不重复计入/抢归属，不同楼盘独立；卖方按本人+真实物理房屋首次有效关系建立，多套房独立，同套重复挂牌不另计。正式交接只变真实当前经办，首次、原店、原业务和原回执不改。1.6–1.8 尚未实装上述业务粒度，现有已验的单源保护保持到安全切换。
 
-普通经纪人按买方角色的 `owner_user_id` 查看自己负责的需求及匹配资料。用户于 2026-12-24 明确确认：客户档案列表、搜索、详情的全量查看取当前角色显式授予的有效 `customer.read.all`，在现行同公司业务范围内同样适用于普通用户及管理员，不依赖特定角色名称、不自动给管理员授予权限。同步匹配 1.2 按用户进一步确认的纯角色及业务范围执行，真实买方角色本人用 `customer.match.own`（或已具备本项跨负责人权限），跨负责人须显式有效 `customer.match.all` 和可信同公司范围。客户真实原公司取原建档起点或原店证据；两者矛盾拒绝；不把原店缺失当作原公司缺失，不从未知历史猜公司，跨负责人缺范围拒绝。已核实原本人关系且没有原公司事实保留既有本人路径；已知原公司仍须校验主体公司。管理员无精确码或无可信公司范围均不能跨负责人匹配。档案读取和匹配相互独立，房源仍按既有签名来源校验。用户明确本轮仅同步匹配，持久产物及历史来源 4.3/4.4，Agent 对话/A2A 入口 2.1，独立子资料及其他动作各循其自身权限边界。搜索请求参数只用于收窄范围，同部门关系本身不构成查看许可。
+现行单源普通经纪人按真实源角色的 `owner_user_id` 查看自己负责的需求及匹配资料；后续按具体楼盘关系的当前经办、业务权限和实际来源校验，不读取同一人的其他经纪业务。用户于 2026-12-24 明确确认：客户档案列表、搜索、详情的全量查看取当前角色显式授予的有效 `customer.read.all`，在现行同公司业务范围内同样适用于普通用户及管理员，不依赖特定角色名称、不自动给管理员授予权限。同步匹配 1.2 按用户进一步确认的纯角色及业务范围执行，真实买方角色本人用 `customer.match.own`（或已具备本项跨负责人权限），跨负责人须显式有效 `customer.match.all` 和可信同公司范围。客户真实原公司取原建档起点或原店证据；两者矛盾拒绝；不把原店缺失当作原公司缺失，不从未知历史猜公司，跨负责人缺范围拒绝。已核实原本人关系且没有原公司事实保留既有本人路径；已知原公司仍须校验主体公司。管理员无精确码或无可信公司范围均不能跨负责人匹配。档案读取和匹配相互独立，房源仍按既有签名来源校验。用户明确本轮仅同步匹配，持久产物及历史来源 4.3/4.4，Agent 对话/A2A 入口 2.1，独立子资料及其他动作各循其自身权限边界。搜索请求参数只用于收窄范围，同部门关系本身不构成查看许可。
 
 经纪人负责的房源引用某份档案时，可查看该业主的姓名、联系方式以及自己负责的关联房源。该经纪人和当前授权管理员可校正共同业主姓名、联系电话等基础信息，记录前后值、操作人和时间。买方预算、区域、偏好和匹配结果由买方角色权限单独控制。完整身份证不放入业主联系信息投影。
 
@@ -40,23 +40,21 @@
 
 买方暂未提供身份证时，由有权经纪人核实姓名和联系电话；仅在无证阶段按规范化姓名与电话组合唯一定位临时买方。可用其稳定引用预约和登记正式带看；临时条件或仅有电话号码不是买方身份。买方及业主联系电话可重复，经纪人自身手机号唯一规则不变。用户确认新经纪身份绑定必须登记手机号，既有缺号不猜、可由原授权入口补登；当前号码归本人 UCID，以 Auth 受管 `auth_broker_mobile` 规范化全表唯一，`auth_broker_mobile_history` 记录实际变更及原操作者，原业务身份事件、权限版本和审计同事务。真实解除经纪身份自动释放当前号码、保留历史；同人经纪编号变化、同公司调店及账号状态变化不自动释放。仅现行具名业务身份管理权限可写及按对象读取，不加入普通账号档案或登录；不验证外部号码归属，不以手机号替代正式证件核验。
 
-用户明确允许普通档案无证先建，未核证档案不等同于正式身份；已核验证件的正式身份仍以身份证唯一。当前 `customer_identity_attestation` 记录唯一带密钥证件查重值、档案证明、核实人和核实时间，仅记录有权经办人已核对的凭据，不保存明文证件号码或证件原件；正式登记统一请求/结果 Schema 归 1.5。若后续有明确取回证件的业务必要和授权，另行设计原文保管。后续可补证，但建立签约草稿前即须取得证件并核实正式身份；未补证不能先取得草稿或候补位。经纪人 B 核实证件与姓名后，若命中 A 已负责的同一档案，必须再核其本人原临时引用、专属当前有效窄归档权限、正式买方当前角色与主档一致以及主体/目标的实际同公司证据，才复用原档并追加关联。正式买方原公司取真实建档起点或原店；未知、矛盾、不符统一拒绝，不从当前归属猜历史，姓名不一致亦返回不泄露目标资料的待核对冲突，不自动合并。命中仅表示同一身份，不改变角色负责人或读取权，也不授予新的签约操作权限。
+用户明确允许普通档案无证先建，未核证档案不等同于正式身份；已核验证件的正式身份仍以身份证唯一。当前 `customer_identity_attestation` 记录唯一带密钥证件查重值、档案证明、核实人和核实时间，仅记录有权经办人已核对的凭据，不保存明文证件号码或证件原件；1.5 已完成 [统一登记 Schema](contracts/registration-actions.schema.json) 与实际人员身份、原档关系，见 [隔离证据](evidence/1.5-person-registration-and-source-archive.md)。普通原档补证仅依本人 `customer.identity.attest.own`、真实源与现行角色及同公司原证据关联，不写入对方档案或角色、不返回匹配目标/人 ID。旧临时买方专属跨经纪归档条件维持不变。若后续有明确取回证件的业务必要和授权，另行设计原文保管。后续可补证，但建立签约草稿前即须取得证件并核实正式身份；未补证不能先取得草稿或候补位。经纪人 B 核实证件与姓名后，若命中 A 已负责的同一档案，必须再核其本人原临时引用、专属当前有效窄归档权限、正式买方当前角色与主档一致以及主体/目标的实际同公司证据，才复用原档并追加关联。正式买方原公司取真实建档起点或原店；未知、矛盾、不符统一拒绝，不从当前归属猜历史，姓名不一致亦返回不泄露目标资料的待核对冲突，不自动合并。命中仅表示同一身份，不改变角色负责人或读取权，也不授予新的签约操作权限。
 
-拟议承接记录为 `temporary_buyer_ref, profile_id, verified_by_user_id, linked_at, source_version`。身份证、姓名归一；需求、电话、带看等原信息不以最新值覆盖旧值，按各源记录的登记时间展示，保留原记录编号、来源、实际发生时间及操作者。追加关联不改写历史业务引用或统计身份，内容按原资源权限投影，保留只对其获准人可见的条目。临时登记、补证关联同一请求重放复用结果；原证件核验证据重放按当前真实事实复用。数据库唯一约束与事务处理正式证件并发，允许已有无证主档保留而仅一份取得同一证件的正式核验证据，不生成第二份已核验证据或重复关联。正式登记统一契约仍归 1.5。原电话资料可能随时间变化；历史缺证件数据按原事实保留，受管迁移不得猜造身份。
+拟议承接记录为 `temporary_buyer_ref, profile_id, verified_by_user_id, linked_at, source_version`。身份证、姓名归一；需求、电话、带看等原信息不以最新值覆盖旧值，按各源记录的登记时间展示，保留原记录编号、来源、实际发生时间及操作者。追加关联不改写历史业务引用或统计身份，内容按原资源权限投影，保留只对其获准人可见的条目。临时登记、补证关联同一请求重放复用结果；原证件核验证据重放按当前真实事实复用。数据库唯一约束与事务处理正式证件并发，允许已有无证主档保留而仅一份取得同一证件的正式核验证据，不生成第二份已核验证据或重复关联。统一登记和真实普通原档归档已由 1.5 实证；旧单源证明及旧临时原件保留。原电话资料可能随时间变化；历史缺证件数据按原事实保留，受管迁移不得猜造身份。
 
 ### 同一档案的买方与业主角色
 
-复用 `customer_profile.id` 作为人员档案编号，房源的 `owner_customer_id` 继续指向这个编号。拟新增 `customer_profile_role` 保存 `profile_id, role_code, owner_user_id, created_at, created_by_user_id`，以 `profile_id + role_code` 唯一表示角色。`CUSTOMER` 行的 `owner_user_id` 表示买方需求负责人。`OWNER` 角色的使用范围由各套房源关联和当前操作授权决定。
+`customer_person` 为独立人员 UUID 及基础信息，无全局经办、门店或业务权限。1.5 的 `customer_person_source` 保留独立原档 ID、暂定人员及实际核验后的人员关联、原角色和归档证据；`customer_person_identity` 指向实际唯一旧证件真源。原 `customer_profile.id`、`customer_profile_role` 的当前单源兼容记录、既有交易证明/原店/历史不重解释；查重键仍由 `customer_identity_attestation` 唯一保护，不复制旧证明为另一来源交易资格。原同证多个普通档实际核验后关联唯一人员，不改原业务编号或授予他人资料读写。姓名或电话相同不自动合并，不新增明文证件保存。
 
-迁移按原 `profile_type` 生成已有角色。原为 `CUSTOMER` 的记录按已核实主表归属初始化买方角色负责人，原为 `OWNER` 的记录只生成业主角色。原字段及原登记归属保留兼容，新增买方角色后，读取权以角色负责人为准。
+后续 1.6 真实形成同一人员的角色集合、按显式买方/业主用途查询及 DTO；一人两个角色可分别有多项获准源业务。新角色引用不自动获得另一角色或同角色其他经纪资料。现有 `profile_type`、原档引用只作为合法来源兼容，直到各消费者完成安全新合同。
 
-搜索、匹配和业主验证按角色集合判断。买方匹配要求存在 `CUSTOMER` 角色，房源关联要求存在 `OWNER` 角色，同一编号可以同时满足两者。给原档案添加角色时追加对应角色记录，日常编辑只修改明确提交的资料，不通过覆盖旧类型删除另一个角色。旧接口的单值字段按其兼容用途映射，真实的角色集合由版本化 DTO 提供。
+后续 1.7 必须先建立用户确认的 Listing 受管楼盘主档和物理房屋主档。真实当前代码仅有挂牌表 `listing_info.id`、`community_name`、`district_code`、`address` 等，没有稳定楼盘/物理屋 ID；房产证加密字段也不是物理房屋唯一键。一个楼盘可有多套房屋，同一物理房屋可有多条挂牌历史。新业务只从真实主档及明确受权来源选择，旧自由文本仅供人工核对，不编造主键或历史首次。逐房 OWNER 参考人员身份、物理屋及实际房源关联，首次有效经纪独立、后续重复不另计，旧挂牌/交易/原店保持。
 
-若 A 原先以业主身份建档，此人之后找 B 买房，B 可以在原档案添加 `CUSTOMER` 角色，其买方需求归 B。原有房源及其负责人继续按各房源记录管理。若该档案已经有买方角色，重复新建或再次添加角色不会转移既有买方负责人。角色添加使用唯一约束及稳定请求身份处理并发和重试。
+后续 1.8 买方按 (person_id, project_id) 唯一记录业务关系，真实原咨询的有效核验提交或实际交易受理是首次候选；推荐、临时交谈、失败或未确认事项不是首次。首次经办和原店由可信当时来源记录，与原业务写/幂等回执同事务唯一；跨域依真实签名证据、原请求及可恢复状态，没有完整真源不造成功。已有确证关系同楼盘重放/后经纪不能接管，不同楼盘各自独立。未知或相互矛盾的历史首项待核，不猜测顺序。实际正式交易仍要求真实有效的人员证件核实和当前对应 BUYER/OWNER 业务资源授权，当前冻结原 proof 保持，新的证据合同须在双方域版本一致且真实验收后上线，不把 1.5 归档回执代替交易资格。
 
-买方角色的负责人转交由有相应操作及客户范围权限的管理员办理，目标须为当前有效的经纪人。记录原负责人、新负责人、管理员、时间及请求标识。角色版本随转交递增，后续读写按当前负责人校验。原经纪人不能用未结束的旧会话继续提交该客户需求。当前负责人的该客户业务历程可随转交读取，原操作者和原会话归属保留其历史事实。
-
-同一位业主的多套房源可以分别由 A、B 负责，人员档案不随各套房源的经纪人复制。业主引用验证按房源关联用途及当前资源范围返回必要引用，完整买方资料读取另行鉴权。首次房源创建使用已认证的登记动作及拟关联的档案验证引用，后续联系信息读取根据已保存的房源负责人关系校验，避免初次关联依赖尚未建立的房源关系。
+独立负责人转交（1.10）以具体买方楼盘关系和版本原子变更，保留首次实际经办及原店、前后负责人、实际审批/操作人和事件。原会话不能继续写已转关系；同一人其他楼盘和房屋关系不动。HR（1.11/1.12）沿原同店完整清单核验同一接任人，按其原责任逐关系及全部未结事项接续，仅变当前责任；不转 Person 本身、不拆给多人、不复制历史或新开业务。共享联系资料校正仍归 1.9，后续按获准具体业务范围和预期人员版本处理；本轮不开放新共享编辑权限。后续匹配/需求/Memory 绑定原获准具体关系及当前版本，不能把同一人多个经纪的私有资料混合。
 
 ### 匹配条件与顺序
 
@@ -88,7 +86,7 @@
 
 拟新增 `customer_demand_revision` 追加完整需求快照、相对上版的变化、实际操作人、发生时间、来源会话及结束事件，并以独立 `demand_version` 串联。已有偏好列保留为当前版本的兼容投影，与新版本记录及当前版本指针在同一事务提交。运行态曾多次变化但最终恢复已落档状态时，不新增业务版本；对话过程仍可回看。
 
-同一 `customer_id + closure_id` 的重复提交返回原回执。`customer_demand_commit_receipt` 同时保存有变化与无变化的提交结果，无变化回执无需制造一份业务需求版本。重新打开同一会话后再次结束，生成新的结束事件。提交先核验当前角色及最终状态，需要实际变更时按基线需求版本校验，较旧运行态不能直接覆盖新档案。版本不符时恢复上下文并展示差异，再依用户明确的当前表达继续处理。
+同一已确认具体买方业务关系及 `closure_id` 的重复提交返回原回执；原兼容 `customer_id` 的历史引用保持。`customer_demand_commit_receipt` 同时保存有变化与无变化的提交结果，无变化回执无需制造一份业务需求版本。重新打开同一会话后再次结束，生成新的结束事件。提交先核验当前角色及最终状态，需要实际变更时按基线需求版本校验，较旧运行态不能直接覆盖新档案。版本不符时恢复上下文并展示差异，再依用户明确的当前表达继续处理。
 
 [结束落档与负责人转交 Schema](contracts/demand-actions.schema.json)登记 `customer.demand.finalize` 与 `customer.buyer-role.transfer`。结束事件和来源引用由服务端按原会话核实，实际管理员或经纪人身份取签名上下文。需求快照允许保留尚未明确的字段，执行匹配时再按区域和预算上限的必要条件检查。已有偏好只知道当前值时，迁移记录为当时观察到的基线，不反推不存在的历史修改。
 
@@ -102,7 +100,7 @@
 
 需求版本与匹配记录以 Customer 业务真源提供 `DOMAIN_RECORD` 引用。Memory 采用现有的 `MemorySourceRef` 版本、来源事件和上下文定位机制，Customer 来源适配器验证当前角色权限。Supervisor 的记忆交付继续引用不可变 checkpoint，记忆重试按原事件和来源引用交付，已经保存的匹配或需求变更可以复用其回执。
 
-管理员转交单个买方角色后，B 在自己的账号和会话中按当前角色读取该客户获准的需求版本、匹配记录和必要来源引用。这不是接管 A 的账号或私有会话；其他客户资料、个人 Memory、访谈逐字稿及材料原件仍按各自权限读取，不能凭交接取得全量原文。
+管理员转交单个具体买方楼盘关系后，B 在自己的账号和会话中按当前该关系权限读取对应获准需求版本、匹配记录和必要来源引用。这不是接管 A 的账号或私有会话；其他客户资料、个人 Memory、访谈逐字稿及材料原件仍按各自权限读取，不能凭交接取得全量原文。
 
 ### HR 发起的单人业务交接
 
@@ -123,18 +121,18 @@ B 在自己的账号续办原业务，新操作记在 B 名下。创建人、实
 
 ### 数据流
 
-临时买方按核实的姓名和电话查重；正式人员按证件唯一，业务角色和房源引用复用同一档案。
+临时买方按核实的姓名和电话查重；正式人员按证件唯一。下面为用户确认的目标业务粒度，1.5 只完成独立人员和原来源关系，其余为后续任务。
 
 ```mermaid
 flowchart LR
-    Document[身份证查重键] --> Person[唯一人员档案 customer_profile.id]
-    Person --> Buyer[CUSTOMER 买方角色，独立负责经纪人]
+    Document[身份证查重键] --> Person[唯一人员 customer_person.person_id]
+    Person --> Buyer[CUSTOMER 买方角色]
     Person --> Owner[OWNER 业主角色]
-    Buyer --> Demand[有权读取的买方需求与匹配结果]
-    Owner --> ListingA[房源甲，负责经纪人 A]
-    Owner --> ListingB[房源乙，负责经纪人 B]
-    ListingA --> Ref[owner_customer_id 指向同一档案]
-    ListingB --> Ref
+    Buyer --> ProjectA[可信楼盘甲，首次关系 A]
+    Buyer --> ProjectB[可信楼盘乙，首次关系 B]
+    Owner --> HouseA[物理房屋甲，首次关系 C]
+    Owner --> HouseB[物理房屋乙，首次关系 D]
+    Person --> Source[保留原档 profile ID 和原业务历史]
 ```
 
 ```mermaid
@@ -205,12 +203,12 @@ sequenceDiagram
 | 数据用途 | 现有字段或接口 | 设计约束 |
 | --- | --- | --- |
 | 客源档案与责任人 | `customer_profile.id, profile_type, name, mobile, broker_id, owner_user_id, source_channel, remark, deleted, created_at, updated_at` | 保留历史字段，买方需求的新授权以对应角色负责人为准，业主联系信息按房源关联范围返回 |
-| 身份与业主档案引用 | 现有档案无证件身份字段，房源的业主引用使用 `listing_info.owner_customer_id` | 拟在 `customer_profile_identity(profile_id, document_lookup_key, document_ciphertext)` 查重并保护证件，同一 `profile_id` 兼具买方与业主角色。买方资料按角色权限读取 |
-| 人员业务角色 | 历史 `customer_profile.profile_type` 单值记录保留 | 拟新增 `customer_profile_role(profile_id, role_code, owner_user_id, created_at, created_by_user_id)`，买方需求负责人独立记录，房源引用仍使用同一档案 ID |
-| 买方需求时间链 | 当前偏好直接位于 `customer_profile.preferred_area, preferred_layout, budget_min, budget_max, preferred_area_min, preferred_area_max` | 拟新增 `customer_demand_revision(revision_id, profile_id, demand_version, previous_version, closure_id, conversation_id, run_id, demand_json, changed_fields_json, source_refs_json, operator_user_id, occurred_at, recorded_at)`，以 `profile_id + demand_version` 唯一。当前版本指针及旧列投影同事务更新 |
-| 结束落档回执 | 当前没有对应的需求结束回执表 | 拟新增 `customer_demand_commit_receipt(profile_id, closure_id, request_hash, outcome, demand_version, revision_id, created_at)`，以 `profile_id + closure_id` 唯一，支持无变化及重试 |
+| 身份与业主档案引用 | 1.5 已有独立 `customer_person`、`customer_person_source`、`customer_person_identity`；原证件唯一真源 `customer_identity_attestation`，房源原 `owner_customer_id` 不改 | 不存身份证明文；人员身份可同时含买/卖用途，按自身角色和真实具体关系授权，其余独立角色及房屋合同归后续 |
+| 人员业务角色 | `customer_profile_role` 已有单源角色和真实经办历史；旧 `profile_type` 保留 | 后续人员角色无全局负责人；各买方楼盘和业主物理屋关系独立，保留原业务 ID 和源，具体主档及角色投影分 1.6–1.8 实装 |
+| 买方需求时间链 | 当前偏好直接位于 `customer_profile.preferred_area, preferred_layout, budget_min, budget_max, preferred_area_min, preferred_area_max` | 拟新增 `customer_demand_revision(revision_id, profile_id, demand_version, previous_version, closure_id, conversation_id, run_id, demand_json, changed_fields_json, source_refs_json, operator_user_id, occurred_at, recorded_at)`，以实际具体买方业务关系和 `demand_version` 唯一，旧 `profile_id` 留原源。当前版本指针及旧列投影同事务更新 |
+| 结束落档回执 | 当前没有对应的需求结束回执表 | 拟新增 `customer_demand_commit_receipt(profile_id, closure_id, request_hash, outcome, demand_version, revision_id, created_at)`，以实际具体买方业务关系和 `closure_id` 唯一，支持无变化及重试 |
 | 会话匹配业务记录 | 当前响应为 `CustomerMatchResponse`，Agent 侧有任务和产物存储 | 拟新增 `customer_match_record(match_id, profile_id, conversation_id, run_id, request_id, criteria_hash, criteria_json, result_json, observed_at, created_by_user_id)`。会话中的 `matchRecordId` 引用该快照，便于重开与客户业务交接 |
-| 负责人转交 | 买方角色使用规划中的 `customer_profile_role.owner_user_id` | 增加 `role_version`，拟新增 `customer_role_transfer_record(transfer_id, profile_id, from_owner_user_id, to_owner_user_id, operator_user_id, request_id, from_role_version, to_role_version, created_at)`，与当前负责人原子变更 |
+| 负责人转交 | 既有原源角色及 HR 实证历史保留 | 后续按实际具体买方楼盘关系版本、原始首次事实、原店、前后负责人、实际操作人及请求事件与当前责任原子变更，不转人员主档 |
 | 会话与记忆真源引用 | `agent_workflow_checkpoint.task_id, session_id, snapshot_json, checkpoint_version`；`agent_task_artifact.artifact_id, task_id, session_id, version_no, content_json, metadata_json`；`agent_memory_delivery.context_id, event_id, run_id, checkpoint_version, message_ordinal, sequence_no, content_hash, permit_id, state` | 在产物和来源引用中关联客户业务记录的 ID、版本与用途，沿用 checkpoint 定位及交付重试，客户权限与私有会话权限分别检查 |
 | 共享联系信息校正 | 当前 `customer_profile.name, mobile, wechat_no, updated_at` | 拟增加 `profile_version` 和 `customer_profile_change_record(profile_id, from_version, to_version, changed_fields_json, operator_user_id, request_id, created_at)`，按当前作用域返回可见字段 |
 | 客户需求 | `preferred_area, preferred_layout, budget_min, budget_max, preferred_area_min, preferred_area_max, intention` | 服务端读取当前需求，按本次需求生成内容摘要。旧字段金额单位在适配时明确，防止万元与元混用 |

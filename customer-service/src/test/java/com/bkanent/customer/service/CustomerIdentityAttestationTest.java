@@ -153,6 +153,28 @@ class CustomerIdentityAttestationTest {
     }
 
     @Test
+    void simultaneousSameSourceAttestationReturnsTheOneOriginalProof() throws Exception {
+        var rendezvous = new CyclicBarrier(2);
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var first=pool.submit(() -> {
+                rendezvous.await(5,TimeUnit.SECONDS);
+                return mvc.perform(req("POST",P9,form(SYNTHETIC_DOC,true),21,ATTEST))
+                        .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+            });
+            var second=pool.submit(() -> {
+                rendezvous.await(5,TimeUnit.SECONDS);
+                return mvc.perform(req("POST",P9,form(SYNTHETIC_DOC,true),21,ATTEST))
+                        .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+            });
+            assertThat(json.readTree(first.get(10,TimeUnit.SECONDS)).get("data"))
+                    .isEqualTo(json.readTree(second.get(10,TimeUnit.SECONDS)).get("data"));
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM customer_identity_attestation",Integer.class)).isOne();
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM customer_identity_attestation_history",Integer.class)).isZero();
+        } finally { pool.shutdownNow(); }
+    }
+
+    @Test
     void signingPairChecksDistinctRolesOwnershipAndCurrentRevisionNotOnlyAnExistingReceipt() throws Exception {
         var customer = service(key);
         mvc.perform(req("POST", P9, form(SYNTHETIC_DOC, true), 21, ATTEST)).andExpect(status().isOk());
