@@ -113,7 +113,7 @@ def claim(sid,token,purpose,use=port):
     return credential
 
 
-def session(*,start=True):
+def session(*,start=True,activate=True):
     opened=post("/interviews",owner,{"scene":"SECOND_HAND_PARTY","respondentRole":"OWNER",
          "objective":"隔离验收合成访谈","caseStatus":"active","respondentUserId":respondent_id})
     sid=opened["sessionId"]
@@ -127,7 +127,8 @@ def session(*,start=True):
              {"content":"后来你怎样核实结果？","core":True}]},manage)
         assert len(questions["questionIds"])==2
         post(f"/interviews/{sid}/questions/confirm",owner,{"questionIds":questions["questionIds"]},manage)
-        assert post(f"/interviews/{sid}/start",owner,{},manage)["status"]=="IN_PROGRESS"
+        if activate:
+            assert post(f"/interviews/{sid}/start",owner,{},manage)["status"]=="IN_PROGRESS"
     return sid,manage
 
 
@@ -139,6 +140,12 @@ def submit(sid,key,body,ticket,use=port):
 def receipt(sid,key,ticket,use=port):
     return get(f"/interviews/{sid}/replies/{key}",respondent,ticket,use=use)
 
+
+if phase=="agent-privacy-seed":
+    sid,_=session(activate=False)
+    state.write_text(json.dumps({"agentSid":sid},ensure_ascii=False))
+    print("UVPC84_NATIVE_REAL_CONFIRMED_OWN_INTERVIEW_BEFORE_AGENT_OK")
+    sys.exit(0)
 
 if phase=="browser-seed":
     # 复用真实开台、本人接受、按用途签发的既有合成流程，不写入凭据原文或直接插业务行。

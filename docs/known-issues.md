@@ -1677,7 +1677,7 @@
 
 **关联**：LR-1/89/145；KI-157；change `unify-versioned-permission-context`任务8.4/8.5。
 
-## KI-203 [OPEN·P2] Interview 浏览器入口已隔离验收，ReactAgent/归档凭据排除仍待验证
+## KI-203 [FIXED·本提交·P2] Interview 浏览器及 ReactAgent/归档凭据排除隔离验收
 
 **发现日期与依据**：2026-10-26，实施任务8.3/8.4。当前仓库没有 Interview 浏览器应用源码；服务端已实现登录用户的 credentials 领取、`no-store` 响应、`X-Ticket` 请求头和 query-ticket 拒绝，但无法验证真实页面领取后只在内存保存、使用 `fetch`/`ReadableStream` 消费 SSE、票据到期/撤销后重新领取的完整链路。
 
@@ -1685,7 +1685,7 @@
 
 **2026-12-24 实际浏览器补证**：[8.3 R3](../openspec/changes/unify-versioned-permission-context/interview-browser-authorization-acceptance.md)在真实隔离 Gateway/Auth/Interview、MySQL/Redis 和当前前端 Chromium 中完成真实登录、本人场次、用途隔离、只内存票、旧query拒绝、真实话轮流与原回执、撤销及一分钟真实自然到期、重领和外人拒绝；R1 发现无时区过期字段导致异时区浏览器误拒，修正为同一服务时钟的绝对 UTC 截止，真实 TTL 与核验边界不变。原生 R3 退出0，物理一回执、一回环模型调用、零重放。8.3 浏览器缺项已闭合。
 
-**后续验收**：仍需 8.4 的真实 ReactAgent 工具后 prompt、Memory、progress、终态 artifact 和日志的凭据排除证据，正式目标部署也未验。不以浏览器无持久化或回环话轮证明完整 Agent 归档链，本条其余范围保持 OPEN。
+**2026-12-24 实际对话补证**：[8.4 R7](../openspec/changes/unify-versioned-permission-context/interview-agent-privacy-acceptance.md)在真实隔离的五服务中完成签名本人审批、官方 A2A/ReactAgent 原工具及后模型调用、真实本人 SSE 固定阶段与完整终态、本人 API 和真实 Memory 原成果对账；受管3060仅扩展原事件审计 ID 必需容量，实际升级/重复及原历史不变。定向164/164，最终原生退出0。8.3 与8.4 当前已确认入口的隔离联验闭合。本条实现/验收缺项关闭；真实目标部署、11.4/11.6 及 KI-202 历史凭据归属复核仍独立保留，不宣称历史日志/备份全部无凭据。
 
 **关联**：LR-1/89/145；KI-166；change `unify-versioned-permission-context`任务8.2–8.4。
 

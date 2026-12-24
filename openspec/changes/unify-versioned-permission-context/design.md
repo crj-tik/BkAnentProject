@@ -153,7 +153,7 @@ A2A open/start工具只返回sessionId/caseId/entryPath/status/claimPath，不�
 
 GET monitor/replies和POST turns等用专用x-ticket头+可信context核user/purpose；长期SSE用可带请求头的fetch流，不把票放query。GET stream删除query-ticket后有明确兼容期公告：旧query票拒绝，不redirect转发。撤销票在本域立即核查，Auth失效按统一版本处理；密钥更换不被当作自动票撤销。票原文领取响应标Cache-Control:no-store，并禁止应用访问日志记录授权header/body。导航引用不是票，不能仅凭引用取票。
 
-不扩大泛化输出sanitizer放行ticket；在工具响应入模/Memory前移除真实凭据，从来源解决冲突。构造实际ReactAgent调用测试捕获工具后模型消息/归档/progress/终态/前端领取，证明无票但正式领取成功。存量归档若有票字段按受权清理清单撤销相关票并清除可恢复副本，不能读取或回显值作审计；仅记录计数/状态。
+不扩大泛化输出sanitizer放行ticket；在工具响应入模/Memory前移除真实凭据，从来源解决冲突。按用户确认的首版，现行对话访谈复用本人工作台的领域方法及相同权属/状态/角色授权；基础访谈能力仅显式登记到已有普遍基础操作，不自动启用或增加角色授予。仅访谈 Agent 在有效 lease 下使用固定处理阶段，不发送逐片模型正文；完成时交付经现有策略处理的完整终态文本与非凭据业务引用。其他 Agent、失效和撤回规则保持不变。构造实际ReactAgent调用测试捕获工具后模型消息/归档/progress/终态/前端领取，证明无票但正式领取成功。存量归档若有票字段按受权清理清单撤销相关票并清除可恢复副本，不能读取或回显值作审计；仅记录计数/状态。
 
 ### D12. 私有和公开资产分轨，报告有来源授权
 

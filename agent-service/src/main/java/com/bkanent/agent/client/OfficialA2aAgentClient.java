@@ -331,7 +331,7 @@ public class OfficialA2aAgentClient implements A2aAgentClient {
             metadata.put("source", "a2a.status");
             metadata.put("childTaskId", statusUpdate.getTaskId());
             metadata.put("status", status);
-            emit(eventConsumer, "agent.progress", statusText, metadata, false, null);
+            emit(eventConsumer, "agent.progress", progressText(descriptor, status, statusText), metadata, false, null);
             if (statusUpdate.isFinal()) {
                 completeFromStatus(descriptor, request, eventConsumer, result, output, artifactIds, responseParts,
                         completed, status, statusUpdate.getTaskId(), statusText, memoryExport.get());
@@ -350,7 +350,7 @@ public class OfficialA2aAgentClient implements A2aAgentClient {
                 output.append(taskOutput);
             }
             String status = mapTaskState(task.getStatus() == null ? null : task.getStatus().state());
-            emit(eventConsumer, "agent.progress", "Child agent task update", Map.of(
+            emit(eventConsumer, "agent.progress", progressText(descriptor, status, "Child agent task update"), Map.of(
                     "source", "a2a.task", "childTaskId", task.getId(), "status", status), false, null);
             if (isTerminal(status)) {
                 completeFromStatus(descriptor, request, eventConsumer, result, output, artifactIds, responseParts,
@@ -358,6 +358,13 @@ public class OfficialA2aAgentClient implements A2aAgentClient {
                                 task.getStatus() == null ? null : task.getStatus().message()), memoryExport.get());
             }
         }
+    }
+
+    private String progressText(RegisteredAgentDescriptor descriptor, String status, String original) {
+        // 仅当前已验签的访谈运行状态统一为可信固定阶段，Task 快照与状态事件语义相同。
+        // 不从远端任意正文推断阶段，也不改变非访谈或非运行状态的原语义。
+        return "interview-agent".equals(descriptor.agentId()) && "RUNNING".equals(status)
+                ? "访谈处理中" : original;
     }
 
     private void completeFromStatus(RegisteredAgentDescriptor descriptor,

@@ -56,7 +56,11 @@
 
 #### Scenario: A2A session start reaches the front end
 - **WHEN** 合法用户通过Supervisor启动访谈
-- **THEN** 输出含安全场次导航与领取标识，前端经受鉴权接口领取票据；工具消息、模型、Memory、终态artifact和progress均无票据原文
+- **THEN** 输出含安全场次导航与领取标识，前端经受鉴权接口领取票据；工具消息、模型、Memory、终态artifact和progress均无票据原文；对话 SHALL 复用现行领域方法与同等签名身份、角色授权、场次关系及状态检查，基础能力仅可经精确显式注册，MUST NOT 自动增加角色授予。
+
+#### Scenario: Interview progress uses a fixed stage and terminal text
+- **WHEN** 已授权访谈 Agent 的运行处于进行中且产生流式模型输出
+- **THEN** 在现有逐输出授权和 lease 检查成立时，访谈进度只展示可信固定阶段，MUST NOT 透传逐片模型正文；完整终态经既有策略处理后交付文本与非凭据业务引用；其他 Agent 的现有流语义及失效拒绝不变。
 
 #### Scenario: Ticket is replayed by another user or purpose
 - **WHEN** 一个有效票据用于其他用户、其他场次或未授予的用途

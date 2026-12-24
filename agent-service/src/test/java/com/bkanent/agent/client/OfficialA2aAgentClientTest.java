@@ -51,12 +51,16 @@ class OfficialA2aAgentClientTest {
         var properties = new com.bkanent.agent.config.AgentAuthorizationProperties();
         assertThat(properties.operationForCapability("a2a:listing-agent")).isNull();
         assertThat(properties.operationForCapability("a2a:platform-operations-agent")).isNull();
+        assertThat(properties.operationForCapability("a2a:interview-agent")).isNull();
 
-        properties.setBaselineCapabilities(Set.of("a2a:listing-agent", "a2a:platform-operations-agent"));
+        properties.setBaselineCapabilities(Set.of("a2a:listing-agent", "a2a:platform-operations-agent", "a2a:interview-agent"));
 
         assertThat(properties.operationForCapability("a2a:listing-agent")).isEqualTo("listing.read");
         assertThat(properties.operationForCapability("a2a:platform-operations-agent")).isEqualTo("agent.chat.use");
         assertThat(properties.permissionForCapability("a2a:listing-agent")).isNull();
+        assertThat(properties.operationForCapability("a2a:interview-agent")).isEqualTo("interview.initiate");
+        assertThat(properties.permissionForCapability("a2a:interview-agent")).isNull();
+        assertThat(properties.operationForCapability("a2a:unregistered-agent")).isNull();
     }
 
     @Test
@@ -305,6 +309,51 @@ class OfficialA2aAgentClientTest {
 
         assertThat(response.structuredOutput()).containsEntry("remoteTaskId", "remote-task-2");
         assertThat(response.structuredOutput()).containsEntry("contentType", "listing");
+        assertThat(events).anySatisfy(event -> {
+            assertThat(event.terminal()).isTrue();
+            assertThat(event.result()).isSameAs(response);
+        });
+    }
+
+    @Test
+    void interviewWorkingTaskAndStatusUseSameFixedStageWithoutRemoteStatusText() throws Exception {
+        A2AClient a2aClient = mock(A2AClient.class);
+        var client = new OfficialA2aAgentClient(new OfficialA2aResponseNormalizer(new ObjectMapper()), ignored -> a2aClient);
+        var descriptor = new RegisteredAgentDescriptor("interview-agent", "http://127.0.0.1:9999",
+                "/.well-known/agent.json", "/a2a", AgentRuntimeType.ALIBABA_A2A, AgentDescriptorSource.DISCOVERED_CARD,
+                new AgentCard("interview-agent", "interview-agent", "interview", "1.0.0", List.of(),
+                        List.of("interview"), true, true, "http://127.0.0.1:9999/a2a", List.of("text"),
+                        List.of("text", "application/json")), Map.of());
+        var request = new AgentTaskInvokeRequest("session-1", "task-1", "parent-1", "trace-1",
+                "supervisor-agent", "interview-agent", "interview.initiate", "interview", "打开本人访谈",
+                Map.of(), List.of(), List.of(), "json", "idem-1", true);
+        var message = new io.a2a.spec.Message.Builder().role(io.a2a.spec.Message.Role.AGENT)
+                .parts(List.of(new io.a2a.spec.TextPart("普通远端状态文本"))).build();
+        var working = new TaskStatus(TaskState.WORKING, message, java.time.LocalDateTime.of(2026, 1, 1, 0, 0));
+        var terminal = new Artifact("interview-result", "interview", "访谈结果",
+                List.of(new DataPart(Map.of("contentType", "interview", "status", "IN_PROGRESS"))),
+                Map.of("terminal", true));
+        doAnswer(invocation -> {
+            @SuppressWarnings("unchecked")
+            java.util.function.Consumer<io.a2a.spec.StreamingEventKind> consumer = invocation.getArgument(1);
+            consumer.accept(new Task("interview-remote", "context-1", working, List.of(), List.of(), Map.of()));
+            consumer.accept(new TaskStatusUpdateEvent("interview-remote", working, "context-1", false, Map.of()));
+            consumer.accept(new TaskArtifactUpdateEvent("interview-remote", terminal, "context-1", false, true, Map.of()));
+            consumer.accept(new TaskStatusUpdateEvent("interview-remote", new TaskStatus(TaskState.COMPLETED),
+                    "context-1", true, Map.of()));
+            return null;
+        }).when(a2aClient).sendStreamingMessage(any(), any(), any(), any());
+
+        var events = new ArrayList<ChildAgentStreamEvent>();
+        var response = client.stream(descriptor, request, events::add);
+        assertThat(events.stream().filter(event -> "agent.progress".equals(event.eventType())
+                        && "RUNNING".equals(event.metadata().get("status"))).toList())
+                .hasSize(2).allSatisfy(event -> assertThat(event.content()).isEqualTo("访谈处理中"));
+        assertThat(events.stream().filter(event -> "agent.progress".equals(event.eventType())
+                        && "COMPLETED".equals(event.metadata().get("status"))).toList())
+                .singleElement().satisfies(event -> assertThat(event.content()).isNotEqualTo("访谈处理中"));
+        assertThat(response.structuredOutput()).containsEntry("contentType", "interview")
+                .containsEntry("status", "IN_PROGRESS");
         assertThat(events).anySatisfy(event -> {
             assertThat(event.terminal()).isTrue();
             assertThat(event.result()).isSameAs(response);

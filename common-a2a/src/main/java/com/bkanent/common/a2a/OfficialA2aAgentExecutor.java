@@ -116,8 +116,16 @@ public final class OfficialA2aAgentExecutor implements AgentExecutor {
                 cancelExecution(execution, "CANCELED");
                 return;
             }
-            updater.startWork();
-            if (isStreaming(context)) {
+            boolean streaming = isStreaming(context);
+            if (streaming && "interview".equals(outputPolicy.contentType())) {
+                // 访谈只发固定处理阶段，不把模型逐片输出作为进度；终态仍由原完整输出归一化。
+                execution.authLease.verify();
+                updater.startWork(updater.newAgentMessage(List.of(new TextPart("访谈处理中")),
+                        Map.of("stage", "INTERVIEW_WORKING")));
+            } else {
+                updater.startWork();
+            }
+            if (streaming) {
                 executeStream(context, input, execution);
             }
             else {
@@ -204,11 +212,14 @@ public final class OfficialA2aAgentExecutor implements AgentExecutor {
                     }
                     execution.authLease.verify();
                     appendBounded(output, chunk, outputPolicy.maxOutputChars());
-                    execution.updater.addArtifact(
-                            List.of(new TextPart(chunk)),
-                            progressArtifactId(context.getTaskId(), progressNumber.incrementAndGet()),
-                            "progress",
-                            Map.of("outputMode", A2aOutputPolicy.TEXT_MODE, "terminal", false));
+                    // 完整原输出继续累积并在终态统一脱敏；访谈不发布中间模型正文，其他域保持原行为。
+                    if (!"interview".equals(outputPolicy.contentType())) {
+                        execution.updater.addArtifact(
+                                List.of(new TextPart(chunk)),
+                                progressArtifactId(context.getTaskId(), progressNumber.incrementAndGet()),
+                                "progress",
+                                Map.of("outputMode", A2aOutputPolicy.TEXT_MODE, "terminal", false));
+                    }
                 },
                 error -> {
                     try {

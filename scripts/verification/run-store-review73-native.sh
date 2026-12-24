@@ -6,7 +6,7 @@ cd "$(dirname "$0")/../.."
 root=$PWD
 p="$root/scripts/verification"
 mode="${1:---both}"
-[[ $# -le 1 && ( "$mode" == --both || "$mode" == --simulated || "$mode" == --http-source-denied || "$mode" == --analytics-compat || "$mode" == --studio-entry-identity || "$mode" == --studio-interview-turns || "$mode" == --interview-browser-auth || "$mode" == --authorization-lifecycle || "$mode" == --studio-protected-assets ) ]] || exit 64
+[[ $# -le 1 && ( "$mode" == --both || "$mode" == --simulated || "$mode" == --http-source-denied || "$mode" == --analytics-compat || "$mode" == --studio-entry-identity || "$mode" == --studio-interview-turns || "$mode" == --interview-browser-auth || "$mode" == --interview-agent-privacy || "$mode" == --authorization-lifecycle || "$mode" == --studio-protected-assets ) ]] || exit 64
 [[ "${BK_REVIEW73_ISOLATED_NATIVE:-0}" == 1 ]] || { echo '拒绝：仅限已获准隔离回环验收。' >&2; exit 64; }
 artifact_root="$(realpath "${BK_REVIEW73_ARTIFACT_ROOT:-$root}")"
 if [[ "$mode" == --studio-protected-assets ]]; then
@@ -27,6 +27,9 @@ fi
 if [[ "$mode" == --authorization-lifecycle ]]; then
     [[ "${BK_UVPC111_AUTHORIZATION_NATIVE:-0}" == 1 ]] || exit 64
 fi
+if [[ "$mode" == --interview-agent-privacy ]]; then
+    [[ "${BK_UVPC84_INTERVIEW_AGENT_NATIVE:-0}" == 1 ]] || exit 64
+fi
 if [[ "$mode" == --interview-browser-auth ]]; then
     [[ "${BK_UVPC83_INTERVIEW_BROWSER_NATIVE:-0}" == 1 ]] || exit 64
     front="$(realpath "${BK_REVIEW73_FRONTEND_DIR:?提供确切前端验收源码}")"
@@ -34,7 +37,7 @@ if [[ "$mode" == --interview-browser-auth ]]; then
     : "${PLAYWRIGHT_MODULE:?需要已验证的本机 Playwright 入口}" "${CHROMIUM_BIN:?需要本机 Chromium}"
     [[ -r "${PLAYWRIGHT_MODULE#file://}" && -x "$CHROMIUM_BIN" ]]
 fi
-if [[ "$mode" != --http-source-denied && "$mode" != --analytics-compat && "$mode" != --studio-entry-identity && "$mode" != --studio-interview-turns && "$mode" != --interview-browser-auth && "$mode" != --authorization-lifecycle && "$mode" != --studio-protected-assets ]]; then
+if [[ "$mode" != --http-source-denied && "$mode" != --analytics-compat && "$mode" != --studio-entry-identity && "$mode" != --studio-interview-turns && "$mode" != --interview-browser-auth && "$mode" != --interview-agent-privacy && "$mode" != --authorization-lifecycle && "$mode" != --studio-protected-assets ]]; then
     front="$(realpath "${BK_REVIEW73_FRONTEND_DIR:?提供已验复盘前端候选}")"
     [[ -s "$front/tests/store-review-73-signed-gateway.browser.mjs" && -f "$front/node_modules/vite/bin/vite.js" ]]
     : "${PLAYWRIGHT_MODULE:?需要本机 Playwright 入口}" "${CHROMIUM_BIN:?需要本机 Chromium}"
@@ -43,6 +46,7 @@ fi
 products=(auth-service agent-service platform-operations-service gateway listing-master-service)
 [[ "$mode" != --studio-interview-turns && "$mode" != --interview-browser-auth ]] || products=(auth-service gateway interview-service)
 [[ "$mode" != --authorization-lifecycle ]] || products=(auth-service gateway)
+[[ "$mode" != --interview-agent-privacy ]] || products=(auth-service gateway agent-service interview-service memory-service)
 [[ "$mode" != --studio-protected-assets ]] || products=(auth-service gateway agent-service listing-master-service marketing-content-service interview-service)
 for pkg in "${products[@]}"; do
     [[ -s "$artifact_root/$pkg/target/$pkg-1.0.0-SNAPSHOT.jar" ]] || { printf '缺少本地打包制品 %s\n' "$pkg" >&2; exit 66; }
@@ -209,9 +213,13 @@ user review72-ranking on >$ranking_secret ~platform-operations:review72:* +exist
 REDIS
 fi
 start_sale_redis warm
-if [[ "$mode" == --studio-interview-turns || "$mode" == --interview-browser-auth ]]; then
+if [[ "$mode" == --studio-interview-turns || "$mode" == --interview-browser-auth || "$mode" == --interview-agent-privacy ]]; then
     source "$p/packaged-studio52-native.sh"
     interview52_prepare
+fi
+if [[ "$mode" == --interview-agent-privacy ]]; then
+    source "$p/packaged-uvpc84-native.sh"
+    uvpc84_prepare
 fi
 if [[ "$mode" == --studio-protected-assets ]]; then
     source "$p/packaged-studio53-native.sh"
@@ -260,6 +268,8 @@ auth:
         public-key: $(cat "$w/agent.pub")
         operations: [BIND_EXECUTION, REFRESH_AUTHORIZATION]
         audiences: [agent-service]
+${uvpc84_auth_acl:-}
+${uvpc84_auth_memory:-}
 YML
 cat > "$w/agent.yml" <<YML
 agent:
@@ -486,7 +496,11 @@ boot() {
     while [[ "${1:-}" == -D* ]]; do java_args+=("$1"); shift; done
     case "$name" in
         agent|platform|listing)
-            java_args+=("$unused_memory_ref")
+            if [[ "$name" == agent && "$mode" == --interview-agent-privacy ]]; then
+                java_args+=("$uvpc84_memory_ref")
+            else
+                java_args+=("$unused_memory_ref")
+            fi
             set -- "$no_nacos_a2a" "$@"
             ;;
     esac
@@ -554,6 +568,10 @@ done
 echo 'UREVIEW73_REAL_AUTH_PRINCIPAL_AND_AUTHORIZATION_CODEC_MATCH'
 boot gateway gateway "$gwport" "$gwrpc" main "${auth_rpc_args[@]}" "--spring.config.location=file:$w/gateway.yml"
 wait_http gateway "$gwport" /auth/health
+if [[ "$mode" == --interview-agent-privacy ]]; then
+    uvpc84_run
+    exit 0
+fi
 if [[ "$mode" == --authorization-lifecycle ]]; then
     source "$p/packaged-uvpc111-native.sh"
     uvpc111_run

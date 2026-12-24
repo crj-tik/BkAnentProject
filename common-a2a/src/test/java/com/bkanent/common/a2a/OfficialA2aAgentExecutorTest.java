@@ -299,6 +299,66 @@ class OfficialA2aAgentExecutorTest {
     }
 
     @Test
+    void interviewStreamingEmitsFixedStageThenExactNormalizedTerminalOnly() throws Exception {
+        ReactAgent agent = mockAgent("{}");
+        when(agent.name()).thenReturn("interview-agent");
+        when(agent.stream(anyString(), any())).thenReturn(Flux.just(
+                new StreamingOutput<>("{\"status\":\"IN_PROGRESS\",", "llm", "interview-agent", new OverAllState()),
+                new StreamingOutput<>("\"summary\":\"访谈入口已确认\"}", "llm", "interview-agent", new OverAllState())));
+        var executor = executor(agent, objectMapper, A2aOutputPolicy.structured("interview"));
+        var queue = EventQueue.create();
+
+        executeAuthenticated(executor, context("interview-stream", Map.of("isStreaming", true),
+                List.of("text", "application/json")), queue);
+        var events = drain(queue);
+        var statuses = events.stream().filter(TaskStatusUpdateEvent.class::isInstance)
+                .map(TaskStatusUpdateEvent.class::cast).toList();
+        assertThat(statuses).extracting(status -> status.getStatus().state())
+                .containsExactly(TaskState.WORKING, TaskState.COMPLETED);
+        assertThat(statuses.get(0).getStatus().message().getParts()).singleElement()
+                .isInstanceOfSatisfying(TextPart.class, text -> assertThat(text.getText()).isEqualTo("访谈处理中"));
+        var artifacts = events.stream().filter(TaskArtifactUpdateEvent.class::isInstance)
+                .map(TaskArtifactUpdateEvent.class::cast).toList();
+        assertThat(artifacts).singleElement().satisfies(event -> {
+            assertThat(event.getArtifact().metadata()).containsEntry("terminal", true);
+            assertThat(event.getArtifact().parts().get(0)).isInstanceOfSatisfying(DataPart.class,
+                    part -> assertThat(part.getData()).containsEntry("status", "IN_PROGRESS")
+                            .containsEntry("summary", "访谈入口已确认"));
+        });
+        queue.close();
+    }
+
+    @Test
+    void interviewRevocationDoesNotEmitTerminalOrModelTextAfterFixedStage() throws Exception {
+        var valid = new java.util.concurrent.atomic.AtomicBoolean(true);
+        var agent = mockAgent("{}");
+        when(agent.name()).thenReturn("interview-agent");
+        when(agent.stream(anyString(), any())).thenReturn(Flux.defer(() -> {
+            valid.set(false);
+            return Flux.just(new StreamingOutput<>("合成访谈结果", "llm", "interview-agent", new OverAllState()));
+        }));
+        var executor = executor(agent, objectMapper, A2aOutputPolicy.structured("interview"));
+        var queue = EventQueue.create();
+        try (var ignored = A2aCredentialContext.open(testLease("interview-revoked", () -> {
+            if (!valid.get()) throw new com.bkanent.common.rag.RagException(com.bkanent.common.rag.RagErrorCode.AUTHENTICATION_FAILED);
+        }))) {
+            executor.execute(context("interview-revoked", Map.of("isStreaming", true), List.of("text")), queue);
+        }
+        var events = drain(queue);
+        assertThat(events).noneMatch(TaskArtifactUpdateEvent.class::isInstance);
+        var statuses = events.stream().filter(TaskStatusUpdateEvent.class::isInstance)
+                .map(TaskStatusUpdateEvent.class::cast).toList();
+        assertThat(statuses).extracting(status -> status.getStatus().state())
+                .containsExactly(TaskState.WORKING, TaskState.FAILED);
+        assertThat(statuses.get(0).getStatus().message().getParts()).singleElement()
+                .isInstanceOfSatisfying(TextPart.class, text -> assertThat(text.getText()).isEqualTo("访谈处理中"));
+        assertThat(statuses.get(1).getStatus().message().getParts()).singleElement()
+                .isInstanceOfSatisfying(TextPart.class, text -> assertThat(text.getText())
+                        .isEqualTo("AUTHENTICATION_FAILED: Authentication is no longer valid"));
+        queue.close();
+    }
+
+    @Test
     void invalidJsonFailsWithoutCompletedResult() throws Exception {
         ReactAgent agent = mockAgent("not-json");
         OfficialA2aAgentExecutor executor = executor(agent, objectMapper, policy);

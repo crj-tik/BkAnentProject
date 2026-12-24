@@ -147,6 +147,8 @@ public class AgentAuthorizationProperties {
         if (capabilityId == null) return null;
         return switch (capabilityId) {
             case "a2a:listing-agent" -> "listing.read";
+            // 普遍基础开台动作只经现有签名身份和领域参与关系/状态授权，不增加角色权限。
+            case "a2a:interview-agent" -> "interview.initiate";
             case "a2a:platform-operations-agent" -> "agent.chat.use";
             default -> null;
         };
