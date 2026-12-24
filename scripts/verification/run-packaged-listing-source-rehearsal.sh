@@ -103,6 +103,10 @@ hr_linked_probe="${BK_HANDOFF_HR_LINKED_SAVE_NATIVE:-0}"
 hr_combined_probe="${BK_HANDOFF_HR_COMBINED_NATIVE:-0}"
 hr_repeat_probe="${BK_HANDOFF_HR_SUCCESSOR_REUSE_NATIVE:-0}"
 customer_role11_probe="${BK_CUSTOMER_ROLE11_NATIVE:-0}"
+customer_match12_probe="${BK_CUSTOMER_MATCH12_NATIVE:-0}"
+[[ "$customer_match12_probe" == 0 || ( "$customer_match12_probe" == 1 && "$mode" == --source-only
+    && "$hr_repeat_probe" == 0 && "$hr_complete_probe" == 0 && "$store_save_probe" == 0
+    && "$ucid45_probe" == 0 && "$registration_day_probe" == 0 ) ]] || exit 64
 customer_role11_migration_only="${BK_CUSTOMER_ROLE11_MIGRATION_ONLY:-0}"
 [[ "$customer_role11_probe" == 0 || ( "$customer_role11_probe" == 1 && "$hr_repeat_probe" == 1
     && "$mode" == --source-only && "$hr_complete_probe" == 1 ) ]] || exit 64
@@ -332,12 +336,12 @@ if [[ "$ucid45_probe" != 0 ]]; then
        -z "$(awk 'NF && $NF!="lo"{print $NF}' /proc/net/ipv6_route)" ]] || exit 64
     source "$p/packaged-ucid45-cutover.sh"
 fi
-if [[ "$store_save_probe" == 1 || "$hr_complete_probe" == 1 || "$ucid45_probe" == 1 ]]; then
+if [[ "$store_save_probe" == 1 || "$hr_complete_probe" == 1 || "$ucid45_probe" == 1 || "$customer_match12_probe" == 1 ]]; then
     native_auth=true; native_customer=true; native_listing=true; native_marketing=true; native_internal=true
     source "$p/packaged-sale-native-mysql.sh"
 fi
 live_sale=false
-if [[ "$mode" == --actual-sale-mq || "$store_save_probe" == 1 || "$hr_complete_probe" == 1 || "$ucid45_probe" == 1 ]]; then
+if [[ "$mode" == --actual-sale-mq || "$store_save_probe" == 1 || "$hr_complete_probe" == 1 || "$ucid45_probe" == 1 || "$customer_match12_probe" == 1 ]]; then
     live_sale=true
     source "$p/packaged-sale-runtime.sh"
 fi
@@ -375,7 +379,7 @@ wait_frontend_mq_app_rpc() {
         customer) port="$customerrpc" ;;
         listing) port="$listingrpc" ;;
         notification) port="$notificationrpc" ;;
-        gateway) [[ "$appointment_inbox" == 1 || "$application_v2_probe" == 1 || "$hr_v2_publication_probe" == 1 || "$ucid45_probe" == 1 ]] || return 0; port="$gwport" ;;
+        gateway) [[ "$appointment_inbox" == 1 || "$application_v2_probe" == 1 || "$hr_v2_publication_probe" == 1 || "$ucid45_probe" == 1 || "$customer_match12_probe" == 1 ]] || return 0; port="$gwport" ;;
         marketing) port="$marketingrpc" ;;
         memory) port="$memoryrpc" ;;
         agent) port="$agentrpc" ;;
@@ -409,7 +413,7 @@ register_packaged_app() {
     stored=("$@")
     app_names+=("$name")
     launch_packaged_app "$name"
-    if [[ -n "${BK_ONSALE_FRONTEND_DIR:-}" || "$appointment_inbox" == 1 || "$registration_day_probe" == 1 || "$store_save_probe" == 1 || "$hr_complete_probe" == 1 || "$ucid45_probe" == 1 ]]; then wait_frontend_mq_app_rpc "$name"; fi
+    if [[ -n "${BK_ONSALE_FRONTEND_DIR:-}" || "$appointment_inbox" == 1 || "$registration_day_probe" == 1 || "$store_save_probe" == 1 || "$hr_complete_probe" == 1 || "$ucid45_probe" == 1 || "$customer_match12_probe" == 1 ]]; then wait_frontend_mq_app_rpc "$name"; fi
 }
 stop_packaged_apps() {
     local name
@@ -684,7 +688,11 @@ print(*(s.getsockname()[1] for s in ss))
 PY
 )
 for fragment in auth-redis auth-agent-trust auth-a2a listing-a2a marketing-a2a; do : > "$w/$fragment.yaml"; done
-if "$live_sale"; then start_live_sale_dependencies; prepare_live_sale_yaml; fi
+if [[ "$customer_match12_probe" == 1 ]]; then
+    source "$p/packaged-customer-match12-native.sh"
+    customer_match12_prepare
+    customer_match12_redis
+elif "$live_sale"; then start_live_sale_dependencies; prepare_live_sale_yaml; fi
 if [[ "$promotion76_native" == 1 ]]; then
     if [[ "$studio41_approval_binding" == 1 ]]; then studio41_migration_rehearsal | tee -a "$logs/result.log"; fi
     promotion76_start_model
@@ -1179,8 +1187,8 @@ boot(){
       "${promotion76_provider_args[@]}" "$@"
 }
 viewing_month_customer_yaml=
-if [[ "$viewing_month_probe" == 1 || "$viewing_inbox_chain" == 1 ]]; then
-    # 仅在本轮隔离库配置 Customer 既有实看签入；Listing 沿用已有同一查询密钥信任。
+if [[ "$viewing_month_probe" == 1 || "$viewing_inbox_chain" == 1 || "$customer_match12_probe" == 1 ]]; then
+    # 本轮隔离真实 Customer 既有直接 Listing 阅读；不启动语义检索或外部模型。
     viewing_month_customer_yaml="  listing-read:
     key-id: inquiry-rehearsal
     signing-secret: $(cat "$w/inquiry-shared")"
@@ -1300,7 +1308,15 @@ names(){
         printf '%s\n' "-D$name=dubbo://[::1]:1/$name?check=false&lazy=true"
     done
 }
-mapfile -t unused < <(names A2aBeaconRpcService AuthPermissionRpcService NotificationRpcService ListingMasterRpcService ListingActualViewingRpcService ListingAppointmentHistoryRpcService ListingComparisonReportVerifyRpcService ListingDirectActualViewingRpcService)
+if [[ "$customer_match12_probe" == 1 ]]; then
+    mapfile -t unused < <(names A2aBeaconRpcService AuthPermissionRpcService NotificationRpcService ListingActualViewingRpcService ListingAppointmentHistoryRpcService ListingComparisonReportVerifyRpcService ListingDirectActualViewingRpcService)
+    endpoint=com.bkanent.common.rpc.ListingMasterRpcService
+    unused+=("-D$endpoint=dubbo://[::1]:$listingrpc/$endpoint?serialization=fastjson2ctor")
+    endpoint=com.bkanent.common.authz.AuthAuthorizationRpcService
+    unused+=("-D$endpoint=dubbo://[::1]:$authrpc/$endpoint?serialization=fastjson2ctor")
+else
+    mapfile -t unused < <(names A2aBeaconRpcService AuthPermissionRpcService NotificationRpcService ListingMasterRpcService ListingActualViewingRpcService ListingAppointmentHistoryRpcService ListingComparisonReportVerifyRpcService ListingDirectActualViewingRpcService)
+fi
 case_appointment_rpcs=()
 inquiry_rpc=com.bkanent.common.rpc.ListingInquiryVerifyRpcService
 if [[ "$appointment_probe" == 1 || "$case_selection" == 1 || "$appointment_inbox" == 1 ]]; then
@@ -1374,7 +1390,7 @@ fi
 if [[ "$appointment_inbox" == 1 ]]; then boot_appointment_inbox; fi
 name=com.bkanent.common.rpc.CustomerProfileVerifyRpcService
 ucid45_listing_protocol=()
-if [[ "$ucid45_probe" == 1 || "$promotion76_native" == 1 ]]; then
+if [[ "$ucid45_probe" == 1 || "$promotion76_native" == 1 || "$customer_match12_probe" == 1 ]]; then
     # 仅此回环联验固定两端构造器编解码；ListingMaster 提供方也必须公布同一白名单。
     ucid45_listing_protocol=(--dubbo.protocol.serialization=fastjson2ctor --dubbo.protocol.prefer-serialization=fastjson2ctor)
 fi
@@ -1510,6 +1526,11 @@ if [[ "$registration_day_probe" == 1 && "$handoff_admin_probe" == 0 ]]; then
         source "$p/packaged-registration-day-store-runtime.sh"
         verify_registration_day_store
     fi
+    exit 0
+fi
+if [[ "$customer_match12_probe" == 1 ]]; then
+    boot_packaged_gateway
+    customer_match12_verify
     exit 0
 fi
 if [[ "$appointment_inbox" == 1 && "$derivative_inbox" == 0 && "$hr_trade_void_probe" == 0 && "$sales22_waitlist_probe" == 0 ]]; then

@@ -61,7 +61,10 @@ class CustomerReadAuthorizationTest {
     @Test
     void exactProfileWideReadDoesNotExpandIndependentReadsEvenWithTheSameBroker() {
         customer(1L, 124L, 41L);
-        try (var ignored = CustomerAuthzScopeFixture.open(false, ALL_READS, BROKER)) {
+        var independent = new java.util.ArrayList<>(ALL_READS);
+        independent.remove("customer.match.all");
+        independent.add("customer.match.own");
+        try (var ignored = CustomerAuthzScopeFixture.open(false, independent, BROKER)) {
             var detail = management.getCustomerDetail(1L);
             assertThat(detail.profile().id()).isEqualTo(1L);
             assertThat(detail.followRecords()).isEmpty();
@@ -84,7 +87,9 @@ class CustomerReadAuthorizationTest {
         customer(3L, null, 82L);
         var ownProfile = new java.util.ArrayList<>(ALL_READS);
         ownProfile.remove("customer.read.all");
+        ownProfile.remove("customer.match.all");
         ownProfile.add("customer.read");
+        ownProfile.add("customer.match.own");
         try (var ignored = CustomerAuthzScopeFixture.open(false, ownProfile, BROKER)) {
             var user = new ListingReadClient.UserRead("123", null, AuthzRequestScope.requireCurrent());
             when(listings.authenticate()).thenReturn(user);
@@ -147,7 +152,7 @@ class CustomerReadAuthorizationTest {
     }
 
     @Test
-    void exactPlatformMatchDoesNotConferDetailOrOtherOperations() {
+    void exactMatchPermissionForAnyRoleDoesNotConferDetailOrOtherOperations() {
         customer(1L, 124L, 82L);
         try (var ignored = CustomerAuthzScopeFixture.open(true, List.of("customer.match.all"), Map.of())) {
             var user = new ListingReadClient.UserRead("123", null, AuthzRequestScope.requireCurrent());
@@ -157,10 +162,35 @@ class CustomerReadAuthorizationTest {
             verify(listings).search("天河", user);
             denied(() -> management.getCustomerDetail(1L));
         }
-        try (var ignored = CustomerAuthzScopeFixture.open(false, ALL_READS, BROKER)) {
+        try (var ignored = CustomerAuthzScopeFixture.open(false, List.of("customer.match.all"), BROKER)) {
+            var user = new ListingReadClient.UserRead("123", null, AuthzRequestScope.requireCurrent());
+            when(listings.authenticate()).thenReturn(user);
+            management.matchListings(1L);
+            verify(listings, times(2)).authenticate();
+            verify(listings).search("天河", user);
+            denied(() -> management.getCustomerDetail(1L));
+        }
+        try (var ignored = CustomerAuthzScopeFixture.open(false, List.of("customer.read.all", "customer.match.own"), BROKER)) {
             denied(() -> management.matchListings(1L));
         }
+        try (var ignored = CustomerAuthzScopeFixture.open(true, List.of("customer.match.own"), BROKER)) {
+            denied(() -> management.matchListings(1L));
+        }
+        verify(customers, times(2)).requireCurrentProfileRoleRead(any(CustomerEntity.class),
+                eq("customer.match.all"),eq("customer.match.all"));
         verifyNoMoreInteractions(listings);
+    }
+
+    @Test
+    void roleOrCompanySourceFailureStopsBeforeListingRpcEvenForExplicitMatchRole() {
+        customer(1L, 124L, 82L);
+        doThrow(new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE)).when(customers)
+                .requireCurrentProfileRoleRead(any(CustomerEntity.class),eq("customer.match.all"),eq("customer.match.all"));
+        try (var ignored = CustomerAuthzScopeFixture.open(false, List.of("customer.match.all"), BROKER)) {
+            assertThat(assertThrows(AuthzException.class,() -> management.matchListings(1L)).code())
+                    .isEqualTo(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        }
+        verifyNoInteractions(listings);
     }
 
     @Test

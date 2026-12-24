@@ -2487,6 +2487,8 @@ Auth、Gateway Docker readiness 均为健康；运行容器实际装载的 Auth/
 
 **2026-12-24 用户明确修订（仅客户档案 1.1）**：有效角色明确持有 `customer.read.all` 即可在现行同公司范围跨负责人读取档案列表、搜索、详情，不额外要求管理员角色，不按管理员身份自动授予。该部分已按 [1.1 最终隔离实证](../openspec/changes/align-customer-matching-boundaries/evidence/1.1-single-role-foundation.md) 真实验收；上方原修复是历史规则，不应用为本项当前权限条件。匹配、独立子资料、历史产物及未来范围仍按各自现行约束和后续 1.2 核验，KI 保持 OPEN。
 
+**2026-12-24 用户确认修订（1.2 当前同步匹配）**：仅当前有效明确 `customer.match.all` 和已证实的同公司资源范围可跨负责人匹配；管理员身份不自动授予、也不是另加门槛。档案全读不授予匹配，匹配不授予档案全读或写入。真实买方原公司通过建档起点或原店证据核验，矛盾或跨负责人无证拒绝。原本人关系无原公司证据保留既有路径而不补猜。已按 [1.2 最终隔离实证](../openspec/changes/align-customer-matching-boundaries/evidence/1.2-synchronous-matching-authorization.md) 验收同步入口；上方管理员条件属于旧规则。尚未验收的持久产物、历史来源、对话入口及其他独立授权不由本项替代，KI 保持 OPEN；匹配硬筛选和结果语义仍按后续任务处理。
+
 ## KI-297 [OPEN·P2] 房客匹配缺少明确的买方输入和空结果语义
 
 **发现日期与依据**：2026-11-26。`CustomerManagementServiceImpl.matchListings` 未检查客户类型为 `CUSTOMER`，区域及户型都为空时直接返回空列表，实际查询无候选也返回空列表。`CustomerMatchResponse` 只有客户、房源、理由及分数，调用方无法区分这两类空结果。登记校验只检查类型、姓名及手机号。

@@ -225,7 +225,7 @@ SQL
         else
             [[ "$(sale_mysql_root -e 'SELECT COUNT(*) FROM bk_customer.customer_profile')" == 0 ]]
         fi
-        if [[ "${hr_complete_probe:-0}" != 1 && "${ucid45_probe:-0}" != 1 ]]; then
+        if [[ "${hr_complete_probe:-0}" != 1 && "${ucid45_probe:-0}" != 1 && "${customer_match12_probe:-0}" != 1 ]]; then
             sale_mysql_root bk_customer < "$p/packaged-listing-fixtures/customer-profiles.sql"
         fi
         customerdb="jdbc:mysql://127.0.0.1:$mysql_port/bk_customer?sslMode=DISABLED&allowPublicKeyRetrieval=true&connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true"

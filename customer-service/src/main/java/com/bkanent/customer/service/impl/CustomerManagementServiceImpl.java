@@ -509,13 +509,13 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
         String operation = action.requireOperation();
         CustomerEntity customer = loadCustomer(customerId);
         action.requireAccess(customer, operation);
-        if (action == ReadAction.PROFILE)
+        if (action == ReadAction.PROFILE || action == ReadAction.MATCH)
             customerDomainService.requireCurrentProfileRoleRead(customer, operation,
                     action.acrossOwners(operation) ? action.all : null);
         return customer;
     }
 
-    /** 客户档案读取按本项明确有效权限；其他业务读取仍维持其当前独立边界。 */
+    /** 档案和匹配读取各按本项明确有效权限；其他业务读取仍维持其当前独立边界。 */
     private enum ReadAction {
         PROFILE("customer.read", "customer.read.all"),
         MATCH("customer.match.own", "customer.match.all"),
@@ -538,9 +538,9 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
         }
 
         boolean acrossOwners(String operation) {
-            // 用户已确认：档案全量查看权限配置到有效角色即可，本项不再依赖管理员角色名称。
-            // 匹配、跟进、委托、收藏等独立领域本轮不改变既有准入。
-            return all.equals(operation) && (this == PROFILE || AuthzRequestScope.businessAdmin());
+            // 档案与匹配各自依赖明确有效角色权限，不能由档案全读推导匹配全量使用。
+            // 跟进、委托、收藏等独立领域本轮不改变既有准入。
+            return all.equals(operation) && (this == PROFILE || this == MATCH || AuthzRequestScope.businessAdmin());
         }
 
         void requireAccess(CustomerEntity customer, String operation) {

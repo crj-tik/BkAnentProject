@@ -156,6 +156,58 @@ class CustomerProfileOriginalStoreHttpTest {
         assertNull(jdbc.queryForObject("SELECT created_by_user_id FROM customer_profile_role WHERE profile_id=91",Long.class));
     }
 
+    @Test void buyerMatchScopeRequiresExistingCompanyEvidenceForCrossOwnerNotAnAdministratorName() {
+        send(signed("CUSTOMER",ACTOR_A,BROKER_A,501L,BROKER_A,false));
+        send(signed("CUSTOMER",ACTOR_A,BROKER_A,null,BROKER_A,false));
+        send(signed("OWNER",ACTOR_A,BROKER_A,501L,BROKER_A,false));
+        // 历史无公司证据的受控旧行，仅用于负例，不制造原公司起点。
+        jdbc.update("INSERT INTO customer_profile VALUES (90,'CUSTOMER',3,123,41,0)");
+        jdbc.update("INSERT INTO customer_profile_role VALUES (90,'CUSTOMER',123,41,1,'LEGACY_OBSERVED',NULL)");
+        assertEquals(2,count("customer_profile_creation_origin"));
+        assertEquals(0,jdbc.queryForObject("SELECT COUNT(*) FROM customer_profile_creation_origin WHERE profile_id=90",Integer.class));
+        assertEquals(0,jdbc.queryForObject("SELECT COUNT(*) FROM customer_profile_original_store WHERE profile_id=90",Integer.class));
+        var roles = new CustomerProfileRoleStore(jdbc);
+        var buyer = new CustomerEntity();
+        buyer.setId(101L); buyer.setProfileType("CUSTOMER");
+        buyer.setOwnerUserId(ACTOR_A); buyer.setBrokerId(BROKER_A);
+        try (var ignored=signed("CUSTOMER",ACTOR_B,BROKER_B,502L,BROKER_B,false,COMPANY,
+                List.of("customer.match.all")).open().get()) {
+            assertDoesNotThrow(() -> roles.requireRead(buyer,"customer.match.all","customer.match.all"));
+            buyer.setId(102L); // 无原店但有真实买方建档公司起点，仍同公司可用。
+            assertDoesNotThrow(() -> roles.requireRead(buyer,"customer.match.all","customer.match.all"));
+            buyer.setId(90L);
+            assertEquals(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE,assertThrows(AuthzException.class,
+                    () -> roles.requireRead(buyer,"customer.match.all","customer.match.all")).code());
+            buyer.setId(103L); buyer.setProfileType("OWNER");
+            assertEquals(AuthzErrorCode.PERMISSION_DENIED,assertThrows(AuthzException.class,
+                    () -> roles.requireRead(buyer,"customer.match.all","customer.match.all")).code());
+        }
+        buyer.setId(101L); buyer.setProfileType("CUSTOMER");
+        try (var ignored=signed("CUSTOMER",ACTOR_B,BROKER_B,503L,BROKER_B,true,COMPANY+1,
+                List.of("customer.match.all")).open().get()) {
+            assertEquals(AuthzErrorCode.PERMISSION_DENIED,assertThrows(AuthzException.class,
+                    () -> roles.requireRead(buyer,"customer.match.all","customer.match.all")).code());
+        }
+        try (var ignored=signed("CUSTOMER",ACTOR_A,BROKER_A,503L,BROKER_A,false,COMPANY+1,
+                List.of("customer.match.own")).open().get()) {
+            assertEquals(AuthzErrorCode.PERMISSION_DENIED,assertThrows(AuthzException.class,
+                    () -> roles.requireRead(buyer,"customer.match.own",null)).code());
+        }
+        buyer.setId(90L);
+        try (var ignored=signed("CUSTOMER",ACTOR_A,BROKER_A,null,BROKER_A,false,COMPANY,
+                List.of("customer.match.own")).open().get()) {
+            assertDoesNotThrow(() -> roles.requireRead(buyer,"customer.match.own",null));
+        }
+        // 只在本受控H2夹具构造矛盾证据；不准覆盖一方真源通过授权。
+        jdbc.update("UPDATE customer_profile_original_store SET company_id=? WHERE profile_id=101",COMPANY+1);
+        buyer.setId(101L);
+        try (var ignored=signed("CUSTOMER",ACTOR_B,BROKER_B,502L,BROKER_B,false,COMPANY,
+                List.of("customer.match.all")).open().get()) {
+            assertEquals(AuthzErrorCode.CONTEXT_CONFLICT,assertThrows(AuthzException.class,
+                    () -> roles.requireRead(buyer,"customer.match.all","customer.match.all")).code());
+        }
+    }
+
     private int count(String table) { return jdbc.queryForObject("SELECT COUNT(*) FROM " + table,Integer.class); }
     private void send(Signed request) {
         tx.executeWithoutResult(state -> {
@@ -169,9 +221,14 @@ class CustomerProfileOriginalStoreHttpTest {
     }
 
     private Signed signed(String type,long actor,long broker,Long store,long requestedBroker,boolean admin) {
+        return signed(type,actor,broker,store,requestedBroker,admin,COMPANY,List.of(CREATE));
+    }
+
+    private Signed signed(String type,long actor,long broker,Long store,long requestedBroker,boolean admin,
+                          long company,List<String> operations) {
         var body = ("{\"profileType\":\""+type+"\",\"name\":\"合成客户\",\"mobile\":\"000000\",\"brokerId\":"+requestedBroker+"}")
                 .getBytes(StandardCharsets.UTF_8);
-        var identities = new HashMap<>(Map.of(AuthzContract.COMPANY_IDENTITY,COMPANY,"BROKER",broker,"STORE",9999L));
+        var identities = new HashMap<>(Map.of(AuthzContract.COMPANY_IDENTITY,company,"BROKER",broker,"STORE",9999L));
         if (store != null) identities.put(AuthzContract.ORG_STORE_IDENTITY,store);
         long now=Instant.now().getEpochSecond();
         byte[] nonceBytes = new byte[32];
@@ -179,10 +236,10 @@ class CustomerProfileOriginalStoreHttpTest {
         String nonce=Base64.getUrlEncoder().withoutPadding().encodeToString(nonceBytes);
         String digest=AuthzCanonicalHash.bodyHash(body), who=Long.toString(actor),id=UUID.randomUUID().toString();
         var binding=new RequestBinding("gateway","customer-service","POST",PATH,PATH,List.of(),id,null,null,digest,digest,nonce,now,now+30);
-        var snapshot=AuthzSignature.sign(new AuthorizationSnapshot(who,1,1,admin,List.of(CREATE),null,identities,
+        var snapshot=AuthzSignature.sign(new AuthorizationSnapshot(who,1,1,admin,operations,null,identities,
                 AuthzContract.ALGORITHM,KEY,null),key.getPrivate());
         String permission=AuthzCanonicalHash.snapshotHash(snapshot);
-        var context=AuthzSignature.sign(new AuthorizationContext(who,1,0,permission,List.of(CREATE),"customer-service",id,
+        var context=AuthzSignature.sign(new AuthorizationContext(who,1,0,permission,operations,"customer-service",id,
                 null,null,digest,AuthzCanonicalHash.resolveRequestHash(TOKEN,binding),nonce,now,now+30,now+30,identities,
                 AuthzContract.ALGORITHM,KEY,null),key.getPrivate());
         var freshness=AuthzSignature.sign(new AuthzFreshness(who,1,0,AuthorizationStatus.ACTIVE,permission,now,now+30,nonce,
