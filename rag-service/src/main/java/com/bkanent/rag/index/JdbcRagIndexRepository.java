@@ -1,16 +1,19 @@
 package com.bkanent.rag.index;
 
 import com.bkanent.common.rag.RagErrorCode;
+import com.bkanent.common.rag.RagException;
 import com.bkanent.common.rag.RagIndexState;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import javax.sql.DataSource;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.PreparedStatementCallback;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
@@ -19,6 +22,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 /** All external values are JDBC parameters; table/column names are fixed control-schema names. */
 public final class JdbcRagIndexRepository {
     static final int VISIBILITY_BATCH_SIZE = 100;
+    private static final String DOCUMENT_SQL = "SELECT * FROM rag_document_state WHERE space_id=? AND document_id=?";
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transaction;
 
@@ -45,8 +49,34 @@ public final class JdbcRagIndexRepository {
     }
 
     Optional<LedgerDocument> document(String space, String id) {
-        return jdbc.query("SELECT * FROM rag_document_state WHERE space_id=? AND document_id=?",
-                DOCUMENT_MAPPER, space, id).stream().findFirst();
+        return jdbc.query(DOCUMENT_SQL, DOCUMENT_MAPPER, space, id).stream().findFirst();
+    }
+
+    List<Optional<LedgerDocument>> readIndividually(String space, List<String> ids) {
+        if (ids.isEmpty()) return List.of();
+        if (ids.size() == 1) return List.of(document(space, ids.get(0)));
+        if (ids.size() > VISIBILITY_BATCH_SIZE) throw new IllegalArgumentException("账本读取超出单批上限");
+        PreparedStatementCallback<List<Optional<LedgerDocument>>> read = statement -> {
+            // KI-430 只在自动提交时复用连接。不建立跨命中的事务快照，每次执行前关闭上一份结果集。
+            int count = statement.getConnection().getAutoCommit() ? ids.size() : 1;
+            var rows = new ArrayList<Optional<LedgerDocument>>(ids.size());
+            statement.setString(1, space);
+            for (int i = 0; i < count; i++) {
+                if (Thread.currentThread().isInterrupted()) throw new RagException(RagErrorCode.TIMEOUT);
+                statement.setString(2, ids.get(i));
+                try (var rs = statement.executeQuery()) {
+                    rows.add(rs.next() ? Optional.of(DOCUMENT_MAPPER.mapRow(rs, 0)) : Optional.empty());
+                }
+            }
+            return rows;
+        };
+        var rows = java.util.Objects.requireNonNull(jdbc.execute(DOCUMENT_SQL, read));
+        // 非自动提交只读首条，归还连接后沿用逐次借还。任何一条执行失败都不回退重试。
+        for (int i = rows.size(); i < ids.size(); i++) {
+            if (Thread.currentThread().isInterrupted()) throw new RagException(RagErrorCode.TIMEOUT);
+            rows.add(document(space, ids.get(i)));
+        }
+        return rows;
     }
 
     List<LedgerDocument> documents(String space, List<String> ids) {

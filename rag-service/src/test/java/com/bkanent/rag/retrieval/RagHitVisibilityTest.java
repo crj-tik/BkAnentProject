@@ -43,6 +43,22 @@ class RagHitVisibilityTest {
     }
 
     @Test
+    void privateHitsKeepIndependentDecisionsForTheSameDocumentInBothModes() {
+        var definition = mock(RagSpaceDefinition.class);
+        when(definition.spaceId()).thenReturn("memory.private");
+        when(definition.candidateAuthorizationRequired()).thenReturn(true);
+        var hits = List.of(keyword.candidate(), vector.candidate());
+        when(ledger.visibleIndividually("memory.private", hits)).thenReturn(List.of(true, false));
+        for (var mode : List.of("single", "batch-v1")) {
+            var result = new RagHitVisibility(ledger, mode).check(definition, query, List.of(keyword), List.of(vector));
+            assertEquals(List.of(keyword), result.keywords());
+            assertTrue(result.vectors().isEmpty());
+        }
+        verify(ledger, times(2)).visibleIndividually("memory.private", hits);
+        verifyNoMoreInteractions(ledger);
+    }
+
+    @Test
     void failedBatchStopsBeforeRerankWithoutRetryOrSingleReads() {
         when(ledger.visibleBatch(anyString(), anyList())).thenThrow(new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE));
         var reranker = mock(RagRetrievalService.Rerank.class);

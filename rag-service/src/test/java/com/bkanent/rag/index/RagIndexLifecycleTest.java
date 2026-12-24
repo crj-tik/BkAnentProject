@@ -3,6 +3,9 @@ package com.bkanent.rag.index;
 import com.bkanent.common.rag.*;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneId;
@@ -23,8 +26,13 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.jdbc.datasource.DelegatingDataSource;
 import org.springframework.transaction.support.TransactionTemplate;
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
 
 class RagIndexLifecycleTest {
     private JdbcDataSource dataSource;
@@ -306,6 +314,84 @@ class RagIndexLifecycleTest {
         assertEquals(1,status(e).vector().attempts());
         assertEquals(clock.instant().plusSeconds(1),status(e).vector().nextRetryAt());
         assertTrue(alerts.isEmpty());
+    }
+
+    @Test
+    void perHitChecksObserveWithdrawalBetweenExecutionsAndNeverRetryAFailedRead() throws Exception {
+        var event = upsert("first", "listing:1", 1, "current");
+        service.submit(event);
+        worker.runBatch(10);
+        var same = candidate(event);
+        for (boolean fail : List.of(false, true)) {
+            jdbc.update("UPDATE rag_document_state SET tombstone=FALSE WHERE document_id=?", event.documentId());
+            var opened = new ArrayList<Connection>();
+            var reads = new AtomicInteger();
+            var monitored = new DelegatingDataSource(dataSource) {
+                @Override public Connection getConnection() throws SQLException {
+                    var physical = super.getConnection();
+                    opened.add(physical);
+                    var connection = mock(Connection.class, delegatesTo(physical));
+                    doAnswer(call -> {
+                        var prepared = physical.prepareStatement(call.getArgument(0, String.class));
+                        var statement = mock(PreparedStatement.class, delegatesTo(prepared));
+                        doAnswer(execution -> {
+                            if (reads.incrementAndGet() == 2) {
+                                // 两路命中同键。在第二次执行前用独立连接提交撤回，不得复用首次可见性。
+                                if (fail) throw new SQLException("第二路单查失败");
+                                jdbc.update("UPDATE rag_document_state SET tombstone=TRUE WHERE document_id=?",
+                                        event.documentId());
+                            }
+                            return prepared.executeQuery();
+                        }).when(statement).executeQuery();
+                        return statement;
+                    }).when(connection).prepareStatement(anyString());
+                    return connection;
+                }
+            };
+            var checked = new RagIndexService(new JdbcRagIndexRepository(monitored));
+            if (fail) {
+                var error = assertThrows(RagException.class, () -> checked.visibleIndividually(
+                        event.spaceId(), List.of(same, same, same)));
+                assertEquals(RagErrorCode.DEPENDENCY_UNAVAILABLE, error.code());
+            } else {
+                assertEquals(List.of(true, false), checked.visibleIndividually(event.spaceId(), List.of(same, same)));
+            }
+            assertEquals(2, reads.get());
+            assertEquals(1, opened.size());
+            assertTrue(opened.get(0).isClosed());
+        }
+    }
+
+    @Test
+    void individualReadsKeepOrderAcrossChunksAndDoNotChangeTransactionMode() {
+        var event = upsert("first", "listing:1", 1, "current");
+        service.submit(event);
+        worker.runBatch(10);
+        var hit = candidate(event);
+        var missing = candidate(upsert("other", "listing:2", 1, "missing"));
+        var badHash = candidate(event, 1, "0".repeat(64), event.schemaVersion());
+        var opened = new AtomicInteger();
+        var monitored = new DelegatingDataSource(dataSource) {
+            @Override public Connection getConnection() throws SQLException {
+                var connection = super.getConnection();
+                connection.setAutoCommit(false);
+                opened.incrementAndGet();
+                return connection;
+            }
+        };
+        var checked = new RagIndexService(new JdbcRagIndexRepository(monitored));
+        assertEquals(List.of(), checked.visibleIndividually(event.spaceId(), List.of()));
+        assertEquals(0, opened.get());
+        assertEquals(List.of(true, false, false, true), checked.visibleIndividually(
+                event.spaceId(), List.of(hit, missing, badHash, hit)));
+        assertEquals(4, opened.get());
+        var candidates = new ArrayList<>(java.util.Collections.nCopies(100, hit));
+        candidates.add(missing);
+        candidates.add(hit);
+        var allowed = service.visibleIndividually(event.spaceId(), candidates);
+        assertEquals(102, allowed.size());
+        assertEquals(101, allowed.stream().filter(Boolean::booleanValue).count());
+        assertFalse(allowed.get(100));
     }
 
     @Test

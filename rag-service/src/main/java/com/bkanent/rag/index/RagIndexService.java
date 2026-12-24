@@ -3,6 +3,7 @@ package com.bkanent.rag.index;
 import com.bkanent.common.rag.*;
 import java.time.Clock;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -124,6 +125,25 @@ public final class RagIndexService {
         if (candidate == null) { return false; }
         return database(() -> repository.document(spaceId, candidate.documentId())
                 .map(d -> matches(d, candidate)).orElse(false));
+    }
+
+    /** 私有记忆仍逐条执行单查。两路命中同一个文档也不得合并、缓存或借用另一条的可见性。 */
+    public List<Boolean> visibleIndividually(String spaceId, List<RagCandidate> candidates) {
+        IndexPayloadCodec.identifier(spaceId, 128, "spaceId");
+        var hits = List.copyOf(candidates);
+        return database(() -> {
+            var allowed = new ArrayList<Boolean>(hits.size());
+            int size = JdbcRagIndexRepository.VISIBILITY_BATCH_SIZE;
+            for (int start = 0; start < hits.size(); start += size) {
+                var group = hits.subList(start, Math.min(hits.size(), start + size));
+                var rows = repository.readIndividually(spaceId, group.stream().map(RagCandidate::documentId).toList());
+                if (rows.size() != group.size()) throw ledgerUnavailable();
+                for (int i = 0; i < group.size(); i++) {
+                    allowed.add(matches(rows.get(i).orElse(null), group.get(i)));
+                }
+            }
+            return List.copyOf(allowed);
+        });
     }
 
     /** 同一授权空间内只合并读键。返回值按输入位置对应命中，同文档的旧版不能借新版通过。 */

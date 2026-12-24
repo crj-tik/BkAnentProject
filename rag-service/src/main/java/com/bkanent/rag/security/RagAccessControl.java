@@ -11,6 +11,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 /** Trusted key AND active authoritative role AND owner-signed scope; no user/service name shortcuts. */
@@ -121,11 +122,27 @@ public final class RagAccessControl {
         return new SearchAccess(mandatory, started, now + remaining);
     }
 
-    /** Memory v2 has a separate, short-lived signed scope and never falls through legacy/user search. */
+    /** 私有记忆使用独立的短期签名范围，不进入普通用户检索。 */
     public List<RagFilter> searchMemory(RagSearchRequest request, RagAuthEnvelope envelope,
-                                        com.bkanent.common.rag.MemoryRagAuthorizationScope scope) {
+                                        MemoryRagAuthorizationScope scope) {
         RagSpaceDefinition space = registry.require(request.spaceId());
+        return memoryFilters(space, request, envelope, scope, RagCanonicalHash.requestHash(request));
+    }
+
+    public RagSearchResponse withMemoryAccess(RagSearchRequest request, RagAuthEnvelope envelope,
+            MemoryRagAuthorizationScope scope, Function<List<RagFilter>, RagSearchResponse> search) {
+        var space = registry.require(request.spaceId());
+        // KI-430 只复用本次不可变请求的服务端摘要。返回前重新取空间、验签、验时，范围仍独立绑定原请求。
         String hash = RagCanonicalHash.requestHash(request);
+        var mandatory = memoryFilters(space, request, envelope, scope, hash);
+        var response = search.apply(mandatory);
+        var current = memoryFilters(registry.require(request.spaceId()), request, envelope, scope, hash);
+        require(mandatory.equals(current));
+        return response;
+    }
+
+    private List<RagFilter> memoryFilters(RagSpaceDefinition space, RagSearchRequest request,
+            RagAuthEnvelope envelope, MemoryRagAuthorizationScope scope, String hash) {
         RagSigningKey caller = verify(space, envelope, null, RagOperation.MEMORY_SEARCH, request.requestId(), hash);
         require(envelope.actorMode() == RagActorMode.SERVICE && "memory-service".equals(caller.callerService())
                 && space.candidateAuthorizationRequired() && Objects.equals(space.ownerDomain(), caller.ownerDomain()));

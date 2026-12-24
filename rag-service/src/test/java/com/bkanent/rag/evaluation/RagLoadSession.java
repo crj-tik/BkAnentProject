@@ -28,6 +28,7 @@ final class RagLoadSession implements AutoCloseable {
     private final Map<String, RagSearchRequest> requests = new HashMap<>();
     private final Map<RagRecallMode, RecallHit> memory;
     private final RagReplayFixture fixture;
+    private final RagLoadLedger ledgerSource;
     private final RagRetrievalService service;
     private final RagLoadTrace.Workers workers;
     private final boolean versioned;
@@ -38,6 +39,10 @@ final class RagLoadSession implements AutoCloseable {
     private final CountDownLatch resume = new CountDownLatch(1);
 
     RagLoadSession(Path root, boolean enhanced, boolean versioned) throws Exception {
+        this(root, enhanced, versioned, true);
+    }
+
+    RagLoadSession(Path root, boolean enhanced, boolean versioned, boolean pooled) throws Exception {
         this.versioned = versioned;
         this.enhanced = enhanced;
         for (var row : JSON.readValue(root.resolve("dev/queries.json").toFile(), Query[].class)) {
@@ -54,8 +59,17 @@ final class RagLoadSession implements AutoCloseable {
                             "sourceVersion", RagValue.number(1), "sourceHash", RagValue.string(hash),
                             "blockId", RagValue.string("a"), "dimensionId", RagValue.string("traffic"),
                             "fragmentIndex", RagValue.number(0), "fragmentCount", RagValue.number(1))));
-            service = create();
-            workers = RagLoadTrace.Workers.install(service, enhanced);
+            // 统计监听使用夹具连接安装，避免将监测自身计入被测数据源。
+            new org.springframework.jdbc.core.JdbcTemplate(fixture.ledgerSource()).execute(
+                    "SET DATABASE_EVENT_LISTENER '" + RagLoadTrace.LedgerStatements.class.getName() + "'");
+            ledgerSource = new RagLoadLedger(fixture.ledgerSource(), pooled);
+            try {
+                service = create();
+                workers = RagLoadTrace.Workers.install(service, enhanced);
+            } catch (Exception | Error failure) {
+                ledgerSource.close();
+                throw failure;
+            }
         } catch (Exception | Error failure) {
             fixture.close();
             throw failure;
@@ -120,7 +134,7 @@ final class RagLoadSession implements AutoCloseable {
                 trace.add("permitNs", System.nanoTime() - start);
             }
         }, key);
-        var ledger = new RagIndexService(new JdbcRagIndexRepository(RagLoadTrace.measured(fixture.ledgerSource())));
+        var ledger = new RagIndexService(new JdbcRagIndexRepository(RagLoadTrace.measured(ledgerSource.source)));
         // 只调用各版生产装配构造器，不能把当前代码关闭开关后标成原版 A。
         var constructor = Arrays.stream(RagRetrievalService.class.getConstructors())
                 .filter(c -> c.getParameterTypes()[1] == ElasticsearchProjectionStore.class).findFirst().orElseThrow();
@@ -233,9 +247,25 @@ final class RagLoadSession implements AutoCloseable {
         return trace;
     }
 
+    int poolSize() { return ledgerSource.size(); }
+    long connections() { return ledgerSource.opened(); }
+    long pointReads() { return fixture.pointReads(); }
+
+    void warmLedger(int reads) {
+        // KI-430 批读让两版在相同请求数下触发的单查次数不同。两侧独立、等量预热同一条真实查询。
+        long before = pointReads();
+        long opened = connections();
+        var ledger = new RagIndexService(new JdbcRagIndexRepository(ledgerSource.source));
+        var candidate = memory.get(RagRecallMode.KEYWORD).candidate();
+        for (int i = 0; i < reads; i++) assertTrue(ledger.visible(PRIVATE, candidate));
+        assertEquals(reads, pointReads() - before);
+        ledgerSource.check(opened, reads);
+    }
+
     List<RagLoadTrace> run(List<Step> steps) throws Exception {
         var traces = new ArrayList<RagLoadTrace>();
         long before = fixture.ledgerReads();
+        long connections = connections();
         for (int i = 0; i < steps.size();) {
             int concurrency = steps.get(i).concurrency();
             assertTrue(concurrency >= 1 && concurrency <= 4);
@@ -248,7 +278,9 @@ final class RagLoadSession implements AutoCloseable {
         }
         workers.drain();
         traces.forEach(RagLoadTrace::check);
-        assertEquals(fixture.ledgerReads() - before, traces.stream().mapToLong(t -> t.get("sql")).sum());
+        long reads = fixture.ledgerReads() - before;
+        assertEquals(reads, traces.stream().mapToLong(t -> t.get("sql")).sum());
+        ledgerSource.check(connections, traces.stream().mapToLong(t -> t.get("borrows")).sum());
         return traces;
     }
 
@@ -260,6 +292,7 @@ final class RagLoadSession implements AutoCloseable {
             assertTrue(workers.awaitTermination(5, SECONDS));
             workers.drain();
         } finally {
+            ledgerSource.close();
             fixture.close();
         }
     }

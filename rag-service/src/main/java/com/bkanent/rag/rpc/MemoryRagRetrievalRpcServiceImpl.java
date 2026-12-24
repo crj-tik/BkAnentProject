@@ -20,11 +20,7 @@ public class MemoryRagRetrievalRpcServiceImpl implements MemoryRagRetrievalRpcSe
     @Override public RagSearchResponse search(RagSearchRequest request, RagAuthEnvelope authentication,
             MemoryRagAuthorizationScope scope) {
         if (request == null) throw new RagException(RagErrorCode.INVALID_ARGUMENT, "request");
-        var mandatory = access.searchMemory(request.normalized(), authentication, scope);
-        RagSearchResponse response = retrieval.search(request, mandatory, scope);
-        if (!mandatory.equals(access.searchMemory(request.normalized(), authentication, scope))) {
-            throw new RagException(RagErrorCode.FORBIDDEN);
-        }
-        return response;
+        return access.withMemoryAccess(request.normalized(), authentication, scope,
+                mandatory -> retrieval.search(request, mandatory, scope));
     }
 }

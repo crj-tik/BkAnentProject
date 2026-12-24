@@ -78,14 +78,22 @@ final class RagLoadTrace {
         inFlight.decrementAndGet();
     }
 
+    /** 每次实际执行都由本地 H2 独立计数，包括同一条预编译语句的再次执行。 */
+    public static final class LedgerStatements implements org.h2.api.DatabaseEventListener {
+        @Override public void setProgress(int state, String sql, long current, long max) {
+            if (state != STATE_STATEMENT_END || !sql.startsWith("SELECT * FROM rag_document_state WHERE space_id=")) return;
+            var trace = CURRENT.get();
+            if (trace != null) trace.add("sql", 1);
+        }
+    }
+
     static DataSource measured(DataSource database) {
         return new DelegatingDataSource(database) {
             @Override public Connection getConnection() throws SQLException {
                 var trace = current();
                 if (SQL_START.get() == null) SQL_START.set(System.nanoTime());
                 if (trace.fault.equals("ledger")) throw new SQLException("合成账本故障");
-                // 当前可见性查询每条 SQL 单独取一次连接，每轮再与 H2 实际 SELECT 总数交叉核对。
-                trace.add("sql", 1);
+                trace.add("borrows", 1);
                 long start = System.nanoTime();
                 try {
                     return super.getConnection();

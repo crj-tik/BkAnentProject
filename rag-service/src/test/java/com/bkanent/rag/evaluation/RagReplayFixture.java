@@ -34,7 +34,8 @@ final class RagReplayFixture implements AutoCloseable, RagSpaceRegistry {
     private final RagSpaceDefinition space;
     private final Map<String, RagSpaceDefinition> templates;
     private final Map<String, RagSpaceDefinition> memorySpaces = new HashMap<>();
-    private final Map<RagRecallMode, List<RecallHit>> projections = new EnumMap<>(RagRecallMode.class);
+    private record Projection(RecallHit hit, String neighborhood) { }
+    private final Map<RagRecallMode, List<Projection>> projections = new EnumMap<>(RagRecallMode.class);
     final RagIndexService ledger;
 
     RagReplayFixture(Path root) throws IOException, SQLException {
@@ -98,8 +99,11 @@ final class RagReplayFixture implements AutoCloseable, RagSpaceRegistry {
             var metadata = ProjectionCodec.metadata(new IndexDocument(event, ""), space);
             double score = mode == RagRecallMode.KEYWORD ? 1000 - projections.get(mode).size()
                     : (projections.get(mode).size() + 1) / 120.0;
-            projections.get(mode).add(ProjectionCodec.hit(ProjectionCodec.physicalId(home.documentId()),
-                    source.document().content(), metadata, score, mode, space));
+            var hit = ProjectionCodec.hit(ProjectionCodec.physicalId(home.documentId()),
+                    source.document().content(), metadata, score, mode, space);
+            // 只提取当前投影自己的静态标题字段。不得跨路借用较新修订，也不缓存查询或授权结果。
+            String neighborhood = hit.candidate().metadata().get("title").scalar().split("·")[0];
+            projections.get(mode).add(new Projection(hit, neighborhood));
         }
     }
 
@@ -129,8 +133,8 @@ final class RagReplayFixture implements AutoCloseable, RagSpaceRegistry {
         if (jdbc.queryForObject("SELECT COUNT(*) FROM rag_document_state", Integer.class) != 120) {
             throw new IllegalStateException("开发组装载不全");
         }
-        for (List<RecallHit> route : projections.values()) {
-            long visible = route.stream().map(RecallHit::candidate).filter(c -> ledger.visible(SPACE, c))
+        for (List<Projection> route : projections.values()) {
+            long visible = route.stream().map(Projection::hit).map(RecallHit::candidate).filter(c -> ledger.visible(SPACE, c))
                     .filter(c -> "true".equals(c.metadata().get("active").scalar())).count();
             if (route.size() != 110 || visible != 80) throw new IllegalStateException("离线双路水位不符");
         }
@@ -138,6 +142,13 @@ final class RagReplayFixture implements AutoCloseable, RagSpaceRegistry {
 
     /** 供本地负载测试对只读账本逐次计数，仍使用本轮的隔离 H2 数据库。 */
     javax.sql.DataSource ledgerSource() { return db; }
+
+    long pointReads() {
+        return jdbc.queryForObject("""
+                SELECT COALESCE(SUM(EXECUTION_COUNT),0) FROM INFORMATION_SCHEMA.QUERY_STATISTICS
+                WHERE SQL_STATEMENT = 'SELECT * FROM rag_document_state WHERE space_id=? AND document_id=?'
+                """, Long.class);
+    }
 
     long ledgerReads() {
         return jdbc.queryForObject("""
@@ -159,10 +170,11 @@ final class RagReplayFixture implements AutoCloseable, RagSpaceRegistry {
     List<RecallHit> recall(RagRecallMode mode, String query, List<RagFilter> filters, int limit) {
         // 刻意使用相反的路内顺序，只用小区文本匹配与原过滤，禁止按标准答案决定召回或次序。
         List<RecallHit> selected = new ArrayList<>();
-        for (RecallHit hit : projections.get(mode)) {
-            var fields = hit.candidate().metadata();
-            String neighborhood = fields.get("title").scalar().split("·")[0];
-            if (query.contains(neighborhood) && ProjectionFilters.matches(fields, filters)) selected.add(hit);
+        for (var entry : projections.get(mode)) {
+            var hit = entry.hit();
+            if (query.contains(entry.neighborhood()) && ProjectionFilters.matches(hit.candidate().metadata(), filters)) {
+                selected.add(hit);
+            }
         }
         if (mode == RagRecallMode.VECTOR) Collections.reverse(selected);
         return selected.stream().limit(limit).toList();

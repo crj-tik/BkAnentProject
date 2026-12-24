@@ -17,15 +17,18 @@ final class RagHitVisibility {
     record Routes(List<RecallHit> keywords, List<RecallHit> vectors) { }
 
     private final BiPredicate<String, RagCandidate> single;
+    private final RagIndexService ledger;
     private final RagIndexService batch;
 
     RagHitVisibility(BiPredicate<String, RagCandidate> single) {
         this.single = single;
+        this.ledger = null;
         this.batch = null;
     }
 
     RagHitVisibility(RagIndexService ledger, String mode) {
         this.single = ledger::visible;
+        this.ledger = ledger;
         // 未配置或拼写错误时保留原逐条路径，不能在批读失败后再执行一遍。
         this.batch = "batch-v1".equals(mode) ? ledger : null;
     }
@@ -39,6 +42,11 @@ final class RagHitVisibility {
 
     Routes check(RagSpaceDefinition space, RagSearchRequest request,
                  List<RecallHit> keywords, List<RecallHit> vectors) {
+        if (ledger != null && space.candidateAuthorizationRequired() && keywords.size() + vectors.size() > 1) {
+            var hits = Stream.concat(keywords.stream(), vectors.stream()).map(RecallHit::candidate).toList();
+            var allowed = ledger.visibleIndividually(space.spaceId(), hits);
+            return new Routes(approved(keywords, allowed, 0), approved(vectors, allowed, keywords.size()));
+        }
         if (!useBatch(space, request)) {
             return new Routes(authorized(space.spaceId(), keywords), authorized(space.spaceId(), vectors));
         }
@@ -72,6 +80,14 @@ final class RagHitVisibility {
         List<RecallHit> current = new ArrayList<>();
         for (RecallHit hit : hits) {
             if (single.test(spaceId, hit.candidate())) current.add(hit);
+        }
+        return List.copyOf(current);
+    }
+
+    private static List<RecallHit> approved(List<RecallHit> hits, List<Boolean> allowed, int offset) {
+        var current = new ArrayList<RecallHit>();
+        for (int i = 0; i < hits.size(); i++) {
+            if (allowed.get(offset + i)) current.add(hits.get(i));
         }
         return List.copyOf(current);
     }
