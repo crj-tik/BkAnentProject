@@ -193,6 +193,16 @@ class ListingSubmissionOwnerVerifyProviderTest {
     }
 
     @Test
+    void currentActualRoleMismatchCannotBeVerifiedForListingSubmission() {
+        var row=profile(123L,41L);
+        doThrow(new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT)).when(db).assertCurrentProfileRole(row);
+        var denied=check(evidence(false,List.of(READ,SUBMIT)));
+        assertEquals(UNAVAILABLE,denied.result());
+        assertNull(denied.ownerIdentityRevision());
+        verify(db).assertCurrentProfileRole(row);
+    }
+
+    @Test
     void deletedMissingWrongTypeAndLostOwnershipHaveExactlyTheSameReceipt() {
         var auth = evidence(false, List.of(READ, SUBMIT));
         var unavailable = check(auth);

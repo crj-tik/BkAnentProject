@@ -61,11 +61,11 @@ public class CustomerDomainServiceImpl extends ServiceImpl<CustomerMapper, Custo
         queryWrapper.ge(request.budgetMin() != null, CustomerEntity::getBudgetMax, request.budgetMin());
         queryWrapper.le(request.budgetMax() != null, CustomerEntity::getBudgetMin, request.budgetMax());
         if (StringUtils.hasText(request.keyword())) {
-            queryWrapper.and(wrapper -> wrapper.like(CustomerEntity::getName, request.keyword())
-                    .or()
-                    .like(CustomerEntity::getMobile, request.keyword())
-                    .or()
-                    .like(CustomerEntity::getPreferredArea, request.keyword()));
+            queryWrapper.and(wrapper -> {
+                wrapper.like(CustomerEntity::getName,request.keyword()).or().like(CustomerEntity::getMobile,request.keyword());
+                // 业主用途搜索不以未授权或旧污染的买方偏好作为命中条件。
+                if(!"OWNER".equalsIgnoreCase(request.profileType())) wrapper.or().like(CustomerEntity::getPreferredArea,request.keyword());
+            });
         }
         queryWrapper.orderByDesc(CustomerEntity::getUpdatedAt);
         return list(queryWrapper);

@@ -176,10 +176,52 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
     }
 
     @Override
+    @Transactional(readOnly=true,isolation=org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
+    public CustomerDetailResponse getCustomerRoleDetail(Long sourceProfileId,String roleCode) {
+        requireRoleCode(roleCode);
+        requireVisiblePersonRoleSource(sourceProfileId,roleCode);
+        CustomerEntity source=requireReadableCustomer(sourceProfileId,ReadAction.PROFILE);
+        if(!roleCode.equalsIgnoreCase(source.getProfileType())) deny();
+        boolean buyer="CUSTOMER".equals(roleCode);
+        return new CustomerDetailResponse(roleProfile(customerConverter.toProfile(source),roleCode),
+                ReadAction.FOLLOW.permits(source)?readFollowRecords(sourceProfileId):List.of(),
+                !buyer && ReadAction.ENTRUST.permits(source)?readEntrusts(sourceProfileId):List.of(),
+                buyer && ReadAction.FAVORITE.permits(source)?readFavorites(sourceProfileId):List.of());
+    }
+
+    @Override
+    public CustomerProfileDTO getProfileForRole(Long sourceProfileId,String roleCode) {
+        requireRoleCode(roleCode);
+        requireVisiblePersonRoleSource(sourceProfileId,roleCode);
+        CustomerEntity source=requireReadableCustomer(sourceProfileId,ReadAction.PROFILE);
+        if(!roleCode.equalsIgnoreCase(source.getProfileType())) deny();
+        return roleProfile(customerConverter.toProfile(source),roleCode);
+    }
+
+    private void requireVisiblePersonRoleSource(Long sourceProfileId,String roleCode){
+        ReadAction.PROFILE.requireOperation();
+        if(sourceProfileId==null || sourceProfileId<=0 || personStore==null
+                || personStore.visibleRoleSource(sourceProfileId,roleCode).isEmpty()) deny();
+    }
+
+    private static void requireRoleCode(String roleCode){
+        if(!"CUSTOMER".equals(roleCode) && !"OWNER".equals(roleCode))
+            throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+    }
+
+    private static CustomerProfileDTO roleProfile(CustomerProfileDTO profile,String roleCode){
+        // 显式业主用途不能返回原表偶然存在的买方偏好；旧未指定类型的兼容契约保持。
+        if(!"OWNER".equals(roleCode)) return profile;
+        return new CustomerProfileDTO(profile.id(),roleCode,profile.name(),profile.mobile(),profile.wechatNo(),profile.gender(),
+                null,null,null,null,null,null,null,profile.brokerId(),profile.sourceChannel(),profile.remark());
+    }
+
+    @Override
     public List<CustomerProfileDTO> searchProfiles(CustomerQueryRequest request) {
         String operation = ReadAction.PROFILE.requireOperation();
         boolean acrossOwners = ReadAction.PROFILE.acrossOwners(operation);
         if (request == null) request = new CustomerQueryRequest(null, null, null, null, null, null);
+        String selectedRole="OWNER".equalsIgnoreCase(request.profileType())?"OWNER":request.profileType();
         return customerDomainService.searchProfiles(request, acrossOwners ? null : AuthzRequestScope.actorId(),
                 acrossOwners ? null : AuthzRequestScope.businessIdentity("BROKER")).stream()
                 .filter(c->caseFence==null || caseFence.visibleProfile(c.getId(),c.getOwnerUserId(),c.getBrokerId()))
@@ -187,7 +229,7 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
                     ReadAction.PROFILE.requireAccess(c, operation);
                     customerDomainService.requireCurrentProfileRoleRead(c, operation,
                             acrossOwners ? ReadAction.PROFILE.all : null);
-                    return customerConverter.toProfile(c);
+                    return roleProfile(customerConverter.toProfile(c),selectedRole);
                 })
                 .toList();
     }

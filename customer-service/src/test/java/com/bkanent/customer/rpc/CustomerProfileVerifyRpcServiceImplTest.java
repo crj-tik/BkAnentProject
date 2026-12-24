@@ -141,6 +141,19 @@ class CustomerProfileVerifyRpcServiceImplTest {
     }
 
     @Test
+    void compatibleOwnerFieldCannotReplaceTheCurrentActualRoleSource() {
+        CustomerEntity row=ownerProfile(9L,BROKER_ID);
+        org.mockito.Mockito.doThrow(new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.CONTEXT_CONFLICT))
+                .when(customers).assertCurrentProfileRole(row);
+        var signed=signedContext("agent-service",List.of("customer.read"),Map.of("BROKER",BROKER_ID));
+        var req=request(signed,9L);
+        var result=service().verifyOwnerProfileContext(req,envelope(req,CALLER_KEY_ID,CALLER_SECRET));
+        assertEquals(CustomerProfileVerifyResponse.NOT_ACCESSIBLE,result.result());
+        assertNull(result.customerId());
+        assertNull(result.profileType());
+    }
+
+    @Test
     void callerServiceAudienceContextIsAlsoAccepted() {
         ownerProfile(9L, BROKER_ID);
         var signed = signedContext("listing-master-service", List.of("customer.read"),

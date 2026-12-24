@@ -30,6 +30,7 @@ import java.time.ZoneId;
  * 非管理员要求档案 brokerId 与当前 BROKER 映射一致。
  */
 @DubboService(serialization = "fastjson2ctor", preferSerialization = "fastjson2ctor")
+@org.springframework.transaction.annotation.Transactional(readOnly=true,isolation=org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
 public class CustomerProfileVerifyRpcServiceImpl implements CustomerProfileVerifyRpcService {
 
     private com.bkanent.customer.service.CustomerHrCaseBusinessFence caseFence;
@@ -65,6 +66,7 @@ public class CustomerProfileVerifyRpcServiceImpl implements CustomerProfileVerif
         if (!caller.businessWide() && !ownerMatches) {
             return notVerified(request, CustomerProfileVerifyResponse.NOT_ACCESSIBLE);
         }
+        if(!actualSourceRole(profile)) return notVerified(request,CustomerProfileVerifyResponse.NOT_ACCESSIBLE);
         return new CustomerProfileVerifyResponse(request.request().requestId(),
                 CustomerProfileVerifyResponse.VERIFIED, profile.getId(), profile.getProfileType(),
                 profile.getBrokerId(), epochSecond(profile.getUpdatedAt()));
@@ -91,7 +93,12 @@ public class CustomerProfileVerifyRpcServiceImpl implements CustomerProfileVerif
             // 不加载档案字段；缺失、删除、身份修订不一致统一不匹配。
             matches = customerDomainService.count(new QueryWrapper<CustomerEntity>()
                     .eq("id", request.ownerCustomerId()).eq("profile_type", "OWNER")
-                    .eq("deleted", 0).eq("identity_revision", request.ownerIdentityRevision())) == 1;
+                    .eq("deleted", 0).eq("identity_revision", request.ownerIdentityRevision())
+                    // 原签名审核对象仍是原源档；实际角色真源与主档同一次读取，不用人员其他角色放行。
+                    .apply("EXISTS (SELECT 1 FROM customer_profile_role r WHERE r.profile_id=customer_profile.id AND r.role_code='OWNER' "
+                            +"AND (r.owner_user_id=customer_profile.owner_user_id OR (r.owner_user_id IS NULL AND customer_profile.owner_user_id IS NULL)) "
+                            +"AND (r.broker_id=customer_profile.broker_id OR (r.broker_id IS NULL AND customer_profile.broker_id IS NULL)) AND r.role_version>=1)")
+                    .apply("(SELECT COUNT(*) FROM customer_profile_role r WHERE r.profile_id=customer_profile.id)=1")) == 1;
         } catch (RuntimeException unavailable) {
             throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
         }
@@ -139,6 +146,7 @@ public class CustomerProfileVerifyRpcServiceImpl implements CustomerProfileVerif
                 && (caller.businessWide() || (profile.getOwnerUserId() != null
                     ? profile.getOwnerUserId().equals(caller.actorUserId())
                     : caller.brokerId() != null && caller.brokerId().equals(profile.getBrokerId())));
+        if (verified) verified=actualSourceRole(profile);
         if (verified && caseFence!=null) try { caseFence.profile(profile.getId(),profile.getOwnerUserId(),profile.getBrokerId()); }
             catch (com.bkanent.common.authz.AuthzException pending) { throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE); }
         if (verified && submission && (profile.getIdentityRevision() == null || profile.getIdentityRevision() < 0)) {
@@ -152,6 +160,13 @@ public class CustomerProfileVerifyRpcServiceImpl implements CustomerProfileVerif
                         : ListingSubmissionOwnerVerifyReceipt.Result.UNAVAILABLE,
                 verified ? authentication.expiresAtEpochSecond() : 0,
                 verified && submission ? profile.getIdentityRevision() : null);
+    }
+
+    private boolean actualSourceRole(CustomerEntity profile) {
+        // 原具体业主源独立核权；同一个 Person 的买方身份或别的经纪来源不能替代当前要求的 OWNER。
+        try { customerDomainService.assertCurrentProfileRole(profile); return true; }
+        catch(com.bkanent.common.authz.AuthzException invalid) { return false; }
+        catch(RuntimeException unavailable) { throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE); }
     }
 
     private static CustomerProfileVerifyResponse notVerified(

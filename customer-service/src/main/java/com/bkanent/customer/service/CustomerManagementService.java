@@ -39,6 +39,10 @@ public interface CustomerManagementService {
      */
     CustomerDetailResponse getCustomerDetail(Long customerId);
 
+    CustomerDetailResponse getCustomerRoleDetail(Long sourceProfileId,String roleCode);
+
+    CustomerProfileDTO getProfileForRole(Long sourceProfileId,String roleCode);
+
     /**
      * 业务方法：searchProfiles。
      */

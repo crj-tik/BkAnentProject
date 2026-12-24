@@ -17,6 +17,55 @@ public class CustomerPersonStore {
 
     record Source(String provisional,String person,String role) {}
     record Role(String code,Long owner,Long broker) {}
+    public record ReadSource(String person,String role) {}
+
+    /** 只在读事务的真实当前源快照内核验；没有其它角色/来源授权不能因同人而读取。 */
+    public java.util.Optional<ReadSource> visibleRoleSource(long profile,String expected) {
+        var rows=jdbc.query("""
+            SELECT UPPER(profile_type),owner_user_id,broker_id FROM customer_profile
+            WHERE id=? AND deleted=0
+            """,(r,n)->new Role(r.getString(1),r.getObject(2,Long.class),r.getObject(3,Long.class)),profile);
+        if(rows.size()!=1 || !expected.equals(rows.get(0).code())) return java.util.Optional.empty();
+        Role origin=rows.get(0);
+        boolean own=origin.owner()!=null ? origin.owner()==AuthzRequestScope.actorId()
+                : origin.broker()!=null && Objects.equals(origin.broker(),AuthzRequestScope.businessIdentity("BROKER"));
+        if(!own && !AuthzRequestScope.hasOperation("customer.read.all")) return java.util.Optional.empty();
+        // 跨负责人实际公司缺失、矛盾或不符不能以本人归属推定；保留已知原本人兼容。
+        var companies=jdbc.queryForList("""
+            SELECT company_id FROM customer_profile_creation_origin WHERE profile_id=?
+            UNION SELECT company_id FROM customer_profile_original_store WHERE profile_id=?
+            """,Long.class,profile,profile);
+        Long company=AuthzRequestScope.businessIdentity(AuthzContract.COMPANY_IDENTITY);
+        if(companies.size()>1 || (companies.isEmpty() && !own)
+                || (!companies.isEmpty() && (company==null || company<=0 || !Objects.equals(company,companies.get(0)))))
+            return java.util.Optional.empty();
+        var roles=jdbc.query("""
+            SELECT role_code,owner_user_id,broker_id,role_version FROM customer_profile_role WHERE profile_id=?
+            """,(r,n)->{
+            if(r.getLong(4)<1) throw conflict();
+            return new Role(r.getString(1),r.getObject(2,Long.class),r.getObject(3,Long.class));
+        },profile);
+        if(roles.size()!=1 || !origin.equals(roles.get(0))) throw conflict();
+        var links=jdbc.query("""
+            SELECT s.person_id,s.role_code FROM customer_person_source s
+            JOIN customer_person_role m ON m.person_id=s.person_id AND m.role_code=s.role_code
+            WHERE s.profile_id=? AND s.role_code=?
+            """,(r,n)->new ReadSource(r.getString(1),r.getString(2)),profile,expected);
+        // 真正的已授权原档没有可靠新身份关联时不把它当空资料或推测另一个人。
+        if(links.size()!=1) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        return java.util.Optional.of(links.get(0));
+    }
+
+    java.util.List<Long> roleSourceIds(String person,String role) {
+        return jdbc.queryForList("""
+            SELECT s.profile_id FROM customer_person_source s JOIN customer_profile p ON p.id=s.profile_id AND p.deleted=0
+            WHERE s.person_id=? AND s.role_code=? ORDER BY s.profile_id
+            """,Long.class,person,role);
+    }
+
+    boolean singleSource(String person) {
+        return jdbc.queryForObject("SELECT COUNT(*) FROM customer_person_source WHERE person_id=?",Integer.class,person)==1;
+    }
 
     Role currentRole(long profile,String expected) {
         // 与当前已锁源档和实际独立角色真源对账，不采用预检开启的旧一致性读快照。

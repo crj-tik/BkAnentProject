@@ -19,6 +19,8 @@ class CustomerPersonRegistrationTest {
     private EmbeddedDatabase database;
     private JdbcTemplate jdbc;
     private CustomerPersonRegistrationService registration;
+    private CustomerIdentityAttestationService identity;
+    private CustomerPersonStore people;
     private final String attest=CustomerIdentityAttestationService.ATTEST;
 
     @BeforeEach void setup(){
@@ -64,8 +66,16 @@ class CustomerPersonRegistrationTest {
              source_profile_id BIGINT,temporary_buyer_ref CHAR(36),recorded_ms BIGINT,PRIMARY KEY(actor_user_id,request_id))
             """);
         byte[] key=new byte[32];new java.security.SecureRandom().nextBytes(key);
-        var identity=new CustomerIdentityAttestationService(jdbc,Base64.getEncoder().encodeToString(key));
-        identity.bindPersonStore(new CustomerPersonStore(jdbc));
+        // H2 专注服务投影视图；实际受管 SQL 另由隔离 MySQL 验收。
+        jdbc.execute("""
+            CREATE VIEW customer_person_role AS SELECT DISTINCT s.person_id,s.role_code
+            FROM customer_person_source s JOIN customer_profile p ON p.id=s.profile_id AND p.deleted=0
+            JOIN customer_profile_role r ON r.profile_id=p.id AND r.role_code=s.role_code
+            WHERE s.role_code=p.profile_type AND r.owner_user_id=p.owner_user_id AND r.broker_id=p.broker_id AND r.role_version>=1
+            """);
+        identity=new CustomerIdentityAttestationService(jdbc,Base64.getEncoder().encodeToString(key));
+        people=new CustomerPersonStore(jdbc);
+        identity.bindPersonStore(people);
         var target=new CustomerPersonRegistrationService(jdbc,new ObjectMapper(),mock(CustomerManagementService.class),
                 mock(CustomerTemporaryBuyerService.class),identity);
         var proxy=new ProxyFactory(target);
@@ -107,6 +117,76 @@ class CustomerPersonRegistrationTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM customer_person_source WHERE person_id<>provisional_person_id AND archived_by_user_id=22",Integer.class)).isOne();
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM customer_person_registration_receipt",Integer.class)).isEqualTo(2);
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM customer_profile_role WHERE (profile_id=1 AND owner_user_id=21 AND role_code='OWNER') OR (profile_id=2 AND owner_user_id=22 AND role_code='CUSTOMER')",Integer.class)).isEqualTo(2);
+    }
+
+    @Test void onePersonTwoRolesMultipleSourceOwnersAndCurrentProofOnly(){
+        try(var a=scope(21,41,51,attest)){
+            registration.register(check("person-owner","OWNER",1,151,"Synthetic Person"));
+        }
+        try(var b=scope(22,42,51,attest)){
+            registration.register(check("person-buyer","CUSTOMER",2,151,"Synthetic Person"));
+        }
+        try(var foreign=scope(23,43,52,attest)){
+            registration.register(check("foreign-person","CUSTOMER",3,152,"Synthetic Person"));
+        }
+        jdbc.update("UPDATE customer_profile SET name='Synthetic Person' WHERE id=4");
+        try(var a=scope(21,41,51,attest)){
+            registration.register(check("person-second-buyer","CUSTOMER",4,151,"Synthetic Person"));
+        }
+        jdbc.update("UPDATE customer_profile SET mobile='+12025550156' WHERE id=2");
+        jdbc.update("UPDATE customer_profile SET mobile='+12025550157' WHERE id=4");
+        final String person=jdbc.queryForObject("SELECT person_id FROM customer_person_source WHERE profile_id=1",String.class);
+        var dto=Map.of(1L,profile(1,"OWNER","+12025550155",41L),2L,profile(2,"CUSTOMER","+12025550156",42L),
+                3L,profile(3,"CUSTOMER","+12025550155",43L),4L,profile(4,"CUSTOMER","+12025550157",41L),
+                5L,profile(5,"CUSTOMER","+12025550155",42L));
+        var manager=mock(CustomerManagementService.class);
+        org.mockito.Mockito.when(manager.searchProfiles(org.mockito.ArgumentMatchers.any())).thenAnswer(invocation->{
+            com.bkanent.customer.model.CustomerQueryRequest query=invocation.getArgument(0);
+            // 即使存储替身返回多个候选，真实 Person 投影仍按各自当前来源授权。
+            return dto.values().stream().filter(x->query.profileType().equals(x.profileType())).toList();
+        });
+        org.mockito.Mockito.when(manager.getProfileForRole(org.mockito.ArgumentMatchers.anyLong(),org.mockito.ArgumentMatchers.anyString()))
+                .thenAnswer(invocation->dto.get((Long)invocation.getArgument(0)));
+        var projections=new CustomerPersonRoleProjectionService(manager,people,identity);
+        try(var a=scope(21,41,51,"customer.read")){
+            var owner=projections.detail(person,"OWNER");
+            var buyer=projections.detail(person,"CUSTOMER");
+            assertThat(owner.personalBase().name()).isEqualTo("Synthetic Person");
+            assertThat(owner.sources()).hasSize(1);
+            assertThat(owner.sources().get(0).sourceProfileId()).isEqualTo(1L);
+            assertThat(owner.sources().get(0).buyer()).isNull();
+            assertThat(buyer.sources()).hasSize(1);
+            assertThat(buyer.sources().get(0).sourceProfileId()).isEqualTo(4L);
+            assertThat(buyer.sources().get(0).owner()).isNull();
+            assertThat(buyer.sources().get(0).personal().mobile()).isEqualTo("+12025550157");
+            assertThat(projections.list("CUSTOMER",null,null)).hasSize(1);
+        }
+        try(var b=scope(22,42,51,"customer.read")){
+            assertThatThrownBy(()->projections.detail(person,"OWNER")).isInstanceOf(AuthzException.class);
+            var own=projections.detail(person,"CUSTOMER");
+            assertThat(own.sources()).hasSize(1);
+            assertThat(own.sources().get(0).sourceProfileId()).isEqualTo(2L);
+            assertThat(own.sources().get(0).personal().mobile()).isEqualTo("+12025550156");
+        }
+        try(var wide=scope(21,41,51,"customer.read.all")){
+            assertThat(projections.detail(person,"CUSTOMER").sources()).extracting(
+                    com.bkanent.customer.model.CustomerPersonRoleView.Source::sourceProfileId).containsExactlyInAnyOrder(2L,4L);
+            assertThat(projections.list("CUSTOMER",null,null)).hasSize(1); // 异公司与未知跨负责人来源不泄漏
+        }
+        try(var no=scope(21,41,51,"customer.match.all")){
+            assertThatThrownBy(()->projections.detail(person,"CUSTOMER")).isInstanceOf(AuthzException.class);
+        }
+        jdbc.update("UPDATE customer_profile SET identity_revision=identity_revision+1 WHERE id=1");
+        try(var b=scope(22,42,51,"customer.read")){
+            assertThat(projections.detail(person,"CUSTOMER").personalBase().name()).isNull();
+        }
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM customer_person_role WHERE person_id=?",Integer.class,person)).isEqualTo(2);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM customer_person_source WHERE person_id=?",Integer.class,person)).isEqualTo(3);
+    }
+
+    private static com.bkanent.common.model.CustomerProfileDTO profile(long id,String role,String phone,long broker){
+        return new com.bkanent.common.model.CustomerProfileDTO(id,role,"Synthetic Person",phone,null,null,"test",null,null,
+                null,null,null,null,broker,null,null);
     }
 
     private static CustomerRegistrationRequest check(String request,String role,long source,int sequence,String name){

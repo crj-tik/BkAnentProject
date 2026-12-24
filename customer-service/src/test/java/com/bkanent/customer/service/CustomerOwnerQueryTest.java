@@ -37,13 +37,23 @@ class CustomerOwnerQueryTest {
         assertThat(query(82L, null, null)).contains("broker_id = 82").doesNotContain("owner_user_id");
     }
 
+    @Test
+    void ownerKeywordCannotMatchBuyerPreferenceField() {
+        assertThat(query(82L,123L,41L,"OWNER","private")).contains("name","mobile").doesNotContain("preferred_area");
+        assertThat(query(82L,123L,41L,"CUSTOMER","private")).contains("preferred_area");
+    }
+
     private String query(Long requestedBroker, Long owner, Long signedBroker) {
+        return query(requestedBroker,owner,signedBroker,null,null);
+    }
+
+    private String query(Long requestedBroker, Long owner, Long signedBroker,String role,String keyword) {
         TableInfoHelper.initTableInfo(new MapperBuilderAssistant(new MybatisConfiguration(),
                 "customer-owner-query-test"), CustomerEntity.class);
         var mapper = mock(CustomerMapper.class);
         var service = new CustomerDomainServiceImpl();
         ReflectionTestUtils.setField(service, "baseMapper", mapper);
-        service.searchProfiles(new CustomerQueryRequest(null, null, requestedBroker, null, null, null), owner, signedBroker);
+        service.searchProfiles(new CustomerQueryRequest(role, keyword, requestedBroker, null, null, null), owner, signedBroker);
 
         var captor = ArgumentCaptor.forClass(Wrapper.class);
         verify(mapper).selectList(captor.capture());

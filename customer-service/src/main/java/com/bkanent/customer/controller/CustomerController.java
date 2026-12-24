@@ -61,8 +61,10 @@ public class CustomerController {
     }
 
     @GetMapping("/{id}")
-    public ApiResponse<CustomerDetailResponse> detail(@PathVariable(name = "id") Long id) {
-        return ApiResponse.ok(customerManagementService.getCustomerDetail(id));
+    public ApiResponse<CustomerDetailResponse> detail(@PathVariable(name = "id") Long id,
+                                                       @RequestParam(name = "profileType", required = false) String role) {
+        return ApiResponse.ok(role==null?customerManagementService.getCustomerDetail(id)
+                :customerManagementService.getCustomerRoleDetail(id,role));
     }
 
     @GetMapping

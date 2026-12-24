@@ -107,6 +107,10 @@ customer_match12_probe="${BK_CUSTOMER_MATCH12_NATIVE:-0}"
 customer_identity13_probe="${BK_CUSTOMER_IDENTITY13_NATIVE:-0}"
 customer_mobile14_probe="${BK_CUSTOMER_MOBILE14_NATIVE:-0}"
 customer_person15_probe="${BK_CUSTOMER_PERSON15_NATIVE:-0}"
+customer_role16_probe="${BK_CUSTOMER_ROLE16_NATIVE:-0}"
+[[ "$customer_role16_probe" == 0 || ( "$customer_role16_probe" == 1 && "$customer_person15_probe" == 0
+   && "$customer_mobile14_probe" == 0 && "$customer_identity13_probe" == 0 && "$customer_match12_probe" == 0 ) ]] || exit 64
+if [[ "$customer_role16_probe" == 1 ]]; then customer_person15_probe=1; fi
 [[ "$customer_person15_probe" == 0 || ( "$customer_person15_probe" == 1 && "$customer_mobile14_probe" == 0
    && "$customer_identity13_probe" == 0 && "$customer_match12_probe" == 0 ) ]] || exit 64
 # 新统一登记和已验1.3的旧路径按顺序在同一独占四应用验收。
@@ -1579,6 +1583,10 @@ if [[ "$customer_match12_probe" == 1 ]]; then
         if [[ "$customer_person15_probe" == 1 ]]; then
             source "$p/packaged-customer-person15-native.sh"
             customer_person15_verify
+            if [[ "$customer_role16_probe" == 1 ]]; then
+                source "$p/packaged-customer-role16-native.sh"
+                customer_role16_verify
+            fi
         fi
     else
         customer_match12_verify

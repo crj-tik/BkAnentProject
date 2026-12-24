@@ -60,6 +60,34 @@ public class CustomerIdentityAttestationService {
         return mac(parts);
     }
 
+    /** 内部人员角色投影：先由调用方核本人实际业务源。仅返回当前共同证件能确证的姓名，不返回证件或目标ID。 */
+    String verifiedNameForPerson(String person) {
+        record Canonical(long profile,String attestation,String name,Profile source){}
+        var rows=jdbc.query("""
+            SELECT i.canonical_profile_id,i.current_attestation_id,c.name,p.name,p.profile_type,p.identity_revision
+            FROM customer_person_identity i JOIN customer_person c ON c.person_id=i.person_id
+             AND c.anchor_profile_id=i.canonical_profile_id
+            JOIN customer_person_source s ON s.profile_id=i.canonical_profile_id AND s.person_id=c.person_id
+             AND s.provisional_person_id=c.person_id
+            JOIN customer_profile p ON p.id=s.profile_id AND p.deleted=0 AND UPPER(p.profile_type)=s.role_code
+            JOIN customer_profile_role r ON r.profile_id=p.id AND r.role_code=s.role_code
+             AND (r.owner_user_id=p.owner_user_id OR (r.owner_user_id IS NULL AND p.owner_user_id IS NULL))
+             AND (r.broker_id=p.broker_id OR (r.broker_id IS NULL AND p.broker_id IS NULL)) AND r.role_version>=1
+            WHERE i.person_id=? AND (SELECT COUNT(*) FROM customer_profile_role rr WHERE rr.profile_id=p.id)=1
+            """,(r,n)->new Canonical(r.getLong(1),r.getString(2),r.getString(3),new Profile(r.getString(4),r.getString(5),r.getLong(6))),person);
+        if(rows.size()!=1) return null;
+        var row=rows.get(0);
+        var proof=find(row.profile());
+        if(proof==null || !row.attestation().equals(proof.id()) || !name(row.name()).equals(name(row.source().name()))) return null;
+        try { checkKey(false); }
+        catch(AuthzException unavailable) {
+            // 真实证明不能当前核验时不输出共同姓名，仍保留本人原来源的可读资料。
+            if(unavailable.code()!=AuthzErrorCode.AUTHORIZATION_UNAVAILABLE) throw unavailable;
+            return null;
+        }
+        return MessageDigest.isEqual(proof.profile(),fingerprint(row.profile(),row.source())) ? row.source().name() : null;
+    }
+
     void requireRegistrationSource(long id,String role,String operation) {
         if(people==null) throw unavailable();
         var profile=ownProfile(id,operation,false);

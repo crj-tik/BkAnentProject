@@ -1,0 +1,236 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Customer person role query v1",
+  "description": "GET /customers/persons and GET /customers/persons/{personId}; exact roleCode required, keyword optional, intention only CUSTOMER. All source IDs retain original business identifiers; no global handler.",
+  "$defs": {
+    "roleView": {
+      "type": "object",
+      "required": [
+        "personId",
+        "roleCode",
+        "personalBase",
+        "sources"
+      ],
+      "properties": {
+        "personId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "roleCode": {
+          "enum": [
+            "CUSTOMER",
+            "OWNER"
+          ]
+        },
+        "personalBase": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        "sources": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/source"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "roleCode": {
+                "const": "CUSTOMER"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "sources": {
+                "items": {
+                  "required": [
+                    "buyer"
+                  ],
+                  "not": {
+                    "required": [
+                      "owner"
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "sources": {
+                "items": {
+                  "required": [
+                    "owner"
+                  ],
+                  "not": {
+                    "required": [
+                      "buyer"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "source": {
+      "type": "object",
+      "required": [
+        "sourceProfileId",
+        "personal"
+      ],
+      "properties": {
+        "sourceProfileId": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "personal": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "mobile": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "wechatNo": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "gender": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        "buyer": {
+          "type": "object",
+          "properties": {
+            "intention": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "preferredArea": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "preferredLayout": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "budgetMin": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "budgetMax": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "preferredAreaMin": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "preferredAreaMax": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "brokerId": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "sourceChannel": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "remark": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        "owner": {
+          "type": "object",
+          "properties": {
+            "brokerId": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "sourceChannel": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "remark": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "oneOf": [
+    {
+      "$ref": "#/$defs/roleView"
+    },
+    {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/roleView"
+      }
+    }
+  ]
+}
