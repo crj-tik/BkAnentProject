@@ -501,6 +501,122 @@ class SupervisorToolLoopGraphTest {
         assertThat(effects).hasValue(0);
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void activeOriginalCancellationStopsAndRequiresDurableRemoteOutcome(boolean confirmed) throws Exception {
+        properties.setToolTimeoutMs(3000);
+        String run = confirmed ? "cancel-original-confirmed" : "cancel-original-unconfirmed";
+        String callId = "original";
+        var accepted = new com.bkanent.agent.client.AcceptedA2aTask(
+                new com.bkanent.agent.registry.RegisteredAgentDescriptor("listing-agent", "http://localhost", "/card", "/a2a",
+                        com.bkanent.agent.registry.AgentRuntimeType.ALIBABA_A2A,
+                        com.bkanent.agent.registry.AgentDescriptorSource.STATIC_CONFIG, null, Map.of()),
+                "original-remote", new com.bkanent.common.agent.AgentTaskInvokeRequest("session", "child", run, "trace",
+                        "supervisor-agent", "listing-agent", null, null, "find", Map.of("userId", "1"),
+                        List.of(), List.of(), "json", callId, true));
+        var sent = new java.util.concurrent.CountDownLatch(1);
+        var interrupted = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        ToolCallback callback = new ToolCallback() {
+            public ToolDefinition getToolDefinition() { return capability("search").callback().getToolDefinition(); }
+            public String call(String input) {
+                effects.incrementAndGet();
+                store.remoteAccepted(run, callId, accepted);
+                sent.countDown();
+                try { release.await(); }
+                catch (InterruptedException exception) { interrupted.countDown(); Thread.currentThread().interrupt(); }
+                throw new IllegalStateException("local wait interrupted without remote receipt");
+            }
+        };
+        when(catalog.snapshot("1", true)).thenReturn(Map.of("a2a:listing-agent",
+                new SupervisorCapability("a2a:listing-agent", "a2a", "search", "1", callback)));
+        when(model.call(anyList(), anyList())).thenReturn(calls(call(callId, "search", "{}")));
+        // 受控替身只模拟原控制端晚到的确定回执；本地Future的中断本身从不等同远端取消。
+        var reconciler = mock(RemoteTaskReconciler.class);
+        factory.setReconciler(reconciler);
+        String terminal = "{\"status\":\"CANCELLED\"}";
+        when(reconciler.reconcile(run, callId, "1", true)).thenAnswer(inv -> {
+            assertThat(interrupted.await(2, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            if (confirmed) {
+                // 明确先观察本地中断，再提交同一原关联的模拟终态，复现实际活动控制竞态。
+                Thread.sleep(150);
+                return store.completeRemoteIfPending(run, callId, store.json(accepted), terminal);
+            }
+            return store.find(run, callId);
+        });
+        var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try {
+            var original = executor.submit(() -> runner.execute(request(run, null, null, "find")));
+            assertThat(sent.await(3, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            var control = runner.cancel(run, "1");
+            assertThat(control.taskId()).isEqualTo(run);
+            assertThat(control.sessionId()).isEqualTo("session");
+            var result = original.get(7, java.util.concurrent.TimeUnit.SECONDS);
+            assertThat(effects).hasValue(1);
+            verify(model, times(1)).call(anyList(), anyList());
+            verify(reconciler, times(1)).reconcile(run, callId, "1", true);
+            if (confirmed) {
+                assertThat(control.status()).isIn("CANCELED", "CANCEL_REQUESTED");
+                assertThat(result.status()).isEqualTo("CANCELED");
+                assertThat(store.find(run, callId).status()).isEqualTo("COMPLETED");
+                assertThat(store.find(run, callId).result()).isEqualTo(terminal);
+                assertThat(runner.current(run, "1").status()).isEqualTo("CANCELED");
+                assertThat(runner.cancel(run, "1").status()).isEqualTo("CANCELED");
+                verify(reconciler, times(1)).reconcile(run, callId, "1", true);
+            } else {
+                assertThat(control.status()).isNotEqualTo("CANCELED");
+                assertThat(result.status()).isEqualTo("FAILED");
+                assertThat(result.governanceMetadata()).containsEntry("errorCode", "OUTCOME_UNKNOWN");
+                assertThat(store.find(run, callId).status()).isEqualTo("OUTCOME_UNKNOWN");
+            }
+        } finally { release.countDown(); executor.shutdownNow(); }
+    }
+
+    @Test
+    void invalidatedAcceptedOriginalCallKeepsUnknownAndDoesNotInvokeNextModel() {
+        String run = "expired-original-stream";
+        var accepted = new com.bkanent.agent.client.AcceptedA2aTask(
+                new com.bkanent.agent.registry.RegisteredAgentDescriptor("listing-agent", "http://localhost", "/card", "/a2a",
+                        com.bkanent.agent.registry.AgentRuntimeType.ALIBABA_A2A,
+                        com.bkanent.agent.registry.AgentDescriptorSource.STATIC_CONFIG, null, Map.of()),
+                "original-remote", new com.bkanent.common.agent.AgentTaskInvokeRequest("session", "child", run, "trace",
+                        "supervisor-agent", "listing-agent", null, null, "find", Map.of("userId", "1"),
+                        List.of(), List.of(), "json", "original", true));
+        ToolCallback callback = new ToolCallback() {
+            public ToolDefinition getToolDefinition() { return capability("search").callback().getToolDefinition(); }
+            public String call(String input) {
+                effects.incrementAndGet();
+                store.remoteAccepted(run, "original", accepted);
+                throw new AuthzException(AuthzErrorCode.EXPIRED);
+            }
+        };
+        when(catalog.snapshot("1", true)).thenReturn(Map.of("a2a:listing-agent",
+                new SupervisorCapability("a2a:listing-agent", "a2a", "search", "1", callback)));
+        when(model.call(anyList(), anyList())).thenReturn(calls(call("original", "search", "{}")));
+        var result = runner.execute(request(run, null, null, "find"));
+        assertThat(result.status()).isEqualTo("FAILED");
+        assertThat(result.governanceMetadata()).containsEntry("errorCode", "OUTCOME_UNKNOWN");
+        var journal = store.find(run, "original");
+        assertThat(journal.status()).isEqualTo("OUTCOME_UNKNOWN");
+        assertThat(journal.remoteAssociation()).isEqualTo(store.json(accepted));
+        assertThat(journal.result()).isNull();
+        verify(model, times(1)).call(anyList(), anyList());
+        assertThat(effects).hasValue(1);
+    }
+
+    @Test
+    void cancellationOfCompletedOriginalDoesNotChangeItsReceiptOrCallRemoteAgain() {
+        when(model.call(anyList(), anyList())).thenReturn(calls(call("one", "search", "{}")), new AssistantMessage("done"));
+        var original = runner.execute(request("completed-original-cancel", null, null, "find"));
+        var reconciler = mock(RemoteTaskReconciler.class);
+        factory.setReconciler(reconciler);
+        var canceled = runner.cancel("completed-original-cancel", "1");
+        assertThat(canceled).isEqualTo(original);
+        assertThat(original.status()).isEqualTo("COMPLETED");
+        assertThat(effects).hasValue(1);
+        verifyNoInteractions(reconciler);
+    }
+
     @Test
     void confirmedLateResultReturnsToModelWithoutExecutingToolAgain() {
         ToolCallback failed = new ToolCallback() {

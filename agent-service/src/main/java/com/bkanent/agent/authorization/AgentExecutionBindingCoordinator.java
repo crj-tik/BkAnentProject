@@ -70,6 +70,29 @@ public final class AgentExecutionBindingCoordinator {
         if (blank(request.continueRunId())) store.register(runId, request);
     }
 
+    public enum RunControl { CANCEL, RECONCILE }
+
+    /** 控制入口只能从原持久运行事实和当前真实登录绑定，绝不注册新 run 或从 taskId 恢复身份。 */
+    public void bindControl(String actor, String runId, RunControl control) {
+        if (!properties.isEnabled()) return;
+        if (blank(actor) || blank(runId) || control == null) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        var entry = AgentAuthorizationScope.current();
+        if (entry == null) throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
+        entry.requireActor(actor);
+        entry.session().requirePermission("agent.workflow.read");
+        String sessionId = store.existingSession(runId, actor);
+        if (blank(sessionId)) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        store.assertOwner(runId, actor);
+        var original = store.originalRequest(runId);
+        if (!Objects.equals(actor, original.userId()) || !Objects.equals(runId, original.requestId())
+                || !Objects.equals(sessionId, original.sessionId()))
+            throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        // 本次原工作控制动作是独立已认证入口；当前授权有效期和权限仍由 Auth 重新签核。
+        bindTuple(actor, runId, sessionId, store.hash(store.json(Map.of(
+                "kind", "supervisor-original-run-control-v1", "actor", actor, "runId", runId,
+                "sessionId", sessionId, "action", control.name(), "originalExecutionHash", store.executionHash(original)))));
+    }
+
     /** Caller must have checked the actual fixed approval/checkpoint before using this boundary. */
     public void bindApproval(String actor, String runId, String sessionId, Object validatedDecision) {
         if (!properties.isEnabled()) return;

@@ -94,6 +94,10 @@ chat、同步/异步提交、续接、审批、查询、取消、SSE及审计 SH
 - **WHEN** 已认证的session owner订阅异步任务状态SSE，状态查询转到工作线程执行
 - **THEN** 工作线程仅在本次查询期间恢复已验证的请求授权上下文，结束后清理；凭据和授权证明不得写入异步任务记录、事件或checkpoint
 
+#### Scenario: Current owner explicitly controls the original accepted run
+- **WHEN** 当前已认证原owner通过现有原运行取消或对账恢复入口操作本人已持久绑定的run/session及原已接受子任务
+- **THEN** 先核当前授权与持久原身份/原执行、原调用和下游owner，再使用原官方任务控制；活动运行恢复只观察原远端连接，不抢原worker或重发业务。取消已按权威回执确定的原任务不撤销历史业务，未确认的原调用只能保留未知或取消待确认。已办结原运行只读回显；本地SSE重连不等于远端resubscribe，不能据裸taskId重建身份、另建替代run或放开旧异步retry。
+
 #### Scenario: Unavailable async result does not make status unreadable
 - **WHEN** owner查询的持久结果JSON畸形、任务标识不匹配，或当前Memory来源检查已拒绝结果
 - **THEN** 状态查询仍返回owner可见的任务状态，省略结果并使用稳定的不可用错误，不回显原始JSON，也不绕过来源拒绝回退到持久结果

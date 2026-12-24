@@ -40,6 +40,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.never;
 import org.mockito.ArgumentCaptor;
@@ -184,6 +185,48 @@ class OfficialA2aAgentClientTest {
                 "old-task").status()).isEqualTo("RUNNING");
     }
 
+    @Test
+    void restoreOriginalAcceptedAssociationDoesNotRepublishAndRejectsRealDifferences() throws Exception {
+        A2AClient remote = mock(A2AClient.class);
+        var working = new Task("old-task", "ctx", new TaskStatus(TaskState.WORKING),
+                List.of(), List.of(), Map.of());
+        when(remote.sendMessage(any())).thenReturn(new SendMessageResponse(null, working));
+        when(remote.getTask("old-task")).thenReturn(new GetTaskResponse(null, working));
+        var mapper = new ObjectMapper();
+        var client = new OfficialA2aAgentClient(new OfficialA2aResponseNormalizer(mapper), ignored -> remote);
+        var descriptor = descriptor();
+        var request = request();
+        List<AcceptedA2aTask> publications = new ArrayList<>();
+        client.watchAcceptedTasks(request, publications::add);
+        client.submitAsync(descriptor, request);
+        assertThat(publications).hasSize(1);
+        var accepted = mapper.readValue(mapper.writeValueAsString(publications.get(0)), AcceptedA2aTask.class);
+        client.restoreAsyncTask(accepted.descriptor(), accepted.remoteTaskId(), accepted.request());
+        assertThat(publications).containsExactly(new AcceptedA2aTask(descriptor, "old-task", request));
+        assertThat(client.queryAsyncStatus(descriptor, "old-task").status()).isEqualTo("RUNNING");
+
+        var changedJson = (com.fasterxml.jackson.databind.node.ObjectNode) mapper.valueToTree(accepted.request());
+        changedJson.put("instruction", "different original input");
+        var changedRequest = mapper.treeToValue(changedJson, AgentTaskInvokeRequest.class);
+        assertThatThrownBy(() -> client.restoreAsyncTask(descriptor, "old-task", changedRequest))
+                .isInstanceOf(IllegalStateException.class).hasMessage("REMOTE_TASK_ASSOCIATION_CONFLICT");
+        assertThatThrownBy(() -> client.restoreAsyncTask(
+                withEndpointAndVersion("http://127.0.0.1:10000/a2a", "2"), "old-task", request))
+                .isInstanceOf(IllegalStateException.class).hasMessage("REMOTE_TASK_ASSOCIATION_CONFLICT");
+        assertThat(publications).hasSize(1);
+        assertThat(client.queryAsyncStatus(descriptor, "old-task").taskId()).isEqualTo(request.taskId());
+        verify(remote).sendMessage(any());
+        verify(remote, org.mockito.Mockito.times(2)).getTask("old-task");
+
+        // 冷启动时仅恢复已确认的绑定，即使同一发送观察器还在，也不生成第二份接受记录。
+        var restarted = new OfficialA2aAgentClient(new OfficialA2aResponseNormalizer(mapper), ignored -> remote);
+        restarted.watchAcceptedTasks(request, publications::add);
+        restarted.restoreAsyncTask(accepted.descriptor(), accepted.remoteTaskId(), accepted.request());
+        assertThat(publications).hasSize(1);
+        assertThat(restarted.queryAsyncStatus(descriptor, "old-task").status()).isEqualTo("RUNNING");
+        verify(remote).sendMessage(any());
+    }
+
     private RegisteredAgentDescriptor withEndpointAndVersion(String endpoint, String version) {
         RegisteredAgentDescriptor old = descriptor();
         AgentCard card = old.agentCard();
@@ -315,6 +358,70 @@ class OfficialA2aAgentClientTest {
         });
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = AuthzErrorCode.class, names = {"EXPIRED", "CONTEXT_CONFLICT"})
+    void silentVersionedStreamStopsWhenItsOriginalScopeIsInvalidated(AuthzErrorCode code) throws Exception {
+        A2AClient sdk = mock(A2AClient.class);
+        var properties = mock(com.bkanent.agent.config.AgentAuthorizationProperties.class);
+        when(properties.isEnabled()).thenReturn(true);
+        when(properties.operationForCapability("a2a:listing-agent")).thenReturn("listing.read");
+        when(properties.getCallerService()).thenReturn("agent-service");
+        when(properties.getKeyId()).thenReturn("isolated-test");
+        when(properties.signingKey()).thenReturn(java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair().getPrivate());
+        var entry = mock(com.bkanent.agent.authorization.AgentAuthorizationScope.Entry.class);
+        var authorization = mock(com.bkanent.common.authz.AuthorizationSession.class);
+        var context = mock(com.bkanent.common.authz.AuthorizationContext.class);
+        when(entry.session()).thenReturn(authorization);
+        when(authorization.context()).thenReturn(context);
+        when(context.actorId()).thenReturn("1");
+        when(context.runHardDeadlineEpochSecond()).thenReturn(1800000000L);
+        when(authorization.freshness()).thenReturn(mock(com.bkanent.common.authz.AuthzFreshness.class));
+        var invalid = new java.util.concurrent.atomic.AtomicBoolean();
+        var checks = new java.util.concurrent.atomic.AtomicInteger();
+        var waiting = new java.util.concurrent.CountDownLatch(1);
+        doAnswer(inv -> {
+            if (invalid.get()) throw new AuthzException(code);
+            // authenticate、当前事件验核、无后续事件时等待线程的第三次本地验核。
+            if (checks.incrementAndGet() >= 3) waiting.countDown();
+            return null;
+        }).when(entry).requireRunAssociation();
+        var late = new java.util.concurrent.atomic.AtomicReference<java.util.function.Consumer<io.a2a.spec.StreamingEventKind>>();
+        doAnswer(inv -> {
+            java.util.function.Consumer<io.a2a.spec.StreamingEventKind> consumer = inv.getArgument(1);
+            late.set(consumer);
+            consumer.accept(new Task("original-remote", "ctx", new TaskStatus(TaskState.WORKING),
+                    List.of(), List.of(), Map.of()));
+            // 受控SDK替身保留原任务工作事件，故意没有终态、错误或断连通知。
+            return null;
+        }).when(sdk).sendStreamingMessage(any(), any(), any(), any());
+        var client = new OfficialA2aAgentClient(new OfficialA2aResponseNormalizer(new ObjectMapper()), ignored -> sdk, properties);
+        var events = new java.util.concurrent.CopyOnWriteArrayList<ChildAgentStreamEvent>();
+        var accepted = new java.util.concurrent.CopyOnWriteArrayList<AcceptedA2aTask>();
+        var request = request();
+        client.watchAcceptedTasks(request, accepted::add);
+        var worker = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try {
+            var original = worker.submit(() -> {
+                try (var ignored = com.bkanent.agent.authorization.AgentAuthorizationScope.open(entry)) {
+                    return client.stream(descriptor(), request, events::add);
+                }
+            });
+            assertThat(waiting.await(3, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            invalid.set(true);
+            assertThatThrownBy(() -> original.get(3, java.util.concurrent.TimeUnit.SECONDS))
+                    .isInstanceOf(java.util.concurrent.ExecutionException.class).satisfies(failure ->
+                            assertThat(failure.getCause()).isInstanceOfSatisfying(AuthzException.class,
+                                    auth -> assertThat(auth.code()).isEqualTo(code)));
+            // 失效后的迟到原事件不再产生正文、结果或第二份原接受记录。
+            late.get().accept(new Task("original-remote", "ctx", new TaskStatus(TaskState.COMPLETED),
+                    List.of(), List.of(), Map.of()));
+            assertThat(accepted).containsExactly(new AcceptedA2aTask(descriptor(), "original-remote", request));
+            assertThat(events).hasSize(1).allSatisfy(event -> assertThat(event.terminal()).isFalse());
+            verify(sdk).sendStreamingMessage(any(), any(), any(), any());
+            verifyNoMoreInteractions(sdk);
+        } finally { worker.shutdownNow(); }
+    }
+
     @Test
     void interviewWorkingTaskAndStatusUseSameFixedStageWithoutRemoteStatusText() throws Exception {
         A2AClient a2aClient = mock(A2AClient.class);
@@ -369,6 +476,38 @@ class OfficialA2aAgentClientTest {
                 List.of(new DataPart(Map.of("contentType", "listing", "listingCount", 2))),
                 Map.of("terminal", true, "memoryRefs", List.of(ref), "exportState", "COMMITTED",
                         "memoryVersion", version, "memoryIndexState", MemoryIndexState.INDEX_PENDING.name()));
+    }
+
+    @Test
+    void resubscriptionUsesOnlyAcceptedTaskAndRejectsForeignEvent() throws Exception {
+        A2AClient sdk = mock(A2AClient.class);
+        OfficialA2aAgentClient client = new OfficialA2aAgentClient(new OfficialA2aResponseNormalizer(new ObjectMapper()), url -> sdk);
+        var descriptor = descriptor(); var request = request();
+        client.restoreAsyncTask(descriptor, "remote-task-1", request);
+        doAnswer(call -> {
+            @SuppressWarnings("unchecked")
+            java.util.function.Consumer<io.a2a.spec.StreamingEventKind> events = call.getArgument(2);
+            events.accept(new TaskStatusUpdateEvent("remote-task-1", new TaskStatus(TaskState.WORKING),
+                    "context-1", false, Map.of()));
+            return null;
+        }).when(sdk).resubscribeToTask(any(), any(), any(), any(), any());
+        assertThat(client.resubscribeAsyncTask(descriptor, "remote-task-1", 500)).isTrue();
+        var params = ArgumentCaptor.forClass(io.a2a.spec.TaskIdParams.class);
+        verify(sdk).resubscribeToTask(any(), params.capture(), any(), any(), any());
+        assertThat(params.getValue().id()).isEqualTo("remote-task-1");
+        verify(sdk, never()).sendMessage(any());
+        verify(sdk, never()).sendStreamingMessage(any(), any(), any(), any());
+        doAnswer(call -> {
+            @SuppressWarnings("unchecked")
+            java.util.function.Consumer<io.a2a.spec.StreamingEventKind> events = call.getArgument(2);
+            events.accept(new TaskStatusUpdateEvent("unrelated", new TaskStatus(TaskState.WORKING),
+                    "context-1", false, Map.of()));
+            return null;
+        }).when(sdk).resubscribeToTask(any(), any(), any(), any(), any());
+        assertThatThrownBy(() -> client.resubscribeAsyncTask(descriptor, "remote-task-1", 500))
+                .isInstanceOf(AuthzException.class);
+        assertThatThrownBy(() -> client.resubscribeAsyncTask(descriptor, "missing", 500))
+                .isInstanceOf(IllegalStateException.class);
     }
 
     private RegisteredAgentDescriptor descriptor() {

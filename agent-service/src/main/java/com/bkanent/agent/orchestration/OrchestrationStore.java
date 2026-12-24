@@ -157,6 +157,12 @@ public class OrchestrationStore {
         jdbc.update("UPDATE agent_tool_invocation SET status='COMPLETED',result_json=?,updated_at_ms=? WHERE run_id=? AND call_id=?",
                 result, System.currentTimeMillis(), runId, callId);
     }
+    /** 原远端终态只提交到同一未决关联，活动 worker 或控制并发时不能改写已完成回执。 */
+    public Invocation completeRemoteIfPending(String runId, String callId, String association, String result) {
+        jdbc.update("UPDATE agent_tool_invocation SET status='COMPLETED',result_json=?,updated_at_ms=? WHERE run_id=? AND call_id=? AND remote_association_json=? AND status IN ('EXECUTING','OUTCOME_UNKNOWN')",
+                result, System.currentTimeMillis(), runId, callId, association);
+        return find(runId, callId);
+    }
     /** The named read-only compatibility tool has no side effects; first terminal result wins (LR-22). */
     public Invocation completeKnowledgeRead(String runId, String callId, String result, Object metadata) {
         jdbc.update("UPDATE agent_tool_invocation SET status='COMPLETED',result_json=?,execution_metadata_json=?,updated_at_ms=? WHERE run_id=? AND call_id=? AND capability_id='local:milvusKnowledgeSearch' AND status IN ('EXECUTING','OUTCOME_UNKNOWN')",
@@ -168,8 +174,12 @@ public class OrchestrationStore {
                 System.currentTimeMillis(), runId, callId);
     }
     public void remoteAccepted(String runId, String callId, Object association) {
-        jdbc.update("UPDATE agent_tool_invocation SET remote_association_json=?,updated_at_ms=? WHERE run_id=? AND call_id=? AND status IN ('EXECUTING','OUTCOME_UNKNOWN')",
-                json(association), System.currentTimeMillis(), runId, callId);
+        String original = json(association);
+        jdbc.update("UPDATE agent_tool_invocation SET remote_association_json=?,updated_at_ms=? WHERE run_id=? AND call_id=? AND status IN ('EXECUTING','OUTCOME_UNKNOWN') AND (remote_association_json IS NULL OR remote_association_json=?)",
+                original, System.currentTimeMillis(), runId, callId, original);
+        var actual = find(runId, callId);
+        if (actual != null && actual.remoteAssociation() != null && !original.equals(actual.remoteAssociation()))
+            throw new IllegalStateException("REMOTE_TASK_ASSOCIATION_CONFLICT");
     }
     public void snapshot(String runId, SkillExecutionSnapshot snapshot) {
         String id = hash(json(Map.of("hash", snapshot.contentHash(), "scope", snapshot.capabilityIds().stream().sorted().toList(), "source", snapshot.source())));

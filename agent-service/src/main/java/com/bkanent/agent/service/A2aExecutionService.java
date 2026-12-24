@@ -392,6 +392,37 @@ public class A2aExecutionService {
         return queryAsyncStatusWithin(descriptor, asyncTaskId, timeoutMs);
     }
 
+    public A2aAsyncTaskStatusResponse reconnectOriginalTask(RegisteredAgentDescriptor descriptor,
+                                                           AgentTaskInvokeRequest request, String remoteTaskId) {
+        long timeout = Math.max(1L, distributedAgentProperties.getAsyncRuntime().getChildTaskPollRequestTimeoutMs());
+        var metadata = lifecycleMetadata(Map.of("asyncTaskId", remoteTaskId), "reconcile", request, false);
+        publish(request.sessionId(), request.taskId(), descriptor.agentId(), "a2a.recovery.subscribing",
+                "正在核对原远端任务连接", metadata, request.traceId());
+        boolean observed = executeA2aRequest(A2A_REQUEST_EXECUTOR,
+                () -> a2aAgentClient.resubscribeAsyncTask(descriptor, remoteTaskId, Math.max(1L, timeout - 100L)),
+                timeout, "original A2A resubscription");
+        // 真实订阅事件只证明连接恢复；业务终态始终经原任务的权威 GET 确认。
+        var current = queryChildAsyncTaskStatus(descriptor, remoteTaskId);
+        if (observed) publish(request.sessionId(), request.taskId(), descriptor.agentId(), "a2a.recovery.resubscribed",
+                "原远端任务连接已核实", extend(metadata, Map.of("status", current.status())), request.traceId());
+        return current;
+    }
+
+    public A2aAsyncTaskStatusResponse cancelOriginalTask(RegisteredAgentDescriptor descriptor,
+                                                        AgentTaskInvokeRequest request, String remoteTaskId) {
+        long timeout = Math.max(1L, distributedAgentProperties.getAsyncRuntime().getChildTaskPollRequestTimeoutMs());
+        executeA2aRequest(A2A_REQUEST_EXECUTOR, () -> {
+            a2aAgentClient.cancelAsyncTask(descriptor, remoteTaskId); return Boolean.TRUE;
+        }, timeout, "original A2A cancellation");
+        // 取消回执可能晚于已经完成的业务；不替远端猜测取消结果。
+        var current = queryChildAsyncTaskStatus(descriptor, remoteTaskId);
+        if ("CANCELED".equals(current.status()) || "CANCELLED".equals(current.status()))
+            publish(request.sessionId(), request.taskId(), descriptor.agentId(), "a2a.recovery.cancelled",
+                    "原远端任务已确认取消", lifecycleMetadata(Map.of("asyncTaskId", remoteTaskId,
+                            "status", current.status()), "cancel", request, true), request.traceId());
+        return current;
+    }
+
     public AgentTaskInvokeResponse invokeChildSynchronously(RegisteredAgentDescriptor descriptor,
                                                             AgentTaskInvokeRequest request) {
         agentPermissionService.assertCanInvokeChildAgent(descriptor, request);

@@ -37,6 +37,10 @@ public interface A2aAgentClient {
         throw new UnsupportedOperationException("remote task binding recovery is not supported");
     }
 
+    default boolean resubscribeAsyncTask(RegisteredAgentDescriptor descriptor, String asyncTaskId, long timeoutMs) {
+        throw new UnsupportedOperationException("original task resubscription is not supported");
+    }
+
     default void cancelAsyncTask(RegisteredAgentDescriptor descriptor, String asyncTaskId) {
         // Optional for A2A clients that do not support task cancellation.
     }

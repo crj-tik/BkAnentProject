@@ -1,6 +1,6 @@
 # 版本化鉴权发布与回滚
 
-本文约束 `unify-versioned-permission-context` 的开发/生产发布。代码测试与清单 dry-run 不能代替真实 MySQL/Redis、跨服务或浏览器验收；8.3 已完成隔离真实浏览器验收；11.1、11.4、8.4 及 8.5 对应目标历史凭据处置门禁仍须各自实证。未满足相应条件前，不得启用对应的消费端或其他可选授权开关。新版 Auth 运行前置另按 [纯角色正式切换](acceptance/user-organization-role-authorization.md#纯角色正式切换前置2026-12-23-已确认) 验证；不能用旧关停值启动新版 Auth。
+本文约束 `unify-versioned-permission-context` 的开发/生产发布。代码测试与清单 dry-run 不能代替真实 MySQL/Redis、跨服务或浏览器验收；8.3 已完成隔离真实浏览器验收，8.4 已完成现行访谈对话与归档隔离联验，11.1 已按用户确认的分层口径完成，11.4 已完成[本人原任务五操作、报告与撤权的真实隔离联验](../openspec/changes/unify-versioned-permission-context/a2a-original-control-acceptance.md)。11.6 同等安全制品成组回滚、真实目标历史凭据处置（KI-202）、未验业务域及11.1真实异常组合的独立后续部署门禁仍须各自实证。未满足相应条件前，不得启用对应的消费端或其他可选授权开关。新版 Auth 运行前置另按 [纯角色正式切换](acceptance/user-organization-role-authorization.md#纯角色正式切换前置2026-12-23-已确认) 验证；不能用旧关停值启动新版 Auth。
 
 ## 开发 Compose 配置
 

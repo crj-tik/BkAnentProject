@@ -67,7 +67,7 @@
 - [x] 8.1 新建绑定user/session/purpose/hash/expiry/revoked/version的短期参与票；默认15分钟且不代替登录，独立重签/撤销不作废其他用户资格。
 - [x] 8.2 A2A/REST开台和启动仅返回安全导航/领取引用，新增认证POST credentials领取及no-store响应；票只专用请求头，不经模型转述。
 - [x] 8.3 monitor/turns/replies/协助与stream核可信actor+purpose，删除query-ticket入口并公告迁移；浏览器fetch流携headers，票到期/撤销后拒绝后续访问。[实际隔离浏览器与原生授权验收](interview-browser-authorization-acceptance.md)：真实本人领票、提交、回执恢复、自然到期/主动撤销与重领、外人拒绝，协助沿用已实证的真实领域入口。无正式部署；8.4 的独立真实 ReactAgent/归档联验见下项。
-- [x] 8.4 在工具入模和归档入口彻底排除ticket/token/授权证明，保留共享sanitizer不放行票；按用户确认的现行授权对话访谈入口，复用业务方法与角色/领域校验，访谈中间仅固定阶段提示，终态完整经现有策略处理的文本和非凭据引用，其他 Agent 不变。[R7 实际原生证据](interview-agent-privacy-acceptance.md)：真实ReactAgent工具后模型消息、两域Memory、本人SSE、原远端成果与实际Memory唯一持久对账，结合8.3真实浏览器独立领取链通过。164/164定向及真实隔离R7退出0；正式部署及11.4/11.6仍独立待验。
+- [x] 8.4 在工具入模和归档入口彻底排除ticket/token/授权证明，保留共享sanitizer不放行票；按用户确认的现行授权对话访谈入口，复用业务方法与角色/领域校验，访谈中间仅固定阶段提示，终态完整经现有策略处理的文本和非凭据引用，其他 Agent 不变。[R7 实际原生证据](interview-agent-privacy-acceptance.md)：真实ReactAgent工具后模型消息、两域Memory、本人SSE、原远端成果与实际Memory唯一持久对账，结合8.3真实浏览器独立领取链通过。164/164定向及真实隔离R7退出0；正式部署及11.4/11.6分别按后续独立证据验收。
 - [x] 8.5 扫描存量消息/摘要/副本的凭据形状只输出计数，受权撤销并清理可恢复票副本，处理未完成状态不宣称全删；不日志回显秘密。
 
 ## 9. 访谈私有资料、公开投影与后台任务
@@ -93,7 +93,7 @@
 - [x] 11.1 按用户确认的首版分层验收：真实隔离MySQL/Redis验证原子发布、重建、版本并发、角色批变更、授予自然到期、正常通知及主动停启后的权威新鲜度自然过期；复用既有真实隔离ACL验收，重复/乱序/丢通知、dispatcher延迟、未知输入及超过30秒禁止新动作等按现有受控故障回归核验。真实异常组合故障矩阵保留为独立后续部署门禁，实际在途业务链另由11.4验收，不放宽任何失效规则。[R3与89/89证据](authorization-lifecycle-acceptance.md)。
 - [x] 11.2 使用Graph/正式ReactAgent/MCP fixture统计：Gateway->Supervisor入口Auth一次；同版Model返回只核版本；新域入口一次；N工具/M流项新增逐节点Auth/Redis为零，Memory资源检查独立计数。
 - [x] 11.3 覆盖伪造actor/admin/metadata、错误audience/body/task/nonce、跨用户与多会话、明确业务全读授权及实际领域范围/个人Memory拒绝、权限新增不越原审批和请求政策。
-- [ ] 11.4 在开发栈做真实send/stream/get/cancel/resubscribe、访谈开台领取答题回执/报告及撤权故障验收；未知/未运行业务域和Studio未就绪浏览器如实标未验，不启动无关真实外部副作用。
+- [x] 11.4 在开发栈做真实send/stream/get/cancel/resubscribe、访谈开台领取答题回执/报告及撤权故障验收；未知/未运行业务域和Studio未就绪浏览器如实标未验，不启动无关真实外部副作用。[R9 完整现行隔离证据](a2a-original-control-acceptance.md)：用户确认只接通本人原工作/当前合法授权/原执行绑定的既有取消与恢复，真实五操作、8.3浏览器领取答题回执、报告及实际合法撤权失败关闭；原已接受下游结果未知时不制造终态或重发。定向196/196，真实原生退出0；不恢复替代任务重试、无正式部署，11.6独立待验。
 - [x] 11.5 使用仓库settings运行相关模块及全量compile/test；失败与跳过有具体证据，新增transition均有防回归；发布配置只用受管服务身份，不回显秘密。
 - [ ] 11.6 验证fresh/upgrade/repeat、权限格式及票交付兼容、同等安全制品成组回滚、outbox/permit/原任务保留；不能回滚到审计旁路、匿名或票入模策略。
 - [x] 11.7 同实现提交更新LR/KI及协议/部署/操作清单，严格OpenSpec验证，中文commit并push当前对应远程分支；仅真实验证后勾任务，实施完成后另行归档。

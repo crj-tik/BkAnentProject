@@ -62,7 +62,15 @@ public final class A2aAuthenticatedRequestGuard {
                 try {
                     stage = "official-handler";
                     Object result = official.get();
-                    if (result instanceof Flux<?> flux) return flux.doOnNext(value -> lease.verify());
+                    if (result instanceof Flux<?> flux) {
+                        var guarded = flux.doOnNext(value -> lease.verify());
+                        // 只观测已经完成原签名/owner/SDK handler 验证且真实订阅的远端连接。
+                        if ("tasks/resubscribe".equals(facts.method())) {
+                            return guarded.doOnSubscribe(subscription ->
+                                    log.debug("A2A_ORIGINAL_RESUBSCRIBE_FLUX_SUBSCRIBED"));
+                        }
+                        return guarded;
+                    }
                     lease.verify();
                     return result;
                 } finally {

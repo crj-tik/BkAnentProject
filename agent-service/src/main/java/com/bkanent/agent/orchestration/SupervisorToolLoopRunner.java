@@ -283,8 +283,32 @@ public class SupervisorToolLoopRunner {
         return factory.responseOf(state);
     }
 
+    private boolean bindRunControl(String runId, String userId,
+                                   com.bkanent.agent.authorization.AgentExecutionBindingCoordinator.RunControl action) {
+        if (executionBinding != null) executionBinding.bindControl(userId, runId, action);
+        else requireNoUnboundEntry();
+        return com.bkanent.agent.authorization.AgentAuthorizationScope.current() != null;
+    }
+
+    /** 已有 async 外层必须与原持久 run 属于同一个人和会话。 */
+    public void assertOriginalControlSession(String runId, String userId, String sessionId) {
+        if (!Objects.equals(sessionId, store.existingSession(runId, userId)))
+            throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.CONTEXT_CONFLICT);
+        store.assertOwner(runId, userId);
+    }
+
     public SupervisorTaskResponse cancel(String runId, String userId) {
-        if (ragCredentials != null) { ragCredentials.credentials(userId); ragCredentials.capture(runId, userId); }
+        boolean versioned = bindRunControl(runId, userId,
+                com.bkanent.agent.authorization.AgentExecutionBindingCoordinator.RunControl.CANCEL);
+        if (ragCredentials != null) {
+            ragCredentials.credentials(userId);
+            if (!versioned) ragCredentials.capture(runId, userId);
+        }
+        var before = current(runId, userId);
+        if (before == null) throw new IllegalArgumentException("RUN_NOT_FOUND");
+        // 已办结的原事实只读回显，不能追加取消或撤销已经完成的业务。
+        if (AsyncRunStatus.terminal(before.status())) return before;
+        if (versioned) factory.assertOriginalControlTargets(runId, userId);
         store.cancel(runId, userId);
         factory.cancelRemoteTasks(runId, userId);
         try {
@@ -293,44 +317,73 @@ public class SupervisorToolLoopRunner {
                 if (existing == null) throw new IllegalArgumentException("RUN_NOT_FOUND");
                 var state = factory.stateOf(existing.state());
                 if (!AsyncRunStatus.terminal(state.status)) {
+                    // 停止信号已写入，但真实已提交调用尚有未知回执时不能宣称取消办结。
+                    if (versioned && store.invocations(runId).stream().anyMatch(invocation ->
+                            Set.of("EXECUTING", "OUTCOME_UNKNOWN").contains(invocation.status()))) {
+                        var response = factory.responseOf(state);
+                        return new SupervisorTaskResponse(response.sessionId(), response.taskId(), "CANCEL_REQUESTED",
+                                response.finalAnswer(), response.artifactIds(), response.traceId(),
+                                response.selectedAgentId(), response.governanceMetadata());
+                    }
                     state.status = "CANCELED"; state.finalAnswer = "执行已取消。"; state.errorCode = "RUN_CANCELLED";
                     state.pendingApproval = null;
                     try { graph.updateState(existing.config(), factory.updates(state, "Cancelled")); }
                     catch (Exception exception) { throw new IllegalStateException(exception); }
                 }
                 return factory.responseOf(state);
-            });
+            }, versioned);
         } catch (IllegalStateException exception) {
             if (!"run already being processed".equals(exception.getMessage())) throw exception;
-            // An active owner observes the durable cancellation before its next model/call boundary.
+            // 活动原 worker 保留原执行绑定；只向当前原运行发出持久取消信号并核实远端。
             var response = current(runId, userId);
+            if (AsyncRunStatus.terminal(response.status())) return response;
             return new SupervisorTaskResponse(response.sessionId(), response.taskId(), "CANCEL_REQUESTED", response.finalAnswer(),
                     response.artifactIds(), response.traceId(), response.selectedAgentId(), response.governanceMetadata());
         }
     }
 
     public SupervisorTaskResponse reconcile(String runId, String userId) {
+        boolean versioned = bindRunControl(runId, userId,
+                com.bkanent.agent.authorization.AgentExecutionBindingCoordinator.RunControl.RECONCILE);
         store.assertOwner(runId, userId);
-        if (ragCredentials != null) ragCredentials.capture(runId, userId);
-        return leased(runId, token -> {
+        if (versioned) {
             var existing = snapshot(runId);
             if (existing == null) throw new IllegalArgumentException("RUN_NOT_FOUND");
             var state = factory.stateOf(existing.state());
-            if (!"OUTCOME_UNKNOWN".equals(state.errorCode)) return factory.responseOf(state);
-            state.leaseToken = token;
-            if (!factory.reconcileResults(state)) return factory.responseOf(state);
-            try {
-                // A terminal checkpoint points at END. Restart at Model with the complete persisted state,
-                // bypassing PrepareContext and preserving original messages, snapshots and call identities.
-                var update = factory.updates(state, "Observe");
-                var saver = graph.compileConfig.checkpointSaver().orElseThrow();
-                Map<String, Object> restored = new LinkedHashMap<>(existing.state().data()); restored.putAll(update);
-                var checkpoint = com.alibaba.cloud.ai.graph.checkpoint.Checkpoint.builder().state(restored).nodeId("Observe").nextNodeId("Model").build();
-                var resumed = saver.put(config(runId), checkpoint).withResume();
-                return invoke(Map.of(), resumed);
+            if (!"OUTCOME_UNKNOWN".equals(state.errorCode)) {
+                // 活动原任务只观察连接；不会抢占 worker 或另起 Graph。终态只读原事实。
+                if (!AsyncRunStatus.terminal(state.status)) {
+                    factory.assertOriginalControlTargets(runId, userId);
+                    factory.observeRemoteTasks(runId, userId);
+                }
+                return current(runId, userId);
             }
-            catch (Exception exception) { throw new IllegalStateException(exception); }
-        });
+            factory.assertOriginalControlTargets(runId, userId);
+        } else if (ragCredentials != null) ragCredentials.capture(runId, userId);
+        try {
+            return leased(runId, token -> {
+                var existing = snapshot(runId);
+                if (existing == null) throw new IllegalArgumentException("RUN_NOT_FOUND");
+                var state = factory.stateOf(existing.state());
+                if (!"OUTCOME_UNKNOWN".equals(state.errorCode)) return factory.responseOf(state);
+                state.leaseToken = token;
+                if (!factory.reconcileResults(state)) return factory.responseOf(state);
+                try {
+                    // 原未知回执对账成功后沿原 Graph 检查点继续；不重发原调用。
+                    var update = factory.updates(state, "Observe");
+                    var saver = graph.compileConfig.checkpointSaver().orElseThrow();
+                    Map<String, Object> restored = new LinkedHashMap<>(existing.state().data()); restored.putAll(update);
+                    var checkpoint = com.alibaba.cloud.ai.graph.checkpoint.Checkpoint.builder().state(restored).nodeId("Observe").nextNodeId("Model").build();
+                    var resumed = saver.put(config(runId), checkpoint).withResume();
+                    return invoke(Map.of(), resumed);
+                }
+                catch (Exception exception) { throw new IllegalStateException(exception); }
+            }, versioned);
+        } catch (IllegalStateException exception) {
+            if (!versioned || !"run already being processed".equals(exception.getMessage())) throw exception;
+            factory.observeRemoteTasks(runId, userId);
+            return current(runId, userId);
+        }
     }
 
     private FixedApproval fixedApproval(ApprovalCallbackRequest request, StateSnapshot existing) {
@@ -405,11 +458,17 @@ public class SupervisorToolLoopRunner {
     }
 
     private SupervisorTaskResponse leased(String runId, Function<String, SupervisorTaskResponse> operation) {
+        return leased(runId, operation, false);
+    }
+
+    private SupervisorTaskResponse leased(String runId, Function<String, SupervisorTaskResponse> operation, boolean captureControl) {
         String token = UUID.randomUUID().toString();
         if (!store.lease(runId, token, LEASE_MS)) throw new IllegalStateException("run already being processed");
         Future<?> heartbeat = renewals.scheduleAtFixedRate(() -> store.renew(runId, token, LEASE_MS), LEASE_MS / 3, LEASE_MS / 3, TimeUnit.MILLISECONDS);
         try {
         String owner = store.originalRequest(runId).userId();
+        // 仅取得排他原运行租约后，恢复所需的本次有效绑定才可替换旧缓存。
+        if (captureControl && ragCredentials != null) ragCredentials.capture(runId, owner);
         try (var ignored = ragCredentials == null ? (AutoCloseable) () -> { } : ragCredentials.openLease(runId, owner)) {
             if (ragCredentials != null) ragCredentials.credentials(owner);
             var response = operation.apply(token);

@@ -63,7 +63,7 @@ if phase=="model":
     sys.exit(0)
 
 
-def http(path, token=None, body=None, ticket=None, *, use=port, method=None, status=200, failure=None, sse=False):
+def http(path, token=None, body=None, ticket=None, *, use=port, method=None, status=200, failure=None, sse=False, request_timeout=22, classify_control=False):
     assert path.startswith("/") and not path.startswith("//")
     headers={"Content-Type":"application/json"}
     if token: headers["Authorization"]="Bearer "+token
@@ -72,7 +72,7 @@ def http(path, token=None, body=None, ticket=None, *, use=port, method=None, sta
     req=urllib.request.Request("http://127.0.0.1:"+use+path,
         None if body is None else json.dumps(body,ensure_ascii=False).encode(), headers=headers, method=method)
     try:
-        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req,timeout=22) as reply:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req,timeout=request_timeout) as reply:
             code,raw,response_headers=reply.status,reply.read(),reply.headers
     except urllib.error.HTTPError as denied:
         code,raw,response_headers=denied.code,denied.read(),denied.headers
@@ -81,9 +81,49 @@ def http(path, token=None, body=None, ticket=None, *, use=port, method=None, sta
         assert response_headers.get_content_type()=="text/event-stream"
         return raw.decode()
     envelope=json.loads(raw)
+    # 仅本轮两条已存在的角色管理合同直接返回 Role[]/ManagementResult；
+    # 不给其他接口放宽统一ApiResponse的成功、状态及错误校验。
+    if phase=="uvpc114-controls" and token and status==200 and failure is None:
+        if path=="/auth/authorization/roles" and method in (None,"GET") and body is None:
+            assert isinstance(envelope,list) and all(isinstance(x,dict) for x in envelope),"角色列表合同不符"
+            return envelope,response_headers
+        if path=="/auth/authorization/roles/87007325" and method=="PUT" and isinstance(body,dict):
+            assert isinstance(envelope,dict) and envelope.get("targetId")==87007325,"原角色变更回执合同不符"
+            assert isinstance(envelope.get("versions"),list) and all(isinstance(x,dict) for x in envelope["versions"])
+            import uuid
+            assert isinstance(envelope.get("eventId"),str) and str(uuid.UUID(envelope["eventId"]))==envelope["eventId"],"原角色变更事件未确认"
+            assert isinstance(envelope.get("publicationConfirmed"),bool),"原角色变更发布字段不符"
+            return envelope,response_headers
     if failure:
         assert envelope["success"] is False and envelope["code"]==failure, (phase,envelope["code"],failure)
         return
+    if classify_control and envelope.get("success") is not True:
+        # 仅固定白名单分类，绝不回显服务器异常正文、任务编号或凭据。
+        msg=envelope.get("message")
+        if not isinstance(msg,str):msg=""
+        patterns=(("WORKFLOW_OWNER_OR_READ","permission denied for workflow query"),
+            ("CONTINUATION_OWNER_MISMATCH","CONTINUATION_OWNER_MISMATCH"),
+            ("REMOTE_CALL_OWNER_MISMATCH","remote call owner mismatch"),
+            ("REMOTE_TASK_BINDING_MISSING","remote task binding is missing"),
+            ("REMOTE_OTHER_INVOCATION","remote task id is associated with another invocation"),
+            ("REMOTE_ASSOCIATION_CONFLICT","REMOTE_TASK_ASSOCIATION_CONFLICT"),
+            ("REMOTE_ASSOCIATION_UNREADABLE","REMOTE_TASK_ASSOCIATION_UNREADABLE"),
+            ("REMOTE_GET_NOT_FOUND","official a2a task not found"),
+            ("REMOTE_GET_SDK_FAILED","official a2a async status failed"),
+            ("REMOTE_RESUBSCRIBE_REJECTED","original A2A resubscription rejected"),
+            ("REMOTE_RESUBSCRIBE_DISCONNECTED","original A2A resubscription disconnected"),
+            ("REMOTE_RESUBSCRIBE_INTERRUPTED","original A2A resubscription interrupted"),
+            ("REMOTE_RESUBSCRIBE_FAILED","original A2A resubscription failed"),
+            ("REMOTE_CANCEL_FAILED","official a2a async cancellation failed"),
+            ("CHILD_PERMISSION_DENIED","permission denied for child agent"),
+            ("MEMORY","MEMORY_"),("CONTEXT_CONFLICT","CONTEXT_CONFLICT"),
+            ("AUTHORIZATION_UNAVAILABLE","AUTHORIZATION_UNAVAILABLE"),("AUTHENTICATION_EXPIRED","AUTHENTICATION_EXPIRED"),
+            ("RUNTIME_LEASE_BUSY","run already being processed"),("CREDENTIAL_SCOPE","credential scope cleanup failed"),
+            ("OTHER_PERMISSION_DENIED","PERMISSION_DENIED"),("OTHER_PERMISSION_DENIED","permission denied"))
+        classified=next((label for label,prefix in patterns if msg.startswith(prefix)),"OTHER")
+        safe_code=envelope.get("code")
+        if safe_code not in {"PERMISSION_DENIED","CONTEXT_CONFLICT","AUTHORIZATION_UNAVAILABLE","AUTHENTICATION_EXPIRED","AUTHENTICATION_REQUIRED","AUTHENTICATION_FAILED","FORBIDDEN","INVALID_ARGUMENT","EXPIRED"}:safe_code="OTHER"
+        print("UVPC114_SAFE_CURRENT_OWNER_CONTROL_FAILURE",safe_code,classified,flush=True)
     assert envelope["success"] is True, (phase,envelope["code"])
     return envelope["data"],response_headers
 
@@ -140,6 +180,285 @@ def submit(sid,key,body,ticket,use=port):
 def receipt(sid,key,ticket,use=port):
     return get(f"/interviews/{sid}/replies/{key}",respondent,ticket,use=use)
 
+
+if phase=="uvpc114-report":
+    # 原真认证入口；场次来自同一 runner 已真实创建和确认的本人场次。不另造资料行。
+    sid=json.loads(state.read_text())["agentSid"]
+    matches=[x for x in get("/interviews",owner) if x["sessionId"]==sid]
+    assert len(matches)==1 and sid not in {x["sessionId"] for x in get("/interviews",outsider)}
+    case_id=matches[0]["caseId"]; assert type(case_id) is int and case_id>0
+    transcript="访谈员：怎样核实记录？\n受访者：先核实来源，再记录结果。\n访谈员：接下来呢？\n受访者：核对原记录，确认信息。\n感谢今天的分享。"
+    asset=post("/interviews/assets",owner,{"caseId":case_id,"title":"隔离合成访谈报告来源","content":transcript})
+    assert asset["caseId"]==case_id and asset["visibility"]=="PRIVATE"
+    asset_id=asset["assetId"]; assert type(asset_id) is int and asset_id>0
+    print("UVPC114_REAL_PRIVATE_SAME_CASE_SOURCE_CREATED_OK")
+    source={"caseId":case_id,"assetId":asset_id,"transcript":transcript,"round":1}
+    def observe_round(round_no):
+        # 明确新请求（不是故障重试），第一次生成、第二次同源幂等业务回执。
+        source["round"]=round_no
+        target=w/"uvpc114-source.json"; temp=w/"uvpc114-source.tmp"
+        temp.write_text(json.dumps(source,ensure_ascii=False));temp.replace(target)
+        run="uvpc114-report-"+str(round_no); scene="uvpc114-scene-"+str(round_no)
+        body={"requestId":run,"sessionId":scene,"traceId":run,"allowMcp":False,"stream":False,
+              "context":{"requireApproval":True},"userMessage":"请生成本人本次隔离访谈报告并返回实际原任务。"}
+        submitted=http("/agent/supervisor/workflows",owner,body=body,method="POST",request_timeout=90)[0]
+        assert submitted["taskId"]==run and submitted["status"]=="WAITING_USER_APPROVAL"
+        pending=get("/agent/supervisor/workflows/state?taskId="+run,owner)["pendingApproval"]
+        assert pending["taskId"]==run and pending["sessionId"]==scene
+        calls=pending["payload"]["calls"]
+        assert len(calls)==1 and calls[0]["capabilityId"]=="a2a:interview-agent"
+        expected={"instruction":f"请为本人已授权的访谈案例 {case_id} 的同案资料 {asset_id} 生成访谈报告，只返回原报告任务回执。","context":{"forceAsyncA2a":True}}
+        assert calls[0]["arguments"]==expected
+        decision={"approvalId":pending["approvalId"],"taskId":run,"sessionId":scene,
+                  "approvalVersion":pending["subjectVersion"],"traceId":pending["traceId"],"status":"APPROVED",
+                  "feedback":"隔离真实本人确认同案报告"}
+        http("/agent/supervisor/approvals/callback",owner,body=decision,method="POST",request_timeout=90)
+        deadline=time.monotonic()+85
+        while True:
+            result=get("/agent/supervisor/workflows/state?taskId="+run,owner)
+            status=result["workflowStatus"]
+            if status=="COMPLETED":break
+            assert status not in {"FAILED","CANCELED","WAITING_USER_APPROVAL"} and time.monotonic()<deadline,("实际原工作状态",status)
+            time.sleep(.4)
+        assert "实际访谈报告原任务已受理" in (result.get("finalAnswer") or "")
+        model_rows=[json.loads(l) for l in (w/"uvpc114-observed").read_text().splitlines()]
+        same=[x for x in model_rows if x["round"]==round_no]
+        child=[x for x in same if x["stage"]=="child_report_receipt"]
+        parent=[x for x in same if x["stage"]=="parent_report_receipt"]
+        assert len(child)==len(parent)==1 and child[0]["taskId"]==parent[0]["taskId"],"原报告回执关联不一致"
+        assert child[0]["disposition"]==parent[0]["disposition"]
+        return child[0]
+    first=observe_round(1)
+    report_task=first["taskId"];assert first["disposition"]=="created"
+    deadline=time.monotonic()+85
+    while True:
+        detail=get(f"/interviews/reports/tasks/{report_task}",owner)
+        assert detail["caseId"]==case_id and detail["assetId"]==asset_id and detail["taskId"]==report_task
+        if detail["status"]=="SUCCEEDED":break
+        assert detail["status"] in {"PENDING","RUNNING","RETRYABLE"} and time.monotonic()<deadline,("实际报告状态",detail["status"])
+        time.sleep(.5)
+    report_id=detail["reportId"];assert type(report_id) is int and report_id>0
+    report=detail["report"];assert report["reportId"]==report_id and report["reportType"]=="CASE_CARD"
+    generated=json.loads(report["reportJson"])
+    assert generated["coreFinding"]["oneLiner"]=="先核实来源，再记录结果。"
+    assert generated["quotes"]==["先核实来源，再记录结果。"]
+    http(f"/interviews/reports/tasks/{report_task}",outsider,failure="INTERVIEW_TASK_NOT_FOUND")
+    print("UVPC114_REAL_AUTHORIZED_REPORT_EXECUTED_OWNER_READ_AND_FOREIGN_DENIED_OK")
+    second=observe_round(2)
+    assert second["taskId"]==report_task and second["reportId"]==report_id and second["disposition"]=="idempotent-hit"
+    exact=get(f"/interviews/reports/tasks/{report_task}",owner)
+    assert exact==detail
+    rows=[json.loads(l) for l in (w/"uvpc114-observed").read_text().splitlines()]
+    assert sum(x["stage"]=="report_worker" for x in rows)==1
+    for r in (1,2):
+        for label in ("parent_report_tool","child_report_tool","child_report_receipt","parent_report_receipt"):
+            assert sum(x["round"]==r and x["stage"]==label for x in rows)==1
+    # 仅无身份凭据意义的本次合成业务编号，供真实持久对账。
+    (w/"uvpc114-report-receipt.json").write_text(json.dumps({"caseId":case_id,"assetId":asset_id,"reportTaskId":report_task,"reportId":report_id}))
+    print("UVPC114_REAL_SAME_SOURCE_EXPLICIT_REUSE_ONE_REPORT_MODEL_OK")
+    sys.exit(0)
+
+if phase=="uvpc114-controls":
+    import hashlib, threading
+    expected_report=json.loads((w/"uvpc114-report-receipt.json").read_text())
+    original_report=get(f"/interviews/reports/tasks/{expected_report['reportTaskId']}",owner)
+    assert original_report["status"]=="SUCCEEDED" and original_report["reportId"]==expected_report["reportId"]
+    witness=[]
+    def stage_wait(path,seconds):
+        deadline=time.monotonic()+seconds
+        while not path.is_file():
+            assert time.monotonic()<deadline,"实际模型未到原阶段"
+            time.sleep(.05)
+    def run_control(scenario):
+        sid,_=session(activate=False)
+        mine=[x for x in get("/interviews",owner) if x["sessionId"]==sid]
+        assert len(mine)==1 and mine[0]["status"]=="QUESTIONS_CONFIRMED"
+        cid=mine[0]["caseId"]
+        src={"scenario":scenario,"round":{"reconnect":3,"cancel":4,"revoke":5}[scenario],"sessionId":sid,"caseId":cid}
+        if scenario=="revoke":
+            asset=post("/interviews/assets",owner,{"caseId":cid,"title":"撤权在途合成来源",
+                "content":"访谈员：如何记录？\n受访者：只按核实资料记录。\n感谢今天的分享。"})
+            assert asset["caseId"]==cid and asset["visibility"]=="PRIVATE"
+            src["assetId"]=asset["assetId"]
+        target=w/"uvpc114-control-source.json";temp=w/"uvpc114-control-source.tmp"
+        temp.write_text(json.dumps(src));temp.replace(target)
+        run="uvpc114-"+scenario;scene="uvpc114-control-"+scenario
+        body={"requestId":run,"sessionId":scene,"traceId":run,"allowMcp":False,"stream":True,
+              "context":{"requireApproval":True},"userMessage":"请按本人本次隔离原访谈任务办理。"}
+        initial=http("/agent/supervisor/workflows",owner,body=body,method="POST",request_timeout=90)[0]
+        assert initial["taskId"]==run and initial["status"]=="WAITING_USER_APPROVAL"
+        pending=get("/agent/supervisor/workflows/state?taskId="+run,owner)["pendingApproval"]
+        assert pending["taskId"]==run and pending["sessionId"]==scene
+        calls=pending["payload"]["calls"]
+        assert len(calls)==1 and calls[0]["capabilityId"]=="a2a:interview-agent"
+        instruction=(f"请为本人已授权的访谈案例 {cid} 的同案资料 {src['assetId']} 生成访谈报告，只返回原报告任务回执。"
+                     if scenario=="revoke" else f"请打开已确认题单的本人访谈场次 {sid}，只返回实际入口与状态。")
+        assert calls[0]["arguments"]=={"instruction":instruction}
+        child="call-"+hashlib.sha256((run+"\0"+calls[0]["callId"]).encode()).hexdigest()
+        decision={"approvalId":pending["approvalId"],"taskId":run,"sessionId":scene,
+            "approvalVersion":pending["subjectVersion"],"traceId":pending["traceId"],"status":"APPROVED",
+            "feedback":"隔离原工作真实本人确认"}
+        connected=threading.Event();started=threading.Event();recovered=threading.Event();cancelled=threading.Event()
+        observations=[];stream_errors=[]
+        def watch():
+            try:
+                req=urllib.request.Request("http://127.0.0.1:"+port+"/agent/supervisor/stream?sessionId="+scene+"&taskId="+run,
+                        headers={"Authorization":"Bearer "+owner,"Accept":"text/event-stream"})
+                with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req,timeout=65) as res:
+                    assert res.status==200 and "text/event-stream" in res.headers.get("Content-Type","")
+                    connected.set(); data=[]
+                    for line in res:
+                        x=line.decode("utf-8").rstrip("\r\n")
+                        if x.startswith("data:"):data.append(x[5:].lstrip(" "))
+                        elif not x and data:
+                            event=json.loads("\n".join(data));data=[]
+                            if not isinstance(event,dict) or event.get("agentId")!="interview-agent":continue
+                            assert event["sessionId"]==scene and event["taskId"]==child and event["parentTaskId"]==run
+                            meta=event.get("metadata") or {};kind=event.get("eventType");text=event.get("content") or ""
+                            if kind=="agent.progress" and text=="访谈处理中":
+                                assert meta.get("childTaskId")==child and meta.get("status")=="RUNNING"
+                                started.set()
+                            if kind=="a2a.recovery.resubscribed":
+                                assert meta.get("asyncTaskId")==child
+                                recovered.set()
+                            if kind=="a2a.recovery.cancelled":
+                                assert meta.get("asyncTaskId")==child and meta.get("status") in {"CANCELLED","CANCELED"}
+                                cancelled.set()
+                            observations.append(kind)
+                            if kind=="agent.completed" and scenario=="reconnect" and recovered.is_set():return
+                            if cancelled.is_set() and scenario=="cancel":return
+                            if kind=="agent.failed" and scenario=="revoke":return
+            except (AssertionError,ValueError,KeyError,TypeError,TimeoutError,OSError) as exc:
+                stream_errors.append(type(exc).__name__)
+            finally:connected.set()
+        stream=threading.Thread(target=watch,daemon=True);stream.start()
+        assert connected.wait(30) and not stream_errors
+        def approve():
+            # 只保留原已验证结果状态或失败类别，不回显响应正文、凭据或内部异常。
+            try:
+                response=http("/agent/supervisor/approvals/callback",owner,body=decision,method="POST",request_timeout=90)[0]
+                return {"success":True,"status":response["status"]}
+            except AssertionError as exc:
+                fact=exc.args[0] if exc.args else ()
+                return {"success":False,"failure":str(fact[1]) if isinstance(fact,tuple) and len(fact)>1 else "ASSERTION"}
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            original=pool.submit(approve)
+            release=w/("uvpc114-release-"+scenario)
+            try:
+                assert started.wait(35) and not stream_errors,"实际原远端未开始"
+                stage_wait(w/("uvpc114-held-"+scenario),20)
+                print("UVPC114_NATIVE_REAL_ORIGINAL_ACTIVE_REMOTE_BEFORE_CONTROL_OK",scenario)
+                op="reconcile" if scenario!="cancel" else "cancel"
+                url="/agent/supervisor/runs/"+op+"?runId="+run
+                http(url,outsider,method="POST",failure="PERMISSION_DENIED")
+                if scenario=="reconnect":
+                    # 官方订阅只消费 SDK 的真实原队列。不能让原模型等恢复HTTP返回才产生事件，
+                    # 而应等待已签核的真实Flux订阅与数据库原调用EXECUTING的联合见证后释放。
+                    control=pool.submit(http,url,owner,method="POST",request_timeout=25,classify_control=True)
+                    deadline=time.monotonic()+12
+                    ready=w/"uvpc114-reconnect-original-executing"
+                    while not ready.is_file():
+                        if control.done():
+                            control.result()  # 真实拒绝仍失败并输出固定分类，绝不重试。
+                            raise AssertionError("原控制返回但未收到真实订阅见证")
+                        assert time.monotonic()<deadline,"实际SDK订阅/原执行联合见证未到"
+                        time.sleep(.05)
+                    assert ready.read_text().strip()=="1"
+                    release.touch()
+                    r=control.result(timeout=25)[0]
+                    checkpoint_status=r.get("status")
+                    same_run=r.get("taskId")==run and r.get("sessionId")==scene
+                    facts=r.get("governanceMetadata",{}).get("calls",[])
+                    matching=[x for x in facts if x.get("callId")==calls[0]["callId"] and x.get("capabilityId")=="a2a:interview-agent"]
+                    valid_call=len(matching)==1 and matching[0].get("status") in {"EXECUTING","COMPLETED"}
+                    print("UVPC114_SAFE_CONTROL_CHECKPOINT",checkpoint_status if checkpoint_status in {"RUNNING","WAITING_USER_APPROVAL","COMPLETED","FAILED","CANCELED","WAITING_USER_INPUT"} else "OTHER","same_original",same_run,"same_current_call",valid_call,flush=True)
+                    # 释放前已有真实EXECUTING，真实恢复可与原子任务终态并发；父模型仍未释放。
+                    assert same_run and valid_call and checkpoint_status in {"RUNNING","WAITING_USER_APPROVAL"}
+                    assert recovered.wait(10) and not stream_errors,"原官方订阅未确认"
+                    (w/"uvpc114-release-parent-reconnect").touch()
+                    print("UVPC114_NATIVE_REAL_CURRENT_OWNER_REMOTE_RESUBSCRIBE_ORIGINAL_OK")
+                elif scenario=="cancel":
+                    r=http(url,owner,method="POST",request_timeout=25,classify_control=True)[0]
+                    status=r.get("status")
+                    code=r.get("governanceMetadata",{}).get("errorCode")
+                    print("UVPC114_SAFE_CANCEL_RECEIPT",
+                          status if status in {"CANCELED","CANCEL_REQUESTED","FAILED","COMPLETED","RUNNING","WAITING_USER_APPROVAL","WAITING_USER_INPUT"} else "OTHER",
+                          code if code in {"RUN_CANCELLED","OUTCOME_UNKNOWN","RUN_LEASE_LOST"} else "OTHER",
+                          "same_run",r.get("taskId")==run,"same_session",r.get("sessionId")==scene,flush=True)
+                    assert r["taskId"]==run and r["sessionId"]==scene and r["status"] in {"CANCELED","CANCEL_REQUESTED"}
+                    assert cancelled.wait(10) and not stream_errors,"真实原远端取消未确认"
+                    print("UVPC114_NATIVE_REAL_CURRENT_OWNER_REMOTE_CANCEL_ORIGINAL_OK")
+                else:
+                    # 使用与既有11.1相同的正常角色维护入口，仅撤本轮合成报告角色的原权限。
+                    admin,aid=login("admin");assert aid==87007304
+                    admin_me=get("/auth/me",admin)
+                    assert admin_me["userId"]==aid and admin_me["businessAdmin"] is True and "PLATFORM_ADMIN" in admin_me["roles"]
+                    before=get("/auth/me",owner);assert before["userId"]==87007301
+                    roles=[r for r in get("/auth/authorization/roles",admin) if r["id"]==87007325]
+                    assert len(roles)==1 and roles[0]["code"]=="PILOT_UVPC114_REPORT"
+                    role=roles[0];assert role["active"] is True and role["assignable"] is True
+                    assert set(role["permissionCodes"])=={"interview.asset.submit","interview.report.generate"}
+                    definition={k:role[k] for k in ("code","name","active","assignable","roleType")}
+                    definition["description"]=role.get("description") # 当前正式合同允许原描述为null。
+                    definition["permissionCodes"]=["interview.asset.submit"]
+                    event=http("/auth/authorization/roles/87007325",admin,body=definition,method="PUT")[0]
+                    assert len(event["versions"])==1
+                    assert {int(x["userId"]):int(x["permissionRevision"]) for x in event["versions"]}=={87007301:before["permissionRevision"]+1}
+                    current_owner=get("/auth/me",owner)
+                    assert current_owner["userId"]==before["userId"] and current_owner["permissionRevision"]==before["permissionRevision"]+1
+                    after=[r for r in get("/auth/authorization/roles",admin) if r["id"]==87007325]
+                    assert len(after)==1 and after[0]["permissionCodes"]==["interview.asset.submit"]
+                    assert all(after[0].get(k)==definition[k] for k in ("code","name","description","active","assignable","roleType"))
+                    print("UVPC114_NATIVE_REAL_EXACT_ROLE_MUTATION_AND_OWNER_REVISION_OK",flush=True)
+                    # 使用原30秒真实签名新鲜度上限；等待期间不改钟、票、状态或执行期限。
+                    deadline=time.monotonic()+31.0
+                    while time.monotonic()<deadline:time.sleep(.1)
+                    print("UVPC114_NATIVE_REAL_ROLE_REVOKED_AND_ORIGINAL_FRESHNESS_ELAPSED_OK")
+            finally:
+                release.touch()
+                if scenario=="reconnect":(w/"uvpc114-release-parent-reconnect").touch()
+            outcome=original.result(timeout=75)
+        deadline=time.monotonic()+45
+        while True:
+            view=get("/agent/supervisor/workflows/state?taskId="+run,owner)
+            status=view["workflowStatus"]
+            if scenario=="reconnect" and status=="COMPLETED":break
+            if scenario=="cancel" and status in {"CANCELED","CANCELLED"}:break
+            if scenario=="revoke" and status in {"FAILED","CANCELED","CANCELLED","RUNNING","WAITING_USER_APPROVAL"}:break
+            assert time.monotonic()<deadline,("原工作实际状态",scenario,status)
+            time.sleep(.25)
+        current=[x for x in get("/interviews",owner) if x["sessionId"]==sid];assert len(current)==1
+        if scenario=="reconnect":
+            assert outcome["success"] and current[0]["status"]=="IN_PROGRESS"
+            assert "实际访谈入口已核实" in (view.get("finalAnswer") or "")
+            # 终态原工作取消是只读回显，不逆转办结，也不产生远端取消。
+            terminal=http("/agent/supervisor/runs/cancel?runId="+run,owner,method="POST")[0]
+            assert terminal["status"]=="COMPLETED" and terminal["finalAnswer"]==view["finalAnswer"]
+            print("UVPC114_NATIVE_REAL_RECONNECTED_ORIGINAL_COMPLETED_RECEIPT_IMMUTABLE_OK")
+        elif scenario=="cancel":
+            assert current[0]["status"]=="QUESTIONS_CONFIRMED" and cancelled.is_set()
+            assert status in {"CANCELED","CANCELLED"}
+            print("UVPC114_NATIVE_REAL_CANCEL_DID_NOT_START_INTERVIEW_OK")
+        else:
+            assert status in {"FAILED","CANCELED","CANCELLED","RUNNING","WAITING_USER_APPROVAL"} and current[0]["status"]=="QUESTIONS_CONFIRMED"
+            if outcome["success"]:
+                assert outcome["status"] in {"FAILED","OUTCOME_UNKNOWN","CANCELED","CANCELLED"}
+                assert status in {"FAILED","CANCELED","CANCELLED"}
+            else:
+                assert outcome["failure"] in {"401","403","409","503","AUTHORIZATION_UNAVAILABLE","CONTEXT_CONFLICT","PERMISSION_DENIED","EXPIRED","AUTHENTICATION_REQUIRED","AUTHENTICATION_FAILED","AUTHENTICATION_EXPIRED","AUTHORIZATION_EXPIRED"}
+            # 原授权已拒绝后允许保留旧工作检查点，但仅在下方独立物理验收原调用确为UNKNOWN时，
+            # 才能证明本次真实工作退出；绝不把旧WAITING/RUNNING误当成功或完成。
+            print("UVPC114_SAFE_REVOKED_ORIGINAL_RESPONSE",status,
+                  outcome["status"] if outcome["success"] else outcome["failure"],flush=True)
+            # 当前认证原本人仍可读原已办结报告；被撤的报告生成操作不再获准。
+            assert get(f"/interviews/reports/tasks/{expected_report['reportTaskId']}",owner)==original_report
+            print("UVPC114_NATIVE_ACTUAL_REVOKED_INFLIGHT_NO_SUCCESS_OWNER_ORIGINAL_READ_OK")
+        witness.append(src)
+    # 先验证当前正常连接恢复和取消，再撤真实在途角色，不影响之前已办结成功事实。
+    for scenario in ("reconnect","cancel","revoke"):run_control(scenario)
+    (w/"uvpc114-controls-witness.json").write_text(json.dumps(witness))
+    print("UVPC114_NATIVE_ORIGINAL_CONTROL_NORMAL_LIFECYCLE_OK")
+    sys.exit(0)
 
 if phase=="agent-privacy-seed":
     sid,_=session(activate=False)

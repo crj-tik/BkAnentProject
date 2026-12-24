@@ -42,8 +42,13 @@ public final class BeaconA2aHttpClient implements A2AHttpClient {
     private final A2AHttpClient delegate;
     private final A2aBeaconAuthentication auth;
     private final Supplier<Identity> identity;
+    private final Consumer<CompletableFuture<Void>> sseObserver;
     public BeaconA2aHttpClient(A2AHttpClient delegate, A2aBeaconAuthentication auth, Supplier<Identity> identity) {
-        this.delegate = delegate; this.auth = auth; this.identity = identity;
+        this(delegate, auth, identity, ignored -> { });
+    }
+    public BeaconA2aHttpClient(A2AHttpClient delegate, A2aBeaconAuthentication auth, Supplier<Identity> identity,
+                               Consumer<CompletableFuture<Void>> sseObserver) {
+        this.delegate = delegate; this.auth = auth; this.identity = identity; this.sseObserver = sseObserver;
     }
     @Override public GetBuilder createGet() { return delegate.createGet(); }
     @Override public PostBuilder createPost() {
@@ -76,7 +81,12 @@ public final class BeaconA2aHttpClient implements A2AHttpClient {
             }
             @Override public A2AHttpResponse post() throws IOException, InterruptedException { authenticate(); return post.post(); }
             @Override public CompletableFuture<Void> postAsyncSSE(Consumer<String> messages, Consumer<Throwable> errors,
-                    Runnable complete) throws IOException, InterruptedException { authenticate(); return post.postAsyncSSE(messages, errors, complete); }
+                    Runnable complete) throws IOException, InterruptedException {
+                authenticate();
+                var future = post.postAsyncSSE(messages, errors, complete);
+                sseObserver.accept(future);
+                return future;
+            }
         };
     }
     private static void authenticateVersioned(PostBuilder post, String body, Identity identity) {

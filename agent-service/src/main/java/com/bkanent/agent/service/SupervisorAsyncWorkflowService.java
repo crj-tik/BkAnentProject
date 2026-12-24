@@ -263,7 +263,19 @@ public class SupervisorAsyncWorkflowService {
         if (isTerminal(entity.getStatus())) {
             return toStatusResponse(entity);
         }
-        if (toolLoopRunner != null && toolLoopRunner.hasRun(entity.getTaskId())) toolLoopRunner.cancel(entity.getTaskId(), userId);
+        boolean versioned = com.bkanent.agent.authorization.AgentAuthorizationScope.current() != null;
+        if (versioned && (toolLoopRunner == null || !toolLoopRunner.hasRun(entity.getTaskId())))
+            throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.CONTEXT_CONFLICT);
+        if (toolLoopRunner != null && toolLoopRunner.hasRun(entity.getTaskId())) {
+            if (versioned) toolLoopRunner.assertOriginalControlSession(entity.getTaskId(), userId, entity.getSessionId());
+            var original = toolLoopRunner.cancel(entity.getTaskId(), userId);
+            if (versioned && ("COMPLETED".equals(original.status()) || "FAILED".equals(original.status()))) {
+                var current = readCurrent(entity);
+                if (current == null || !current.terminal())
+                    throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.CONTEXT_CONFLICT);
+                return queryAuthorizedStatus(entity, userId, "original async workflow cancel completed");
+            }
+        }
         long now = System.currentTimeMillis();
         int updated = agentAsyncWorkflowMapper.update(
                 null,

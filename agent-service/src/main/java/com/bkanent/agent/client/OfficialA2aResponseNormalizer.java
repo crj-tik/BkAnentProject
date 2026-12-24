@@ -45,6 +45,16 @@ public final class OfficialA2aResponseNormalizer {
         this.objectMapper = objectMapper;
     }
 
+    // 原远端关联按持久 JSON 合同比较完整结构；仅对象字段顺序不构成新关联。
+    boolean sameAcceptedAssociation(AcceptedA2aTask existing, AcceptedA2aTask accepted) {
+        try {
+            return objectMapper.readTree(objectMapper.writeValueAsString(existing))
+                    .equals(objectMapper.readTree(objectMapper.writeValueAsString(accepted)));
+        } catch (JsonProcessingException exception) {
+            throw new IllegalStateException("REMOTE_TASK_ASSOCIATION_UNREADABLE");
+        }
+    }
+
     public AgentTaskInvokeResponse normalize(RegisteredAgentDescriptor descriptor,
                                               AgentTaskInvokeRequest request,
                                               String output,

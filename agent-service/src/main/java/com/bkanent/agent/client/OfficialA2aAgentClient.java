@@ -61,6 +61,8 @@ public class OfficialA2aAgentClient implements A2aAgentClient {
     private final ConcurrentMap<String, ClientBinding> clients = new ConcurrentHashMap<>();
     private final ConcurrentMap<RemoteTaskKey, TaskBinding> taskBindings = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, TaskWatch> taskObservers = new ConcurrentHashMap<>();
+    private final Set<RemoteTaskKey> activeResubscriptions = ConcurrentHashMap.newKeySet();
+    private static final ThreadLocal<AtomicReference<CompletableFuture<Void>>> streamingTransport = new ThreadLocal<>();
 
     @Override
     public void watchAcceptedTasks(AgentTaskInvokeRequest request, Consumer<AcceptedA2aTask> observer) {
@@ -74,6 +76,11 @@ public class OfficialA2aAgentClient implements A2aAgentClient {
     private final AgentAuthorizationProperties authorizationProperties;
 
     private com.bkanent.agent.security.AgentRagCredentialLeaseStore credentials;
+
+    private static void observeSseTransport(CompletableFuture<Void> future) {
+        var capture = streamingTransport.get();
+        if (capture != null) capture.set(future);
+    }
     private static final ThreadLocal<com.bkanent.common.a2a.BeaconA2aHttpClient.Identity> TRANSPORT_IDENTITY = new ThreadLocal<>();
 
     @Autowired
@@ -86,7 +93,7 @@ public class OfficialA2aAgentClient implements A2aAgentClient {
                     var identity = TRANSPORT_IDENTITY.get();
                     if (identity == null) throw new com.bkanent.common.rag.RagException(com.bkanent.common.rag.RagErrorCode.AUTHENTICATION_FAILED);
                     return identity;
-                }), url), authorizationProperties);
+                }, OfficialA2aAgentClient::observeSseTransport), url), authorizationProperties);
         this.credentials = credentials;
     }
 
@@ -219,42 +226,60 @@ public class OfficialA2aAgentClient implements A2aAgentClient {
         AtomicReference<MemoryExportReceipt> memoryExport = new AtomicReference<>();
         AtomicBoolean completed = new AtomicBoolean();
         var snapshot = credentialSnapshot();
-        try (var identity = authenticate(descriptor, request)) {
-            A2AClient client = clientFor(descriptor);
-            client.sendStreamingMessage(
-                    buildMessageSendParams(request, false),
-                    event -> {
-                        try (var ignored = snapshot.get()) {
-                            verifyCurrent(request);
-                            handleStreamingEvent(descriptor, request, eventConsumer, result, output,
-                                    artifactIds, responseParts, completed, client, memoryExport, event);
-                        } catch (Exception failure) {
-                            completed.set(true);
-                            result.completeExceptionally(failure);
-                        }
-                    },
-                    error -> {
-                        completed.set(true);
-                        result.completeExceptionally(new IllegalStateException(
-                                "official a2a streaming error for " + descriptor.agentId()));
-                    },
-                    () -> {
-                        completed.set(true);
-                        result.completeExceptionally(new IllegalStateException(
-                                "official a2a streaming connection failed for " + descriptor.agentId()));
-                    }
-            );
-        } catch (A2AServerException exception) {
-            completed.set(true);
-            result.completeExceptionally(new IllegalStateException(
-                    "official a2a streaming invoke failed for " + descriptor.agentId(), exception));
-        }
+        boolean versioned = authorizationProperties != null && authorizationProperties.isEnabled();
+        AtomicReference<CompletableFuture<Void>> transport = new AtomicReference<>();
+        boolean returned = false;
         try {
-            AgentTaskInvokeResponse response = result.get();
+            try (var identity = authenticate(descriptor, request)) {
+                A2AClient client = clientFor(descriptor);
+                if (versioned) streamingTransport.set(transport);
+                try {
+                    client.sendStreamingMessage(
+                            buildMessageSendParams(request, false),
+                            event -> {
+                                if (completed.get()) return;
+                                try (var ignored = snapshot.get()) {
+                                    verifyCurrent(request);
+                                    handleStreamingEvent(descriptor, request, eventConsumer, result, output,
+                                            artifactIds, responseParts, completed, client, memoryExport, event);
+                                } catch (Exception failure) {
+                                    completed.set(true);
+                                    result.completeExceptionally(failure);
+                                }
+                            },
+                            error -> {
+                                completed.set(true);
+                                result.completeExceptionally(new IllegalStateException(
+                                        "official a2a streaming error for " + descriptor.agentId()));
+                            },
+                            () -> {
+                                completed.set(true);
+                                result.completeExceptionally(new IllegalStateException(
+                                        "official a2a streaming connection failed for " + descriptor.agentId()));
+                            }
+                    );
+                } finally { if (versioned) streamingTransport.remove(); }
+            } catch (A2AServerException exception) {
+                completed.set(true);
+                result.completeExceptionally(new IllegalStateException(
+                        "official a2a streaming invoke failed for " + descriptor.agentId(), exception));
+            }
+            AgentTaskInvokeResponse response;
+            if (versioned) {
+                // 静默流不等于授权仍有效。等待原SDK终态时仅核本地原作用域，不向Auth续签、不重发远端任务；
+                // 签名自然到期/撤销即以原错误失败，由上层保留已接受调用的未知原结果。
+                while (true) {
+                    verifyCurrent(request);
+                    try {
+                        response = result.get(200, java.util.concurrent.TimeUnit.MILLISECONDS);
+                        break;
+                    } catch (java.util.concurrent.TimeoutException ignored) { /* 继续核现行本地授权；外层原截止不变。 */ }
+                }
+            } else response = result.get();
             verifyCurrent(request);
+            returned = true;
             return response;
         } catch (InterruptedException exception) {
-            completed.set(true);
             Thread.currentThread().interrupt();
             throw new IllegalStateException("official a2a streaming invoke interrupted for " + descriptor.agentId(),
                     exception);
@@ -264,6 +289,13 @@ public class OfficialA2aAgentClient implements A2aAgentClient {
                 throw runtimeException;
             }
             throw new IllegalStateException("official a2a streaming invoke failed", cause);
+        } finally {
+            completed.set(true);
+            // 只终止本次本地流消费句柄；绝不替过期身份发远端取消，也不宣称远端业务已终结。
+            if (!returned && versioned) {
+                var future = transport.get();
+                if (future != null) future.cancel(true);
+            }
         }
     }
 
@@ -526,6 +558,64 @@ public class OfficialA2aAgentClient implements A2aAgentClient {
     }
 
     @Override
+    public boolean resubscribeAsyncTask(RegisteredAgentDescriptor descriptor, String asyncTaskId, long timeoutMs) {
+        TaskBinding binding = bindingFor(descriptor, asyncTaskId);
+        AgentTaskInvokeRequest request = binding.request();
+        if (!supportsStreaming(descriptor, request) || timeoutMs <= 0)
+            throw new UnsupportedOperationException("original A2A task does not support resubscription");
+        RemoteTaskKey remoteKey = new RemoteTaskKey(descriptor.agentId(), asyncTaskId);
+        if (!activeResubscriptions.add(remoteKey))
+            throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        CompletableFuture<Boolean> observed = new CompletableFuture<>();
+        AtomicBoolean active = new AtomicBoolean(true);
+        AtomicReference<CompletableFuture<Void>> transport = new AtomicReference<>();
+        var snapshot = credentialSnapshot();
+        try (var identity = authenticate(binding.descriptor(), request)) {
+            // 仅当前受管 SDK 的原任务订阅，既不重发 Message，也不将远端事件当作新执行结果。
+            streamingTransport.set(transport);
+            try {
+                binding.client().resubscribeToTask(UUID.randomUUID().toString(),
+                        new io.a2a.spec.TaskIdParams(asyncTaskId), event -> {
+                            if (!active.get()) return;
+                            try (var ignored = snapshot.get()) {
+                                verifyCurrent(request);
+                                String taskId;
+                                if (event instanceof Task task) taskId = task.getId();
+                                else if (event instanceof TaskStatusUpdateEvent status) taskId = status.getTaskId();
+                                else if (event instanceof TaskArtifactUpdateEvent artifact) taskId = artifact.getTaskId();
+                                else if (event instanceof Message message) taskId = message.getTaskId();
+                                else throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+                                if (!asyncTaskId.equals(taskId))
+                                    throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+                                observed.complete(true);
+                            } catch (Exception failure) { observed.completeExceptionally(failure); }
+                        }, error -> observed.completeExceptionally(new IllegalStateException("original A2A resubscription rejected")),
+                        () -> observed.completeExceptionally(new IllegalStateException("original A2A resubscription disconnected")));
+            } finally { streamingTransport.remove(); }
+            boolean received = observed.get(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+            verifyCurrent(request);
+            return received;
+        } catch (java.util.concurrent.TimeoutException timeout) {
+            verifyCurrent(request);
+            return false;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("original A2A resubscription interrupted");
+        } catch (ExecutionException failure) {
+            if (failure.getCause() instanceof RuntimeException runtime) throw runtime;
+            throw new IllegalStateException("original A2A resubscription failed");
+        } catch (A2AServerException failure) {
+            throw new IllegalStateException("original A2A resubscription failed");
+        } finally {
+            // 超时或观察完成后不消费迟到事件；取消本次 SDK 订阅句柄，而非取消业务任务。
+            active.set(false);
+            var future = transport.get();
+            if (future != null) future.cancel(true);
+            activeResubscriptions.remove(remoteKey);
+        }
+    }
+
+    @Override
     public void cancelAsyncTask(RegisteredAgentDescriptor descriptor, String asyncTaskId) {
         TaskBinding binding = bindingFor(descriptor, asyncTaskId);
         try (var identity = authenticate(binding.descriptor(), binding.request())) {
@@ -565,7 +655,19 @@ public class OfficialA2aAgentClient implements A2aAgentClient {
         if (request == null || !StringUtils.hasText(asyncTaskId)) {
             throw new IllegalArgumentException("accepted task identity and original request are required");
         }
-        rememberTask(acceptedDescriptor, asyncTaskId, request, clientFor(acceptedDescriptor));
+        // 恢复使用已持久原关联，只重建本地 SDK 绑定，不通知原发送观察器或重写已确认的关联。
+        // 已存在的绑定必须与原持久请求完整相等；不允许换目标、换请求或替换当前原连接。
+        var key = new RemoteTaskKey(acceptedDescriptor.agentId(), asyncTaskId);
+        var existing = taskBindings.get(key);
+        if (existing == null) {
+            existing = taskBindings.putIfAbsent(key,
+                    new TaskBinding(acceptedDescriptor, request, clientFor(acceptedDescriptor)));
+        }
+        if (existing != null && !responseNormalizer.sameAcceptedAssociation(
+                new AcceptedA2aTask(existing.descriptor(), asyncTaskId, existing.request()),
+                new AcceptedA2aTask(acceptedDescriptor, asyncTaskId, request))) {
+            throw new IllegalStateException("REMOTE_TASK_ASSOCIATION_CONFLICT");
+        }
     }
 
     private void rememberTask(RegisteredAgentDescriptor descriptor, String taskId,

@@ -28,6 +28,10 @@
 - **WHEN** 同一 JSON-RPC proof 被另一服务实例重放，或原 owner 在同一 run/session 内重新认证后查询、取消或重连已有 task
 - **THEN** 共享持久状态原子消费 nonce 并核验 taskId 的 actor/caller/context/run/session；未知 task owner 与不匹配的tuple在SDK Store/Queue前拒绝，taskId本身永不恢复身份。本地在途预留只能由创建它的nonce条件释放，并需等待原请求转发与执行命令都结束
 
+#### Scenario: Original accepted stream loses current authorization while waiting
+- **WHEN** 已接受原A2A流在等待终态时暂时没有新事件，且当前原已绑定授权已知撤回、失效或原freshness到期
+- **THEN** 现行版本化消费者在本地核同一原授权并停止本次流消费，以实际认证或授权失败退出，不逐次向Auth续签、不延长原期限或重发业务。未获权威原远端终态时保留同一原已接受关联和未知结果；不能将本地退出当成远端成功、失败或取消，也不回显未获准输出。
+
 #### Scenario: Service restart clears execution lease without recreating task identity
 - **WHEN** 服务重启后本地 Agent lease、TaskStore 或 Queue 不存在，但数据库仍保留 task owner
 - **THEN** 新请求仍须提供当前有效签名上下文并匹配原owner；系统不从taskId或持久owner记录重建lease，SDK缺少task/queue时返回not-found。认证状态库不可用或未迁移时，版本化A2A模式不得启动

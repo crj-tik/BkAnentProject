@@ -35,23 +35,32 @@ SH
     # 先走真实受管清单（包含约束及触发器），不从 H2 改写 DDL。
     local init_root="$root"
     if [[ "${mode:-}" == --studio-interview-turns && "${BK_STUDIO52_INTERVIEW_NATIVE:-0}" == 1 ]]; then
-        # 本轮访谈历史迁移验收排除3050；已独立登记的3060仅涉及 Agent 审计列，保持其受管执行。
+        # 本轮访谈历史迁移验收排除3050；已独立登记的3060及3070仅涉及 Agent 审计列，保持其受管执行。
         init_root="$w/interview52-baseline-manifest"
         mkdir -p "$init_root/docker/mysql"
         ln -s "$root/sql" "$init_root/sql"
         ln -s "$root/docker/mysql/checks" "$init_root/docker/mysql/checks"
         [[ "$(awk -F '\t' '$1==3050 && $3=="interview-turn-receipt-history-20261224-v1" {n++} END{print n+0}' "$root/docker/mysql/init-manifest.tsv")" == 1 ]]
-        [[ "$(awk -F '\t' '$1 ~ /^[0-9]+$/ {last=$1} END{print last}' "$root/docker/mysql/init-manifest.tsv")" == 3060 ]]
+        [[ "$(awk -F '\t' '$1 ~ /^[0-9]+$/ {last=$1} END{print last}' "$root/docker/mysql/init-manifest.tsv")" == 3070 ]]
         awk -F '\t' '$1!=3050' "$root/docker/mysql/init-manifest.tsv" > "$init_root/docker/mysql/init-manifest.tsv"
+    elif [[ "${mode:-}" == --interview-agent-privacy && "${BK_UVPC84_INTERVIEW_AGENT_NATIVE:-0}" == 1 && "${BK_UVPC114_NATIVE:-0}" == 1 ]]; then
+        # 本轮只验真实旧298项到3070；已登记3060保持原SHA/顺序。
+        init_root="$w/uvpc114-baseline-manifest"
+        mkdir -p "$init_root/docker/mysql"
+        ln -s "$root/sql" "$init_root/sql"
+        ln -s "$root/docker/mysql/checks" "$init_root/docker/mysql/checks"
+        [[ "$(awk -F '\t' '$1==3070 && $3=="agent-event-audit-async-task-capacity-20261224-v1" {n++} END{print n+0}' "$root/docker/mysql/init-manifest.tsv")" == 1 ]]
+        [[ "$(awk -F '\t' '$1 ~ /^[0-9]+$/ {last=$1} END{print last}' "$root/docker/mysql/init-manifest.tsv")" == 3070 ]]
+        awk -F '\t' '$1!=3070' "$root/docker/mysql/init-manifest.tsv" > "$init_root/docker/mysql/init-manifest.tsv"
     elif [[ "${mode:-}" == --interview-agent-privacy && "${BK_UVPC84_INTERVIEW_AGENT_NATIVE:-0}" == 1 ]]; then
-        # 先用真实旧297项清单，随后用同一自有库验证3060受管升级和重跑。
+        # 先用真实旧297项清单，随后用同一自有库验证3060及后续3070受管升级和重跑。
         init_root="$w/uvpc84-baseline-manifest"
         mkdir -p "$init_root/docker/mysql"
         ln -s "$root/sql" "$init_root/sql"
         ln -s "$root/docker/mysql/checks" "$init_root/docker/mysql/checks"
         [[ "$(awk -F '\t' '$1==3060 && $3=="agent-event-audit-identifier-capacity-20261224-v1" {n++} END{print n+0}' "$root/docker/mysql/init-manifest.tsv")" == 1 ]]
-        [[ "$(awk -F '\t' '$1 ~ /^[0-9]+$/ {last=$1} END{print last}' "$root/docker/mysql/init-manifest.tsv")" == 3060 ]]
-        awk -F '\t' '$1!=3060' "$root/docker/mysql/init-manifest.tsv" > "$init_root/docker/mysql/init-manifest.tsv"
+        [[ "$(awk -F '\t' '$1 ~ /^[0-9]+$/ {last=$1} END{print last}' "$root/docker/mysql/init-manifest.tsv")" == 3070 ]]
+        awk -F '\t' '$1!=3060 && $1!=3070' "$root/docker/mysql/init-manifest.tsv" > "$init_root/docker/mysql/init-manifest.tsv"
     fi
     env -i PATH="$w/mysql-bin:/usr/bin:/bin" HOME="$w/mysql-home" LD_LIBRARY_PATH="$mysql_aio" \
         BK_LOCAL_MYSQL_BIN="$mysql_base/bin/mysql" BK_LOCAL_MYSQL_PORT="$mysql_port" BK_INIT_ROOT="$init_root" \
@@ -61,7 +70,45 @@ SH
     diff -u <(awk -F '\t' '$1 ~ /^[0-9]+$/ {print $3}' "$init_root/docker/mysql/init-manifest.tsv" | LC_ALL=C sort) \
       <(sed -nE 's/^Verified (retired migration |previously applied )?([a-z0-9-]+)$/\2/p' "$logs/mysql-migrations.log" | LC_ALL=C sort)
     echo "PACKAGED_SALE_MYSQL_MANIFEST_OK $(awk -F '\t' '$1 ~ /^[0-9]+$/ {n++} END{print n}' "$init_root/docker/mysql/init-manifest.tsv")"
-    if [[ "${mode:-}" == --interview-agent-privacy && "${BK_UVPC84_INTERVIEW_AGENT_NATIVE:-0}" == 1 ]]; then
+    if [[ "${mode:-}" == --interview-agent-privacy && "${BK_UVPC84_INTERVIEW_AGENT_NATIVE:-0}" == 1 && "${BK_UVPC114_NATIVE:-0}" == 1 ]]; then
+        # 真实旧298结构及旧索引；这里只放入合成旧审计用于迁移保留验证，不冒充真实A2A。
+        [[ "$(sale_mysql_root bk_agent < "$root/docker/mysql/checks/agent-event-audit-identifier-capacity.sql")" == 1 ]]
+        [[ "$(sale_mysql_root bk_agent -e "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='bk_agent' AND TABLE_NAME='agent_event_audit' AND COLUMN_NAME='async_task_id' AND DATA_TYPE='varchar' AND CHARACTER_MAXIMUM_LENGTH=64 AND IS_NULLABLE='YES' AND COLUMN_DEFAULT IS NULL")" == 1 ]]
+        [[ "$(sale_mysql_root bk_agent -e 'SELECT COUNT(*) FROM agent_event_audit')" == 0 ]]
+        [[ "$(sale_mysql_root bk_agent -e "SELECT COUNT(*) FROM bk_schema_migration WHERE migration_id='agent-event-audit-async-task-capacity-20261224-v1'")" == 0 ]]
+        sale_mysql_root bk_agent <<'SQL'
+INSERT INTO agent_event_audit(event_id,session_id,task_id,agent_id,event_type,content,metadata_json,artifact_id,async_task_id,event_timestamp)
+VALUES ('uvpc114-old-audit','uvpc114-migration-fixture',REPEAT('a',64),'interview-agent','a2a.async.completed','合成旧审计','{}',REPEAT('b',64),REPEAT('c',64),1798060800000);
+SQL
+        local old_audit before_columns before_indexes original_ledger prior_ledger
+        local old_sql="SELECT SHA2(CONCAT_WS('|',id,event_id,session_id,task_id,agent_id,event_type,content,metadata_json,artifact_id,async_task_id,event_timestamp,created_at,updated_at,deleted,archived),256) FROM agent_event_audit WHERE event_id='uvpc114-old-audit'"
+        local column_sql="SELECT COLUMN_NAME,CHARACTER_SET_NAME,COLLATION_NAME,IS_NULLABLE,COALESCE(COLUMN_DEFAULT,'NULL'),EXTRA,COLUMN_COMMENT FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='bk_agent' AND TABLE_NAME='agent_event_audit' AND COLUMN_NAME IN ('task_id','artifact_id','async_task_id') ORDER BY COLUMN_NAME"
+        local index_sql="SELECT INDEX_NAME,SEQ_IN_INDEX,COLUMN_NAME,NON_UNIQUE,COALESCE(SUB_PART,0) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA='bk_agent' AND TABLE_NAME='agent_event_audit' ORDER BY INDEX_NAME,SEQ_IN_INDEX"
+        local prior_sql="SELECT CONCAT(file_sha256,':',check_sha256,':',applied_at) FROM bk_schema_migration WHERE migration_id='agent-event-audit-identifier-capacity-20261224-v1'"
+        local ledger_sql="SELECT CONCAT(file_sha256,':',check_sha256,':',applied_at) FROM bk_schema_migration WHERE migration_id='agent-event-audit-async-task-capacity-20261224-v1'"
+        old_audit="$(sale_mysql_root bk_agent -e "$old_sql")"
+        before_columns="$(sale_mysql_root bk_agent -e "$column_sql")"
+        before_indexes="$(sale_mysql_root bk_agent -e "$index_sql")"
+        prior_ledger="$(sale_mysql_root bk_agent -e "$prior_sql")"
+        [[ "$old_audit" =~ ^[0-9a-f]{64}$ && -n "$before_columns" && -n "$before_indexes" && -n "$prior_ledger" ]]
+        local -a managed=(env -i PATH="$w/mysql-bin:/usr/bin:/bin" HOME="$w/mysql-home" LD_LIBRARY_PATH="$mysql_aio"
+            BK_LOCAL_MYSQL_BIN="$mysql_base/bin/mysql" BK_LOCAL_MYSQL_PORT="$mysql_port" BK_INIT_ROOT="$root"
+            MYSQL_ROOT_PASSWORD="$mysql_root_pw" bash "$root/scripts/deploy/run-init-manifest.sh" --mode upgrade)
+        "${managed[@]}" > "$logs/uvpc114-3070-upgrade.log" 2>&1
+        grep -Fx 'Verified agent-event-audit-async-task-capacity-20261224-v1' "$logs/uvpc114-3070-upgrade.log" >/dev/null
+        [[ "$(sale_mysql_root bk_agent < "$root/docker/mysql/checks/agent-event-audit-async-task-capacity.sql")" == 1 ]]
+        [[ "$(sale_mysql_root bk_agent -e "$old_sql")" == "$old_audit" && "$(sale_mysql_root bk_agent -e "$prior_sql")" == "$prior_ledger" ]]
+        original_ledger="$(sale_mysql_root bk_agent -e "$ledger_sql")"
+        [[ -n "$original_ledger" ]]
+        "${managed[@]}" > "$logs/uvpc114-3070-repeat.log" 2>&1
+        grep -Fx 'Verified previously applied agent-event-audit-async-task-capacity-20261224-v1' "$logs/uvpc114-3070-repeat.log" >/dev/null
+        [[ "$(sale_mysql_root bk_agent -e "$old_sql")" == "$old_audit" && "$(sale_mysql_root bk_agent -e "$column_sql")" == "$before_columns" && "$(sale_mysql_root bk_agent -e "$index_sql")" == "$before_indexes" ]]
+        [[ "$(sale_mysql_root bk_agent -e "$prior_sql")" == "$prior_ledger" && "$(sale_mysql_root bk_agent -e "$ledger_sql")" == "$original_ledger" ]]
+        [[ "$(sale_mysql_root bk_agent -e 'SELECT COUNT(*) FROM agent_event_audit')" == 1 ]]
+        [[ "$(sale_mysql_root bk_agent < "$root/docker/mysql/checks/agent-event-audit-identifier-capacity.sql")" == 1 ]]
+        [[ "$(sale_mysql_root bk_agent < "$root/docker/mysql/checks/agent-event-audit-async-task-capacity.sql")" == 1 ]]
+        echo UVPC114_NATIVE_MANAGED_3070_OLD_AUDIT_INDEXES_3060_LEDGER_REPEAT_OK
+    elif [[ "${mode:-}" == --interview-agent-privacy && "${BK_UVPC84_INTERVIEW_AGENT_NATIVE:-0}" == 1 ]]; then
         # 本轮独占库旧列形状真实验证；合成历史仅用于迁移保留测试，不冒称原服务历史。
         [[ "$(sale_mysql_root bk_agent -e "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='bk_agent' AND TABLE_NAME='agent_event_audit' AND COLUMN_NAME IN ('task_id','artifact_id') AND CHARACTER_MAXIMUM_LENGTH=64 AND IS_NULLABLE='YES'")" == 2 ]]
         [[ "$(sale_mysql_root bk_agent -e 'SELECT COUNT(*) FROM agent_event_audit')" == 0 ]]

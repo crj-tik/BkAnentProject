@@ -15,6 +15,7 @@ RUNNER = ROOT / "scripts/deploy/run-init-manifest.sh"
 
 EXPECTED_AUTHZ_MIGRATIONS = {
     ("agent-event-audit-identifier-capacity-20261224-v1", "bk_agent", "sql/migrations/20261224_agent_event_audit_identifier_capacity.sql"),
+    ("agent-event-audit-async-task-capacity-20261224-v1", "bk_agent", "sql/migrations/20261224_agent_event_audit_async_task_capacity.sql"),
     ("auth-store-identity-20261029-v1", "bk_auth", "sql/migrations/20261029_auth_store_identity.sql"),
     ("auth-execution-binding-20261026-v1", "bk_auth", "sql/migrations/20261026_authorization_execution_binding.sql"),
     ("baseline-permission-retirement-20261028-v1", "bk_auth", "sql/migrations/20261028_baseline_permission_retirement.sql"),

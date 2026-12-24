@@ -465,14 +465,25 @@ public class SupervisorToolLoopGraph {
                 futures.add(CompletableFuture.completedFuture(response(call, result)));
             }
         }
+        boolean cancelRequested = false;
         for (int index = 0; index < futures.size(); index++) {
             var call = state.pendingCalls.get(index);
             try { state.results.add(awaitUntil(futures.get(index), state, deadline)); }
             catch (Exception exception) {
+                boolean stopped = "RUN_CANCELLED".equals(exception.getMessage());
+                cancelRequested |= stopped;
                 var completed = store.find(state.runId, call.id());
+                // 本地Future中断不证明远端取消。原控制已持久停止信号后，只有已接受的同一原远端调用
+                // 才在本批原绝对截止内等待其真实账本终态；不追加远端请求或延长期限。
+                if (stopped && completed != null && completed.remoteAssociation() != null
+                        && completed.capabilityId().startsWith("a2a:")
+                        && !Set.of("COMPLETED", "REJECTED").contains(completed.status())) {
+                    completed = awaitOriginalCancellationReceipt(completed, deadline);
+                }
+                String unsent = stopped ? "RUN_CANCELLED: 未执行" : "CALL_DEADLINE_EXCEEDED: 未执行";
                 if (completed != null && Set.of("COMPLETED", "REJECTED").contains(completed.status())) state.results.add(response(call, completed.result()));
-                else if (store.reject(state.runId, call.id(), "CALL_DEADLINE_EXCEEDED: 未执行")) {
-                    state.results.add(response(call, "CALL_DEADLINE_EXCEEDED: 未执行"));
+                else if (store.reject(state.runId, call.id(), unsent)) {
+                    state.results.add(response(call, unsent));
                 } else if ("local:milvusKnowledgeSearch".equals(completed == null ? null : completed.capabilityId())) {
                     String failure = knowledgeFailure(exception);
                     var terminal = store.completeKnowledgeRead(state.runId, call.id(), failure, null);
@@ -485,7 +496,8 @@ public class SupervisorToolLoopGraph {
                 }
             }
         }
-        if (state.results.stream().anyMatch(result -> result.responseData().startsWith("OUTCOME_UNKNOWN"))) {
+        boolean unknown = state.results.stream().anyMatch(result -> result.responseData().startsWith("OUTCOME_UNKNOWN"));
+        if (unknown || cancelRequested) {
             state.uncertainCallIds = state.results.stream().filter(result -> result.responseData().startsWith("OUTCOME_UNKNOWN"))
                     .map(ToolResponseMessage.ToolResponse::id).toList();
             try { memory.authorizeStoredOutput(state); }
@@ -495,9 +507,31 @@ public class SupervisorToolLoopGraph {
             recordResults(state);
             state.messages.add(StoredModelMessage.tools(List.copyOf(state.results), state.adoptedMemorySources).inMatter(state.memoryMatterId));
             state.pendingCalls.clear(); state.results.clear();
-            fail(state, "OUTCOME_UNKNOWN", "调用结果需要核对，已停止继续执行。");
+            if (unknown) fail(state, "OUTCOME_UNKNOWN", "调用结果需要核对，已停止继续执行。");
+            else {
+                // 原子任务终态可核后只结束父运行，不再请求模型，也不撤销已办结的业务结果。
+                state.status = "CANCELED"; state.errorCode = "RUN_CANCELLED"; state.finalAnswer = "执行已取消。";
+                state.pendingApproval = null;
+            }
         }
         return updates(state, "ExecuteTool");
+    }
+
+    private OrchestrationStore.Invocation awaitOriginalCancellationReceipt(
+            OrchestrationStore.Invocation original, long deadline) {
+        var current = original;
+        while (Objects.equals(original.remoteAssociation(), current.remoteAssociation())
+                && Set.of("EXECUTING", "OUTCOME_UNKNOWN").contains(current.status())) {
+            long remaining = deadline - System.nanoTime();
+            if (remaining <= 0) break;
+            try { TimeUnit.NANOSECONDS.sleep(Math.min(remaining, TimeUnit.MILLISECONDS.toNanos(50))); }
+            catch (InterruptedException exception) { Thread.currentThread().interrupt(); break; }
+            var latest = store.find(original.runId(), original.callId());
+            if (latest == null || !Objects.equals(original.remoteAssociation(), latest.remoteAssociation()))
+                throw new IllegalStateException("REMOTE_TASK_ASSOCIATION_CONFLICT");
+            current = latest;
+        }
+        return current;
     }
 
     private ToolResponseMessage.ToolResponse executeCall(ToolLoopState state, AssistantMessage.ToolCall call) {
@@ -557,6 +591,11 @@ public class SupervisorToolLoopGraph {
                 return response(call, terminal.result());
             }
             store.executionMetadata(state.runId, call.id(), AgentToolContextHolder.snapshot());
+            var actual = store.find(state.runId, call.id());
+            if (capability.capabilityId().startsWith("a2a:") && actual != null && actual.remoteAssociation() != null) {
+                var terminal = store.completeRemoteIfPending(state.runId, call.id(), actual.remoteAssociation(), result);
+                return response(call, terminal.result());
+            }
             store.complete(state.runId, call.id(), result);
             return response(call, result);
         } catch (Exception exception) {
@@ -641,6 +680,20 @@ public class SupervisorToolLoopGraph {
             }
             publish(state, "tool.completed", Map.of("capabilityId", invocation.capabilityId(), "callId", result.id(), "result", result.responseData()));
         }
+    }
+
+    public void assertOriginalControlTargets(String runId, String userId) {
+        if (reconciler == null) throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        for (var invocation : store.invocations(runId))
+            if (!Set.of("COMPLETED", "REJECTED").contains(invocation.status()) && invocation.remoteAssociation() != null)
+                reconciler.assertOriginalTarget(runId, invocation.callId(), userId);
+    }
+
+    public void observeRemoteTasks(String runId, String userId) {
+        if (reconciler == null) throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        for (var invocation : store.invocations(runId))
+            if (!Set.of("COMPLETED", "REJECTED").contains(invocation.status()) && invocation.remoteAssociation() != null)
+                reconciler.observe(runId, invocation.callId(), userId);
     }
 
     public void cancelRemoteTasks(String runId, String userId) {

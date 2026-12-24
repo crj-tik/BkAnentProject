@@ -95,20 +95,18 @@ public class AgentController {
 
     @PostMapping("/supervisor/runs/cancel")
     public ApiResponse<SupervisorTaskResponse> cancelRun(@RequestParam(name = "runId") String runId, @RequestParam(name = "userId", required = false) String userId) {
-        return guarded(() -> {
+        return guardedOriginalControl(() -> {
             String actor = authenticatedPrincipal.resolveUserId(userId);
             if (supervisorWorkflowQueryService.findWorkflow(runId, actor).isEmpty()) return ApiResponse.fail("RUN_NOT_FOUND", "run not found");
-            requireSupportedControlBinding();
             return ApiResponse.ok(toolLoopRunner.cancel(runId, actor));
         });
     }
 
     @PostMapping("/supervisor/runs/reconcile")
     public ApiResponse<SupervisorTaskResponse> reconcileRun(@RequestParam(name = "runId") String runId, @RequestParam(name = "userId", required = false) String userId) {
-        return guarded(() -> {
+        return guardedOriginalControl(() -> {
             String actor = authenticatedPrincipal.resolveUserId(userId);
             if (supervisorWorkflowQueryService.findWorkflow(runId, actor).isEmpty()) return ApiResponse.fail("RUN_NOT_FOUND", "run not found");
-            requireSupportedControlBinding();
             return ApiResponse.ok(toolLoopRunner.reconcile(runId, actor));
         });
     }
@@ -533,7 +531,6 @@ public class AgentController {
     public ApiResponse<SupervisorAsyncWorkflowStatusResponse> cancelSupervisorAsyncWorkflow(@RequestParam(name = "asyncWorkflowId") String asyncWorkflowId,
                                                                                             @RequestParam(name = "userId", required = false) String userId) {
         String authenticatedUserId = authenticatedPrincipal.resolveUserId(userId);
-        requireSupportedControlBinding();
         SupervisorAsyncWorkflowStatusResponse response = supervisorAsyncWorkflowService.cancelWorkflow(asyncWorkflowId, authenticatedUserId);
         if (response == null) {
             return ApiResponse.fail("SUPERVISOR_ASYNC_WORKFLOW_NOT_FOUND", "async workflow not found");
@@ -686,6 +683,90 @@ public class AgentController {
         if (executionBinding != null) executionBinding.bind(request);
         else if (com.bkanent.agent.authorization.AgentAuthorizationScope.current() != null)
             throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+    }
+
+    // 仅内部原任务控制诊断：固定阶段及错误类别，无编号、原异常正文、堆栈内容或凭据。
+    private <T> ApiResponse<T> guardedOriginalControl(java.util.function.Supplier<ApiResponse<T>> supplier) {
+        return guarded(() -> {
+            try { return supplier.get(); }
+            catch (RuntimeException failure) {
+                var log = org.slf4j.LoggerFactory.getLogger(AgentController.class);
+                if (log.isDebugEnabled()) {
+                    var stages = new java.util.LinkedHashSet<String>();
+                    var categories = new java.util.LinkedHashSet<String>();
+                    Throwable cause = failure;
+                    for (int depth = 0; cause != null && depth < 5; depth++, cause = cause.getCause()) {
+                        categories.add(originalControlFailureCategory(cause));
+                        for (StackTraceElement frame : cause.getStackTrace()) {
+                            String stage = originalControlFailureStage(frame);
+                            if (stage != null) stages.add(stage);
+                        }
+                    }
+                    log.debug("ORIGINAL_CONTROL_FAILURE categories={} stages={}", categories, stages);
+                }
+                throw failure;
+            }
+        });
+    }
+
+    private static String originalControlFailureCategory(Throwable failure) {
+        if (failure instanceof com.bkanent.common.authz.AuthzException authz) return "AUTHZ_" + authz.code().name();
+        if (failure instanceof com.bkanent.common.rag.RagException rag) return "RAG_" + rag.code().name();
+        if (failure instanceof com.bkanent.common.memory.MemoryException memory) return "MEMORY_" + memory.code().name();
+        if (failure instanceof com.fasterxml.jackson.core.JsonProcessingException) return "JSON_MAPPING";
+        if (failure instanceof org.springframework.dao.DataAccessException) return "PERSISTENCE";
+        if (failure instanceof com.bkanent.agent.service.A2aStatusQueryTimeoutException) return "REMOTE_STATUS_TIMEOUT";
+        if (failure instanceof IllegalStateException) {
+            String message = failure.getMessage();
+            if ("REMOTE_TASK_ASSOCIATION_CONFLICT".equals(message)) return "REMOTE_ASSOCIATION_CONFLICT";
+            if ("REMOTE_TASK_ASSOCIATION_UNREADABLE".equals(message)) return "REMOTE_ASSOCIATION_UNREADABLE";
+            if ("CONTINUATION_OWNER_MISMATCH".equals(message)) return "ORIGINAL_OWNER_MISMATCH";
+            return "ILLEGAL_STATE";
+        }
+        if (failure instanceof IllegalArgumentException) return "INVALID_ARGUMENT";
+        if (failure instanceof java.util.concurrent.TimeoutException) return "TIMEOUT";
+        return "OTHER";
+    }
+
+    private static String originalControlFailureStage(StackTraceElement frame) {
+        return switch (frame.getClassName()) {
+            case "com.bkanent.agent.orchestration.OrchestrationStore" -> switch (frame.getMethodName()) {
+                case "remoteAccepted" -> "ORIGINAL_ACCEPTANCE_WRITE";
+                case "read", "originalRequest", "existingSession" -> "ORIGINAL_FACT_READ";
+                case "assertOwner" -> "ORIGINAL_OWNER_CHECK";
+                default -> "ORCHESTRATION_FACT";
+            };
+            case "com.bkanent.agent.authorization.AgentExecutionBindingCoordinator" -> "CONTROL_BINDING";
+            case "com.bkanent.agent.authorization.AgentAuthorizationScope$Entry" -> "CURRENT_AUTHORIZATION";
+            case "com.bkanent.agent.security.AgentRagCredentialLeaseStore" -> "CURRENT_LEASE";
+            case "com.bkanent.agent.service.AgentPermissionService" -> "CURRENT_PERMISSION";
+            case "com.bkanent.agent.service.SupervisorWorkflowQueryService" -> "WORKFLOW_READ";
+            case "com.bkanent.agent.orchestration.SupervisorToolLoopRunner" -> switch (frame.getMethodName()) {
+                case "snapshot" -> "ORIGINAL_CHECKPOINT";
+                case "bindRunControl" -> "CONTROL_BINDING";
+                case "current" -> "CURRENT_WORKFLOW";
+                default -> "ORIGINAL_RUN_CONTROL";
+            };
+            case "com.bkanent.agent.orchestration.SupervisorToolLoopGraph" -> "ORIGINAL_GRAPH";
+            case "com.bkanent.agent.orchestration.RemoteTaskReconciler" -> switch (frame.getMethodName()) {
+                case "requireOriginalAssociation", "assertOriginalTarget" -> "ORIGINAL_ASSOCIATION_CHECK";
+                case "checkedStatus", "requireStatusAssociation" -> "ORIGINAL_STATUS_CHECK";
+                default -> "ORIGINAL_REMOTE_CONTROL";
+            };
+            case "com.bkanent.agent.client.OfficialA2aAgentClient" -> switch (frame.getMethodName()) {
+                case "restoreAsyncTask", "rememberTask", "bindingFor" -> "ORIGINAL_SDK_BINDING";
+                case "authenticate", "verifyCurrent" -> "REMOTE_AUTHORIZATION";
+                case "queryAsyncStatus" -> "REMOTE_GET";
+                case "resubscribeAsyncTask" -> "REMOTE_RESUBSCRIBE";
+                case "cancelAsyncTask" -> "REMOTE_CANCEL";
+                default -> "OFFICIAL_SDK";
+            };
+            case "com.bkanent.agent.client.OfficialA2aResponseNormalizer" -> "ORIGINAL_ASSOCIATION_JSON";
+            case "com.bkanent.agent.service.A2aExecutionService" -> "REMOTE_EXECUTION";
+            case "com.bkanent.agent.memory.SupervisorMemoryLifecycle" -> "CURRENT_MEMORY";
+            case "com.bkanent.agent.controller.AgentController" -> "CONTROL_HTTP";
+            default -> null;
+        };
     }
 
     private <T> ApiResponse<T> guarded(java.util.function.Supplier<ApiResponse<T>> supplier) {
