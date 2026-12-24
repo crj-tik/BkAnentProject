@@ -102,6 +102,12 @@ hr_nonempty_probe="${BK_HANDOFF_HR_NONEMPTY_NATIVE:-0}"
 hr_linked_probe="${BK_HANDOFF_HR_LINKED_SAVE_NATIVE:-0}"
 hr_combined_probe="${BK_HANDOFF_HR_COMBINED_NATIVE:-0}"
 hr_repeat_probe="${BK_HANDOFF_HR_SUCCESSOR_REUSE_NATIVE:-0}"
+customer_role11_probe="${BK_CUSTOMER_ROLE11_NATIVE:-0}"
+customer_role11_migration_only="${BK_CUSTOMER_ROLE11_MIGRATION_ONLY:-0}"
+[[ "$customer_role11_probe" == 0 || ( "$customer_role11_probe" == 1 && "$hr_repeat_probe" == 1
+    && "$mode" == --source-only && "$hr_complete_probe" == 1 ) ]] || exit 64
+[[ "$customer_role11_migration_only" == 0 || ( "$customer_role11_migration_only" == 1
+    && "$customer_role11_probe" == 1 ) ]] || exit 64
 hr_v2_publication_probe="${BK_HANDOFF_HR_PUBLICATION_V2_NATIVE:-0}"
 sales22_waitlist_probe="${BK_SALES22_WAITLIST_NATIVE:-0}"
 [[ "$sales22_waitlist_probe" == 0 || ( "$sales22_waitlist_probe" == 1 && "$hr_repeat_probe" == 1 && "$mode" == --source-only ) ]] || exit 64
@@ -565,6 +571,11 @@ marketingdb="jdbc:h2:file:$w/marketing;MODE=MySQL"
 : > "$w/marketing-db.yaml"
 if "$native_marketing"; then
     start_sale_mysql
+    if [[ "$customer_role11_migration_only" == 1 ]]; then
+        # 旧空身份不许猜、不删除；本轮仅受管迁移，隔离实例清理后另开 fresh 正式业务实例。
+        echo CUSTOMER_ROLE11_NATIVE_MIGRATION_ONLY_COMPLETE_NO_APPLICATIONS_STARTED
+        exit 0
+    fi
     if [[ "$registration_day_probe" == 0 && "$viewing_inbox_chain" == 0 && "$derivative_inbox" == 0 && "$independent_text_probe" == 0 && "$store_save_probe" == 0 ]]; then
         BK_CASE_FINDINGS_PROBE="$case_findings" BK_CASE_DOUBLE_IMAGE_PROBE="$case_double_image" \
             BK_CASE_GROUP_REPLACEMENT_PROBE="$case_group_replacement" python3 "$p/packaged-converted-case-fixture.py" seed "$w" | sale_mysql_root bk_marketing

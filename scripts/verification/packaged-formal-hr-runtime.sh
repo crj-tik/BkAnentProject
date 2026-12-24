@@ -394,6 +394,10 @@ SQL
     printf '%s\n' "$auth_app_pw" > "$w/hr-full-auth-db-secret"
     hr_full_jvm marketing-ddl
     sale_mysql_root -e "GRANT EXECUTE ON PROCEDURE bk_marketing.marketing_hr_private_scope_guard_read TO 'bk_sale_app'@'127.0.0.1'"
+    if [[ "${customer_role11_probe:-0}" == 1 ]]; then
+        source "$p/packaged-customer-role11-native.sh"
+        customer_role11_pure_role
+    fi
     hr_full_jvm scope
     rm -- "$w/hr-full-mysql-setup-secret" "$w/hr-full-auth-db-secret"
 }
@@ -968,6 +972,9 @@ hr_trace_repeat_second_approval(){
 }
 verify_repeat_linked_hr() {
     local first=$1 a second version result
+    if [[ "${customer_role11_probe:-0}" == 1 ]]; then
+        customer_role11_assert_physical 105 403 2 first-cold
+    fi
     hr_repeat_case_snapshot "$first" > "$w/hr-repeat-first-history.before"
     python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" successor-seed
     hr_linked_immutable_source > "$w/hr-repeat-original-sources.before"
@@ -1002,6 +1009,9 @@ verify_repeat_linked_hr() {
     diff -q "$w/hr-repeat-first-history.before" <(hr_repeat_case_snapshot "$first")
     diff -q "$w/hr-repeat-original-sources.before" <(hr_linked_immutable_source)
     echo HR_ORDINARY_SECOND_CASE_TWO_DISTINCT_FOUR_DOMAIN_RECEIPTS_OLD_CASE_UNCHANGED_OK
+    if [[ "${customer_role11_probe:-0}" == 1 ]]; then
+        customer_role11_assert_physical 236 436 3 second-warm
+    fi
     stop_packaged_apps
     kill "$redis_pid"
     wait "$redis_pid" || true
@@ -1019,6 +1029,9 @@ verify_repeat_linked_hr() {
         hr_v2_assert_original_queue
     fi
     hr_read_linked_cold successor-cold
+    if [[ "${customer_role11_probe:-0}" == 1 ]]; then
+        customer_role11_assert_physical 236 436 3 second-cold
+    fi
     hr_repeat_second_heads "$first" "$second" "$version"
     [[ "$(sale_mysql_root bk_agent -e 'SELECT COUNT(*) FROM agent_supervised_publication_command')" == 0 ]]
     [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_viewing_appointment_cancellation
@@ -1194,6 +1207,9 @@ hr_v2_assert_two_cases(){
 
 verify_packaged_formal_linked_hr(){
     python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" seed
+    if [[ "${customer_role11_probe:-0}" == 1 ]]; then
+        customer_role11_assert_physical 103 401 1 initial-real-create
+    fi
     if [[ "$hr_v2_publication_probe" == 1 ]]; then hr_v2_establish_queue_facts; fi
     local save_count="$((1+${hr_multimember_probe:-0}))" home_count="$((1+${hr_multi_listings_probe:-0}))"
     local completed_count="${hr_completed_trade_probe:-0}"

@@ -15,4 +15,10 @@ public interface CustomerDomainService extends IService<CustomerEntity> {
      * 请求条件与服务端授权范围取交集。仅跨负责人读取可省略 ownerUserId。
      */
     List<CustomerEntity> searchProfiles(CustomerQueryRequest request, Long ownerUserId, Long legacyBrokerId);
+
+    void assertCurrentProfileRole(CustomerEntity profile);
+
+    void requireCurrentProfileRoleRead(CustomerEntity profile, String operation, String wideOperation);
+
+    void confirmSignedProfileCreation(CustomerEntity profile);
 }

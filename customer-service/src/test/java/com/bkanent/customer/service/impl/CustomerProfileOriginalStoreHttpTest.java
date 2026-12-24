@@ -56,6 +56,12 @@ class CustomerProfileOriginalStoreHttpTest {
                     .replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci", "")
                     .replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4", ""));
         }
+        // 本受控H2测试只模拟已存在的MySQL插入触发器形状；事务内真实RoleStore使用同一数据源。
+        jdbc.execute("""
+                CREATE TABLE customer_profile_role(profile_id BIGINT, role_code VARCHAR(16), owner_user_id BIGINT,
+                    broker_id BIGINT, role_version BIGINT, source_kind VARCHAR(24), created_by_user_id BIGINT,
+                    PRIMARY KEY(profile_id,role_code))
+                """);
         key = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var ids = new AtomicLong(100);
         var domain = mock(CustomerDomainService.class);
@@ -63,8 +69,13 @@ class CustomerProfileOriginalStoreHttpTest {
             CustomerEntity e = call.getArgument(0);
             e.setId(ids.incrementAndGet());
             jdbc.update("INSERT INTO customer_profile VALUES(?,?,3,?,?,0)",e.getId(),e.getProfileType(),e.getOwnerUserId(),e.getBrokerId());
+            jdbc.update("INSERT INTO customer_profile_role VALUES(?,?,?,?,1,'PROFILE_INSERT',NULL)",
+                    e.getId(),e.getProfileType(),e.getOwnerUserId(),e.getBrokerId());
             return true;
         });
+        var roles = new CustomerProfileRoleStore(jdbc);
+        doAnswer(invocation -> { roles.confirmSignedCreation(invocation.getArgument(0)); return null; })
+                .when(domain).confirmSignedProfileCreation(any(CustomerEntity.class));
         var converter = mock(CustomerConverter.class);
         var service = new CustomerManagementServiceImpl(domain,null,null,null,converter,null,null);
         service.bindProfileCreationOrigin(new CustomerProfileCreationOrigin(jdbc));
@@ -81,6 +92,12 @@ class CustomerProfileOriginalStoreHttpTest {
         send(signed("CUSTOMER",ACTOR_A,BROKER_A,null,BROKER_A,false));
         send(signed("OWNER",ACTOR_B,BROKER_B,502L,BROKER_B,true));
         assertEquals(5, count("customer_profile"));
+        assertEquals(4, count("customer_profile_role"));
+        assertEquals(List.of("CUSTOMER:123:41:123","OWNER:124:42:124","CUSTOMER:123:41:123","OWNER:124:42:124"),
+                jdbc.queryForList("""
+                SELECT CONCAT(role_code,':',owner_user_id,':',broker_id,':',created_by_user_id)
+                FROM customer_profile_role WHERE source_kind='SIGNED_CREATE' ORDER BY profile_id
+                """,String.class));
         assertEquals(2, count("customer_profile_original_store"));
         assertEquals(2, count("customer_profile_creation_origin"));
         assertEquals(List.of("CUSTOMER:501:123:41:3","OWNER:502:124:42:3"), jdbc.queryForList("""
@@ -110,8 +127,33 @@ class CustomerProfileOriginalStoreHttpTest {
         var bad = signed("CUSTOMER",ACTOR_A,BROKER_A,501L,BROKER_A,false);
         assertThrows(org.springframework.dao.DataIntegrityViolationException.class,()->send(bad));
         assertEquals(0,count("customer_profile"));
+        assertEquals(0,count("customer_profile_role"));
         assertEquals(0,count("customer_profile_original_store"));
         assertEquals(0,count("customer_profile_creation_origin"));
+    }
+
+    @Test void exactSingleRoleNeverGuessesMissingOrDifferentCurrentFact() {
+        var roles = new CustomerProfileRoleStore(jdbc);
+        CustomerEntity p = new CustomerEntity();
+        p.setId(90L); p.setProfileType("CUSTOMER"); p.setOwnerUserId(123L); p.setBrokerId(41L);
+        assertEquals(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE,
+                assertThrows(AuthzException.class,() -> roles.assertCurrent(p)).code());
+        jdbc.update("INSERT INTO customer_profile_role VALUES (90,'CUSTOMER',123,41,1,'LEGACY_OBSERVED',NULL)");
+        assertDoesNotThrow(() -> roles.assertCurrent(p));
+        p.setOwnerUserId(124L);
+        assertEquals(AuthzErrorCode.CONTEXT_CONFLICT,
+                assertThrows(AuthzException.class,() -> roles.assertCurrent(p)).code());
+        p.setOwnerUserId(123L); p.setProfileType("OWNER");
+        assertEquals(AuthzErrorCode.CONTEXT_CONFLICT,
+                assertThrows(AuthzException.class,() -> roles.assertCurrent(p)).code());
+        p.setProfileType("CUSTOMER");
+        jdbc.update("INSERT INTO customer_profile_role VALUES (90,'OWNER',123,41,1,'LEGACY_OBSERVED',NULL)");
+        assertEquals(AuthzErrorCode.CONTEXT_CONFLICT,
+                assertThrows(AuthzException.class,() -> roles.assertCurrent(p)).code());
+        p.setId(91L); p.setOwnerUserId(null);
+        jdbc.update("INSERT INTO customer_profile_role VALUES (91,'CUSTOMER',NULL,41,1,'LEGACY_OBSERVED',NULL)");
+        assertDoesNotThrow(() -> roles.assertCurrent(p));
+        assertNull(jdbc.queryForObject("SELECT created_by_user_id FROM customer_profile_role WHERE profile_id=91",Long.class));
     }
 
     private int count(String table) { return jdbc.queryForObject("SELECT COUNT(*) FROM " + table,Integer.class); }

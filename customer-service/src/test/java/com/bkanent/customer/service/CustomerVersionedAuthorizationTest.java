@@ -76,7 +76,7 @@ class CustomerVersionedAuthorizationTest {
         ownedByActor.setId(4L);
         ownedByActor.setBrokerId(82L);
         ownedByActor.setOwnerUserId(123L);
-        ownedByActor.setProfileType("BUYER");
+        ownedByActor.setProfileType("CUSTOMER");
         when(customers.getById(4L)).thenReturn(ownedByActor);
 
         try (var ignored = CustomerAuthzScopeFixture.open(false,
@@ -95,12 +95,14 @@ class CustomerVersionedAuthorizationTest {
                 mock(OwnerEntrustRecordDomainService.class), mock(CustomerFavoriteListingDomainService.class),
                 new CustomerConverter(), mock(ListingReadClient.class),
                 mock(com.bkanent.customer.service.CustomerListingInquiryDomainService.class));
+        when(customers.save(any(CustomerEntity.class))).thenReturn(true);
         try (var ignored = CustomerAuthzScopeFixture.open(false,
                 List.of("customer.create"), java.util.Map.of("BROKER", 41L))) {
             management.createProfile(request(null));
         }
         var captor = ArgumentCaptor.forClass(CustomerEntity.class);
         verify(customers).save(captor.capture());
+        verify(customers).confirmSignedProfileCreation(captor.getValue());
         assertEquals(41L, captor.getValue().getBrokerId());
         assertEquals(123L, captor.getValue().getOwnerUserId());
     }

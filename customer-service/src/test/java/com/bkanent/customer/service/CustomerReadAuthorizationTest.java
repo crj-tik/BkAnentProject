@@ -32,13 +32,17 @@ class CustomerReadAuthorizationTest {
             entrusts, favorites, new CustomerConverter(), listings, mock(CustomerListingInquiryDomainService.class));
 
     @Test
-    void searchSeparatesRequestedBrokerFromVerifiedScopeAndRequiresExactPlatformWideRead() {
+    void searchSeparatesRequestedBrokerFromVerifiedScopeAndRequiresExactProfileWideRead() {
         var query = new CustomerQueryRequest("CUSTOMER", "地区", 82L, null, null, null);
-        try (var ignored = CustomerAuthzScopeFixture.open(false, ALL_READS, BROKER)) {
+        try (var ignored = CustomerAuthzScopeFixture.open(false, List.of("customer.read"), BROKER)) {
             management.searchProfiles(query);
             management.searchProfiles(null);
             verify(customers).searchProfiles(query, 123L, 41L);
             verify(customers).searchProfiles(new CustomerQueryRequest(null, null, null, null, null, null), 123L, 41L);
+        }
+        try (var ignored = CustomerAuthzScopeFixture.open(false, List.of("customer.read.all"), BROKER)) {
+            management.searchProfiles(query);
+            verify(customers).searchProfiles(query, null, null);
         }
         try (var ignored = CustomerAuthzScopeFixture.open(true, List.of("customer.read", "customer.match.all"), Map.of())) {
             management.searchProfiles(query);
@@ -46,7 +50,7 @@ class CustomerReadAuthorizationTest {
         }
         try (var ignored = CustomerAuthzScopeFixture.open(true, List.of("customer.read.all"), Map.of())) {
             management.searchProfiles(query);
-            verify(customers).searchProfiles(query, null, null);
+            verify(customers, times(2)).searchProfiles(query, null, null);
         }
         try (var ignored = CustomerAuthzScopeFixture.open(true, List.of("customer.match.all"), Map.of())) {
             denied(() -> management.searchProfiles(query));
@@ -55,10 +59,16 @@ class CustomerReadAuthorizationTest {
     }
 
     @Test
-    void ordinaryWideOperationsDoNotBypassAnotherOwnerEvenWithTheSameBroker() {
+    void exactProfileWideReadDoesNotExpandIndependentReadsEvenWithTheSameBroker() {
         customer(1L, 124L, 41L);
         try (var ignored = CustomerAuthzScopeFixture.open(false, ALL_READS, BROKER)) {
-            denied(() -> management.getCustomerDetail(1L));
+            var detail = management.getCustomerDetail(1L);
+            assertThat(detail.profile().id()).isEqualTo(1L);
+            assertThat(detail.followRecords()).isEmpty();
+            assertThat(detail.entrustRecords()).isEmpty();
+            assertThat(detail.favoriteListings()).isEmpty();
+            verify(customers).requireCurrentProfileRoleRead(any(CustomerEntity.class),
+                    eq("customer.read.all"), eq("customer.read.all"));
             denied(() -> management.matchListings(1L));
             denied(() -> management.listFollowRecords(1L));
             denied(() -> management.listEntrusts(1L));
@@ -68,11 +78,14 @@ class CustomerReadAuthorizationTest {
     }
 
     @Test
-    void ordinaryWideOperationsCanReadOwnAndSignedLegacyButNotAnUnmappedLegacyRow() {
+    void ownProfileAndIndependentOrdinaryOperationsReadOwnLegacyButNotAnUnmappedLegacyRow() {
         customer(1L, 123L, 82L);
         customer(2L, null, 41L);
         customer(3L, null, 82L);
-        try (var ignored = CustomerAuthzScopeFixture.open(false, ALL_READS, BROKER)) {
+        var ownProfile = new java.util.ArrayList<>(ALL_READS);
+        ownProfile.remove("customer.read.all");
+        ownProfile.add("customer.read");
+        try (var ignored = CustomerAuthzScopeFixture.open(false, ownProfile, BROKER)) {
             var user = new ListingReadClient.UserRead("123", null, AuthzRequestScope.requireCurrent());
             when(listings.authenticate()).thenReturn(user);
             for (long id : List.of(1L, 2L)) {
@@ -148,6 +161,21 @@ class CustomerReadAuthorizationTest {
             denied(() -> management.matchListings(1L));
         }
         verifyNoMoreInteractions(listings);
+    }
+
+    @Test
+    void profileWideReadRequiresTheCurrentExactGrantAndIsNotInheritedFromAdministratorOrOtherOperation() {
+        customer(1L, 124L, 82L);
+        try (var ignored = CustomerAuthzScopeFixture.open(false, List.of("customer.read.all"), BROKER)) {
+            assertThat(management.getCustomerDetail(1L).profile().id()).isEqualTo(1L);
+        }
+        try (var ignored = CustomerAuthzScopeFixture.open(false, List.of("customer.read"), BROKER)) {
+            denied(() -> management.getCustomerDetail(1L));
+        }
+        try (var ignored = CustomerAuthzScopeFixture.open(true, List.of("customer.read"), Map.of())) {
+            denied(() -> management.getCustomerDetail(1L));
+        }
+        verifyNoInteractions(follows, entrusts, favorites, listings);
     }
 
     @Test

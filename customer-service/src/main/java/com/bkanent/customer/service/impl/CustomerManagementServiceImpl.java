@@ -123,7 +123,9 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
         entity.setBrokerId(brokerId);
         entity.setOwnerUserId(com.bkanent.common.authz.AuthzRequestScope.actorId());
         applyProfile(entity, request);
-        customerDomainService.save(entity);
+        if (!customerDomainService.save(entity))
+            throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        customerDomainService.confirmSignedProfileCreation(entity);
         if (profileCreationOrigin != null) profileCreationOrigin.record(entity);
         if (hrCreationCoverage != null) hrCreationCoverage.profile(entity.getId());
         log.info("新增客户档案成功，customerId={}，姓名={}", entity.getId(), entity.getName());
@@ -136,6 +138,10 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
         validateProfileRequest(request);
         CustomerEntity entity = requireCustomer(customerId, "customer.update.own", "customer.update.all");
         if (request.brokerId() != null && !request.brokerId().equals(entity.getBrokerId())) deny();
+        customerDomainService.assertCurrentProfileRole(entity);
+        // 普通单角色档案编辑不得替换实际业务角色；后续追加角色另走正式入口。
+        if (!request.profileType().equalsIgnoreCase(entity.getProfileType()))
+            throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
         applyProfile(entity, request);
         customerDomainService.updateById(entity);
         log.info("更新客户档案成功，customerId={}", customerId);
@@ -170,7 +176,12 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
         return customerDomainService.searchProfiles(request, acrossOwners ? null : AuthzRequestScope.actorId(),
                 acrossOwners ? null : AuthzRequestScope.businessIdentity("BROKER")).stream()
                 .filter(c->caseFence==null || caseFence.visibleProfile(c.getId(),c.getOwnerUserId(),c.getBrokerId()))
-                .map(customerConverter::toProfile)
+                .map(c -> {
+                    ReadAction.PROFILE.requireAccess(c, operation);
+                    customerDomainService.requireCurrentProfileRoleRead(c, operation,
+                            acrossOwners ? ReadAction.PROFILE.all : null);
+                    return customerConverter.toProfile(c);
+                })
                 .toList();
     }
 
@@ -498,10 +509,13 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
         String operation = action.requireOperation();
         CustomerEntity customer = loadCustomer(customerId);
         action.requireAccess(customer, operation);
+        if (action == ReadAction.PROFILE)
+            customerDomainService.requireCurrentProfileRoleRead(customer, operation,
+                    action.acrossOwners(operation) ? action.all : null);
         return customer;
     }
 
-    /** KI-296: an exact wide read grants cross-owner access only to a verified platform admin. */
+    /** 客户档案读取按本项明确有效权限；其他业务读取仍维持其当前独立边界。 */
     private enum ReadAction {
         PROFILE("customer.read", "customer.read.all"),
         MATCH("customer.match.own", "customer.match.all"),
@@ -524,7 +538,9 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
         }
 
         boolean acrossOwners(String operation) {
-            return all.equals(operation) && AuthzRequestScope.businessAdmin();
+            // 用户已确认：档案全量查看权限配置到有效角色即可，本项不再依赖管理员角色名称。
+            // 匹配、跟进、委托、收藏等独立领域本轮不改变既有准入。
+            return all.equals(operation) && (this == PROFILE || AuthzRequestScope.businessAdmin());
         }
 
         void requireAccess(CustomerEntity customer, String operation) {

@@ -7,6 +7,7 @@ import com.bkanent.customer.mapper.CustomerMapper;
 import com.bkanent.customer.model.CustomerQueryRequest;
 import com.bkanent.customer.service.CustomerDomainService;
 import org.springframework.stereotype.Service;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.util.StringUtils;
 
 import java.util.List;
@@ -17,15 +18,44 @@ import java.util.List;
 @Service
 public class CustomerDomainServiceImpl extends ServiceImpl<CustomerMapper, CustomerEntity> implements CustomerDomainService {
 
+    private CustomerProfileRoleStore profileRoles;
+
+    @Autowired
+    void bindProfileRoles(CustomerProfileRoleStore profileRoles) {
+        this.profileRoles = profileRoles;
+    }
+
+    @Override
+    public void assertCurrentProfileRole(CustomerEntity profile) {
+        profileRoles.assertCurrent(profile);
+    }
+
+    @Override
+    public void requireCurrentProfileRoleRead(CustomerEntity profile, String operation, String wideOperation) {
+        profileRoles.requireRead(profile, operation, wideOperation);
+    }
+
+    @Override
+    public void confirmSignedProfileCreation(CustomerEntity profile) {
+        profileRoles.confirmSignedCreation(profile);
+    }
+
     @Override
     public List<CustomerEntity> searchProfiles(CustomerQueryRequest request, Long ownerUserId, Long legacyBrokerId) {
         LambdaQueryWrapper<CustomerEntity> queryWrapper = new LambdaQueryWrapper<>();
         queryWrapper.eq(StringUtils.hasText(request.profileType()), CustomerEntity::getProfileType, request.profileType());
         queryWrapper.eq(request.brokerId() != null, CustomerEntity::getBrokerId, request.brokerId());
         if (ownerUserId != null) {
-            queryWrapper.and(scope -> scope.eq(CustomerEntity::getOwnerUserId, ownerUserId)
-                    .or(legacyBrokerId != null, legacy -> legacy.isNull(CustomerEntity::getOwnerUserId)
-                            .eq(CustomerEntity::getBrokerId, legacyBrokerId)));
+            // 两侧候选取并集只为发现漂移；实际返回前必须通过原范围与角色真源双重核对。
+            queryWrapper.and(scope -> {
+                scope.eq(CustomerEntity::getOwnerUserId, ownerUserId)
+                        .or(legacyBrokerId != null, legacy -> legacy.isNull(CustomerEntity::getOwnerUserId)
+                                .eq(CustomerEntity::getBrokerId, legacyBrokerId));
+                if (legacyBrokerId == null)
+                    scope.or().apply("EXISTS (SELECT 1 FROM customer_profile_role r WHERE r.profile_id=customer_profile.id AND r.owner_user_id={0})", ownerUserId);
+                else
+                    scope.or().apply("EXISTS (SELECT 1 FROM customer_profile_role r WHERE r.profile_id=customer_profile.id AND (r.owner_user_id={0} OR (r.owner_user_id IS NULL AND r.broker_id={1})))", ownerUserId, legacyBrokerId);
+            });
         }
         queryWrapper.eq(StringUtils.hasText(request.intention()), CustomerEntity::getIntention, request.intention());
         queryWrapper.ge(request.budgetMin() != null, CustomerEntity::getBudgetMax, request.budgetMin());

@@ -21,13 +21,15 @@ class CustomerOwnerQueryTest {
     @Test
     void requestedBrokerNarrowsBothUserOwnerAndNullOwnerLegacyBranches() {
         String sql = query(82L, 123L, 41L);
-        assertThat(sql).contains("broker_id = 82 AND (owner_user_id = 123 OR (owner_user_id IS NULL AND broker_id = 41))");
+        assertThat(sql).contains("broker_id = 82 AND (owner_user_id = 123 OR (owner_user_id IS NULL AND broker_id = 41) OR",
+                "customer_profile_role r WHERE r.profile_id=customer_profile.id AND (r.owner_user_id=123 OR (r.owner_user_id IS NULL AND r.broker_id=41))");
     }
 
     @Test
     void noSignedBrokerMappingCannotUseRequestedBrokerAsLegacyProof() {
-        assertThat(query(82L, 123L, null)).contains("broker_id = 82 AND (owner_user_id = 123)")
-                .doesNotContain("IS NULL", " OR ");
+        assertThat(query(82L, 123L, null)).contains("broker_id = 82 AND (owner_user_id = 123 OR",
+                "customer_profile_role r WHERE r.profile_id=customer_profile.id AND r.owner_user_id=123")
+                .doesNotContain("IS NULL", "r.broker_id");
     }
 
     @Test

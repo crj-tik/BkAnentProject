@@ -34,7 +34,15 @@ SH
     chmod u+x "$w/mysql-bin/mysql"
     # 先走真实受管清单（包含约束及触发器），不从 H2 改写 DDL。
     local init_root="$root"
-    if [[ "${BK_UVPC116_NATIVE:-0}" == 1 ]]; then
+    if [[ "${BK_CUSTOMER_ROLE11_MIGRATION_ONLY:-0}" == 1 ]]; then
+        # 独占旧300清单，先校验历史输入，再新增3090。本轮不伪造已签历史。
+        init_root="$w/customer-role11-original-manifest"
+        mkdir -p "$init_root/docker/mysql"
+        ln -s "$root/sql" "$init_root/sql"
+        ln -s "$root/docker/mysql/checks" "$init_root/docker/mysql/checks"
+        [[ "$(awk -F '\t' '$1 ~ /^[0-9]+$/ {last=$1} END{print last}' "$root/docker/mysql/init-manifest.tsv")" == 3090 ]]
+        awk -F '\t' '$1!=3090' "$root/docker/mysql/init-manifest.tsv" > "$init_root/docker/mysql/init-manifest.tsv"
+    elif [[ "${BK_UVPC116_NATIVE:-0}" == 1 ]]; then
         # 完整 fresh300 单独验证；主链先由真实旧299制品写入本次原业务，再迁移。
         [[ "$(awk -F '\t' '$1 ~ /^[0-9]+$/ {last=$1} END{print last}' "$root/docker/mysql/init-manifest.tsv")" == 3080 ]]
         [[ "$(awk -F '\t' '$1 ~ /^[0-9]+$/ {n++} END{print n}' "$root/docker/mysql/init-manifest.tsv")" == 300 ]]
@@ -81,7 +89,15 @@ SH
     diff -u <(awk -F '\t' '$1 ~ /^[0-9]+$/ {print $3}' "$init_root/docker/mysql/init-manifest.tsv" | LC_ALL=C sort) \
       <(sed -nE 's/^Verified (retired migration |previously applied )?([a-z0-9-]+)$/\2/p' "$logs/mysql-migrations.log" | LC_ALL=C sort)
     echo "PACKAGED_SALE_MYSQL_MANIFEST_OK $(awk -F '\t' '$1 ~ /^[0-9]+$/ {n++} END{print n}' "$init_root/docker/mysql/init-manifest.tsv")"
-    if [[ "${BK_UVPC116_NATIVE:-0}" == 1 ]]; then
+    if [[ "${BK_CUSTOMER_ROLE11_NATIVE:-0}" == 1 && "${BK_CUSTOMER_ROLE11_MIGRATION_ONLY:-0}" == 0 ]]; then
+        [[ "$(sale_mysql_root bk_customer < "$root/docker/mysql/checks/customer-single-profile-role.sql")" == 1 ]]
+        [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_profile_role')" == 0 ]]
+        echo CUSTOMER_ROLE11_NATIVE_FRESH_301_CURRENT_ROLE_EMPTY_OK
+    fi
+    if [[ "${BK_CUSTOMER_ROLE11_MIGRATION_ONLY:-0}" == 1 ]]; then
+        source "$p/packaged-customer-role11-native.sh"
+        customer_role11_upgrade
+    elif [[ "${BK_UVPC116_NATIVE:-0}" == 1 ]]; then
         if [[ "${BK_UVPC116_FRESH_ONLY:-0}" != 1 ]]; then
             [[ "$(sale_mysql_root bk_agent -e "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='bk_agent' AND TABLE_NAME='agent_tool_invocation' AND COLUMN_NAME='authorization_stop_json'")" == 0 ]]
             echo UVPC116_REAL_ORIGINAL_299_MANIFEST_BEFORE_APPLICATIONS_OK
@@ -191,7 +207,12 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON bk_customer.* TO 'bk_sale_customer_app'@
 GRANT SELECT ON bk_customer.* TO 'bk_sale_customer_reader'@'127.0.0.1';
 SQL
         # 仅准备档案；核验与档案修订必须走真实签名入口及受管触发器。
-        [[ "$(sale_mysql_root -e 'SELECT COUNT(*) FROM bk_customer.customer_profile')" == 0 ]]
+        if [[ "${BK_CUSTOMER_ROLE11_MIGRATION_ONLY:-0}" == 1 ]]; then
+            [[ "$(sale_mysql_root -e 'SELECT COUNT(*) FROM bk_customer.customer_profile WHERE deleted=0')" == 0 ]]
+            [[ "$(sale_mysql_root -e 'SELECT COUNT(*) FROM bk_customer.customer_profile WHERE deleted=1')" == 3 ]]
+        else
+            [[ "$(sale_mysql_root -e 'SELECT COUNT(*) FROM bk_customer.customer_profile')" == 0 ]]
+        fi
         if [[ "${hr_complete_probe:-0}" != 1 && "${ucid45_probe:-0}" != 1 ]]; then
             sale_mysql_root bk_customer < "$p/packaged-listing-fixtures/customer-profiles.sql"
         fi

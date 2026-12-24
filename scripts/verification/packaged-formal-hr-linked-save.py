@@ -82,6 +82,98 @@ def seed_combined(old,receiver):
     buyer_name='同案合成买方'
     bp=call('POST','/customers',old,{'profileType':'CUSTOMER','name':buyer_name,'mobile':'00000000056'})
     buyer=int(bp['id'])
+    if (w/'customer-role11-native').is_file():
+        from urllib.parse import urlencode
+        query='/customers?'+urlencode({'profileType':'CUSTOMER','keyword':buyer_name})
+        assert [int(c['id']) for c in call('GET',query,old)]==[buyer]
+        assert not call('GET',query,receiver)
+        call('GET',f'/customers/{buyer}',receiver,expect=403)
+        assert int(call('GET',f'/customers/{buyer}',old)['profile']['brokerId'])==401
+        # 日常编辑不应删除/替换已有角色；先验证原正常编辑，再确认类型变化不受理。
+        body={'profileType':'CUSTOMER','name':buyer_name,'mobile':'00000000056','remark':'合成同一档案原正常编辑'}
+        assert int(call('PUT',f'/customers/{buyer}',old,body)['id'])==buyer
+        call('PUT',f'/customers/{buyer}',old,{**body,'profileType':'OWNER'},expect=409)
+        assert call('GET',f'/customers/{buyer}',old)['profile']['profileType']=='CUSTOMER'
+        assert [int(c['id']) for c in call('GET',query,old)]==[buyer]
+        print('CUSTOMER_ROLE11_NATIVE_REAL_CREATE_LIST_SEARCH_DETAIL_UPDATE_TYPE_FIXED_AND_PEER_DENIED_OK',flush=True)
+        # 只在本轮合成身份正常角色管理接口临时配置既有明确权限；不修改原角色或任何正式授权目录。
+        admin=login('pilot-admin')
+        other=login('pilot-hr-outsider')
+        profile_path=f'/customers/{buyer}'
+        grants_path='/auth/authorization/users/214/roles'
+        admin_me=call('GET','/auth/me',admin)
+        before=call('GET','/auth/me',other)
+        assert admin_me['businessAdmin'] is True and before['businessAdmin'] is False and int(before['userId'])==214
+        assert not call('GET',query,admin) and not call('GET',query,other)
+        call('GET',profile_path,admin,expect=403)
+        call('GET',profile_path,other,expect=403)
+        def normalized_grants(rows):
+            assert isinstance(rows,list) and all(type(r['roleId']) is int for r in rows)
+            return sorted((r['roleId'],r.get('validFrom'),r.get('validUntil')) for r in rows)
+        original=call('GET',grants_path,admin)
+        assert normalized_grants(original)==[(13,None,None)]
+        role_path='/auth/authorization/roles'
+        created=call('POST',role_path,admin,{'code':'CUSTOMER_ROLE11_WIDE_QA',
+            'name':'合成明确全量客源读取','description':'仅本轮原角色范围联验',
+            'active':True,'assignable':True,'permissionCodes':['customer.read.all'],'roleType':'JOB'})
+        role_id=created['targetId']
+        assert type(role_id) is int and role_id>0 and str(uuid.UUID(created['eventId']))==created['eventId']
+        configured=[r for r in call('GET',role_path,admin) if r['id']==role_id]
+        assert len(configured)==1 and configured[0]['permissionCodes']==['customer.read.all'] and configured[0]['assignable'] is True
+        exact=original+[{'roleId':role_id,'validFrom':None,'validUntil':None}]
+        changed=call('PUT',grants_path,admin,{'grants':exact})
+        assert changed['targetId']==214 and str(uuid.UUID(changed['eventId']))==changed['eventId']
+        assert len(changed['versions'])==1 and changed['versions'][0]['userId']==214
+        granted=call('GET','/auth/me',other)
+        assert granted['businessAdmin'] is False and 'CUSTOMER_ROLE11_WIDE_QA' in granted['roles']
+        assert granted['permissionRevision']==changed['versions'][0]['permissionRevision']>before['permissionRevision']
+        assert normalized_grants(call('GET',grants_path,admin))==normalized_grants(exact)
+        # 原签名本人身份不变，仅明确本项读权限生效；请求条件仍只能收窄。
+        assert [int(c['id']) for c in call('GET',query,other)]==[buyer]
+        assert not call('GET',query+'&brokerId=414',other)
+        data=call('GET',profile_path,other)
+        assert int(data['profile']['id'])==buyer and int(data['profile']['brokerId'])==401
+        assert data['followRecords']==[] and data['entrustRecords']==[] and data['favoriteListings']==[]
+        # 未扩大任何其他业务动作；同一有效登录的这次角色撤回必须立即重新核权。
+        call('PUT',profile_path,other,body,expect=403)
+        changed_back=call('PUT',grants_path,admin,{'grants':original})
+        assert changed_back['targetId']==214 and str(uuid.UUID(changed_back['eventId']))==changed_back['eventId']
+        assert len(changed_back['versions'])==1 and changed_back['versions'][0]['userId']==214
+        after=call('GET','/auth/me',other)
+        assert after['businessAdmin'] is False and 'CUSTOMER_ROLE11_WIDE_QA' not in after['roles']
+        assert after['permissionRevision']==changed_back['versions'][0]['permissionRevision']>granted['permissionRevision']
+        assert normalized_grants(call('GET',grants_path,admin))==normalized_grants(original) and not call('GET',query,other)
+        call('GET',profile_path,other,expect=403)
+        assert [int(c['id']) for c in call('GET',query,old)]==[buyer]
+        deleted=call('DELETE',role_path+'/'+str(role_id),admin)
+        assert deleted['targetId']==role_id and str(uuid.UUID(deleted['eventId']))==deleted['eventId']
+        # 管理员同样仅从显式配置取得本项权限。仍用本轮合成角色与原正常配置入口，
+        # 保证不更改其他管理权限，验完恢复原清单及原读拒绝；生产角色配置不在范围内。
+        admins=[r for r in call('GET',role_path,admin) if r['code']=='PLATFORM_ADMIN']
+        assert len(admins)==1
+        admin_role=admins[0]
+        existing=sorted(admin_role['permissionCodes'])
+        assert existing==['auth.handoff.finalize.scope.configure','auth.roles.manage','auth.users.manage']
+        adm_path=role_path+'/platform-administrator/permissions'
+        before_admin=call('GET','/auth/me',admin)
+        admin_change=call('PUT',adm_path,admin,{'permissionCodes':existing+['customer.read.all']})
+        assert admin_change['targetId']==admin_role['id'] and str(uuid.UUID(admin_change['eventId']))==admin_change['eventId']
+        versions=[v for v in admin_change['versions'] if v['userId']==101]
+        admin_granted=call('GET','/auth/me',admin)
+        assert len(versions)==1 and admin_granted['businessAdmin'] is True
+        assert admin_granted['permissionRevision']==versions[0]['permissionRevision']>before_admin['permissionRevision']
+        assert [int(c['id']) for c in call('GET',query,admin)]==[buyer]
+        assert int(call('GET',profile_path,admin)['profile']['id'])==buyer
+        admin_back=call('PUT',adm_path,admin,{'permissionCodes':existing})
+        assert admin_back['targetId']==admin_role['id'] and str(uuid.UUID(admin_back['eventId']))==admin_back['eventId']
+        after_admin=call('GET','/auth/me',admin)
+        versions_back=[v for v in admin_back['versions'] if v['userId']==101]
+        assert len(versions_back)==1 and after_admin['businessAdmin'] is True
+        assert after_admin['permissionRevision']==versions_back[0]['permissionRevision']>admin_granted['permissionRevision']
+        assert [sorted(r['permissionCodes']) for r in call('GET',role_path,admin) if r['code']=='PLATFORM_ADMIN']==[existing]
+        assert not call('GET',query,admin)
+        call('GET',profile_path,admin,expect=403)
+        print('CUSTOMER_ROLE11_NATIVE_REAL_CURRENT_EXACT_ROLE_GRANT_NON_ADMIN_WIDE_ADMIN_EXPLICIT_ONLY_AND_REVOKED_OK',flush=True)
     owner=call('POST','/customers',receiver,{'profileType':'OWNER','name':'预约房合成房主','mobile':'00000000057'})
     vhome,ver=available(owner['id'],receiver,'hr-combined-view')
     inquiry=call('POST',f'/customers/{buyer}/inquiries',old,{'listingId':vhome,'requestId':'hr-combined-inquiry',
@@ -484,6 +576,12 @@ def combined_checks(data,previous,receiver,outsider,effective,act_now=False,prev
             temperature='COLD' if phase.endswith('cold') else 'WARM'
             marker='HR_REPEAT_'+case+'_CASE_CUSTOMER_'+temperature+'_REAL_READ_AND_DENIALS_OK'
         print(marker,flush=True)
+    if (w/'customer-role11-native').is_file():
+        from urllib.parse import urlencode
+        query='/customers?'+urlencode({'profileType':'CUSTOMER','keyword':'同案合成买方'})
+        assert [int(c['id']) for c in call('GET',query,receiver)]==[data['buyer']]
+        assert not call('GET',query,previous) and not call('GET',query,outsider)
+        print('CUSTOMER_ROLE11_NATIVE_CURRENT_HANDLER_SEARCH_EXACT_OLD_AND_FOREIGN_DENIED_OK',phase,flush=True)
     if sales22:sales_probe['handoff_reads'](call,data['candidate_origin'],receiver,previous,outsider)
     for path in ((app,submit+'/current') if customer_probe else (buyer,inquiries,app,submit+'/current')):
         call('GET',path,previous,expect=403);call('GET',path,outsider,expect=403)
