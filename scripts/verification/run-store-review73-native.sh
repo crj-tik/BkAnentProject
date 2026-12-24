@@ -6,7 +6,7 @@ cd "$(dirname "$0")/../.."
 root=$PWD
 p="$root/scripts/verification"
 mode="${1:---both}"
-[[ $# -le 1 && ( "$mode" == --both || "$mode" == --simulated || "$mode" == --http-source-denied || "$mode" == --analytics-compat || "$mode" == --studio-entry-identity || "$mode" == --studio-interview-turns || "$mode" == --interview-browser-auth || "$mode" == --studio-protected-assets ) ]] || exit 64
+[[ $# -le 1 && ( "$mode" == --both || "$mode" == --simulated || "$mode" == --http-source-denied || "$mode" == --analytics-compat || "$mode" == --studio-entry-identity || "$mode" == --studio-interview-turns || "$mode" == --interview-browser-auth || "$mode" == --authorization-lifecycle || "$mode" == --studio-protected-assets ) ]] || exit 64
 [[ "${BK_REVIEW73_ISOLATED_NATIVE:-0}" == 1 ]] || { echo '拒绝：仅限已获准隔离回环验收。' >&2; exit 64; }
 artifact_root="$(realpath "${BK_REVIEW73_ARTIFACT_ROOT:-$root}")"
 if [[ "$mode" == --studio-protected-assets ]]; then
@@ -24,6 +24,9 @@ if [[ "$mode" == --analytics-compat ]]; then
     analytics_callbacks="$(realpath "${BK_REVIEW72_CALLBACK_RESULT:?提供受控工具回调 JSON 结果}")"
     [[ -s "$analytics_callbacks" && -f "$analytics_callbacks" ]]
 fi
+if [[ "$mode" == --authorization-lifecycle ]]; then
+    [[ "${BK_UVPC111_AUTHORIZATION_NATIVE:-0}" == 1 ]] || exit 64
+fi
 if [[ "$mode" == --interview-browser-auth ]]; then
     [[ "${BK_UVPC83_INTERVIEW_BROWSER_NATIVE:-0}" == 1 ]] || exit 64
     front="$(realpath "${BK_REVIEW73_FRONTEND_DIR:?提供确切前端验收源码}")"
@@ -31,7 +34,7 @@ if [[ "$mode" == --interview-browser-auth ]]; then
     : "${PLAYWRIGHT_MODULE:?需要已验证的本机 Playwright 入口}" "${CHROMIUM_BIN:?需要本机 Chromium}"
     [[ -r "${PLAYWRIGHT_MODULE#file://}" && -x "$CHROMIUM_BIN" ]]
 fi
-if [[ "$mode" != --http-source-denied && "$mode" != --analytics-compat && "$mode" != --studio-entry-identity && "$mode" != --studio-interview-turns && "$mode" != --interview-browser-auth && "$mode" != --studio-protected-assets ]]; then
+if [[ "$mode" != --http-source-denied && "$mode" != --analytics-compat && "$mode" != --studio-entry-identity && "$mode" != --studio-interview-turns && "$mode" != --interview-browser-auth && "$mode" != --authorization-lifecycle && "$mode" != --studio-protected-assets ]]; then
     front="$(realpath "${BK_REVIEW73_FRONTEND_DIR:?提供已验复盘前端候选}")"
     [[ -s "$front/tests/store-review-73-signed-gateway.browser.mjs" && -f "$front/node_modules/vite/bin/vite.js" ]]
     : "${PLAYWRIGHT_MODULE:?需要本机 Playwright 入口}" "${CHROMIUM_BIN:?需要本机 Chromium}"
@@ -39,6 +42,7 @@ if [[ "$mode" != --http-source-denied && "$mode" != --analytics-compat && "$mode
 fi
 products=(auth-service agent-service platform-operations-service gateway listing-master-service)
 [[ "$mode" != --studio-interview-turns && "$mode" != --interview-browser-auth ]] || products=(auth-service gateway interview-service)
+[[ "$mode" != --authorization-lifecycle ]] || products=(auth-service gateway)
 [[ "$mode" != --studio-protected-assets ]] || products=(auth-service gateway agent-service listing-master-service marketing-content-service interview-service)
 for pkg in "${products[@]}"; do
     [[ -s "$artifact_root/$pkg/target/$pkg-1.0.0-SNAPSHOT.jar" ]] || { printf '缺少本地打包制品 %s\n' "$pkg" >&2; exit 66; }
@@ -127,10 +131,18 @@ openssl rand -hex 26 > "$w/review73-pass"
 (
     "${java_env[@]}" BK_REVIEW73_ISOLATED_NATIVE=1 "$java_bin" -cp "$w/auth-lib/BOOT-INF/lib/*" \
       "$p/StoreReview73SeedPassword.java" "$w/review73-pass"
-    cat "$p/store-review73-synthetic-auth.sql"
+    if [[ "$mode" == --authorization-lifecycle ]]; then
+        # 只保留 fresh 受管管理员角色原本已有的两项管理权限，绝不新增权限目录或真实账号关系。
+        [[ "$(sale_mysql_root bk_auth -e "SELECT COUNT(*) FROM auth_role_permission rp JOIN auth_role r ON r.id=rp.role_id JOIN auth_permission p ON p.permission_code=rp.permission_code WHERE r.role_code='PLATFORM_ADMIN' AND p.active=1 AND rp.permission_code IN ('auth.roles.manage','auth.users.manage')")" == 2 ]]
+        sed "s/permission_code<>'auth.users.manage'/permission_code NOT IN ('auth.users.manage','auth.roles.manage')/" "$p/store-review73-synthetic-auth.sql"
+    else
+        cat "$p/store-review73-synthetic-auth.sql"
+    fi
 ) | sale_mysql_root bk_auth > "$logs/seed-counts.log"
 manager_ops='business.review.create.store,business.review.observation.read.store,business.review.plan.confirm.store,business.review.plan.write.store,business.review.read.store'
-diff -u <(printf '87007301\t%s\n87007302\tbusiness.review.read.store\n87007303\t%s\n87007304\tauth.users.manage\n' "$manager_ops" "$manager_ops") "$logs/seed-counts.log"
+admin_ops=auth.users.manage
+[[ "$mode" != --authorization-lifecycle ]] || admin_ops=auth.roles.manage,auth.users.manage
+diff -u <(printf '87007301\t%s\n87007302\tbusiness.review.read.store\n87007303\t%s\n87007304\t%s\n' "$manager_ops" "$manager_ops" "$admin_ops") "$logs/seed-counts.log"
 [[ "$(sale_mysql_root bk_auth -e "SELECT CONCAT_WS(':',
  (SELECT role_only_mode FROM auth_authorization_policy WHERE policy_id=1),
  (SELECT COUNT(*) FROM user_account a JOIN auth_user_authorization_state s ON s.user_id=a.id
@@ -542,6 +554,11 @@ done
 echo 'UREVIEW73_REAL_AUTH_PRINCIPAL_AND_AUTHORIZATION_CODEC_MATCH'
 boot gateway gateway "$gwport" "$gwrpc" main "${auth_rpc_args[@]}" "--spring.config.location=file:$w/gateway.yml"
 wait_http gateway "$gwport" /auth/health
+if [[ "$mode" == --authorization-lifecycle ]]; then
+    source "$p/packaged-uvpc111-native.sh"
+    uvpc111_run
+    exit 0
+fi
 if [[ "$mode" == --interview-browser-auth ]]; then
     source "$p/packaged-uvpc83-browser.sh"
     uvpc83_browser_run
