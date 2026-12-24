@@ -19,13 +19,17 @@ public final class InterviewAuthzFixture {
     private InterviewAuthzFixture() { }
 
     public static AuthzResponse response(String actorId, List<String> operations) {
+        return response(actorId, operations, false);
+    }
+
+    public static AuthzResponse response(String actorId, List<String> operations, boolean platformAdministrator) {
         try {
             KeyPair key = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
             String keyId = "interview-test-key";
             long now = Instant.now().getEpochSecond();
             String nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
             String hash = AuthzCanonicalHash.bodyHash(new byte[0]);
-            AuthorizationSnapshot snapshot = AuthzSignature.sign(new AuthorizationSnapshot(actorId, 1, 2, false,
+            AuthorizationSnapshot snapshot = AuthzSignature.sign(new AuthorizationSnapshot(actorId, 1, 2, platformAdministrator,
                     operations, null, AuthzContract.ALGORITHM, keyId, null), key.getPrivate());
             AuthorizationContext context = AuthzSignature.sign(new AuthorizationContext(actorId, 1, 0,
                     AuthzCanonicalHash.snapshotHash(snapshot), operations, "interview-service", "request-1",

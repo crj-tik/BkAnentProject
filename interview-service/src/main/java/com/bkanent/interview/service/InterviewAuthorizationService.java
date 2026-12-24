@@ -19,6 +19,7 @@ public class InterviewAuthorizationService {
     public static final String READ = "interview.read";
     public static final String READ_ALL = "interview.read.all";
     public static final String INITIATE = "interview.initiate";
+    public static final String CREDENTIAL_REVOKE_ALL = "interview.credential.revoke.all";
     public static final String RESPOND = "interview.respond";
     public static final String ASSIST = "interview.assist";
     public static final String END = "interview.end";
@@ -45,6 +46,21 @@ public class InterviewAuthorizationService {
         if (participantService.hasConfirmedRelation(
                 sessionId, actorId, InterviewParticipantService.CREATE)) return;
         deny();
+    }
+
+    /** 返回当前真实撤票所依据的操作，原发起人仍按本场确认关系行使原权限。 */
+    public String requireTicketRevocation(Long sessionId) {
+        requireEnabled();
+        requireOperation(INITIATE);
+        long actorId = InterviewAuthorizationScope.requireActorId();
+        if (participantService.hasConfirmedRelation(sessionId, actorId, InterviewParticipantService.CREATE))
+            return INITIATE;
+        // 跨场次管理必须来自当前核签角色的独立明确权限，不能由管理员身份、全读或持票关系推导。
+        if (InterviewAuthorizationScope.hasGatewayRestrictedPermission(CREDENTIAL_REVOKE_ALL)) {
+            requireSession(sessionId);
+            return CREDENTIAL_REVOKE_ALL;
+        }
+        throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
     }
 
     public void requireInitiatorForCase(Long caseId, String operation) {

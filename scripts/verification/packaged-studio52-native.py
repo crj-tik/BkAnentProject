@@ -155,22 +155,23 @@ def claim(sid,token,purpose,use=port):
     return credential
 
 
-def session(*,start=True,activate=True):
-    opened=post("/interviews",owner,{"scene":"SECOND_HAND_PARTY","respondentRole":"OWNER",
+def session(*,start=True,activate=True,creator=None):
+    creator=owner if creator is None else creator
+    opened=post("/interviews",creator,{"scene":"SECOND_HAND_PARTY","respondentRole":"OWNER",
          "objective":"隔离验收合成访谈","caseStatus":"active","respondentUserId":respondent_id})
     sid=opened["sessionId"]
     assert "credential" not in opened and "ticket" not in opened
     http(f"/interviews/{sid}/credentials",respondent,{"purpose":"RESPOND"},status=403,failure="PERMISSION_DENIED")
     post(f"/interviews/{sid}/participants/respond/confirm",respondent,{})
-    manage=claim(sid,owner,"MANAGE")["credential"]
+    manage=claim(sid,creator,"MANAGE")["credential"]
     if start:
-        questions=post(f"/interviews/{sid}/questions",owner,{"questions":[
+        questions=post(f"/interviews/{sid}/questions",creator,{"questions":[
              {"content":"上一次登记时你先做了什么？","core":True},
              {"content":"后来你怎样核实结果？","core":True}]},manage)
         assert len(questions["questionIds"])==2
-        post(f"/interviews/{sid}/questions/confirm",owner,{"questionIds":questions["questionIds"]},manage)
+        post(f"/interviews/{sid}/questions/confirm",creator,{"questionIds":questions["questionIds"]},manage)
         if activate:
-            assert post(f"/interviews/{sid}/start",owner,{},manage)["status"]=="IN_PROGRESS"
+            assert post(f"/interviews/{sid}/start",creator,{},manage)["status"]=="IN_PROGRESS"
     return sid,manage
 
 
@@ -560,11 +561,13 @@ if phase=="agent-privacy-seed":
 if phase=="browser-seed":
     # 复用真实开台、本人接受、按用途签发的既有合成流程，不写入凭据原文或直接插业务行。
     sid,_=session()
-    assert sid in {x["sessionId"] for x in get("/interviews",respondent)}
-    assert sid not in {x["sessionId"] for x in get("/interviews",outsider)}
+    other_sid,_=session(start=False,creator=outsider)
+    assert other_sid!=sid
+    assert {sid,other_sid} <= {x["sessionId"] for x in get("/interviews",respondent)}
+    assert sid not in {x["sessionId"] for x in get("/interviews",outsider)} and other_sid in {x["sessionId"] for x in get("/interviews",outsider)}
     http(f"/interviews/{sid}/credentials",outsider,{"purpose":"READ"},status=403,failure="PERMISSION_DENIED")
     http(f"/interviews/{sid}/credentials",owner,{"purpose":"RESPOND"},status=403,failure="PERMISSION_DENIED")
-    state.write_text(json.dumps({"browserSid":sid},ensure_ascii=False))
+    state.write_text(json.dumps({"browserSid":sid,"otherBrowserSid":other_sid},ensure_ascii=False))
     print("UVPC83_NATIVE_AUTHORIZED_REAL_PARTICIPANT_AND_OUTSIDER_DENIAL_OK")
     sys.exit(0)
 

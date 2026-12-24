@@ -49,7 +49,7 @@
 
 ### Requirement: Session credential delivery never passes through the model
 
-场次资格 SHALL 从真实用户与资源关系派生，票据只作为认证后的短期场次参与绑定，不代替Gateway登录凭据。开台/启动工具 SHALL 只返回非凭据场次引用；授权前端通过受鉴权领取接口获取自己的场次凭据，不经模型转述或A2A业务结果携票。票据 SHALL 绑定用户、场次、用途、截止与撤销版本，支持按现行合法用途重新领取和指定凭据独立撤销；主动撤销 MUST 由当前真实已认证且通过现行 `interview.initiate` 操作及本场已确认CREATE关系检查的发起人执行，持票者、受访关系和管理员/业务全读身份本身均不授予撤销权限。系统按原有效期自动失效，不新增管理员跨场次撤票能力。原文只在领取响应和专用请求头中使用，不进入URL、prompt、普通metadata、Memory、checkpoint、日志或SSE。认证上下文到期/撤销采用统一失效语义，场次关系和票据状态仍本域核查。
+场次资格 SHALL 从真实用户与资源关系派生，票据只作为认证后的短期场次参与绑定，不代替Gateway登录凭据。开台/启动工具 SHALL 只返回非凭据场次引用；授权前端通过受鉴权领取接口获取自己的场次凭据，不经模型转述或A2A业务结果携票。票据 SHALL 绑定用户、场次、用途、截止与撤销版本，支持按现行合法用途重新领取和指定凭据独立撤销；主动撤销 MUST 由当前真实已认证的本场 CREATE 发起人按现行 `interview.initiate` 及已确认关系执行；跨场次管理 SHALL 仅接受当前真实 Gateway 签名用户经有效角色明确获授的独立受限权限 `interview.credential.revoke.all`，并核对现行单公司业务范围内真实场次及尚有效的准确单张票，不额外依赖管理员角色名称，也不因管理员身份、全读权、持票或受访关系自动赋权。该权限不授予领票、场次私有读取、发起人其他业务操作或新的跨公司能力。专属管理分支 MUST NOT 将自然到期写成人为撤票；实际成功的撤销 SHALL 在原单票原子更新内保留实际认证操作者、权限版本、对应操作和原撤销时间/版本，历史未知不猜。系统按原有效期自动失效。原文只在领取响应和专用请求头中使用，不进入URL、prompt、普通metadata、Memory、checkpoint、日志或SSE。认证上下文到期/撤销采用统一失效语义，场次关系和票据状态仍本域核查。
 
 领取契约固定为 `POST /interviews/{sessionId}/credentials`，由当前Gateway签名actor领取 `MANAGE`、`RESPOND` 或 `READ` 用途；响应 MUST 设置 `Cache-Control: no-store`，仅回传本次随机凭据和领取元数据。会话 REST 与 SSE 请求 MUST 通过 `X-Ticket` 头提交票据，并继续携带登录认证；任何 query-ticket 形式 MUST 在业务解析前拒绝。浏览器 SSE SHALL 使用可携带自定义请求头的 fetch/stream API，不使用不能设置认证头的原生 `EventSource`。
 
@@ -67,15 +67,19 @@
 
 #### Scenario: Ticket is revoked while the session remains active
 - **WHEN** 当前已授权的本场真实CREATE发起人撤销本场指定票据
-- **THEN** 后续该票据访问被拒绝，其他参与资格不受无关重签影响，密钥轮换不会被误认为自动完成票据撤销；不得凭持票关系、受访关系、管理员身份或业务全读绕过当前发起人检查
+- **THEN** 后续该票据访问被拒绝，其他参与资格不受无关重签影响，密钥轮换不会被误认为自动完成票据撤销；不得凭持票关系、受访关系、管理员身份或业务全读绕过当前撤销权限检查
 
 #### Scenario: Respondent leaves the page and returns
 - **WHEN** 当前真实受访用户离开访谈页面、之后仍有权返回
 - **THEN** 仅终止本地页面请求并清除页面内存凭据，不调用撤票、不改变场次状态、CREATE/RESPOND关系、已受理话轮或原回执；返回时经原登录与资源关系核验，按真实用途重新领取短期凭据并读取原进度/回执，不自动重放原话轮；结束访谈仍由原业务状态机决定，不与离开页面混同
 
-#### Scenario: Respondent or administrator tries to revoke a ticket without creator relation
-- **WHEN** 票持有人、受访目标、其他场次的创建人或管理员/业务全读用户没有本场真实已授权CREATE关系而请求撤销本场指定凭据
+#### Scenario: User requests revocation without the current authorized relation or role permission
+- **WHEN** 票持有人、受访目标、其他场次的创建人或管理员/业务全读用户既无本场真实已授权 CREATE 关系、也无当前明确有效的专属撤票权限而请求撤销本场指定凭据
 - **THEN** 在任何票据查询及写入前拒绝；原票有效性、撤销版本、原参与关系与业务状态不因此改变。
+
+#### Scenario: Explicit role permission authorizes management of a specified ticket in another session
+- **WHEN** 当前已认证用户（包括有效角色明确获授该权限的管理员或非管理员）通过既有入口撤销其他真实场次的尚有效指定凭据
+- **THEN** 仅该准确票据发生一次原子撤销并记录实际操作者及当前授权版本/操作，其他票、参与关系、已受理话轮及原业务回执不变；权限撤回后重新请求拒绝，错场票、已撤票和自然到期票不生成新的管理撤销事实。
 
 #### Scenario: Browser sends a session credential
 - **WHEN** 已登录的浏览器调用受保护会话 REST/SSE

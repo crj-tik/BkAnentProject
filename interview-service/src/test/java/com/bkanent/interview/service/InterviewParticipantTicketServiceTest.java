@@ -7,6 +7,7 @@ import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.interview.config.InterviewAuthorizationProperties;
 import com.bkanent.interview.entity.InterviewParticipantTicketEntity;
+import com.bkanent.interview.entity.InterviewSessionEntity;
 import com.bkanent.interview.mapper.InterviewParticipantTicketMapper;
 import com.bkanent.interview.mapper.InterviewSessionMapper;
 import com.bkanent.interview.security.InterviewAuthorizationScope;
@@ -34,7 +35,10 @@ class InterviewParticipantTicketServiceTest {
 
     @BeforeAll
     static void initializeLambdaMetadata() {
-        TableInfoHelper.initTableInfo(new MapperBuilderAssistant(new Configuration(), "ticket-test"),
+        // 与服务实际MyBatisPlus列映射一致；原测试Configuration默认不转下划线。
+        Configuration configuration = new Configuration();
+        configuration.setMapUnderscoreToCamelCase(true);
+        TableInfoHelper.initTableInfo(new MapperBuilderAssistant(configuration, "ticket-test"),
                 InterviewParticipantTicketEntity.class);
     }
 
@@ -45,6 +49,7 @@ class InterviewParticipantTicketServiceTest {
         InterviewAuthorizationProperties properties = new InterviewAuthorizationProperties();
         properties.setEnabled(true);
         service = new InterviewParticipantTicketService(mapper, properties, authorization);
+        when(authorization.requireTicketRevocation(12L)).thenReturn(InterviewAuthorizationService.INITIATE);
         scope = InterviewAuthorizationScope.open(InterviewAuthzFixture.response("202",
                 List.of(InterviewAuthorizationService.READ, InterviewAuthorizationService.RESPOND,
                         InterviewAuthorizationService.INITIATE)));
@@ -147,16 +152,21 @@ class InterviewParticipantTicketServiceTest {
         assertTrue(update.getValue().getParamNameValuePairs().containsValue(44L));
         assertTrue(update.getValue().getParamNameValuePairs().containsValue(12L));
         assertTrue(update.getValue().getParamNameValuePairs().containsValue(3));
-        verify(authorization).requireInitiator(12L, InterviewAuthorizationService.INITIATE);
+        String writes = update.getValue().getSqlSet();
+        assertTrue(writes.contains("revoked_by_user_id") && writes.contains("revoked_by_permission_revision")
+                && writes.contains("revoked_operation"));
+        assertTrue(update.getValue().getParamNameValuePairs().containsValue(202L));
+        assertTrue(update.getValue().getParamNameValuePairs().containsValue(InterviewAuthorizationService.INITIATE));
+        verify(authorization).requireTicketRevocation(12L);
     }
 
     @Test
     void respondentCannotManageEvenOwnCredentialBeforeAnyTicketLookup() {
         doThrow(new AuthzException(AuthzErrorCode.PERMISSION_DENIED)).when(authorization)
-                .requireInitiator(12L, InterviewAuthorizationService.INITIATE);
+                .requireTicketRevocation(12L);
         AuthzException denied = assertThrows(AuthzException.class, () -> service.revoke(12L, 44L));
         assertEquals(AuthzErrorCode.PERMISSION_DENIED, denied.code());
-        verify(authorization).requireInitiator(12L, InterviewAuthorizationService.INITIATE);
+        verify(authorization).requireTicketRevocation(12L);
         verifyNoInteractions(mapper);
     }
 
@@ -178,6 +188,50 @@ class InterviewParticipantTicketServiceTest {
     }
 
     @Test
+    void onlyExactRolePermissionMayRevokeAnExistingOtherSceneTicket() {
+        InterviewAuthorizationProperties properties = new InterviewAuthorizationProperties();
+        properties.setEnabled(true);
+        InterviewParticipantService participants = mock(InterviewParticipantService.class);
+        InterviewSessionMapper sessions = mock(InterviewSessionMapper.class);
+        var current = new InterviewAuthorizationService(properties, sessions, participants);
+        var tickets = new InterviewParticipantTicketService(mapper, properties, current);
+        var ops = List.of(InterviewAuthorizationService.INITIATE, InterviewAuthorizationService.CREDENTIAL_REVOKE_ALL);
+
+        scope.close();
+        scope = InterviewAuthorizationScope.open(InterviewAuthzFixture.response("202",
+                List.of(InterviewAuthorizationService.INITIATE, InterviewAuthorizationService.READ_ALL), false));
+        assertEquals(AuthzErrorCode.PERMISSION_DENIED, assertThrows(AuthzException.class,
+                () -> tickets.revoke(12L, 44L)).code());
+        verifyNoInteractions(mapper);
+        scope.close();
+        scope = InterviewAuthorizationScope.open(InterviewAuthzFixture.response("202",
+                List.of(InterviewAuthorizationService.INITIATE, InterviewAuthorizationService.READ_ALL), true));
+        assertEquals(AuthzErrorCode.PERMISSION_DENIED, assertThrows(AuthzException.class,
+                () -> tickets.revoke(12L, 44L)).code());
+        verifyNoInteractions(mapper);
+
+        scope.close();
+        scope = InterviewAuthorizationScope.open(InterviewAuthzFixture.response("202", ops, false));
+        assertThrows(AuthzException.class, () -> tickets.revoke(12L, 44L));
+        verifyNoInteractions(mapper);
+        when(sessions.selectById(12L)).thenReturn(new InterviewSessionEntity());
+        InterviewParticipantTicketEntity row = new InterviewParticipantTicketEntity();
+        row.setId(44L); row.setSessionId(12L); row.setUserId(303L); row.setRevision(1);
+        when(mapper.selectOne(any())).thenReturn(row);
+        when(mapper.update(isNull(), any(LambdaUpdateWrapper.class))).thenReturn(1, 0);
+        assertTrue(tickets.revoke(12L, 44L));
+        assertFalse(tickets.revoke(12L, 44L)); // 同一已撤票不可再次更新
+        ArgumentCaptor<LambdaUpdateWrapper<InterviewParticipantTicketEntity>> update =
+                ArgumentCaptor.forClass(LambdaUpdateWrapper.class);
+        verify(mapper, times(2)).update(isNull(), update.capture());
+        var actual = update.getAllValues().get(0);
+        assertTrue(actual.getSqlSegment().contains("expires_at"));
+        assertTrue(actual.getSqlSet().contains("revoked_by_user_id"));
+        assertTrue(actual.getParamNameValuePairs().containsValue(202L));
+        assertTrue(actual.getParamNameValuePairs().containsValue(InterviewAuthorizationService.CREDENTIAL_REVOKE_ALL));
+    }
+
+    @Test
     void revokingAnotherUsersCredentialRequiresInitiatorAuthorization() {
         InterviewParticipantTicketEntity row = new InterviewParticipantTicketEntity();
         row.setId(44L);
@@ -190,7 +244,7 @@ class InterviewParticipantTicketServiceTest {
         assertTrue(service.revoke(12L, 44L));
 
         var order = inOrder(authorization, mapper);
-        order.verify(authorization).requireInitiator(12L, InterviewAuthorizationService.INITIATE);
+        order.verify(authorization).requireTicketRevocation(12L);
         order.verify(mapper).selectOne(any());
         order.verify(mapper).update(isNull(), any(LambdaUpdateWrapper.class));
     }

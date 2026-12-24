@@ -20,6 +20,30 @@ const { chromium } = await import(process.env.PLAYWRIGHT_MODULE);
 const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_BIN,
     args: ["--no-sandbox", "--disable-dev-shm-usage"] });
 const scene = "/api/interviews/" + sid;
+const otherSid=String(witness.otherBrowserSid);
+assert.match(otherSid,/^[1-9][0-9]*$/);
+assert.notEqual(otherSid,sid);
+const otherScene="/api/interviews/"+otherSid;
+const revokePermission="interview.credential.revoke.all";
+const rolesPath="/api/auth/authorization/roles";
+const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+function managementResult(x,id) {
+    assert.ok(x.status===200 && x.value?.targetId===id && uuid.test(x.value.eventId) && Array.isArray(x.value.versions));
+    return x.value;
+}
+async function roles(page) {
+    const x=await api(page,rolesPath);
+    assert.ok(x.status===200 && Array.isArray(x.value));
+    return x.value;
+}
+async function exactRevision(page,data,userId,before) {
+    const current=ok(await api(page,"/api/auth/me"));
+    const changed=data.versions.filter(v=>v.userId===userId);
+    assert.equal(changed.length,1);
+    assert.equal(current.permissionRevision,changed[0].permissionRevision);
+    assert.ok(current.permissionRevision>before.permissionRevision);
+    return current;
+}
 const answer = "我把实际记录分为两个批次并逐条核对。";
 const modelReply = "你当时怎么核对这条具体记录？";
 const ui = async (role) => {
@@ -50,8 +74,8 @@ function ok(x) {
     assert.ok(x.status === 200 && x.value?.success === true, "真实业务响应未成功");
     return x.value.data;
 }
-async function claim(page, purpose) {
-    const x=await api(page, scene+"/credentials","POST",{purpose});
+async function claim(page, purpose, target=scene) {
+    const x=await api(page, target+"/credentials","POST",{purpose});
     const grant=ok(x);
     assert.ok(x.cache?.includes("no-store") && grant.purpose===purpose && grant.headerName==="X-Ticket"
         && typeof grant.credential==="string" && grant.credential.length===43);
@@ -61,12 +85,12 @@ async function invalid(page, credential) {
     const x=await api(page,scene,"GET",null,credential);
     assert.ok(x.status===200 && x.value?.success===false && x.value.code==="INTERVIEW_INVALID_CREDENTIAL");
 }
-async function revoke(creatorPage,grant) {
-    const x=await api(creatorPage,scene+"/credentials/"+grant.credentialId,"DELETE");
+async function revoke(creatorPage,grant,target=scene) {
+    const x=await api(creatorPage,target+"/credentials/"+grant.credentialId,"DELETE");
     assert.ok(ok(x).revoked===true);
 }
-async function cannotRevoke(page,grant) {
-    const denied=await api(page,scene+"/credentials/"+grant.credentialId,"DELETE");
+async function cannotRevoke(page,grant,target=scene) {
+    const denied=await api(page,target+"/credentials/"+grant.credentialId,"DELETE");
     assert.ok(denied.status===200&&denied.value?.success===false&&denied.value.code==="PERMISSION_DENIED");
 }
 // 监播流是现有 GET 公开合同；当前访谈页面实际使用 POST 话轮 fetch 流，此处用同真实 browser 的 fetch 直接补测已有 READ 长流。
@@ -117,7 +141,7 @@ async function noPersistentTicket(page, grants) {
     assert.ok(!found,"票据或原回答不应持久化");
 }
 try {
-    // 各自真实登录，发起人管理本场；系统管理员及受访者都不因此取得跨关系撤票能力。
+    // 各自真实登录。持票/受访不授权，普通管理身份也必须另有明确专项。
     const creator=await ui("manager");
     const administrator=await ui("admin");
     const {page}=await ui("reader");
@@ -164,7 +188,7 @@ try {
     page.off("request",observeNavigation);
     assert.equal(navigationDeletes,0);
     await noPersistentTicket(page,[priorRead,readGrant]);
-    console.log("UVPC_TICKET_NATIVE_RESPONDENT_AND_ADMIN_DENIED_LEAVE_RETURN_ORIGINAL_SCOPE_OK");
+    console.log("INTERVIEW_ADMIN_TICKET_NATIVE_RESPONDENT_AND_UNGRANTED_ADMIN_DENIED_LEAVE_RETURN_ORIGINAL_SCOPE_OK");
     // 仅使用无凭据含义的探测文本核既有 query 入口已关闭，绝不把实际票放进 URL。
     const oldQuery=await api(page,scene+"?ticket=fixture-no-credential");
     assert.ok(oldQuery.status===400&&oldQuery.value?.success===false);
@@ -228,8 +252,84 @@ try {
     assert.ok(verified.reqId===reqId&&verified.status==="COMPLETED"&&verified.reply===modelReply);
     await noPersistentTicket(page,[readGrant,send]);
     console.log("UVPC83_NATIVE_REAL_UI_LOGIN_OWN_SCENE_PURPOSE_AND_REVOKED_TURN_RECOVERY_OK");
+    const adminBefore=ok(await api(administrator.page,"/api/auth/me"));
+    const respondentBefore=ok(await api(page,"/api/auth/me"));
+    const foreign=await ui("foreign");
+    const foreignBefore=ok(await api(foreign.page,"/api/auth/me"));
+    assert.equal(adminBefore.businessAdmin,true);
+    assert.equal(respondentBefore.businessAdmin,false);
+    assert.equal(foreignBefore.businessAdmin,false);
+    const foreignGrantsPath="/api/auth/authorization/users/87007303/roles";
+    const grantShape=rows=>rows.map(g=>[g.roleId,g.validFrom??null,g.validUntil??null]).sort((a,b)=>a[0]-b[0]);
+    const grantsResponse=await api(administrator.page,foreignGrantsPath);
+    assert.ok(grantsResponse.status===200&&Array.isArray(grantsResponse.value));
+    const originalGrants=grantsResponse.value;
+    assert.deepEqual(grantShape(originalGrants),[[87007301,null,null]]);
+    const scopeProbe=await claim(page,"READ");
+    const unrelated=await claim(page,"READ",otherScene);
+    await cannotRevoke(foreign.page,scopeProbe); // 原别店经纪人不是本场创建人。
+    await cannotRevoke(creator.page,unrelated,otherScene); // 本场发起人的原权限不越另一真实创建人场次。
+    // 本轮专用合成角色仅配置一个新目录码，不依赖角色名称或管理员身份；不改原真实角色定义。
+    const roleDefinition={code:"INTERVIEW_TICKET_REVOKE_QA",name:"合成专属撤票",description:"仅本轮隔离验证",
+        active:true,assignable:true,roleType:"JOB",permissionCodes:[revokePermission]};
+    const createdRole=await api(administrator.page,rolesPath,"POST",roleDefinition);
+    assert.ok(createdRole.status===200 && Number.isSafeInteger(createdRole.value?.targetId) && createdRole.value.targetId>0);
+    const roleId=createdRole.value.targetId;
+    managementResult(createdRole,roleId);
+    let roleRows=(await roles(administrator.page)).filter(r=>r.id===roleId);
+    assert.equal(roleRows.length,1); assert.deepEqual(roleRows[0].permissionCodes,[revokePermission]);
+    const exactGrants=[...originalGrants,{roleId,validFrom:null,validUntil:null}];
+    const foreignGrant=managementResult(await api(administrator.page,foreignGrantsPath,"PUT",{grants:exactGrants}),87007303);
+    const foreignGranted=await exactRevision(foreign.page,foreignGrant,87007303,foreignBefore);
+    assert.equal(foreignGranted.businessAdmin,false);
+    const foreignReadDenied=await api(foreign.page,scene+"/credentials","POST",{purpose:"READ"});
+    assert.ok(foreignReadDenied.status===403&&foreignReadDenied.value?.success===false);
+    const extraTicket=await claim(page,"READ");
+    await revoke(foreign.page,extraTicket);
+    await invalid(page,extraTicket.credential);
+    const stillOther=await claim(page,"READ",otherScene);
+    assert.equal(String(ok(await api(page,otherScene,"GET",null,stillOther.credential)).sessionId),otherSid);
+    const foreignReturn=managementResult(await api(administrator.page,foreignGrantsPath,"PUT",{grants:originalGrants}),87007303);
+    assert.equal((await exactRevision(foreign.page,foreignReturn,87007303,foreignGranted)).businessAdmin,false);
+    const currentGrants=await api(administrator.page,foreignGrantsPath);
+    assert.ok(currentGrants.status===200); assert.deepEqual(grantShape(currentGrants.value),grantShape(originalGrants));
+    const afterForeign=await claim(page,"READ");
+    await cannotRevoke(foreign.page,afterForeign);
+    managementResult(await api(administrator.page,rolesPath+"/"+roleId,"PUT",{...roleDefinition,permissionCodes:[]}),roleId);
+    managementResult(await api(administrator.page,rolesPath+"/"+roleId,"DELETE"),roleId);
+    console.log("INTERVIEW_ADMIN_TICKET_NATIVE_NON_ADMIN_EXPLICIT_ROLE_PERMISSION_CROSS_SCENE_AND_WITHDRAWAL_OK");
+    // 原无专属权限管理员与普通持票人均真实被拒；后续明确执行者另走同一原业务。
+    const adminRoles=(await roles(administrator.page)).filter(r=>r.code==="PLATFORM_ADMIN");
+    assert.equal(adminRoles.length,1);
+    const adminRole=adminRoles[0], adminOriginal=[...adminRole.permissionCodes].sort();
+    assert.deepEqual(adminOriginal,["auth.roles.manage","auth.users.manage"]);
+    const adminRolePath=rolesPath+"/platform-administrator/permissions";
+    const adminGrantResult=managementResult(await api(administrator.page,adminRolePath,"PUT",
+        {permissionCodes:[...adminOriginal,revokePermission]}),adminRole.id);
+    const adminGranted=await exactRevision(administrator.page,adminGrantResult,87007304,adminBefore);
+    assert.equal(adminGranted.businessAdmin,true);
+    const currentAdmins=(await roles(administrator.page)).filter(r=>r.id===adminRole.id);
+    assert.equal(currentAdmins.length,1);
+    assert.deepEqual([...currentAdmins[0].permissionCodes].sort(),[...adminOriginal,revokePermission].sort());
+    // 管理撤票并不授权借本人名义领取别人的 READ/MANAGE 或读取私有场次。
+    for (const purpose of ["READ","MANAGE"]) {
+        const claimDenied=await api(administrator.page,scene+"/credentials","POST",{purpose});
+        assert.ok(claimDenied.status===403&&claimDenied.value?.success===false);
+    }
+    const unrelatedCheck=await claim(page,"READ",otherScene);
+    assert.equal(String(ok(await api(page,otherScene,"GET",null,unrelatedCheck.credential)).sessionId),otherSid);
+    // 另一实际场次的票不与本场票混用。
+    const scopeTicket=await claim(page,"READ");
+    const wrongScene=await api(administrator.page,otherScene+"/credentials/"+scopeTicket.credentialId,"DELETE");
+    assert.ok(wrongScene.status===200&&wrongScene.value?.success===false&&wrongScene.value.code==="INTERVIEW_CREDENTIAL_NOT_FOUND");
+    assert.equal(String(ok(await api(page,scene,"GET",null,scopeTicket.credential)).sessionId),sid);
+    console.log("INTERVIEW_ADMIN_TICKET_NATIVE_EXPLICIT_ROLE_AUTH_REQUIRED_AND_EXACT_SCENE_SCOPE_OK");
     const rev=await claim(page,"READ"); await startReadStream(page,rev);
-    await revoke(creator.page,rev);
+    const unrelatedFresh=await claim(page,"READ",otherScene);
+    await revoke(administrator.page,rev);
+    const replay=await api(administrator.page,scene+"/credentials/"+rev.credentialId,"DELETE");
+    assert.ok(replay.status===200&&replay.value?.success===false&&replay.value.code==="INTERVIEW_CREDENTIAL_NOT_FOUND");
+    assert.equal(String(ok(await api(page,otherScene,"GET",null,unrelatedFresh.credential)).sessionId),otherSid);
     const revoked=await finishReadStream(page);
     assert.ok(revoked.closed&&revoked.onlyHeartbeats&&revoked.remaining===0);
     await invalid(page,rev.credential);
@@ -244,29 +344,43 @@ try {
     const ended=await finishReadStream(page);
     assert.ok(ended.closed&&ended.onlyHeartbeats&&ended.endedAt>=expiryAt-1000&&ended.endedAt<expiryAt+20000);
     await invalid(page,expired.credential);
-    await noPersistentTicket(page,[readGrant,send,rev,expired]);
+    // 合法管理员只撤尚有效的票；已自然到期的票不被写成人为撤销。
+    const elapsedTicket=await api(administrator.page,scene+"/credentials/"+expired.credentialId,"DELETE");
+    assert.ok(elapsedTicket.status===200&&elapsedTicket.value?.success===false&&elapsedTicket.value.code==="INTERVIEW_CREDENTIAL_NOT_FOUND");
+    const adminRestored=managementResult(await api(administrator.page,adminRolePath,"PUT",{permissionCodes:adminOriginal}),adminRole.id);
+    assert.equal((await exactRevision(administrator.page,adminRestored,87007304,adminGranted)).businessAdmin,true);
+    const afterAdmins=(await roles(administrator.page)).filter(r=>r.id===adminRole.id);
+    assert.equal(afterAdmins.length,1); assert.deepEqual([...afterAdmins[0].permissionCodes].sort(),adminOriginal);
+    await noPersistentTicket(page,[readGrant,send,rev,expired,extraTicket,scopeProbe,unrelated,stillOther,afterForeign,unrelatedCheck,scopeTicket,unrelatedFresh]);
     const newRead=page.waitForResponse(r=>new URL(r.url()).pathname===scene+"/credentials"&&r.request().method()==="POST"&&r.request().postDataJSON()?.purpose==="READ");
     await page.reload();
     const fresh=(await (await newRead).json()).data;
     assert.ok(fresh.purpose==="READ"&&fresh.credential!==expired.credential);
+    await cannotRevoke(administrator.page,fresh);
+    assert.equal(String(ok(await api(page,scene,"GET",null,fresh.credential)).sessionId),sid);
     const readAgain=ok(await api(page,scene+"/replies/"+reqId,"GET",null,fresh.credential));
     assert.ok(readAgain.reqId===reqId&&readAgain.status==="COMPLETED"&&readAgain.reply===verified.reply);
     await noPersistentTicket(page,[priorRead,readGrant,send,rev,expired,fresh]);
     console.log("UVPC83_NATIVE_REAL_BROWSER_FETCH_READ_STREAM_REVOKED_EXPIRED_RECLAIM_OK");
-    const foreign=await ui("foreign");
-    await foreign.page.getByText("当前没有有权查看的访谈会话。",{exact:true}).waitFor();
+    await foreign.page.reload();
+    await foreign.page.getByRole("link",{name:"访谈会话 "+otherSid}).waitFor();
     assert.equal(await foreign.page.getByRole("link",{name:"访谈会话 "+sid}).count(),0);
     const denied=await api(foreign.page,scene+"/credentials","POST",{purpose:"READ"});
     assert.ok(denied.status===403&&denied.value.success===false);
     await cannotRevoke(foreign.page,fresh);
     await foreign.context.close();
-    // 精确仅两个实际发起人撤票的合成业务编号供物理对账，不落任何票原值。
-    assert.ok(/^[1-9][0-9]*$/.test(String(send.credentialId))&&/^[1-9][0-9]*$/.test(String(rev.credentialId)));
-    writeFileSync(path.join(dir,"uvpc-ticket-creator-revocations.json"),JSON.stringify([String(send.credentialId),String(rev.credentialId)]));
+    // 仅入本轮私有临时合成编号及当前审核版本，不保存任何票原值。
+    const creatorFacts=ok(await api(creator.page,"/api/auth/me"));
+    const ids=[send.credentialId,rev.credentialId,extraTicket.credentialId,expired.credentialId,unrelatedFresh.credentialId].map(String);
+    assert.ok(ids.every(x=>/^[1-9][0-9]*$/.test(x))&&new Set(ids).size===5);
+    writeFileSync(path.join(dir,"uvpc-ticket-authorized-revocations.json"),JSON.stringify({
+        ids, sid,otherSid,creatorRevision:creatorFacts.permissionRevision,adminRevision:adminGranted.permissionRevision,foreignRevision:foreignGranted.permissionRevision
+    }));
+    console.log("INTERVIEW_ADMIN_TICKET_NATIVE_ACTIVE_CROSS_SCENE_REVOCATION_NATURAL_EXPIRY_AND_ROLE_WITHDRAWAL_OK");
     await creator.context.close();
     await administrator.context.close();
     assert.ok(readFileSync(countFile,"utf8").trim().split("\n").length===1);
-    console.log("UVPC83_NATIVE_REAL_BROWSER_OUTSIDER_NO_SCENE_OR_PRIVATE_CREDENTIAL_OK");
+    console.log("UVPC83_NATIVE_REAL_BROWSER_OUTSIDER_NO_ORIGINAL_SCENE_OR_PRIVATE_CREDENTIAL_OK");
 } finally {
     // 防止验收失败后本次合成替身一直等待，原请求由本域如实处理；不重放业务动作。
     if (!existsSync(release)) writeFileSync(release,"release\n");

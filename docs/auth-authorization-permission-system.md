@@ -132,7 +132,7 @@ flowchart LR
 | Compare / Listing 比较 | `compare.report.create`、`compare.report.read.own` 是签名基线动作标识；`compare.report.share.public` 是已停用旧目录码 | 报告 owner、固定来源快照 hash；Listing 不提供匿名公开分享 | 前两项已从角色权限目录退役但继续进入 Auth 签名上下文；公开分享码由退役迁移停用并清除角色关联；owner/source 检查由 Listing 执行 |
 | Media | `media.task.submit.*`、`media.task.read.*`、`media.generate.background` | taskId 只是定位符；后台 permit 绑定 actor、resource、请求 hash 与硬截止 | 许可守卫已实现；当前内存 TaskStore 不保证跨重启恢复，不能当生产耐久任务 |
 | Notification | `notification.message.read.own`、`notification.message.mark-read.own`、`notification.message.send.own/all`、`notification.email.send.all`、`notification.robot.send.all`、`notification.workflow.events.read.all` | actor 与 recipient 分离；消息 SQL recipient 关系为真源；旧无 proof Dubbo 发送拒绝 | 源码与定向回归完成；Contract/Customer 提醒缺 recipient 映射，保持关闭 |
-| Interview | `interview.initiate/read/respond/assist/end/report.generate/asset.submit/asset.publish/asset.regrade`、`interview.read.all` | session owner、participant relation、purpose ticket、报告/附件状态；短票不替代登录 | 服务端已加目的和 owner 检查；浏览器 fetch/SSE 和真实 ReactAgent 归档链冻结待前端接入 |
+| Interview | `interview.initiate/read/respond/assist/end/report.generate/asset.submit/asset.publish/asset.regrade`、`interview.read.all`、`interview.credential.revoke.all` | session owner、participant relation、purpose ticket、报告/附件状态；短票不替代登录。跨场撤票单独明确角色权限，不由全读或管理员身份自动获得 | 既有浏览器、ReactAgent 归档和当前专属权限已隔离实证，具体见[现行凭据合同](interview-credential-client-contract.md)；正式部署仍需门禁 |
 
 ### 6.1 Auth目录中的147条精确权限码（含停用的历史码）
 

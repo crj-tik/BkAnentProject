@@ -99,17 +99,26 @@ public class InterviewParticipantTicketService {
     public boolean revoke(Long sessionId, Long credentialId) {
         requireEnabled();
         if (sessionId == null || credentialId == null) return false;
-        // 离开页面不管理凭据。撤销只允许当前真实场次发起人，先核CREATE及现行操作，再查询指定票。
-        authorizationService.requireInitiator(sessionId, InterviewAuthorizationService.INITIATE);
+        // 离开页面不管理凭据。指定票查询之前核当前发起关系或明确受权的管理员专项。
+        String operation = authorizationService.requireTicketRevocation(sessionId);
+        long actor = InterviewAuthorizationScope.requireActorId();
+        long permissionRevision = InterviewAuthorizationScope.permissionRevision();
         InterviewParticipantTicketEntity row = mapper.selectOne(new LambdaQueryWrapper<InterviewParticipantTicketEntity>()
                 .eq(InterviewParticipantTicketEntity::getId, credentialId)
                 .eq(InterviewParticipantTicketEntity::getSessionId, sessionId)
                 .eq(InterviewParticipantTicketEntity::getDeleted, 0)
                 .last("LIMIT 1"));
         if (row == null) return false;
+        LocalDateTime now = LocalDateTime.now();
         int changed = mapper.update(null, new LambdaUpdateWrapper<InterviewParticipantTicketEntity>()
-                .set(InterviewParticipantTicketEntity::getRevokedAt, LocalDateTime.now())
+                .set(InterviewParticipantTicketEntity::getRevokedAt, now)
+                .set(InterviewParticipantTicketEntity::getRevokedByUserId, actor)
+                .set(InterviewParticipantTicketEntity::getRevokedByPermissionRevision, permissionRevision)
+                .set(InterviewParticipantTicketEntity::getRevokedOperation, operation)
                 .setSql("revision = revision + 1")
+                // 专属管理准入只作用于尚有效的指定凭据，不把自然过期变成人为撤销。
+                .gt(InterviewAuthorizationService.CREDENTIAL_REVOKE_ALL.equals(operation),
+                        InterviewParticipantTicketEntity::getExpiresAt, now)
                 .eq(InterviewParticipantTicketEntity::getId, credentialId)
                 .eq(InterviewParticipantTicketEntity::getSessionId, sessionId)
                 .isNull(InterviewParticipantTicketEntity::getRevokedAt)

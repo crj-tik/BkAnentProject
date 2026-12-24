@@ -25,12 +25,27 @@ uvpc83_browser_run() {
         FROM interview_turn")" == 2:1:1 ]]
     [[ "$(sale_mysql_root bk_interview -e "SELECT COUNT(*) FROM interview_participant_ticket WHERE ticket_hash NOT REGEXP '^[a-f0-9]{64}$'")" == 0 ]]
     [[ "$(wc -l < "$w/interview52-model-count")" == 1 ]]
-    local first second
-    read -r first second < <(python3 -c 'import json,sys;a=json.load(open(sys.argv[1])); assert len(a)==2 and len(set(a))==2; print(*a)' "$w/uvpc-ticket-creator-revocations.json")
-    [[ "$first" =~ ^[1-9][0-9]*$ && "$second" =~ ^[1-9][0-9]*$ ]]
-    [[ "$(sale_mysql_root bk_interview -e "SELECT COUNT(*) FROM interview_participant_ticket WHERE revoked_at IS NOT NULL")" == 2 ]]
-    [[ "$(sale_mysql_root bk_interview -e "SELECT COUNT(*) FROM interview_participant_ticket WHERE id IN ($first,$second) AND user_id=87007302 AND revision=2 AND revoked_at IS NOT NULL")" == 2 ]]
-    [[ "$(sale_mysql_root bk_interview -e "SELECT COUNT(*) FROM interview_participant_ticket WHERE revoked_at IS NULL AND revision<>1")" == 0 ]]
-    echo UVPC_TICKET_NATIVE_TWO_CREATOR_ONLY_REVOCATIONS_AND_ALL_UNRELATED_TICKETS_UNCHANGED_OK
+    local first second extra expired unrelated sid other_sid creator_rev admin_rev foreign_rev
+    read -r first second extra expired unrelated sid other_sid creator_rev admin_rev foreign_rev < <(python3 -c 'import json,sys;a=json.load(open(sys.argv[1])); ids=a["ids"]; assert len(ids)==5 and len(set(ids))==5; print(*ids,a["sid"],a["otherSid"],a["creatorRevision"],a["adminRevision"],a["foreignRevision"])' "$w/uvpc-ticket-authorized-revocations.json")
+    for value in "$first" "$second" "$extra" "$expired" "$unrelated" "$sid" "$other_sid" "$creator_rev" "$admin_rev" "$foreign_rev"; do
+        [[ "$value" =~ ^[1-9][0-9]{0,17}$ ]]
+    done
+    [[ "$sid" != "$other_sid" ]]
+    [[ "$(sale_mysql_root bk_interview -e "SELECT COUNT(*) FROM interview_participant_ticket WHERE revoked_at IS NOT NULL")" == 3 ]]
+    [[ "$(sale_mysql_root bk_interview -e "SELECT COUNT(*) FROM interview_participant_ticket WHERE id=$first AND session_id=$sid AND user_id=87007302
+       AND revision=2 AND revoked_at IS NOT NULL AND revoked_by_user_id=87007301 AND revoked_operation='interview.initiate'
+       AND revoked_by_permission_revision=$creator_rev")" == 1 ]]
+    [[ "$(sale_mysql_root bk_interview -e "SELECT COUNT(*) FROM interview_participant_ticket WHERE id=$second AND session_id=$sid AND user_id=87007302
+       AND revision=2 AND revoked_at IS NOT NULL AND revoked_by_user_id=87007304 AND revoked_operation='interview.credential.revoke.all'
+       AND revoked_by_permission_revision=$admin_rev")" == 1 ]]
+    [[ "$(sale_mysql_root bk_interview -e "SELECT COUNT(*) FROM interview_participant_ticket WHERE id=$extra AND session_id=$sid AND user_id=87007302
+       AND revision=2 AND revoked_at IS NOT NULL AND revoked_by_user_id=87007303 AND revoked_operation='interview.credential.revoke.all'
+       AND revoked_by_permission_revision=$foreign_rev")" == 1 ]]
+    [[ "$(sale_mysql_root bk_interview -e "SELECT COUNT(*) FROM interview_participant_ticket WHERE revoked_at IS NULL
+       AND (revision<>1 OR revoked_by_user_id IS NOT NULL OR revoked_by_permission_revision IS NOT NULL OR revoked_operation IS NOT NULL)")" == 0 ]]
+    [[ "$(sale_mysql_root bk_interview -e "SELECT COUNT(*) FROM interview_participant_ticket WHERE (id=$expired AND session_id=$sid OR id=$unrelated AND session_id=$other_sid)
+       AND revoked_at IS NULL AND revision=1")" == 2 ]]
+    [[ "$(sale_mysql_root bk_auth -e "SELECT COUNT(*) FROM auth_role_permission WHERE permission_code='interview.credential.revoke.all'")" == 0 ]]
+    echo INTERVIEW_ADMIN_TICKET_NATIVE_ACTUAL_CREATOR_EXPLICIT_OPERATORS_ACTOR_REVISION_EXACT_THREE_ONLY_UNRELATED_UNCHANGED_OK
     echo UVPC83_NATIVE_REAL_BROWSER_ORIGINAL_ONE_RECEIPT_ONE_MODEL_ZERO_REPLAY_OK
 }

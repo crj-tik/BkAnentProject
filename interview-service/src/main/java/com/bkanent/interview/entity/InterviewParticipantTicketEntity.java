@@ -14,6 +14,9 @@ public class InterviewParticipantTicketEntity extends BaseEntity {
     private String ticketHash;
     private LocalDateTime expiresAt;
     private LocalDateTime revokedAt;
+    private Long revokedByUserId;
+    private Long revokedByPermissionRevision;
+    private String revokedOperation;
     private Integer revision;
 
     public Long getSessionId() { return sessionId; }
@@ -28,6 +31,12 @@ public class InterviewParticipantTicketEntity extends BaseEntity {
     public void setExpiresAt(LocalDateTime value) { expiresAt = value; }
     public LocalDateTime getRevokedAt() { return revokedAt; }
     public void setRevokedAt(LocalDateTime value) { revokedAt = value; }
+    public Long getRevokedByUserId() { return revokedByUserId; }
+    public void setRevokedByUserId(Long value) { revokedByUserId = value; }
+    public Long getRevokedByPermissionRevision() { return revokedByPermissionRevision; }
+    public void setRevokedByPermissionRevision(Long value) { revokedByPermissionRevision = value; }
+    public String getRevokedOperation() { return revokedOperation; }
+    public void setRevokedOperation(String value) { revokedOperation = value; }
     public Integer getRevision() { return revision; }
     public void setRevision(Integer value) { revision = value; }
 }

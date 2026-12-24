@@ -4,6 +4,7 @@ import com.bkanent.common.a2a.A2aCredentialContext;
 import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzResponse;
+import com.bkanent.common.authz.AuthzOperationPolicy;
 import com.bkanent.common.authz.AuthorizationContext;
 import com.bkanent.common.mcp.authz.McpAuthorizationContract;
 import com.bkanent.common.mcp.authz.McpAuthorizationScope;
@@ -74,6 +75,15 @@ public final class InterviewAuthorizationScope {
 
     public static boolean hasPermission(String permission) {
         return permission != null && context().allowedOperations().contains(permission);
+    }
+
+    /** 管理凭据仅接受当前已核签 Gateway 用户，不能从受访票、模型或旧代理上下文取得管理资格。 */
+    public static boolean hasGatewayRestrictedPermission(String permission) {
+        if (A2aCredentialContext.snapshot() != null || McpAuthorizationScope.current() != null) return false;
+        AuthzResponse response = CURRENT.get();
+        return response != null && permission != null && !AuthzOperationPolicy.isBaseline(permission)
+                && AuthzOperationPolicy.allows(permission, response.context().allowedOperations(),
+                        response.snapshot().permissions());
     }
 
     private static AuthorizationContext context() {

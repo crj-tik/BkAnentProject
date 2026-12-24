@@ -10,6 +10,8 @@ mode="${1:---both}"
 [[ "${BK_REVIEW73_ISOLATED_NATIVE:-0}" == 1 ]] || { echo '拒绝：仅限已获准隔离回环验收。' >&2; exit 64; }
 [[ "${BK_UVPC114_NATIVE:-0}" != 1 || "$mode" == --interview-agent-privacy ]] || exit 64
 [[ "${BK_UVPC114_CONTROL_NATIVE:-0}" != 1 || ( "${BK_UVPC114_NATIVE:-0}" == 1 && "$mode" == --interview-agent-privacy ) ]] || exit 64
+[[ "${BK_INTERVIEW_ADMIN_TICKET_MIGRATION_ONLY:-0}" == 0 || ( "${BK_INTERVIEW_ADMIN_TICKET_MIGRATION_ONLY:-0}" == 1
+    && "$mode" == --interview-browser-auth && "${BK_UVPC83_INTERVIEW_BROWSER_NATIVE:-0}" == 1 ) ]] || exit 64
 artifact_root="$(realpath "${BK_REVIEW73_ARTIFACT_ROOT:-$root}")"
 # 旧041e7分组曾真实通过原政策11.6；新策略收紧持票人撤票后不再是同等安全回滚组。
 # 即使当前为合成隔离，也不得把该旧制品重新启动作为新策略回滚验收。
@@ -127,6 +129,17 @@ native_auth=true; native_listing=true; native_customer=false; native_internal=tr
 source "$p/packaged-sale-native-mysql.sh"
 source "$p/packaged-sale-runtime.sh"
 start_sale_mysql
+if [[ "${BK_INTERVIEW_ADMIN_TICKET_MIGRATION_ONLY:-0}" == 1 ]]; then
+    echo INTERVIEW_ADMIN_TICKET_MIGRATION_ONLY_COMPLETE_NO_APPLICATIONS_STARTED
+    exit 0
+fi
+if [[ "$mode" == --interview-browser-auth ]]; then
+    [[ "$(sale_mysql_root bk_auth < "$root/docker/mysql/checks/interview-credential-revoke-all-auth.sql")" == 1 ]]
+    [[ "$(sale_mysql_root bk_interview < "$root/docker/mysql/checks/interview-ticket-revocation-actor.sql")" == 1 ]]
+    [[ "$(sale_mysql_root bk_auth -e "SELECT COUNT(*) FROM auth_role_permission WHERE permission_code='interview.credential.revoke.all'")" == 0 ]]
+    [[ "$(sale_mysql_root bk_interview -e 'SELECT COUNT(*) FROM interview_participant_ticket')" == 0 ]]
+    echo INTERVIEW_ADMIN_TICKET_FRESH303_ZERO_DEFAULT_GRANT_AND_EMPTY_TICKET_OK
+fi
 if [[ "${BK_UVPC116_FRESH_ONLY:-0}" == 1 ]]; then
     [[ "${BK_UVPC116_NATIVE:-0}" == 1 ]]
     [[ "$(sale_mysql_root bk_agent < "$root/docker/mysql/checks/agent-original-authorization-stop.sql")" == 1 ]]
@@ -152,7 +165,7 @@ openssl rand -hex 26 > "$w/review73-pass"
 (
     "${java_env[@]}" BK_REVIEW73_ISOLATED_NATIVE=1 "$java_bin" -cp "$w/auth-lib/BOOT-INF/lib/*" \
       "$p/StoreReview73SeedPassword.java" "$w/review73-pass"
-    if [[ "$mode" == --authorization-lifecycle || "${BK_UVPC114_CONTROL_NATIVE:-0}" == 1 ]]; then
+    if [[ "$mode" == --authorization-lifecycle || "$mode" == --interview-browser-auth || "${BK_UVPC114_CONTROL_NATIVE:-0}" == 1 ]]; then
         # 只保留 fresh 受管管理员角色原本已有的两项管理权限，绝不新增权限目录或真实账号关系。
         [[ "$(sale_mysql_root bk_auth -e "SELECT COUNT(*) FROM auth_role_permission rp JOIN auth_role r ON r.id=rp.role_id JOIN auth_permission p ON p.permission_code=rp.permission_code WHERE r.role_code='PLATFORM_ADMIN' AND p.active=1 AND rp.permission_code IN ('auth.roles.manage','auth.users.manage')")" == 2 ]]
         sed "s/permission_code<>'auth.users.manage'/permission_code NOT IN ('auth.users.manage','auth.roles.manage')/" "$p/store-review73-synthetic-auth.sql"
@@ -162,7 +175,7 @@ openssl rand -hex 26 > "$w/review73-pass"
 ) | sale_mysql_root bk_auth > "$logs/seed-counts.log"
 manager_ops='business.review.create.store,business.review.observation.read.store,business.review.plan.confirm.store,business.review.plan.write.store,business.review.read.store'
 admin_ops=auth.users.manage
-[[ "$mode" != --authorization-lifecycle && "${BK_UVPC114_CONTROL_NATIVE:-0}" != 1 ]] || admin_ops=auth.roles.manage,auth.users.manage
+[[ "$mode" != --authorization-lifecycle && "$mode" != --interview-browser-auth && "${BK_UVPC114_CONTROL_NATIVE:-0}" != 1 ]] || admin_ops=auth.roles.manage,auth.users.manage
 diff -u <(printf '87007301\t%s\n87007302\tbusiness.review.read.store\n87007303\t%s\n87007304\t%s\n' "$manager_ops" "$manager_ops" "$admin_ops") "$logs/seed-counts.log"
 [[ "$(sale_mysql_root bk_auth -e "SELECT CONCAT_WS(':',
  (SELECT role_only_mode FROM auth_authorization_policy WHERE policy_id=1),

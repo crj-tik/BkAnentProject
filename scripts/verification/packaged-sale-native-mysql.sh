@@ -34,7 +34,16 @@ SH
     chmod u+x "$w/mysql-bin/mysql"
     # 先走真实受管清单（包含约束及触发器），不从 H2 改写 DDL。
     local init_root="$root"
-    if [[ "${BK_CUSTOMER_ROLE11_MIGRATION_ONLY:-0}" == 1 ]]; then
+    if [[ "${BK_INTERVIEW_ADMIN_TICKET_MIGRATION_ONLY:-0}" == 1 ]]; then
+        # 独占旧301清单，不启动任何旧应用；当前策略不允许旧弱凭据行为回退。
+        [[ "$mode" == --interview-browser-auth ]]
+        init_root="$w/interview-admin-ticket-original-manifest"
+        mkdir -p "$init_root/docker/mysql"
+        ln -s "$root/sql" "$init_root/sql"
+        ln -s "$root/docker/mysql/checks" "$init_root/docker/mysql/checks"
+        [[ "$(awk -F '\t' '$1 ~ /^[0-9]+$/ {last=$1} END{print last}' "$root/docker/mysql/init-manifest.tsv")" == 3110 ]]
+        awk -F '\t' '$1!=3100 && $1!=3110' "$root/docker/mysql/init-manifest.tsv" > "$init_root/docker/mysql/init-manifest.tsv"
+    elif [[ "${BK_CUSTOMER_ROLE11_MIGRATION_ONLY:-0}" == 1 ]]; then
         # 独占旧300清单，先校验历史输入，再新增3090。本轮不伪造已签历史。
         init_root="$w/customer-role11-original-manifest"
         mkdir -p "$init_root/docker/mysql"
@@ -94,7 +103,10 @@ SH
         [[ "$(sale_mysql_root bk_customer -e 'SELECT COUNT(*) FROM customer_profile_role')" == 0 ]]
         echo CUSTOMER_ROLE11_NATIVE_FRESH_301_CURRENT_ROLE_EMPTY_OK
     fi
-    if [[ "${BK_CUSTOMER_ROLE11_MIGRATION_ONLY:-0}" == 1 ]]; then
+    if [[ "${BK_INTERVIEW_ADMIN_TICKET_MIGRATION_ONLY:-0}" == 1 ]]; then
+        source "$p/packaged-interview-admin-ticket-migration.sh"
+        interview_admin_ticket_migration
+    elif [[ "${BK_CUSTOMER_ROLE11_MIGRATION_ONLY:-0}" == 1 ]]; then
         source "$p/packaged-customer-role11-native.sh"
         customer_role11_upgrade
     elif [[ "${BK_UVPC116_NATIVE:-0}" == 1 ]]; then
