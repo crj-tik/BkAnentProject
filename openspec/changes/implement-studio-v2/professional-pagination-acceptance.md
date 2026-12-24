@@ -1,6 +1,6 @@
 # Studio 5.4：现行工作、待办及专业查询验收（2026-12-23）
 
-后台基线 `3a61924219658f46cb21dcf7d4a83074c6a43d55`。前端六路径已读回提交 `4412db715108909d40d59ecd4658845364b23e0b`：复盘链接、工作摘要、本人待办分页/原审批对象、现有专业读取元数据与对应受控测试。不增加权限、业务接口、跨服务委托或其他步骤。本证据只记录已验证的现行入口；是否保留工作/待办独立或另加组合筛选，待用户确认，5.4 尚未勾选。
+后台基线 `3a61924219658f46cb21dcf7d4a83074c6a43d55`。前端六路径已读回提交 `4412db715108909d40d59ecd4658845364b23e0b`：复盘链接、工作摘要、本人待办分页/原审批对象、现有专业读取元数据与对应受控测试。不增加权限、业务接口、跨服务委托或其他步骤。按用户确认保留独立工作和待决策数据源及端点，不新增统一列表筛选；5.4 按已验证的现行入口验收。
 
 | 实际入口 | 验证的合同 |
 | --- | --- |
@@ -20,3 +20,9 @@
 | 前端严格构建 / 受控 Chromium | `f1cc7cfb3fcdf4af4a5809ee4f08d340a8e046f1eed5c4ecf98feb2fbf42b7a0` / `d269c51124d136968988b2a3bf45b9ee118f18c977f1709f17c0ad96c3f3bd86` |
 
 关键标记：A `STUDIO54_NATIVE_REAL_OWNER_WORK_AND_THREE_INDEPENDENT_APPROVAL_PAGINATION_OK`（warm/cold）及 `PUBLICATION_V2_QUEUE_NATIVE_COLD_MYSQL_EXACT_AND_BROKER_NO_DUPLICATE_OK`；B `STUDIO54_NATIVE_REAL_REVIEW_CURSOR_STORE_AUTH_AND_SIMULATED_PROVENANCE_OK`、`STUDIO54_NATIVE_PHYSICAL_SIMULATED_REVIEW_ROWS_ZERO_ACTIONS_OK`；前端 `STUDIO_V2_54_EXISTING_REVIEW_SURFACE_APPROVAL_PAGINATION_OWNER_EXACT_CALLBACK_AND_PROVENANCE_OK`。没有部署、外部投递或 V3 更改。
+
+## 用户确认后的会话、工作与待决策边界
+
+- 当前首版：工作历史按本人标题/目标关键字与游标读取；待决策保持独立分页，从所属原工作任务/运行状态读取原会话、approvalId 和 subjectVersion，再显式办理，不能从摘要缺字段推断为没有待办。不新增 `status`/`needsDecision` 合并筛选。已实证的各专业接口保留真实契约。
+- 已实现与目标方向必须区分：当前 Studio 支持 Work 内关联多个 Run；其 `studio_work.session_id` 仍唯一，创建独立 Work 时分配新 Session。这里不称同一个 Session 已能自动拆分或关联多个 Work。
+- 用户确认的后续方向：一个真实 Session 可承载多个 Work；同一目标延续已有 Work 并追加 Run，独立目标新建 Work；待决策关联实际运行节点及其审批。跨 Work 对话自动拆分、关联及相应归属/流程契约为后续设计，不在首版实现，不删除现行唯一约束、不新增本轮路由或权限。此方向不承诺现有自动识别或自动办理。

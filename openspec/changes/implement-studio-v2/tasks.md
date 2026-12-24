@@ -32,7 +32,7 @@
 - [x] 5.1 Expose contract status-check separately from actual clause review/evidence and missing-document outcomes.
 - [ ] 5.2 Implement authorized interview entry recovery and reliable turn-receipt contract without exposing persistent tickets.
 - [x] 5.3 按确认的首版复用现行业务域私有文件登记、上传和读取、本人 Media 原批次任务状态和证据的受保护入口；Studio 旧媒体只读安全历史，不新增通用工作附件、任意 URL 或裸任务读取。实际 MinIO 与目标 Media 部署联验保留为 KI-239 独立部署门禁。[隔离证据与边界](protected-assets-acceptance.md)。
-- [ ] 5.4 Provide needed professional pagination/metadata and full capability coverage with actual provider modes.
+- [x] 5.4 保留本人工作关键词/游标与独立实时待决策入口；按真实接口提供现行专业分页和来源、可用性、权限边界，不从工作摘要推断待办，不对列表数组伪造服务端分页。[实际验收及后续会话方向](professional-pagination-acceptance.md)。
 
 ## 6. Delivery
 
@@ -42,6 +42,6 @@
 
 ## Implementation handoff
 
-P0/P1/P2 source and the frontend are delivered in this batch; full P3/P4 remains explicit work under KI-114. The retired generic Studio publish-plan action is closed; current V2 publication acceptance follows 4.2. Persisted interview-response lookup is a partial KI-12 improvement. No deployment or schema application has been performed. Current-work keyword/cursor history is implemented; status/needsDecision filtering remains part of the outstanding metadata work (5.4). See docs/studio-v2-api.md and the sibling frontend backend-integration-prompts-v2.md for concrete continuation instructions.
+P0/P1/P2 source and the frontend are delivered in this batch; full P3/P4 remains explicit work under KI-114. The retired generic Studio publish-plan action is closed; current V2 publication acceptance follows 4.2. Persisted interview-response lookup is a partial KI-12 improvement. No deployment or schema application has been performed. Current work stays owner-scoped with keyword/cursor pagination. Current approvals stay in their independent endpoints; work-list status and needsDecision filters are outside the confirmed scope. See the 5.4 evidence; shared Session across multiple Works is an explicitly deferred design direction, not an implemented first-edition feature. See docs/studio-v2-api.md and the sibling frontend backend-integration-prompts-v2.md for concrete continuation instructions.
 
 Source delivery commit 35afd8d was pushed to origin/dev-fix with explicit user authorization after automatic approval initially rejected the unverified destination. Frontend production build and affected backend module compile succeeded; no test suite or runtime migration was executed. Unrelated working-tree changes remain outside this delivery.

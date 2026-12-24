@@ -24,3 +24,9 @@ Context changes SHALL use expectedContextRevision, preserve prior snapshots and 
 #### Scenario: Context update races with another tab
 - **WHEN** a stale expectedContextRevision is submitted
 - **THEN** the API returns a conflict and the current revision without silently overwriting conditions
+
+#### Scenario: Find an existing work or an actionable decision
+- **WHEN** the current principal searches work history or requests outstanding decisions
+- **THEN** work history SHALL use owner-scoped keyword and cursor pagination; actionable decisions SHALL use their existing separately authorized and paginated endpoints
+- **AND** unsupported combined filters SHALL be rejected rather than silently ignored; absence of a decision flag in a work summary SHALL NOT mean that the work has no pending decision
+- **AND** the actionable decision SHALL remain associated with its actual run and approval node; searching or viewing a work summary SHALL NOT authorize a decision
