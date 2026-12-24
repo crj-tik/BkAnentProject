@@ -135,15 +135,15 @@ baseArtifactRefs 由服务端检查 owner/work/series/version/revisionId并装�
 
 ## 未完成对接
 
-旧版账号发布和选定结算不再作为实施范围；现行 V2 发布证据与原计划差异见 [Studio 核对表](../openspec/changes/implement-studio-v2/current-entry-audit.md)。保留直写的现行范围见核对表；Studio 到原访谈的可信关联仍待确认；工作和待决策按已确认的独立数据源及独立列表入口处理；受保护文件和媒体投影按确认的现行领域入口处理。`/works/{id}/interview-entry`、`/files/{id}/content` 当前不存在；不得提供公开存储或 ticket URL 作为替代。
+旧版账号发布和选定结算不再作为实施范围；现行 V2 发布证据与原计划差异见 [Studio 核对表](../openspec/changes/implement-studio-v2/current-entry-audit.md)。保留直写的现行范围见核对表；Studio 到访谈场次的正式关联与其他领域对象统一留后续设计；工作和待决策按已确认的独立数据源及独立列表入口处理；受保护文件和媒体投影按确认的现行领域入口处理。`/works/{id}/interview-entry`、`/files/{id}/content` 当前不存在；不得提供公开存储或 ticket URL 作为替代。
 
-访谈使用现行本人的授权场次列表、按用途领取内存凭据，并从 `GET /interviews/{sessionId}/replies/{reqId}` 读取原请求。新话轮优先读取持久回执；旧话轮只读现有原答复或原有会话缓存，未完成事实不补造。查询不会推进状态或调用模型；找不到或结果未明不能换新编号盲重发。见[客户端契约](interview-credential-client-contract.md)及[实际验收](../openspec/changes/implement-studio-v2/interview-receipt-acceptance.md)。本轮未建立 Work 与访谈场次绑定，5.2 尚未关闭。
+访谈使用现行本人的授权场次列表、按用途领取内存凭据，并从 `GET /interviews/{sessionId}/replies/{reqId}` 读取原请求。本版统一新旧回执标准：能核实来源的旧历史迁移到统一回执，只读 GET，明确未知的事实不造；原历史号 POST 返回 `INTERVIEW_TURN_LEGACY_READ_ONLY`，不回显正文或重执行。查询不会推进状态或调用模型；找不到或结果未明不能换新编号盲重发。见[客户端契约](interview-credential-client-contract.md)及[实际验收](../openspec/changes/implement-studio-v2/interview-receipt-acceptance.md)。5.2 按此现行入口验收；统一 Work 与业务对象关联属后续设计，不在本版实施。
 
 ## 本人工作和独立待决策
 
 `GET /agent/studio/v1/works` 使用现行本人标题/目标关键词与游标。独立待决策用现行 `/agent/supervisor/approvals/pending` 等各域实际授权分页，摘要缺字段不能当作未有待办；处理时按原任务/运行、会话、审批及 subjectVersion 复核。不新增工作列表的 `status` 或 `needsDecision` 组合筛选，当前仍返回 400。其他专业入口仅按服务端真实分页或数组及来源模式展示。
 
-当前 Studio Work 已有多 Run 关联，但创建 Work 时分配新 Session，原工作表的 `session_id` 仍为唯一。已确认的后续设计方向是一个 Session 可容纳多个 Work，同一目标向原 Work 追加 Run，独立目标新建 Work，待决策关联具体运行节点；跨 Work 对话自动拆分及可信关联尚未实现，不作为本版 5.4 已接通的能力，不改变现行唯一约束或身份权限。见[5.4 实证](../openspec/changes/implement-studio-v2/professional-pagination-acceptance.md)。
+当前 Studio Work 已有多 Run 关联，但创建 Work 时分配新 Session，原工作表的 `session_id` 仍为唯一。已确认的后续设计方向是一个 Session 可容纳多个 Work，Work 可关联多个类型化业务对象（访谈一/多场同一列表），同一目标追加 Run，独立目标新建 Work，待决策关联实际运行节点；最新显式选择决定当前 Work，后台旧 Run 结束不抢视图。跨 Work 对话自动拆分及可信关联尚未实现，不作为本版 5.2/5.4 已接通的能力，不改变现行唯一约束或身份权限。见[5.4 实证](../openspec/changes/implement-studio-v2/professional-pagination-acceptance.md)。
 
 ## 现行私有资料和媒体历史
 

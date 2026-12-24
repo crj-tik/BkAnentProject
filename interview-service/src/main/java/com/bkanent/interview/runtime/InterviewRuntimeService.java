@@ -96,22 +96,10 @@ public class InterviewRuntimeService {
     public record TurnResult(String reply, String move, boolean sessionClosed) {
     }
 
-    /** Read-only recovery of a persisted response; never advances the interview or calls a model. */
-    public TurnResult completedTurn(Long sessionId, String requestId) {
-        if (requestId == null || requestId.isBlank() || requestId.length() > 200) return null;
-        InterviewTurnEntity existing = turnMapper.selectOne(new LambdaQueryWrapper<InterviewTurnEntity>()
-                .eq(InterviewTurnEntity::getSessionId, sessionId)
-                .eq(InterviewTurnEntity::getIdempotencyKey, requestId)
-                .eq(InterviewTurnEntity::getRole, "INTERVIEWER")
-                .last("LIMIT 1"));
-        return existing == null ? null : new TurnResult(Sanitizer.redactCredentials(existing.getSanitizedContent()),
-                existing.getProbeMove(), "CLOSE".equals(existing.getProbeMove()));
-    }
-
     /**
      * 处理一个受访者话轮（完整管线）。
      */
-    public TurnResult handleRespondentTurn(Long sessionId, String respondentText, String idempotencyKey) {
+    TurnResult handleRespondentTurn(Long sessionId, String respondentText, String idempotencyKey) {
         InterviewSessionEntity session = sessionMapper.selectById(sessionId);
         if (session == null) {
             throw new IllegalArgumentException("session not found: " + sessionId);
@@ -131,18 +119,7 @@ public class InterviewRuntimeService {
                     "session " + sessionId + " not in progress: " + session.getStatus());
         }
 
-        // ① 幂等去重：同 idempotency_key 的重复提交直接返回既有回复
-        if (idempotencyKey != null && !idempotencyKey.isBlank()) {
-            InterviewTurnEntity existing = turnMapper.selectOne(new LambdaQueryWrapper<InterviewTurnEntity>()
-                    .eq(InterviewTurnEntity::getSessionId, sessionId)
-                    .eq(InterviewTurnEntity::getIdempotencyKey, idempotencyKey)
-                    .eq(InterviewTurnEntity::getRole, "INTERVIEWER")
-                    .last("LIMIT 1"));
-            if (existing != null) {
-                return new TurnResult(Sanitizer.redactCredentials(existing.getSanitizedContent()),
-                        existing.getProbeMove(), false);
-            }
-        }
+        // ① 请求幂等由统一回执登记事务负责，不从旧应答行重新解释结果。
 
         // ② 入模脱敏闸（映射表仅存服务端，不进模型）
         String credentialRedactedText = Sanitizer.redactCredentials(respondentText);
@@ -538,13 +515,7 @@ public class InterviewRuntimeService {
         turn.setQuestionId(questionId);
         turn.setIdempotencyKey(idempotencyKey);
         turn.setPersistRetries(0);
-        try {
-            turnMapper.insert(turn);
-        } catch (org.springframework.dao.DuplicateKeyException duplicate) {
-            // 新回执事务必须证明原话轮确切落库，不把唯一键冲突吞掉再写作成功。
-            if (org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive())
-                throw duplicate;
-            log.debug("Duplicate interview turn persist ignored for session {}", sessionId);
-        }
+        // 统一回执事务必须证明原话轮确切落库，唯一键冲突交给事务回滚。
+        turnMapper.insert(turn);
     }
 }

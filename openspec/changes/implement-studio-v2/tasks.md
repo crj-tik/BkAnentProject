@@ -30,7 +30,7 @@
 ## 5. P4 Domain integration
 
 - [x] 5.1 Expose contract status-check separately from actual clause review/evidence and missing-document outcomes.
-- [ ] 5.2 Implement authorized interview entry recovery and reliable turn-receipt contract without exposing persistent tickets.
+- [x] 5.2 按现行本人授权访谈入口恢复原话轮，使用仅驻内存的按用途短期凭据；统一新旧原回执数据标准，旧事实只迁移可核依据、不补造原提交主体、输入绑定、受理时间或完成状态；旧号只读 GET、不重放 POST。真实双实例、撤销和冷启原回执及零重执行已验。[隔离验收](interview-receipt-acceptance.md)。会话多 Work 与 Work 类型化业务对象关联已确认后续设计，本版不另做访谈绑定。
 - [x] 5.3 按确认的首版复用现行业务域私有文件登记、上传和读取、本人 Media 原批次任务状态和证据的受保护入口；Studio 旧媒体只读安全历史，不新增通用工作附件、任意 URL 或裸任务读取。实际 MinIO 与目标 Media 部署联验保留为 KI-239 独立部署门禁。[隔离证据与边界](protected-assets-acceptance.md)。
 - [x] 5.4 保留本人工作关键词/游标与独立实时待决策入口；按真实接口提供现行专业分页和来源、可用性、权限边界，不从工作摘要推断待办，不对列表数组伪造服务端分页。[实际验收及后续会话方向](professional-pagination-acceptance.md)。
 
@@ -42,6 +42,6 @@
 
 ## Implementation handoff
 
-P0/P1/P2 source and the frontend are delivered in this batch; full P3/P4 remains explicit work under KI-114. The retired generic Studio publish-plan action is closed; current V2 publication acceptance follows 4.2. Persisted interview-response lookup is a partial KI-12 improvement. No deployment or schema application has been performed. Current work stays owner-scoped with keyword/cursor pagination. Current approvals stay in their independent endpoints; work-list status and needsDecision filters are outside the confirmed scope. See the 5.4 evidence; shared Session across multiple Works is an explicitly deferred design direction, not an implemented first-edition feature. See docs/studio-v2-api.md and the sibling frontend backend-integration-prompts-v2.md for concrete continuation instructions.
+现行范围已完成 23/24；唯一未勾 4.3 为明确退役的合同/结算历史方案，不重建、不计作验收通过。现行 V2 发布按 4.2，独立待决策、关键词/游标按 5.4，访谈新标准与本人场次入口按 5.2。实际隔离迁移及验收见各项证据，不代表正式环境部署；KI-239 等目标部署门禁保持。已确认后续 Session 可承载多个 Work，Work 关联多个类型化业务对象（访谈一/多场同一列表），同目标追加 Run，独立目标新建 Work，决策绑定实际运行节点；最新显式选择决定当前工作，后台旧 Run 不抢视图。上述统一关联未在本版实施，不是 5.2 已交付能力。见 docs/studio-v2-api.md。
 
 Source delivery commit 35afd8d was pushed to origin/dev-fix with explicit user authorization after automatic approval initially rejected the unverified destination. Frontend production build and affected backend module compile succeeded; no test suite or runtime migration was executed. Unrelated working-tree changes remain outside this delivery.

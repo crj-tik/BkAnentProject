@@ -144,6 +144,7 @@ if phase=="old":
     sid,_=session()
     send=claim(sid,respondent,"RESPOND")["credential"]
     read=claim(sid,respondent,"READ")["credential"]
+    submit(sid,"studio52-old-wait","我当时想说然后",send)
     assert "[CLOSED]" in submit(sid,"studio52-old-close","谢谢，再见",send)
     old=receipt(sid,"studio52-old-close",read)
     assert old["closed"] is True and old["reply"] and "status" not in old
@@ -174,7 +175,22 @@ if phase=="warm":
     http(f"/interviews/{sid}",respondent,ticket=r1["credential"],failure="INTERVIEW_INVALID_CREDENTIAL")
     read=r2["credential"]
     old_read=claim(witness["oldSid"],respondent,"READ")["credential"]
-    assert receipt(witness["oldSid"],"studio52-old-close",old_read)==witness["old"]
+    upgraded_close={"reqId": "studio52-old-close", "reply": witness["old"]["reply"],
+                    "closed": True, "status": "COMPLETED"}
+    upgraded_wait={"reqId": "studio52-old-wait", "reply": "", "closed": None,
+                   "status": "OUTCOME_UNKNOWN", "errorCode": "INTERVIEW_TURN_OUTCOME_UNKNOWN"}
+    assert receipt(witness["oldSid"],"studio52-old-close",old_read)==upgraded_close
+    assert receipt(witness["oldSid"],"studio52-old-wait",old_read,other)==upgraded_wait
+    old_send=claim(witness["oldSid"],respondent,"RESPOND",other)["credential"]
+    for key, body in (("studio52-old-close","谢谢，再见"),("studio52-old-wait","我当时想说然后")):
+        denied=submit(witness["oldSid"],key,body,old_send,other)
+        assert "INTERVIEW_TURN_LEGACY_READ_ONLY" in denied and "[CLOSED]" not in denied
+        assert witness["old"]["reply"] not in denied
+    assert not count.exists()
+    http(f"/interviews/{witness['oldSid']}/replies/STUDIO52-old-close",respondent,ticket=old_read,
+         failure="INTERVIEW_REPLY_NOT_FOUND")
+    witness.update(upgradedClose=upgraded_close,upgradedWait=upgraded_wait)
+    print("STUDIO52_NATIVE_MIGRATED_HISTORY_CANONICAL_GET_ONLY_EXACT_REPLY_UNKNOWN_AND_NO_EXECUTION_OK")
     assert "INTERVIEW_TURN_FAILED" in submit(failed_sid,"studio52-failed","未开台不得写入",
         claim(failed_sid,respondent,"RESPOND")["credential"])
     failed_read=claim(failed_sid,respondent,"READ")["credential"]
@@ -225,7 +241,8 @@ elif phase=="cold":
     failed_read=claim(witness["failedSid"],respondent,"READ",other)["credential"]
     assert receipt(witness["failedSid"],"studio52-failed",failed_read)==witness["failed"]
     old_read=claim(witness["oldSid"],respondent,"READ",other)["credential"]
-    assert receipt(witness["oldSid"],"studio52-old-close",old_read)==witness["old"]
+    assert receipt(witness["oldSid"],"studio52-old-close",old_read)==witness["upgradedClose"]
+    assert receipt(witness["oldSid"],"studio52-old-wait",old_read,other)==witness["upgradedWait"]
     http(f"/interviews/{sid}/replies/studio52-unknown",respondent,ticket=read,use=other,failure="INTERVIEW_REPLY_NOT_FOUND")
     print("STUDIO52_NATIVE_COLD_FRESH_AUTH_TICKETS_AND_EXACT_NEW_OLD_READ_ONLY_OK")
 else:

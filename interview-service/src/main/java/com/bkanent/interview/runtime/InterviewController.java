@@ -467,7 +467,7 @@ public class InterviewController {
             case FAILED, OUTCOME_UNKNOWN -> reject(receipt.errorCode());
             case PROCESSING -> reject("INTERVIEW_TURN_PROCESSING");
             // 保留现有 SSE message、空 WAIT 与 [CLOSED] 形状；真正状态从鉴权回执读取。
-            case WAIT, COMPLETED -> (receipt.closed() ? Flux.just(receipt.reply(), "[CLOSED]") : Flux.just(receipt.reply()))
+            case WAIT, COMPLETED -> (Boolean.TRUE.equals(receipt.closed()) ? Flux.just(receipt.reply(), "[CLOSED]") : Flux.just(receipt.reply()))
                     .map(data -> ServerSentEvent.<String>builder().event("message").data(data).build());
         };
     }
@@ -486,10 +486,12 @@ public class InterviewController {
         if (turnReceipts == null) return ApiResponse.fail("INTERVIEW_AUTHORIZATION_UNAVAILABLE", "回执读取暂不可用");
         try {
             var durable = turnReceipts.read(sessionId, reqId);
-            if (durable != null) return ApiResponse.ok(durable.publicView());
-            InterviewRuntimeService.TurnResult persisted = runtimeService.completedTurn(sessionId, reqId);
-            if (persisted != null) return ApiResponse.ok(Map.of("reqId", reqId,
-                    "reply", persisted.reply() == null ? "" : persisted.reply(), "closed", persisted.sessionClosed()));
+            if (durable != null) {
+                // 包括已迁入的原历史；统一 GET 返回前复核仍有效的本人及本场 READ 资格。
+                String currentFailure = sessionAuthorizationFailure(sessionId, ticket, SessionPolicy.READ);
+                if (currentFailure != null) return ApiResponse.fail(currentFailure, "当前身份不能读取此访谈回执");
+                return ApiResponse.ok(durable.publicView());
+            }
         } catch (InterviewTurnReceiptService.Conflict wrongKey) {
             return ApiResponse.fail("INTERVIEW_REPLY_NOT_FOUND", "未找到此场次的确切原请求");
         } catch (org.springframework.dao.DataAccessException unavailable) {

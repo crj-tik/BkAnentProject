@@ -34,8 +34,8 @@ Content-Type: application/json
 
 浏览器原生 `EventSource` 无法设置 `Authorization` 和 `X-Ticket` 自定义请求头，因此应使用 `fetch` 与 `ReadableStream` 读取流，并在请求头中同时传入登录访问令牌和 `X-Ticket`。`POST /interviews/{sessionId}/turns` 的事件流和 `GET /interviews/{sessionId}/stream` 都遵守同一凭据规则。长连接会在凭据撤销或到期后停止；客户端应关闭 reader 并要求用户重新领取。
 
-话轮 POST 使用客户端原请求号，既有请求头/请求体优先级不变。对新话轮，使用有效 READ 凭据 GET `/interviews/{sessionId}/replies/{reqId}` 可读取 `reqId`、`reply`、`closed`、`status` 与可选 `errorCode`。状态为 `PROCESSING`、`WAIT`、`COMPLETED`、`FAILED` 或 `OUTCOME_UNKNOWN`。旧已知正文仍可按旧回执形状读取；没有完成证据的旧记录不补造新状态。GET 不执行模型或推进访谈。断线、未找到或结果未知时保留原请求号，只读查询，不自动重提原文字，也不换号发送；拟开展有意的新话轮前仍检查当前会话状态与操作权限。
+话轮 POST 使用客户端原请求号，既有请求头/请求体优先级不变。使用有效 READ 凭据 GET `/interviews/{sessionId}/replies/{reqId}` 可读取 `reqId`、`reply`、`closed`、`status` 与可选 `errorCode`。状态为 `PROCESSING`、`WAIT`、`COMPLETED`、`FAILED` 或 `OUTCOME_UNKNOWN`。3050 将有真实可核来源且可准确映射原编号的旧历史归入同一标准。仅可确证的原结束/回复状态为 `COMPLETED`；无法确认终态为 `OUTCOME_UNKNOWN`，其中 `closed:null` 明确表示不可核，`reply` 仍是字符串（无已核回复时为 `""`）。可能存在已核历史回复但结束状态未知，不把有回复等同完成。新原请求的 `closed` 为布尔；不存在的原编号是 `INTERVIEW_REPLY_NOT_FOUND` 失败包络，不造成功。未能可信关联到新编号格式的旧事实保留在原受保护访谈资料，不能当作新请求执行。GET 不执行模型或推进访谈。断线、未找到或结果未知时保留原请求号，只读查询，不自动重提原文字，也不换号发送；拟开展有意的新话轮前仍检查当前会话状态与操作权限。
 
-SSE 保留旧消息、WAIT、结束与错误形状。话轮已受理后仍复核原 RESPOND 再发送私人回复；若凭据在生成中失效，原流不交付正文，原事务和回执不因此重放。仍获授权的人可重新领取 READ 来检查原结果。当前已完成旧记录的授权内 POST 回显只读，不再次执行业务（兼容范围尚未调整）。
+SSE 保留旧消息、WAIT、结束与错误形状。话轮已受理后仍复核原 RESPOND 再发送私人回复；若凭据在生成中失效，原流不交付正文，原事务和回执不因此重放。仍获授权的人可重新领取 READ 来检查原结果。原历史编号 POST 一律拒绝旧重放/回显，以 SSE `error`、`INTERVIEW_TURN_LEGACY_READ_ONLY` 表示（缺合法编号等仍按原输入校验）；只允许实际有权 READ 后通过新标准 GET 查询。不得根据旧三字段响应、未知、缺字段或失败包络认定话轮完成。
 
 本仓库没有 Interview 浏览器 UI。[Studio 5.2 隔离验收](../openspec/changes/implement-studio-v2/interview-receipt-acceptance.md)分别记录受控浏览器和真实 Gateway 后端证据；不宣称浏览器已经与目标 Gateway 联机或已部署。

@@ -33,14 +33,25 @@ exec "$BK_LOCAL_MYSQL_BIN" --no-defaults --protocol=TCP --host=127.0.0.1 --port=
 SH
     chmod u+x "$w/mysql-bin/mysql"
     # 先走真实受管清单（包含约束及触发器），不从 H2 改写 DDL。
+    local init_root="$root"
+    if [[ "${mode:-}" == --studio-interview-turns && "${BK_STUDIO52_INTERVIEW_NATIVE:-0}" == 1 ]]; then
+        # 本轮迁移验收先复刻仅缺最后3050的正式历史清单，再用当前完整清单真正升级。
+        init_root="$w/interview52-baseline-manifest"
+        mkdir -p "$init_root/docker/mysql"
+        ln -s "$root/sql" "$init_root/sql"
+        ln -s "$root/docker/mysql/checks" "$init_root/docker/mysql/checks"
+        [[ "$(awk -F '\t' '$1==3050 && $3=="interview-turn-receipt-history-20261224-v1" {n++} END{print n+0}' "$root/docker/mysql/init-manifest.tsv")" == 1 ]]
+        [[ "$(awk -F '\t' '$1 ~ /^[0-9]+$/ {last=$1} END{print last}' "$root/docker/mysql/init-manifest.tsv")" == 3050 ]]
+        awk -F '\t' '$1!=3050' "$root/docker/mysql/init-manifest.tsv" > "$init_root/docker/mysql/init-manifest.tsv"
+    fi
     env -i PATH="$w/mysql-bin:/usr/bin:/bin" HOME="$w/mysql-home" LD_LIBRARY_PATH="$mysql_aio" \
-        BK_LOCAL_MYSQL_BIN="$mysql_base/bin/mysql" BK_LOCAL_MYSQL_PORT="$mysql_port" BK_INIT_ROOT="$root" \
+        BK_LOCAL_MYSQL_BIN="$mysql_base/bin/mysql" BK_LOCAL_MYSQL_PORT="$mysql_port" BK_INIT_ROOT="$init_root" \
         MYSQL_ROOT_PASSWORD="$mysql_root_pw" PLATFORM_OPERATIONS_DB_PASSWORD="$(openssl rand -hex 32)" \
         PLATFORM_OPERATIONS_SOURCE_DB_PASSWORD="$(openssl rand -hex 32)" \
         bash "$root/scripts/deploy/run-init-manifest.sh" --mode fresh > "$logs/mysql-migrations.log" 2>&1
-    diff -u <(awk -F '\t' '$1 ~ /^[0-9]+$/ {print $3}' "$root/docker/mysql/init-manifest.tsv" | LC_ALL=C sort) \
+    diff -u <(awk -F '\t' '$1 ~ /^[0-9]+$/ {print $3}' "$init_root/docker/mysql/init-manifest.tsv" | LC_ALL=C sort) \
       <(sed -nE 's/^Verified (retired migration |previously applied )?([a-z0-9-]+)$/\2/p' "$logs/mysql-migrations.log" | LC_ALL=C sort)
-    echo "PACKAGED_SALE_MYSQL_MANIFEST_OK $(awk -F '\t' '$1 ~ /^[0-9]+$/ {n++} END{print n}' "$root/docker/mysql/init-manifest.tsv")"
+    echo "PACKAGED_SALE_MYSQL_MANIFEST_OK $(awk -F '\t' '$1 ~ /^[0-9]+$/ {n++} END{print n}' "$init_root/docker/mysql/init-manifest.tsv")"
     sale_mysql_root <<SQL
 CREATE USER 'bk_sale_app'@'127.0.0.1' IDENTIFIED BY '$marketing_pw';
 CREATE USER 'bk_sale_reader'@'127.0.0.1' IDENTIFIED BY '$marketing_read_pw';

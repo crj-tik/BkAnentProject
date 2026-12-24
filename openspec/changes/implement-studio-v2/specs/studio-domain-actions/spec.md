@@ -38,3 +38,16 @@ The API SHALL preserve the current Marketing application and internal queue boun
 - **THEN** the current domain SHALL enforce the exact actor, resource, applicable version and operation boundaries; a Studio work or artifact identifier SHALL NOT grant access to a private file, unbound media task or provider URL
 - **AND** an old Studio media result SHALL expose only its safe historical status, without treating that status as live generation, file access or authority to execute
 - **AND** this edition SHALL NOT introduce a generic Studio attachment store; actual target media storage readiness and deployment remain separate from task projection acceptance
+
+### Requirement: Interview recovery SHALL use the original authorized receipt
+The existing authenticated interview entry SHALL issue short-lived purpose-bound credentials only within the current signed actor and session scope. A client SHALL use the original request identifier to read the durable unified turn receipt, without persisting credentials or creating a new request to guess an unknown outcome. Historical facts SHALL be migrated only from verifiable original sources; unavailable original actor, input binding, acceptance time or terminal facts SHALL NOT be fabricated. Historical identifiers SHALL remain read-only, without POST replay or response echo.
+
+#### Scenario: The same authorized original receipt is recovered after reconnect
+- **WHEN** the current authorized person obtains a valid READ credential and queries an original request identifier
+- **THEN** the same verified receipt SHALL be available across current instances and cold restart without another model execution
+- **AND** unverified historical terminal facts SHALL remain OUTCOME_UNKNOWN; no response or status SHALL be invented
+
+#### Scenario: A historical POST or revoked stream is presented
+- **WHEN** an old request is submitted again or a RESPOND credential becomes invalid before delivery
+- **THEN** the historical submission SHALL NOT execute or return a private reply, and the invalid stream SHALL NOT deliver private reply content
+- **AND** the actual accepted original transaction and its authorized read receipt SHALL remain intact; current Work membership or an arbitrary session identifier SHALL NOT grant access.

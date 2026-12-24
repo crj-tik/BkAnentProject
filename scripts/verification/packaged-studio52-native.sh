@@ -70,21 +70,44 @@ interview52_app() {
 
 interview52_run() {
     local current="$artifact_root/interview-service/target/interview-service-1.0.0-SNAPSHOT.jar"
-    local backup_before backup_after
+    local backup_before backup_after migrated_before
     python3 "$p/packaged-studio52-native.py" model "$w" "$agentport" "$gwport" > "$logs/interview52-model.log" 2>&1 &
     children[interviewmodel]=$!
     wait_http interviewmodel "$agentport" /fixture-ready
     local probe=(python3 "$p/packaged-studio52-native.py")
     interview52_app interviewA "$platformport" "$platformrpc" old "$old_interview"
     "${probe[@]}" old "$w" "$gwport" "$viteport" | tee "$logs/interview52-old.log"
-    backup_before="$(sale_mysql_root bk_interview -e "SELECT SHA2(CONCAT_WS(':',session_id,idempotency_key,probe_move,sanitized_content),256) FROM interview_turn ORDER BY id")"
+    stop_one interviewA
+    backup_before="$(sale_mysql_root bk_interview -e "SELECT SHA2(CONCAT_WS(':',id,session_id,idempotency_key,role,probe_move,sanitized_content,created_at),256) FROM interview_turn ORDER BY id")"
     [[ -n "$backup_before" && "$(sale_mysql_root bk_interview -e 'SELECT COUNT(*) FROM interview_turn_receipt')" == 0 ]]
+    [[ "$(sale_mysql_root bk_interview -e "SELECT CONCAT_WS(':',COUNT(*),SUM(role='RESPONDENT'),SUM(role='INTERVIEWER'))
+         FROM interview_turn WHERE idempotency_key IN ('studio52-old-wait:in','studio52-old-wait')")" == 1:1:0 ]]
     sale_mysql_root bk_interview < "$root/sql/migrations/20261223_interview_turn_receipt.sql"
     [[ "$(sale_mysql_root bk_interview < "$root/docker/mysql/checks/interview-turn-receipt.sql")" == 1 ]]
-    backup_after="$(sale_mysql_root bk_interview -e "SELECT SHA2(CONCAT_WS(':',session_id,idempotency_key,probe_move,sanitized_content),256) FROM interview_turn ORDER BY id")"
-    [[ "$backup_before" == "$backup_after" && "$(sale_mysql_root bk_interview -e 'SELECT COUNT(*) FROM interview_turn_receipt')" == 0 ]]
+    [[ "$(sale_mysql_root bk_interview -e "SELECT COUNT(*) FROM bk_schema_migration
+          WHERE migration_id='interview-turn-receipt-history-20261224-v1'")" == 0 ]]
     echo STUDIO52_NATIVE_MANAGED_3040_REPEAT_NO_LEGACY_BACKFILL_OK
-    stop_one interviewA
+    # 原制品停写后真正走完整迁移清单；不得回填未知身份或原参数。
+    local -a managed=(env -i PATH="$w/mysql-bin:/usr/bin:/bin" HOME="$w/mysql-home" LD_LIBRARY_PATH="$mysql_aio"
+        BK_LOCAL_MYSQL_BIN="$mysql_base/bin/mysql" BK_LOCAL_MYSQL_PORT="$mysql_port" BK_INIT_ROOT="$root"
+        MYSQL_ROOT_PASSWORD="$mysql_root_pw" bash "$root/scripts/deploy/run-init-manifest.sh" --mode upgrade)
+    "${managed[@]}" > "$logs/interview52-3050-upgrade.log" 2>&1
+    grep -Fx 'Verified previously applied interview-turn-receipt-20261223-v1' "$logs/interview52-3050-upgrade.log" >/dev/null
+    grep -Fx 'Verified interview-turn-receipt-history-20261224-v1' "$logs/interview52-3050-upgrade.log" >/dev/null
+    [[ "$(sale_mysql_root bk_interview < "$root/docker/mysql/checks/interview-turn-receipt-history.sql")" == 1 ]]
+    [[ "$(sale_mysql_root bk_interview -e "SELECT CONCAT_WS(':',COUNT(*),SUM(receipt_status='COMPLETED'),
+             SUM(receipt_status='OUTCOME_UNKNOWN'),SUM(actor_id IS NULL AND input_hash IS NULL AND accepted_at_ms IS NULL AND reply IS NULL))
+          FROM interview_turn_receipt WHERE receipt_origin='MIGRATED_HISTORY'")" == 2:1:1:2 ]]
+    migrated_before="$(interview52_snapshot | sha256sum)"
+    "${managed[@]}" > "$logs/interview52-3050-repeat.log" 2>&1
+    grep -Fx 'Verified previously applied interview-turn-receipt-history-20261224-v1' "$logs/interview52-3050-repeat.log" >/dev/null
+    # 明确重复受管SQL本身也是幂等，不只依赖迁移登记短路。
+    sale_mysql_root bk_interview < "$root/sql/migrations/20261224_interview_turn_receipt_history.sql"
+    [[ "$(sale_mysql_root bk_interview < "$root/docker/mysql/checks/interview-turn-receipt-history.sql")" == 1 ]]
+    [[ "$(interview52_snapshot | sha256sum)" == "$migrated_before" ]]
+    backup_after="$(sale_mysql_root bk_interview -e "SELECT SHA2(CONCAT_WS(':',id,session_id,idempotency_key,role,probe_move,sanitized_content,created_at),256) FROM interview_turn ORDER BY id")"
+    [[ "$backup_before" == "$backup_after" ]]
+    echo STUDIO52_NATIVE_MANAGED_3050_MIGRATES_ONLY_PROVEN_HISTORY_AND_REPEATS_WITHOUT_WRITING_ORIGINALS_OK
     interview52_app interviewA "$platformport" "$platformrpc" warm "$current"
     interview52_app interviewB "$listingport" "$listingrpc" warm "$current"
     sed "s@http://127.0.0.1:$platformport@http://127.0.0.1:$listingport@g" "$w/gateway.yml" > "$w/gateway-b.yml"
@@ -101,10 +124,15 @@ interview52_run() {
     diff -q "$w/interview52-before.tsv" <(interview52_snapshot)
     [[ "$(sale_mysql_root bk_interview -e "
       SELECT CONCAT_WS(':',COUNT(*),SUM(receipt_status='COMPLETED'),SUM(receipt_status='WAIT'),SUM(receipt_status='FAILED'))
-       FROM interview_turn_receipt")" == '5:3:1:1' ]]
+       FROM interview_turn_receipt WHERE receipt_origin='NATIVE'")" == '5:3:1:1' ]]
+    [[ "$(sale_mysql_root bk_interview -e "
+      SELECT CONCAT_WS(':',COUNT(*),SUM(receipt_status='COMPLETED'),SUM(receipt_status='OUTCOME_UNKNOWN'),
+        SUM(actor_id IS NULL AND input_hash IS NULL AND accepted_at_ms IS NULL AND reply IS NULL))
+       FROM interview_turn_receipt WHERE receipt_origin='MIGRATED_HISTORY'")" == '2:1:1:2' ]]
+    [[ "$(sale_mysql_root bk_interview < "$root/docker/mysql/checks/interview-turn-receipt-history.sql")" == 1 ]]
     [[ "$(sale_mysql_root bk_interview -e "
       SELECT CONCAT_WS(':',SUM(role='RESPONDENT'),SUM(role='INTERVIEWER'),SUM(role='DIRECTOR'))
-       FROM interview_turn")" == '5:4:1' ]]
+       FROM interview_turn")" == '6:4:1' ]]
     [[ "$(sale_mysql_root bk_interview -e "
       SELECT COUNT(*) FROM interview_participant_ticket WHERE ticket_hash NOT REGEXP '^[a-f0-9]{64}$'")" == 0 ]]
     [[ "$(wc -l < "$w/interview52-model-count")" == 1 ]]
@@ -113,7 +141,8 @@ interview52_run() {
 
 interview52_snapshot() {
     sale_mysql_root bk_interview -e "
-      SELECT session_id,request_key,actor_id,input_hash,receipt_status,SHA2(reply,256),closed,error_code,accepted_at_ms
+      SELECT session_id,request_key,actor_id,input_hash,receipt_status,SHA2(reply,256),closed,error_code,accepted_at_ms,
+        receipt_origin,source_input_turn_id,source_reply_turn_id,source_reply_hash
         FROM interview_turn_receipt ORDER BY session_id,request_key;
       SELECT id,session_id,idempotency_key,role,probe_move,turn_seq,SHA2(sanitized_content,256)
         FROM interview_turn ORDER BY id;"
