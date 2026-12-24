@@ -6,7 +6,7 @@
 
 ### Requirement: Restricted operations use registered permissions and role-derived grants
 
-系统 SHALL 只为默认不向所有有效登录用户开放、必须显式授予的受限拦截点登记唯一权限码；普遍开放的基础操作不要求权限码，但 MUST 使用有效身份上下文，并在适用时验证资源owner/参与关系和业务状态。`AuthorizationContext.allowedOperations` SHALL 携带当前有效受限权限与固定的基础动作标识以绑定已签名的业务动作；`AuthorizationSnapshot.permissions` SHALL 只包含受限权限，基础动作标识 MUST NOT 被解释为角色授予或权限快照成员。普通用户对受限操作的有效权限 SHALL 来自其有效角色的权限并集，用户与角色支持多对多关联及有效期。业务管理员 SHALL 不依赖角色取得全部当前登记的受限权限；受限拦截点引用不存在、停用或未授予权限 MUST 被拒绝。业务管理员全权限 MUST NOT 绕过资源范围、个人 Memory owner 规则、业务状态、参数校验、审批或幂等。授权管理操作 MUST 经过独立管理权限及审计，普通用户不得自行变更管理员身份或角色授权。
+系统 SHALL 只为默认不向所有有效登录用户开放、必须显式授予的受限拦截点登记唯一权限码；普遍开放的基础操作不要求权限码，但 MUST 使用有效身份上下文，并在适用时验证资源owner/参与关系和业务状态。`AuthorizationContext.allowedOperations` SHALL 携带当前有效受限权限与固定的基础动作标识以绑定已签名的业务动作；`AuthorizationSnapshot.permissions` SHALL 只包含受限权限，基础动作标识 MUST NOT 被解释为角色授予或权限快照成员。所有用户对受限操作的有效权限 SHALL 来自其在效角色明确授予的有效权限去重并集，用户与角色支持多对多关联及有效期。正常运行的管理员身份 SHALL 仅由在效显式 PLATFORM_ADMIN 角色派生；历史账号标记和角色字面值不能代替真实在效角色关系。新增权限登记 MUST NOT 自动授予任何账号或角色，受限拦截点引用不存在、停用或未授予权限 MUST 被拒绝。业务管理员身份及角色授予的权限 MUST NOT 绕过实际领域资源范围、个人 Memory owner 规则、业务状态、参数校验、审批或幂等。授权管理操作 MUST 同时核实 Auth 派生的在效显式管理员角色身份及入口精确管理权限并审计，未获双重条件的用户不得变更管理员角色或角色授权。
 
 #### Scenario: Universal baseline operation requires identity but no permission code
 - **WHEN** 已认证用户调用产品明确普遍开放的基础操作，且请求上下文有效
@@ -21,12 +21,12 @@
 - **THEN** 系统拒绝该操作，不根据权限名后缀或通配身份放行
 
 #### Scenario: Administrative privilege does not expose personal memory
-- **WHEN** 业务管理员具有所有操作权限但请求另一用户的个人 Agent 工作集或偏好
-- **THEN** 领域拒绝访问，不将全权限解释为跨 owner 授权
+- **WHEN** 具有明确业务管理操作权限的管理员请求另一用户的个人 Agent 工作集或偏好
+- **THEN** 领域拒绝访问，不将业务管理权限解释为跨 owner 授权
 
 ### Requirement: Auth-owned business identity mapping is versioned and signed
 
-Auth SHALL maintain explicit, typed mappings from a platform actor to business identity identifiers; the first adopted mapping is userId to brokerId. Mapping type and identifier SHALL be persisted in Auth, uniquely assigned to at most one active user for that type, and changed only through an audited authorization-management operation. The effective mapping SHALL be included in the Auth-signed snapshot and request context so Gateway, Supervisor, A2A and domain consumers can verify it locally without resolving an identifier from model arguments or making an Auth call for every tool. A mapping change SHALL increment permissionRevision and publish the normal authorization outbox event in the same transaction. Consumers MUST use only the exact identity type required by the target resource and SHALL still check the resource's owner, state and domain relationship. businessAdmin grants business operations but MUST NOT fabricate a broker identity or bypass personal Memory ownership.
+Auth SHALL maintain explicit, typed mappings from a platform actor to business identity identifiers; the first adopted mapping is userId to brokerId. Mapping type and identifier SHALL be persisted in Auth, uniquely assigned to at most one active user for that type, and changed only through an audited authorization-management operation. The effective mapping SHALL be included in the Auth-signed snapshot and request context so Gateway, Supervisor, A2A and domain consumers can verify it locally without resolving an identifier from model arguments or making an Auth call for every tool. A mapping change SHALL increment permissionRevision and publish the normal authorization outbox event in the same transaction. Consumers MUST use only the exact identity type required by the target resource and SHALL still check the resource's owner, state and domain relationship. businessAdmin only represents the Auth-derived effective explicit administrator-role identity; business operations require explicitly granted permissions and a verified domain scope. It MUST NOT fabricate a broker identity or bypass personal Memory ownership.
 
 #### Scenario: Broker attempts to replace the mapped identity in tool input
 - **WHEN** the signed context maps the actor to brokerId 81 but a tool argument or request body supplies brokerId 82
@@ -38,7 +38,7 @@ Auth SHALL maintain explicit, typed mappings from a platform actor to business i
 
 #### Scenario: Business administrator has no broker mapping
 - **WHEN** a business administrator with no BROKER mapping requests a broker-owned resource
-- **THEN** the domain may use its explicitly permitted business-wide scope but MUST NOT invent a brokerId or weaken personal Memory owner checks
+- **THEN** the domain may use its explicitly granted business operation and verified business-wide scope only when both apply, but MUST NOT invent a brokerId or weaken personal Memory owner checks
 
 ### Requirement: Shared versioned authorization and isolated execution identity
 
@@ -58,7 +58,7 @@ Auth SHALL maintain explicit, typed mappings from a platform actor to business i
 
 ### Requirement: Ordered authorization publication and bounded invalidation
 
-授权真源 MUST 持久可审计。用户角色、角色权限、管理员身份、账号资格、权限目录或授予期限变化 SHALL 产生单调版本和可恢复发布事实。中心授权服务 SHALL 先发布完整新快照及当前版本，再通知消费者；重复或乱序发布 MUST NOT 回退版本。消费者 SHALL 处理主动失效通知、重规划版本核对和活跃用户去重后的有界对账。第一阶段 SHALL 允许自权限变更提交至消费者得知变更前最多30秒的兼容窗口，且不得越过凭据或快照硬到期；已经得知撤回后 MUST 禁止启动被撤回或尚无法核清的操作。
+授权真源 MUST 持久可审计。用户角色、角色权限、管理员角色授予或撤回、账号资格、权限目录或授予期限变化 SHALL 产生单调版本和可恢复发布事实。中心授权服务 SHALL 先发布完整新快照及当前版本，再通知消费者；重复或乱序发布 MUST NOT 回退版本。消费者 SHALL 处理主动失效通知、重规划版本核对和活跃用户去重后的有界对账。第一阶段 SHALL 允许自权限变更提交至消费者得知变更前最多30秒的兼容窗口，且不得越过凭据或快照硬到期；已经得知撤回后 MUST 禁止启动被撤回或尚无法核清的操作。
 
 #### Scenario: Database commit succeeds while publication is unavailable
 - **WHEN** 授权真源已提交但分布式快照或通知暂时不可用

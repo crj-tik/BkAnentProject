@@ -7,10 +7,12 @@
 
 ## 2. 显式角色权限与MySQL真源
 
+现行授权口径按用户确认的[纯角色正式方案](../../../docs/acceptance/user-organization-role-authorization.md)收敛；原历史完成状态和迁移事实保留，历史字段不作为当前授权依据。本次文档同步不表示独立 RAG 消费或目标部署验收已通过。
+
 - [x] 2.1 增量创建权限目录、role_permission、user_role有效期和business_admin字段迁移；ADMIN/BROKER受控映射，fresh/upgrade/repeat不删除用户或未知角色数据。
-- [x] 2.2 实现显式权限计算：多角色去重并集、有效期、停用/删除、管理员所有登记有效权限、未知码拒绝；增加任意前后缀及自提权反例。
-- [x] 2.3 实现受鉴权的角色组合/用户授予/管理员维护与审计API，普通用户拒绝管理写；真实操作目录只通过受管登记维护。
-- [x] 2.4 为用户加入permission_revision/credential_epoch与授权outbox；账号停用、角色关联/权限/管理员/目录变化同事务递增版本并写待发布事件。
+- [x] 2.2 实现显式权限计算：多角色去重并集、有效期、停用/删除、所有用户仅获在效角色明确授予的有效权限（含管理员，新增目录项不自动授予）、未知码拒绝；增加任意前后缀及自提权反例。
+- [x] 2.3 实现受鉴权的角色组合/用户角色授予/管理员角色维护与审计API，管理写同时核在效显式管理员角色身份和入口精确管理权限；真实操作目录只通过受管登记维护。
+- [x] 2.4 为用户加入permission_revision/credential_epoch与授权outbox；账号停用、角色关联/权限/管理员角色授予或撤回/目录变化同事务递增版本并写待发布事件。
 - [x] 2.5 实现授予到期扫描与版本发布；logout按现有token撤销并产生用户credential_epoch失效事件，不宣称精准设备会话撤销。
 - [x] 2.6 按1.4确认结果将普遍基础操作移出权限码门控和角色码授予；更新Auth快照及消费端策略，保留受限操作的精确拒绝；完成所有调用入口的身份/owner/状态回归后再退役旧目录码。
 
@@ -30,7 +32,7 @@
 - [x] 4.3 Gateway对实际转发原始body计算有界hash，绑定method/original-target path/query/audience/requestId与授权签名，下游解析前复算；覆盖路径rewrite/重复query/空body/MCP实际JSON篡改，拒超限或不支持流式body；清除伪造头，精确公开path+method及POST refresh回归。
 - [x] 4.4 Agent filter/principal消费有效入口证明，Supervisor持久关联核查后调用独立bindExecution绑定真实run/session再捕获lease，原入口唯一绑定和幂等重取不换身份/范围/期限；移除同请求四次resolve重复，直接业务HTTP无可信入口证明时独立认证，不信固定marker。
 - [x] 4.5 分离稳定权限snapshot与新鲜证明/签发context，300秒runHardDeadline固定不被同版重建/刷新重置，子context≤父期限/run截止/授予期限、请求证明≤60秒；覆盖同版缓存回收、子委托和到期反例，重启原owner重认证。
-- [x] 4.6 login/refresh/me与UserManagement迁移可信businessAdmin+多角色集合，旧roleCode只兼容展示；无角色管理员正常认证/管理，logout仅提交token吊销+全用户旧run重认证（非全设备退出），覆盖其他有效token重入和重复注销幂等。
+- [x] 4.6 login/refresh/me与UserManagement迁移可信在效角色集合，businessAdmin 仅由在效显式 PLATFORM_ADMIN 角色派生，旧roleCode及历史账号标记仅作兼容展示或受控迁移；无角色合法账号正常认证但不获受限权限，管理入口仍须精确管理权限，logout仅提交token吊销+全用户旧run重认证（非全设备退出），覆盖其他有效token重入和重复注销幂等。
 
 ## 5. Supervisor本地权限与资源守卫
 
@@ -49,13 +51,13 @@
 - [x] 6.3 Memory新边界验证一次域context，内部请求本地验证签名与nonce；移除hasPermission/resolve重复并保留owner/domain/agent、来源/grant、writer fence、permit和最终结果检查。
 - [x] 6.4 子Agent模型/工具/输出边界复核当前Memory来源，来源撤回不等待Auth通知；基础Memory预检失败仍零模型/零业务工具，SERVICE只精确补交付。
 - [x] 6.5 MCP补正式工具provider注册和服务端受限委托入口；客户端从当前绑定run生成模型不可见、精确绑定JSON-RPC body的逐请求proof，接收端本地验签与短期防重放，Auth只在规划刷新边界调用；第三方无用户委托能力仅允许清单明确标记的无私有数据工具，MCP admin连接权限与用户操作/资源权限分开。
-- [x] 6.6 RAG principal/scope与真实消费者同步版本迁移businessAdmin、多角色有效操作和显式businessWide/activeOnly，保留独立HMAC；覆盖无角色管理员管理/普通用户ON_SALE/个人Memory拒绝，未知范围/旧弱fallback拒绝。
+- [x] 6.6 RAG principal/scope按现行纯角色口径使用在效角色显式操作、由在效管理员角色派生的身份字段及领域签名businessWide/activeOnly，保留独立HMAC；缺管理许可拒绝、未获业务全读许可默认ON_SALE、明确业务全读仍核实际领域范围、个人Memory self-only及未知范围/旧弱fallback拒绝。原完成状态和历史验收保留，真实消费者与部署待独立专项实证。
 - [x] 6.7 核验本次新增服务端URL请求只允许http/https、请求前精确host检查且拒localhost/环回/私有/保留地址，阻止redirect/DNS换址；权限RPC不得用新增任意URL回调替代。
 
 ## 7. 访谈主体关系与状态动作
 
 - [x] 7.1 增量建立created_by_user_id和CREATE/RESPOND场次关系、平台用户选择/受访确认流程；工号仅metadata，旧工号未知映射隔离供受权治理，不猜姓名、不删记录。
-- [x] 7.2 实现发起interview.initiate及普通用户创建/受访范围查询，受访无发起许可仍可本人读取/答题；管理员业务全读与Memory self-only反例同时通过。
+- [x] 7.2 实现发起interview.initiate及普通用户创建/受访范围查询，受访无发起许可仍可本人读取/答题；明确业务全读授权及实际领域范围与Memory self-only反例同时通过。
 - [x] 7.3 对REST/A2A题单创建/确认先验操作/关系/允许状态，非法ID原子拒绝不先更新；运行后题单不可修改，保留原状态机。
 - [x] 7.4 分离start、mode变更和重签，transition幂等也先核actor合法；协助指令仅创建关系/管理权限且IN_PROGRESS，保存并消费actor/版本，不新增导演Auth角色。
 - [x] 7.5 主动结束走原运行受权指令而非治理工具冒用RUNTIME，受访道别/收尾锁/原固定决策保持；为真实转换调用新增权限表单测。
@@ -88,9 +90,9 @@
 
 ## 11. 故障、兼容与交付验收
 
-- [ ] 11.1 使用真实MySQL/Redis测试原子发布、重建、版本并发、角色批变更、授予到期、重复/乱序/丢通知、dispatcher延迟和权限Redis非法写；超过30秒权威新鲜度必须停新动作。
+- [x] 11.1 按用户确认的首版分层验收：真实隔离MySQL/Redis验证原子发布、重建、版本并发、角色批变更、授予自然到期、正常通知及主动停启后的权威新鲜度自然过期；复用既有真实隔离ACL验收，重复/乱序/丢通知、dispatcher延迟、未知输入及超过30秒禁止新动作等按现有受控故障回归核验。真实异常组合故障矩阵保留为独立后续部署门禁，实际在途业务链另由11.4验收，不放宽任何失效规则。[R3与89/89证据](authorization-lifecycle-acceptance.md)。
 - [x] 11.2 使用Graph/正式ReactAgent/MCP fixture统计：Gateway->Supervisor入口Auth一次；同版Model返回只核版本；新域入口一次；N工具/M流项新增逐节点Auth/Redis为零，Memory资源检查独立计数。
-- [x] 11.3 覆盖伪造actor/admin/metadata、错误audience/body/task/nonce、跨用户与多会话、管理员业务全读/个人Memory拒绝、权限新增不越原审批和请求政策。
+- [x] 11.3 覆盖伪造actor/admin/metadata、错误audience/body/task/nonce、跨用户与多会话、明确业务全读授权及实际领域范围/个人Memory拒绝、权限新增不越原审批和请求政策。
 - [ ] 11.4 在开发栈做真实send/stream/get/cancel/resubscribe、访谈开台领取答题回执/报告及撤权故障验收；未知/未运行业务域和Studio未就绪浏览器如实标未验，不启动无关真实外部副作用。
 - [x] 11.5 使用仓库settings运行相关模块及全量compile/test；失败与跳过有具体证据，新增transition均有防回归；发布配置只用受管服务身份，不回显秘密。
 - [ ] 11.6 验证fresh/upgrade/repeat、权限格式及票交付兼容、同等安全制品成组回滚、outbox/permit/原任务保留；不能回滚到审计旁路、匿名或票入模策略。

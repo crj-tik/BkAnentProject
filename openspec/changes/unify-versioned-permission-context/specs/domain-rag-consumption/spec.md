@@ -2,7 +2,7 @@
 
 ### Requirement: 领域最终检查和排序不可被通用重排替代
 
-域 SHALL 取得有界足量候选及scoreKind/scoringVersion并按领域决定topK，不混用分数、硬过滤和软衰减。返回正文、匹配与诊断前 MUST 检查有效版本授权及当前资源状态、范围、投影和条件；账号/角色采用统一通知和最多30秒兼容窗口，硬到期或已知失效拒绝，不逐次解析原token。可信businessAdmin全读未删除房源含非ON_SALE，普通获准用户默认仅ON_SALE；旧ADMIN/BROKER仅受控迁移映射，不是新角色白名单。范围来自签名操作许可与业务scope，个人偏好包括业务管理员绝对self-only。业务资源删除、状态变化、偏好/来源/grant失效即时按领域真源排除，不受Auth通知窗放宽。补取至多一次且累计有界，不足如实返回。
+域 SHALL 取得有界足量候选及scoreKind/scoringVersion并按领域决定topK，不混用分数、硬过滤和软衰减。返回正文、匹配与诊断前 MUST 检查有效版本授权及当前资源状态、范围、投影和条件；账号/角色采用统一通知和最多30秒兼容窗口，硬到期或已知失效拒绝，不逐次解析原token。房源业务全读未删除项含非ON_SALE必须有在效角色明确授予的对应操作许可且由领域确认实际资源范围，未获该业务全读许可的获准用户默认仅ON_SALE；历史账号标记及旧ADMIN/BROKER仅受控迁移，不是新授权依据。范围来自签名操作许可与业务scope，businessAdmin 如保留为签名兼容字段仅表示在效显式 PLATFORM_ADMIN 角色身份，不自动全读；个人偏好包括业务管理员绝对self-only。业务资源删除、状态变化、偏好/来源/grant失效即时按领域真源排除，不受Auth通知窗放宽。补取至多一次且累计有界，不足如实返回。
 
 #### Scenario: 真源变化或用户失效
 - **WHEN** 返回前资源删除/状态变化、来源撤回，或本地已获知用户/权限失效、授权硬到期
@@ -26,15 +26,15 @@ A2A SHALL 经真实受支持transport携带可验证受限授权，绑定服务�
 
 ### Requirement: 真实旧REST保持受鉴权纯代理兼容
 
-六组旧GET搜索、POST集合初始化及房源index/query的路径、方法和成功字段 SHALL 在真实消费者兼容期保持纯代理；身份、显式操作许可、可信业务管理员管理与个人偏好self-only不可绕过。管理员不依赖ADMIN角色字面值，普通用户不因任意role名获管理权限。collectionName仅固定别名转换，维度严格匹配，任意物理目标拒绝；新授权失败不得回退旧前后缀角色策略，退役另行公告。
+六组旧GET搜索、POST集合初始化及房源index/query的路径、方法和成功字段 SHALL 在真实消费者兼容期保持纯代理；身份、在效角色显式操作许可、原有管理入口条件与个人偏好self-only不可绕过。管理员身份仅由在效显式 PLATFORM_ADMIN 角色派生，不因历史账号标记或任意role名获管理权限。collectionName仅固定别名转换，维度严格匹配，任意物理目标拒绝；新授权失败不得回退旧前后缀角色策略，退役另行公告。
 
 #### Scenario: 旧客户端数量和别名
 - **WHEN** 获准旧房源查询缺省数量或提交受支持工具topK
 - **THEN** 保留旧20+20/最终10或工具最终topK语义并生成合法重排池，非法数量/集合/维度明确拒绝
 
-#### Scenario: Administrator without a role manages a legacy endpoint
-- **WHEN** 有效businessAdmin无任何角色但有已登记空间管理权限调用旧管理REST
-- **THEN** 按可信管理许可准入，不因缺ADMIN roleCode拒绝；个人Memory跨owner仍拒绝
+#### Scenario: Legacy management requires explicit effective role permission
+- **WHEN** 已认证用户调用旧空间管理REST，而账号仅有历史管理员标记、无在效角色，或对应管理操作未获显式授予
+- **THEN** 拒绝管理操作；明确获授管理许可且满足原管理入口条件的用户才可按实际范围访问，个人Memory跨owner仍拒绝
 
 ## ADDED Requirements
 

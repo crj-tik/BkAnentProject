@@ -1,6 +1,6 @@
 ## Context
 
-动机与范围见 proposal.md。本设计对应九份差量规范，只形成可评审的实施方案，不代表代码、部署或权限迁移已经完成。
+动机与范围见 proposal.md。本设计对应九份差量规范。原历史调查、迁移及验收事实保留。按用户后续确认的[纯角色正式方案](../../../docs/acceptance/user-organization-role-authorization.md)收敛冲突的规范性规则；旧 RAG 差量规范同步不代表其代码、实际消费者、部署或目标权限迁移已经验证。
 
 已核源码基线为 `dbc13db`：Auth 一般 principal 只有userId，权限判定混用精确码与前后缀；Gateway一次解析后Agent入口继续重复解析；Graph每节点、目录、工具和A2A输出存在真实Auth往返。Auth/Agent已有Redis依赖，但权限缓存、变更outbox和广播尚未接线；A2A beacon是Auth进程内Map。服务Ed25519密钥原语可以复用，LR-98要求协议标签隔离，独立RAG HMAC不能一起删除。
 
@@ -24,11 +24,11 @@ Interviewer已完整审阅51个main Java、4资源、10测试及3迁移；82项�
 
 ## Decisions
 
-### D1. 显式目录、业务管理员与角色组合
+### D1. 显式目录与纯角色组合
 
-增加 `auth_permission(permission_code, domain, operation, active, version)`、`auth_role_permission(role_id, permission_code)`、`auth_user_role(user_id, role_id, valid_from, valid_until, active)`，沿用auth_role的active/assignable/deleted。用户增加独立 `business_admin`，不是ADMIN角色隐式通配；普通用户的受限操作权限为有效角色与显式授权的并集。普遍面向有效登录用户的基础能力不进入权限目录，仍要求可信身份上下文及适用的owner/状态校验。初始迁移把现有ADMIN映射为business_admin，现有BROKER映射为有明确受限操作清单的角色，不给未知角色或任意前后缀追加权限。
+增加 `auth_permission(permission_code, domain, operation, active, version)`、`auth_role_permission(role_id, permission_code)`、`auth_user_role(user_id, role_id, valid_from, valid_until, active)`，沿用auth_role的active/assignable/deleted。所有用户的受限操作权限均为在效角色明确授予的有效权限去重并集。管理员身份仅由在效显式 PLATFORM_ADMIN 角色派生；历史 `business_admin` 字段仅作受控迁移和审计，不参与正常授权。普遍面向有效登录用户的基础能力不进入权限目录，仍要求可信身份上下文及适用的owner/状态校验。历史初始迁移曾保留 ADMIN/BROKER 映射，现行切换须逐项对账并显式配置实际角色授权；已生效纯角色策略是正式运行前置。不给未知角色或任意前后缀追加权限，不因新增目录项自动扩权。
 
-权限目录只登记默认不向所有有效登录用户开放、必须显式授予的受限能力；不按接口、CRUD、Graph节点或subAgent拆码。管理API可以调整受限操作的角色组合和用户授予，不能创建未落地工具的任意可执行码。所有关联有审计。管理员可使用全部已登记有效受限操作，但实际资源范围仍由领域决定。Memory self-only不例外，服务调用ACL也不因业务管理员扩大。
+权限目录只登记默认不向所有有效登录用户开放、必须显式授予的受限能力；不按接口、CRUD、Graph节点或subAgent拆码。管理API可以调整受限操作的角色组合和用户授予，不能创建未落地工具的任意可执行码。所有关联有审计。管理入口同时要求 Auth 派生的在效显式 PLATFORM_ADMIN 角色身份与入口精确管理权限。所有用户（含管理员）只使用显式获授的受限操作，实际资源范围仍由领域决定。Memory self-only不例外，服务调用ACL也不因业务管理员扩大。
 
 逐项复核当前目录与调用点后，将26个普遍基础动作归入“签名身份+适用资源关系/状态检查”，不再作为权限授予：`agent.chat.use`、`agent.workflow.read`、`agent.workflow.artifact.read`、`listing.read/create/update.own`、`customer.read/create/update.own/follow.read.own/follow.write.own/favorite.read.own/favorite.write.own/match.own`、`compare.report.create/read.own`、`media.task.read.own`、`notification.message.read.own/mark-read.own`、`interview.initiate/read/respond/end`、`memory.read/write/search`。其余121个现有目录码均归为受限拦截点，保留精确码和显式授予。受限示例包括 `agent.governance.read/manage`、`agent.audit.read/manage`、受策略限制的 `agent.workflow.invoke.<domain>`、跨资源或敏感MCP能力、访谈协助/报告/资产发布与重评、Memory跨用户共享/删除/治理、Auth管理、签章、付费媒体生成及通知发送。新增业务码仍须记录限制理由、入口、owner关系和状态规则；`.own` 本身不决定是否免码。
 
@@ -38,9 +38,9 @@ Auth签名 `AuthorizationContext.allowedOperations` 携带当前有效受限权�
 
 ### D2. MySQL授权版本与Redis不可变快照
 
-新增每用户 `auth_user_authorization_state(user_id, permission_revision, credential_epoch, status)`；角色权限、角色停用影响用户及管理员标记/用户授予变化在同一短事务递增受影响用户revision。目录变更同样更新受影响用户（包括business_admin）。初期用户规模按事务内批量更新实现，后期才拆全局策略epoch，避免现在引入多种版本组合。事务锁按userId排序；每次变更写 `auth_authorization_outbox(event_id, affected_users, revisions, reason, committed_at, status, attempts, lease_epoch)` 和审计。
+新增每用户 `auth_user_authorization_state(user_id, permission_revision, credential_epoch, status)`；角色权限、角色停用和用户角色授予变化（含管理员角色授予/撤回）在同一短事务递增受影响用户revision。目录变更同样更新实际受影响用户，不以历史管理员标记扩权。初期用户规模按事务内批量更新实现，后期才拆全局策略epoch，避免现在引入多种版本组合。事务锁按userId排序；每次变更写 `auth_authorization_outbox(event_id, affected_users, revisions, reason, committed_at, status, attempts, lease_epoch)` 和审计。
 
-Redis使用用户hash-tag：`authz:{userId}:head` 保存revision/credentialEpoch/status、permissionHash与独立签名的新鲜度证明；`authz:{userId}:snapshot:<revision>` 仅保存稳定去重权限、businessAdmin、catalogVersion、最早授予截止grantDeadline、contentHash与Auth签名，不含可滑动的签发时间或缓存TTL。Auth先写不可变snapshot，随后Lua条件更新head（revision只增，等版只允许相同permissionHash以及更晚的真实核验时刻），再通知。head和snapshot同用户slot；缺snapshot不能指向该revision。只有Auth写这些key和发布指定通知channel；消费者只允许精确namespace读和指定channel订阅，禁止写/TTL修改/PUBLISH/SPUBLISH及其他channel访问，使用独立Redis账号与受保护连接。
+Redis使用用户hash-tag：`authz:{userId}:head` 保存revision/credentialEpoch/status、permissionHash与独立签名的新鲜度证明；`authz:{userId}:snapshot:<revision>` 仅保存稳定去重权限、由在效显式管理员角色派生的 businessAdmin、catalogVersion、最早授予截止grantDeadline、contentHash与Auth签名，不含可滑动的签发时间或缓存TTL。Auth先写不可变snapshot，随后Lua条件更新head（revision只增，等版只允许相同permissionHash以及更晚的真实核验时刻），再通知。head和snapshot同用户slot；缺snapshot不能指向该revision。只有Auth写这些key和发布指定通知channel；消费者只允许精确namespace读和指定channel订阅，禁止写/TTL修改/PUBLISH/SPUBLISH及其他channel访问，使用独立Redis账号与受保护连接。
 
 snapshot内容不因读取改变；Redis回收TTL属于缓存存储属性，过期同版可从MySQL重建完全相同内容/hash。新鲜度证明与请求context可以再次签发，但不能改变snapshot内容或延长已建立run的hard deadline。grantDeadline是最早有效授予变化点，过期授予既用MySQL定时处理发布失效事件，也靠有效期本地阻断。旧snapshot不作为新入口准入。角色批量变更、权限停用和access/logout/账号状态变更都在MySQL登记版本事件；logout第一版递增该用户credentialEpoch，使该用户所有已有运行上下文要求重新认证，同时仍仅按既有协议吊销提交的token。其他设备尚有效access/refresh可以重新认证建立新上下文：这不是“全设备退出”。同一logout请求以撤销token摘要幂等，不能反复增加epoch制造失效风暴。
 
@@ -52,7 +52,7 @@ snapshot内容不因读取改变；Redis回收TTL属于缓存存储属性，过�
 
 ### D3a. Auth是用户到经纪人身份映射的唯一真源（用户已选择）
 
-增加Auth管理的userId→brokerId显式映射表，一种身份类型同一时刻最多归属一个Auth用户；创建、替换、撤销必须经过独立管理权限、审计、单调permissionRevision和授权outbox。业务域只相信签名AuthorizationContext中的BROKER映射，不以相同数字、roleCode、request body或LLM参数推断。映射未配置、签名上下文已过期/变更或本地状态DIRTY时，经纪人私有范围拒绝；业务管理员可按登记的businessAdmin范围管理业务数据，但不能伪造broker身份或读取他人个人Memory。后续EMPLOYEE等身份类型需在对应领域核实后再登记，不由本决定自动推出。
+增加Auth管理的userId→brokerId显式映射表，一种身份类型同一时刻最多归属一个Auth用户；创建、替换、撤销必须经过独立管理权限、审计、单调permissionRevision和授权outbox。业务域只相信签名AuthorizationContext中的BROKER映射，不以相同数字、roleCode、request body或LLM参数推断。映射未配置、签名上下文已过期/变更或本地状态DIRTY时，经纪人私有范围拒绝；具有明确业务操作许可的用户可按领域核准范围管理业务数据；businessAdmin 仅代表在效管理员角色身份，不能代替业务范围许可、伪造broker身份或读取他人个人Memory。后续EMPLOYEE等身份类型需在对应领域核实后再登记，不由本决定自动推出。
 
 一期默认：入口建立固定 `runHardDeadline=min(entryAuthenticatedAt+300秒, accessExpiresAt, grantDeadline)`，且快照没有授予截止时该项视为无穷。每次域context期限 `min(parentContextExpiresAt, runHardDeadline, 当前grantDeadline, verifiedAt+300秒)`；专用请求绑定证明期限 `min(now+60秒, contextExpiresAt)`。同run版本刷新或新鲜证明签发只更新版本和new-check时刻，不重置runHardDeadline；原有较早授权截止也不能因权限新增自动延长。自动刷新需仍有效的真实交互凭据或未到期父委托，不能从owner/run/旧版本号生成新凭据。停止/重启、run硬到期或原access到期后要求原用户新的认证续接，保留当前任务待续接事实，不盲重发。长访谈前端可用仍有效登录session在认证领取端刷新自己的参与票，不通过模型续票。
 
@@ -86,7 +86,7 @@ Pub/Sub只加速，不作为唯一可靠交付。Auth每5秒对活跃缓存head�
 
 新增版本化原生Dubbo授权RPC `validateDelegation(parentContext, binding, callerProof)`，供尚未迁移为本地验证的MCP/业务执行边界使用一次。**Agent-to-Agent A2A 采用请求级本地验证**：Supervisor入口取得并绑定Auth签名的`AuthorizationContext`与`AuthzFreshness`；Agent对每个实际JSON-RPC请求构造窄`DelegationBinding`（稳定CapabilityId/动作标识、若命中受限拦截点则带精确权限码、caller/audience、actor、run/task、requestId、精确bodyHash、policyDigest、nonce、期限），再用Agent服务Ed25519 key对父context与binding签署`CallerProof`。接收端在官方TaskStore/Queue前本地验证Auth的context/freshness签名、Agent caller proof、请求方法/ID/task/body/audience、动作分类、受限权限（仅受限时）、nonce与期限，不调用Auth；基础动作仍需验有效身份并由目标域核资源关系/状态。Agent只在已存在的Graph规划刷新边界发现DIRTY/过期时调用Auth refresh，之后新的子调用使用更新后的同run context。每个流事件只检查已建立的本地lease与输出/来源条件，不发Auth请求。binding仅包含可信配置确定的动作分类和必要权限码，不从正文userId/role/admin字段构造actor或权限。MCP/业务RPC完成独立迁移后采用同一分类与请求证明协议；不得因A2A方案放宽Memory/RAG owner、来源、grant、业务状态、审批或执行租约检查。
 
-登录/login、refresh、me及UserManagement的单role准入同步迁至businessAdmin+有效角色集合；旧roleCode仅兼容展示，不决定新授权，也不继续只准ADMIN/BROKER。RAG版本化principal/scope新增permissionRevision/credentialEpoch/businessAdmin及明确操作集合与受权业务范围，保留独立HMAC但两侧同步DTO/算法域版本。businessWideRead/activeOnly由领域根据新授权事实签发，RAG独立验证事实和空间操作交集，不把某个任意角色名字解释成管理员；legacy ADMIN/BROKER只作受控迁移映射，普通用户房源可读仍默认ON_SALE。管理员无role也可正常管理业务空间，个人Memory仍self-only。旧REST的“ADMIN唯一管理”改为受信businessAdmin管理许可，不根据普通user参数扩大。
+登录/login、refresh、me及UserManagement按真实账号认证和在效角色集合处理；管理员身份仅由在效显式 PLATFORM_ADMIN 角色派生，无角色合法账号可正常认证但不获受限权限，管理入口还要求精确管理权限。旧roleCode及历史标记仅供兼容展示或受控迁移，不决定新授权、也不继续只准ADMIN/BROKER。RAG版本化principal/scope新增permissionRevision/credentialEpoch/businessAdmin及明确操作集合与受权业务范围，保留独立HMAC但两侧同步DTO/算法域版本。businessAdmin 如保留为签名兼容字段，仅表示 Auth 派生的在效显式管理员角色身份，不代替角色显式权限。businessWideRead/activeOnly由领域依据明确业务操作许可和实际资源范围签发，RAG独立验证事实与空间操作交集；未获业务全读许可的获准用户默认仅ON_SALE，明确全读许可仍只适用未删除且符合实际范围的资源。legacy ADMIN/BROKER只作受控迁移。空间管理和旧REST仍须精确角色权限及原有管理入口条件，不按历史标记、任意角色名或普通user参数扩大；个人Memory仍self-only。此处不宣称完成实际 RAG 消费或部署。
 
 现有A2A专用transport承载新上下文，wire v2并行迁移；guard仍在官方TaskStore/queue前做请求和owner/caller/context检查。send/stream/get/cancel/resubscribe 每个请求携带有效父 context 与新的请求证明，由接收端本地验签；请求 proof 绑定实际序列化 body，不能跨请求复用。Agent 不再为每次 A2A 派发向 Auth 签发 beacon，也不向子 Agent 发送用户 bearer；Auth 仅在入口授权和 Graph 规划刷新时调用。启用版本化模式时，接收端使用共享 SQL 状态原子消费 nonce、持久保存 taskId→actor/caller/A2A-context/run/session 所有权，并按task+nonce建立有界在途预留；get/cancel/resubscribe只核对已有的完整owner tuple，不能从taskId创建身份。预留期限不超过签名context/freshness硬截止，只有转发与原执行命令都结束后才能按原nonce条件释放；DB不可用或迁移缺失时新模式启动失败。线程、工具和 SSE 回调仍只使用进程内已验证 lease。官方 SDK TaskStore/QueueManager 当前仍为内存实现，因此服务重启后任务/队列可能返回not-found；owner记录不会重建执行上下文或让taskId恢复身份。授权材料不进入 A2A body、模型 metadata 或 checkpoint。能力操作从 Agent 可信 CapabilityId 映射取得，actor 始终取自 Auth 签名 context；结构化业务正文中的 userId/admin/role 声明不改变身份。
 
@@ -126,7 +126,7 @@ InterviewMcpTools当前6个普通@Tool无真实provider bean，先完成明确To
 
 ### D9. Supervisor资源与执行边界修正
 
-统一chat、sync/async、continuation/approval、SSE、audit、query的持久session owner核查。run幂等注册以actor+session+requestId定位并比较规范化输入/policy hash，重复不同正文/会话返回409。已完成/unknown工具保持原call关联；当前结果读取仍做资源/来源核验，不因先前成功绕过。管理员业务诊断全读走独立管理permission并审计，不允许ordinary audit无筛选查全局，不把诊断权扩至Memory私有正文。
+统一chat、sync/async、continuation/approval、SSE、audit、query的持久session owner核查。run幂等注册以actor+session+requestId定位并比较规范化输入/policy hash，重复不同正文/会话返回409。已完成/unknown工具保持原call关联；当前结果读取仍做资源/来源核验，不因先前成功绕过。业务诊断全读须独立管理permission、实际业务范围及原有入口条件并审计，不允许ordinary audit无筛选查全局，不把诊断权扩至Memory私有正文。
 
 将目录能力->授权策略改为可信配置中的稳定CapabilityId分类：A2A按agentId，MCP按server+tool，本地工具按tool；限制明确时再映射到Auth已登记精确权限码。基础能力须显式标记为仅需已绑定身份上下文，并由目标域检查owner/状态；受限能力须具备权限码映射及有效签名授权。不得从首domain、Agent Card声明、模型参数、server.read或chat.use推导分类或权限。缺少分类的能力隐藏，直接调用也拒绝；管理员身份不生成通配操作。动态目录每轮按当前发现结果、本地身份上下文和受限权限集合生成。Graph仅在已有run重新进入业务Model时读一次签名head；同版更新本地freshness后复用会话，版本变化时对原run/session签名refresh并在其后刷新目录，节点/工具/子Agent不逐个请求Auth。审批原call/args hash、run租约/cancel、预算/副作用账本仍实时守卫，新增transition同步KI-2回归。
 
@@ -157,11 +157,11 @@ GET monitor/replies和POST turns等用专用x-ticket头+可信context核user/pur
 
 ### D12. 私有和公开资产分轨，报告有来源授权
 
-新增asset `visibility=PRIVATE|PUBLISHED`、publication revision、approved_by、脱敏投影/内容hash；默认PRIVATE。评级L2/L3是质量条件非发布许可，显式asset.publish+来源范围核查后才公开。本人参与者和管理员业务全读访问私有业务资料，raw话轮仅受权域内保留；个人Memory存副本仍owner-only，不能使用访谈管理员范围反查私有Memory。
+新增asset `visibility=PRIVATE|PUBLISHED`、publication revision、approved_by、脱敏投影/内容hash；默认PRIVATE。评级L2/L3是质量条件非发布许可，显式asset.publish+来源范围核查后才公开。本人参与者及经明确授予业务读取权限并符合领域范围的用户访问私有业务资料，raw话轮仅受权域内保留；个人Memory存副本仍owner-only，不能使用访谈业务读取范围反查私有Memory。
 
 报告提交验证case存在、asset同case、session关联与允许的源状态，记录真实source contentHash/revision/publication policy。`inputSnapshotHash`包含这些源事实和报告模板版本，不仅ID。worker只按已接受任务来源执行，模型之前再核源可用与脱敏，提交报告及最终公开读取重新核source/visibility。MySQL短事务获取lease epoch，事务外模型调用，最终CAS和报告唯一键以当前epoch/源版本提交，迟到失败也不能把新任务写成RETRYABLE。用户离线不自动取消已接受任务，但撤回/删除/来源变更阻止继续用正文及公开发布。
 
-上传实际调用Sanitizer，不用`String sanitized=content`；缺脱敏字段不回退raw入模型，旧未知数据隔离待治理。用户明确公开只读MCP保留。仅公共投影的报告/asset列表、详情、搜索与公开结果复用要求PUBLISHED、L2/L3和有效源；本人参与者/管理员的私有业务详情与获准私有报告生成不要求PUBLISHED，但仍查各自操作、资源、关联、脱敏及源状态。公开只读无需个人委托，但仍要求清单登记的调用服务/接口和当前公开政策；上传/报告生成等写操作必须用户上下文，不因“无私有数据”免除调用服务认证。上传仍只新增，报告生成是受权后台任务，不解释成纯读取。重评级核真实metadata和证据，不固定true升公开等级。外部原文、派生结果与Memory授权共享各有政策，不自动授予跨owner Memory grant。
+上传实际调用Sanitizer，不用`String sanitized=content`；缺脱敏字段不回退raw入模型，旧未知数据隔离待治理。用户明确公开只读MCP保留。仅公共投影的报告/asset列表、详情、搜索与公开结果复用要求PUBLISHED、L2/L3和有效源；本人参与者/经明确许可且符合领域范围的用户的私有业务详情与获准私有报告生成不要求PUBLISHED，但仍查各自操作、资源、关联、脱敏及源状态。公开只读无需个人委托，但仍要求清单登记的调用服务/接口和当前公开政策；上传/报告生成等写操作必须用户上下文，不因“无私有数据”免除调用服务认证。上传仍只新增，报告生成是受权后台任务，不解释成纯读取。重评级核真实metadata和证据，不固定true升公开等级。外部原文、派生结果与Memory授权共享各有政策，不自动授予跨owner Memory grant。
 
 ### D13. 操作迁移清单与停用门禁
 
