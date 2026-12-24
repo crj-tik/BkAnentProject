@@ -32,3 +32,9 @@ The API SHALL preserve the current Marketing application and internal queue boun
 #### Scenario: The old generic Studio action is requested
 - **WHEN** a caller requests a new generic publish-plan command
 - **THEN** the retired command SHALL be unavailable and SHALL NOT write a plan, confirm an application or enqueue a message
+
+#### Scenario: Existing private business files and bound media task projections
+- **WHEN** an authenticated caller registers, uploads or reads an existing business-domain file, or queries a media batch in the existing material workflow
+- **THEN** the current domain SHALL enforce the exact actor, resource, applicable version and operation boundaries; a Studio work or artifact identifier SHALL NOT grant access to a private file, unbound media task or provider URL
+- **AND** an old Studio media result SHALL expose only its safe historical status, without treating that status as live generation, file access or authority to execute
+- **AND** this edition SHALL NOT introduce a generic Studio attachment store; actual target media storage readiness and deployment remain separate from task projection acceptance

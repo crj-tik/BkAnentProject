@@ -135,13 +135,13 @@ baseArtifactRefs 由服务端检查 owner/work/series/version/revisionId并装�
 
 ## 未完成对接
 
-旧版账号发布和选定结算不再作为实施范围；现行 V2 发布证据与原计划差异见 [Studio 核对表](../openspec/changes/implement-studio-v2/current-entry-audit.md)。保留直写的现行范围见核对表；Studio 到原访谈的可信关联、明确的受保护文件及媒体投影、工作和待决策的列表边界仍按各自待定范围处理。`/works/{id}/interview-entry`、`/files/{id}/content` 当前不存在；不得提供公开存储或 ticket URL 作为替代。
+旧版账号发布和选定结算不再作为实施范围；现行 V2 发布证据与原计划差异见 [Studio 核对表](../openspec/changes/implement-studio-v2/current-entry-audit.md)。保留直写的现行范围见核对表；Studio 到原访谈的可信关联、工作和待决策的列表边界仍按各自待定范围处理；受保护文件和媒体投影按确认的现行领域入口处理。`/works/{id}/interview-entry`、`/files/{id}/content` 当前不存在；不得提供公开存储或 ticket URL 作为替代。
 
 访谈使用现行本人的授权场次列表、按用途领取内存凭据，并从 `GET /interviews/{sessionId}/replies/{reqId}` 读取原请求。新话轮优先读取持久回执；旧话轮只读现有原答复或原有会话缓存，未完成事实不补造。查询不会推进状态或调用模型；找不到或结果未明不能换新编号盲重发。见[客户端契约](interview-credential-client-contract.md)及[实际验收](../openspec/changes/implement-studio-v2/interview-receipt-acceptance.md)。本轮未建立 Work 与访谈场次绑定，5.2 尚未关闭。
 
 ## 现行私有资料和媒体历史
 
-工作内 `media.task` 是本人旧媒体成果的只读状态视图，不提供文件、真实生成任务授权或可执行动作。不能用普通 Studio 工件号访问媒体对象库；当前真实媒体批次仍在营销素材流程按已绑定批次读取。本人 Listing 对比报告/PDF、营销确切私有 PNG 和访谈私有资料维持各自保护入口，见[5.3 隔离证据](../openspec/changes/implement-studio-v2/protected-assets-acceptance.md)。访谈资料 POST 是结构化 JSON，不提供原文下载；尚未提供通用工作附件。
+工作内 `media.task` 是本人旧媒体成果的只读状态视图，不提供文件、真实生成任务授权或可执行动作。不能用普通 Studio 工件号访问媒体对象库；当前真实媒体批次仍在营销素材流程按已绑定批次读取。本人 Listing 对比报告/PDF、营销确切私有 PNG 和访谈私有资料维持各自保护入口，见[5.3 隔离证据](../openspec/changes/implement-studio-v2/protected-assets-acceptance.md)。访谈资料 POST 是结构化 JSON，不提供原文下载；首版按用户确认不新增通用工作附件；实存储和目标 Media 运行验收仍为独立部署门禁（KI-239），不由 Studio 历史状态和签名投影测试替代。
 
 ## 发布、验证与回退
 

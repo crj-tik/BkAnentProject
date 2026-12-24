@@ -31,7 +31,7 @@
 
 - [x] 5.1 Expose contract status-check separately from actual clause review/evidence and missing-document outcomes.
 - [ ] 5.2 Implement authorized interview entry recovery and reliable turn-receipt contract without exposing persistent tickets.
-- [ ] 5.3 Provide protected file registration/upload/read and media-task projections with actual access boundaries.
+- [x] 5.3 按确认的首版复用现行业务域私有文件登记、上传和读取、本人 Media 原批次任务状态和证据的受保护入口；Studio 旧媒体只读安全历史，不新增通用工作附件、任意 URL 或裸任务读取。实际 MinIO 与目标 Media 部署联验保留为 KI-239 独立部署门禁。[隔离证据与边界](protected-assets-acceptance.md)。
 - [ ] 5.4 Provide needed professional pagination/metadata and full capability coverage with actual provider modes.
 
 ## 6. Delivery
