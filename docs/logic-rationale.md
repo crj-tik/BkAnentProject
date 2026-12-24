@@ -1870,6 +1870,8 @@
 
 **设计位置**：[客源身份与联系方式](../openspec/changes/align-customer-matching-boundaries/design.md)。同一档案支持买方、业主双角色，各经纪人的房源可以复用业主引用。重复登记不改变已有负责人和读取权限。
 
+**2026-12-24 用户确认（1.3）**：允许普通档案无证先建，正式证件核验证据唯一；两份无证主档竞争同一证件只允许一份核验证据，失败主档不冒称正式身份、不猜并吞历史。现行临时组合与正式补证关联、原预约/实看历史和窄跨经纪归档已在 [1.3 独占原生验收](../openspec/changes/align-customer-matching-boundaries/evidence/1.3-temporary-buyer-formal-identity.md) 通过；独立正式登记请求及结果 Schema 留 1.5，不改变 1.4 经纪人手机号唯一约束。
+
 **关联**：LR-199、KI-299、KI-300。
 
 ## LR-201 同一人员档案承载多业务角色，房源分别归负责经纪人

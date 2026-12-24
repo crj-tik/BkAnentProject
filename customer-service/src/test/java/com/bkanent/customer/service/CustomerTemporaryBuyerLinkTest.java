@@ -74,6 +74,21 @@ class CustomerTemporaryBuyerLinkTest {
                 INSERT INTO customer_profile VALUES
                 (9,'CUSTOMER','Synthetic Person',21,41,0,0),(10,'CUSTOMER','Synthetic Person',22,42,0,0)
                 """);
+        // 本测试的独立合成正式角色及原公司证据；MySQL 真源由既有受管角色迁移及实际建档写入。
+        jdbc.execute("""
+                CREATE TABLE customer_profile_role(profile_id BIGINT,role_code VARCHAR(16),owner_user_id BIGINT,
+                    broker_id BIGINT,role_version BIGINT,PRIMARY KEY(profile_id,role_code))
+                """);
+        jdbc.update("INSERT INTO customer_profile_role VALUES (9,'CUSTOMER',21,41,1),(10,'CUSTOMER',22,42,1)");
+        for (String suffix : List.of("creation_origin", "original_store")) {
+            Path migration = Path.of("sql/migrations/20261216_customer_profile_" + suffix + ".sql");
+            if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
+            new ResourceDatabasePopulator(new FileSystemResource(migration)).execute(db);
+        }
+        jdbc.update("""
+                INSERT INTO customer_profile_creation_origin(profile_id,company_id,actor_user_id,responsible_broker_id,
+                    initial_identity_revision,created_ms,ingress_binding_sha256,signed_scope_sha256) VALUES(9,50,21,41,0,1,?,?)
+                """, "a".repeat(64), "b".repeat(64));
         for (String suffix : List.of("identity_attestation", "temporary_buyer", "actual_viewing", "temporary_actual_viewing", "temporary_buyer_link")) {
             Path migration = Path.of("sql/migrations/20261209_customer_" + suffix + ".sql");
             if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
@@ -593,7 +608,54 @@ class CustomerTemporaryBuyerLinkTest {
 
     private org.springframework.test.web.servlet.ResultActions archive(String ref, String body, long user, long broker,
                                                                       List<String> grants) throws Exception {
-        return mvc.perform(signed(BASE + "/" + ref + "/identity-archive", body, user, broker, grants));
+        return archiveWithCompany(ref, body, user, broker, 50L, grants);
+    }
+
+    private org.springframework.test.web.servlet.ResultActions archiveWithCompany(String ref,String body,long user,long broker,
+                                                                                  Long company,List<String> grants) throws Exception {
+        var identities = new java.util.HashMap<String,Long>();
+        identities.put("BROKER",broker);
+        if (company != null) identities.put(AuthzContract.COMPANY_IDENTITY,company);
+        return mvc.perform(CustomerSignedHttpFixture.signed(keys,"POST",BASE + "/" + ref + "/identity-archive",
+                body,user,identities,grants));
+    }
+
+    @Test
+    void archiveRequiresActualCurrentBuyerRoleAndMatchingCompanyWithoutRevealingIdentity() throws Exception {
+        var payload = form("company-scope", NAME, PHONE, DOCUMENT, true, true);
+        // 无签名公司、不同公司及后来失去可信原公司均不得建立跨经纪关联，统一拒绝回执。
+        String noCompany=archiveWithCompany(other,payload,22,42,null,ARCHIVE_GRANTS)
+                .andExpect(status().isConflict()).andReturn().getResponse().getContentAsString();
+        assertThat(archiveWithCompany(other,payload,22,42,51L,ARCHIVE_GRANTS)
+                .andExpect(status().isConflict()).andReturn().getResponse().getContentAsString()).isEqualTo(noCompany);
+        jdbc.update("UPDATE customer_profile_creation_origin SET company_id=51 WHERE profile_id=9");
+        assertThat(archive(other,payload,22,42,ARCHIVE_GRANTS).andExpect(status().isConflict())
+                .andReturn().getResponse().getContentAsString()).isEqualTo(noCompany);
+        jdbc.update("DELETE FROM customer_profile_creation_origin WHERE profile_id=9");
+        assertThat(archive(other,payload,22,42,ARCHIVE_GRANTS).andExpect(status().isConflict())
+                .andReturn().getResponse().getContentAsString()).isEqualTo(noCompany);
+        jdbc.update("""
+                INSERT INTO customer_profile_original_store(profile_id,profile_type,company_id,store_org_id,initial_owner_user_id,
+                    initial_broker_id,initial_identity_revision,created_ms,ingress_binding_sha256,signed_scope_sha256)
+                VALUES(9,'CUSTOMER',50,81,21,41,0,1,?,?)
+                ""","c".repeat(64),"d".repeat(64));
+        jdbc.update("""
+                INSERT INTO customer_profile_creation_origin(profile_id,company_id,actor_user_id,responsible_broker_id,
+                    initial_identity_revision,created_ms,ingress_binding_sha256,signed_scope_sha256)
+                VALUES(9,51,21,41,0,1,?,?)
+                ""","a".repeat(64),"b".repeat(64));
+        archive(other,payload,22,42,ARCHIVE_GRANTS).andExpect(status().isConflict());
+        jdbc.update("UPDATE customer_profile_creation_origin SET company_id=50 WHERE profile_id=9");
+        jdbc.update("UPDATE customer_profile_role SET owner_user_id=22 WHERE profile_id=9");
+        archive(other,payload,22,42,ARCHIVE_GRANTS).andExpect(status().isConflict());
+        link(own,form("drift",NAME,PHONE,DOCUMENT,true,true),21,41,GRANTS).andExpect(status().isConflict());
+        assertThat(count("customer_temporary_buyer_link")).isZero();
+        assertThat(count("customer_temporary_buyer_link_receipt")).isZero();
+        jdbc.update("UPDATE customer_profile_role SET owner_user_id=21 WHERE profile_id=9");
+        archive(other,payload,22,42,ARCHIVE_GRANTS).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.formalBuyerId").doesNotExist());
+        assertThat(count("customer_temporary_buyer_link")).isOne();
+        assertThat(count("customer_temporary_buyer_link_receipt")).isOne();
     }
 
     private void formalTrip(String trip, String command, long owner, long broker, long recorded) {

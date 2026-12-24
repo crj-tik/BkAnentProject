@@ -1,5 +1,6 @@
 package com.bkanent.customer.service;
 
+import com.bkanent.common.authz.AuthzContract;
 import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzRequestScope;
@@ -23,6 +24,7 @@ import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.Base64;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.UUID;
 
 /** Records an explicit, scoped human document check; never reports official identity verification. */
@@ -247,6 +249,7 @@ public class CustomerIdentityAttestationService {
                 || !CustomerTemporaryBuyerService.name(observedName).equals(CustomerTemporaryBuyerService.name(profile.name()))) {
             throw conflict();
         }
+        requireCurrentTemporaryLinkScope(id, false);
         AuthzRequestScope.requireOperation(CustomerTemporaryBuyerLinkService.LINK);
         return new SigningParty(id, evidence.id(), profile.revision());
     }
@@ -273,8 +276,40 @@ public class CustomerIdentityAttestationService {
                 || !CustomerTemporaryBuyerService.name(observedName).equals(CustomerTemporaryBuyerService.name(profile.name()))) {
             throw conflict();
         }
+        requireCurrentTemporaryLinkScope(id, true);
         AuthzRequestScope.requireOperation(CustomerTemporaryBuyerLinkService.RESTRICTED_ARCHIVE);
         return new SigningParty(id, evidence.id(), profile.revision());
+    }
+
+    private void requireCurrentTemporaryLinkScope(long id, boolean restrictedArchive) {
+        // 正式档已在本次事务锁定。核对当前买方角色真源与兼容主档，不由旧身份凭证推导现负责人。
+        record BuyerRole(Long profileOwner, Long profileBroker, String role, Long owner, Long broker, Long version) {}
+        var roles = jdbc.query("""
+                SELECT p.owner_user_id,p.broker_id,r.role_code,r.owner_user_id,r.broker_id,r.role_version
+                FROM customer_profile p LEFT JOIN customer_profile_role r ON r.profile_id=p.id
+                WHERE p.id=? AND p.deleted=0 AND p.profile_type='CUSTOMER'
+                """, (r, n) -> new BuyerRole(r.getObject(1, Long.class), r.getObject(2, Long.class),
+                r.getString(3), r.getObject(4, Long.class), r.getObject(5, Long.class), r.getObject(6, Long.class)), id);
+        if (roles.size() != 1) throw conflict();
+        var role = roles.get(0);
+        if (!"CUSTOMER".equals(role.role()) || role.version() == null || role.version() < 1
+                || !Objects.equals(role.owner(), role.profileOwner()) || !Objects.equals(role.broker(), role.profileBroker())) {
+            throw conflict();
+        }
+        boolean own = role.owner() != null ? role.owner() == AuthzRequestScope.actorId()
+                : Objects.equals(role.broker(), AuthzRequestScope.businessIdentity("BROKER"));
+        if (own) return; // 本人原经办路径不需要推测旧档案没有记录的公司事实。
+        if (!restrictedArchive) throw conflict();
+        // 跨经纪窄归档必须核实正式买方原公司。缺原店不等于缺公司；不同真源冲突亦不猜。
+        Long company = AuthzRequestScope.businessIdentity(AuthzContract.COMPANY_IDENTITY);
+        var origins = jdbc.query("""
+                SELECT company_id FROM customer_profile_creation_origin WHERE profile_id=?
+                UNION SELECT company_id FROM customer_profile_original_store WHERE profile_id=?
+                """, (r, n) -> r.getObject(1, Long.class), id, id);
+        // 沿用无法建立关联的统一冲突回执，不暴露他人档案、负责人或是否命中。
+        if (company == null || company <= 0 || origins.size() != 1 || !company.equals(origins.get(0))) {
+            throw conflict();
+        }
     }
 
     private Profile ownProfile(long id, String operation, boolean lock) {

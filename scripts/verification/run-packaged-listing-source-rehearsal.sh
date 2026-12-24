@@ -104,6 +104,10 @@ hr_combined_probe="${BK_HANDOFF_HR_COMBINED_NATIVE:-0}"
 hr_repeat_probe="${BK_HANDOFF_HR_SUCCESSOR_REUSE_NATIVE:-0}"
 customer_role11_probe="${BK_CUSTOMER_ROLE11_NATIVE:-0}"
 customer_match12_probe="${BK_CUSTOMER_MATCH12_NATIVE:-0}"
+customer_identity13_probe="${BK_CUSTOMER_IDENTITY13_NATIVE:-0}"
+[[ "$customer_identity13_probe" == 0 || ( "$customer_identity13_probe" == 1 && "$customer_match12_probe" == 0 ) ]] || exit 64
+# 复用已验证的四应用独占 MySQL/Redis、真实 Auth 自身身份与原生启动配置，不重复 1.2 业务。
+if [[ "$customer_identity13_probe" == 1 ]]; then customer_match12_probe=1; fi
 [[ "$customer_match12_probe" == 0 || ( "$customer_match12_probe" == 1 && "$mode" == --source-only
     && "$hr_repeat_probe" == 0 && "$hr_complete_probe" == 0 && "$store_save_probe" == 0
     && "$ucid45_probe" == 0 && "$registration_day_probe" == 0 ) ]] || exit 64
@@ -692,6 +696,10 @@ if [[ "$customer_match12_probe" == 1 ]]; then
     source "$p/packaged-customer-match12-native.sh"
     customer_match12_prepare
     customer_match12_redis
+    if [[ "$customer_identity13_probe" == 1 ]]; then
+        source "$p/packaged-customer-identity13-native.sh"
+        customer_identity13_prepare
+    fi
 elif "$live_sale"; then start_live_sale_dependencies; prepare_live_sale_yaml; fi
 if [[ "$promotion76_native" == 1 ]]; then
     if [[ "$studio41_approval_binding" == 1 ]]; then studio41_migration_rehearsal | tee -a "$logs/result.log"; fi
@@ -1371,6 +1379,16 @@ if [[ "$exact_viewing_anomaly" == 1 ]]; then
     # 合成管理员的完整签名权限快照大于默认传输值，只在本次隔离实例允许读取后按业务权限拒绝。
     isolated_customer_args+=(--spring.profiles.active=local,viewing-history-rehearsal --server.max-http-request-header-size=32KB)
 fi
+if [[ "$customer_identity13_probe" == 1 ]]; then
+    # 只接本轮当前真实预约、实看和归档入口实际使用的原领域服务。
+    for service in ListingDirectActualViewingRpcService ListingActualViewingRpcService ListingAppointmentHistoryRpcService ListingInquiryVerifyRpcService; do
+        endpoint="com.bkanent.common.rpc.$service"
+        for i in "${!unused[@]}"; do
+            if [[ "${unused[$i]}" == "-D$endpoint="* ]]; then unset 'unused[i]'; fi
+        done
+        unused+=("-D$endpoint=dubbo://[::1]:$listingrpc/$endpoint?serialization=fastjson2ctor")
+    done
+fi
 boot customer-service customer "$customerdb" "$customerport" "$customerrpc" "${unused[@]}" "${isolated_customer_rpcs[@]}" \
   "${hr_customer_rpc[@]}" "${inquiry_owner_verification_args[@]}" "${isolated_customer_args[@]}" "${hr_customer_props[@]}"
 beacon_override=()
@@ -1386,6 +1404,13 @@ elif [[ "$formal_appointment_day_probe" == 1 || "$hr_nonempty_probe" == 1 || "$h
              "$(names ListingTemporaryAppointmentRpcService)")
 else
     mapfile -O "${#unused[@]}" -t unused < <(names ListingTemporaryAppointmentRpcService ListingViewingAppointmentRpcService)
+fi
+if [[ "$customer_identity13_probe" == 1 ]]; then
+    endpoint=com.bkanent.common.rpc.ListingTemporaryAppointmentRpcService
+    for i in "${!unused[@]}"; do
+        if [[ "${unused[$i]}" == "-D$endpoint="* ]]; then unset 'unused[i]'; fi
+    done
+    unused+=("-D$endpoint=dubbo://[::1]:$customerrpc/$endpoint?serialization=fastjson2ctor")
 fi
 if [[ "$appointment_inbox" == 1 ]]; then boot_appointment_inbox; fi
 name=com.bkanent.common.rpc.CustomerProfileVerifyRpcService
@@ -1530,7 +1555,11 @@ if [[ "$registration_day_probe" == 1 && "$handoff_admin_probe" == 0 ]]; then
 fi
 if [[ "$customer_match12_probe" == 1 ]]; then
     boot_packaged_gateway
-    customer_match12_verify
+    if [[ "$customer_identity13_probe" == 1 ]]; then
+        customer_identity13_verify
+    else
+        customer_match12_verify
+    fi
     exit 0
 fi
 if [[ "$appointment_inbox" == 1 && "$derivative_inbox" == 0 && "$hr_trade_void_probe" == 0 && "$sales22_waitlist_probe" == 0 ]]; then
