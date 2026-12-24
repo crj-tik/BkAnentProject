@@ -21,6 +21,7 @@ class RoleAuthorizationManagementControllerTest {
     void setup() throws Exception {
         var fixture=new AuthorizationRepositoryTest(); fixture.setup();
         fixture.jdbc.update("INSERT INTO auth_permission VALUES ('auth.roles.manage','auth','roles.manage',1,4,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)");
+        fixture.jdbc.update("INSERT INTO auth_permission VALUES ('auth.business-identity.manage','auth','business-identity.manage',1,1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)");
         var properties=new AuthTokenProperties(); properties.setSecret("controller-test-secret");
         var tokens=new AuthTokenService(properties,new InMemoryTokenRevocationStore()); tokens.initialize();
         var account=new UserAccountEntity(); account.setId(3L); admin=tokens.issueAccessToken(account);
@@ -57,6 +58,24 @@ class RoleAuthorizationManagementControllerTest {
         mvc.perform(put("/auth/authorization/users/3/business-admin").header("Authorization","Bearer "+admin)
                 .contentType("application/json").content("{\"enabled\":false}"))
                 .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void brokerIdentityHttpRequiresMobileAndPrivateReadUsesSameExistingPermission() throws Exception {
+        String identity="/auth/authorization/users/1/broker-identity";
+        String mobile="/auth/authorization/users/1/broker-mobile";
+        mvc.perform(put(identity).header("Authorization","Bearer "+admin).contentType("application/json")
+                .content("{\"brokerId\":8101}")).andExpect(status().isBadRequest());
+        mvc.perform(put(identity).header("Authorization","Bearer "+admin).contentType("application/json")
+                .content("{\"brokerId\":8101,\"mobile\":\"+1 (202) 555-0147\"}")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.eventId").isString());
+        mvc.perform(get(mobile).header("Authorization","Bearer "+admin)).andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control","no-store")).andExpect(jsonPath("$.mobile").value("+12025550147"));
+        mvc.perform(get(mobile).header("Authorization","Bearer "+ordinary)).andExpect(status().isForbidden());
+        mvc.perform(put(identity).header("Authorization","Bearer "+admin).contentType("application/json")
+                .content("{\"brokerId\":null}")).andExpect(status().isOk());
+        mvc.perform(get(mobile).header("Authorization","Bearer "+admin)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.mobile").doesNotExist());
     }
 
     @Test

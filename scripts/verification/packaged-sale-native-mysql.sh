@@ -34,7 +34,15 @@ SH
     chmod u+x "$w/mysql-bin/mysql"
     # 先走真实受管清单（包含约束及触发器），不从 H2 改写 DDL。
     local init_root="$root"
-    if [[ "${BK_INTERVIEW_ADMIN_TICKET_MIGRATION_ONLY:-0}" == 1 ]]; then
+    if [[ "${BK_CUSTOMER_MOBILE14_MIGRATION_ONLY:-0}" == 1 ]]; then
+        # 仅独占旧 303 清单；本次升级不从原用户、角色、客户号码推测经纪手机。
+        init_root="$w/customer-mobile14-original-manifest"
+        mkdir -p "$init_root/docker/mysql"
+        ln -s "$root/sql" "$init_root/sql"
+        ln -s "$root/docker/mysql/checks" "$init_root/docker/mysql/checks"
+        [[ "$(awk -F '\t' '$1 ~ /^[0-9]+$/ {last=$1} END{print last}' "$root/docker/mysql/init-manifest.tsv")" == 3120 ]]
+        awk -F '\t' '$1!=3120' "$root/docker/mysql/init-manifest.tsv" > "$init_root/docker/mysql/init-manifest.tsv"
+    elif [[ "${BK_INTERVIEW_ADMIN_TICKET_MIGRATION_ONLY:-0}" == 1 ]]; then
         # 独占旧301清单，不启动任何旧应用；当前策略不允许旧弱凭据行为回退。
         [[ "$mode" == --interview-browser-auth ]]
         init_root="$w/interview-admin-ticket-original-manifest"

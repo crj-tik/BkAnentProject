@@ -274,14 +274,30 @@ public class RoleAuthorizationManagementService {
     }
 
     public BusinessIdentityChange setBrokerIdentity(String accessToken, long userId, Long brokerId) {
+        return setBrokerIdentity(accessToken, userId, brokerId, null);
+    }
+
+    public BusinessIdentityChange setBrokerIdentity(String accessToken, long userId, Long brokerId, String mobile) {
         return authenticated(accessToken, "auth.business-identity.manage", actor -> {
             requireActiveUser(userId);
             if (brokerId != null && brokerId <= 0) throw error(HttpStatus.BAD_REQUEST, "Invalid broker id");
+            if (brokerId == null && mobile != null) throw error(HttpStatus.BAD_REQUEST, "解绑不能同时登记手机号");
             List<Long> current = repository.jdbc().queryForList(
                     "SELECT identity_id FROM auth_user_business_identity WHERE user_id=? AND identity_type='BROKER'",
                     Long.class, userId);
             Long oldBrokerId = current.isEmpty() ? null : current.get(0);
-            if (Objects.equals(oldBrokerId, brokerId)) {
+            List<String> contacts = repository.jdbc().queryForList(
+                    "SELECT mobile_e164 FROM auth_broker_mobile WHERE user_id=?", String.class, userId);
+            String oldMobile = contacts.isEmpty() ? null : contacts.get(0);
+            if (oldBrokerId == null && oldMobile != null) throw error(HttpStatus.CONFLICT, "经纪身份与联系电话不一致");
+            // 新绑定一定有号码；旧身份缺号可保留并补登，更换经纪编号/调店不自动转让号码。
+            String nextMobile = brokerId == null ? null : mobile == null ? oldMobile : BrokerMobile.normalize(mobile);
+            if (oldBrokerId == null && brokerId != null && nextMobile == null) {
+                throw error(HttpStatus.BAD_REQUEST, "新经纪身份须登记手机号");
+            }
+            boolean identityChanged = !Objects.equals(oldBrokerId, brokerId);
+            boolean mobileChanged = !Objects.equals(oldMobile, nextMobile);
+            if (!identityChanged && !mobileChanged) {
                 return new BusinessIdentityChange(userId, brokerId, null, List.of());
             }
             if (brokerId != null && repository.jdbc().queryForObject("""
@@ -290,31 +306,81 @@ public class RoleAuthorizationManagementService {
                     """, Integer.class, brokerId, userId) != 0) {
                 throw error(HttpStatus.CONFLICT, "Broker identity is already assigned");
             }
+            if (nextMobile != null && repository.jdbc().queryForObject("""
+                    SELECT COUNT(*) FROM auth_broker_mobile WHERE mobile_e164=? AND user_id<>?
+                    """, Integer.class, nextMobile, userId) != 0) {
+                throw error(HttpStatus.CONFLICT, "手机号已登记");
+            }
             Instant effectiveAt = clock.instant();
-            // 快照先处理到期的目录边界；由同一个快照冻结真正紧邻改号之前的权限修订及目标用户公司。
             var previous = repository.snapshot(userId, effectiveAt).orElseThrow();
             Long company = previous.businessIdentities().get(com.bkanent.common.authz.AuthzContract.COMPANY_IDENTITY);
-            var result = repository.mutateUsers(List.of(userId), "BUSINESS_IDENTITY_CHANGED", false, jdbc -> {
-                jdbc.update("DELETE FROM auth_user_business_identity WHERE user_id=? AND identity_type='BROKER'", userId);
-                if (brokerId != null) jdbc.update("""
-                        INSERT INTO auth_user_business_identity(user_id,identity_type,identity_id)
-                        VALUES (?,'BROKER',?)
-                        """, userId, brokerId);
+            var result = repository.mutateUsers(List.of(userId),
+                    identityChanged ? "BUSINESS_IDENTITY_CHANGED" : "BROKER_MOBILE_CHANGED", false, jdbc -> {
+                if (identityChanged) {
+                    jdbc.update("DELETE FROM auth_user_business_identity WHERE user_id=? AND identity_type='BROKER'", userId);
+                    if (brokerId != null) jdbc.update("""
+                            INSERT INTO auth_user_business_identity(user_id,identity_type,identity_id)
+                            VALUES (?,'BROKER',?)
+                            """, userId, brokerId);
+                }
+                if (mobileChanged) {
+                    // 解绑原子释放当前唯一占用；历史值另存私有历史表，不删除原审计。
+                    jdbc.update("DELETE FROM auth_broker_mobile WHERE user_id=?", userId);
+                    if (nextMobile != null) {
+                        try {
+                            jdbc.update("INSERT INTO auth_broker_mobile(user_id,mobile_e164) VALUES (?,?)", userId,nextMobile);
+                        } catch (org.springframework.dao.DuplicateKeyException duplicate) {
+                            throw error(HttpStatus.CONFLICT, "手机号已登记");
+                        }
+                    }
+                }
             });
-            if (oldBrokerId != null) auditIdentity(actor, userId, oldBrokerId, "BROKER_IDENTITY_REMOVED", result.eventId());
-            if (brokerId != null) auditIdentity(actor, userId, brokerId, "BROKER_IDENTITY_ASSIGNED", result.eventId());
-            // 同一次管理事务保存原变更和权限版本，未知的旧任职起点不补；来源写失败则整笔回滚。
-            repository.jdbc().update("""
-                    INSERT INTO auth_broker_identity_history
-                        (event_id,subject_user_id,subject_company_id,operator_user_id,operator_revision,action_code,
-                         broker_before,broker_after,revision_before,revision_after,effective_at)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?)
-                    """, result.eventId(), userId, company, actor.userId(), actor.permissionRevision(),
-                    oldBrokerId == null ? "ASSIGN" : brokerId == null ? "REVOKE" : "REPLACE",
-                    oldBrokerId, brokerId, previous.permissionRevision(), result.versions().get(0).permissionRevision(),
-                    timestamp(effectiveAt));
+            if (identityChanged) {
+                if (oldBrokerId != null) auditIdentity(actor, userId, oldBrokerId, "BROKER_IDENTITY_REMOVED", result.eventId());
+                if (brokerId != null) auditIdentity(actor, userId, brokerId, "BROKER_IDENTITY_ASSIGNED", result.eventId());
+                // 同一次管理事务保存原业务身份事件；旧任职起点不补猜。
+                repository.jdbc().update("""
+                        INSERT INTO auth_broker_identity_history
+                            (event_id,subject_user_id,subject_company_id,operator_user_id,operator_revision,action_code,
+                             broker_before,broker_after,revision_before,revision_after,effective_at)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                        """, result.eventId(), userId, company, actor.userId(), actor.permissionRevision(),
+                        oldBrokerId == null ? "ASSIGN" : brokerId == null ? "REVOKE" : "REPLACE",
+                        oldBrokerId, brokerId, previous.permissionRevision(), result.versions().get(0).permissionRevision(),
+                        timestamp(effectiveAt));
+            }
+            if (mobileChanged) {
+                String action = oldMobile == null ? "BROKER_MOBILE_REGISTERED"
+                        : nextMobile == null ? "BROKER_MOBILE_RELEASED" : "BROKER_MOBILE_CHANGED";
+                // 手机号前后值仅在专用私有历史存储；通用审计只记录事件和实际操作者。
+                repository.jdbc().update("""
+                        INSERT INTO auth_broker_mobile_history(event_id,subject_user_id,operator_user_id,operator_revision,
+                            mobile_before,mobile_after,effective_at) VALUES (?,?,?,?,?,?,?)
+                        """, result.eventId(), userId, actor.userId(), actor.permissionRevision(), oldMobile,nextMobile,
+                        timestamp(effectiveAt));
+                repository.jdbc().update("""
+                        INSERT INTO auth_authorization_audit(audit_id,actor_id,actor_revision,action,target_type,target_id,event_id)
+                        VALUES (?,?,?,?,?,?,?)
+                        """, UUID.randomUUID().toString(), actor.userId(), actor.permissionRevision(), action, "USER", userId,result.eventId());
+            }
             return new BusinessIdentityChange(userId, brokerId, result.eventId(), result.versions());
         });
+    }
+
+    public BrokerMobileView brokerMobile(String accessToken, long userId) {
+        return authenticated(accessToken, "auth.business-identity.manage", actor -> {
+            requireActiveUser(userId);
+            var ids=repository.jdbc().queryForList(
+                    "SELECT identity_id FROM auth_user_business_identity WHERE user_id=? AND identity_type='BROKER'",Long.class,userId);
+            var mobiles=repository.jdbc().queryForList(
+                    "SELECT mobile_e164 FROM auth_broker_mobile WHERE user_id=?",String.class,userId);
+            if (ids.isEmpty() && !mobiles.isEmpty()) throw error(HttpStatus.CONFLICT, "经纪身份与联系电话不一致");
+            return new BrokerMobileView(userId, ids.isEmpty()?null:ids.get(0), mobiles.isEmpty()?null:mobiles.get(0));
+        });
+    }
+
+    public record BrokerMobileView(long userId, Long brokerId, String mobile) {
+        @Override public String toString() { return "BrokerMobileView[redacted]"; }
     }
 
     public StoreIdentityChange setStoreIdentity(String accessToken, long userId, Long storeId) {

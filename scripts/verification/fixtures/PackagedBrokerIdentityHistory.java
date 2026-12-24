@@ -49,7 +49,7 @@ public class PackagedBrokerIdentityHistory {
             var stopped = manages(store,tokens,FIRST.plusSeconds(60)).setBrokerIdentity(admin,USER,null);
             require(stopped.eventId() != null);
             require(store.snapshot(USER,FIRST.plusSeconds(60)).orElseThrow().businessIdentities().get("BROKER") == null);
-            require(manages(store,tokens,FIRST.plusSeconds(120)).setBrokerIdentity(admin,USER,199304L).eventId() != null);
+            require(manages(store,tokens,FIRST.plusSeconds(120)).setBrokerIdentity(admin,USER,199304L,"+12025550146").eventId() != null);
         }
         var rows = jdbc.query("""
                 SELECT h.action_code,h.broker_before,h.broker_after,h.revision_before,h.revision_after,h.effective_at,h.subject_company_id

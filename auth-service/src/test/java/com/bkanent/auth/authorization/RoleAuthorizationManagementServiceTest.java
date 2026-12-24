@@ -300,14 +300,14 @@ class RoleAuthorizationManagementServiceTest {
 
     @Test
     void brokerIdentityIsExplicitUniqueAuditedAndVersionsAffectedUser() {
-        var first = service.setBrokerIdentity(admin, 1, 8101L);
+        var first = service.setBrokerIdentity(admin, 1, 8101L, "+12025550141");
         assertEquals(2, first.versions().get(0).permissionRevision());
         assertEquals(java.util.Map.of("BROKER", 8101L), fixture.repository.snapshot(1, now).orElseThrow().businessIdentities());
         assertEquals(List.of(new RoleAuthorizationManagementService.BusinessIdentity("BROKER", 8101L)),
                 service.businessIdentities(admin, 1));
         assertEquals(first.eventId(), fixture.jdbc.queryForObject(
                 "SELECT event_id FROM auth_authorization_audit WHERE action='BROKER_IDENTITY_ASSIGNED'", String.class));
-        status(HttpStatus.CONFLICT, () -> service.setBrokerIdentity(admin, 2, 8101L));
+        status(HttpStatus.CONFLICT, () -> service.setBrokerIdentity(admin, 2, 8101L, "+12025550142"));
         assertEquals(1, fixture.repository.currentVersion(2).orElseThrow().permissionRevision());
         assertEquals(0, service.setBrokerIdentity(admin, 1, 8101L).versions().size());
         var changed = service.setBrokerIdentity(admin, 1, 8102L);
@@ -315,6 +315,62 @@ class RoleAuthorizationManagementServiceTest {
         assertEquals(2, fixture.jdbc.queryForObject(
                 "SELECT COUNT(*) FROM auth_authorization_audit WHERE event_id=?", Integer.class, changed.eventId()));
         status(HttpStatus.FORBIDDEN, () -> service.setBrokerIdentity(ordinary, 2, 8103L));
+    }
+
+    @Test
+    void brokerMobileRequiredOnNewBindingUniqueByNormalizedValueAndReleasedOnlyOnUnbind() throws Exception {
+        fixture.jdbc.update("INSERT INTO auth_role_permission(role_id,permission_code) VALUES (20,'auth.business-identity.manage')");
+        fixture.jdbc.update("INSERT INTO auth_user_role(user_id,role_id,active) VALUES(3,20,1)");
+        status(HttpStatus.BAD_REQUEST, () -> service.setBrokerIdentity(admin,1,8101L));
+        status(HttpStatus.BAD_REQUEST, () -> service.setBrokerIdentity(admin,1,8101L,""));
+        status(HttpStatus.FORBIDDEN, () -> service.setBrokerIdentity(ordinary,1,8101L,"+12025550141"));
+        var first=service.setBrokerIdentity(admin,1,8101L,"+1 (202) 555-0141");
+        assertEquals("+12025550141",service.brokerMobile(admin,1).mobile());
+        assertNull(service.setBrokerIdentity(admin,1,8101L,"+12025550141").eventId());
+        status(HttpStatus.CONFLICT, () -> service.setBrokerIdentity(admin,2,8102L,"+12025550141"));
+        assertNull(service.brokerMobile(admin,2).brokerId());
+        service.setBrokerIdentity(admin,1,8103L);
+        assertEquals("+12025550141",service.brokerMobile(admin,1).mobile());
+        var changed=service.setBrokerIdentity(admin,1,8103L,"+12025550142");
+        assertNotNull(changed.eventId());
+        service.setBrokerIdentity(admin,2,8102L,"+12025550141");
+        service.setBrokerIdentity(admin,1,null);
+        assertNull(service.brokerMobile(admin,1).mobile());
+        assertNull(service.brokerMobile(admin,1).brokerId());
+        service.setBrokerIdentity(admin,1,8104L,"+12025550142");
+        assertEquals(5,fixture.jdbc.queryForObject("SELECT COUNT(*) FROM auth_broker_mobile_history",Integer.class));
+        assertEquals(2,fixture.jdbc.queryForObject("SELECT COUNT(*) FROM auth_broker_mobile",Integer.class));
+        assertEquals(1,fixture.jdbc.queryForObject("SELECT COUNT(*) FROM auth_broker_mobile_history WHERE event_id=? AND operator_user_id=3",Integer.class,first.eventId()));
+        assertEquals(1,fixture.jdbc.queryForObject("SELECT COUNT(*) FROM auth_broker_mobile_history WHERE event_id=? AND mobile_before IS NOT NULL AND mobile_after IS NOT NULL",Integer.class,changed.eventId()));
+        status(HttpStatus.FORBIDDEN, () -> service.brokerMobile(ordinary,1));
+    }
+
+    @Test
+    void concurrentBrokerMobileBindingAndAuditFailureDoNotCreatePartialState() throws Exception {
+        fixture.jdbc.update("INSERT INTO auth_role_permission(role_id,permission_code) VALUES (20,'auth.business-identity.manage')");
+        fixture.jdbc.update("INSERT INTO auth_user_role(user_id,role_id,active) VALUES(3,20,1)");
+        var start=new java.util.concurrent.CyclicBarrier(2);
+        var pool=java.util.concurrent.Executors.newFixedThreadPool(2);
+        try {
+            java.util.concurrent.Callable<Integer> one=()->{start.await(5,java.util.concurrent.TimeUnit.SECONDS);
+                try {service.setBrokerIdentity(admin,1,8101L,"+12025550143"); return 200;}
+                catch(ResponseStatusException e){return e.getStatusCode().value();}};
+            java.util.concurrent.Callable<Integer> two=()->{start.await(5,java.util.concurrent.TimeUnit.SECONDS);
+                try {service.setBrokerIdentity(admin,2,8102L,"+1 202-555-0143"); return 200;}
+                catch(ResponseStatusException e){return e.getStatusCode().value();}};
+            var a=pool.submit(one);var b=pool.submit(two);
+            assertEquals(List.of(200,409),java.util.stream.Stream.of(a.get(12,java.util.concurrent.TimeUnit.SECONDS),
+                    b.get(12,java.util.concurrent.TimeUnit.SECONDS)).sorted().toList());
+        } finally {pool.shutdownNow();}
+        assertEquals(1,fixture.jdbc.queryForObject("SELECT COUNT(*) FROM auth_broker_mobile",Integer.class));
+        long winner=fixture.jdbc.queryForObject("SELECT user_id FROM auth_broker_mobile",Long.class);
+        Long broker=service.brokerMobile(admin,winner).brokerId();
+        fixture.jdbc.execute("ALTER TABLE auth_broker_mobile_history ADD CONSTRAINT test_mobile_history_failure CHECK (mobile_after<> '+12025550144')");
+        long revision=fixture.repository.currentVersion(winner).orElseThrow().permissionRevision();
+        assertThrows(org.springframework.dao.DataAccessException.class,()->service.setBrokerIdentity(admin,winner,broker,"+12025550144"));
+        assertEquals("+12025550143",service.brokerMobile(admin,winner).mobile());
+        assertEquals(revision,fixture.repository.currentVersion(winner).orElseThrow().permissionRevision());
+        assertEquals(1,fixture.jdbc.queryForObject("SELECT COUNT(*) FROM auth_broker_mobile_history",Integer.class));
     }
 
     @Test

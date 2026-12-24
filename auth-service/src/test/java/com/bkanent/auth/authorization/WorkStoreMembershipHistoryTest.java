@@ -212,7 +212,7 @@ class WorkStoreMembershipHistoryTest {
         var props=new AuthTokenProperties();props.setSecret("isolated-organization-provenance-test-secret");
         var tokens=new AuthTokenService(props,new InMemoryTokenRevocationStore());tokens.initialize();
         var identities=new RoleAuthorizationManagementService(tokens,repository,clock);
-        identities.setBrokerIdentity(admin,1,901L);
+        identities.setBrokerIdentity(admin,1,901L,"+12025550145");
         clock.set(day.plusSeconds(12*3600));org.movePrimaryMember(admin,101,1,102);
         clock.set(actual.minusSeconds(7));org.addPrimaryMember(admin,102,2);org.addPrimaryMember(admin,102,3);
         clock.set(actual);
@@ -261,7 +261,7 @@ class WorkStoreMembershipHistoryTest {
         jdbc.update("INSERT INTO auth_user_role(user_id,role_id,active) VALUES(2,10,1),(3,20,1)");
         var props=new AuthTokenProperties();props.setSecret("isolated-organization-provenance-test-secret");
         var tokens=new AuthTokenService(props,new InMemoryTokenRevocationStore());tokens.initialize();
-        new RoleAuthorizationManagementService(tokens,repository,clock).setBrokerIdentity(admin,1,901L);
+        new RoleAuthorizationManagementService(tokens,repository,clock).setBrokerIdentity(admin,1,901L,"+12025550145");
         clock.set(day.plusSeconds(12*3600));org.movePrimaryMember(admin,101,1,102);
         clock.set(day.plusSeconds(17*3600));org.addPrimaryMember(admin,101,2);org.addPrimaryMember(admin,102,3);
         assertEquals(101,repository.withWriterLock(()->new WorkStoreDayAttribution(repository).readRecordedViewing(1,100,day.plusSeconds(16*3600),clock.instant())).attributed().organization());

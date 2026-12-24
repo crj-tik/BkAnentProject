@@ -105,7 +105,14 @@ public class RoleAuthorizationManagementController {
             @RequestHeader(value="Authorization",required=false) String header,
             @PathVariable(name = "userId") long userId, @RequestBody BrokerIdentity body) {
         if (body == null) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Identity body required");
-        return service.setBrokerIdentity(bearer(header), userId, body.brokerId());
+        return service.setBrokerIdentity(bearer(header), userId, body.brokerId(),body.mobile());
+    }
+
+    @GetMapping("/users/{userId}/broker-mobile")
+    public org.springframework.http.ResponseEntity<RoleAuthorizationManagementService.BrokerMobileView> brokerMobile(
+            @RequestHeader(value="Authorization",required=false) String header,@PathVariable(name="userId") long userId) {
+        return org.springframework.http.ResponseEntity.ok().cacheControl(org.springframework.http.CacheControl.noStore())
+                .body(service.brokerMobile(bearer(header),userId));
     }
 
     @PutMapping("/users/{userId}/store-identity")
@@ -124,7 +131,10 @@ public class RoleAuthorizationManagementController {
 
     public record UserRoles(List<RoleAuthorizationManagementService.UserRoleGrant> grants) { }
     public record BusinessAdmin(boolean enabled) { }
-    public record BrokerIdentity(Long brokerId) { }
+    public record BrokerIdentity(Long brokerId, String mobile) {
+        public BrokerIdentity(Long brokerId) { this(brokerId,null); }
+        @Override public String toString() { return "BrokerIdentity[redacted]"; }
+    }
     public record StoreIdentity(Long storeId) { }
     public record RoleType(String roleType) { }
     public record RolePermissions(List<String> permissionCodes) { }

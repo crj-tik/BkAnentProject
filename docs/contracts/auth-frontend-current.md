@@ -47,7 +47,8 @@
 | `PUT /users/{userId}/roles` | `{grants:UserRoleGrant[]}` | `ManagementResult` | `auth.users.manage`；全量替换，最多 100 项 |
 | `PUT /users/{userId}/business-admin` | `{enabled:boolean}` | `ManagementResult` | `auth.users.manage` 且业务管理员；不能撤销自己的管理员标记 |
 | `GET /users/{userId}/business-identities` | 无 | `BusinessIdentity[]` | `auth.business-identity.manage` 且业务管理员 |
-| `PUT /users/{userId}/broker-identity` | `{brokerId:integer|null}` | `{userId,brokerId,eventId,versions}` | 同上；null 撤销，正整数绑定 |
+| `PUT /users/{userId}/broker-identity` | `{brokerId:integer|null,mobile?:string}` | `{userId,brokerId,eventId,versions}` | 同上；新绑定必填规范化手机号，旧无号可补登；同一当前身份可明确变更；null 解除并释放手机号，保留历史 |
+| `GET /users/{userId}/broker-mobile` | 无 | `{userId,brokerId,mobile}` | 同一身份管理权限，no-store，仅当前经纪联系资料（旧未知 null） |
 | `PUT /users/{userId}/store-identity` | `{storeId:integer|null}` | `{userId,storeId,eventId,versions}` | 同上；null 撤销；一人最多一个门店，同一门店可有多人 |
 
 `Permission={code,domain,operation,active,version}`；`RoleDefinition={code,name,description,active,assignable,permissionCodes}`；`Role` 在此基础上含 `id`；`UserRoleGrant={roleId,validFrom,validUntil}`，时间为 Instant，可为空；`BusinessIdentity={type,identityId}`；`ManagementResult={targetId,eventId,versions,publicationConfirmed}`；`versions` 元素为 `{userId,permissionRevision,credentialEpoch,status}`。角色和身份变更会推进相关用户授权版本；`publicationConfirmed=false` 不能理解为广播已确认。

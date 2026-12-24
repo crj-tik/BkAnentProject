@@ -59,6 +59,12 @@ class AuthorizationRepositoryTest {
                 + "boundary_kind VARCHAR(8) NOT NULL, boundary_at TIMESTAMP NOT NULL, processed_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, "
                 + "PRIMARY KEY(membership_id,boundary_kind,boundary_at))");
         jdbc.execute("CREATE TABLE auth_authorization_policy (policy_id INT PRIMARY KEY, role_only_mode INT NOT NULL DEFAULT 0, updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)");
+        var mobileMigration=Files.readString(Path.of("../sql/migrations/20261224_auth_broker_mobile.sql"));
+        var mobileTables=Pattern.compile("CREATE TABLE IF NOT EXISTS [\\s\\S]+?;",Pattern.CASE_INSENSITIVE).matcher(mobileMigration);
+        while(mobileTables.find()) {
+            jdbc.execute(mobileTables.group().replace(" CHARACTER SET ascii COLLATE ascii_bin","")
+                    .replace(" ENGINE=InnoDB","").replaceAll(",\\s*KEY idx_auth_broker_mobile_history_subject \\(subject_user_id,effective_at\\)",""));
+        }
         var brokerHistory = Files.readString(Path.of("../sql/migrations/20261216_auth_broker_identity_history.sql"));
         jdbc.execute(brokerHistory.replace(" CHARACTER SET ascii COLLATE ascii_bin", "")
                 .replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci", "")

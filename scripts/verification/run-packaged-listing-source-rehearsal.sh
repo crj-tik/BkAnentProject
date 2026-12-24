@@ -105,6 +105,10 @@ hr_repeat_probe="${BK_HANDOFF_HR_SUCCESSOR_REUSE_NATIVE:-0}"
 customer_role11_probe="${BK_CUSTOMER_ROLE11_NATIVE:-0}"
 customer_match12_probe="${BK_CUSTOMER_MATCH12_NATIVE:-0}"
 customer_identity13_probe="${BK_CUSTOMER_IDENTITY13_NATIVE:-0}"
+customer_mobile14_probe="${BK_CUSTOMER_MOBILE14_NATIVE:-0}"
+[[ "$customer_mobile14_probe" == 0 || ( "$customer_mobile14_probe" == 1 && "$customer_identity13_probe" == 0 && "$customer_match12_probe" == 0 ) ]] || exit 64
+# 只复用已验证的四应用独占运行身份/startup，不运行 1.2 匹配或 1.3 归档。
+if [[ "$customer_mobile14_probe" == 1 ]]; then customer_match12_probe=1; fi
 [[ "$customer_identity13_probe" == 0 || ( "$customer_identity13_probe" == 1 && "$customer_match12_probe" == 0 ) ]] || exit 64
 # 复用已验证的四应用独占 MySQL/Redis、真实 Auth 自身身份与原生启动配置，不重复 1.2 业务。
 if [[ "$customer_identity13_probe" == 1 ]]; then customer_match12_probe=1; fi
@@ -696,6 +700,10 @@ if [[ "$customer_match12_probe" == 1 ]]; then
     source "$p/packaged-customer-match12-native.sh"
     customer_match12_prepare
     customer_match12_redis
+    if [[ "$customer_mobile14_probe" == 1 ]]; then
+        source "$p/packaged-customer-mobile14-native.sh"
+        customer_mobile14_prepare
+    fi
     if [[ "$customer_identity13_probe" == 1 ]]; then
         source "$p/packaged-customer-identity13-native.sh"
         customer_identity13_prepare
@@ -1555,7 +1563,9 @@ if [[ "$registration_day_probe" == 1 && "$handoff_admin_probe" == 0 ]]; then
 fi
 if [[ "$customer_match12_probe" == 1 ]]; then
     boot_packaged_gateway
-    if [[ "$customer_identity13_probe" == 1 ]]; then
+    if [[ "$customer_mobile14_probe" == 1 ]]; then
+        customer_mobile14_verify
+    elif [[ "$customer_identity13_probe" == 1 ]]; then
         customer_identity13_verify
     else
         customer_match12_verify
