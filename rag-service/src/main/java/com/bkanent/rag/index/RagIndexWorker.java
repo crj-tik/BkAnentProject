@@ -128,15 +128,27 @@ public final class RagIndexWorker implements AutoCloseable {
         String space = document.spaceId();
         String id = document.documentId();
         try {
-            success = bounded(() -> {
+            boolean bound = repository.boundListing() && !keyword && document.operation() == RagIndexOperation.UPSERT;
+            String expected = d.vectorDigest;
+            var ack = bounded(() -> {
                 Optional<IndexSink.StoredRevision> stored = sink.inspect(space, id);
-                if (!matches(document, stored)) {
+                String digest = expected;
+                if (!matches(document, stored) || (bound && !sameVector(stored, digest))) {
                     if (document.operation() == RagIndexOperation.DELETE) { sink.delete(document); }
+                    else if (bound) {
+                        // 没有已确认摘要时不能仅凭同版本元数据认领旧向量。同版重写仍须满足原摘要。
+                        String sent = sink.upsertWithDigest(document);
+                        if (expected != null && !expected.equals(sent)) throw new RagException(RagErrorCode.INDEX_CONFLICT);
+                        digest = sent;
+                    }
                     else { sink.upsert(document); }
                     stored = sink.inspect(space, id);
                 }
-                return matches(document, stored);
+                return new Acknowledgement(matches(document, stored) && (!bound || sameVector(stored, digest)), digest);
             });
+            success = ack.success();
+            // 只有按时完成的任务可更新事务内状态，迟到的工作线程不能修改账本。
+            if (success && bound) d.vectorDigest = ack.digest();
             if (!success) { error = RagErrorCode.INDEX_CONFLICT; }
         } catch (RagException failure) {
             error = failure.code();
@@ -198,6 +210,13 @@ public final class RagIndexWorker implements AutoCloseable {
     }
 
     @Override public void close() { execution.shutdownNow(); }
+
+    private record Acknowledgement(boolean success, String digest) { }
+
+    private static boolean sameVector(Optional<IndexSink.StoredRevision> stored, String digest) {
+        return digest != null && digest.matches("[0-9a-f]{64}") && stored.isPresent()
+                && digest.equals(stored.get().vectorDigest());
+    }
 
     private static boolean matches(IndexDocument document, Optional<IndexSink.StoredRevision> stored) {
         if (document.operation() == RagIndexOperation.DELETE && stored.isEmpty()) { return true; }

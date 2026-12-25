@@ -10,12 +10,13 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.core.env.Environment;
 import org.springframework.web.client.RestClient;
 
-/** 启动时一次选定注册表和双模型。独立联调实例不支持在已有账本上切换或续跑。 */
-public record ListingModelSwitch(RagProperties spaces, SelfHostedModels models, ListingModelCheck.Proof proof) {
+/** 启动时一次选定注册表和双模型。只有显式续跑且全量复核通过才能使用已有账本。 */
+public record ListingModelSwitch(RagProperties spaces, SelfHostedModels models, ListingModelCheck.Proof proof,
+        String binding, boolean resume) {
     public static ListingModelSwitch select(Environment environment, RagProperties properties, DataSource dataSource,
             ObjectProvider<RagEndpointPolicy> policy, ObjectProvider<RestClient.Builder> clients) {
         var config = ListingModelPlan.read(environment);
-        if (config.isEmpty()) return new ListingModelSwitch(properties, null, null);
+        if (config.isEmpty()) return new ListingModelSwitch(properties, null, null, null, false);
         var plan = config.get();
         plan.validate(policy.getObject());
         // 只有显式确认同一组探测条件且隔离注册中心时，才允许候选实例启动。
@@ -26,13 +27,26 @@ public record ListingModelSwitch(RagProperties spaces, SelfHostedModels models, 
         }
         var spaces = plan.isolated(properties);
         var models = new SelfHostedModels(plan, clients.getObject(), environment);
-        requireEmptyLedger(dataSource);
-        return new ListingModelSwitch(spaces, models, proof);
+        boolean resume = "resume".equals(plan.ledgerMode());
+        if (!resume) requireEmptyLedger(dataSource);
+        var space = spaces.spaces().get("listing.knowledge");
+        // 绑定两轮数值证据、双模型、命名空间和物理结构。密钥轮换及启动模式不影响复用。
+        var v = space.vectorSchema();
+        String binding = ListingModelPlan.hash(String.join("\n", "listing-ledger-v1", proof.token(), space.spaceId(),
+                space.ownerDomain(), space.policyVersion(), space.schemaVersion(), space.elasticsearchIndex(),
+                v.database(), v.collection(), v.idField(), v.contentField(), v.metadataField(), v.vectorField(),
+                v.sourceTypeField(), v.sourceIdField(), v.metricType(), v.indexType(), v.indexParameters()));
+        return new ListingModelSwitch(spaces, models, proof, binding, resume);
     }
 
     private static void requireEmptyLedger(DataSource dataSource) {
         // 旧记录按空间和文档判定完成，无法证明新向量集合已写入。只读检查，不清空或迁移任何数据。
         try (var connection = dataSource.getConnection()) {
+            try (var schema = connection.prepareStatement(
+                    "SELECT listing_binding_sha256,listing_vector_sha256 FROM rag_document_state WHERE 1=0")) {
+                schema.setQueryTimeout(5);
+                schema.executeQuery().close();
+            }
             for (String table : new String[]{"rag_document_state", "rag_index_event"}) {
                 try (var statement = connection.prepareStatement("SELECT 1 FROM " + table + " LIMIT 1")) {
                     statement.setQueryTimeout(5);

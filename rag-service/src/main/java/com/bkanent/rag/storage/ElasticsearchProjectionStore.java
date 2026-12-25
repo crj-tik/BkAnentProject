@@ -6,6 +6,7 @@ import co.elastic.clients.elasticsearch._types.query_dsl.Query;
 import com.bkanent.common.rag.*;
 import com.bkanent.rag.index.*;
 import com.bkanent.rag.retrieval.RecallHit;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.data.annotation.Id;
 import org.springframework.data.domain.PageRequest;
@@ -130,6 +131,55 @@ public class ElasticsearchProjectionStore implements IndexSink {
         if (value instanceof Boolean b) return FieldValue.of(b);
         if (value instanceof Number n) return FieldValue.of(n.doubleValue());
         return FieldValue.of((String) value);
+    }
+
+    /** 用检索可见的全量精确计数发现账本之外的多余文档，禁止刷新或改写索引。 */
+    public long listingCount(RagSpaceDefinition space) {
+        return listingHits(space, Set.of()).path("total").path("value").longValue();
+    }
+
+    public void verifyListingPage(RagSpaceDefinition space, Map<String, ListingProjection> page) {
+        var hits = listingHits(space, page.keySet());
+        var rows = hits.path("hits");
+        if (!rows.isArray() || rows.size() != hits.path("total").path("value").longValue()) {
+            throw ListingProjection.mismatch();
+        }
+        var seen = new HashSet<String>();
+        for (var hit : rows) {
+            String id = hit.path("_id").textValue();
+            var source = hit.path("_source");
+            if (id == null || !space.elasticsearchIndex().equals(hit.path("_index").textValue())
+                    || !id.equals(source.path("documentId").textValue()) || !page.containsKey(id) || !seen.add(id)) {
+                throw ListingProjection.mismatch();
+            }
+            page.get(id).verify(space, source.path("content").textValue(), source.path("metadata"));
+        }
+        if (seen.size() != page.values().stream().filter(p -> !p.deleted()).count()) throw ListingProjection.mismatch();
+    }
+
+    private JsonNode listingHits(RagSpaceDefinition space, Set<String> ids) {
+        var timeout = Math.min(5000, space.limits().recallTimeoutMillis());
+        var body = mapper.createObjectNode().put("size", ids.size()).put("track_total_hits", true).put("timeout", timeout + "ms");
+        if (!ids.isEmpty()) body.putObject("query").putObject("ids").set("values", mapper.valueToTree(ids));
+        var request = new org.elasticsearch.client.Request("POST", "/" + space.elasticsearchIndex() + "/_search");
+        request.setJsonEntity(body.toString());
+        try {
+            var response = reader.read(request, Duration.ofMillis(timeout), 16 * 1024 * 1024);
+            var root = mapper.readTree(org.apache.http.util.EntityUtils.toByteArray(response.getEntity()));
+            var total = root.path("hits").path("total");
+            var shards = root.path("_shards");
+            if (response.getStatusLine().getStatusCode() != 200 || !root.path("timed_out").isBoolean()
+                    || root.path("timed_out").booleanValue() || !shards.path("failed").isIntegralNumber()
+                    || shards.path("failed").asLong(-1) != 0 || shards.path("total").asLong(-1) < 1
+                    || shards.path("successful").asLong(-1) != shards.path("total").asLong(-1)
+                    || !"eq".equals(total.path("relation").textValue()) || !total.path("value").isIntegralNumber()
+                    || !total.path("value").canConvertToLong() || total.path("value").longValue() < 0) {
+                throw ListingProjection.mismatch();
+            }
+            return root.path("hits");
+        } catch (java.io.IOException failure) {
+            throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE, "listingKeyword");
+        }
     }
 
     public void provision(RagSpaceDefinition space) {

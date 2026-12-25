@@ -6,6 +6,7 @@ import com.bkanent.rag.model.SelfHostedModels;
 import com.bkanent.rag.retrieval.RecallHit;
 import com.bkanent.rag.security.http.RagHttpDeadline;
 import com.google.gson.JsonObject;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import io.milvus.client.MilvusServiceClient;
 import io.milvus.common.clientenum.ConsistencyLevelEnum;
 import io.milvus.grpc.DataType;
@@ -32,6 +33,7 @@ import java.util.concurrent.ConcurrentHashMap;
 public class SpringAiMilvusDocumentStore implements IndexSink {
     private static final Logger log = LoggerFactory.getLogger(SpringAiMilvusDocumentStore.class);
     private static final int MODERN_COLLECTION_NOT_FOUND_CODE = 100;
+    private static final ObjectMapper JSON = new ObjectMapper();
     private final RagSpaceRegistry registry;
     private final MilvusServiceClient client;
     private final EmbeddingModel embeddingModel;
@@ -44,6 +46,11 @@ public class SpringAiMilvusDocumentStore implements IndexSink {
         this.embeddingModel = embeddingModel;
     }
     @Override public Backend backend() { return Backend.VECTOR; }
+
+    @Override public String upsertWithDigest(IndexDocument document) {
+        if (embeddingModel instanceof SelfHostedModels models) return models.captureWrite(() -> upsert(document));
+        return IndexSink.super.upsertWithDigest(document);
+    }
 
     @Override public void upsert(IndexDocument document) {
         RagSpaceDefinition space = registry.requireReady(document.spaceId());
@@ -152,11 +159,83 @@ public class SpringAiMilvusDocumentStore implements IndexSink {
         }
     }
 
+    /** 同一受管库和集合上的强一致查询。计数不得带分页上限或使用估算的集合统计。 */
+    public long listingCount(RagSpaceDefinition space) {
+        bind(space);
+        var result = listingQuery(space, QueryParam.newBuilder().withExpr("").withOutFields(List.of("count(*)")));
+        if (result.getFieldsDataCount() != 1 || result.getFieldsData(0).getType() != DataType.Int64
+                || result.getFieldsData(0).getScalars().getLongData().getDataCount() != 1) throw ListingProjection.mismatch();
+        long count = result.getFieldsData(0).getScalars().getLongData().getData(0);
+        if (count < 0) throw ListingProjection.mismatch();
+        return count;
+    }
+
+    public void verifyListingPage(RagSpaceDefinition space, Map<String, ListingProjection> page) {
+        bind(space);
+        var v = space.vectorSchema();
+        var physical = new HashMap<String, ListingProjection>();
+        page.forEach((id, expected) -> {
+            if (physical.put(ProjectionCodec.physicalId(id), expected) != null) throw ListingProjection.mismatch();
+        });
+        // 只把内部生成的 UUID 写进表达式，业务标识保留在元数据内核对。
+        String expr = v.idField() + " in [\"" + String.join("\",\"", physical.keySet()) + "\"]";
+        var result = listingQuery(space, QueryParam.newBuilder().withExpr(expr).withLimit(page.size() + 1L)
+                .withOutFields(List.of(v.idField(), v.contentField(), v.metadataField(), v.vectorField())));
+        var rows = new QueryResultsWrapper(result).getRowRecords();
+        for (var row : rows) {
+            var expected = physical.remove(row.get(v.idField()));
+            if (expected == null || expected.deleted() || !(row.get(v.metadataField()) instanceof JsonObject metadata)
+                    || !expected.vectorDigest().equals(vectorDigest(row.get(v.vectorField()), v.dimension()))) {
+                throw ListingProjection.mismatch();
+            }
+            try {
+                expected.verify(space, (String) row.get(v.contentField()), JSON.readTree(metadata.toString()));
+            } catch (java.io.IOException invalid) {
+                throw ListingProjection.mismatch();
+            }
+        }
+        if (physical.values().stream().anyMatch(p -> !p.deleted())) throw ListingProjection.mismatch();
+    }
+
+    private io.milvus.grpc.QueryResults listingQuery(RagSpaceDefinition space, QueryParam.Builder query) {
+        var v = space.vectorSchema();
+        long deadline = RagHttpDeadline.capture(java.time.Duration.ofMillis(Math.min(5000, space.limits().recallTimeoutMillis())));
+        var result = client.withRetry(RetryParam.newBuilder().withMaxRetryTimes(1).build())
+                .withTimeout(RagHttpDeadline.remainingNanos(deadline), java.util.concurrent.TimeUnit.NANOSECONDS)
+                .query(query.withDatabaseName(v.database()).withCollectionName(v.collection())
+                        .withConsistencyLevel(ConsistencyLevelEnum.STRONG).build());
+        checkResponse(result);
+        RagHttpDeadline.remainingNanos(deadline);
+        return result.getData();
+    }
+
+    private static String vectorDigest(Object value, int dimension) {
+        if (!(value instanceof List<?> numbers) || numbers.size() != dimension) throw ListingProjection.mismatch();
+        float[] vector = new float[dimension];
+        for (int i = 0; i < dimension; i++) {
+            if (!(numbers.get(i) instanceof Float f) || !Float.isFinite(f)) throw ListingProjection.mismatch();
+            vector[i] = f;
+        }
+        return SelfHostedModels.vectorDigest(vector);
+    }
+
     @Override public Optional<StoredRevision> inspect(String spaceId, String documentId) {
         RagSpaceDefinition space = registry.require(spaceId);
         bind(space);
         var schema = space.vectorSchema();
         // Both field and UUID are internal, validated values; no caller-native expression is accepted.
+        if (embeddingModel instanceof SelfHostedModels) {
+            var result = listingQuery(space, QueryParam.newBuilder().withLimit(2L)
+                    .withExpr(schema.idField() + " == \"" + ProjectionCodec.physicalId(documentId) + "\"")
+                    .withOutFields(List.of(schema.metadataField(), schema.vectorField())));
+            var rows = new QueryResultsWrapper(result).getRowRecords();
+            if (rows.isEmpty()) return Optional.empty();
+            if (rows.size() != 1 || !(rows.get(0).get(schema.metadataField()) instanceof JsonObject metadata)
+                    || !documentId.equals(metadata.get("documentId").getAsString())) throw ListingProjection.mismatch();
+            return Optional.of(new StoredRevision(metadata.get("projectionVersion").getAsLong(),
+                    metadata.get("contentHash").getAsString(), metadata.get("tombstone").getAsBoolean(),
+                    vectorDigest(rows.get(0).get(schema.vectorField()), schema.dimension())));
+        }
         var response = client.query(QueryParam.newBuilder().withDatabaseName(schema.database())
                 .withCollectionName(schema.collection()).withConsistencyLevel(ConsistencyLevelEnum.STRONG)
                 .withExpr(schema.idField() + " == \"" + ProjectionCodec.physicalId(documentId) + "\"")

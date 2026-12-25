@@ -48,7 +48,15 @@ public class RagRuntimeConfiguration {
     @Bean RagAccessControl ragAccessControl(ManagedRagSpaceRegistry registry, RagSecurityProperties security, Clock clock) {
         return new RagAccessControl(registry, security, () -> auth, clock);
     }
-    @Bean JdbcRagIndexRepository ragIndexRepository(DataSource dataSource) { return new JdbcRagIndexRepository(dataSource); }
+    @Bean JdbcRagIndexRepository ragIndexRepository(DataSource dataSource, ListingModelSwitch selection,
+            ObjectProvider<ElasticsearchProjectionStore> keyword, ObjectProvider<SpringAiMilvusDocumentStore> vector) {
+        // 在提交、回放、检索和后台对账能获取仓库之前核验，禁止先修复再把结果当作重启证据。
+        if (selection.resume()) {
+            var space = selection.spaces().spaces().get("listing.knowledge");
+            new ListingRestartAudit(dataSource, space, selection.binding()).verify(keyword.getObject(), vector.getObject());
+        }
+        return new JdbcRagIndexRepository(dataSource, selection.binding());
+    }
     @Bean RagIndexService ragIndexService(JdbcRagIndexRepository repository, Clock clock) { return new RagIndexService(repository, clock); }
     @Bean RagIndexWorker ragIndexWorker(JdbcRagIndexRepository repository, List<IndexSink> sinks) { return new RagIndexWorker(repository, sinks); }
 
@@ -129,21 +137,31 @@ public class RagRuntimeConfiguration {
         return fallback;
     }
 
-    @Bean RagCapabilityProbe keywordCapability(ElasticsearchProjectionStore store) {
+    @Bean RagCapabilityProbe keywordCapability(ElasticsearchProjectionStore store, ListingModelSwitch selection) {
         return new RagCapabilityProbe() {
+            private volatile boolean checkEmpty = selection.models() != null && !selection.resume();
             public RagStage stage() { return RagStage.KEYWORD; }
             public void inspect(RagSpaceDefinition space) {
-                try (var ignored = RagHttpDeadline.open(Duration.ofMillis(Math.min(5000, space.limits().recallTimeoutMillis())))) { store.inspectSchema(space); }
+                try (var ignored = RagHttpDeadline.open(Duration.ofMillis(Math.min(5000, space.limits().recallTimeoutMillis())))) {
+                    store.inspectSchema(space);
+                    if (checkEmpty && store.listingCount(space) != 0) throw new RagException(RagErrorCode.SPACE_NOT_READY, "listingKeywordCount");
+                    checkEmpty = false;
+                }
             }
             public void provision(RagSpaceDefinition space) {
                 try (var ignored = RagHttpDeadline.open(Duration.ofMillis(Math.min(5000, space.limits().recallTimeoutMillis())))) { store.provision(space); }
             }
         };
     }
-    @Bean RagCapabilityProbe vectorCapability(SpringAiMilvusDocumentStore store) {
+    @Bean RagCapabilityProbe vectorCapability(SpringAiMilvusDocumentStore store, ListingModelSwitch selection) {
         return new RagCapabilityProbe() {
+            private volatile boolean checkEmpty = selection.models() != null && !selection.resume();
             public RagStage stage() { return RagStage.VECTOR; }
-            public void inspect(RagSpaceDefinition space) { store.verifySchema(space); }
+            public void inspect(RagSpaceDefinition space) {
+                store.verifySchema(space);
+                if (checkEmpty && store.listingCount(space) != 0) throw new RagException(RagErrorCode.SPACE_NOT_READY, "listingVectorCount");
+                checkEmpty = false;
+            }
             public void provision(RagSpaceDefinition space) { store.provision(space.spaceId()); }
         };
     }

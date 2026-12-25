@@ -48,7 +48,7 @@ class ListingModelSwitchTest {
     private final MockRestServiceServer http = MockRestServiceServer.bindTo(builder).build();
 
     ListingModelSwitchTest() {
-        jdbc.execute("CREATE TABLE rag_document_state (id INT)");
+        jdbc.execute("CREATE TABLE rag_document_state (id INT, listing_binding_sha256 CHAR(64), listing_vector_sha256 CHAR(64))");
         jdbc.execute("CREATE TABLE rag_index_event (id INT)");
     }
 
@@ -195,7 +195,7 @@ class ListingModelSwitchTest {
         var env = manifest();
         var plan = plan(env);
         env.setProperty("RAG_LISTING_VERIFIED_PAIR", plan.pair() + ("." + "f".repeat(64)).repeat(2));
-        jdbc.update("INSERT INTO " + table + " VALUES (1)");
+        jdbc.update("INSERT INTO " + table + " (id) VALUES (1)");
         application(env).run(ctx -> assertThat(ctx.getStartupFailure()).hasRootCauseMessage("SPACE_NOT_READY (listingLedger)"));
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM " + table, Integer.class)).isOne();
         http.verify();

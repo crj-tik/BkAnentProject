@@ -152,7 +152,7 @@ class SelfHostedModelsTest {
         http.verify();
     }
 
-    @ParameterizedTest @ValueSource(strings = {"mode=unknown", "metric=IP", "normalization=raw", "dimension=0",
+    @ParameterizedTest @ValueSource(strings = {"mode=unknown", "ledger-mode=auto", "metric=IP", "normalization=raw", "dimension=0",
             "score-scale=LOGIT", "embedding.artifact-sha256=bad", "rerank.revision=", "embedding.precision=unknown",
             "rerank.endpoint=https://another.internal/v1/rerank", "rerank.endpoint=https://rerank.internal/v1/rerank?q=x",
             "embedding.endpoint=http://embedding.internal/v1/embeddings", "embedding.endpoint=https://embedding.internal/v1/rerank",

@@ -77,6 +77,11 @@ public final class ManagedRagSpaceRegistry implements RagSpaceRegistry {
         }
         if (stale(state)) throw new RagException(RagErrorCode.SPACE_NOT_READY);
         Evidence evidenceState = state;
+        // 自部署联调每次就绪都要同时证明两路存储及双模型，不以单路降级绕过切换核对。
+        if (space.rerankProfile() != null && "self-hosted".equals(space.rerankProfile().provider())
+                && !evidenceState.failures().isEmpty()) {
+            throw new RagException(evidenceState.failures().get(0).code(), "capability");
+        }
         for (RagStageFailure failure : evidenceState.failures()) {
             boolean selected = requiredStages.contains(failure.stage());
             boolean hard = failure.code() == RagErrorCode.ENDPOINT_POLICY_DENIED

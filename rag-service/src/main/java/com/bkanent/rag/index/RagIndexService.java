@@ -67,6 +67,8 @@ public final class RagIndexService {
             state = d.state;
         } else {
             d.revision = event.revision();
+            // 新版本尚未核实实际写入的向量，不能继承上一版摘要。
+            d.vectorDigest = null;
             d.hash = event.contentHash();
             d.payloadHash = identity;
             d.eventId = event.eventId();

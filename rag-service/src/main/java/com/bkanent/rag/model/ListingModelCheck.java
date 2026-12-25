@@ -36,8 +36,9 @@ public final class ListingModelCheck {
             context.register(RagHttpTransportConfiguration.class);
             context.refresh();
             plan.validate(context.getBean(RagEndpointPolicy.class));
-            System.out.printf("pair=%s vector=%s dimension=%d scoring=%s collection=%s index=%s%n",
-                    plan.pair(), plan.vectorVersion(), plan.dimension(), plan.profile().scoringVersion(), plan.target(), plan.target());
+            System.out.printf("pair=%s vector=%s dimension=%d scoring=%s collection=%s index=%s ledgerMode=%s%n",
+                    plan.pair(), plan.vectorVersion(), plan.dimension(), plan.profile().scoringVersion(), plan.target(),
+                    plan.target(), plan.ledgerMode() == null ? "fresh" : plan.ledgerMode());
             if (!probe) return 0;
             // 调用前重新计算目标和版本，拒绝用旧清单的确认值访问新地址。
             if (!plan.pair().equals(args[2])) throw ListingModelPlan.invalid();

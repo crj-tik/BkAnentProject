@@ -34,6 +34,7 @@ public final class SelfHostedModels implements EmbeddingModel {
     private final ListingModelPlan plan;
     private final String embeddingKey;
     private final String rerankKey;
+    private final ThreadLocal<List<String>> writeDigests = new ThreadLocal<>();
 
     public SelfHostedModels(ListingModelPlan plan, RestClient.Builder builder, Environment environment) {
         this.plan = plan;
@@ -52,6 +53,21 @@ public final class SelfHostedModels implements EmbeddingModel {
     }
 
     public String vectorVersion() { return plan.vectorVersion(); }
+
+    /** Spring AI 同步单文档写入只允许一次向量返回。异常或取消后不得被后续写入复用。 */
+    public String captureWrite(Runnable write) {
+        if (writeDigests.get() != null) throw vectorError();
+        var values = new ArrayList<String>(1);
+        writeDigests.set(values);
+        try {
+            write.run();
+            if (values.size() != 1) throw vectorError();
+            return values.get(0);
+        } finally {
+            writeDigests.remove();
+        }
+    }
+
     public void requireTarget(RagSpaceDefinition space) {
         var schema = space.vectorSchema();
         if (!"listing.knowledge".equals(space.spaceId()) || !plan.target().equals(schema.collection())
@@ -88,8 +104,9 @@ public final class SelfHostedModels implements EmbeddingModel {
                 if (Math.abs(Math.sqrt(squared) - 1) > 1e-3) throw vectorError();
                 batch[index] = new Embedding(vector, index);
             }
-            return new Result<>(new EmbeddingResponse(List.of(batch)), Arrays.stream(batch)
-                    .map(item -> vectorDigest(item.getOutput())).toList());
+            var digests = Arrays.stream(batch).map(item -> vectorDigest(item.getOutput())).toList();
+            if (writeDigests.get() != null) writeDigests.get().addAll(digests);
+            return new Result<>(new EmbeddingResponse(List.of(batch)), digests);
         });
     }
 
@@ -124,7 +141,7 @@ public final class SelfHostedModels implements EmbeddingModel {
         return i.intValue();
     }
 
-    static String vectorDigest(float[] vector) {
+    public static String vectorDigest(float[] vector) {
         var bytes = ByteBuffer.allocate(vector.length * Float.BYTES);
         for (float value : vector) bytes.putFloat(value);
         return hash(bytes.array());

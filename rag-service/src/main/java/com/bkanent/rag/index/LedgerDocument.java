@@ -17,6 +17,7 @@ final class LedgerDocument {
     RagIndexState state;
     long keywordRevision;
     long vectorRevision;
+    String vectorDigest;
     int keywordAttempts;
     int vectorAttempts;
     RagErrorCode keywordError;

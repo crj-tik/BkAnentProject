@@ -19,6 +19,8 @@ rag:
       '[rerank.internal]': [10.20.0.12/32]
   listing-models:
     mode: self-hosted
+    # 首次装载使用 fresh。仅同一实例停止写入并保留双路水位后，显式改为 resume。
+    ledger-mode: fresh
     dimension: 1024
     normalization: UNIT_L2
     metric: COSINE

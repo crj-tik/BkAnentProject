@@ -28,10 +28,18 @@ public final class JdbcRagIndexRepository {
             + "schema_version,tombstone,state,keyword_applied_revision,vector_applied_revision,keyword_error,vector_error"
             + " FROM rag_document_state WHERE space_id=? AND document_id";
     private static final String VISIBILITY_POINT = VISIBILITY_SQL + "=?";
+    private static final String LISTING_VISIBLE = " AND listing_binding_sha256=?"
+            + " AND listing_vector_sha256 REGEXP '^[0-9a-f]{64}$' AND keyword_error IS NULL AND vector_error IS NULL";
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transaction;
+    private final String listingBinding;
 
     public JdbcRagIndexRepository(DataSource dataSource) {
+        this(dataSource, null);
+    }
+
+    public JdbcRagIndexRepository(DataSource dataSource, String listingBinding) {
+        this.listingBinding = listingBinding;
         this.jdbc = new JdbcTemplate(dataSource);
         this.jdbc.setQueryTimeout(5);
         this.transaction = new TransactionTemplate(new DataSourceTransactionManager(dataSource));
@@ -45,6 +53,22 @@ public final class JdbcRagIndexRepository {
     }
 
     LedgerDocument lock(String space, String id, boolean create, Instant now) {
+        if (listingBinding != null) {
+            if (!"listing.knowledge".equals(space)) throw new RagException(RagErrorCode.SPACE_NOT_READY, "listingBinding");
+            // 首次占位与业务事件同事务提交。重复提交不能覆盖已有绑定或补认历史空值。
+            if (create) {
+                jdbc.update("INSERT INTO rag_document_state (space_id,document_id,updated_at,listing_binding_sha256) "
+                        + "VALUES (?,?,?,?) ON DUPLICATE KEY UPDATE document_id=document_id", space, id, timestamp(now), listingBinding);
+            }
+            return jdbc.query(DOCUMENT_SQL + " FOR UPDATE", (rs, row) -> {
+                if (!listingBinding.equals(rs.getString("listing_binding_sha256"))) {
+                    throw new RagException(RagErrorCode.SPACE_NOT_READY, "listingBinding");
+                }
+                var doc = DOCUMENT_MAPPER.mapRow(rs, row);
+                doc.vectorDigest = rs.getString("listing_vector_sha256");
+                return doc;
+            }, space, id).stream().findFirst().orElse(null);
+        }
         if (create) {
             jdbc.update("INSERT INTO rag_document_state (space_id,document_id,updated_at) VALUES (?,?,?) "
                     + "ON DUPLICATE KEY UPDATE document_id=document_id", space, id, timestamp(now));
@@ -73,6 +97,11 @@ public final class JdbcRagIndexRepository {
     };
 
     Optional<VisibilityRow> visibility(String space, String id) {
+        // 启动核验只证明当时的状态。后续可见性仍须匹配当前实例及已确认的向量写入。
+        if (listingBinding != null) {
+            return jdbc.query(VISIBILITY_POINT + LISTING_VISIBLE, VISIBILITY_MAPPER, space, id, listingBinding)
+                    .stream().findFirst();
+        }
         return jdbc.query(VISIBILITY_POINT, VISIBILITY_MAPPER, space, id).stream().findFirst();
     }
 
@@ -85,6 +114,7 @@ public final class JdbcRagIndexRepository {
             int count = statement.getConnection().getAutoCommit() ? ids.size() : 1;
             var rows = new ArrayList<Optional<VisibilityRow>>(ids.size());
             statement.setString(1, space);
+            if (listingBinding != null) statement.setString(3, listingBinding);
             for (int i = 0; i < count; i++) {
                 if (Thread.currentThread().isInterrupted()) throw new RagException(RagErrorCode.TIMEOUT);
                 statement.setString(2, ids.get(i));
@@ -94,7 +124,8 @@ public final class JdbcRagIndexRepository {
             }
             return rows;
         };
-        var rows = java.util.Objects.requireNonNull(jdbc.execute(VISIBILITY_POINT, read));
+        var rows = java.util.Objects.requireNonNull(jdbc.execute(
+                listingBinding == null ? VISIBILITY_POINT : VISIBILITY_POINT + LISTING_VISIBLE, read));
         // 非自动提交只读首条，归还连接后沿用逐次借还。任何一条执行失败都不回退重试。
         for (int i = rows.size(); i < ids.size(); i++) {
             if (Thread.currentThread().isInterrupted()) throw new RagException(RagErrorCode.TIMEOUT);
@@ -108,10 +139,11 @@ public final class JdbcRagIndexRepository {
         if (ids.size() > VISIBILITY_BATCH_SIZE) throw new IllegalArgumentException("账本读取超出单批上限");
         // 只有占位符数量随批次改变，空间和文档标识始终按参数绑定。
         String placeholders = String.join(",", Collections.nCopies(ids.size(), "?"));
-        return jdbc.query(VISIBILITY_SQL + " IN ("
-                + placeholders + ")", statement -> {
+        String sql = VISIBILITY_SQL + " IN (" + placeholders + ")";
+        return jdbc.query(listingBinding == null ? sql : sql + LISTING_VISIBLE, statement -> {
             statement.setString(1, space);
             for (int i = 0; i < ids.size(); i++) statement.setString(i + 2, ids.get(i));
+            if (listingBinding != null) statement.setString(ids.size() + 2, listingBinding);
         }, VISIBILITY_MAPPER);
     }
 
@@ -136,16 +168,25 @@ public final class JdbcRagIndexRepository {
     }
 
     void save(LedgerDocument d, Instant now) {
-        jdbc.update("UPDATE rag_document_state SET latest_revision=?,latest_hash=?,latest_payload_hash=?,"
+        String sql = "UPDATE rag_document_state SET latest_revision=?,latest_hash=?,latest_payload_hash=?,"
                         + "latest_event_id=?,schema_version=?,tombstone=?,state=?,keyword_applied_revision=?,"
                         + "vector_applied_revision=?,keyword_attempts=?,vector_attempts=?,keyword_error=?,vector_error=?,"
-                        + "keyword_next_retry_at=?,vector_next_retry_at=?,reconcile_at=?,updated_at=? "
-                        + "WHERE space_id=? AND document_id=?",
+                        + "keyword_next_retry_at=?,vector_next_retry_at=?,reconcile_at=?,updated_at=?";
+        var values = new ArrayList<Object>();
+        Collections.addAll(values,
                 d.revision, d.hash, d.payloadHash, d.eventId, d.schemaVersion, d.tombstone, d.state.name(),
                 d.keywordRevision, d.vectorRevision, d.keywordAttempts, d.vectorAttempts,
                 name(d.keywordError), name(d.vectorError), timestamp(d.keywordRetry), timestamp(d.vectorRetry),
-                timestamp(d.reconcileAt), timestamp(now), d.spaceId, d.documentId);
+                timestamp(d.reconcileAt), timestamp(now));
+        if (listingBinding != null) {
+            sql += ",listing_vector_sha256=?";
+            values.add(d.vectorDigest);
+        }
+        Collections.addAll(values, d.spaceId, d.documentId);
+        jdbc.update(sql + " WHERE space_id=? AND document_id=?", values.toArray());
     }
+
+    boolean boundListing() { return listingBinding != null; }
 
     void markRevision(LedgerDocument d) {
         jdbc.update("UPDATE rag_index_event SET state=?,error_code=? WHERE space_id=? AND document_id=? "

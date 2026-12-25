@@ -18,7 +18,7 @@ import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.core.env.Environment;
 
 /** 自部署房源实例的不可变部署清单。密钥不参与绑定、打印或计算版本。 */
-public record ListingModelPlan(String mode, Service embedding, Service rerank, int dimension,
+public record ListingModelPlan(String mode, String ledgerMode, Service embedding, Service rerank, int dimension,
         String normalization, String metric, String scoreScale) {
     private static final String SPACE = "listing.knowledge";
     public record Service(String endpoint, String model, String revision, String artifactSha256,
@@ -55,6 +55,7 @@ public record ListingModelPlan(String mode, Service embedding, Service rerank, i
 
     public void validate(RagEndpointPolicy policy) {
         if (!"self-hosted".equals(mode) || embedding == null || rerank == null
+                || (ledgerMode != null && !"fresh".equals(ledgerMode) && !"resume".equals(ledgerMode))
                 || dimension < 1 || dimension > 65536 || !"UNIT_L2".equals(normalization)
                 || !"COSINE".equals(metric) || !"BOUNDED_0_1".equals(scoreScale)) throw invalid();
         embedding.validate(policy, "/v1/embeddings");
