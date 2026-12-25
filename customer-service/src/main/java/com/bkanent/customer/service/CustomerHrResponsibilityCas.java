@@ -18,7 +18,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 /** Customer 的真正本库 CAS；没有全案批准后提交和普通业务可见围栏，不得把它导出为应用端。 */
 final class CustomerHrResponsibilityCas {
     static final String PURPOSE="bkanent:marketing-to-customer:hr-case-effective-cas:v1";
-    enum Kind { PROFILE, INQUIRY }
+    enum Kind { PROFILE, INQUIRY, PROJECT }
     record LocalItem(Kind kind,long id,long profile,long oldBroker,long profileIdentityRevision,String itemVersion) {
         LocalItem {
             if (kind==null || id<1 || profile<1 || oldBroker<1 || profileIdentityRevision<0 || !hash(itemVersion)
@@ -26,7 +26,7 @@ final class CustomerHrResponsibilityCas {
         }
     }
     record LocalCut(String sourceDigest,List<LocalItem> items) {
-        LocalCut { if (!hash(sourceDigest) || items==null || items.size()>128) throw deny(); items=List.copyOf(items); }
+        LocalCut { if (!hash(sourceDigest) || items==null || items.size()>192) throw deny(); items=List.copyOf(items); }
     }
     // 实际生命周期权威必须在同一可写 SERIALIZABLE 事务重算、已锁原件，缺账/超限/未知不得返回成功。
     interface LocalAuthority { LocalCut lockAndRecheck(Target exact,String expectedSourceDigest); }
@@ -93,7 +93,7 @@ final class CustomerHrResponsibilityCas {
         o.verify(marketing,auth,clock.instant());
         try { return Objects.requireNonNull(tx.execute(status->{
             var t=o.target();var adm=nativeFence==null?null:nativeFence.nativeAdmission();
-            if(adm!=null)adm.start(t);
+            if(adm!=null){adm.start(t);adm.checkReceiver(t);}
             var prior=prepared(t);
             var rows=capture.lockAndRecheck(t,o.source());
             if (rows==null || !rows.sourceDigest().equals(o.source())) throw conflict();
@@ -136,7 +136,7 @@ final class CustomerHrResponsibilityCas {
             if (!past.equals(List.of(List.of(t.binding(),o.decision(),o.source(),key)))) throw conflict();
             o.verify(marketing,auth,clock.instant()); return key;
         }
-        if(adm!=null)adm.require(t,o.preparedReceipt());
+        if(adm!=null){adm.require(t,o.preparedReceipt());adm.checkReceiver(t);}
         var cut=capture.lockAndRecheck(t,o.source());
         if (cut==null || !o.source().equals(cut.sourceDigest()) || !p.localRows().equals(localRowsDigest(cut))) throw conflict();
         requireReservations(t,cut);
@@ -146,7 +146,7 @@ final class CustomerHrResponsibilityCas {
             if (item.oldBroker()==o.activation().recipientBroker()) throw conflict();
             if (item.kind()==Kind.PROFILE) {
                 if (profiles.put(item.id(),item)!=null) throw conflict();
-            } else {
+            } else if(item.kind()==Kind.INQUIRY) {
                 var profile=profiles.get(item.profile());
                 if (!inquiries.add(item.id()) || profile==null || profile.profileIdentityRevision()!=item.profileIdentityRevision()
                         || profile.oldBroker()!=item.oldBroker()) throw conflict();
@@ -164,12 +164,25 @@ final class CustomerHrResponsibilityCas {
                       AND EXISTS (SELECT 1 FROM customer_profile_original_store origin WHERE origin.profile_id=customer_profile.id
                        AND origin.company_id=? AND origin.store_org_id=? AND origin.initial_identity_revision<=customer_profile.identity_revision)
                     """,t.source().receiver(),o.activation().recipientBroker(),item.id(),t.source().outgoing(),item.oldBroker(),item.profileIdentityRevision(),company,t.originalStore());
-            else updateOne("""
+            else if(item.kind()==Kind.INQUIRY) updateOne("""
                     UPDATE customer_listing_inquiry SET owner_user_id=?,broker_id=?,updated_at=updated_at
                     WHERE id=? AND customer_id=? AND owner_user_id=? AND broker_id=? AND deleted=0 AND status IN ('OPEN','FOLLOWING')
                       AND EXISTS (SELECT 1 FROM customer_inquiry_day_store_origin origin WHERE origin.inquiry_id=customer_listing_inquiry.id
                        AND origin.company_id=? AND origin.listing_id=customer_listing_inquiry.listing_id)
                     """,t.source().receiver(),o.activation().recipientBroker(),item.id(),item.profile(),t.source().outgoing(),item.oldBroker(),company);
+            else {
+                // 原首位不动；首次交接显式建立当前行，此前独立转入的关系按当前版本进行同案 CAS。
+                long previous=item.profileIdentityRevision(),next=Math.addExact(previous,1);
+                if(previous==1)updateOne("""
+                    INSERT INTO customer_buyer_project_current(first_inquiry_id,current_actor,current_broker,relation_version,updated_ms)
+                    SELECT first_inquiry_id,?,?,?,? FROM customer_buyer_project_relationship
+                    WHERE first_inquiry_id=? AND first_source_profile_id=? AND first_company=? AND first_store=?
+                    """,t.source().receiver(),o.activation().recipientBroker(),next,clock.millis(),item.id(),item.profile(),company,t.originalStore());
+                else updateOne("""
+                    UPDATE customer_buyer_project_current SET current_actor=?,current_broker=?,relation_version=?,updated_ms=?
+                    WHERE first_inquiry_id=? AND current_actor=? AND current_broker=? AND relation_version=?
+                    """,t.source().receiver(),o.activation().recipientBroker(),next,clock.millis(),item.id(),t.source().outgoing(),item.oldBroker(),previous);
+            }
         }
         o.verify(marketing,auth,clock.instant()); return key;
     }

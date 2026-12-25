@@ -39,7 +39,21 @@ public final class CustomerHrCaseAdmission {
         Long nativeStore=homes.size()==1&&Objects.equals(homes.get(0),c.orgStoreId())?homes.get(0):null;
         allow(actor,nativeStore);
     }
-    void start(Target t) { if(t.source().company()!=company)throw reject(); lock(t.source().outgoing()); }
+    void allowProject(long previous,long next,long actualCompany,long store){
+        if(actualCompany!=company||store<1)throw reject();
+        lock(Math.min(previous,next));lock(Math.max(previous,next));
+        allow(previous,store);
+        if(next!=previous)allow(next,store);
+    }
+    void start(Target t) {
+        if(t.source().company()!=company)throw reject();
+        lock(Math.min(t.source().outgoing(),t.source().receiver()));
+        lock(Math.max(t.source().outgoing(),t.source().receiver()));
+    }
+    void checkReceiver(Target t){
+        // 接手人不能在另一仍有效的出库窗口收到本次项目后被漏交。
+        allow(t.source().receiver(),t.originalStore());
+    }
     void hold(Target t,String prepared) {
         start(t);long actor=t.source().outgoing();
         var exact=new Hold(t.originalStore(),t.source().caseRef(),t.version(),t.binding(),prepared);

@@ -22,6 +22,10 @@ final class CustomerHrLifecycleCut {
     }
     Observation readCurrent(CaseSource scope,String caseDigest,java.util.function.Function<LiveItems,String> exactActiveCut,
             Long requestedOldStore,CustomerHrCompletedLineage.Reader settled) {
+        return readCurrent(scope,caseDigest,exactActiveCut,requestedOldStore,settled,null);
+    }
+    Observation readCurrent(CaseSource scope,String caseDigest,java.util.function.Function<LiveItems,String> exactActiveCut,
+            Long requestedOldStore,CustomerHrCompletedLineage.Reader settled,Long provenProjectStore) {
         if(requestedOldStore!=null&&requestedOldStore<1)return UNKNOWN;
         long who=scope.outgoing();
         var dangling=jdbc.queryForObject("""
@@ -44,8 +48,8 @@ final class CustomerHrLifecycleCut {
                   UNION SELECT item_kind,resource_id FROM customer_hr_lifecycle_event WHERE before_owner=? OR after_owner=?
                 ) candidates ORDER BY item_kind,resource_id LIMIT 129
                 """,(r,n)->new Id(r.getString(1),r.getLong(2)),who,who,who,who,who,who,who,who,who,who);
-        if (relevant.isEmpty() || relevant.size()>LIMIT) return UNKNOWN; // 无可信原属时，不签整个 Customer 为空。
-        Long store=null; int closed=0;
+        if ((relevant.isEmpty()&&provenProjectStore==null) || relevant.size()>LIMIT) return UNKNOWN; // 无可信原属时，不签整个 Customer 为空。
+        Long store=provenProjectStore; int closed=0;
         var profiles=new java.util.LinkedHashSet<Long>();
         var inquiries=new java.util.LinkedHashSet<Long>();
         var seal=new StringBuilder("customer-hr-forward-lifecycle-v1\n").append(caseDigest);

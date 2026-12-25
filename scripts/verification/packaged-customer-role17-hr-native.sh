@@ -53,6 +53,38 @@ customer_role17_hr_assert(){
             WHERE q.id=$inquiry AND q.customer_id=$buyer AND q.owner_user_id=$expected_owner AND q.broker_id=$expected_broker
             AND q.deleted=0 AND a.attribution_state='FIRST_CONFIRMED' AND a.actor_user_id=103 AND a.broker_id=401
             AND a.source_profile_id=$buyer AND a.person_id=f.person_id AND a.project_key=f.project_key")" == 1 ]]
+        if [[ -f "$w/customer-role110-hr-native" ]]; then
+            local transferred own unrelated
+            transferred="$(python3 -c 'import json,sys;print(int(json.load(open(sys.argv[1]))["relation"]))' "$w/role110-hr-independent.json")"
+            [[ "$transferred" =~ ^[1-9][0-9]*$ && "$transferred" != "$inquiry" ]]
+            local digest
+            digest="$(sale_mysql_root bk_customer -e "SELECT SHA2(CONCAT_WS(':',person_id,project_key,address_guard_key,
+                  first_inquiry_id,first_source_profile_id,first_source_revision,first_attestation_id,first_actor,first_broker,
+                  first_company,first_store,first_listing_id,first_listing_version,first_project_proof,first_effective_ms),256)
+                  FROM customer_buyer_project_relationship WHERE first_inquiry_id=$transferred AND first_actor=103 AND first_store=881")"
+            [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+            if [[ "$stage" == initial ]]; then
+                echo "$digest" > "$w/role110-hr-independent-first"
+                [[ "$(sale_mysql_root bk_customer -e "SELECT COUNT(*) FROM customer_buyer_project_current WHERE first_inquiry_id=$inquiry")" == 0 ]]
+            else
+                [[ "$digest" == "$(cat "$w/role110-hr-independent-first")" ]]
+                [[ "$(sale_mysql_root bk_customer -e "SELECT COUNT(*) FROM customer_hr_case_fence WHERE case_ref='$first' AND resource_kind='PROJECT' AND resource_id=$inquiry AND original_owner=103 AND next_owner=105")" == 1 ]]
+                [[ "$(sale_mysql_root bk_customer -e "SELECT COUNT(*) FROM customer_hr_case_fence WHERE case_ref='$first' AND resource_kind='PROJECT' AND resource_id=$transferred")" == 0 ]]
+            fi
+            if [[ "$stage" == initial || "$stage" == first-cold ]]; then
+                [[ "$(sale_mysql_root bk_customer -e "SELECT COUNT(*) FROM customer_buyer_project_current WHERE first_inquiry_id=$transferred AND current_actor=105 AND current_broker=403 AND relation_version=2")" == 1 ]]
+            else
+                read -r own unrelated < <(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));print(int(d["own"]["relation"]),int(d["unrelated"]["relation"]))' "$w/role110-hr-other.json")
+                [[ "$own:$unrelated" =~ ^[1-9][0-9]*:[1-9][0-9]*$ ]]
+                [[ "$(sale_mysql_root bk_customer -e "SELECT COUNT(*) FROM customer_hr_case_fence WHERE case_ref='$second' AND resource_kind='PROJECT' AND resource_id IN($inquiry,$transferred,$own) AND original_owner=105 AND next_owner=236 AND next_broker=436")" == 3 ]]
+                [[ "$(sale_mysql_root bk_customer -e "SELECT COUNT(*) FROM customer_hr_case_fence WHERE resource_kind='PROJECT' AND resource_id=$unrelated")" == 0 ]]
+                [[ "$(sale_mysql_root bk_customer -e "SELECT COUNT(*) FROM customer_buyer_project_current WHERE current_actor=236 AND current_broker=436 AND ((first_inquiry_id IN($inquiry,$transferred) AND relation_version=3) OR (first_inquiry_id=$own AND relation_version=2))")" == 3 ]]
+                [[ "$(sale_mysql_root bk_customer -e "SELECT COUNT(*) FROM customer_buyer_project_current WHERE first_inquiry_id=$unrelated")" == 0 ]]
+                [[ "$(sale_mysql_root bk_customer -e "SELECT COUNT(*) FROM customer_buyer_project_relationship WHERE (first_inquiry_id=$own AND first_actor=105 OR first_inquiry_id=$unrelated AND first_actor=236) AND first_store=881")" == 2 ]]
+                echo "CUSTOMER_ROLE110_NATIVE_PHYSICAL_SAME_TWO_CASES_THREE_CURRENT_PROJECTS_ORIGINAL_FIRST_UNRELATED_OK $stage"
+            fi
+            [[ "$(sale_mysql_root bk_customer -e "SELECT COUNT(*) FROM customer_buyer_project_transfer WHERE first_inquiry_id=$transferred AND request_id='role110-hr-first-independent' AND prior_actor=103 AND next_actor=105 AND prior_version=1 AND resulting_version=2 AND original_store=881")" == 1 ]]
+        fi
         echo "CUSTOMER_ROLE18_NATIVE_REAL_HR_CURRENT_INQUIRY_HANDLER_AND_IMMUTABLE_FIRST_PROJECT_FULL_SOURCE_OK $stage"
     fi
     echo "CUSTOMER_ROLE17_NATIVE_REAL_EXACT_PHYSICAL_AND_FIRST_FACT_IMMUTABLE_CURRENT_HR_HANDLER_OK $stage"

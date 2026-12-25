@@ -41,6 +41,12 @@ public interface AuthAuthorizationRpcService {
         throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
     }
 
+    /** 只核当前独立项目转交指定人员，不签发代办能力或原档访问权限。 */
+    default CustomerBuyerProjectTransferTarget.Receipt checkCustomerBuyerProjectTransferTarget(CustomerBuyerProjectTransferTarget target,
+            RequestBinding original,String credentialDigest,AuthzResponse ingress,CallerProof proof) {
+        throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+    }
+
     /** 校验本案 GET 的原经办或指定接手人，既不枚举目录，也不授业务操作。 */
     default MarketingHandoffParticipantRead.Receipt checkMarketingHandoffParticipantRead(MarketingHandoffParticipantRead target,
             RequestBinding original,String credentialDigest,AuthzResponse ingress,CallerProof proof) {

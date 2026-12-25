@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:bkanent:a2a:customer-demand:1.0",
-  "title": "买方需求结束落档与管理员转交载荷",
-  "description": "沿用统一 A2A 信封。结束事件、消息证据、角色版本和实际操作者在服务端核实，需求时间链由 Customer 域维护。",
+  "title": "买方需求结束落档（后续）与当前具体楼盘负责人转交载荷",
+  "description": "结束落档为后续统一 A2A 设计；1.10 当前仅实现实际 HTTP 具体项目转交，真实身份、原店、当前权限及原请求均由服务端核实。",
   "oneOf": [
     {
       "$ref": "#/$defs/FinalizeRequest"
@@ -25,15 +25,6 @@
       },
       "result": {
         "$ref": "#/$defs/FinalizeResult"
-      }
-    },
-    "customer.buyer-role.transfer": {
-      "contractVersion": "1.0",
-      "request": {
-        "$ref": "#/$defs/TransferRequest"
-      },
-      "result": {
-        "$ref": "#/$defs/TransferResult"
       }
     }
   },
@@ -305,68 +296,131 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "customerId": {
-          "$ref": "#/$defs/DbId"
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 96,
+          "pattern": "^[A-Za-z0-9._:-]+$"
         },
-        "expectedRoleVersion": {
-          "type": "integer",
-          "minimum": 1
+        "expectedRelationVersion": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/TransferDecimalId"
+            },
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9223372036854775807
+            }
+          ]
         },
-        "newOwnerUserId": {
-          "$ref": "#/$defs/DbId"
+        "bindingRef": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "targetUserId": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/TransferDecimalId"
+            },
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9223372036854775807
+            }
+          ]
         }
       },
       "required": [
-        "customerId",
-        "expectedRoleVersion",
-        "newOwnerUserId"
+        "requestId",
+        "expectedRelationVersion",
+        "bindingRef",
+        "targetUserId"
       ]
     },
     "TransferResult": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "outcome": {
-          "const": "TRANSFERRED"
+        "relationId": {
+          "$ref": "#/$defs/TransferDecimalId"
         },
-        "transferId": {
-          "$ref": "#/$defs/Id"
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 96,
+          "pattern": "^[A-Za-z0-9._:-]+$"
         },
-        "customerId": {
-          "$ref": "#/$defs/DbId"
+        "bindingRef": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
         },
-        "previousOwnerUserId": {
-          "$ref": "#/$defs/DbId"
+        "resultingBindingRef": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
         },
-        "newOwnerUserId": {
-          "$ref": "#/$defs/DbId"
+        "priorRelationVersion": {
+          "$ref": "#/$defs/TransferDecimalId"
         },
-        "roleVersion": {
-          "type": "integer",
-          "minimum": 1
+        "relationVersion": {
+          "$ref": "#/$defs/TransferDecimalId"
         },
-        "operatorUserId": {
-          "$ref": "#/$defs/DbId"
+        "previousActor": {
+          "$ref": "#/$defs/TransferDecimalId"
         },
-        "transferredAt": {
+        "previousBroker": {
+          "$ref": "#/$defs/TransferDecimalId"
+        },
+        "newActor": {
+          "$ref": "#/$defs/TransferDecimalId"
+        },
+        "newBroker": {
+          "$ref": "#/$defs/TransferDecimalId"
+        },
+        "recordedAt": {
           "type": "string",
           "format": "date-time"
         }
       },
       "required": [
-        "outcome",
-        "transferId",
-        "customerId",
-        "previousOwnerUserId",
-        "newOwnerUserId",
-        "roleVersion",
-        "operatorUserId",
-        "transferredAt"
+        "relationId",
+        "requestId",
+        "bindingRef",
+        "resultingBindingRef",
+        "priorRelationVersion",
+        "relationVersion",
+        "previousActor",
+        "previousBroker",
+        "newActor",
+        "newBroker",
+        "recordedAt"
       ]
     },
     "NonNegativeDecimal": {
       "type": "string",
       "pattern": "^(?:0|[1-9][0-9]*)(?:\\.[0-9]{1,2})?$"
+    },
+    "TransferDecimalId": {
+      "type": "string",
+      "pattern": "^[1-9][0-9]{0,18}$",
+      "description": "正 Java Long，最大 9223372036854775807。"
+    }
+  },
+  "x-http-operations": {
+    "PUT /customers/buyer-project-relations/{relationId}/transfer": {
+      "permission": "customer.buyer.project.transfer",
+      "scopePermission": "customer.read.all",
+      "pathParameters": {
+        "relationId": {
+          "$ref": "#/$defs/TransferDecimalId"
+        }
+      },
+      "request": {
+        "$ref": "#/$defs/TransferRequest"
+      },
+      "result": {
+        "$ref": "#/$defs/TransferResult"
+      }
     }
   }
 }

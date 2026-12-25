@@ -141,6 +141,7 @@ hr_full_prepare_native(){
     if [[ "${customer_role17_hr_probe:-0}" == 1 ]]; then
         : > "$w/customer-role17-hr-native"
         if [[ "${customer_role18_hr_probe:-0}" == 1 ]]; then : > "$w/customer-role18-hr-native"; fi
+        if [[ "${customer_role110_hr_probe:-0}" == 1 ]]; then : > "$w/customer-role110-hr-native"; fi
         source "$p/packaged-customer-role17-hr-native.sh"
     fi
     if [[ "${hr_repeat_visibility_only:-0}" == 1 ]]; then : > "$w/hr-repeat-visibility-only"; fi
@@ -856,7 +857,7 @@ hr_repeat_second_heads() {
     local first=$1 second=$2 version=$3
     # 逐域对账独立案的接手关系，不把只读老回执误当成现经办。
     [[ "$(sale_mysql_root bk_customer -e "SELECT COUNT(*) FROM customer_hr_case_fence
-        WHERE case_ref='$second' AND version_no=$version AND original_owner=105 AND next_owner=236 AND next_broker=436")" == "$((6+2*${sales22_waitlist_probe:-0}))" ]]
+        WHERE case_ref='$second' AND version_no=$version AND original_owner=105 AND next_owner=236 AND next_broker=436")" == "$((6+2*${sales22_waitlist_probe:-0}+1+6*${customer_role110_hr_probe:-0}))" ]]
     [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*),COUNT(DISTINCT member_kind) FROM listing_hr_successor_handler
         WHERE case_ref='$second' AND version_no=$version AND previous_actor=105 AND next_actor=236 AND next_broker=436
           AND original_actor=103 AND original_store=881 AND effect_id IS NOT NULL" | tr '	' ':')" == 3:3 ]]
@@ -975,6 +976,12 @@ hr_trace_repeat_second_approval(){
         sleep .25
     done
 }
+role110_hr_immutable(){
+    # 全部首位/原咨询归属证据及独立转交旧回执逐列比较，只允许原当前责任行及原案新回执变化。
+    sale_mysql_root bk_customer -e "SELECT * FROM customer_buyer_project_relationship ORDER BY first_inquiry_id;
+        SELECT * FROM customer_buyer_project_inquiry ORDER BY inquiry_id;
+        SELECT * FROM customer_buyer_project_transfer ORDER BY operator_user_id,request_id" | sha256sum | cut -d' ' -f1
+}
 verify_repeat_linked_hr() {
     local first=$1 a second version result
     if [[ "${customer_role11_probe:-0}" == 1 ]]; then
@@ -983,6 +990,7 @@ verify_repeat_linked_hr() {
     if [[ "${customer_role17_hr_probe:-0}" == 1 ]]; then customer_role17_hr_assert first-cold "$first"; fi
     hr_repeat_case_snapshot "$first" > "$w/hr-repeat-first-history.before"
     python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" successor-seed
+    if [[ "${customer_role110_hr_probe:-0}" == 1 ]]; then role110_hr_immutable > "$w/role110-hr-all-first-and-audit.before"; fi
     hr_linked_immutable_source > "$w/hr-repeat-original-sources.before"
     hr_full_jvm trigger-successor
     if BK_HR_REPEAT_MARKETING_AUTH_LOG="$logs/marketing$app_stage.log" \
@@ -1015,6 +1023,10 @@ verify_repeat_linked_hr() {
     diff -q "$w/hr-repeat-first-history.before" <(hr_repeat_case_snapshot "$first")
     diff -q "$w/hr-repeat-original-sources.before" <(hr_linked_immutable_source)
     if [[ "${customer_role17_hr_probe:-0}" == 1 ]]; then customer_role17_hr_assert second-warm "$first" "$second"; fi
+    if [[ "${customer_role110_hr_probe:-0}" == 1 ]]; then
+        diff -q "$w/role110-hr-all-first-and-audit.before" <(role110_hr_immutable)
+        echo CUSTOMER_ROLE110_NATIVE_PHYSICAL_EVERY_FIRST_ORIGINAL_ATTRIBUTION_AND_PRIOR_TRANSFER_AUDIT_UNCHANGED_OK
+    fi
     echo HR_ORDINARY_SECOND_CASE_TWO_DISTINCT_FOUR_DOMAIN_RECEIPTS_OLD_CASE_UNCHANGED_OK
     if [[ "${customer_role11_probe:-0}" == 1 ]]; then
         customer_role11_assert_physical 236 436 3 second-warm
@@ -1041,6 +1053,10 @@ verify_repeat_linked_hr() {
     fi
     hr_repeat_second_heads "$first" "$second" "$version"
     if [[ "${customer_role17_hr_probe:-0}" == 1 ]]; then customer_role17_hr_assert second-cold "$first" "$second"; fi
+    if [[ "${customer_role110_hr_probe:-0}" == 1 ]]; then
+        diff -q "$w/role110-hr-all-first-and-audit.before" <(role110_hr_immutable)
+        echo CUSTOMER_ROLE110_NATIVE_PHYSICAL_EVERY_FIRST_ORIGINAL_ATTRIBUTION_AND_PRIOR_TRANSFER_AUDIT_UNCHANGED_OK
+    fi
     [[ "$(sale_mysql_root bk_agent -e 'SELECT COUNT(*) FROM agent_supervised_publication_command')" == 0 ]]
     [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_viewing_appointment_cancellation
         WHERE actor_user_id=236 AND broker_id=436 AND request_id='hr-combined-receiver-cancel'")" == 1 ]]

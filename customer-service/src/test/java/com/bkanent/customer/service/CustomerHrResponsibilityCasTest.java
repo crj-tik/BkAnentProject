@@ -29,12 +29,18 @@ class CustomerHrResponsibilityCasTest {
             jdbc.execute("CREATE TABLE customer_inquiry_day_store_origin(inquiry_id BIGINT PRIMARY KEY,company_id BIGINT,listing_id BIGINT,actor_user_id BIGINT,broker_id BIGINT)");
             var sql=Files.readString(Path.of("../scripts/verification/fixtures/customer-hr-case-effective-cas.sql"))
                     .replace(" CHARACTER SET ascii COLLATE ascii_bin","").replace(" ENGINE=InnoDB", "")
-                    .replace(" KEY ix_chr_case_resource(resource_kind,resource_id),","");
+                    .replace(" KEY ix_chr_case_resource(resource_kind,resource_id),","").replace("resource_kind IN ('PROFILE','INQUIRY')","resource_kind IN ('PROFILE','INQUIRY','PROJECT')");
             for (var q:sql.split(";\\s*\\n")) if(!q.isBlank()) jdbc.execute(q);
             jdbc.update("INSERT INTO customer_profile VALUES (901,123,41,3,0,CURRENT_TIMESTAMP),(909,125,45,0,0,CURRENT_TIMESTAMP)");
             jdbc.update("INSERT INTO customer_profile_original_store VALUES(901,50,881,123,41,3)");
             jdbc.update("INSERT INTO customer_listing_inquiry VALUES(902,901,77,123,41,0,'FOLLOWING',CURRENT_TIMESTAMP)");
             jdbc.update("INSERT INTO customer_inquiry_day_store_origin VALUES(902,50,77,123,41)");
+            jdbc.execute("CREATE TABLE customer_buyer_project_relationship(first_inquiry_id BIGINT PRIMARY KEY,first_source_profile_id BIGINT,first_company BIGINT,first_store BIGINT)");
+            jdbc.execute("CREATE TABLE customer_buyer_project_current(first_inquiry_id BIGINT PRIMARY KEY,current_actor BIGINT,current_broker BIGINT,relation_version BIGINT,updated_ms BIGINT)");
+            jdbc.update("INSERT INTO customer_buyer_project_relationship VALUES(902,901,50,881),(903,909,50,881),(904,909,50,881)");
+            jdbc.update("INSERT INTO customer_buyer_project_current VALUES(903,123,41,2,1),(904,125,45,2,1)");
+            var originalProjects=jdbc.queryForList("SELECT * FROM customer_buyer_project_relationship ORDER BY first_inquiry_id");
+
             var original1=jdbc.queryForList("SELECT * FROM customer_profile_original_store");
             var original2=jdbc.queryForList("SELECT * FROM customer_inquiry_day_store_origin");
             var c=new HrHandoffCustomerOriginRpc.CaseSource(UUID.randomUUID(),50,123,124,"1".repeat(64));
@@ -45,7 +51,9 @@ class CustomerHrResponsibilityCasTest {
             var activation=authority(auth,t,Action.ACTIVATE,"5".repeat(64),sec);
             var capture=new CustomerHrResponsibilityCas.LocalCut(source,List.of(
                     new CustomerHrResponsibilityCas.LocalItem(CustomerHrResponsibilityCas.Kind.PROFILE,901,901,41,3,"6".repeat(64)),
-                    new CustomerHrResponsibilityCas.LocalItem(CustomerHrResponsibilityCas.Kind.INQUIRY,902,901,41,3,"7".repeat(64))));
+                    new CustomerHrResponsibilityCas.LocalItem(CustomerHrResponsibilityCas.Kind.INQUIRY,902,901,41,3,"7".repeat(64)),
+                    new CustomerHrResponsibilityCas.LocalItem(CustomerHrResponsibilityCas.Kind.PROJECT,902,901,41,1,"8".repeat(64)),
+                    new CustomerHrResponsibilityCas.LocalItem(CustomerHrResponsibilityCas.Kind.PROJECT,903,909,41,2,"9".repeat(64))));
             // 单元验真实数据库 CAS，范围和全域签发器并未装到实际业务层。
             var writer=new CustomerHrResponsibilityCas(jdbc,50,marketPin,authPin,(exact,expected)->{ assertEquals(t,exact); return capture; },clock);
             var closed=new java.util.concurrent.atomic.AtomicBoolean(false);
@@ -66,6 +74,8 @@ class CustomerHrResponsibilityCasTest {
             jdbc.update("UPDATE customer_listing_inquiry SET status='CLOSED' WHERE id=902");
             assertThrows(AuthzException.class,()->writer.apply(apply));
             assertEquals(123L,owner(jdbc,"customer_profile",901));
+            assertEquals(123L,jdbc.queryForObject("SELECT current_actor FROM customer_buyer_project_current WHERE first_inquiry_id=903",Long.class));
+            assertEquals(0,jdbc.queryForObject("SELECT COUNT(*) FROM customer_buyer_project_current WHERE first_inquiry_id=902",Integer.class));
             assertEquals(0,jdbc.queryForObject("SELECT COUNT(*) FROM customer_hr_case_effect",Integer.class));
             jdbc.update("UPDATE customer_listing_inquiry SET status='FOLLOWING' WHERE id=902");
             var effective=writer.apply(apply); assertEquals(effective,writer.apply(apply));
@@ -73,12 +83,21 @@ class CustomerHrResponsibilityCasTest {
             assertEquals(42L,jdbc.queryForObject("SELECT broker_id FROM customer_listing_inquiry WHERE id=902",Long.class));
             assertEquals(original1,jdbc.queryForList("SELECT * FROM customer_profile_original_store"));
             assertEquals(original2,jdbc.queryForList("SELECT * FROM customer_inquiry_day_store_origin"));
+            assertEquals(originalProjects,jdbc.queryForList("SELECT * FROM customer_buyer_project_relationship ORDER BY first_inquiry_id"));
+            assertEquals(List.of(902L,903L),jdbc.queryForList("SELECT first_inquiry_id FROM customer_buyer_project_current WHERE current_actor=124 ORDER BY first_inquiry_id",Long.class));
+            assertEquals(List.of(2L,3L,2L),jdbc.queryForList("SELECT relation_version FROM customer_buyer_project_current ORDER BY first_inquiry_id",Long.class));
+            assertEquals(125L,jdbc.queryForObject("SELECT current_actor FROM customer_buyer_project_current WHERE first_inquiry_id=904",Long.class));
+            assertThrows(AuthzException.class,()->fence.completedResponsibility("PROJECT",902,new HashMap<>()));
+
             assertFalse(fence.visibleProfile(901,124L,42L)); assertTrue(fence.visibleProfile(909,125L,45L));
             assertThrows(AuthzException.class,()->fence.inquiry(902,124L,42L));
             closed.set(true);
             assertFalse(fence.visibleProfile(901,123L,41L)); assertTrue(fence.visibleProfile(901,124L,42L));
             tx.executeWithoutResult(x->fence.requireInquiryWrite(902,124L,42L));
-            assertEquals(1,jdbc.queryForObject("SELECT COUNT(*) FROM customer_hr_case_reservation",Integer.class));
+            assertEquals(3,jdbc.queryForObject("SELECT COUNT(*) FROM customer_hr_case_reservation",Integer.class));
+            assertEquals(1,fence.completedResponsibility("PROJECT",902,new HashMap<>()).size());
+            assertEquals(1,fence.completedResponsibility("PROJECT",903,new HashMap<>()).size());
+            assertEquals(0,fence.completedResponsibility("PROJECT",904,new HashMap<>()).size());
             assertEquals(1,jdbc.queryForObject("SELECT COUNT(*) FROM customer_hr_case_effect",Integer.class));
             System.out.println("HR_CUSTOMER_REAL_SQL_DUAL_CAS_ROLLBACK_PREPARE_AND_PARTIAL_VISIBILITY_FIXTURE_OK");
         } finally { db.shutdown(); }

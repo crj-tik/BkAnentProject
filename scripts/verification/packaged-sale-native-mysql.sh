@@ -34,7 +34,14 @@ SH
     chmod u+x "$w/mysql-bin/mysql"
     # 先走真实受管清单（包含约束及触发器），不从 H2 改写 DDL。
     local init_root="$root"
-    if [[ "${BK_CUSTOMER_ROLE19_MIGRATION_ONLY:-0}" == 1 ]]; then
+    if [[ "${BK_CUSTOMER_ROLE110_MIGRATION_ONLY:-0}" == 1 ]]; then
+        init_root="$w/customer-role110-original-manifest"
+        mkdir -p "$init_root/docker/mysql"
+        ln -s "$root/sql" "$init_root/sql"
+        ln -s "$root/docker/mysql/checks" "$init_root/docker/mysql/checks"
+        [[ "$(awk -F '\t' '$1 ~ /^[0-9]+$/ {last=$1} END{print last}' "$root/docker/mysql/init-manifest.tsv")" == 3220 ]]
+        awk -F '\t' '$1!=3210&&$1!=3220' "$root/docker/mysql/init-manifest.tsv" > "$init_root/docker/mysql/init-manifest.tsv"
+    elif [[ "${BK_CUSTOMER_ROLE19_MIGRATION_ONLY:-0}" == 1 ]]; then
         init_root="$w/customer-role19-original-manifest"
         mkdir -p "$init_root/docker/mysql"
         ln -s "$root/sql" "$init_root/sql"

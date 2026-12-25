@@ -111,6 +111,9 @@ customer_role16_probe="${BK_CUSTOMER_ROLE16_NATIVE:-0}"
 customer_role17_probe="${BK_CUSTOMER_ROLE17_NATIVE:-0}"
 customer_role18_probe="${BK_CUSTOMER_ROLE18_NATIVE:-0}"
 customer_role19_probe="${BK_CUSTOMER_ROLE19_NATIVE:-0}"
+customer_role110_probe="${BK_CUSTOMER_ROLE110_NATIVE:-0}"
+[[ "$customer_role110_probe" == 0 || ( "$customer_role110_probe" == 1 && "$customer_role19_probe" == 0 ) ]] || exit 64
+if [[ "$customer_role110_probe" == 1 ]]; then customer_role19_probe=1; fi
 [[ "$customer_role19_probe" == 0 || ( "$customer_role19_probe" == 1 && "$customer_role18_probe" == 0 ) ]] || exit 64
 if [[ "$customer_role19_probe" == 1 ]]; then customer_role18_probe=1; fi
 [[ "$customer_role18_probe" == 0 || ( "$customer_role18_probe" == 1 && "$customer_role17_probe" == 0 ) ]] || exit 64
@@ -135,6 +138,8 @@ if [[ "$customer_identity13_probe" == 1 ]]; then customer_match12_probe=1; fi
     && "$hr_repeat_probe" == 0 && "$hr_complete_probe" == 0 && "$store_save_probe" == 0
     && "$ucid45_probe" == 0 && "$registration_day_probe" == 0 ) ]] || exit 64
 customer_role17_hr_probe="${BK_CUSTOMER_ROLE17_HR_NATIVE:-0}"
+customer_role110_hr_probe="${BK_CUSTOMER_ROLE110_HR_NATIVE:-0}"
+[[ "$customer_role110_hr_probe" == 0 || ( "$customer_role110_hr_probe" == 1 && "${BK_CUSTOMER_ROLE18_HR_NATIVE:-0}" == 1 ) ]] || exit 64
 customer_role18_hr_probe="${BK_CUSTOMER_ROLE18_HR_NATIVE:-0}"
 [[ "$customer_role18_hr_probe" == 0 || ( "$customer_role18_hr_probe" == 1 && "$customer_role17_hr_probe" == 0 ) ]] || exit 64
 if [[ "$customer_role18_hr_probe" == 1 ]]; then customer_role17_hr_probe=1; fi
@@ -561,6 +566,7 @@ if [[ "$hr_trade_void_probe" == 1 ]]; then key_types+=(marketing-trade-void); fi
 if "$live_sale"; then key_types+=(agent marketing); fi
 if [[ "$hr_shared_root_probe" == 1 ]]; then key_types+=(hr-shared-root-media); fi
 if [[ "$application_v2_probe" == 1 ]]; then key_types+=(application-v2-media); fi
+if [[ "$customer_role110_probe" == 1 || "$customer_role110_hr_probe" == 1 ]]; then key_types+=(customer-buyer-project-transfer); fi
 for type in "${key_types[@]}"; do
     openssl genpkey -algorithm ED25519 -out "$w/$type.pem"
     openssl pkey -in "$w/$type.pem" -pubout -outform DER | base64 -w0 > "$w/$type.pub"
@@ -789,6 +795,19 @@ if [[ "$registration_day_probe" == 1 && "$relist_owner_probe" == 0 && "$viewing_
     enabled: true
     auth-key-id: listing-day-registration-rehearsal
     auth-private-key-file: $w/listing-day-store.pem"
+fi
+buyer_project_transfer_auth_yaml=
+buyer_project_transfer_customer_yaml=
+if [[ "$customer_role110_probe" == 1 || "$customer_role110_hr_probe" == 1 ]]; then
+    buyer_project_transfer_auth_yaml="      customer-buyer-project-transfer-rehearsal:
+        service: customer-service
+        public-key: $(cat "$w/customer-buyer-project-transfer.pub")
+        operations: [CHECK_CUSTOMER_BUYER_PROJECT_TRANSFER]
+        audiences: [customer-service]"
+    buyer_project_transfer_customer_yaml="  buyer-project-transfer:
+    enabled: true
+    auth-key-id: customer-buyer-project-transfer-rehearsal
+    auth-private-key-file: $w/customer-buyer-project-transfer.pem"
 fi
 inquiry_day_auth_yaml=
 inquiry_day_customer_yaml=
@@ -1143,6 +1162,7 @@ $admin_auth_yaml
 $viewing_history_trust_yaml
 $daily_auth_yaml
 $inquiry_day_auth_yaml
+$buyer_project_transfer_auth_yaml
 $formal_appointment_day_auth_yaml
 $draft_day_auth_yaml
 $transfer_day_auth_yaml
@@ -1258,6 +1278,7 @@ cat > "$w/customer.yml" <<YML
 $isolated_customer_yaml
 customer:
 $inquiry_day_customer_yaml
+$buyer_project_transfer_customer_yaml
 $viewing_month_customer_yaml
 $viewing_history_customer_yaml
   listing-inquiry-verify:
@@ -1612,6 +1633,10 @@ if [[ "$customer_match12_probe" == 1 ]]; then
                         if [[ "$customer_role19_probe" == 1 ]]; then
                             source "$p/packaged-customer-role19-native.sh"
                             customer_role19_verify
+                            if [[ "$customer_role110_probe" == 1 ]]; then
+                                source "$p/packaged-customer-role110-native.sh"
+                                customer_role110_verify
+                            fi
                         fi
                     fi
                 fi

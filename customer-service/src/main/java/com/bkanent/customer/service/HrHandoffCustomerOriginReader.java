@@ -133,6 +133,9 @@ public final class HrHandoffCustomerOriginReader implements HrHandoffCustomerOri
     private record NativeScope(SourceSeal sealed,List<CustomerHrResponsibilityCas.LocalItem> rows) { }
     private record NativeAssets(CustomerHrLifecycleCut.Observation lifecycle,Assets assets) { }
     private NativeAssets nativeAssets(CaseSource source,Long shop,boolean writing) {
+        return nativeAssets(source,shop,writing,null);
+    }
+    private NativeAssets nativeAssets(CaseSource source,Long shop,boolean writing,Long provenProjectStore) {
         var captured=new java.util.concurrent.atomic.AtomicReference<>(Assets.unknown());
         var lifecycle=new CustomerHrLifecycleCut(jdbc).readCurrent(source,caseHash(source),live->{
             var assets=collectAssets(source,writing,shop,live);
@@ -140,31 +143,61 @@ public final class HrHandoffCustomerOriginReader implements HrHandoffCustomerOri
             return assets.store()==null?null:HrHandoffCompletionEvidence.digest(String.join("\n",
                     java.util.stream.Stream.concat(assets.profiles().stream(),assets.inquiries().stream())
                          .map(v->v.opaqueRef()+":"+v.commitment()).toList()));
-        },shop,completedSources());
+        },shop,completedSources(),provenProjectStore);
         // 只返回全量物理核验成功的原店锚；旧案不可见或无法拼接时继续待核。
         var assets=lifecycle.exactCurrentCustomerScope()?captured.get():Assets.unknown();
         return new NativeAssets(lifecycle,assets);
     }
     private NativeScope nativeScope(Target target,UUID nonce,boolean writing) {
         var exact=target.source();
-        var nativeAssets=nativeAssets(exact,target.originalStore(),writing);
+        // 当前负责人是枚举依据，既包含本人首咨，也包含此前独立转入；原历史不随本次修改。
+        var projects=projectItems(exact,target.originalStore(),writing);
+        var nativeAssets=nativeAssets(exact,target.originalStore(),writing,projects.isEmpty()?null:target.originalStore());
         var lifecycle=nativeAssets.lifecycle();var assets=nativeAssets.assets();
         if (!lifecycle.exactCurrentCustomerScope() || !Long.valueOf(target.originalStore()).equals(lifecycle.originalStore())) throw unavailable();
         int active=lifecycle.ongoingProfiles()+lifecycle.ongoingInquiries();
         if (active==0) {
-            if (lifecycle.provenClosed()<1 || assets.store()!=null) throw unavailable();
+            if ((lifecycle.provenClosed()<1&&projects.isEmpty()) || assets.store()!=null) throw unavailable();
         } else if (!Long.valueOf(target.originalStore()).equals(assets.store()) || assets.profiles().size()!=lifecycle.ongoingProfiles()
                 || assets.inquiries().size()!=lifecycle.ongoingInquiries()) throw unavailable();
         var profiles=active==0?List.<ItemVersion>of():assets.profiles();
         var inquiries=active==0?List.<ItemVersion>of():assets.inquiries();
         String continuity=lifecycle.scopeDigest();
         var cuts=List.of(family(Family.CUSTOMER_PROFILES,continuity,profiles),family(Family.CUSTOMER_OPEN_INQUIRIES,continuity,inquiries),
-                family(Family.CUSTOMER_SCOPE_CONTINUITY,continuity,List.of()));
-        var rows=writing && active>0 ? lockedRows(exact,target.originalStore(),profiles,inquiries) : List.<CustomerHrResponsibilityCas.LocalItem>of();
+                family(Family.CUSTOMER_SCOPE_CONTINUITY,continuity,projects.stream().map(ProjectItem::version).toList()));
+        var rows=new ArrayList<CustomerHrResponsibilityCas.LocalItem>();
+        if(writing){
+            if(active>0)rows.addAll(lockedRows(exact,target.originalStore(),profiles,inquiries));
+            for(var project:projects)rows.add(project.local());
+        }
         long at=clock.instant().getEpochSecond();
         var unsigned=new SourceSeal(Domain.CUSTOMER,HrHandoffCompletionEvidence.caseKey(exact,target.originalStore()),nonce,cuts,at,at+8,customerId,null);
         return new NativeScope(new SourceSeal(unsigned.domain(),unsigned.caseKey(),nonce,cuts,at,at+8,customerId,
                 ServiceIdentityCrypto.encodeSignature(ServiceIdentityCrypto.sign("bkanent:hr-handoff:completion:v1:source:customer",AuthzContract.ALGORITHM,unsigned.bytes(),customer))),rows);
+    }
+    private record ProjectItem(ItemVersion version,CustomerHrResponsibilityCas.LocalItem local){}
+    private List<ProjectItem> projectItems(CaseSource exact,long store,boolean writing){
+        var ids=jdbc.queryForList("""
+                SELECT f.first_inquiry_id FROM customer_buyer_project_relationship f
+                JOIN customer_listing_inquiry q ON q.id=f.first_inquiry_id
+                LEFT JOIN customer_buyer_project_current x ON x.first_inquiry_id=f.first_inquiry_id
+                WHERE f.first_company=? AND f.first_store=? AND
+                  ((x.first_inquiry_id IS NULL AND q.owner_user_id=?) OR x.current_actor=?)
+                ORDER BY f.first_inquiry_id LIMIT 65
+                """,Long.class,exact.company(),store,exact.outgoing(),exact.outgoing());
+        if(ids.size()>64)throw unavailable();
+        var result=new ArrayList<ProjectItem>();
+        for(long relation:ids){
+            var c=CustomerBuyerProjectRelationService.resolveForCompany(jdbc,completed,relation,writing,exact.company());
+            var o=c.original();
+            if(c.actor()!=exact.outgoing()||o.store()!=store)throw unavailable();
+            var alias=commit("bkanent:customer:hr-project-alias:v1",(caseHash(exact)+"\n"+relation).getBytes(StandardCharsets.US_ASCII));
+            var stamp=commit("bkanent:customer:hr-project-version:v1",(alias+"\n"+c.binding()+"\n"+o.firstActor()+"\n"+o.firstBroker()
+                    +"\n"+o.source()+"\n"+o.listing()).getBytes(StandardCharsets.US_ASCII));
+            result.add(new ProjectItem(new ItemVersion(alias,stamp),new CustomerHrResponsibilityCas.LocalItem(
+                    CustomerHrResponsibilityCas.Kind.PROJECT,relation,o.source(),c.broker(),c.version(),stamp)));
+        }
+        return result.stream().sorted(Comparator.comparing(p->p.version().opaqueRef())).toList();
     }
     private static FamilyCut family(Family scope,String continuity,List<ItemVersion> items) {
         return new FamilyCut(scope,HrHandoffCompletionEvidence.digest(continuity+"\n"+scope.name()),items.stream()

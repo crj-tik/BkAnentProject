@@ -326,6 +326,9 @@ class CustomerInquiryDayStoreHttpTest {
             var ddl=Files.readString(Path.of("../scripts/verification/fixtures",sql));int trigger=ddl.indexOf("CREATE TRIGGER");
             fixtureDdl(db,trigger<0?ddl:ddl.substring(0,trigger));
         }
+        // 本原有生命周期夹具没有核证后的楼盘归属；仍提供新版本真实枚举所依赖的空表。
+        db.execute("CREATE TABLE customer_buyer_project_relationship(first_inquiry_id BIGINT PRIMARY KEY,first_company BIGINT,first_store BIGINT)");
+        db.execute("CREATE TABLE customer_buyer_project_current(first_inquiry_id BIGINT PRIMARY KEY,current_actor BIGINT)");
         var env=new org.springframework.mock.env.MockEnvironment().withProperty("server.address","127.0.0.1");
         var creation=new CustomerHrCreationCoverage(db,env); var life=new CustomerHrLifecycleCoverage(db,env);
         following.setHrCreationCoverage(creation); following.setHrLifecycleCoverage(life);

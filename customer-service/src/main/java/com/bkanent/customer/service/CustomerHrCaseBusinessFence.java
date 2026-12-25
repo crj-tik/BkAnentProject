@@ -77,7 +77,7 @@ public final class CustomerHrCaseBusinessFence {
                 kind,resource,held.ref().toString(),held.version())!=1) throw denied();
     }
     List<CustomerHrCompletedLineage.Hop> completedResponsibility(String kind,long resource,Map<String,Boolean> verified) {
-        if (resource<=0 || (!"PROFILE".equals(kind) && !"INQUIRY".equals(kind))) throw denied();
+        if (resource<=0 || (!"PROFILE".equals(kind) && !"INQUIRY".equals(kind) && !"PROJECT".equals(kind))) throw denied();
         var hops=jdbc.query("""
                 SELECT e.case_ref,e.version_no,e.target_digest,e.receipt_id,
                        f.original_owner,f.original_broker,f.next_owner,f.next_broker

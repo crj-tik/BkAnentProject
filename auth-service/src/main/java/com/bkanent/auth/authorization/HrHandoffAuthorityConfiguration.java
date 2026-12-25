@@ -151,7 +151,7 @@ class HrHandoffAuthorityConfiguration {
         // 只认真实本域已对齐的现有业务动作权限；原店 BROKER 或独审角色都不能替这些操作。
         for(var f:covered) switch(f){
             case CUSTOMER_PROFILES -> { /* 本人档案入口已按原店在岗经纪及客户原属校验。 */ }
-            case CUSTOMER_OPEN_INQUIRIES -> requireAll(allowed,"customer.inquiry.read.own","customer.inquiry.write.own");
+            case CUSTOMER_OPEN_INQUIRIES,CUSTOMER_SCOPE_CONTINUITY -> requireAll(allowed,"customer.inquiry.read.own","customer.inquiry.write.own");
             case LISTING_UNSIGNED,LISTING_RETURNED_SIGNING -> requireAll(allowed,"listing.signing.write.own",
                 "listing.signing.precheck.own","customer.signing.identity.own");
             case LISTING_PENDING_SIGNING -> requireAll(allowed,"listing.signing.write.own");

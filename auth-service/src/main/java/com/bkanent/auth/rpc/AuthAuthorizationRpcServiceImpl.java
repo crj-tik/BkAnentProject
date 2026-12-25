@@ -524,6 +524,56 @@ public class AuthAuthorizationRpcServiceImpl implements AuthAuthorizationRpcServ
     }
 
     @Override
+    public CustomerBuyerProjectTransferTarget.Receipt checkCustomerBuyerProjectTransferTarget(CustomerBuyerProjectTransferTarget target,
+            RequestBinding original,String credentialDigest,AuthzResponse ingress,CallerProof proof) {
+        try {
+            require(target!=null&&original!=null&&ingress!=null&&proof!=null,AuthzErrorCode.AUTHENTICATION_REQUIRED);
+            var operation=AuthzRpcOperation.CHECK_CUSTOMER_BUYER_PROJECT_TRANSFER;
+            var at=clock.instant();
+            var caller=verifyProof(proof,CustomerBuyerProjectTransferTarget.CALLER,AUTH_AUDIENCE,operation,
+                    proof.requestId(),target.callerHash(ingress,original),proof.nonce(),at);
+            require(caller.getAudiences().contains(CustomerBuyerProjectTransferTarget.CALLER)
+                    &&!authorityKeys.containsValue(ServiceIdentityCrypto.decodePublicKey(caller.getPublicKey())),AuthzErrorCode.PERMISSION_DENIED);
+            AuthzSignature.verifyResponse(ingress,CustomerBuyerProjectTransferTarget.CALLER,original.requestId(),
+                    AuthzCanonicalHash.resolveRequestHashFromDigest(credentialDigest,original),original.nonce(),authorityKeys,at);
+            target.requireOriginal(ingress,original,credentialDigest,at);
+            return repository.withWriterLock(()->{
+                var now=clock.instant();var ctx=ingress.context();
+                verifyProof(proof,CustomerBuyerProjectTransferTarget.CALLER,AUTH_AUDIENCE,operation,
+                        proof.requestId(),target.callerHash(ingress,original),proof.nonce(),now);
+                AuthzSignature.verifyResponse(ingress,CustomerBuyerProjectTransferTarget.CALLER,original.requestId(),
+                        AuthzCanonicalHash.resolveRequestHashFromDigest(credentialDigest,original),original.nonce(),authorityKeys,now);
+                target.requireOriginal(ingress,original,credentialDigest,now);
+                var actor=load(Long.parseLong(ctx.actorId()),now);requireCurrent(actor);
+                require(actor.permissionRevision()==ctx.permissionRevision()&&actor.credentialEpoch()==ctx.credentialEpoch()
+                        &&actor.businessIdentities().equals(ctx.businessIdentities())
+                        &&Long.valueOf(target.company()).equals(actor.businessIdentities().get(AuthzContract.COMPANY_IDENTITY))
+                        &&actor.permissions().containsAll(List.of(CustomerBuyerProjectTransferTarget.TRANSFER,CustomerBuyerProjectTransferTarget.READ_ALL)),
+                        AuthzErrorCode.PERMISSION_DENIED);
+                var receiver=repository.snapshot(target.targetUserId(),now)
+                        .orElseThrow(()->new AuthzException(AuthzErrorCode.PERMISSION_DENIED));
+                requireCurrent(receiver);
+                Long broker=receiver.businessIdentities().get("BROKER");
+                // 只核目标现在的独立业务身份、原店与权限，历史首位及目标用户输入不充当权限。
+                require("ACTIVE".equals(receiver.status())&&broker!=null&&broker>0
+                        &&Long.valueOf(target.company()).equals(receiver.businessIdentities().get(AuthzContract.COMPANY_IDENTITY))
+                        &&Long.valueOf(target.originalStore()).equals(receiver.businessIdentities().get(AuthzContract.ORG_STORE_IDENTITY))
+                        &&receiver.hasPermission(CustomerBuyerProjectTransferTarget.TARGET_OPERATION,now)
+                        &&repository.hasUniqueCurrentStore(target.targetUserId(),target.company(),target.originalStore(),now),
+                        AuthzErrorCode.PERMISSION_DENIED);
+                long limit=CustomerBuyerProjectTransferTarget.deadline(ingress,original,proof);
+                if(deadline(actor)!=null)limit=Math.min(limit,deadline(actor));
+                if(deadline(receiver)!=null)limit=Math.min(limit,deadline(receiver));
+                require(clock.instant().getEpochSecond()<limit,AuthzErrorCode.EXPIRED);
+                consume(proof,now);
+                return target.issue(broker,receiver.permissionRevision(),limit,ingress,original,proof,clock.instant(),
+                        properties.getResponseKeyId(),signingKey);
+            });
+        }catch(AuthzException failure){throw failure;}
+        catch(RuntimeException unavailable){throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);}
+    }
+
+    @Override
     public SigningBrokerPair.Receipt checkSigningBrokerPair(SigningBrokerPair.Request request, AuthzResponse actor,
                                                             CallerProof proof) {
         require(request != null && actor != null && proof != null, AuthzErrorCode.AUTHENTICATION_REQUIRED);

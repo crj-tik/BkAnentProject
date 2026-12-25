@@ -60,6 +60,7 @@ if sales22:
     from pathlib import Path
     sales_probe=runpy.run_path(str(Path(__file__).with_name('packaged-sales22-waitlist-probe.py')))
 library='/marketing/draft-images/library/imports'
+project_hr=(w/'customer-role110-hr-native').is_file()
 
 def available(owner,token,key):
     body={'ownerCustomerId':int(owner),'requestId':key+'-register',
@@ -77,6 +78,49 @@ def synthetic_document(seq):
     bare="999999"+"19900101"+f"{seq:03d}"
     weights=(7,9,10,5,8,4,2,1,6,3,7,9,10,5,8,4,2)
     return bare+"10X98765432"[sum(int(n)*w for n,w in zip(bare,weights))%11]
+
+def project_fixture(token,house,name,serial,key):
+    profile=call('POST','/customers',token,{'profileType':'CUSTOMER','name':name,'mobile':'00000000301'})
+    source=int(profile['id'])
+    witness=call('POST',f'/customers/{source}/identity-attestation',token,
+        {'documentName':name,'documentNumber':synthetic_document(serial),'originalChecked':True})
+    assert witness['status']=='DOCUMENT_CHECK_RECORDED'
+    inquiry=call('POST',f'/customers/{source}/inquiries',token,
+        {'listingId':house,'requestId':key,'inquiryChannel':'OTHER','inquiryContent':'同次隔离项目实际有效咨询'})
+    # 原 POST 回执可能仍是待核，必须只读原咨询的实际确认，不把收件当首位。
+    rel=str(inquiry['id']);deadline=time.monotonic()+15
+    while True:
+        rows=[x for x in call('GET',f'/customers/{source}/inquiries',token) if str(x['id'])==rel]
+        assert len(rows)==1
+        current=rows[0]
+        if current['validationState']=='CONFIRMED' and current['projectAttributionStatus']=='FIRST_CONFIRMED':break
+        assert current['projectAttributionStatus']=='PENDING_VERIFICATION' and time.monotonic()<deadline
+        time.sleep(.2)
+    root='/customers/buyer-project-relations'
+    view=call('GET',root+'/'+rel,token)
+    assert view['relationId']==rel and view['relationVersion']=='1' and view['currentActor']==view['firstActor']
+    return {'source':source,'relation':int(rel),'initial':view}
+
+def independent_project_before_hr(old,receiver,house):
+    data=project_fixture(old,house,'前次独立转入合成买方',301,'role110-hr-admin-first-inquiry')
+    path='/customers/buyer-project-relations/'+str(data['relation'])
+    admin=login('pilot-admin');roles='/auth/authorization/roles';role=next(x for x in call('GET',roles,admin) if x['code']=='PLATFORM_ADMIN')
+    prior=sorted(role['permissionCodes']);grant_path=roles+'/platform-administrator/permissions'
+    assert 'customer.buyer.project.transfer' not in prior and 'customer.read.all' not in prior
+    call('PUT',grant_path,admin,{'permissionCodes':prior+['customer.buyer.project.transfer','customer.read.all']})
+    view=call('GET',path,admin);assert view['canTransfer'] and view['bindingRef']==data['initial']['bindingRef']
+    body={'requestId':'role110-hr-first-independent','expectedRelationVersion':view['relationVersion'],
+          'bindingRef':view['bindingRef'],'targetUserId':'105'}
+    receipt=call('PUT',path+'/transfer',admin,body)
+    assert receipt['relationVersion']=='2' and receipt['previousActor']=='103' and receipt['newActor']=='105'
+    assert call('PUT',path+'/transfer',admin,body)==receipt
+    call('PUT',grant_path,admin,{'permissionCodes':prior})
+    call('GET',path,old,expect=403)
+    assert call('GET',path,receiver)['currentActor']=='105'
+    call('GET',f"/customers/{data['source']}",receiver,expect=403)
+    data['receipt']=receipt
+    (w/'role110-hr-independent.json').write_text(json.dumps(data))
+    print('CUSTOMER_ROLE110_NATIVE_REAL_A_INDEPENDENT_TRANSFER_TO_B_ORIGINAL_SOURCE_UNCHANGED_OK',flush=True)
 
 def seed_combined(old,receiver):
     buyer_name='同案合成买方'
@@ -186,6 +230,7 @@ def seed_combined(old,receiver):
     inquiry=call('POST',f'/customers/{buyer}/inquiries',old,{'listingId':vhome,'requestId':'hr-combined-inquiry',
         'inquiryChannel':'OTHER','inquiryContent':'合成客户本人未结问询'})
     assert inquiry['status']=='OPEN' and inquiry['validationState']=='CONFIRMED' and int(inquiry['checkedListingVersion'])==ver
+    if project_hr:independent_project_before_hr(old,receiver,vhome)
     planned=(datetime.now(timezone.utc)+timedelta(days=3)).replace(microsecond=0).isoformat(timespec='milliseconds')
     appointment=call('POST',f'/listings/{vhome}/viewing-appointments',old,{'inquiryId':int(inquiry['id']),
         'expectedListingVersion':ver,'requestId':'hr-combined-appointment','plannedAt':planned})
@@ -950,6 +995,14 @@ else:
             added=call('POST',f"/customers/{data['buyer']}/inquiries",receiver,{'listingId':house,
                 'requestId':'hr-successor-native-new-inquiry','inquiryChannel':'OTHER','inquiryContent':'合成接手任期新增问询'})
             assert added['validationState']=='CONFIRMED' and added['status']=='OPEN'
+            if project_hr:
+                own_project=project_fixture(receiver,house,'接手人B自有合成买方',302,'role110-hr-b-own')
+                unrelated=project_fixture(current,house,'其他C自有合成买方',303,'role110-hr-c-own')
+                assert own_project['initial']['firstActor']=='105' and unrelated['initial']['firstActor']=='236'
+                prior_project=json.loads((w/'role110-hr-independent.json').read_text())
+                assert call('GET','/customers/buyer-project-relations/'+str(prior_project['relation']),receiver)['relationVersion']=='2'
+                (w/'role110-hr-other.json').write_text(json.dumps({'own':own_project,'unrelated':unrelated}))
+
             own=call('POST',library+'?requestId=hr-successor-own-private',receiver,raw_body=png(0x47),mime='image/png')
             assert own['visibility']=='PRIVATE' and own['publishable'] is False and own['image']!=data['image']
             ordinary_listing,_=raw('GET',f"/listings/{data['vhome']}",current)
@@ -989,6 +1042,17 @@ else:
                                                      'type':'RECOVER'},expect=404)
                 baseline,_=raw('GET',f"/listings/{data['vhome']}",current)
                 assert baseline==z['ordinaryListingStatus']
+                if project_hr:
+                    meta=json.loads((w/'role110-hr-other.json').read_text())
+                    previous=json.loads((w/'role110-hr-independent.json').read_text())
+                    root='/customers/buyer-project-relations/'
+                    for data_project,actor,version in ((previous,'103','3'),(meta['own'],'105','2')):
+                        assigned=call('GET',root+str(data_project['relation']),current)
+                        assert assigned['firstActor']==actor and assigned['currentActor']=='236' and assigned['relationVersion']==version
+                        call('GET',root+str(data_project['relation']),last,expect=403)
+                    assert call('GET',root+str(meta['unrelated']['relation']),current)==meta['unrelated']['initial']
+                    print('CUSTOMER_ROLE110_NATIVE_REAL_B_OWN_AND_A_TRANSFERRED_BOTH_C_UNRELATED_UNCHANGED_OK '+phase,flush=True)
+
             def successor_done(v,digest):
                 done=here_get(v,current)
                 assert done['caseRef']==new_ref and done['archiveVersion']==v and done['listDigest']==digest
@@ -1034,6 +1098,11 @@ else:
                 expected={'CUSTOMER_PROFILES':4+2*int(sales22),'CUSTOMER_OPEN_INQUIRIES':2,'LISTING_APPOINTMENTS_AND_OTHER_WORK':3+2*int(sales22),
                     'LISTING_RETURNED_TRANSFER':1,'MARKETING_MATERIALS':2,'MARKETING_DRAFTS':1,'AGENT_RECOVERY_AND_OTHER_WORK':1}
                 if publication_v2:expected['MARKETING_CONFIRM']=4
+                expected['CUSTOMER_SCOPE_CONTINUITY']=1
+                if project_hr:
+                    expected['CUSTOMER_PROFILES']+=2
+                    expected['CUSTOMER_OPEN_INQUIRIES']+=2
+                    expected['CUSTOMER_SCOPE_CONTINUITY']=3
                 assert Counter(x['family'] for x in view['items'])==expected
                 v=view['archiveVersion']; h=view['listDigest']
                 assert h!=data['manifest']
@@ -1265,6 +1334,10 @@ else:
                 expected['CUSTOMER_PROFILES']+=2
                 expected['LISTING_APPOINTMENTS_AND_OTHER_WORK']+=2
             if publication_v2:expected['MARKETING_CONFIRM']=4
+            expected['CUSTOMER_SCOPE_CONTINUITY']=1
+            if project_hr:
+                expected['CUSTOMER_PROFILES']+=1
+                expected['CUSTOMER_OPEN_INQUIRIES']+=1
             assert Counter(x['family'] for x in view['items'])==expected
             if publication_v2:
                 for party in (receiver,old,outsider):
