@@ -148,7 +148,7 @@ public class ListingSigningRegistrationService {
         }
         // 主体不能替换为原经办：两份 Customer 身份仍由有权的新提交者本人重新核验。
         var input=new ListingSigningPrecheckService.Input(draft.buyer(),draft.version(),in.requestId());
-        var proof=adopted==null?identities.check(listing,input):identities.checkAfterUnsignedHandoff(listing,input,adopted);
+        var proof=adopted==null?identities.checkForRegistration(listing,input):identities.checkAfterUnsignedHandoffForRegistration(listing,input,adopted);
         var source=submissionDayStore;
         if(adopted!=null&&source==null)throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
         UUID signingId = UUID.randomUUID();

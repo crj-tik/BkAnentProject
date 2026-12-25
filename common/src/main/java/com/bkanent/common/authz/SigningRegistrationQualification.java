@@ -33,7 +33,11 @@ public final class SigningRegistrationQualification {
 
     public record Request(long listingId, long listingVersion, String collaborationId, long collaborationVersion,
                           long buyerUserId, PartyFact seller, PartyFact buyer,
-                          HrBuyerScope hrBuyerScope) implements Serializable {
+                          HrBuyerScope hrBuyerScope, com.bkanent.common.rpc.ListingProjectEvidence project) implements Serializable {
+        public Request(long listingId,long listingVersion,String collaborationId,long collaborationVersion,
+                       long buyerUserId,PartyFact seller,PartyFact buyer,HrBuyerScope hrBuyerScope) {
+            this(listingId,listingVersion,collaborationId,collaborationVersion,buyerUserId,seller,buyer,hrBuyerScope,null);
+        }
         public Request(long listingId,long listingVersion,String collaborationId,long collaborationVersion,
                        long buyerUserId,PartyFact seller,PartyFact buyer) {
             this(listingId,listingVersion,collaborationId,collaborationVersion,buyerUserId,seller,buyer,null);
@@ -102,11 +106,12 @@ public final class SigningRegistrationQualification {
     }
 
     public static String authHash(Request request, AuthzResponse actor) {
-        return digest("bkanent:signing-registration-qualification:v1\n" + request.listingId() + "\n" + request.listingVersion()
+        String original = digest("bkanent:signing-registration-qualification:v1\n" + request.listingId() + "\n" + request.listingVersion()
                 + "\n" + request.collaborationId() + "\n" + request.collaborationVersion() + "\n" + request.buyerUserId()
                 + "\n" + fields(request.seller()) + "\n" + fields(request.buyer()) + "\n" + AuthzCanonicalHash.signedResponseHash(actor)
                 + (request.hrBuyerScope()==null?"":"\nhr-buyer-v1\n"+request.hrBuyerScope().originalStore()+"\n"
                         +request.hrBuyerScope().caseTarget()+"\n"+request.hrBuyerScope().exactConfirmation()));
+        return request.project()==null?original:request.project().proofHash(original,request.listingId(),Long.toString(request.listingVersion()));
     }
 
     public static SigningBrokerPair.Receipt verifyGrant(Request request, Grant grant, AuthzResponse actor,

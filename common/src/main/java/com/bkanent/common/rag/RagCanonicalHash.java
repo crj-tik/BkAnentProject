@@ -118,14 +118,16 @@ public final class RagCanonicalHash {
                     registration.ownerCustomerId(), registration.authorizationEvidenceHash()), false));
         }
         if (request instanceof ListingSigningIdentityRequest signing) {
-            return hash(encode("rag.listing-signing-identity.v1", List.of(signing.contractVersion(), signing.requestId(),
+            String original = hash(encode("rag.listing-signing-identity.v1", List.of(signing.contractVersion(), signing.requestId(),
                     signing.commandId(), signing.listingId(), signing.listingVersion(), signing.buyerProfileId(),
                     signing.sellerProfileId(), signing.authorizationEvidenceHash()), false));
+            return signing.project()==null?original:signing.project().proofHash(original,signing.listingId(),Long.toString(signing.listingVersion()));
         }
         if (request instanceof ListingSigningBuyerRequest signing) {
-            return hash(encode("rag.listing-signing-buyer.v1", List.of(signing.contractVersion(), signing.requestId(),
+            String original = hash(encode("rag.listing-signing-buyer.v1", List.of(signing.contractVersion(), signing.requestId(),
                     signing.commandId(), signing.listingId(), signing.listingVersion(), signing.collaborationId(),
                     signing.collaborationVersion(), signing.buyerProfileId(), signing.authorizationEvidenceHash()), false));
+            return signing.project()==null?original:signing.project().proofHash(original,signing.listingId(),Long.toString(signing.listingVersion()));
         }
         if (request instanceof ListingSigningSellerRequest signing) {
             return hash(encode("rag.listing-signing-seller.v1", List.of(signing.contractVersion(), signing.requestId(),

@@ -28,20 +28,28 @@ public class ListingSigningPrecheckService {
     }
 
     CheckedIdentity check(long listingId, Input in) {
-        return checkOwner(listingId,in,null,null);
+        return checkOwner(listingId,in,null,null,false);
     }
 
     CheckedIdentity checkAfterReturnHandoff(long listingId,Input in,ListingHrReturnedSigning.Access access){
         if(access==null||!access.admits(listingId,AuthzRequestScope.actorId(),AuthzRequestScope.requireBrokerIdentity()))throw denied();
-        return checkOwner(listingId,in,access.original(),access.originalBroker());
+        return checkOwner(listingId,in,access.original(),access.originalBroker(),false);
     }
 
     CheckedIdentity checkAfterUnsignedHandoff(long listingId,Input in,ListingHrUnsignedSigning.Access access){
         if(access==null||!access.admits(listingId,AuthzRequestScope.actorId(),AuthzRequestScope.requireBrokerIdentity()))throw denied();
-        return checkOwner(listingId,in,access.original(),access.originalBroker());
+        return checkOwner(listingId,in,access.original(),access.originalBroker(),false);
     }
 
-    private CheckedIdentity checkOwner(long listingId,Input in,Long lineage,Long lineageBroker){
+    CheckedIdentity checkForRegistration(long listingId,Input in) {
+        return checkOwner(listingId,in,null,null,true);
+    }
+    CheckedIdentity checkAfterUnsignedHandoffForRegistration(long listingId,Input in,ListingHrUnsignedSigning.Access access) {
+        if(access==null||!access.admits(listingId,AuthzRequestScope.actorId(),AuthzRequestScope.requireBrokerIdentity()))throw denied();
+        return checkOwner(listingId,in,access.original(),access.originalBroker(),true);
+    }
+
+    private CheckedIdentity checkOwner(long listingId,Input in,Long lineage,Long lineageBroker,boolean registration){
         AuthzRequestScope.requireOperation(ListingSigningIdentityRequest.OPERATION);
         AuthzRequestScope.requireOperation(ListingSigningIdentityRequest.CUSTOMER_OPERATION);
         if (listingId <= 0 || in == null || in.buyerProfileId() == null || in.buyerProfileId() <= 0
@@ -57,7 +65,11 @@ public class ListingSigningPrecheckService {
         var first = current(listingId, original, originalBroker);
         if (first.version() != in.expectedVersion()) throw conflict();
         if (in.buyerProfileId() == first.seller()) throw denied();
-        var receipt = identities.verify(in.requestId(), listingId, first.version(), in.buyerProfileId(), first.seller());
+        var project=registration?com.bkanent.listing.model.ListingPhysicalAddress.project(listings.getById(listingId)):null;
+        if(registration&&project==null)throw ListingDelistConflict.PHYSICAL_IDENTITY_REQUIRED.failure();
+        var receipt=registration?identities.verify(in.requestId(),listingId,first.version(),in.buyerProfileId(),first.seller(),project)
+                :identities.verify(in.requestId(), listingId, first.version(), in.buyerProfileId(), first.seller());
+        if(registration&&!project.equals(com.bkanent.listing.model.ListingPhysicalAddress.project(listings.getById(listingId))))throw conflict();
         if (!first.equals(current(listingId, original, originalBroker))) throw conflict();
         AuthzRequestScope.requireOperation(ListingSigningIdentityRequest.OPERATION);
         AuthzRequestScope.requireOperation(ListingSigningIdentityRequest.CUSTOMER_OPERATION);

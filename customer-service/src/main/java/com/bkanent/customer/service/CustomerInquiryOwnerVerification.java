@@ -18,6 +18,9 @@ public class CustomerInquiryOwnerVerification {
     private final ListingInquiryVerifyClient listing;
     private final TransactionTemplate tx;
     private CustomerHrCaseBusinessFence caseFence;
+    private BuyerProjectAttributionStore buyerProjects;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindBuyerProjects(BuyerProjectAttributionStore actual){this.buyerProjects=actual;}
     @org.springframework.beans.factory.annotation.Autowired(required=false)
     void bindHrCaseFence(CustomerHrCaseBusinessFence fence){this.caseFence=fence;}
 
@@ -75,6 +78,7 @@ public class CustomerInquiryOwnerVerification {
                     """,id,command.requestId(),current.generation(),next,actor.company(),actor.user(),actor.broker(),
                     current.listingId(),current.version(),verified.listingVersion(),actor.binding().bodyHash(),
                     actor.scopeHash(),verified.requestId(),now);
+            if(buyerProjects!=null)buyerProjects.confirmEffective(id,current.customerId(),actor.user(),actor.broker(),verified);
             if (!actor.equals(actor(id,"POST"))) throw denied();
             return new Receipt(Long.toString(id),Long.toString(next),verified.listingVersion(),now);
         }));

@@ -399,7 +399,8 @@ public class ListingSigningCollaborationService {
         // 对方和两个核验引用均从本笔存档取，不接受页面提交的档案或授权。
         var request = new SigningRegistrationQualification.Request(listingId, row.listingVersion(), id.toString(),
                 expectedVersion,hr==null?row.buyer():hr.receiver(),fact(seller),fact(buyer),hr==null?null:
-                new SigningRegistrationQualification.HrBuyerScope(hr.shop(),hr.target(),ListingHrCollaborationBuyer.commitment(hr,currentBuyer)));
+                new SigningRegistrationQualification.HrBuyerScope(hr.shop(),hr.target(),ListingHrCollaborationBuyer.commitment(hr,currentBuyer)),
+                write&&registrationFor(row)==null?actualProject(listingId,row.listingVersion()):null);
         var grant = auth.checkRegistration(request);
         checkPair(grant.receipt(), actor, true);
         requireRegistrationPair(row,before,grant.receipt(),hr);
@@ -458,7 +459,7 @@ public class ListingSigningCollaborationService {
         var row = scope.row();
         // 卖方档案只能来自刚核对的挂牌绑定，客户端不传档案号。
         long profile = side == Side.SELLER ? row.sellerProfile() : selectedBuyer;
-        var verified = verifySide(side, row, requestId, profile);
+        var verified = verifySide(side, row, requestId, profile,side==Side.BUYER&&confirmationFor(row,side)==null);
         return Objects.requireNonNull(tx.execute(status -> {
             lockSide(scope);
             var proof = verified.requireLiveFor(profile);
@@ -519,7 +520,7 @@ public class ListingSigningCollaborationService {
         checkPair(grant,actor,false);if(grant.sellerBrokerId()!=row.sellerBroker())throw denied();
         var old=hrBuyer.confirmation(prior);
         VerifiedSide fresh=request==null?old==null?null:verifySide(Side.BUYER,row,old.request(),old.profile()):
-                verifySide(Side.BUYER,row,request.requestId(),request.buyerProfileId());
+                verifySide(Side.BUYER,row,request.requestId(),request.buyerProfileId(),old==null);
         return Objects.requireNonNull(tx.execute(status->{
             var current=listing(listingId,true);var exact=byExactCollaboration(listingId,id,true);
             var h=hrBuyer.exact(listingId,id,true);
@@ -581,14 +582,32 @@ public class ListingSigningCollaborationService {
     }
 
     private VerifiedSide verifySide(Side side, Collaboration row, String request, long profile) {
+        return verifySide(side,row,request,profile,false);
+    }
+
+    private com.bkanent.common.rpc.ListingProjectEvidence actualProject(long id,long version) {
+        var rows=jdbc.query("""
+                SELECT district_code,project_name,project_address,building_no,unit_no,room_no,
+                    physical_identity_key,physical_address_guard_key FROM listing_info WHERE id=? AND version=? AND deleted=0 AND status='ON_SALE'
+                """,(r,n)->{var v=new com.bkanent.listing.entity.ListingEntity();
+                    v.setDistrictCode(r.getString(1));v.setProjectName(r.getString(2));v.setProjectAddress(r.getString(3));
+                    v.setBuildingNo(r.getString(4));v.setUnitNo(r.getString(5));v.setRoomNo(r.getString(6));
+                    v.setPhysicalIdentityKey(r.getString(7));v.setPhysicalAddressGuardKey(r.getString(8));return v;},id,version);
+        var project=rows.size()==1?com.bkanent.listing.model.ListingPhysicalAddress.project(rows.get(0)):null;
+        if(project==null)throw ListingDelistConflict.PHYSICAL_IDENTITY_REQUIRED.failure();
+        return project;
+    }
+
+    private VerifiedSide verifySide(Side side, Collaboration row, String request, long profile,boolean newBuyerConfirmation) {
         if (side == Side.SELLER) {
             if (profile != row.sellerProfile()) throw conflict();
             var proof = identities.verifySeller(request, row.listing(), row.listingVersion(),
                     row.id(), INVITATION_VERSION, profile);
             return new VerifiedSide(proof.seller(), proof.expiresAtEpochSecond());
         }
-        var proof = identities.verifyBuyer(request, row.listing(), row.listingVersion(),
-                row.id(), INVITATION_VERSION, profile);
+        var proof=newBuyerConfirmation?identities.verifyBuyer(request,row.listing(),row.listingVersion(),row.id(),
+                INVITATION_VERSION,profile,actualProject(row.listing(),row.listingVersion()))
+                :identities.verifyBuyer(request, row.listing(), row.listingVersion(),row.id(),INVITATION_VERSION, profile);
         return new VerifiedSide(proof.buyer(), proof.expiresAtEpochSecond());
     }
 

@@ -82,6 +82,8 @@ public class CustomerInquiryCommandReceiptStore {
         canonical.put("listingId", request.listingId());
         canonical.put("inquiryChannel", request.inquiryChannel());
         canonical.put("inquiryContent", request.inquiryContent());
+        // 原普通请求的规范摘要保持；显式签约前复用模式须纳入本次精确请求。
+        if(Boolean.TRUE.equals(request.reuseVerifiedProject()))canonical.put("reuseVerifiedProject",true);
         try {
             return MessageDigest.getInstance("SHA-256").digest(objectMapper.writeValueAsBytes(canonical));
         } catch (JsonProcessingException | NoSuchAlgorithmException failure) {

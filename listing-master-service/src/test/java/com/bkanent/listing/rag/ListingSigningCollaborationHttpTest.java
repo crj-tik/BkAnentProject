@@ -116,6 +116,12 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
             }
             throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
         });
+        when(identity.verifyBuyer(anyString(),anyLong(),anyLong(),any(),anyLong(),anyLong(),
+                any(com.bkanent.common.rpc.ListingProjectEvidence.class))).thenAnswer(call -> {
+            assertEquals(com.bkanent.listing.model.ListingPhysicalAddress.project(domain.getById(call.<Long>getArgument(1))),call.getArgument(6));
+            return identity.verifyBuyer(call.getArgument(0),call.<Long>getArgument(1),call.<Long>getArgument(2),
+                    call.getArgument(3),call.<Long>getArgument(4),call.<Long>getArgument(5));
+        });
         when(identity.verifyBuyer(anyString(), anyLong(), anyLong(), any(), anyLong(), anyLong())).thenAnswer(call -> {
             assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
             assertEquals(456, AuthzRequestScope.actorId());

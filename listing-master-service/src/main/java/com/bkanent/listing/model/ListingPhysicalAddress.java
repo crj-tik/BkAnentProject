@@ -59,6 +59,19 @@ public record ListingPhysicalAddress(String districtCode,String projectName,Stri
             return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest((domain+separator+exact).getBytes(StandardCharsets.UTF_8)));
         } catch(java.security.NoSuchAlgorithmException unavailable) {throw new IllegalStateException(unavailable);}
     }
+    public static com.bkanent.common.rpc.ListingProjectEvidence project(ListingEntity row) {
+        if(row==null||row.getPhysicalIdentityKey()==null||row.getPhysicalAddressGuardKey()==null) return null;
+        try {
+            var address=new ListingPhysicalAddress(row.getDistrictCode(),row.getProjectName(),row.getProjectAddress(),
+                    row.getBuildingNo(),row.getUnitNo(),row.getRoomNo());
+            address.requireSame(row);
+            return com.bkanent.common.rpc.ListingProjectEvidence.fromCanonicalAddress(
+                    address.districtCode(),address.projectName(),address.projectAddress());
+        } catch(RagException | ListingDelistConflict.Failure unavailable) {
+            // 存量没有可核固定地址，保持原有普通查询，不猜项目或首次归属。
+            return null;
+        }
+    }
     public void applyNew(ListingEntity row,String origin) {
         if(row.getPhysicalIdentityKey()!=null) throw ListingDelistConflict.PHYSICAL_IDENTITY_IMMUTABLE.failure();
         row.setDistrictCode(districtCode);row.setProjectName(projectName);row.setProjectAddress(projectAddress);

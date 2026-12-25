@@ -36,6 +36,7 @@ public record ListingBuyerViewResponse(
         /** 业务属性：traffic。 */
         String traffic,
         /** 业务属性：assets（BUYER 可见素材列表）。 */
-        List<ListingAssetView> assets
+        List<ListingAssetView> assets,
+        String projectName, String projectAddress, String projectIdentityStatus
 ) {
 }

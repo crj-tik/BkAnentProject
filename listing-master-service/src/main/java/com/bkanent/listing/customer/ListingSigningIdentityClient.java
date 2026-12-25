@@ -47,6 +47,10 @@ public class ListingSigningIdentityClient {
     }
 
     public ListingSigningIdentityReceipt verify(String commandId, long listingId, long listingVersion, long buyer, long seller) {
+        return verify(commandId,listingId,listingVersion,buyer,seller,null);
+    }
+
+    public ListingSigningIdentityReceipt verify(String commandId, long listingId, long listingVersion, long buyer, long seller,com.bkanent.common.rpc.ListingProjectEvidence project) {
         AuthzRequestScope.requireOperation(ListingSigningIdentityRequest.OPERATION);
         AuthzRequestScope.requireOperation(ListingSigningIdentityRequest.CUSTOMER_OPERATION);
         var auth = AuthzRequestScope.requireCurrent();
@@ -60,7 +64,7 @@ public class ListingSigningIdentityClient {
         if (expiry <= now) throw new AuthzException(AuthzErrorCode.EXPIRED);
         String id = UUID.randomUUID().toString();
         var request = new ListingSigningIdentityRequest(ListingSigningIdentityRequest.VERSION, id, commandId,
-                listingId, listingVersion, buyer, seller, AuthzCanonicalHash.signedResponseHash(auth));
+                listingId, listingVersion, buyer, seller, AuthzCanonicalHash.signedResponseHash(auth),project);
         String digest = RagCanonicalHash.requestHash(request);
         var envelope = RagRequestSigner.sign(new RagAuthEnvelope(1, keyId, "customer-service", CALLER, RagOperation.READ,
                 id, digest, RagActorMode.USER, context.actorId(), now, expiry, null, null), key);
@@ -68,6 +72,8 @@ public class ListingSigningIdentityClient {
         try {
             result = customers.precheck(request, envelope, auth);
         } catch (RagException ex) {
+            if(ex.code()==com.bkanent.common.rag.RagErrorCode.SOURCE_VERSION_CONFLICT && "buyerInquiry".equals(ex.field()))
+                throw com.bkanent.listing.service.ListingDelistConflict.BUYER_INQUIRY_REQUIRED.failure();
             throw new AuthzException(switch (ex.code()) {
                 case FORBIDDEN, NOT_FOUND -> AuthzErrorCode.PERMISSION_DENIED;
                 case AUTHENTICATION_EXPIRED -> AuthzErrorCode.EXPIRED;
@@ -86,6 +92,11 @@ public class ListingSigningIdentityClient {
 
     public ListingSigningBuyerReceipt verifyBuyer(String commandId, long listingId, long listingVersion,
                                                    UUID collaborationId, long collaborationVersion, long buyer) {
+        return verifyBuyer(commandId,listingId,listingVersion,collaborationId,collaborationVersion,buyer,null);
+    }
+
+    public ListingSigningBuyerReceipt verifyBuyer(String commandId, long listingId, long listingVersion,
+                                                   UUID collaborationId,long collaborationVersion,long buyer,com.bkanent.common.rpc.ListingProjectEvidence project) {
         AuthzRequestScope.requireOperation(ListingSigningBuyerRequest.OPERATION);
         AuthzRequestScope.requireOperation(ListingSigningBuyerRequest.CUSTOMER_OPERATION);
         var auth = AuthzRequestScope.requireCurrent();
@@ -99,7 +110,7 @@ public class ListingSigningIdentityClient {
         if (expiry <= now) throw new AuthzException(AuthzErrorCode.EXPIRED);
         String id = UUID.randomUUID().toString();
         var request = new ListingSigningBuyerRequest(ListingSigningBuyerRequest.VERSION, id, commandId, listingId,
-                listingVersion, collaborationId.toString(), collaborationVersion, buyer, AuthzCanonicalHash.signedResponseHash(auth));
+                listingVersion, collaborationId.toString(), collaborationVersion, buyer, AuthzCanonicalHash.signedResponseHash(auth),project);
         String digest = RagCanonicalHash.requestHash(request);
         var envelope = RagRequestSigner.sign(new RagAuthEnvelope(1, keyId, "customer-service", CALLER, RagOperation.READ,
                 id, digest, RagActorMode.USER, context.actorId(), now, expiry, null, null), key);
@@ -107,6 +118,8 @@ public class ListingSigningIdentityClient {
         try {
             result = customers.checkOwnBuyer(request, envelope, auth);
         } catch (RagException ex) {
+            if(ex.code()==com.bkanent.common.rag.RagErrorCode.SOURCE_VERSION_CONFLICT && "buyerInquiry".equals(ex.field()))
+                throw com.bkanent.listing.service.ListingDelistConflict.BUYER_INQUIRY_REQUIRED.failure();
             throw new AuthzException(switch (ex.code()) {
                 case FORBIDDEN, NOT_FOUND -> AuthzErrorCode.PERMISSION_DENIED;
                 case AUTHENTICATION_EXPIRED -> AuthzErrorCode.EXPIRED;
@@ -146,6 +159,8 @@ public class ListingSigningIdentityClient {
         try {
             result = customers.checkOwnSeller(request, envelope, auth);
         } catch (RagException ex) {
+            if(ex.code()==com.bkanent.common.rag.RagErrorCode.SOURCE_VERSION_CONFLICT && "buyerInquiry".equals(ex.field()))
+                throw com.bkanent.listing.service.ListingDelistConflict.BUYER_INQUIRY_REQUIRED.failure();
             throw new AuthzException(switch (ex.code()) {
                 case FORBIDDEN, NOT_FOUND -> AuthzErrorCode.PERMISSION_DENIED;
                 case AUTHENTICATION_EXPIRED -> AuthzErrorCode.EXPIRED;
@@ -200,6 +215,8 @@ public class ListingSigningIdentityClient {
         try {
             result = rpc.apply(requestProof, auth);
         } catch (RagException ex) {
+            if(ex.code()==com.bkanent.common.rag.RagErrorCode.SOURCE_VERSION_CONFLICT && "buyerInquiry".equals(ex.field()))
+                throw com.bkanent.listing.service.ListingDelistConflict.BUYER_INQUIRY_REQUIRED.failure();
             throw new AuthzException(switch (ex.code()) {
                 case FORBIDDEN, NOT_FOUND -> AuthzErrorCode.PERMISSION_DENIED;
                 case AUTHENTICATION_EXPIRED -> AuthzErrorCode.EXPIRED;
@@ -244,6 +261,8 @@ public class ListingSigningIdentityClient {
         try {
             result = customers.checkOwnCorrectionParty(request, envelope, auth);
         } catch (RagException ex) {
+            if(ex.code()==com.bkanent.common.rag.RagErrorCode.SOURCE_VERSION_CONFLICT && "buyerInquiry".equals(ex.field()))
+                throw com.bkanent.listing.service.ListingDelistConflict.BUYER_INQUIRY_REQUIRED.failure();
             throw new AuthzException(switch (ex.code()) {
                 case FORBIDDEN, NOT_FOUND -> AuthzErrorCode.PERMISSION_DENIED;
                 case AUTHENTICATION_EXPIRED -> AuthzErrorCode.EXPIRED;

@@ -127,13 +127,23 @@ class ListingInquiryVerifyRpcServiceImplTest {
         assertFalse(AuthzRequestScope.present());
         verifyNoInteractions(domain);
 
-        when(domain.findProspectListing(11L)).thenReturn(listing("ON_SALE", 7L), (ListingEntity) null);
-        var available = service.verifyDirectInquiry(request, directSign(request), readWrite);
+        var formal=listing("ON_SALE",7L);
+        new com.bkanent.listing.model.ListingPhysicalAddress("440106","合成项目","准确合成项目地址","1栋","无单元","101号").applyNew(formal,"NEW_REGISTRATION");
+        var sameProject=listing("ON_SALE",8L);
+        new com.bkanent.listing.model.ListingPhysicalAddress("440106","合成项目","准确合成项目地址","2栋","无单元","102号").applyNew(sameProject,"NEW_REGISTRATION");
+        assertEquals(com.bkanent.listing.model.ListingPhysicalAddress.project(formal),com.bkanent.listing.model.ListingPhysicalAddress.project(sameProject));
+        when(domain.findProspectListing(11L)).thenReturn(formal, (ListingEntity) null);
+        var envelope=directSign(request);
+        var available = service.verifyDirectInquiry(request, envelope, readWrite);
         assertEquals(ListingInquiryVerifyResponse.ACCESSIBLE, available.result());
         assertEquals("7", available.listingVersion());
+        assertEquals("合成项目",available.project().projectName());
+        assertEquals(envelope.requestId(),available.projectProof().requestId());
+        assertEquals(envelope.expiresAtEpochSecond(),available.projectProof().expiresAtEpochSecond());
+        assertEquals(available.project().proofHash(envelope.requestHash(),11L,"7"),available.projectProof().requestHash());
         var blocked = service.verifyDirectInquiry(request, directSign(request), readWrite);
         assertEquals(ListingInquiryVerifyResponse.NOT_ACCESSIBLE, blocked.result());
-        assertNull(blocked.listingId());
+        assertNull(blocked.listingId());assertNull(blocked.project());assertNull(blocked.projectProof());
         verify(domain, never()).getById(11L);
         assertFalse(AuthzRequestScope.present());
     }

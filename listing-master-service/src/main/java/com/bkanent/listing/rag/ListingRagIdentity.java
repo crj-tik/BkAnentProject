@@ -488,6 +488,20 @@ public class ListingRagIdentity {
         }
     }
 
+    /** 仅签当前已核实咨询原请求的实际项目返回，使用原可信服务关系和原期限。 */
+    public RagAuthEnvelope signInquiryProject(RagAuthEnvelope original,
+            com.bkanent.common.rpc.ListingProjectEvidence project,long listingId,String version) {
+        var caller=properties.getTrustedCallers().get(original.keyId());
+        long now=Instant.now().getEpochSecond();
+        if(caller==null || !"customer-service".equals(caller.getCallerService())
+                || !"customer-service".equals(original.callerService()) || original.actorMode()!=RagActorMode.USER
+                ||original.operation()!=RagOperation.READ) throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
+        if(original.expiresAtEpochSecond()<=now) throw new RagException(RagErrorCode.AUTHENTICATION_EXPIRED);
+        return RagRequestSigner.sign(new RagAuthEnvelope(1,original.keyId(),"customer-service",SERVICE,RagOperation.READ,
+                original.requestId(),project.proofHash(original.requestHash(),listingId,version),RagActorMode.USER,original.actorId(),
+                now,original.expiresAtEpochSecond(),null,null),bytes(caller.getSecret()));
+    }
+
     /** Verifies a Customer inquiry-verify caller bound to an Auth-signed execution context (listing.read range). */
     public AuthRagPrincipal verifyAuthorizedInquiryVerifyContext(
             com.bkanent.common.rag.RagContextAuthorizedListingInquiryVerifyRequest request,

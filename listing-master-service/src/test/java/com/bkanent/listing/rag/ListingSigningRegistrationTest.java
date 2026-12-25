@@ -153,6 +153,13 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
             return new ListingViewingAppointmentSource(1, "synthetic-source", "b".repeat(64),
                     Instant.now().getEpochSecond() + 20, 9);
         });
+        when(signingIdentities.verify(anyString(),anyLong(),anyLong(),anyLong(),anyLong(),
+                any(com.bkanent.common.rpc.ListingProjectEvidence.class))).thenAnswer(call -> {
+            assertEquals(com.bkanent.listing.model.ListingPhysicalAddress.project(domain.getById(call.<Long>getArgument(1))),call.getArgument(5));
+            // 仅本测试的独立受控身份服务替身；保留原各用例的超时/冲突/变更检查。
+            return signingIdentities.verify(call.getArgument(0),call.<Long>getArgument(1),call.<Long>getArgument(2),
+                    call.<Long>getArgument(3),call.<Long>getArgument(4));
+        });
         when(signingIdentities.verify(anyString(), anyLong(), anyLong(), anyLong(), anyLong())).thenAnswer(call -> {
             assertFalse(TransactionSynchronizationManager.isActualTransactionActive(), "Remote proof must precede the database lock");
             assertEquals(901L, (long) call.getArgument(4));

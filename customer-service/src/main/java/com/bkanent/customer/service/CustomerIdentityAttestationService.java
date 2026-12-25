@@ -130,25 +130,33 @@ public class CustomerIdentityAttestationService {
         var targetRole=people.currentRole(target,targetProfile.role());
         people.requireSameCompany(id,target,targetRole);
         people.archiveOwnSource(id,role,target,targetProfile.role(),proof.id());
-        // 1.7 归档本源实际核验的身份版本；既有唯一证件证明仍只有原件。
-        if ("OWNER".equals(role)) recordOwnerSourceConfirmation(id,profile,proof.id());
+        // 同证归档只确认实际本人原源和角色；既有唯一证件证明仍只有原件。
+        recordSourceConfirmation(id,profile,proof.id());
         AuthzRequestScope.requireOperation(ATTEST);
         return "IDENTITY_ARCHIVED";
     }
 
-    private void recordOwnerSourceConfirmation(long id, Profile profile, String proof) {
-        var sources = jdbc.queryForList("SELECT person_id FROM customer_person_source WHERE profile_id=? AND role_code='OWNER' AND person_id<>provisional_person_id", String.class,id);
+    private static String sourceConfirmationTable(String role) {
+        return switch(role) {
+            case "OWNER" -> "customer_owner_source_confirmation";
+            case "CUSTOMER" -> "customer_buyer_source_confirmation";
+            default -> throw denied();
+        };
+    }
+    private void recordSourceConfirmation(long id, Profile profile, String proof) {
+        String table=sourceConfirmationTable(profile.role());
+        var sources = jdbc.queryForList("SELECT person_id FROM customer_person_source WHERE profile_id=? AND role_code=? AND person_id<>provisional_person_id", String.class,id,profile.role());
         if (sources.size()!=1) throw conflict();
         var current = jdbc.queryForList("""
-            SELECT person_id FROM customer_owner_source_confirmation
+            SELECT person_id FROM %s
             WHERE profile_id=? AND identity_revision=? AND canonical_attestation_id=? FOR UPDATE
-            """,String.class,id,profile.revision(),proof);
+            """.formatted(table),String.class,id,profile.revision(),proof);
         if (current.isEmpty()) {
             jdbc.update("""
-                INSERT INTO customer_owner_source_confirmation(profile_id,identity_revision,canonical_attestation_id,
+                INSERT INTO %s(profile_id,identity_revision,canonical_attestation_id,
                     person_id,source_fingerprint,verified_by_user_id,verified_at_ms)
                 VALUES (?,?,?,?,?,?,?)
-                """,id,profile.revision(),proof,sources.get(0),fingerprint(id,profile),
+                """.formatted(table),id,profile.revision(),proof,sources.get(0),fingerprint(id,profile),
                 AuthzRequestScope.actorId(),System.currentTimeMillis());
         } else if (current.size()!=1 || !sources.equals(current)) throw conflict();
     }
@@ -162,6 +170,53 @@ public class CustomerIdentityAttestationService {
     }
 
     public FormalOwnerSourceEvidence currentFormalOwnerSourceEvidence(long id, long company) {
+        var evidence=currentFormalSourceEvidence(id,company,"OWNER");
+        return evidence==null?null:new FormalOwnerSourceEvidence(evidence.attestationRef(),evidence.identityRevision());
+    }
+
+    /** 仅供原买方业务的当前可信本人源；不能从档案可见或同一人员关系推得业务权限。 */
+    public record BuyerProjectSourceEvidence(String personId,String attestationRef,long identityRevision) {}
+
+    public BuyerProjectSourceEvidence currentOwnBuyerProjectSourceEvidence(long id,long company) {
+        AuthzRequestScope.requireOperation("customer.inquiry.write.own");
+        if(company<=0||!Long.valueOf(company).equals(AuthzRequestScope.requireCurrent().context().companyId())) throw denied();
+        var profile=ownProfile(id,AuthzRequestScope.actorId(),AuthzRequestScope.requireBrokerIdentity(),false);
+        if(!"CUSTOMER".equals(profile.role())) throw denied();
+        var evidence=currentFormalSourceEvidence(id,company,"CUSTOMER");
+        if(evidence==null||evidence.personId()==null)return null;
+        if(!exactCurrentRole(id,"CUSTOMER",AuthzRequestScope.actorId(),AuthzRequestScope.requireBrokerIdentity()))
+            throw denied();
+        AuthzRequestScope.requireOperation("customer.inquiry.write.own");
+        return new BuyerProjectSourceEvidence(evidence.personId(),evidence.attestationRef(),evidence.identityRevision());
+    }
+
+    /** 首次归属落库前锁住规范人当前真实证明，避免归档源引用的原证明并发失效。 */
+    boolean lockCurrentProjectCanonical(BuyerProjectSourceEvidence expected) {
+        record Canonical(long source,String proof,Profile profile){}
+        var rows=jdbc.query("""
+            SELECT i.canonical_profile_id,i.current_attestation_id,p.name,p.profile_type,p.identity_revision
+            FROM customer_person_identity i JOIN customer_profile p ON p.id=i.canonical_profile_id AND p.deleted=0
+            WHERE i.person_id=? FOR UPDATE
+            """,(r,n)->new Canonical(r.getLong(1),r.getString(2),new Profile(r.getString(3),r.getString(4),r.getLong(5))),expected.personId());
+        if(rows.size()!=1||!expected.attestationRef().equals(rows.get(0).proof()))return false;
+        var canonical=rows.get(0);
+        var proof=find(canonical.source(),true);
+        checkKey(false);
+        return proof!=null&&expected.attestationRef().equals(proof.id())&&MessageDigest.isEqual(proof.profile(),fingerprint(canonical.source(),canonical.profile()));
+    }
+
+    private boolean exactCurrentRole(long id,String role,long actor,long broker) {
+        return Boolean.TRUE.equals(jdbc.queryForObject("""
+            SELECT EXISTS(SELECT 1 FROM customer_profile p JOIN customer_profile_role r ON r.profile_id=p.id
+                AND r.role_code=p.profile_type AND r.owner_user_id=p.owner_user_id AND r.broker_id=p.broker_id AND r.role_version>=1
+            WHERE p.id=? AND p.deleted=0 AND p.profile_type=? AND p.owner_user_id=? AND p.broker_id=?
+                AND (SELECT COUNT(*) FROM customer_profile_role x WHERE x.profile_id=p.id)=1)
+            """,Boolean.class,id,role,actor,broker));
+    }
+
+    private record FormalSourceEvidence(String personId,String attestationRef,long identityRevision) {}
+
+    private FormalSourceEvidence currentFormalSourceEvidence(long id,long company,String role) {
         var origins=jdbc.queryForList("""
             SELECT company_id FROM customer_profile_creation_origin WHERE profile_id=?
             UNION SELECT company_id FROM customer_profile_original_store WHERE profile_id=?
@@ -171,32 +226,44 @@ public class CustomerIdentityAttestationService {
         if (origins.isEmpty()) return null;
         var sources=jdbc.query("""
             SELECT name,profile_type,identity_revision FROM customer_profile
-             WHERE id=? AND deleted=0 AND profile_type='OWNER'
-            """,(r,n)->new Profile(r.getString(1),r.getString(2),r.getLong(3)),id);
+             WHERE id=? AND deleted=0 AND profile_type=?
+            """,(r,n)->new Profile(r.getString(1),r.getString(2),r.getLong(3)),id,role);
         if (sources.size()!=1) throw denied();
         var source=sources.get(0);
         var direct=find(id);
         if (direct!=null) {
             checkKey(false);
-            return MessageDigest.isEqual(direct.profile(),fingerprint(id,source))?new FormalOwnerSourceEvidence(direct.id(),source.revision()):null;
+            if(!MessageDigest.isEqual(direct.profile(),fingerprint(id,source)))return null;
+            // 原直接证明继续有效；新的 Person 首次归属只接受实际已经关联的规范身份。
+            String person=null;
+            if("CUSTOMER".equals(role)){
+                var known=jdbc.queryForList("""
+                    SELECT s.person_id FROM customer_person_source s JOIN customer_person_identity i ON i.person_id=s.person_id
+                    WHERE s.profile_id=? AND s.role_code=? AND s.person_id=s.provisional_person_id
+                     AND i.canonical_profile_id=s.profile_id AND i.current_attestation_id=?
+                    """,String.class,id,role,direct.id());
+                if(known.size()>1)throw conflict();
+                if(known.size()==1&&verifiedNameForPerson(known.get(0))!=null)person=known.get(0);
+            }
+            return new FormalSourceEvidence(person,direct.id(),source.revision());
         }
         record Archived(String person,String proof,byte[] fingerprint){}
         var archived=jdbc.query("""
             SELECT s.person_id,i.current_attestation_id,c.source_fingerprint
               FROM customer_person_source s JOIN customer_person_identity i ON i.person_id=s.person_id
-              JOIN customer_owner_source_confirmation c ON c.profile_id=s.profile_id AND c.person_id=s.person_id
+              JOIN %s c ON c.profile_id=s.profile_id AND c.person_id=s.person_id
                 AND c.identity_revision=? AND c.canonical_attestation_id=i.current_attestation_id
-             WHERE s.profile_id=? AND s.role_code='OWNER' AND s.person_id<>s.provisional_person_id
+             WHERE s.profile_id=? AND s.role_code=? AND s.person_id<>s.provisional_person_id
                AND s.archived_by_user_id IS NOT NULL AND s.archived_ms IS NOT NULL AND s.archive_attestation_id IS NOT NULL
-            """,(r,n)->new Archived(r.getString(1),r.getString(2),r.getBytes(3)),source.revision(),id);
+            """.formatted(sourceConfirmationTable(role)),(r,n)->new Archived(r.getString(1),r.getString(2),r.getBytes(3)),source.revision(),id,role);
         if (archived.isEmpty()) return null;
         if (archived.size()!=1) throw conflict();
         var row=archived.get(0);
         checkKey(false);
         String verifiedName=verifiedNameForPerson(row.person());
-        // 同一人员的另一角色仅证明共同身份；本 OWNER 原源必须另有当前真实核验记录。
+        // 同一人员的另一角色仅证明共同身份；本原源必须另有当时真实的核验及当前修订。
         return verifiedName!=null && name(verifiedName).equals(name(source.name()))
-                && MessageDigest.isEqual(row.fingerprint(),fingerprint(id,source))?new FormalOwnerSourceEvidence(row.proof(),source.revision()):null;
+                && MessageDigest.isEqual(row.fingerprint(),fingerprint(id,source))?new FormalSourceEvidence(row.person(),row.proof(),source.revision()):null;
     }
 
     @Transactional
@@ -270,7 +337,7 @@ public class CustomerIdentityAttestationService {
     public SigningPair requireSigningPair(long buyerId, long authoritativeSellerId) {
         AuthzRequestScope.requireOperation(SIGNING_CHECK);
         var result = checkPair(buyerId, authoritativeSellerId, AuthzRequestScope.actorId(),
-                AuthzRequestScope.requireBrokerIdentity());
+                AuthzRequestScope.requireBrokerIdentity(),AuthzRequestScope.requireCurrent().context().companyId());
         AuthzRequestScope.requireOperation(SIGNING_CHECK);
         return result;
     }
@@ -278,36 +345,63 @@ public class CustomerIdentityAttestationService {
     /** Caller must already have validated a service HMAC and both operations in signed user evidence. */
     @Transactional(readOnly = true)
     public SigningPair requirePairForVerifiedListing(long buyerId, long authoritativeSellerId, long actor, Long broker) {
+        return requirePairForVerifiedListing(buyerId,authoritativeSellerId,actor,broker,null);
+    }
+
+    @Transactional(readOnly = true)
+    public SigningPair requirePairForVerifiedListing(long buyerId,long authoritativeSellerId,long actor,Long broker,Long company) {
         if (broker == null) throw denied();
-        return checkPair(buyerId, authoritativeSellerId, actor, broker);
+        return checkPair(buyerId,authoritativeSellerId,actor,broker,company);
     }
 
     /** 双经纪新入口只接受明确归属到当前平台用户的正式买方。 */
     @Transactional(readOnly = true)
     public SigningParty requireOwnBuyerForVerifiedCollaboration(long buyerId, long actor, Long broker) {
-        return requireOwnCollaborationParty(buyerId, actor, broker, "CUSTOMER");
+        return requireOwnBuyerForVerifiedCollaboration(buyerId,actor,broker,null);
+    }
+
+    @Transactional(readOnly = true)
+    public SigningParty requireOwnBuyerForVerifiedCollaboration(long buyerId,long actor,Long broker,Long company) {
+        return requireOwnCollaborationParty(buyerId,actor,broker,"CUSTOMER",company);
     }
 
     /** 核对当前房源绑定的本人业主；角色由服务端固定。 */
     @Transactional(readOnly = true)
     public SigningParty requireOwnSellerForVerifiedCollaboration(long sellerId, long actor, Long broker) {
-        return requireOwnCollaborationParty(sellerId, actor, broker, "OWNER");
+        return requireOwnSellerForVerifiedCollaboration(sellerId,actor,broker,null);
+    }
+
+    @Transactional(readOnly = true)
+    public SigningParty requireOwnSellerForVerifiedCollaboration(long sellerId,long actor,Long broker,Long company) {
+        return requireOwnCollaborationParty(sellerId,actor,broker,"OWNER",company);
     }
 
     /** 内部签约前复查：对照两个已冻结档案的当前证据，不返回双方资料。 */
     @Transactional(readOnly = true)
     public void requireCurrentRegistrationQualification(com.bkanent.common.authz.SigningRegistrationQualification.Request request,
                                                         long sellerUser, Long sellerBroker, long buyerBroker) {
-        requireSameParty(request.seller(), requireOwnCollaborationParty(request.seller().profileId(), sellerUser, sellerBroker, "OWNER"));
-        requireSameParty(request.buyer(), requireOwnCollaborationParty(request.buyer().profileId(), request.buyerUserId(), buyerBroker, "CUSTOMER"));
+        requireCurrentRegistrationQualification(request,sellerUser,sellerBroker,buyerBroker,null);
+    }
+
+    @Transactional(readOnly = true)
+    public void requireCurrentRegistrationQualification(com.bkanent.common.authz.SigningRegistrationQualification.Request request,
+                                                         long sellerUser,Long sellerBroker,long buyerBroker,Long company) {
+        requireSameParty(request.seller(),requireOwnCollaborationParty(request.seller().profileId(),sellerUser,sellerBroker,"OWNER",company));
+        requireSameParty(request.buyer(),requireOwnCollaborationParty(request.buyer().profileId(),request.buyerUserId(),buyerBroker,"CUSTOMER",company));
     }
 
     @Transactional(readOnly = true)
     public void requireCurrentCorrectionQualification(com.bkanent.common.authz.SigningRegistrationQualification.CorrectionRequest request,
                                                         long sellerUser, Long sellerBroker, long buyerBroker) {
         // 比较的是各侧补正确认所用的确切核验，不接受仅同名、同店或旧证明。
-        requireSameParty(request.seller(), requireOwnCollaborationParty(request.seller().profileId(), sellerUser, sellerBroker, "OWNER"));
-        requireSameParty(request.buyer(), requireOwnCollaborationParty(request.buyer().profileId(), request.buyerUserId(), buyerBroker, "CUSTOMER"));
+        requireCurrentCorrectionQualification(request,sellerUser,sellerBroker,buyerBroker,null);
+    }
+
+    @Transactional(readOnly = true)
+    public void requireCurrentCorrectionQualification(com.bkanent.common.authz.SigningRegistrationQualification.CorrectionRequest request,
+                                                      long sellerUser,Long sellerBroker,long buyerBroker,Long company) {
+        requireSameParty(request.seller(),requireOwnCollaborationParty(request.seller().profileId(),sellerUser,sellerBroker,"OWNER",company));
+        requireSameParty(request.buyer(),requireOwnCollaborationParty(request.buyer().profileId(),request.buyerUserId(),buyerBroker,"CUSTOMER",company));
     }
 
     private static void requireSameParty(com.bkanent.common.authz.SigningRegistrationQualification.PartyFact expected,
@@ -317,7 +411,7 @@ public class CustomerIdentityAttestationService {
         }
     }
 
-    private SigningParty requireOwnCollaborationParty(long id, long actor, Long broker, String role) {
+    private SigningParty requireOwnCollaborationParty(long id, long actor, Long broker, String role,Long company) {
         if (id <= 0 || actor <= 0 || broker == null || broker <= 0) throw denied();
         // 不能借管理员读权、同店或旧经纪号认领别人的档案。
         var matches = jdbc.query("""
@@ -326,19 +420,31 @@ public class CustomerIdentityAttestationService {
                 """, (r, n) -> new Profile(r.getString(1), r.getString(2), r.getLong(3)), id, actor, role);
         if (matches.size() != 1) throw denied();
         var profile = matches.get(0);
-        var proof = find(id);
-        if (proof == null) throw denied();
-        checkKey(false);
-        if (!MessageDigest.isEqual(proof.profile(), fingerprint(id, profile))) throw denied();
-        return new SigningParty(id, proof.id(), profile.revision());
+        return actualSigningSource(id,profile,actor,broker,company);
+    }
+
+    /** 直接原件仍按原合同；本人同证归档只接受当前真实原角色、原修订及同公司权威证据。 */
+    private SigningParty actualSigningSource(long id,Profile profile,long actor,long broker,Long company) {
+        var direct=find(id);
+        if(direct!=null){
+            checkKey(false);
+            if(!MessageDigest.isEqual(direct.profile(),fingerprint(id,profile)))throw denied();
+            return new SigningParty(id,direct.id(),profile.revision());
+        }
+        if(company==null||company<=0||!exactCurrentRole(id,profile.role(),actor,broker))throw denied();
+        if(caseFence!=null)caseFence.profile(id,actor,broker);
+        var archived=currentFormalSourceEvidence(id,company,profile.role());
+        if(archived==null||archived.personId()==null||archived.identityRevision()!=profile.revision())throw denied();
+        // 返回原业务档 ID 与本源真实修订，只引用同一规范证明，不复制身份证明。
+        return new SigningParty(id,archived.attestationRef(),archived.identityRevision());
     }
 
     /** 仅供已验签的候补原件复核。卖方从原房源侧锁定，不将买方经办转成卖方资料权限。 */
     @Transactional(readOnly=true,isolation=org.springframework.transaction.annotation.Isolation.SERIALIZABLE)
     public com.bkanent.common.authz.SigningWaitlistQualification.Outcome currentWaitlistFacts(
             com.bkanent.common.authz.SigningWaitlistQualification.Target item){
-        var buy=waitlistParty(item.buyer(),"CUSTOMER",item.handler(),item.handlerBroker());
-        var sell=waitlistParty(item.seller(),"OWNER",null,null);
+        var buy=waitlistParty(item.buyer(),"CUSTOMER",item.handler(),item.handlerBroker(),item.company());
+        var sell=waitlistParty(item.seller(),"OWNER",null,null,item.company());
         if(buy==com.bkanent.common.authz.SigningWaitlistQualification.Outcome.UNKNOWN
                 ||sell==com.bkanent.common.authz.SigningWaitlistQualification.Outcome.UNKNOWN)
             return com.bkanent.common.authz.SigningWaitlistQualification.Outcome.UNKNOWN;
@@ -348,7 +454,7 @@ public class CustomerIdentityAttestationService {
                 com.bkanent.common.authz.SigningWaitlistQualification.Outcome.INELIGIBLE;
     }
     private com.bkanent.common.authz.SigningWaitlistQualification.Outcome waitlistParty(
-            com.bkanent.common.authz.SigningWaitlistQualification.Party expected,String role,Long handler,Long broker){
+            com.bkanent.common.authz.SigningWaitlistQualification.Party expected,String role,Long handler,Long broker,long company){
         record Found(Profile profile,Long owner,Long broker,int deleted){}
         var rows=jdbc.query("SELECT name,profile_type,identity_revision,owner_user_id,broker_id,deleted FROM customer_profile WHERE id=?",
                 (r,n)->new Found(new Profile(r.getString(1),r.getString(2),r.getLong(3)),r.getObject(4,Long.class),
@@ -361,7 +467,14 @@ public class CustomerIdentityAttestationService {
             return com.bkanent.common.authz.SigningWaitlistQualification.Outcome.UNKNOWN;
         if(handler!=null&&caseFence!=null)caseFence.profile(expected.profileId(),handler,broker);
         var proof=find(expected.profileId());
-        if(proof==null)return com.bkanent.common.authz.SigningWaitlistQualification.Outcome.UNKNOWN;
+        if(proof==null){
+            if(row.owner()==null||row.broker()==null||!exactCurrentRole(expected.profileId(),role,row.owner(),row.broker()))
+                return com.bkanent.common.authz.SigningWaitlistQualification.Outcome.UNKNOWN;
+            var archived=currentFormalSourceEvidence(expected.profileId(),company,role);
+            if(archived==null||archived.personId()==null)return com.bkanent.common.authz.SigningWaitlistQualification.Outcome.UNKNOWN;
+            return archived.attestationRef().equals(expected.attestationId())&&archived.identityRevision()==expected.revision()
+                    ?com.bkanent.common.authz.SigningWaitlistQualification.Outcome.ELIGIBLE:com.bkanent.common.authz.SigningWaitlistQualification.Outcome.INELIGIBLE;
+        }
         checkKey(false);
         return proof.id().equals(expected.attestationId())&&row.profile().revision()==expected.revision()
                 &&MessageDigest.isEqual(proof.profile(),fingerprint(expected.profileId(),row.profile()))?
@@ -369,20 +482,18 @@ public class CustomerIdentityAttestationService {
                 com.bkanent.common.authz.SigningWaitlistQualification.Outcome.INELIGIBLE;
     }
 
-    private SigningPair checkPair(long buyerId, long authoritativeSellerId, long actor, long broker) {
+    private SigningPair checkPair(long buyerId, long authoritativeSellerId, long actor, long broker,Long company) {
         if (buyerId == authoritativeSellerId) throw denied();
         var buyer = ownProfile(buyerId, actor, broker, false);
         var seller = ownProfile(authoritativeSellerId, actor, broker, false);
         if (!"CUSTOMER".equals(buyer.role()) || !"OWNER".equals(seller.role())) throw denied();
-        var buyProof = find(buyerId);
-        var sellProof = find(authoritativeSellerId);
-        if (buyProof == null || sellProof == null) throw denied();
-        checkKey(false);
-        if (!MessageDigest.isEqual(buyProof.profile(), fingerprint(buyerId, buyer))
-                || !MessageDigest.isEqual(sellProof.profile(), fingerprint(authoritativeSellerId, seller))
-                || MessageDigest.isEqual(buyProof.document(), sellProof.document())) throw denied();
-        return new SigningPair(new SigningParty(buyerId, buyProof.id(), buyer.revision()),
-                new SigningParty(authoritativeSellerId, sellProof.id(), seller.revision()));
+        var buyerParty=actualSigningSource(buyerId,buyer,actor,broker,company);
+        var sellerParty=actualSigningSource(authoritativeSellerId,seller,actor,broker,company);
+        var buyProof=find(buyerId);var sellProof=find(authoritativeSellerId);
+        // 直接证明同证件仍拒；归档源共享唯一 canonical 证明，同一自然人也不能充当双方。
+        if(buyerParty.attestationId().equals(sellerParty.attestationId())
+                ||buyProof!=null&&sellProof!=null&&MessageDigest.isEqual(buyProof.document(),sellProof.document()))throw denied();
+        return new SigningPair(buyerParty,sellerParty);
     }
 
     /** Resolves only an already verified own formal buyer, not a caller-provided profile or proof number. */

@@ -104,9 +104,11 @@ public class ListingInquiryVerifyClient {
         } catch (RuntimeException failure) {
             throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
         }
-        if (response == null || !requestId.equals(response.requestId())) {
+        if (response == null || !requestId.equals(response.requestId())
+                || (ListingInquiryVerifyResponse.ACCESSIBLE.equals(response.result())&&!listingId.equals(response.listingId()))) {
             throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
         }
+        requireProjectProof(response,envelope);
         return response;
     }
     public void requireOwnerEntrust(long customerId, long ownerUserId, long entrustId, long listingId) {
@@ -142,6 +144,22 @@ public class ListingInquiryVerifyClient {
         }
     }
 
+    private void requireProjectProof(ListingInquiryVerifyResponse response,RagAuthEnvelope original) {
+        if(response.project()==null) {
+            if(response.projectProof()!=null) throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+            return; // 原早期房源可继续已有业务，但不形成可核项目事实。
+        }
+        var proof=response.projectProof();
+        if(proof==null||proof.actorMode()!=RagActorMode.USER||!original.actorId().equals(proof.actorId())
+                ||proof.issuedAtEpochSecond()<original.issuedAtEpochSecond()
+                ||proof.expiresAtEpochSecond()!=original.expiresAtEpochSecond())
+            throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+        RagRequestSigner.verify(proof,response.project().proofHash(original.requestHash(),response.listingId(),response.listingVersion()),
+                CALLER_SERVICE,RagOperation.READ,original.requestId(),null,
+                new com.bkanent.common.rag.RagSigningKey(keyId,LISTING_SERVICE,null,java.util.Set.of(RagOperation.READ),
+                        secret.getBytes(StandardCharsets.UTF_8)),Instant.now());
+    }
+
     private ListingInquiryVerifyResponse verifyDirect(long listingId) {
         var auth = AuthzRequestScope.requireCurrent();
         var context = auth.context();
@@ -167,6 +185,7 @@ public class ListingInquiryVerifyClient {
                         && !Long.valueOf(listingId).equals(response.listingId()))) {
                 throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
             }
+            requireProjectProof(response,envelope);
             return response;
         } catch (RagException failure) {
             throw new AuthzException(switch (failure.code()) {

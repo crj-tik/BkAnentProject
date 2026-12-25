@@ -23,6 +23,9 @@ public final class CustomerInquiryVerificationStore {
     private final JdbcTemplate jdbc;
     private final TransactionTemplate writes;
     private CustomerHrCaseBusinessFence caseFence;
+    private BuyerProjectAttributionStore buyerProjects;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindBuyerProjects(BuyerProjectAttributionStore actual){this.buyerProjects=actual;}
     @org.springframework.beans.factory.annotation.Autowired(required=false)
     void bindHrCaseFence(CustomerHrCaseBusinessFence fence){this.caseFence=fence;}
 
@@ -44,6 +47,24 @@ public final class CustomerInquiryVerificationStore {
             if (jdbc.update("UPDATE customer_listing_inquiry SET verification_generation=?,updated_at=updated_at WHERE id=?",
                     row.generation()+1, inquiryId) != 1) throw new IllegalStateException("咨询复查代次无法更新");
             return row.next();
+        });
+    }
+
+    /** 本次确切原提交后同版核验，必须持真实原咨询及原回执代次；未取得结果不可算首次。 */
+    public void confirmProject(Claim claim,com.bkanent.common.rpc.ListingInquiryVerifyResponse current,String createKey) {
+        if(buyerProjects==null||createKey==null)return;
+        writes.executeWithoutResult(ignored->{
+            if(!buyerProjects.lockCurrentSource(claim.customerId(),claim.owner(),claim.broker()))return;
+            var row=lock(claim.inquiryId());
+            if(!claim.equals(row)||row.closed()||!"CONFIRMED".equals(row.validation())||!row.version().equals(current.listingVersion())
+                    ||!AuthzRequestScope.present())return;
+            authorize(row);
+            if(!availableForVerification(row))return;
+            boolean original=jdbc.query("""
+                SELECT inquiry_id FROM customer_inquiry_command_receipt
+                WHERE actor_user_id=? AND inquiry_id=? AND request_id=? AND operation='customer.inquiry.create' AND status='COMPLETED'
+                """,(org.springframework.jdbc.core.ResultSetExtractor<Boolean>)r->r.next(),row.owner(),row.inquiryId(),createKey);
+            if(original)buyerProjects.confirmEffective(row.inquiryId(),row.customerId(),row.owner(),row.broker(),current);
         });
     }
 

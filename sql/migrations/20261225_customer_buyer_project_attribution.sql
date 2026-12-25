@@ -1,0 +1,48 @@
+-- 只接收本版本实际有效咨询，不补造旧普通咨询的人员或项目首位。
+CREATE TABLE IF NOT EXISTS customer_buyer_project_inquiry (
+    inquiry_id BIGINT NOT NULL PRIMARY KEY,
+    initial_state VARCHAR(32) NOT NULL,
+    attribution_state VARCHAR(32) NOT NULL,
+    person_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NULL,
+    project_key CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL,
+    address_guard_key CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL,
+    source_profile_id BIGINT NOT NULL,
+    source_revision BIGINT NULL,
+    attestation_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NULL,
+    actor_user_id BIGINT NULL,
+    broker_id BIGINT NULL,
+    company_id BIGINT NULL,
+    attributed_store BIGINT NULL,
+    listing_id BIGINT NOT NULL,
+    listing_version VARCHAR(255) NOT NULL,
+    command_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    initial_project_proof CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL,
+    final_listing_version VARCHAR(255) NULL,
+    final_project_proof CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL,
+    effective_ms BIGINT NULL,
+    CONSTRAINT fk_buyer_project_inquiry FOREIGN KEY(inquiry_id) REFERENCES customer_listing_inquiry(id),
+    KEY idx_buyer_project_inquiry_source (source_profile_id,inquiry_id)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS customer_buyer_project_relationship (
+    person_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    project_key CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    address_guard_key CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    first_inquiry_id BIGINT NOT NULL,
+    first_source_profile_id BIGINT NOT NULL,
+    first_source_revision BIGINT NOT NULL,
+    first_attestation_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    first_actor BIGINT NOT NULL,
+    first_broker BIGINT NOT NULL,
+    first_company BIGINT NOT NULL,
+    first_store BIGINT NOT NULL,
+    first_listing_id BIGINT NOT NULL,
+    first_listing_version VARCHAR(255) NOT NULL,
+    first_project_proof CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    first_effective_ms BIGINT NOT NULL,
+    PRIMARY KEY(person_id,project_key),
+    UNIQUE KEY uk_buyer_project_address(person_id,address_guard_key),
+    UNIQUE KEY uk_buyer_project_first_inquiry(first_inquiry_id),
+    CONSTRAINT fk_buyer_project_person FOREIGN KEY(person_id) REFERENCES customer_person(person_id),
+    CONSTRAINT fk_buyer_project_first_inquiry FOREIGN KEY(first_inquiry_id) REFERENCES customer_buyer_project_inquiry(inquiry_id)
+) ENGINE=InnoDB;

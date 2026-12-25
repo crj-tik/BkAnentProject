@@ -72,8 +72,7 @@ public class ListingInquiryVerifyRpcServiceImpl implements ListingInquiryVerifyR
                     null, null, null);
         }
         long version = listing.getVersion() == null ? 0L : listing.getVersion();
-        return new ListingInquiryVerifyResponse(requestId, ListingInquiryVerifyResponse.ACCESSIBLE,
-                listing.getId(), listing.getStatus(), String.valueOf(version));
+        return accessible(listing,String.valueOf(version),authentication);
     }
     @Override
     public boolean checkOwnerEntrust(ListingOwnerEntrustCheck check, RagAuthEnvelope envelope,
@@ -104,9 +103,15 @@ public class ListingInquiryVerifyRpcServiceImpl implements ListingInquiryVerifyR
                         null, null, null);
             }
             Long version = listing.getVersion();
-            return new ListingInquiryVerifyResponse(request.requestId(), ListingInquiryVerifyResponse.ACCESSIBLE,
-                    listing.getId(), listing.getStatus(), String.valueOf(version == null ? 0L : version));
+            return accessible(listing,String.valueOf(version == null ? 0L : version),envelope);
         }
+    }
+
+    private ListingInquiryVerifyResponse accessible(ListingEntity listing,String version,RagAuthEnvelope original) {
+        var project=com.bkanent.listing.model.ListingPhysicalAddress.project(listing);
+        var proof=project==null?null:identity.signInquiryProject(original,project,listing.getId(),version);
+        return new ListingInquiryVerifyResponse(original.requestId(),ListingInquiryVerifyResponse.ACCESSIBLE,
+                listing.getId(),listing.getStatus(),version,project,proof);
     }
 
 }

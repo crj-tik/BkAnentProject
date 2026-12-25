@@ -31,5 +31,29 @@ customer_role17_hr_assert(){
                   AND original_store=881 AND previous_actor=105 AND next_actor=236 AND next_broker=436 AND effect_id IS NOT NULL")" == 1 ]]
         fi
     fi
+    if [[ -f "$w/customer-role18-hr-native" ]]; then
+        local buyer inquiry expected_owner expected_broker first_digest
+        read -r buyer inquiry < <(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));print(int(d["buyer"]),int(d["inquiry"]))' "$w/hr-full-data")
+        [[ "$buyer:$inquiry" =~ ^[1-9][0-9]*:[1-9][0-9]*$ ]]
+        first_digest="$(sale_mysql_root bk_customer -e "SELECT SHA2(CONCAT_WS(':',person_id,project_key,address_guard_key,
+            first_inquiry_id,first_source_profile_id,first_source_revision,first_attestation_id,first_actor,first_broker,first_company,
+            first_store,first_listing_id,first_listing_version,first_project_proof,first_effective_ms),256)
+            FROM customer_buyer_project_relationship WHERE first_inquiry_id=$inquiry AND first_source_profile_id=$buyer
+            AND first_actor=103 AND first_broker=401 AND first_company=50 AND first_store=881")"
+        [[ "$first_digest" =~ ^[0-9a-f]{64}$ ]]
+        case "$stage" in
+            initial) printf '%s\n' "$first_digest" > "$w/customer-role18-hr-first"; expected_owner=103; expected_broker=401;;
+            first-cold) expected_owner=105; expected_broker=403;;
+            second-warm|second-cold) expected_owner=236; expected_broker=436;;
+            *) return 1;;
+        esac
+        [[ "$first_digest" == "$(cat "$w/customer-role18-hr-first")" ]]
+        [[ "$(sale_mysql_root bk_customer -e "SELECT COUNT(*) FROM customer_listing_inquiry q
+            JOIN customer_buyer_project_inquiry a ON a.inquiry_id=q.id JOIN customer_buyer_project_relationship f ON f.first_inquiry_id=q.id
+            WHERE q.id=$inquiry AND q.customer_id=$buyer AND q.owner_user_id=$expected_owner AND q.broker_id=$expected_broker
+            AND q.deleted=0 AND a.attribution_state='FIRST_CONFIRMED' AND a.actor_user_id=103 AND a.broker_id=401
+            AND a.source_profile_id=$buyer AND a.person_id=f.person_id AND a.project_key=f.project_key")" == 1 ]]
+        echo "CUSTOMER_ROLE18_NATIVE_REAL_HR_CURRENT_INQUIRY_HANDLER_AND_IMMUTABLE_FIRST_PROJECT_FULL_SOURCE_OK $stage"
+    fi
     echo "CUSTOMER_ROLE17_NATIVE_REAL_EXACT_PHYSICAL_AND_FIRST_FACT_IMMUTABLE_CURRENT_HR_HANDLER_OK $stage"
 }

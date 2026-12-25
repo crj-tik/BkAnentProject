@@ -11,6 +11,10 @@ public record CustomerInquiryCreateRequest(
         /** 业务属性：inquiryContent（咨询内容）。 */
         String inquiryContent,
         /** 业务属性：requestId（幂等键）。 */
-        String requestId
+        String requestId,
+        Boolean reuseVerifiedProject
 ) {
+    public CustomerInquiryCreateRequest(Long listingId,String inquiryChannel,String inquiryContent,String requestId) {
+        this(listingId,inquiryChannel,inquiryContent,requestId,null);
+    }
 }

@@ -179,6 +179,10 @@ def seed_combined(old,receiver):
         {'documentName':'预约房合成房主','documentNumber':synthetic_document(169),'originalChecked':True})
     assert proof['status']=='DOCUMENT_CHECK_RECORDED' and proof['attestationId']
     vhome,ver=available(owner['id'],receiver,'hr-combined-view')
+    # 本轮新正式签约前须有本人实际正式咨询；原买方核验移到原咨询之前，不追加或伪造原记录。
+    buyer_identity=call('POST',f'/customers/{buyer}/identity-attestation',old,
+        {'documentName':buyer_name,'documentNumber':synthetic_document(92),'originalChecked':True})
+    assert buyer_identity['status']=='DOCUMENT_CHECK_RECORDED' and buyer_identity['attestationId']
     inquiry=call('POST',f'/customers/{buyer}/inquiries',old,{'listingId':vhome,'requestId':'hr-combined-inquiry',
         'inquiryChannel':'OTHER','inquiryContent':'合成客户本人未结问询'})
     assert inquiry['status']=='OPEN' and inquiry['validationState']=='CONFIRMED' and int(inquiry['checkedListingVersion'])==ver
@@ -191,11 +195,18 @@ def seed_combined(old,receiver):
     seller_name='退回房合成房主'
     hold_owner=call('POST','/customers',old,{'profileType':'OWNER','name':seller_name,'mobile':'00000000058'})
     seller=int(hold_owner['id'])
-    for idx,(pid,name) in enumerate(((seller,seller_name),(buyer,buyer_name))):
-        doc=call('POST',f'/customers/{pid}/identity-attestation',old,
-             {'documentName':name,'documentNumber':synthetic_document(91+idx),'originalChecked':True})
-        assert doc['status']=='DOCUMENT_CHECK_RECORDED' and doc['attestationId']
+    doc=call('POST',f'/customers/{seller}/identity-attestation',old,
+        {'documentName':seller_name,'documentNumber':synthetic_document(91),'originalChecked':True})
+    assert doc['status']=='DOCUMENT_CHECK_RECORDED' and doc['attestationId']
     thome,ver=available(seller,old,'hr-combined-transfer')
+    # 真实同一项目、本人原有效咨询可复用，不另造问询或首次，按当前实际读回有效结论。
+    if (w/'customer-role18-hr-native').is_file():
+        known=call('POST',f'/customers/{buyer}/inquiries',old,{'listingId':thome,'requestId':'role18-hr-reuse',
+            'inquiryChannel':'OTHER','inquiryContent':'合成同项目签约原咨询','reuseVerifiedProject':True})
+        assert known['id']==inquiry['id'] and known['projectReuse'] is True and int(known['requestedListingId'])==thome
+        assert any(x['id']==inquiry['id'] and x['validationState']=='CONFIRMED' and x['projectAttributionStatus']=='FIRST_CONFIRMED'
+            for x in call('GET',f'/customers/{buyer}/inquiries',old))
+
     drafts=f'/listings/{thome}/signing/drafts'
     draft=call('POST',drafts,old,{'buyerProfileId':buyer,'expectedVersion':ver,'requestId':'hr-combined-signing-draft'})
     signed=call('POST',drafts+f"/{draft['draftId']}/submit",old,
@@ -325,6 +336,12 @@ def seed_station_rights(old,receiver,data):
         call('POST',collaboration+'/buyer-confirmation',old,bc,expect=403)
         call('POST',collaboration+'/seller-confirmation',buyer,sc,expect=403)
         call('POST',collaboration+'/buyer-confirmation',receiver,bc,expect=403)
+        actual_inquiry=call('POST',f"/customers/{profile['id']}/inquiries",buyer,
+            {'listingId':house,'requestId':'hr-station-dual-inquiry','inquiryChannel':'OTHER',
+             'inquiryContent':'隔离当前买方真实签约咨询','reuseVerifiedProject':True})
+        assert any(x['id']==actual_inquiry['id'] and x['validationState']=='CONFIRMED'
+            and x['projectAttributionStatus'] in ('FIRST_CONFIRMED','NOT_FIRST')
+            for x in call('GET',f"/customers/{profile['id']}/inquiries",buyer))
         original_buyer=call('POST',collaboration+'/buyer-confirmation',buyer,bc)
         body['expectedCollaborationVersion']=1
         call('POST',collaboration+'/registration',old,body,expect=409) # 买方单签不能登记或占主位。

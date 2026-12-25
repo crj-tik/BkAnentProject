@@ -29,8 +29,17 @@ public record CustomerInquiryResponse(
         /** 业务属性：checkedAt（验证时间）。 */
         LocalDateTime checkedAt,
         /** 业务属性：comparisonReports（关联对比报告清单，按关联时间升序）。 */
-        List<CustomerInquiryComparisonView> comparisonReports
+        List<CustomerInquiryComparisonView> comparisonReports,
+        String projectAttributionStatus,
+        Boolean projectReuse, Long requestedListingId
 ) {
+    public CustomerInquiryResponse(Long id,Long customerId,Long listingId,Long brokerId,String inquiryChannel,String inquiryContent,
+            String status,String validationState,String checkedListingVersion,LocalDateTime checkedAt,
+            List<CustomerInquiryComparisonView> comparisonReports) {
+        this(id,customerId,listingId,brokerId,inquiryChannel,inquiryContent,status,validationState,checkedListingVersion,checkedAt,
+                comparisonReports,"HISTORICAL_UNCONFIRMED",null,null);
+    }
+
     /**
      * 兼容构造器：不带关联清单的既有调用方编译不变，默认空清单。
      */

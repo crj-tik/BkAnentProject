@@ -995,6 +995,7 @@ public class ListingManagementServiceImpl implements ListingManagementService {
             }
             assets.add(new ListingAssetView(asset.getAssetType(), asset.getStorageKey(), asset.getSortOrder()));
         }
+        var project=ListingPhysicalAddress.project(entity);
         return new ListingBuyerViewResponse(
                 entity.getId(),
                 entity.getTitle(),
@@ -1009,7 +1010,9 @@ public class ListingManagementServiceImpl implements ListingManagementService {
                 entity.getDecoration(),
                 entity.getSchoolZone(),
                 entity.getTraffic(),
-                List.copyOf(assets)
+                List.copyOf(assets),
+                project==null?null:project.projectName(),project==null?null:project.projectAddress(),
+                project==null?"LEGACY_UNCONFIRMED":"FORMAL"
         );
     }
 

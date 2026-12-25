@@ -61,6 +61,7 @@ class CustomerPersonRegistrationTest {
             """);
         jdbc.execute("CREATE TABLE customer_person_identity(person_id CHAR(36) PRIMARY KEY,canonical_profile_id BIGINT UNIQUE,current_attestation_id CHAR(36))");
         jdbc.execute("CREATE TABLE customer_owner_source_confirmation(profile_id BIGINT NOT NULL,identity_revision BIGINT NOT NULL,canonical_attestation_id VARCHAR(36) NOT NULL,person_id VARCHAR(36) NOT NULL,source_fingerprint BINARY(32) NOT NULL,verified_by_user_id BIGINT NOT NULL,verified_at_ms BIGINT NOT NULL,PRIMARY KEY(profile_id,identity_revision,canonical_attestation_id))");
+        jdbc.execute("CREATE TABLE customer_buyer_source_confirmation(profile_id BIGINT NOT NULL,identity_revision BIGINT NOT NULL,canonical_attestation_id VARCHAR(36) NOT NULL,person_id VARCHAR(36) NOT NULL,source_fingerprint BINARY(32) NOT NULL,verified_by_user_id BIGINT NOT NULL,verified_at_ms BIGINT NOT NULL,PRIMARY KEY(profile_id,identity_revision,canonical_attestation_id))");
         jdbc.execute("""
             CREATE TABLE customer_person_registration_receipt(actor_user_id BIGINT,request_id VARCHAR(96),request_hash BINARY(32),
              role_code VARCHAR(16),mode_code VARCHAR(16),broker_id BIGINT,receipt_id CHAR(36) UNIQUE,result_state VARCHAR(32),
@@ -118,6 +119,49 @@ class CustomerPersonRegistrationTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM customer_person_source WHERE person_id<>provisional_person_id AND archived_by_user_id=22",Integer.class)).isOne();
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM customer_person_registration_receipt",Integer.class)).isEqualTo(2);
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM customer_profile_role WHERE (profile_id=1 AND owner_user_id=21 AND role_code='OWNER') OR (profile_id=2 AND owner_user_id=22 AND role_code='CUSTOMER')",Integer.class)).isEqualTo(2);
+    }
+
+    @Test void ownBuyerProjectEvidenceRequiresCurrentExactConfirmedPersonSourceAndOperation() {
+        try(var a=scope(21,41,51,attest)){
+            registration.register(check("canonical-owner-project","OWNER",1,151,"Synthetic Person"));
+        }
+        try(var b=scope(22,42,51,"customer.inquiry.write.own")){
+            assertThat(identity.currentOwnBuyerProjectSourceEvidence(2,51)).isNull();
+        }
+        try(var b=scope(22,42,51,attest)){
+            assertThat(registration.register(check("own-buyer-project","CUSTOMER",2,151,"Synthetic Person")).status()).isEqualTo("IDENTITY_ARCHIVED");
+        }
+        CustomerIdentityAttestationService.BuyerProjectSourceEvidence proof;
+        var signingBuyer=identity.requireOwnBuyerForVerifiedCollaboration(2,22,42L,51L);
+        assertThat(signingBuyer.profileId()).isEqualTo(2L);
+        assertThat(signingBuyer.attestationId()).isEqualTo(jdbc.queryForObject("SELECT attestation_id FROM customer_identity_attestation WHERE profile_id=1",String.class));
+        assertThatThrownBy(()->identity.requireOwnBuyerForVerifiedCollaboration(2,21,41L,51L)).isInstanceOf(AuthzException.class);
+        try(var b=scope(22,42,51,"customer.inquiry.write.own")){
+            proof=identity.currentOwnBuyerProjectSourceEvidence(2,51);
+            assertThat(proof).isNotNull();
+            assertThat(proof.personId()).isEqualTo(jdbc.queryForObject("SELECT person_id FROM customer_person_source WHERE profile_id=1",String.class));
+            assertThat(proof.attestationRef()).isEqualTo(jdbc.queryForObject("SELECT attestation_id FROM customer_identity_attestation WHERE profile_id=1",String.class));
+        }
+        try(var a=scope(21,41,51,"customer.inquiry.write.own")){
+            assertThatThrownBy(()->identity.currentOwnBuyerProjectSourceEvidence(2,51)).isInstanceOf(AuthzException.class);
+        }
+        try(var b=scope(22,42,51,"customer.identity.read.own")){
+            assertThatThrownBy(()->identity.currentOwnBuyerProjectSourceEvidence(2,51)).isInstanceOf(AuthzException.class);
+        }
+        jdbc.update("UPDATE customer_profile SET identity_revision=identity_revision+1 WHERE id=2");
+        try(var b=scope(22,42,51,"customer.inquiry.write.own")){
+            assertThat(identity.currentOwnBuyerProjectSourceEvidence(2,51)).isNull();
+        }
+        try(var b=scope(22,42,51,attest)){
+            registration.register(check("own-buyer-project-reverified","CUSTOMER",2,151,"Synthetic Person"));
+        }
+        try(var b=scope(22,42,51,"customer.inquiry.write.own")){
+            var current=identity.currentOwnBuyerProjectSourceEvidence(2,51);
+            assertThat(current.personId()).isEqualTo(proof.personId());
+            assertThat(current.identityRevision()).isEqualTo(proof.identityRevision()+1);
+        }
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM customer_buyer_source_confirmation WHERE profile_id=2",Integer.class)).isEqualTo(2);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM customer_identity_attestation",Integer.class)).isOne();
     }
 
     @Test void archivedOwnerRequiresItsOwnCurrentVersionBeforeAttribution() {

@@ -45,11 +45,40 @@ class ListingSigningIdentityRpcTest {
     }
 
     @Test
+    void formalProjectRequiresCurrentExactSourceInquiryAfterOriginalIdentityCheck() {
+        var auth=evidence(List.of(ListingSigningIdentityRequest.OPERATION,ListingSigningIdentityRequest.CUSTOMER_OPERATION),LISTING);
+        var old=query(auth,10,4);
+        var project=com.bkanent.common.rpc.ListingProjectEvidence.fromCanonicalAddress("440106","合成项目","合成项目路1");
+        var req=new ListingSigningIdentityRequest(old.contractVersion(),old.requestId(),old.commandId(),old.listingId(),
+                old.listingVersion(),old.buyerProfileId(),old.sellerProfileId(),old.authorizationEvidenceHash(),project);
+        var store=mock(com.bkanent.customer.service.BuyerProjectAttributionStore.class);
+        rpc.bindProjectInquiries(store);
+        when(identities.requirePairForVerifiedListing(9,10,21,41L,100L)).thenReturn(
+                new CustomerIdentityAttestationService.SigningPair(new CustomerIdentityAttestationService.SigningParty(9,"buyer-test",1),
+                    new CustomerIdentityAttestationService.SigningParty(10,"seller-test",2)));
+        // Mockito 对 Long 的默认占位是 0；显式核对真实缺行 null 和无效占位均拒绝。
+        when(store.qualifyingInquiry(9,21,41L,100L,project,1,"buyer-test")).thenReturn(null,0L);
+        var failure=assertThrows(RagException.class,()->rpc.precheck(req,envelope(req,SECRET),auth));
+        assertEquals(RagErrorCode.SOURCE_VERSION_CONFLICT,failure.code());
+        assertEquals("buyerInquiry",failure.field());
+        var invalid=assertThrows(RagException.class,()->rpc.precheck(req,envelope(req,SECRET),auth));
+        assertEquals(RagErrorCode.SOURCE_VERSION_CONFLICT,invalid.code());
+        assertEquals("buyerInquiry",invalid.field());
+        verify(store,times(2)).qualifyingInquiry(9,21,41L,100L,project,1,"buyer-test");
+        when(store.qualifyingInquiry(9,21,41L,100L,project,1,"buyer-test")).thenReturn(901L);
+        var fresh=query(auth,10,4);
+        var bound=new ListingSigningIdentityRequest(fresh.contractVersion(),fresh.requestId(),fresh.commandId(),fresh.listingId(),
+                fresh.listingVersion(),fresh.buyerProfileId(),fresh.sellerProfileId(),fresh.authorizationEvidenceHash(),project);
+        assertNotEquals(RagCanonicalHash.requestHash(fresh),RagCanonicalHash.requestHash(bound));
+        assertEquals(RagCanonicalHash.requestHash(bound),rpc.precheck(bound,envelope(bound,SECRET),auth).requestHash());
+    }
+
+    @Test
     void signedListingCommandReturnsOnlyTheBoundCurrentPair() {
         var proof = evidence(List.of(ListingSigningIdentityRequest.OPERATION, ListingSigningIdentityRequest.CUSTOMER_OPERATION), LISTING);
         var request = query(proof, 10, 4);
         var envelope = envelope(request, SECRET);
-        when(identities.requirePairForVerifiedListing(9, 10, 21, 41L)).thenReturn(
+        when(identities.requirePairForVerifiedListing(9, 10, 21, 41L,100L)).thenReturn(
                 new CustomerIdentityAttestationService.SigningPair(
                         new CustomerIdentityAttestationService.SigningParty(9, "buyer-test", 1),
                         new CustomerIdentityAttestationService.SigningParty(10, "seller-test", 2)));
@@ -58,7 +87,7 @@ class ListingSigningIdentityRpcTest {
         assertEquals(envelope.expiresAtEpochSecond(), receipt.expiresAtEpochSecond());
         assertEquals(9, receipt.buyer().profileId());
         assertEquals(2, receipt.seller().identityRevision());
-        verify(identities).requirePairForVerifiedListing(9, 10, 21, 41L);
+        verify(identities).requirePairForVerifiedListing(9, 10, 21, 41L,100L);
     }
 
     @Test
@@ -88,7 +117,7 @@ class ListingSigningIdentityRpcTest {
         var signed = evidence(List.of(ListingSigningIdentityRequest.OPERATION, ListingSigningIdentityRequest.CUSTOMER_OPERATION), LISTING);
         var request = query(signed, 10, 4);
         var envelope = envelope(request, SECRET);
-        when(identities.requirePairForVerifiedListing(9, 10, 21, 41L))
+        when(identities.requirePairForVerifiedListing(9, 10, 21, 41L,100L))
                 .thenThrow(new AuthzException(AuthzErrorCode.PERMISSION_DENIED))
                 .thenThrow(new IllegalStateException("synthetic private diagnostics"));
         assertEquals(RagErrorCode.FORBIDDEN, assertThrows(RagException.class,
@@ -104,7 +133,7 @@ class ListingSigningIdentityRpcTest {
         var auth = evidence(grants, LISTING);
         var request = buyer(auth, 9, 1, "11111111-1111-4111-8111-111111111111");
         var envelope = envelope(request.requestId(), request, SECRET);
-        when(identities.requireOwnBuyerForVerifiedCollaboration(9, 21, 41L))
+        when(identities.requireOwnBuyerForVerifiedCollaboration(9, 21, 41L,100L))
                 .thenReturn(new CustomerIdentityAttestationService.SigningParty(9, "fixture-buyer-only", 3));
         var receipt = rpc.checkOwnBuyer(request, envelope, auth);
         assertEquals(9, receipt.buyer().profileId());
@@ -116,7 +145,7 @@ class ListingSigningIdentityRpcTest {
                 buyer(auth, 9, 1, "22222222-2222-4222-8222-222222222222"))) {
             assertThrows(RagException.class, () -> rpc.checkOwnBuyer(altered, envelope, auth));
         }
-        verify(identities).requireOwnBuyerForVerifiedCollaboration(9, 21, 41L);
+        verify(identities).requireOwnBuyerForVerifiedCollaboration(9, 21, 41L,100L);
         verifyNoMoreInteractions(identities);
     }
 
@@ -141,7 +170,7 @@ class ListingSigningIdentityRpcTest {
         var request = new ListingSigningSellerRequest(1, "rpc-seller-test", "command-seller", 77, 4,
                 "11111111-1111-4111-8111-111111111111", 1, 10, AuthzCanonicalHash.signedResponseHash(auth));
         var proof = envelope(request.requestId(), request, SECRET);
-        when(identities.requireOwnSellerForVerifiedCollaboration(10, 21, 41L))
+        when(identities.requireOwnSellerForVerifiedCollaboration(10, 21, 41L,100L))
                 .thenReturn(new CustomerIdentityAttestationService.SigningParty(10, "owner-only", 8));
         var checked = rpc.checkOwnSeller(request, proof, auth);
         assertEquals(10, checked.seller().profileId());
@@ -156,7 +185,7 @@ class ListingSigningIdentityRpcTest {
                 request.collaborationId(), 1, 10, AuthzCanonicalHash.signedResponseHash(buyer));
         assertEquals(RagErrorCode.FORBIDDEN, assertThrows(RagException.class,
                 () -> rpc.checkOwnSeller(invalid, envelope(invalid.requestId(), invalid, SECRET), buyer)).code());
-        verify(identities).requireOwnSellerForVerifiedCollaboration(10, 21, 41L);
+        verify(identities).requireOwnSellerForVerifiedCollaboration(10, 21, 41L,100L);
         verifyNoMoreInteractions(identities);
     }
 
@@ -177,7 +206,7 @@ class ListingSigningIdentityRpcTest {
         RagRequestSigner.verify(result, SigningRegistrationQualification.checkedHash(envelope.requestHash()), LISTING,
                 RagOperation.READ, envelope.requestId(), null,
                 new RagSigningKey(KEY, "customer-service", null, Set.of(RagOperation.READ), SECRET), Instant.now());
-        verify(identities).requireCurrentRegistrationQualification(request, 21, 41L, 42);
+        verify(identities).requireCurrentRegistrationQualification(request, 21, 41L, 42,100L);
         var revisionChanged = registration(4, 4);
         assertThrows(RagException.class, () -> rpc.checkRegistrationQualification(revisionChanged, grant,
                 qualificationEnvelope(revisionChanged, grant, auth, now, now + 8), auth));
@@ -202,7 +231,7 @@ class ListingSigningIdentityRpcTest {
         RagRequestSigner.verify(result, SigningRegistrationQualification.checkedHash(envelope.requestHash()), LISTING,
                 RagOperation.READ, envelope.requestId(), null,
                 new RagSigningKey(KEY, "customer-service", null, Set.of(RagOperation.READ), SECRET), Instant.now());
-        verify(identities).requireCurrentCorrectionQualification(request,21,41L,42);
+        verify(identities).requireCurrentCorrectionQualification(request,21,41L,42,100L);
         var changed = correctionQualification("b".repeat(64));
         assertThrows(RagException.class, () -> rpc.checkCorrectionQualification(changed,grant,correctionEnvelope(changed,grant,auth,now),auth));
         var initial = registration(4,3);
@@ -240,7 +269,7 @@ class ListingSigningIdentityRpcTest {
     void correctionProofIsPurposeAndSnapshotBoundAndReadsOnlyTheRequestedActorSide() {
         var auth = evidence(List.of(ListingSigningCorrectionIdentityRequest.OPERATION, ListingSigningCorrectionIdentityRequest.IDENTITY), LISTING);
         var request = correction(auth, false, "b".repeat(64), 9);
-        when(identities.requireOwnBuyerForVerifiedCollaboration(9,21,41L))
+        when(identities.requireOwnBuyerForVerifiedCollaboration(9,21,41L,100L))
                 .thenReturn(new CustomerIdentityAttestationService.SigningParty(9,"own-buy-attestation",4));
         var envelope=envelope(request.requestId(),request,SECRET);
         var checked=rpc.checkOwnCorrectionParty(request,envelope,auth);
@@ -249,15 +278,15 @@ class ListingSigningIdentityRpcTest {
         assertThrows(RagException.class, () -> rpc.checkOwnCorrectionParty(correction(auth,false,"c".repeat(64),9),envelope,auth));
         assertThrows(RagException.class, () -> rpc.checkOwnCorrectionParty(correction(auth,true,"b".repeat(64),10),envelope,auth));
         var seller=correction(auth,true,"b".repeat(64),10);
-        when(identities.requireOwnSellerForVerifiedCollaboration(10,21,41L))
+        when(identities.requireOwnSellerForVerifiedCollaboration(10,21,41L,100L))
                 .thenReturn(new CustomerIdentityAttestationService.SigningParty(10,"own-sell-attestation",5));
         assertEquals(10,rpc.checkOwnCorrectionParty(seller,envelope(seller.requestId(),seller,SECRET),auth).party().profileId());
         var onlyOld = evidence(List.of(ListingSigningBuyerRequest.OPERATION,ListingSigningCorrectionIdentityRequest.IDENTITY),LISTING);
         var no=correction(onlyOld,false,"b".repeat(64),9);
         assertEquals(RagErrorCode.FORBIDDEN,assertThrows(RagException.class,
                 () -> rpc.checkOwnCorrectionParty(no,envelope(no.requestId(),no,SECRET),onlyOld)).code());
-        verify(identities).requireOwnBuyerForVerifiedCollaboration(9,21,41L);
-        verify(identities).requireOwnSellerForVerifiedCollaboration(10,21,41L);
+        verify(identities).requireOwnBuyerForVerifiedCollaboration(9,21,41L,100L);
+        verify(identities).requireOwnSellerForVerifiedCollaboration(10,21,41L,100L);
         verifyNoMoreInteractions(identities);
     }
 

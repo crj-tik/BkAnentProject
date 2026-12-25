@@ -140,6 +140,7 @@ hr_full_prepare_native(){
     if [[ "${hr_repeat_probe:-0}" == 1 ]]; then : > "$w/hr-full-successor-reuse"; fi
     if [[ "${customer_role17_hr_probe:-0}" == 1 ]]; then
         : > "$w/customer-role17-hr-native"
+        if [[ "${customer_role18_hr_probe:-0}" == 1 ]]; then : > "$w/customer-role18-hr-native"; fi
         source "$p/packaged-customer-role17-hr-native.sh"
     fi
     if [[ "${hr_repeat_visibility_only:-0}" == 1 ]]; then : > "$w/hr-repeat-visibility-only"; fi

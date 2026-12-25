@@ -109,6 +109,9 @@ customer_mobile14_probe="${BK_CUSTOMER_MOBILE14_NATIVE:-0}"
 customer_person15_probe="${BK_CUSTOMER_PERSON15_NATIVE:-0}"
 customer_role16_probe="${BK_CUSTOMER_ROLE16_NATIVE:-0}"
 customer_role17_probe="${BK_CUSTOMER_ROLE17_NATIVE:-0}"
+customer_role18_probe="${BK_CUSTOMER_ROLE18_NATIVE:-0}"
+[[ "$customer_role18_probe" == 0 || ( "$customer_role18_probe" == 1 && "$customer_role17_probe" == 0 ) ]] || exit 64
+if [[ "$customer_role18_probe" == 1 ]]; then customer_role17_probe=1; fi
 [[ "$customer_role17_probe" == 0 || ( "$customer_role17_probe" == 1 && "$customer_role16_probe" == 0
     && "$customer_person15_probe" == 0 && "$customer_mobile14_probe" == 0 && "$customer_identity13_probe" == 0 && "$customer_match12_probe" == 0 ) ]] || exit 64
 if [[ "$customer_role17_probe" == 1 ]]; then customer_role16_probe=1; fi
@@ -129,6 +132,9 @@ if [[ "$customer_identity13_probe" == 1 ]]; then customer_match12_probe=1; fi
     && "$hr_repeat_probe" == 0 && "$hr_complete_probe" == 0 && "$store_save_probe" == 0
     && "$ucid45_probe" == 0 && "$registration_day_probe" == 0 ) ]] || exit 64
 customer_role17_hr_probe="${BK_CUSTOMER_ROLE17_HR_NATIVE:-0}"
+customer_role18_hr_probe="${BK_CUSTOMER_ROLE18_HR_NATIVE:-0}"
+[[ "$customer_role18_hr_probe" == 0 || ( "$customer_role18_hr_probe" == 1 && "$customer_role17_hr_probe" == 0 ) ]] || exit 64
+if [[ "$customer_role18_hr_probe" == 1 ]]; then customer_role17_hr_probe=1; fi
 [[ "$customer_role17_hr_probe" == 0 || ("$customer_role17_hr_probe" == 1 && "$customer_role11_probe" == 1
     && "$hr_repeat_probe" == 1 && "$hr_combined_probe" == 1 && "$mode" == --source-only) ]] || exit 64
 customer_role11_migration_only="${BK_CUSTOMER_ROLE11_MIGRATION_ONLY:-0}"
@@ -1596,6 +1602,10 @@ if [[ "$customer_match12_probe" == 1 ]]; then
                 if [[ "$customer_role17_probe" == 1 ]]; then
                     source "$p/packaged-customer-role17-native.sh"
                     customer_role17_verify
+                    if [[ "$customer_role18_probe" == 1 ]]; then
+                        source "$p/packaged-customer-role18-native.sh"
+                        customer_role18_verify
+                    fi
                 fi
             fi
         fi

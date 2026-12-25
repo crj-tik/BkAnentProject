@@ -26,6 +26,20 @@ import java.time.Instant;
 public class ListingSigningIdentityRpcServiceImpl implements ListingSigningIdentityRpcService {
     private final CustomerRpcIdentity identity;
     private final CustomerIdentityAttestationService attestations;
+    private com.bkanent.customer.service.BuyerProjectAttributionStore projectInquiries;
+    @org.springframework.beans.factory.annotation.Autowired
+    void bindProjectInquiries(com.bkanent.customer.service.BuyerProjectAttributionStore actual){projectInquiries=actual;}
+
+    private void requireActualProjectInquiry(com.bkanent.common.rpc.ListingProjectEvidence project,CustomerIdentityAttestationService.SigningParty buyer,long actor,long broker,Long company) {
+        if(project==null)return; // 原身份预检/历史读取不等同于新的正式交易。
+        if(projectInquiries==null)throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+        // 仅在原签名交易身份通过后，核对当前实际买方本人原咨询；不以首位归属代替经办权限。
+        Long actual=company==null||company<=0?null:projectInquiries.qualifyingInquiry(
+                buyer.profileId(),actor,broker,company,project,buyer.identityRevision(),buyer.attestationId());
+        // 只有实际持久化正数咨询ID才可作为已存在业务事实，空值或无效占位值均拒绝。
+        if(actual==null||actual<=0)
+            throw new RagException(RagErrorCode.SOURCE_VERSION_CONFLICT,"buyerInquiry");
+    }
 
     public ListingSigningIdentityRpcServiceImpl(CustomerRpcIdentity identity, CustomerIdentityAttestationService attestations) {
         this.identity = identity;
@@ -76,7 +90,7 @@ public class ListingSigningIdentityRpcServiceImpl implements ListingSigningIdent
         try {
             // Deliberately ignores businessWide. Both profiles must belong to the same verified handler.
             pair = attestations.requirePairForVerifiedListing(request.buyerProfileId(), request.sellerProfileId(),
-                    caller.actorUserId(), caller.brokerId());
+                    caller.actorUserId(), caller.brokerId(),authorization.context().companyId());
         } catch (AuthzException ex) {
             throw new RagException(ex.code() == AuthzErrorCode.AUTHORIZATION_UNAVAILABLE
                     ? RagErrorCode.DEPENDENCY_UNAVAILABLE : RagErrorCode.FORBIDDEN);
@@ -86,6 +100,7 @@ public class ListingSigningIdentityRpcServiceImpl implements ListingSigningIdent
         if (Instant.now().getEpochSecond() >= envelope.expiresAtEpochSecond()) {
             throw new RagException(RagErrorCode.AUTHENTICATION_EXPIRED);
         }
+        requireActualProjectInquiry(request.project(),pair.buyer(),caller.actorUserId(),caller.brokerId(),authorization.context().companyId());
         return new ListingSigningIdentityReceipt(ListingSigningIdentityRequest.VERSION, request.requestId(), hash,
                 envelope.expiresAtEpochSecond(), party(pair.buyer()), party(pair.seller()));
     }
@@ -101,7 +116,7 @@ public class ListingSigningIdentityRpcServiceImpl implements ListingSigningIdent
         try {
             // 仅使用已验签的操作者，不接受从业务载荷传来的归属。
             buyer = attestations.requireOwnBuyerForVerifiedCollaboration(request.buyerProfileId(),
-                    caller.actorUserId(), caller.brokerId());
+                    caller.actorUserId(), caller.brokerId(),authorization.context().companyId());
         } catch (AuthzException ex) {
             throw new RagException(ex.code() == AuthzErrorCode.AUTHORIZATION_UNAVAILABLE
                     ? RagErrorCode.DEPENDENCY_UNAVAILABLE : RagErrorCode.FORBIDDEN);
@@ -111,6 +126,7 @@ public class ListingSigningIdentityRpcServiceImpl implements ListingSigningIdent
         if (Instant.now().getEpochSecond() >= envelope.expiresAtEpochSecond()) {
             throw new RagException(RagErrorCode.AUTHENTICATION_EXPIRED);
         }
+        requireActualProjectInquiry(request.project(),buyer,caller.actorUserId(),caller.brokerId(),authorization.context().companyId());
         return new ListingSigningBuyerReceipt(ListingSigningBuyerRequest.VERSION, request.requestId(), hash,
                 envelope.expiresAtEpochSecond(), party(buyer));
     }
@@ -126,7 +142,7 @@ public class ListingSigningIdentityRpcServiceImpl implements ListingSigningIdent
         try {
             // 只查当前操作者经办的已核验业主，不返回买方资料。
             seller = attestations.requireOwnSellerForVerifiedCollaboration(request.sellerProfileId(),
-                    caller.actorUserId(), caller.brokerId());
+                    caller.actorUserId(), caller.brokerId(),authorization.context().companyId());
         } catch (AuthzException ex) {
             throw new RagException(ex.code() == AuthzErrorCode.AUTHORIZATION_UNAVAILABLE
                     ? RagErrorCode.DEPENDENCY_UNAVAILABLE : RagErrorCode.FORBIDDEN);
@@ -146,13 +162,16 @@ public class ListingSigningIdentityRpcServiceImpl implements ListingSigningIdent
         var caller = identity.verifyRegistrationQualification(request, grant, envelope, authorization);
         try {
             attestations.requireCurrentRegistrationQualification(request, caller.actorUserId(), caller.brokerId(),
-                    grant.receipt().buyerBrokerId());
+                    grant.receipt().buyerBrokerId(),grant.receipt().companyId());
         } catch (AuthzException ex) {
             throw new RagException(ex.code() == AuthzErrorCode.AUTHORIZATION_UNAVAILABLE
                     ? RagErrorCode.DEPENDENCY_UNAVAILABLE : RagErrorCode.FORBIDDEN);
         } catch (RuntimeException ex) {
             throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
         }
+        requireActualProjectInquiry(request.project(),new CustomerIdentityAttestationService.SigningParty(
+                request.buyer().profileId(),request.buyer().attestationId(),request.buyer().identityRevision()),
+                request.buyerUserId(),grant.receipt().buyerBrokerId(),grant.receipt().companyId());
         return identity.signRegistrationChecked(envelope);
     }
 
@@ -162,7 +181,7 @@ public class ListingSigningIdentityRpcServiceImpl implements ListingSigningIdent
         var caller = identity.verifyCorrectionQualification(request, grant, envelope, authorization);
         try {
             attestations.requireCurrentCorrectionQualification(request, caller.actorUserId(), caller.brokerId(),
-                    grant.receipt().buyerBrokerId());
+                    grant.receipt().buyerBrokerId(),grant.receipt().companyId());
         } catch (AuthzException ex) {
             throw new RagException(ex.code() == AuthzErrorCode.AUTHORIZATION_UNAVAILABLE
                     ? RagErrorCode.DEPENDENCY_UNAVAILABLE : RagErrorCode.FORBIDDEN);
@@ -183,8 +202,8 @@ public class ListingSigningIdentityRpcServiceImpl implements ListingSigningIdent
         try {
             // 补正只能核本人现时有效的角色档案，不接受对侧操作者和历史核验作为输入。
             party = request.sellerSide()
-                    ? attestations.requireOwnSellerForVerifiedCollaboration(request.profileId(), caller.actorUserId(), caller.brokerId())
-                    : attestations.requireOwnBuyerForVerifiedCollaboration(request.profileId(), caller.actorUserId(), caller.brokerId());
+                    ? attestations.requireOwnSellerForVerifiedCollaboration(request.profileId(), caller.actorUserId(), caller.brokerId(),authorization.context().companyId())
+                    : attestations.requireOwnBuyerForVerifiedCollaboration(request.profileId(), caller.actorUserId(), caller.brokerId(),authorization.context().companyId());
         } catch (AuthzException ex) {
             throw new RagException(ex.code() == AuthzErrorCode.AUTHORIZATION_UNAVAILABLE
                     ? RagErrorCode.DEPENDENCY_UNAVAILABLE : RagErrorCode.FORBIDDEN);

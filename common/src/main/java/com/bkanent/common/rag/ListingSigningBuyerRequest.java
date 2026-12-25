@@ -5,11 +5,15 @@ import java.io.Serializable;
 /** 单侧核验只证明当前受邀人名下的正式买方，不接受卖方档案。 */
 public record ListingSigningBuyerRequest(int contractVersion, String requestId, String commandId, long listingId,
                                         long listingVersion, String collaborationId, long collaborationVersion,
-                                        long buyerProfileId, String authorizationEvidenceHash) implements Serializable {
+                                        long buyerProfileId, String authorizationEvidenceHash, com.bkanent.common.rpc.ListingProjectEvidence project) implements Serializable {
     public static final int VERSION = 1;
     public static final String OPERATION = "listing.signing.collaboration.buyer.confirm.own";
     public static final String CUSTOMER_OPERATION = ListingSigningIdentityRequest.CUSTOMER_OPERATION;
     private static final long serialVersionUID = 1L;
+
+    public ListingSigningBuyerRequest(int contractVersion, String requestId, String commandId, long listingId, long listingVersion, String collaborationId, long collaborationVersion, long buyerProfileId, String authorizationEvidenceHash) {
+        this(contractVersion,requestId,commandId,listingId,listingVersion,collaborationId,collaborationVersion,buyerProfileId,authorizationEvidenceHash,null);
+    }
 
     public ListingSigningBuyerRequest {
         RagContract.require(contractVersion == VERSION, "contractVersion");

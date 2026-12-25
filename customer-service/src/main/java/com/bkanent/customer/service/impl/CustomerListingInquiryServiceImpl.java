@@ -97,6 +97,9 @@ public class CustomerListingInquiryServiceImpl implements CustomerListingInquiry
     }
 
     private com.bkanent.customer.service.CustomerInquiryStatusOrigin statusOrigin;
+    private com.bkanent.customer.service.BuyerProjectAttributionStore buyerProjects;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindBuyerProjects(com.bkanent.customer.service.BuyerProjectAttributionStore actual){this.buyerProjects=actual;}
 
     private com.bkanent.customer.service.CustomerHrCreationCoverage hrCreationCoverage;
     private com.bkanent.customer.service.CustomerHrLifecycleCoverage hrLifecycleCoverage;
@@ -137,7 +140,7 @@ public class CustomerListingInquiryServiceImpl implements CustomerListingInquiry
                 if (original == null) {
                     throw new IllegalArgumentException("原始咨询记录不存在: " + existing.get().inquiryId());
                 }
-                return toResponse(original);
+                return createReceipt(original,request,"REUSED".equals(existing.get().status()));
             }
         }
         // A receipt replays a historical write, while a new inquiry requires present buyer eligibility.
@@ -147,6 +150,30 @@ public class CustomerListingInquiryServiceImpl implements CustomerListingInquiry
         ListingInquiryVerifyResponse verified = listingInquiryVerifyClient.verify(request.listingId());
         if (verified == null || !ListingInquiryVerifyResponse.ACCESSIBLE.equals(verified.result())) {
             throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        }
+        if(Boolean.TRUE.equals(request.reuseVerifiedProject())){
+            // 签约流程仍由本人已授权的 Customer 入口形成真实咨询，不借卖方或签约服务代操作。
+            if(buyerProjects==null)throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+            Long reused=buyerProjects.reuseOwnProjectInquiry(customerId,verified);
+            var concurrent=receiptStore.findForUpdate(actorId,CustomerInquiryCommandReceiptStore.CREATE_OPERATION,request.requestId());
+            if(concurrent.isPresent()){
+                var original=concurrent.get();
+                if(!MessageDigest.isEqual(original.requestHash(),requestHash))throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+                var prior=inquiryDomainService.getById(original.inquiryId());
+                if(prior==null)throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+                return createReceipt(prior,request,"REUSED".equals(original.status()));
+            }
+            if(reused!=null){
+                var prior=inquiryDomainService.getById(reused);
+                if(prior==null||!Long.valueOf(customerId).equals(prior.getCustomerId())||
+                    !Long.valueOf(actorId).equals(prior.getOwnerUserId())||!Long.valueOf(brokerId).equals(prior.getBrokerId()))
+                    throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+                if(caseFence!=null)caseFence.inquiry(prior.getId(),prior.getOwnerUserId(),prior.getBrokerId());
+                // 复用是本次完成回执，不是再次咨询或首次归属；原创建回执及原记录不改。
+                receiptStore.insert(actorId,CustomerInquiryCommandReceiptStore.CREATE_OPERATION,request.requestId(),requestHash,reused,"REUSED");
+                AuthzRequestScope.requireOperation("customer.inquiry.write.own");
+                return createReceipt(prior,request,true);
+            }
         }
         var dayStore=dayStoreOrigin;
         com.bkanent.common.authz.CustomerInquiryDayStoreReceipt.Target target=null;
@@ -165,7 +192,7 @@ public class CustomerListingInquiryServiceImpl implements CustomerListingInquiry
                 if (!MessageDigest.isEqual(concurrent.get().requestHash(),requestHash)) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
                 var persisted=inquiryDomainService.getById(concurrent.get().inquiryId());
                 if (persisted==null) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
-                return toResponse(persisted);
+                return createReceipt(persisted,request,"REUSED".equals(concurrent.get().status()));
             }
         }
         if(caseFence!=null)caseFence.checkInquiryAdmission(customerId);
@@ -184,10 +211,13 @@ public class CustomerListingInquiryServiceImpl implements CustomerListingInquiry
         receiptStore.insert(actorId, CustomerInquiryCommandReceiptStore.CREATE_OPERATION,
                 request.requestId(), requestHash, entity.getId(), "COMPLETED");
         if (dayProof!=null) dayStore.recordInInquiry(dayProof,target,entity.getId(),actorId,brokerId,request.requestId());
+        if(buyerProjects!=null) buyerProjects.recordOriginal(entity,
+                Long.valueOf(actorId).equals(customer.getOwnerUserId())&&Long.valueOf(brokerId).equals(customer.getBrokerId()),
+                dayProof!=null,verified,requestHash);
         if (hrCreationCoverage != null) hrCreationCoverage.inquiry(customerId,entity.getId(),request.requestId(),requestHash);
         log.info("登记买方房源咨询成功，customerId={}，inquiryId={}，listingId={}",
                 customerId, entity.getId(), request.listingId());
-        CustomerInquiryResponse response = toResponse(entity);
+        CustomerInquiryResponse response = createReceipt(entity,request,false);
         // 管理代录不能伪装成实际客户经办人的核验事件。
         String ownCreateKey = Long.valueOf(actorId).equals(customer.getOwnerUserId())
                 && Long.valueOf(brokerId).equals(customer.getBrokerId()) ? request.requestId() : null;
@@ -334,7 +364,10 @@ public class CustomerListingInquiryServiceImpl implements CustomerListingInquiry
                 || current.listingVersion() == null || current.listingVersion().isBlank())) return false;
         if (!accessible && !ListingInquiryVerifyResponse.NOT_ACCESSIBLE.equals(current.result())) return false;
         boolean sameVersion = accessible && current.listingVersion().equals(claim.version());
-        if (afterCreate && sameVersion) return false;
+        if (afterCreate && sameVersion) {
+            if(buyerProjects!=null && createKey!=null)verificationStore.confirmProject(claim,current,createKey);
+            return false;
+        }
         // 首次复查只标记需补偿，不把变化后的版本直接当原确认；补偿仍遵循原两步收敛规则。
         var change = afterCreate
                 ? new com.bkanent.customer.service.CustomerInquiryVerificationStore.Change(pending, claim.version(), claim.checkedAt())
@@ -431,10 +464,22 @@ public class CustomerListingInquiryServiceImpl implements CustomerListingInquiry
 
     private CustomerInquiryResponse toResponse(CustomerListingInquiryEntity entity,
                                                List<CustomerInquiryComparisonEntity> comparisons) {
+        return toResponse(entity,comparisons,false,null,null);
+    }
+
+    private CustomerInquiryResponse createReceipt(CustomerListingInquiryEntity entity,CustomerInquiryCreateRequest request,boolean reused) {
+        boolean signing=Boolean.TRUE.equals(request.reuseVerifiedProject());
+        return toResponse(entity,comparisonDomainService.listByInquiry(entity.getId()),!reused,signing?reused:null,
+                signing?request.listingId():null);
+    }
+
+    private CustomerInquiryResponse toResponse(CustomerListingInquiryEntity entity,
+                                               List<CustomerInquiryComparisonEntity> comparisons,boolean originalReceipt,Boolean reused,Long requestedListing) {
         return new CustomerInquiryResponse(entity.getId(), entity.getCustomerId(), entity.getListingId(),
                 entity.getBrokerId(), entity.getInquiryChannel(), entity.getInquiryContent(),
                 entity.getStatus(), entity.getValidationState(), entity.getCheckedListingVersion(),
-                entity.getCheckedAt(), comparisons.stream().map(this::toView).toList());
+                entity.getCheckedAt(), comparisons.stream().map(this::toView).toList(),
+                buyerProjects==null?com.bkanent.customer.service.BuyerProjectAttributionStore.HISTORICAL:buyerProjects.status(entity.getId(),originalReceipt),reused,requestedListing);
     }
 
     private CustomerInquiryComparisonView toView(CustomerInquiryComparisonEntity entity) {
