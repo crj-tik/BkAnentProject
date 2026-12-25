@@ -160,7 +160,28 @@ public class ListingDelistService {
 
     @Transactional(readOnly = true)
     public ListingRelistPrecheckResponse relistPrecheck(long listingId) {
-        return readOwnedDraft(listingId).precheck(listingId);
+        var current=readOwnedDraft(listingId).precheck(listingId);
+        if(!hasPhysicalIdentity(jdbc,listingId)) {
+            var issues=new java.util.ArrayList<>(current.issues());
+            issues.add(new ListingRelistPrecheckResponse.Issue("physicalIdentity","PHYSICAL_IDENTITY_REQUIRED"));
+            return new ListingRelistPrecheckResponse(current.listingId(),current.listingStatus(),current.listingVersion(),
+                current.delistRecordId(),current.snapshotVersion(),current.result(),current.differences(),issues);
+        }
+        return current;
+    }
+
+    static boolean hasPhysicalIdentity(JdbcTemplate jdbc,long id) {
+        // 真实固定结构必须与存储的唯一标识相符；仅有旧自由地址/普通状态不等于物理房源。
+        var rows=jdbc.query("""
+            SELECT district_code,project_name,project_address,building_no,unit_no,room_no,physical_identity_key,physical_address_guard_key
+            FROM listing_info WHERE id=? AND deleted=0 AND physical_identity_key IS NOT NULL
+            """,(r,n)->{
+                try {
+                    var physical=new com.bkanent.listing.model.ListingPhysicalAddress(r.getString(1),r.getString(2),r.getString(3),r.getString(4),r.getString(5),r.getString(6));
+                    return physical.key().equals(r.getString(7))&&physical.addressGuardKey().equals(r.getString(8));
+                } catch(com.bkanent.common.rag.RagException invalid) {return false;}
+            },id);
+        return rows.size()==1&&rows.get(0);
     }
 
     static String managementReadOperation() {

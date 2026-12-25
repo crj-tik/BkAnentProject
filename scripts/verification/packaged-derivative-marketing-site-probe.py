@@ -195,7 +195,7 @@ c_lib=base+'/library/'+c['imageUuid']+'/publication-grants'
 new_owner=call('/customers',{'profileType':'OWNER','name':'隔离衍生经纪合成房主','mobile':'00000000089'},C)
 home=call('/listings',{'ownerCustomerId':int(new_owner['id']),'requestId':'g1g2-actual-c-listing',
           'title':'隔离衍生营销挂牌','address':'合成地址','communityName':'合成小区','districtCode':'440106',
-          'layout':'3室2厅','area':100,'totalPrice':100},C)
+          'layout':'3室2厅','area':100,'totalPrice':100, 'projectName':'packaged-derivative-marketing-site-probe合成项目','projectAddress':'packaged-derivative-marketing-site-probe合成项目地址','buildingNo':'1栋','unitNo':'无单元','roomNo':str('g1g2-actual-c-listing')},C)
 home_path='/listings/'+str(home['id'])+'/listing-applications'
 pending=call(home_path,{'requestId':'g1g2-actual-c-submit','expectedVersion':int(home['version'])},C)
 assert call(home_path+'/'+pending['applicationId']+'/review',

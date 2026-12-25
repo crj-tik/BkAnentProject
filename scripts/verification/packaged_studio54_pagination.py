@@ -59,7 +59,7 @@ def seed(w, call, login, owner, peer, profile, receipt, start):
     for lab in ("alpha", "beta"):
         listing = call("/listings", {"ownerCustomerId": profile["id"], "requestId": "studio54-listing-" + lab,
                        "title": "专业分页隔离 " + lab, "address": "仅合成 " + lab, "communityName": "合成",
-                       "districtCode": "440106", "layout": "2室", "area": 70, "totalPrice": 100}, owner)
+                       "districtCode": "440106", "layout": "2室", "area": 70, "totalPrice": 100, 'projectName':'packaged_studio54_pagination合成项目','projectAddress':'packaged_studio54_pagination合成项目地址','buildingNo':'1栋','unitNo':'无单元','roomNo':str('studio54-listing-' + lab)}, owner)
         app = call("/listings/" + str(listing["id"]) + "/listing-applications",
                    {"requestId": "studio54-listing-open-" + lab, "expectedVersion": int(listing["version"])}, owner)
         listing_keys[app["applicationId"]] = [str(listing["id"]), str(listing["version"])]

@@ -178,7 +178,7 @@ print('CUSTOMER_ROLE16_NATIVE_REAL_ADDED_OWN_SOURCE_SAME_PERSON_SAME_ROLE_NO_GLO
 # 真实房源登记/审核使用原 OWNER 源，不以 Person 身份或同人的买方档案替代实际资源资格。
 listing_cmd={'ownerCustomerId':owner,'requestId':'role16-owner-register','title':private_area+'真实合成房源',
     'address':private_area+'实际隔离地址','communityName':private_area+'小区','districtCode':'440106',
-    'layout':'2室','area':85,'totalPrice':100}
+    'layout':'2室','area':85,'totalPrice':100, 'projectName':'packaged-customer-role16-native合成项目','projectAddress':'packaged-customer-role16-native合成项目地址','buildingNo':'1栋','unitNo':'无单元','roomNo':str('role16-owner-register')}
 house=call('POST','/listings',a,listing_cmd)
 lid=int(house['id']);ver=int(house['version'])
 app_path=f'/listings/{lid}/listing-applications'

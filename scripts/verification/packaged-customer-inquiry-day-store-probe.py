@@ -25,7 +25,7 @@ else:
         for key, actor, seller in (("after", a, 70001), ("next", b, 70005)):
             row = call("/listings", {"ownerCustomerId": seller, "requestId": "inquiry-house-" + key,
                        "title": "隔离咨询房源", "address": "隔离咨询地址", "communityName": "合成小区",
-                       "districtCode": "440106", "layout": "2室", "area": 70, "totalPrice": 100}, actor)
+                       "districtCode": "440106", "layout": "2室", "area": 70, "totalPrice": 100, 'projectName':'packaged-customer-inquiry-day-store-probe合成项目','projectAddress':'packaged-customer-inquiry-day-store-probe合成项目地址','buildingNo':'1栋','unitNo':'无单元','roomNo':str('inquiry-house-' + key)}, actor)
             path = f"/listings/{row['id']}/listing-applications"
             app = call(path, {"requestId": "inquiry-application-" + key, "expectedVersion": 0}, actor)
             decision = call(f"{path}/{app['applicationId']}/review",

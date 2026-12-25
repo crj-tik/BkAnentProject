@@ -138,6 +138,10 @@ hr_full_prepare_native(){
     [[ "$mode" == --source-only && "$(sale_mysql_root -e 'SELECT @@bind_address')" == 127.0.0.1 && "$(sale_mysql_root -e 'SELECT @@version')" == 8.4.11 ]]
     printf 'DISPOSABLE_FORMAL_HR_V1\n' > "$w/hr-full-isolated"
     if [[ "${hr_repeat_probe:-0}" == 1 ]]; then : > "$w/hr-full-successor-reuse"; fi
+    if [[ "${customer_role17_hr_probe:-0}" == 1 ]]; then
+        : > "$w/customer-role17-hr-native"
+        source "$p/packaged-customer-role17-hr-native.sh"
+    fi
     if [[ "${hr_repeat_visibility_only:-0}" == 1 ]]; then : > "$w/hr-repeat-visibility-only"; fi
     if [[ "$hr_v2_publication_probe" == 1 ]]; then : > "$w/hr-v2-formal-publication"; fi
     if [[ "${hr_legacy_work_grant_probe:-0}" == 1 ]]; then printf '%s\n' 'ISOLATED_LEGACY_WORK_GRANTS_ONLY' > "$w/hr-legacy-work-grant"; fi
@@ -975,6 +979,7 @@ verify_repeat_linked_hr() {
     if [[ "${customer_role11_probe:-0}" == 1 ]]; then
         customer_role11_assert_physical 105 403 2 first-cold
     fi
+    if [[ "${customer_role17_hr_probe:-0}" == 1 ]]; then customer_role17_hr_assert first-cold "$first"; fi
     hr_repeat_case_snapshot "$first" > "$w/hr-repeat-first-history.before"
     python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" successor-seed
     hr_linked_immutable_source > "$w/hr-repeat-original-sources.before"
@@ -1008,6 +1013,7 @@ verify_repeat_linked_hr() {
     hr_repeat_case_snapshot "$second" > "$w/hr-repeat-second-history.before"
     diff -q "$w/hr-repeat-first-history.before" <(hr_repeat_case_snapshot "$first")
     diff -q "$w/hr-repeat-original-sources.before" <(hr_linked_immutable_source)
+    if [[ "${customer_role17_hr_probe:-0}" == 1 ]]; then customer_role17_hr_assert second-warm "$first" "$second"; fi
     echo HR_ORDINARY_SECOND_CASE_TWO_DISTINCT_FOUR_DOMAIN_RECEIPTS_OLD_CASE_UNCHANGED_OK
     if [[ "${customer_role11_probe:-0}" == 1 ]]; then
         customer_role11_assert_physical 236 436 3 second-warm
@@ -1033,6 +1039,7 @@ verify_repeat_linked_hr() {
         customer_role11_assert_physical 236 436 3 second-cold
     fi
     hr_repeat_second_heads "$first" "$second" "$version"
+    if [[ "${customer_role17_hr_probe:-0}" == 1 ]]; then customer_role17_hr_assert second-cold "$first" "$second"; fi
     [[ "$(sale_mysql_root bk_agent -e 'SELECT COUNT(*) FROM agent_supervised_publication_command')" == 0 ]]
     [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_viewing_appointment_cancellation
         WHERE actor_user_id=236 AND broker_id=436 AND request_id='hr-combined-receiver-cancel'")" == 1 ]]
@@ -1207,6 +1214,7 @@ hr_v2_assert_two_cases(){
 
 verify_packaged_formal_linked_hr(){
     python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" seed
+    if [[ "${customer_role17_hr_probe:-0}" == 1 ]]; then customer_role17_hr_assert initial; fi
     if [[ "${customer_role11_probe:-0}" == 1 ]]; then
         customer_role11_assert_physical 103 401 1 initial-real-create
     fi

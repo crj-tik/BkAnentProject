@@ -22,7 +22,8 @@ import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 class ListingRegistrationStoreProvenanceTest extends ListingRegistrationHttpFixture {
-    private static final Map<String, Long> IDENTITIES = Map.of("BROKER", 41L, "COMPANY", 100L, "DEPARTMENT", 88L);
+    private static final Map<String, Long> DAY_IDENTITIES = Map.of("BROKER", 41L, "COMPANY", 100L, "DEPARTMENT", 88L);
+    private static final Map<String, Long> IDENTITIES = Map.of("BROKER", 41L, "COMPANY", 100L, "ORG_STORE", 900L, "STORE", 1900L);
     private final AtomicInteger calls = new AtomicInteger();
     private final AtomicLong store = new AtomicLong(800);
     private final AtomicReference<ListingRegistrationDayStoreReceipt> originalTicket = new AtomicReference<>();
@@ -59,6 +60,7 @@ class ListingRegistrationStoreProvenanceTest extends ListingRegistrationHttpFixt
         assertEquals(800L, fact.get("attributed_store_org_id"));
         assertEquals(1800L, fact.get("attributed_store_business_id"));
         assertEquals(900L, fact.get("current_store_org_id"));
+        assertEquals(800L, jdbc.queryForObject("SELECT seller_first_store FROM listing_info WHERE id=?",Long.class,listing));
         assertEquals(1900L, fact.get("current_store_business_id"));
         assertEquals(6L, fact.get("current_mapping_version"));
         assertEquals(4L, fact.get("attributed_mapping_version"));
@@ -74,22 +76,28 @@ class ListingRegistrationStoreProvenanceTest extends ListingRegistrationHttpFixt
         assertEquals(first, accepted(send(body)));
         assertEquals(1, calls.get(), "旧键不得在当前门店重核或回填");
         install(this::issue, Clock.systemUTC());
-        var second = accepted(send(json.writeValueAsBytes(request("fixture-after-store-move", null))));
+        // 原入口未携带已签名现店时仍须由原真实注册日票证明，不用当前门店猜归属。
+        var second = accepted(registrationMvc.perform(signed(json.writeValueAsBytes(request("fixture-after-store-move", null)),
+                List.of(CREATE,"customer.read"),DAY_IDENTITIES)).andReturn());
         assertNotEquals(listing, second.path("id").asLong());
         assertEquals(800L, jdbc.queryForObject("SELECT attributed_store_org_id FROM listing_registration_day_store_origin WHERE listing_id=?",
                 Long.class, listing));
         assertEquals(801L, jdbc.queryForObject("SELECT attributed_store_org_id FROM listing_registration_day_store_origin WHERE listing_id=?",
                 Long.class, second.path("id").asLong()));
+        assertEquals(801L,jdbc.queryForObject("SELECT seller_first_store FROM listing_info WHERE id=?",Long.class,second.path("id").asLong()));
+        assertEquals(800L,jdbc.queryForObject("SELECT seller_first_store FROM listing_info WHERE id=?",Long.class,listing));
         assertEquals(2, calls.get());
     }
 
     @Test void oldRegistrationReplayAfterEnablingDoesNotBackfill() throws Exception {
         byte[] body = json.writeValueAsBytes(request("fixture-legacy-no-store", null));
         var old = accepted(send(body));
+        assertEquals(900L,jdbc.queryForObject("SELECT seller_first_store FROM listing_info WHERE id=?",Long.class,old.path("id").asLong()));
         install(this::issue, Clock.systemUTC());
         assertEquals(old, accepted(send(body)));
         assertEquals(0, count("listing_registration_day_store_origin"));
         assertEquals(0, calls.get());
+        assertEquals(900L,jdbc.queryForObject("SELECT seller_first_store FROM listing_info WHERE id=?",Long.class,old.path("id").asLong()));
     }
 
     @Test void wrongMaterialWrongActorAndUnavailableProofNeverWrite() throws Exception {
@@ -108,13 +116,25 @@ class ListingRegistrationStoreProvenanceTest extends ListingRegistrationHttpFixt
         assertEquals(1, count("listing_command_receipt"));
     }
 
+    @Test void unconfiguredDayProofRequiresKnownStoreAndCurrentScopeMustMatchActualDayReceipt() throws Exception {
+        byte[] body=json.writeValueAsBytes(request("fixture-store-scope",null));
+        assertEquals(403,registrationMvc.perform(signed(body,List.of(CREATE,"customer.read"),DAY_IDENTITIES))
+                .andReturn().getResponse().getStatus());
+        assertEmpty();
+        install(this::issue,Clock.systemUTC());
+        var otherStore=Map.of("BROKER",41L,"COMPANY",100L,"ORG_STORE",901L,"STORE",1900L);
+        assertEquals(403,registrationMvc.perform(signed(body,List.of(CREATE,"customer.read"),otherStore))
+                .andReturn().getResponse().getStatus());
+        assertEmpty();
+    }
+
     @Test void expiryAtLocalWriteAndLedgerFailureRollBackEveryWrite() throws Exception {
         var now = Instant.now();
         var counter = new AtomicInteger();
         var accelerated = new Clock() {
             @Override public java.time.ZoneId getZone() { return ZoneOffset.UTC; }
             @Override public Clock withZone(java.time.ZoneId zone) { throw new UnsupportedOperationException(); }
-            @Override public Instant instant() { return counter.incrementAndGet() <= 2 ? now : now.plusSeconds(6); }
+            @Override public Instant instant() { return counter.incrementAndGet() <= 3 ? now : now.plusSeconds(6); }
         };
         install(this::issue, accelerated);
         var expired = send(json.writeValueAsBytes(request("fixture-expired-in-transaction", null)));

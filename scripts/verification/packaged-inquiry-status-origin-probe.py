@@ -24,7 +24,7 @@ elif phase == "prepare":
     reviewer = login("pilot-review")
     house = call("/listings", {"ownerCustomerId":70001,"requestId":"inquiry-status-origin-listing",
         "title":"隔离咨询状态房源","address":"隔离地址","communityName":"隔离小区","districtCode":"440106",
-        "layout":"3室2厅","area":120,"totalPrice":100}, a)
+        "layout":"3室2厅","area":120,"totalPrice":100, 'projectName':'packaged-inquiry-status-origin-probe合成项目','projectAddress':'packaged-inquiry-status-origin-probe合成项目地址','buildingNo':'1栋','unitNo':'无单元','roomNo':str('inquiry-status-origin-listing')}, a)
     listing = str(house["id"])
     root = "/listings/" + listing + "/listing-applications"
     opened = call(root,{"requestId":"inquiry-status-origin-listing-review","expectedVersion":0},a)

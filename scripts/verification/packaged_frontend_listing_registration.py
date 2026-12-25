@@ -2,7 +2,7 @@
 import json, pathlib, sys, time, urllib.error, urllib.request
 REGISTRATION = {"ownerCustomerId": 70001, "requestId": "pilot-fresh-one-listing",
         "title": "隔离试验一号房", "address": "合成地址不对应门牌", "communityName": "合成小区",
-        "districtCode": "440106", "layout": "4室2厅", "area": 200, "totalPrice": 950}
+        "districtCode": "440106", "layout": "4室2厅", "area": 200, "totalPrice": 950, 'projectName':'packaged_frontend_listing_registration合成项目','projectAddress':'packaged_frontend_listing_registration合成项目地址','buildingNo':'1栋','unitNo':'无单元','roomNo':str('pilot-fresh-one-listing')}
 
 def main():
     assert [line.strip().split(":")[0] for line in pathlib.Path("/proc/net/dev").read_text().splitlines()[2:]] == ["lo"]

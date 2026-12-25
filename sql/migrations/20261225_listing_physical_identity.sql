@@ -1,0 +1,42 @@
+USE bk_listing;
+-- 固定物理信息直接属于原挂牌ID。旧不明行保持 NULL，不从自由地址、姓名或证号反推。
+SET @physical_sql=IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='listing_info' AND column_name='project_name'),'SELECT 1','ALTER TABLE listing_info ADD COLUMN project_name VARCHAR(128) NULL');
+PREPARE physical_stmt FROM @physical_sql; EXECUTE physical_stmt; DEALLOCATE PREPARE physical_stmt;
+SET @physical_sql=IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='listing_info' AND column_name='project_address'),'SELECT 1','ALTER TABLE listing_info ADD COLUMN project_address VARCHAR(255) NULL');
+PREPARE physical_stmt FROM @physical_sql; EXECUTE physical_stmt; DEALLOCATE PREPARE physical_stmt;
+SET @physical_sql=IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='listing_info' AND column_name='building_no'),'SELECT 1','ALTER TABLE listing_info ADD COLUMN building_no VARCHAR(64) NULL');
+PREPARE physical_stmt FROM @physical_sql; EXECUTE physical_stmt; DEALLOCATE PREPARE physical_stmt;
+SET @physical_sql=IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='listing_info' AND column_name='unit_no'),'SELECT 1','ALTER TABLE listing_info ADD COLUMN unit_no VARCHAR(64) NULL');
+PREPARE physical_stmt FROM @physical_sql; EXECUTE physical_stmt; DEALLOCATE PREPARE physical_stmt;
+SET @physical_sql=IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='listing_info' AND column_name='room_no'),'SELECT 1','ALTER TABLE listing_info ADD COLUMN room_no VARCHAR(64) NULL');
+PREPARE physical_stmt FROM @physical_sql; EXECUTE physical_stmt; DEALLOCATE PREPARE physical_stmt;
+SET @physical_sql=IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='listing_info' AND column_name='physical_identity_key'),'SELECT 1','ALTER TABLE listing_info ADD COLUMN physical_identity_key CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL');
+PREPARE physical_stmt FROM @physical_sql; EXECUTE physical_stmt; DEALLOCATE PREPARE physical_stmt;
+SET @physical_sql=IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='listing_info' AND column_name='physical_identity_origin'),'SELECT 1','ALTER TABLE listing_info ADD COLUMN physical_identity_origin VARCHAR(32) NULL');
+PREPARE physical_stmt FROM @physical_sql; EXECUTE physical_stmt; DEALLOCATE PREPARE physical_stmt;
+SET @physical_sql=IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='listing_info' AND column_name='seller_first_actor'),'SELECT 1','ALTER TABLE listing_info ADD COLUMN seller_first_actor BIGINT NULL');
+PREPARE physical_stmt FROM @physical_sql; EXECUTE physical_stmt; DEALLOCATE PREPARE physical_stmt;
+SET @physical_sql=IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='listing_info' AND column_name='seller_first_broker'),'SELECT 1','ALTER TABLE listing_info ADD COLUMN seller_first_broker BIGINT NULL');
+PREPARE physical_stmt FROM @physical_sql; EXECUTE physical_stmt; DEALLOCATE PREPARE physical_stmt;
+SET @physical_sql=IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='listing_info' AND column_name='seller_first_company'),'SELECT 1','ALTER TABLE listing_info ADD COLUMN seller_first_company BIGINT NULL');
+PREPARE physical_stmt FROM @physical_sql; EXECUTE physical_stmt; DEALLOCATE PREPARE physical_stmt;
+SET @physical_sql=IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='listing_info' AND column_name='seller_first_store'),'SELECT 1','ALTER TABLE listing_info ADD COLUMN seller_first_store BIGINT NULL');
+PREPARE physical_stmt FROM @physical_sql; EXECUTE physical_stmt; DEALLOCATE PREPARE physical_stmt;
+SET @physical_sql=IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='listing_info' AND column_name='seller_first_owner_source_id'),'SELECT 1','ALTER TABLE listing_info ADD COLUMN seller_first_owner_source_id BIGINT NULL');
+PREPARE physical_stmt FROM @physical_sql; EXECUTE physical_stmt; DEALLOCATE PREPARE physical_stmt;
+SET @physical_sql=IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='listing_info' AND column_name='seller_first_attestation_ref'),'SELECT 1','ALTER TABLE listing_info ADD COLUMN seller_first_attestation_ref CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NULL');
+PREPARE physical_stmt FROM @physical_sql; EXECUTE physical_stmt; DEALLOCATE PREPARE physical_stmt;
+SET @physical_sql=IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='listing_info' AND column_name='seller_first_bound_ms'),'SELECT 1','ALTER TABLE listing_info ADD COLUMN seller_first_bound_ms BIGINT NULL');
+PREPARE physical_stmt FROM @physical_sql; EXECUTE physical_stmt; DEALLOCATE PREPARE physical_stmt;
+SET @physical_sql=IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='listing_info' AND column_name='seller_first_command_hash'),'SELECT 1','ALTER TABLE listing_info ADD COLUMN seller_first_command_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL');
+PREPARE physical_stmt FROM @physical_sql; EXECUTE physical_stmt; DEALLOCATE PREPARE physical_stmt;
+SET @physical_sql=IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='listing_info' AND column_name='physical_address_guard_key'),'SELECT 1','ALTER TABLE listing_info ADD COLUMN physical_address_guard_key CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL');
+PREPARE physical_stmt FROM @physical_sql; EXECUTE physical_stmt; DEALLOCATE PREPARE physical_stmt;
+SET @physical_sql=IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='listing_info' AND column_name='seller_first_source_revision'),'SELECT 1','ALTER TABLE listing_info ADD COLUMN seller_first_source_revision BIGINT NULL');
+PREPARE physical_stmt FROM @physical_sql; EXECUTE physical_stmt; DEALLOCATE PREPARE physical_stmt;
+-- 同一精确房屋坐标的项目名变化不生成另一套房，冲突而非猜合并。
+SET @physical_sql=IF(EXISTS(SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='listing_info' AND index_name='uk_listing_physical_address_guard'),'SELECT 1','ALTER TABLE listing_info ADD UNIQUE KEY uk_listing_physical_address_guard(physical_address_guard_key)');
+PREPARE physical_stmt FROM @physical_sql; EXECUTE physical_stmt; DEALLOCATE PREPARE physical_stmt;
+-- 逻辑删除保留原物理身份及真实首次责任，不允许用另一个ID重来。
+SET @physical_sql=IF(EXISTS(SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='listing_info' AND index_name='uk_listing_physical_identity'),'SELECT 1','ALTER TABLE listing_info ADD UNIQUE KEY uk_listing_physical_identity(physical_identity_key)');
+PREPARE physical_stmt FROM @physical_sql; EXECUTE physical_stmt; DEALLOCATE PREPARE physical_stmt;

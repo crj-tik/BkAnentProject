@@ -94,6 +94,7 @@ public class ListingApplicationService {
             var previous = store.replay(id, actor, request.requestId(), hash);
             if (previous != null) return new Preparation(hash, previous, null);
             store.rejectPending(id);
+            requirePhysicalIdentity(id);
             var row = delists.readDraftFacts(id, SUBMIT);
             submissionType(id, request, row);
             return new Preparation(hash, null, row);
@@ -112,6 +113,7 @@ public class ListingApplicationService {
                 var previous = store.replay(id, actor, request.requestId(), prepared.hash());
                 if (previous != null) return previous;
                 store.rejectPending(id);
+                requirePhysicalIdentity(id);
                 var current = delists.readDraftFacts(id, SUBMIT);
                 String type = submissionType(id, request, current);
                 if (!current.equals(prepared.row())) throw ListingDelistConflict.LISTING_VERSION_CONFLICT.failure();
@@ -137,6 +139,11 @@ public class ListingApplicationService {
                 throw duplicate; // Not an idempotency or pending collision (e.g. a UUID collision).
             });
         }
+    }
+
+    private void requirePhysicalIdentity(long id) {
+        // 旧已受理申请原回执优先，新的正式申请必须先有真实固定结构标识。
+        if(!ListingDelistService.hasPhysicalIdentity(jdbc,id)) throw ListingDelistConflict.PHYSICAL_IDENTITY_REQUIRED.failure();
     }
 
     public ListingApplicationResponse get(long id, String applicationId) {

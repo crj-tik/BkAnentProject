@@ -67,7 +67,8 @@ def synthetic_document(seq):
 
 def setup_house(actor, reviewer, owner, buyer, seller_name, buyer_name, sequence):
     conf = {"ownerCustomerId": owner, "requestId": f"single-source-listing-{owner}",
-            "title": "合成单经纪房源", "address": "独立验收地址", "layout": "2室", "area": 70, "totalPrice": 100}
+            "title": "合成单经纪房源", "address": "独立验收地址", "layout": "2室", "area": 70, "totalPrice": 100,
+            "districtCode":"440106","projectName":"单经纪归属合成项目","projectAddress":"单经纪归属合成项目地址","buildingNo":"1栋","unitNo":"无单元","roomNo":str(owner)}
     listing = call("/listings", conf, actor)
     assert listing["status"] == "PENDING_REVIEW" and str(listing["version"]) == "0"
     path = f"/listings/{listing['id']}"

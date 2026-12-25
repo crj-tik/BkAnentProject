@@ -74,6 +74,27 @@ public final class ListingRegistrationDayStoreProvenance {
         return new Prepared(ticket, proof);
     }
 
+    /** 首次归属使用同一原申请已核实的自然日门店，当前操作范围仍独立核对。 */
+    public long attributedStoreForRegistration(Prepared prepared) {
+        var authorization = AuthzRequestScope.requireCurrent();
+        var original = AuthzRequestScope.requireOriginalIngress();
+        var now = clock.instant();
+        var ticket = prepared.receipt;
+        ListingRegistrationStoreReceipt.requireOriginal(authorization, original.binding(), original.credentialDigest(), now);
+        ticket.verify(authorization, original.binding(), original.credentialDigest(), prepared.proof, receiptKeys, now);
+        requireCurrentStore(ticket);
+        return ticket.attributed().organization();
+    }
+
+    private static void requireCurrentStore(ListingRegistrationDayStoreReceipt ticket) {
+        Long signedStore = AuthzRequestScope.businessIdentity("STORE");
+        Long signedOrgStore = AuthzRequestScope.requireCurrent().context().orgStoreId();
+        if ((signedStore != null && signedStore != ticket.current().business())
+                || (signedOrgStore != null && signedOrgStore != ticket.current().organization())) {
+            throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        }
+    }
+
     public void recordInRegistration(Prepared prepared, long listing, long version, long actor, long broker,
             String command, byte[] commandHash) {
         if (!TransactionSynchronizationManager.isActualTransactionActive()
@@ -88,9 +109,8 @@ public final class ListingRegistrationDayStoreProvenance {
         ListingRegistrationStoreReceipt.requireOriginal(authorization, original.binding(), original.credentialDigest(), now);
         ticket.verify(authorization, original.binding(), original.credentialDigest(), prepared.proof, receiptKeys, now);
         // 当前证件若已有明确门店，必须等于办理实店，不能用历史归属满足当前范围。
-        Long signedStore = AuthzRequestScope.businessIdentity("STORE");
-        if ((signedStore != null && signedStore != ticket.current().business())
-                || actor != ticket.actor() || broker != ticket.broker() || listing <= 0 || version != 0
+        requireCurrentStore(ticket);
+        if (actor != ticket.actor() || broker != ticket.broker() || listing <= 0 || version != 0
                 || commandHash == null || commandHash.length != 32) {
             throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
         }

@@ -81,7 +81,7 @@ if phase=='seed':
         receiver=login('pilot-buyer')
         seller=call('POST','/customers',receiver,{'profileType':'OWNER','name':'合成挂牌业主','mobile':'00000000044'})
         house=call('POST','/listings',receiver,{'ownerCustomerId':int(seller['id']),'requestId':'hr-same-case-listing',
-                 'title':'合成原店挂牌','address':'合成原店地址','communityName':'合成小区','districtCode':'440106','layout':'2室','area':85,'totalPrice':100})
+                 'title':'合成原店挂牌','address':'合成原店地址','communityName':'合成小区','districtCode':'440106','layout':'2室','area':85,'totalPrice':100, 'projectName':'packaged-formal-hr-probe合成项目','projectAddress':'packaged-formal-hr-probe合成项目地址','buildingNo':'1栋','unitNo':'无单元','roomNo':str('hr-same-case-listing')})
         lid=int(house['id'])
         ls=f'/listings/{lid}/listing-applications'
         opened=call('POST',ls,receiver,{'requestId':'hr-same-case-open','expectedVersion':int(house['version'])})

@@ -64,7 +64,7 @@ library='/marketing/draft-images/library/imports'
 def available(owner,token,key):
     body={'ownerCustomerId':int(owner),'requestId':key+'-register',
           'title':'隔离合成原店挂牌','address':'隔离合成地址','communityName':'隔离合成小区',
-          'districtCode':'440106','layout':'2室','area':85,'totalPrice':100}
+          'districtCode':'440106','layout':'2室','area':85,'totalPrice':100, 'projectName':'packaged-formal-hr-linked-save合成项目','projectAddress':'packaged-formal-hr-linked-save合成项目地址','buildingNo':'1栋','unitNo':'无单元','roomNo':str(key + '-register')}
     house=call('POST','/listings',token,body)
     lid=int(house['id']); v=int(house['version']); path=f'/listings/{lid}/listing-applications'
     app=call('POST',path,token,{'requestId':key+'-open','expectedVersion':v})
@@ -175,6 +175,9 @@ def seed_combined(old,receiver):
         call('GET',profile_path,admin,expect=403)
         print('CUSTOMER_ROLE11_NATIVE_REAL_CURRENT_EXACT_ROLE_GRANT_NON_ADMIN_WIDE_ADMIN_EXPLICIT_ONLY_AND_REVOKED_OK',flush=True)
     owner=call('POST','/customers',receiver,{'profileType':'OWNER','name':'预约房合成房主','mobile':'00000000057'})
+    proof=call('POST',f"/customers/{owner['id']}/identity-attestation",receiver,
+        {'documentName':'预约房合成房主','documentNumber':synthetic_document(169),'originalChecked':True})
+    assert proof['status']=='DOCUMENT_CHECK_RECORDED' and proof['attestationId']
     vhome,ver=available(owner['id'],receiver,'hr-combined-view')
     inquiry=call('POST',f'/customers/{buyer}/inquiries',old,{'listingId':vhome,'requestId':'hr-combined-inquiry',
         'inquiryChannel':'OTHER','inquiryContent':'合成客户本人未结问询'})
@@ -188,11 +191,11 @@ def seed_combined(old,receiver):
     seller_name='退回房合成房主'
     hold_owner=call('POST','/customers',old,{'profileType':'OWNER','name':seller_name,'mobile':'00000000058'})
     seller=int(hold_owner['id'])
-    thome,ver=available(seller,old,'hr-combined-transfer')
     for idx,(pid,name) in enumerate(((seller,seller_name),(buyer,buyer_name))):
         doc=call('POST',f'/customers/{pid}/identity-attestation',old,
              {'documentName':name,'documentNumber':synthetic_document(91+idx),'originalChecked':True})
         assert doc['status']=='DOCUMENT_CHECK_RECORDED' and doc['attestationId']
+    thome,ver=available(seller,old,'hr-combined-transfer')
     drafts=f'/listings/{thome}/signing/drafts'
     draft=call('POST',drafts,old,{'buyerProfileId':buyer,'expectedVersion':ver,'requestId':'hr-combined-signing-draft'})
     signed=call('POST',drafts+f"/{draft['draftId']}/submit",old,
@@ -300,10 +303,10 @@ def seed_station_rights(old,receiver,data):
     # 新单经纪待审只挂确切原首审和原交易；原过户房和业务版各自独立。
     owner_name='待审房合成房主'
     owner=call('POST','/customers',old,{'profileType':'OWNER','name':owner_name,'mobile':'00000000059'})
-    house,ver=available(owner['id'],old,'hr-station-pending')
     attest=call('POST',f"/customers/{owner['id']}/identity-attestation",old,
         {'documentName':owner_name,'documentNumber':synthetic_document(94),'originalChecked':True})
     assert attest['status']=='DOCUMENT_CHECK_RECORDED'
+    house,ver=available(owner['id'],old,'hr-station-pending')
     body={'requestId':'hr-station-pending-signed','signedConfirmed':True,
           'signedAt':(datetime.now(timezone.utc)-timedelta(seconds=60)).isoformat(timespec='milliseconds'),
           'declaredPriceYuan':100,'evidenceNote':'隔离原待审签约真实材料'}
@@ -740,6 +743,9 @@ def site_author():
     # 与原店交接互不授予权限：可证明另一作者独立原文，所授只是原 6.2/6.3 的确切作品许可。
     writer=login('pilot-hr-outsider')
     holder=call('POST','/customers',writer,{'profileType':'OWNER','name':'站内正本作者合成档案','mobile':'00000000096'})
+    proof=call('POST',f"/customers/{holder['id']}/identity-attestation",writer,
+        {'documentName':'站内正本作者合成档案','documentNumber':synthetic_document(166),'originalChecked':True})
+    assert proof['status']=='DOCUMENT_CHECK_RECORDED' and proof['attestationId']
     lid,_=available(holder['id'],writer,'hr-v2-site-real-author-home')
     path='/agent/supervisor/marketing-draft-runs/hr-v2-station-other-author/commands'
     session='hr-v2-station-other-author-session'
@@ -810,8 +816,14 @@ elif phase=='seed':
     time.sleep(1.05)
     old=login(old_login)
     owner=call('POST','/customers',old,{'profileType':'OWNER','name':'原店合成房主','mobile':'00000000045'})
+    # 真实原经纪人核实本人业主原件；新正式房源不再允许未核实资料预占物理键。
+    proof=call('POST',f"/customers/{owner['id']}/identity-attestation",old,{'documentName':'原店合成房主',
+        'documentNumber':synthetic_document(170),'originalChecked':True})
+    assert proof['status']=='DOCUMENT_CHECK_RECORDED' and proof['attestationId']
     house=call('POST','/listings',old,{'ownerCustomerId':int(owner['id']),'requestId':'hr-linked-real-home',
-        'title':'原店合成在售挂牌','address':'合成样本地址','communityName':'合成样本小区','districtCode':'440106','layout':'2室','area':85,'totalPrice':100})
+        'title':'原店合成在售挂牌','address':'合成样本地址','communityName':'合成样本小区','districtCode':'440106','layout':'2室','area':85,'totalPrice':100, 'projectName':'packaged-formal-hr-linked-save合成项目','projectAddress':'packaged-formal-hr-linked-save合成项目地址','buildingNo':'1栋','unitNo':'无单元','roomNo':str('hr-linked-real-home')})
+    if (w/'customer-role17-hr-native').is_file():
+        assert house['physicalIdentityStatus']=='FORMAL' and house['sellerAttributionStatus']=='CONFIRMED'
     lid=int(house['id']); review_route=f'/listings/{lid}/listing-applications'
     first=call('POST',review_route,old,{'requestId':'hr-linked-real-first','expectedVersion':int(house['version'])})
     done=call('POST',review_route+'/'+first['applicationId']+'/review',login('pilot-review'),{'requestId':'hr-linked-real-first-approved',
@@ -833,6 +845,9 @@ elif phase=='seed':
     second_listing=lid
     if multi_listings:
         second_owner=call('POST','/customers',old,{'profileType':'OWNER','name':'第二在售挂牌合成房主','mobile':'00000000065'})
+        proof=call('POST',f"/customers/{second_owner['id']}/identity-attestation",old,
+            {'documentName':'第二在售挂牌合成房主','documentNumber':synthetic_document(167),'originalChecked':True})
+        assert proof['status']=='DOCUMENT_CHECK_RECORDED' and proof['attestationId']
         second_listing,_=available(second_owner['id'],old,'hr-two-active-original-homes')
         assert second_listing!=lid
     if multi:
@@ -862,6 +877,9 @@ elif phase=='seed':
     if multi:
         upstream=login('pilot-hr-grantee')
         upstream_owner=call('POST','/customers',upstream,{'profileType':'OWNER','name':'另一合成原作者挂牌资料','mobile':'00000000064'})
+        proof=call('POST',f"/customers/{upstream_owner['id']}/identity-attestation",upstream,
+            {'documentName':'原作者挂牌资料','documentNumber':synthetic_document(168),'originalChecked':True})
+        assert proof['status']=='DOCUMENT_CHECK_RECORDED' and proof['attestationId']
         own_listing,_=available(upstream_owner['id'],upstream,'hr-multi-unpublished-upstream')
         side.update(shared_probe['seed_multimember'](w,call,old,lid,png,upstream,own_listing))
     if site_display:

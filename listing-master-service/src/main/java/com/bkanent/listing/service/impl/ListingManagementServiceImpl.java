@@ -35,6 +35,9 @@ import com.bkanent.listing.model.ListingOcrRecognizeRequest;
 import com.bkanent.listing.model.ListingQueryRequest;
 import com.bkanent.listing.model.ListingStatusUpdateRequest;
 import com.bkanent.listing.model.ListingUpsertRequest;
+import com.bkanent.listing.model.ListingPhysicalAddress;
+import com.bkanent.listing.service.ListingSellerAttribution;
+import org.springframework.jdbc.core.JdbcTemplate;
 import com.bkanent.listing.model.ListingVerifyRequest;
 import com.bkanent.listing.search.ListingKnowledgeDocumentAssembler;
 import com.bkanent.listing.service.ListingApprovalRequiredException;
@@ -156,6 +159,9 @@ public class ListingManagementServiceImpl implements ListingManagementService {
     private final TransactionTemplate registrationWrite;
     private final ListingCorrectionRecordMapper correctionHistory;
     private ListingRegistrationDayStoreProvenance storeProvenance;
+    private JdbcTemplate physicalJdbc;
+    @org.springframework.beans.factory.annotation.Autowired
+    void bindPhysicalJdbc(JdbcTemplate jdbc) {physicalJdbc=jdbc;}
 
     // 没有独立受信的传输配置时不安装能力，沿用旧登记且不伪造门店事实。
     @org.springframework.beans.factory.annotation.Autowired(required = false)
@@ -234,7 +240,16 @@ public class ListingManagementServiceImpl implements ListingManagementService {
         });
         if (prepared.replay() != null) return prepared.replay();
 
-        long proofExpiry = verifyRegistrationOwner(request.ownerCustomerId(), commandId, prepared.hash());
+        // 原历史回执先查；没有原回执的新房源必须先具有完整真实结构化地址。
+        var physical=ListingPhysicalAddress.create(request);
+        var company=ListingSellerAttribution.company();
+        String facts=HexFormat.of().formatHex(prepared.hash());
+        var formal=ownerVerify.verifyFormalOwner(CREATE_OPERATION,commandId,facts,null,null,request.ownerCustomerId(),company);
+        if(formal==null) throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+        ListingSellerAttribution.requireLive(CREATE_OPERATION,formal);
+        // 正式房源登记前须核实本人原业主档案；普通未核实资料不能占用房屋唯一标识。
+        if(formal.attestationRef()==null) throw ListingDelistConflict.FORMAL_OWNER_REQUIRED.failure();
+        long proofExpiry=formal.expiresAt();
         var origin = storeProvenance == null ? null : storeProvenance.prepare();
         try {
             return registrationWrite.execute(tx -> {
@@ -244,7 +259,7 @@ public class ListingManagementServiceImpl implements ListingManagementService {
                 var replay = replayRegistration(actorUserId, requestId, prepared.hash());
                 if (replay != null) return replay;
                 if(scope!=null)hrIntake.allowCreation(scope);
-                var detail = persistRegistration(request, actorUserId, brokerId, commandId, requestId, prepared.hash(), origin);
+                var detail = persistRegistration(request, actorUserId, brokerId, commandId, requestId, prepared.hash(), origin,physical,formal);
                 if(scope!=null)hrIntake.record(scope,com.bkanent.listing.service.ListingHrScopeAdmission.Kind.LISTING,Long.toString(detail.id()));
                 requireRegistrationProof(actorUserId, brokerId, proofExpiry);
                 return detail;
@@ -254,6 +269,8 @@ public class ListingManagementServiceImpl implements ListingManagementService {
             return registrationRead.execute(tx -> {
                 var replay = replayRegistration(actorUserId, requestId, prepared.hash());
                 if (replay != null) return replay;
+                if(physicalJdbc!=null&&!physicalJdbc.queryForList("SELECT id FROM listing_info WHERE physical_identity_key=? OR physical_address_guard_key=?",Long.class,physical.key(),physical.addressGuardKey()).isEmpty())
+                    throw ListingDelistConflict.PHYSICAL_IDENTITY_CONFLICT.failure();
                 throw duplicate;
             });
         }
@@ -294,12 +311,17 @@ public class ListingManagementServiceImpl implements ListingManagementService {
     }
 
     private ListingDetailResponse persistRegistration(ListingUpsertRequest request, long actorUserId, long brokerId,
-                                                       String commandId, String requestId, byte[] requestHash, ListingRegistrationDayStoreProvenance.Prepared origin) {
+                                                       String commandId, String requestId, byte[] requestHash, ListingRegistrationDayStoreProvenance.Prepared origin,
+                                                       ListingPhysicalAddress physical,CustomerProfileVerifyClient.FormalOwnerEvidence formal) {
         ListingEntity entity = new ListingEntity();
         entity.setBrokerId(brokerId);
         entity.setOwnerUserId(actorUserId);
         entity.setOwnerCustomerId(request.ownerCustomerId());
         applyUpsert(entity, request);
+        physical.applyNew(entity,"NEW_REGISTRATION");
+        // 本次首次登记使用已核实的原业主身份证据，同事务建立房屋的唯一首次经办。
+        ListingSellerAttribution.fillFirst(entity,formal,HexFormat.of().formatHex(requestHash),
+                origin==null?null:storeProvenance.attributedStoreForRegistration(origin));
         entity.setTotalPrice(request.totalPrice());
         entity.setAskingPriceYuan(yuanFromWan(request.totalPrice()));
         entity.setStatus(ListingStatusEnum.PENDING_REVIEW.name());
@@ -344,18 +366,65 @@ public class ListingManagementServiceImpl implements ListingManagementService {
                     commandId, requestHash);
         }
         log.info("新增房源成功，listingId={}", entity.getId());
-        return toDetail(entity);
+        // 数据库实际时间精度、默认值和规范化字段可能不同于插入前对象；首次响应与原键重读共用持久真源。
+        return toDetail(loadCommitted(entity.getId()));
     }
 
     private record RegistrationPreparation(byte[] hash, ListingDetailResponse replay) { }
 
     @Override
-    @Transactional(rollbackFor = Exception.class)
     public ListingDetailResponse updateListing(Long listingId, ListingCorrectionRequest request) {
-        return correctListing(listingId, request, false);
+        if(request==null) throw ListingCorrection.invalid("request");
+        var flag=request.fields().get("confirmSellerAttribution");
+        if(flag!=null&&(!flag.isBoolean()||!flag.booleanValue())) throw ListingCorrection.invalid("confirmSellerAttribution");
+        boolean structural=ListingPhysicalAddress.NEW_FIELDS.stream().anyMatch(request.fields()::containsKey);
+        boolean district=request.fields().containsKey("districtCode");
+        if(!structural&&!district&&flag==null) return registrationWrite.execute(tx->correctListing(listingId,request,false,null));
+        if(TransactionSynchronizationManager.isActualTransactionActive()) throw new IllegalStateException("Physical identity correction requires a non-transactional caller");
+        // 先按当前原业务授权读取，外域身份核实不持挂牌写锁，提交再按原版本与来源复核。
+        var prepared=registrationRead.execute(tx->{
+            var entity=requireListing(listingId);
+            requireOwner(entity,"listing.update.own",null);
+            requireCorrectionVersion(entity,request.expectedVersion());
+            if(!structural&&flag==null&&entity.getPhysicalIdentityKey()==null) return null;
+            var physical=ListingPhysicalAddress.complete(entity,request.fields());
+            if(entity.getPhysicalIdentityKey()!=null) physical.requireSame(entity);
+            else {
+                if(!structural||!request.fields().containsKey("districtCode")||
+                        !request.fields().keySet().containsAll(ListingPhysicalAddress.NEW_FIELDS))
+                    throw ListingDelistConflict.PHYSICAL_IDENTITY_REQUIRED.failure();
+                if(!ListingPhysicalAddress.canEdit(entity)) throw ListingDelistConflict.PHYSICAL_IDENTITY_IMMUTABLE.failure();
+            }
+            boolean first=entity.getSellerFirstActor()==null&&(flag!=null||entity.getPhysicalIdentityKey()==null);
+            if(first&&!Set.of("PENDING_REVIEW","OFFLINE","ON_SALE").contains(entity.getStatus()))
+                throw ListingDelistConflict.PHYSICAL_IDENTITY_IMMUTABLE.failure();
+            if(first&&(entity.getOwnerCustomerId()==null||entity.getOwnerCustomerId()<=0)) throw ListingCorrection.invalid("ownerCustomerId");
+            var hash=HexFormat.of().formatHex(receipts.requestHash(java.util.Arrays.asList(listingId,request.expectedVersion(),request.fields(),
+                    physical.key(),entity.getOwnerCustomerId())));
+            return new PhysicalPreparation(entity.getPhysicalIdentityKey(),entity.getOwnerCustomerId(),entity.getStatus(),physical,first,hash,null);
+        });
+        if(prepared==null) return registrationWrite.execute(tx->correctListing(listingId,request,false,null));
+        var proof=prepared.first()?ownerVerify.verifyFormalOwner("listing.update.own",prepared.hash(),prepared.hash(),listingId,
+                request.expectedVersion(),prepared.ownerSource(),ListingSellerAttribution.company()):null;
+        if(prepared.first()&&(proof==null||flag!=null&&proof.attestationRef()==null))
+            throw ListingDelistConflict.FORMAL_OWNER_REQUIRED.failure();
+        var exact=new PhysicalPreparation(prepared.priorKey(),prepared.ownerSource(),prepared.status(),prepared.address(),prepared.first(),prepared.hash(),proof);
+        try {return registrationWrite.execute(tx->correctListing(listingId,request,false,exact));}
+        catch(DuplicateKeyException duplicate) {
+            if(physicalJdbc!=null&&!physicalJdbc.queryForList("SELECT id FROM listing_info WHERE (physical_identity_key=? OR physical_address_guard_key=?) AND id<>?",Long.class,exact.address().key(),exact.address().addressGuardKey(),listingId).isEmpty())
+                throw ListingDelistConflict.PHYSICAL_IDENTITY_CONFLICT.failure();
+            throw duplicate;
+        }
     }
 
+    private record PhysicalPreparation(String priorKey,Long ownerSource,String status,ListingPhysicalAddress address,
+            boolean first,String hash,CustomerProfileVerifyClient.FormalOwnerEvidence proof) {}
+
     private ListingDetailResponse correctListing(Long listingId, ListingCorrectionRequest request, boolean assetsOnly) {
+        return correctListing(listingId,request,assetsOnly,null);
+    }
+
+    private ListingDetailResponse correctListing(Long listingId, ListingCorrectionRequest request, boolean assetsOnly,PhysicalPreparation physical) {
         String operation = assetsOnly ? "listing.assets.bind.own" : "listing.update.own";
         requireOperation(operation);
         if (request == null) throw ListingCorrection.invalid("request");
@@ -373,16 +442,70 @@ public class ListingManagementServiceImpl implements ListingManagementService {
                 || !Objects.equals(owner.longValue(), entity.getOwnerCustomerId()))) {
             throw ListingDelistConflict.OWNER_ASSOCIATION_COMMAND_REQUIRED.failure();
         }
-        var correction = new ListingCorrection(entity, request, assetsOnly);
+        if(!assetsOnly&&physical==null&&entity.getPhysicalIdentityKey()!=null&&request.fields().containsKey("districtCode"))
+            ListingPhysicalAddress.complete(entity,request.fields()).requireSame(entity);
+        if(physical!=null) {
+            if(physicalJdbc==null) throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+            if(!Objects.equals(entity.getPhysicalIdentityKey(),physical.priorKey())||!Objects.equals(entity.getOwnerCustomerId(),physical.ownerSource())
+                    ||!Objects.equals(entity.getStatus(),physical.status())) throw ListingDelistConflict.LISTING_VERSION_CONFLICT.failure();
+            if(physical.priorKey()==null && !physicalJdbc.queryForList("SELECT application_id FROM listing_application WHERE active_listing_id=?",
+                    String.class,listingId).isEmpty()) throw ListingDelistConflict.LISTING_APPLICATION_PENDING.failure();
+            if(physical.proof()!=null) ListingSellerAttribution.requireLive(operation,physical.proof());
+        }
+        var remaining=new java.util.LinkedHashMap<>(request.fields());
+        if(physical!=null) {
+            ListingPhysicalAddress.NEW_FIELDS.forEach(remaining::remove);
+            remaining.remove("districtCode");remaining.remove("confirmSellerAttribution");
+        }
+        var correction = new ListingCorrection(entity,new ListingCorrectionRequest(request.expectedVersion(),remaining),assetsOnly);
+        if(physical!=null&&physical.priorKey()==null) {
+            // 历史原件只在一次完整明确补齐后冻结编码，不补造旧首次归属时间。
+            var a=physical.address();
+            correction.update.set(ListingEntity::getDistrictCode,a.districtCode()).set(ListingEntity::getProjectName,a.projectName())
+                    .set(ListingEntity::getProjectAddress,a.projectAddress()).set(ListingEntity::getBuildingNo,a.buildingNo())
+                    .set(ListingEntity::getUnitNo,a.unitNo()).set(ListingEntity::getRoomNo,a.roomNo())
+                    .set(ListingEntity::getPhysicalIdentityKey,a.key()).set(ListingEntity::getPhysicalAddressGuardKey,a.addressGuardKey())
+                    .set(ListingEntity::getPhysicalIdentityOrigin,"LEGACY_COMPLETION");
+            correction.history.putObject("physicalIdentity").put("after",a.key());
+        }
         long actor = currentActorUserId();
         if (!correction.assets.isEmpty()) {
             requireOperation("listing.assets.bind.own");
             requireOwner(entity, "listing.assets.bind.own", null);
             replaceCorrectionAssets(entity, correction, actor);
         }
-        if (correction.history.isEmpty()) return toDetail(entity);
-        commitCorrection(entity, correction, actor);
-        return toDetail(requireListing(listingId));
+        boolean changed=!correction.history.isEmpty();
+        if(changed) commitCorrection(entity,correction,actor);
+        if(physical!=null&&physical.first()&&physical.proof().attestationRef()!=null) {
+            if(hrParentFence!=null) hrParentFence.requireUnreserved(listingId);
+            var current=requireListing(listingId);
+            // 首次责任为独立不可变事实，不因补证改变已冻结的展示资料/审批原版。
+            ListingSellerAttribution.requireLive(operation,physical.proof());
+            boolean appended=current.getSellerFirstActor()==null;
+            if(appended) ListingSellerAttribution.appendFirst(physicalJdbc,listingId,versionOf(current),physical.address().key(),
+                physical.ownerSource(),physical.proof(),physical.hash());
+            else if(!Objects.equals(current.getSellerFirstActor(),AuthzRequestScope.actorId())
+                    ||!Objects.equals(current.getSellerFirstOwnerSourceId(),physical.ownerSource()))
+                throw ListingDelistConflict.PHYSICAL_IDENTITY_CONFLICT.failure();
+            // JDBC 追加不会清理同一 MyBatis 会话已读的 selectById 缓存。按原版和实际首事实作锁定精确读，
+            // 不用旧投影或内存补字段冒充本次成功，也不修改已冻结挂牌/交易版本。
+            var actual=listingDomainService.getOne(new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<ListingEntity>()
+                    .eq(ListingEntity::getId,listingId).eq(ListingEntity::getVersion,versionOf(current))
+                    .eq(ListingEntity::getPhysicalIdentityKey,physical.address().key())
+                    .eq(ListingEntity::getPhysicalAddressGuardKey,physical.address().addressGuardKey())
+                    .eq(ListingEntity::getOwnerCustomerId,physical.ownerSource())
+                    .eq(ListingEntity::getSellerFirstOwnerSourceId,physical.ownerSource())
+                    .eq(ListingEntity::getSellerFirstActor,AuthzRequestScope.actorId())
+                    .eq(ListingEntity::getSellerFirstAttestationRef,appended?physical.proof().attestationRef():current.getSellerFirstAttestationRef())
+                    .eq(ListingEntity::getSellerFirstSourceRevision,appended?physical.proof().sourceIdentityRevision():current.getSellerFirstSourceRevision())
+                    .eq(ListingEntity::getSellerFirstCommandHash,appended?physical.hash():current.getSellerFirstCommandHash())
+                    .last("FOR UPDATE"));
+            if(actual==null || !Integer.valueOf(0).equals(actual.getDeleted())) throw ListingDelistConflict.PHYSICAL_IDENTITY_CONFLICT.failure();
+            requireOwner(actual,operation,null);
+            ListingSellerAttribution.requireLive(operation,physical.proof());
+            return toDetail(actual);
+        }
+        return toDetail(changed?requireListing(listingId):entity);
     }
 
     private void replaceCorrectionAssets(ListingEntity entity, ListingCorrection correction, long actor) {

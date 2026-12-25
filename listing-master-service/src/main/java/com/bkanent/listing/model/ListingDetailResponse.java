@@ -61,6 +61,8 @@ public record ListingDetailResponse(
         /** Business row version for conditional management commands, not the index revision. */
         Long version,
         String description,
-        BigDecimal askingPriceYuan
+        BigDecimal askingPriceYuan,
+        String districtCode,String projectName,String projectAddress,String buildingNo,String unitNo,String roomNo,
+        String physicalIdentityStatus,String sellerAttributionStatus,boolean canEditPhysicalIdentity,boolean canConfirmSellerAttribution
 ) {
 }

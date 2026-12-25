@@ -58,7 +58,7 @@ class ListingInternalBusinessTest {
     private ListingUpsertRequest upsert(String requestId, BigDecimal totalPriceWan) {
         return new ListingUpsertRequest(9L, 55L, requestId, "title", "address", "community", "district",
                 "layout", BigDecimal.ONE, totalPriceWan, "floor", "decoration", "school", "traffic",
-                "owner", "certificate", "certificateUrl", "contractUrl", List.of(), List.of(), List.of());
+                "owner", "certificate", "certificateUrl", "contractUrl", List.of(), List.of(), List.of(),"项目","项目地址","1栋","无单元","101号");
     }
 
     private ListingEntity listing(String status, BigDecimal askingYuan, BigDecimal totalWan) {
@@ -116,20 +116,30 @@ class ListingInternalBusinessTest {
         when(receipts.find(anyLong(), anyString(), anyString()))
                 .thenReturn(Optional.empty(), Optional.empty())
                 .thenReturn(Optional.of(new ListingCommandReceiptService.Receipt(hash, 11L, "COMPLETED")));
-        when(ownerVerify.verifyForListingRegistration(eq(55L), eq("register-11"), anyString()))
-                .thenReturn(Long.MAX_VALUE);
+        when(ownerVerify.verifyFormalOwner(eq("listing.create"),eq("register-11"),anyString(),isNull(),isNull(),eq(55L),eq(100L)))
+                .thenReturn(new CustomerProfileVerifyClient.FormalOwnerEvidence("00000000-0000-0000-0000-000000000017",Long.MAX_VALUE,17L));
         var created = listing("PENDING_REVIEW", BigDecimal.valueOf(100000L), BigDecimal.TEN);
+        var storedTime=java.time.LocalDateTime.of(2026,1,1,10,20,30);
+        created.setCreatedAt(storedTime);
+        created.setUpdatedAt(storedTime);
         when(domain.save(any())).thenAnswer(call -> {
-            ((ListingEntity) call.getArgument(0)).setId(11L);
+            var submitted=(ListingEntity)call.getArgument(0);
+            submitted.setId(11L);
+            // 模拟 MySQL DATETIME 的真实秒精度与插入对象纳秒精度存在差异。
+            submitted.setCreatedAt(storedTime.plusNanos(123456789));
+            submitted.setUpdatedAt(storedTime.plusNanos(123456789));
             return true;
         });
         when(domain.getById(11L)).thenReturn(created);
         var request = upsert("register-11", BigDecimal.TEN);
-        try (var ignored = ListingAuthzScopeFixture.open(false, OPERATIONS, OPERATIONS, java.util.Map.of("BROKER", 9L))) {
+        try (var ignored = ListingAuthzScopeFixture.open(false, OPERATIONS, OPERATIONS, java.util.Map.of("BROKER",9L,"COMPANY",100L,"ORG_STORE",88L))) {
             var first = service.createListing(request);
             assertEquals(11L, first.id());
             var second = service.createListing(request);
             assertEquals(11L, second.id());
+            assertEquals(storedTime,first.createdAt());
+            assertEquals(storedTime,first.updatedAt());
+            assertEquals(first,second);
         }
         verify(domain, times(1)).save(any());
         verify(receipts, times(1)).insertSameTransaction(eq(123L), eq("listing.create"), eq("register-11"),
@@ -137,9 +147,8 @@ class ListingInternalBusinessTest {
         verify(priceMapper, times(1)).insert(any(ListingPriceRecordEntity.class));
         verify(statusMapper, times(1)).insert(any(ListingStatusRecordEntity.class));
         verify(outbox, times(1)).publishCurrent(11L);
-        verify(domain, times(1)).getById(11L);
-        verify(ownerVerify, times(1)).verifyForListingRegistration(eq(55L), eq("register-11"),
-                eq(java.util.HexFormat.of().formatHex(hash)));
+        verify(domain, times(2)).getById(11L);
+        verify(ownerVerify,times(1)).verifyFormalOwner(eq("listing.create"),eq("register-11"),eq(java.util.HexFormat.of().formatHex(hash)),isNull(),isNull(),eq(55L),eq(100L));
     }
 
     @Test
@@ -155,7 +164,7 @@ class ListingInternalBusinessTest {
         when(receipts.requestHash(any())).thenReturn(different);
         when(receipts.find(anyLong(), anyString(), anyString()))
                 .thenReturn(Optional.of(new ListingCommandReceiptService.Receipt(original, 11L, "COMPLETED")));
-        try (var ignored = ListingAuthzScopeFixture.open(false, OPERATIONS, OPERATIONS, java.util.Map.of("BROKER", 9L))) {
+        try (var ignored = ListingAuthzScopeFixture.open(false, OPERATIONS, OPERATIONS, java.util.Map.of("BROKER",9L,"COMPANY",100L,"ORG_STORE",88L))) {
             assertEquals(RagErrorCode.INVALID_ARGUMENT,
                     assertThrows(RagException.class, () -> service.createListing(upsert("register-11", BigDecimal.ONE))).code());
         }
@@ -168,19 +177,24 @@ class ListingInternalBusinessTest {
         var domain = mock(ListingDomainService.class);
         var receipts = registrationReceipts();
         var ownerVerify = mock(CustomerProfileVerifyClient.class);
-        when(ownerVerify.verifyForListingRegistration(eq(55L), anyString(), anyString())).thenReturn(Long.MAX_VALUE);
+        when(ownerVerify.verifyFormalOwner(eq("listing.create"),anyString(),anyString(),isNull(),isNull(),eq(55L),eq(100L))).thenReturn(new CustomerProfileVerifyClient.FormalOwnerEvidence("00000000-0000-0000-0000-000000000017",Long.MAX_VALUE,17L));
+        var stored=new java.util.concurrent.atomic.AtomicReference<ListingEntity>();
         when(domain.save(any())).thenAnswer(call -> {
-            ((ListingEntity) call.getArgument(0)).setId(11L);
+            var submitted=(ListingEntity)call.getArgument(0);
+            submitted.setId(11L);
+            submitted.setDeleted(0);
+            stored.set(submitted);
             return true;
         });
+        when(domain.getById(11L)).thenAnswer(call -> stored.get());
         var service = service(domain, mock(ListingRagOutbox.class), identity(), ownerVerify, receipts,
                 mock(ListingPriceRecordMapper.class), mock(ListingStatusRecordMapper.class));
-        try (var ignored = ListingAuthzScopeFixture.open(false, OPERATIONS, OPERATIONS, java.util.Map.of("BROKER", 9L))) {
+        try (var ignored = ListingAuthzScopeFixture.open(false, OPERATIONS, OPERATIONS, java.util.Map.of("BROKER",9L,"COMPANY",100L,"ORG_STORE",88L))) {
             assertEquals(11L, service.createListing(upsert(null, BigDecimal.TEN)).id());
         }
         verify(receipts, never()).find(anyLong(), anyString(), anyString());
         verify(receipts, never()).insertSameTransaction(anyLong(), anyString(), anyString(), any(), any(), anyString());
-        verify(ownerVerify, times(1)).verifyForListingRegistration(eq(55L), anyString(), anyString());
+        verify(ownerVerify, times(1)).verifyFormalOwner(eq("listing.create"),anyString(),anyString(),isNull(),isNull(),eq(55L),eq(100L));
     }
 
     @Test
@@ -190,12 +204,12 @@ class ListingInternalBusinessTest {
             var domain = mock(ListingDomainService.class);
             var outbox = mock(ListingRagOutbox.class);
             var ownerVerify = mock(CustomerProfileVerifyClient.class);
-            when(ownerVerify.verifyForListingRegistration(eq(55L), anyString(), anyString())).thenThrow(new RagException(code));
+            when(ownerVerify.verifyFormalOwner(eq("listing.create"),anyString(),anyString(),isNull(),isNull(),eq(55L),eq(100L))).thenThrow(new RagException(code));
             var priceMapper = mock(ListingPriceRecordMapper.class);
             var statusMapper = mock(ListingStatusRecordMapper.class);
             var service = service(domain, outbox, identity(), ownerVerify, registrationReceipts(),
                     priceMapper, statusMapper);
-            try (var ignored = ListingAuthzScopeFixture.open(false, OPERATIONS, OPERATIONS, java.util.Map.of("BROKER", 9L))) {
+            try (var ignored = ListingAuthzScopeFixture.open(false, OPERATIONS, OPERATIONS, java.util.Map.of("BROKER",9L,"COMPANY",100L,"ORG_STORE",88L))) {
                 assertEquals(code, assertThrows(RagException.class,
                         () -> service.createListing(upsert(null, BigDecimal.TEN))).code());
             }
@@ -214,7 +228,7 @@ class ListingInternalBusinessTest {
         var request = new ListingUpsertRequest(9L, null, null, "title", "address", null, null, "layout",
                 BigDecimal.ONE, BigDecimal.TEN, "floor", "decoration", "school", "traffic", "owner",
                 "certificate", "certificateUrl", "contractUrl", List.of(), List.of(), List.of());
-        try (var ignored = ListingAuthzScopeFixture.open(false, OPERATIONS, OPERATIONS, java.util.Map.of("BROKER", 9L))) {
+        try (var ignored = ListingAuthzScopeFixture.open(false, OPERATIONS, OPERATIONS, java.util.Map.of("BROKER",9L,"COMPANY",100L,"ORG_STORE",88L))) {
             assertEquals(RagErrorCode.INVALID_ARGUMENT, assertThrows(RagException.class,
                     () -> service.createListing(request)).code());
         }
@@ -225,16 +239,20 @@ class ListingInternalBusinessTest {
         var domain = mock(ListingDomainService.class);
         var priceMapper = mock(ListingPriceRecordMapper.class);
         var statusMapper = mock(ListingStatusRecordMapper.class);
+        var stored=new java.util.concurrent.atomic.AtomicReference<ListingEntity>();
         when(domain.save(any())).thenAnswer(call -> {
             var entity = (ListingEntity) call.getArgument(0);
             entity.setId(11L);
+            entity.setDeleted(0);
+            stored.set(entity);
             return true;
         });
+        when(domain.getById(11L)).thenAnswer(call -> stored.get());
         var ownerVerify = mock(CustomerProfileVerifyClient.class);
-        when(ownerVerify.verifyForListingRegistration(eq(55L), anyString(), anyString())).thenReturn(Long.MAX_VALUE);
+        when(ownerVerify.verifyFormalOwner(eq("listing.create"),anyString(),anyString(),isNull(),isNull(),eq(55L),eq(100L))).thenReturn(new CustomerProfileVerifyClient.FormalOwnerEvidence("00000000-0000-0000-0000-000000000017",Long.MAX_VALUE,17L));
         var service = service(domain, mock(ListingRagOutbox.class), identity(), ownerVerify,
                 registrationReceipts(), priceMapper, statusMapper);
-        try (var ignored = ListingAuthzScopeFixture.open(false, OPERATIONS, OPERATIONS, java.util.Map.of("BROKER", 9L))) {
+        try (var ignored = ListingAuthzScopeFixture.open(false, OPERATIONS, OPERATIONS, java.util.Map.of("BROKER",9L,"COMPANY",100L,"ORG_STORE",88L))) {
             service.createListing(upsert(null, new BigDecimal("320.00")));
         }
         var price = ArgumentCaptor.forClass(ListingPriceRecordEntity.class);
@@ -259,7 +277,7 @@ class ListingInternalBusinessTest {
         when(domain.update(any(ListingEntity.class), any())).thenReturn(true);
         var service = service(domain, outbox, identity(), mock(CustomerProfileVerifyClient.class),
                 mock(ListingCommandReceiptService.class), mock(ListingPriceRecordMapper.class), statusMapper);
-        try (var ignored = ListingAuthzScopeFixture.open(false, OPERATIONS, OPERATIONS, java.util.Map.of("BROKER", 9L))) {
+        try (var ignored = ListingAuthzScopeFixture.open(false, OPERATIONS, OPERATIONS, java.util.Map.of("BROKER",9L,"COMPANY",100L,"ORG_STORE",88L))) {
             var response = service.updateStatus(11L, new ListingStatusUpdateRequest("SOLD"));
             assertEquals("SOLD", response.status());
         }
@@ -286,7 +304,7 @@ class ListingInternalBusinessTest {
                 when(domain.update(any(ListingEntity.class), any())).thenReturn(true);
                 var service = service(domain, outbox, identity(), mock(CustomerProfileVerifyClient.class),
                         mock(ListingCommandReceiptService.class), mock(ListingPriceRecordMapper.class), statusMapper);
-                try (var ignored = ListingAuthzScopeFixture.open(false, OPERATIONS, OPERATIONS, java.util.Map.of("BROKER", 9L))) {
+                try (var ignored = ListingAuthzScopeFixture.open(false, OPERATIONS, OPERATIONS, java.util.Map.of("BROKER",9L,"COMPANY",100L,"ORG_STORE",88L))) {
                     if (to.equals("OFFLINE") && (from.equals("ON_SALE") || from.equals("OFFLINE"))) {
                         var failure = assertThrows(com.bkanent.listing.service.ListingDelistConflict.Failure.class,
                                 () -> service.updateStatus(11L, new ListingStatusUpdateRequest(to)));
@@ -323,7 +341,7 @@ class ListingInternalBusinessTest {
         when(domain.getById(11L)).thenReturn(entity);
         var service = service(domain, outbox, identity(), mock(CustomerProfileVerifyClient.class),
                 mock(ListingCommandReceiptService.class), mock(ListingPriceRecordMapper.class), statusMapper);
-        try (var ignored = ListingAuthzScopeFixture.open(false, OPERATIONS, OPERATIONS, java.util.Map.of("BROKER", 9L))) {
+        try (var ignored = ListingAuthzScopeFixture.open(false, OPERATIONS, OPERATIONS, java.util.Map.of("BROKER",9L,"COMPANY",100L,"ORG_STORE",88L))) {
             var response = service.updateStatus(11L, new ListingStatusUpdateRequest("ON_SALE"));
             assertEquals("ON_SALE", response.status());
         }
@@ -342,7 +360,7 @@ class ListingInternalBusinessTest {
         var service = service(domain, mock(ListingRagOutbox.class), identity(), mock(CustomerProfileVerifyClient.class),
                 mock(ListingCommandReceiptService.class), mock(ListingPriceRecordMapper.class),
                 mock(ListingStatusRecordMapper.class));
-        try (var ignored = ListingAuthzScopeFixture.open(false, OPERATIONS, OPERATIONS, java.util.Map.of("BROKER", 9L))) {
+        try (var ignored = ListingAuthzScopeFixture.open(false, OPERATIONS, OPERATIONS, java.util.Map.of("BROKER",9L,"COMPANY",100L,"ORG_STORE",88L))) {
             var failure = assertThrows(ListingApprovalRequiredException.class,
                     () -> service.updateStatus(11L, new ListingStatusUpdateRequest("ON_SALE")));
             assertEquals("LISTING_APPROVAL_REQUIRED", failure.getMessage());
@@ -374,7 +392,7 @@ class ListingInternalBusinessTest {
         when(domain.update(any(ListingEntity.class), any())).thenReturn(false);
         var service = service(domain, outbox, identity(), mock(CustomerProfileVerifyClient.class),
                 mock(ListingCommandReceiptService.class), priceMapper, mock(ListingStatusRecordMapper.class));
-        try (var ignored = ListingAuthzScopeFixture.open(false, OPERATIONS, OPERATIONS, java.util.Map.of("BROKER", 9L))) {
+        try (var ignored = ListingAuthzScopeFixture.open(false, OPERATIONS, OPERATIONS, java.util.Map.of("BROKER",9L,"COMPANY",100L,"ORG_STORE",88L))) {
             assertThrows(ListingDelistConflict.Failure.class, () -> service.updateListing(11L,
                     new ListingCorrectionRequest(0, java.util.Map.of("totalPrice", DecimalNode.valueOf(new BigDecimal("310.00"))))));
         }
@@ -393,7 +411,7 @@ class ListingInternalBusinessTest {
         var priceMapper = mock(ListingPriceRecordMapper.class);
         var service = service(domain, outbox, identity(), ownerVerify, mock(ListingCommandReceiptService.class),
                 priceMapper, mock(ListingStatusRecordMapper.class));
-        try (var ignored = ListingAuthzScopeFixture.open(false, OPERATIONS, OPERATIONS, java.util.Map.of("BROKER", 9L))) {
+        try (var ignored = ListingAuthzScopeFixture.open(false, OPERATIONS, OPERATIONS, java.util.Map.of("BROKER",9L,"COMPANY",100L,"ORG_STORE",88L))) {
             assertEquals("OWNER_ASSOCIATION_COMMAND_REQUIRED", assertThrows(ListingDelistConflict.Failure.class,
                     () -> service.updateListing(11L, new ListingCorrectionRequest(0, java.util.Map.of(
                             "ownerCustomerId", LongNode.valueOf(55L), "totalPrice", DecimalNode.valueOf(BigDecimal.ONE))))).getMessage());

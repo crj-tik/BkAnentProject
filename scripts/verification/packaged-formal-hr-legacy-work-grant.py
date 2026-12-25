@@ -73,7 +73,7 @@ if phase=='workgrant-legacy-unrecorded':
     owner=call('POST','/customers',author,{'profileType':'OWNER','name':'隔离旧作品上游','mobile':'00000000096'})
     house=call('POST','/listings',author,{'ownerCustomerId':int(owner['id']),'requestId':'workgrant-legacy-source',
         'title':'隔离旧作品来源挂牌','address':'隔离合成样本','communityName':'隔离合成小区','districtCode':'440106',
-        'layout':'2室','area':83,'totalPrice':101})
+        'layout':'2室','area':83,'totalPrice':101, 'projectName':'packaged-formal-hr-legacy-work-grant合成项目','projectAddress':'packaged-formal-hr-legacy-work-grant合成项目地址','buildingNo':'1栋','unitNo':'无单元','roomNo':str('workgrant-legacy-source')})
     lid=int(house['id']);p=f'/listings/{lid}/listing-applications'
     submitted=call('POST',p,author,{'requestId':'workgrant-legacy-open','expectedVersion':int(house['version'])})
     approved=call('POST',p+'/'+submitted['applicationId']+'/review',login('pilot-review'),

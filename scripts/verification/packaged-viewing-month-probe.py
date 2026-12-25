@@ -56,7 +56,7 @@ while True:
 def listing(key):
     row = post("/listings", {"ownerCustomerId":70001,"requestId":key+"-register","title":"合成签约审批房源",
         "address":"隔离合成地址","communityName":"合成小区","districtCode":"440106","layout":"4室2厅",
-        "area":200,"totalPrice":950}, owner)
+        "area":200,"totalPrice":950, 'projectName':'packaged-viewing-month-probe合成项目','projectAddress':'packaged-viewing-month-probe合成项目地址','buildingNo':'1栋','unitNo':'无单元','roomNo':str(key + '-register')}, owner)
     ls = str(row["id"])
     assert re.fullmatch(r"[1-9][0-9]*",ls)
     apps=f"/listings/{ls}/listing-applications"

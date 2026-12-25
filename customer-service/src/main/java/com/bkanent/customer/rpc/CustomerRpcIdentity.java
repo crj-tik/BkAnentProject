@@ -172,6 +172,15 @@ public class CustomerRpcIdentity {
                 trustedCaller(envelope).getSecret().getBytes(StandardCharsets.UTF_8));
     }
 
+    RagAuthEnvelope signListingFormalOwnerResult(RagAuthEnvelope envelope,boolean accessible,String proof,Long sourceRevision) {
+        long now=Instant.now().getEpochSecond();
+        if(now>=envelope.expiresAtEpochSecond()) throw new RagException(RagErrorCode.AUTHENTICATION_EXPIRED);
+        return RagRequestSigner.sign(new RagAuthEnvelope(1,envelope.keyId(),envelope.callerService(),SERVICE,
+                RagOperation.READ,envelope.requestId(),RagCanonicalHash.listingFormalOwnerProofHash(envelope.requestHash(),accessible,proof,sourceRevision),
+                RagActorMode.USER,envelope.actorId(),now,envelope.expiresAtEpochSecond(),null,null),
+                trustedCaller(envelope).getSecret().getBytes(StandardCharsets.UTF_8));
+    }
+
     private <T> T verifiedListingCommand(String requestId, String requestHash, String evidenceHash,
                                          String operation, RagAuthEnvelope envelope, AuthzResponse authorization,
                                          Supplier<T> scope) {

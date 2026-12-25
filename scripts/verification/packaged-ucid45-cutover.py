@@ -66,7 +66,7 @@ def create_customer(actor,kind,num):
 def create_listing(actor,owner,suffix,opened=False):
     row=call('POST','/listings',actor,{'ownerCustomerId':owner,'requestId':'ucid-listing-'+suffix,
              'title':'合成 UCID 房源','address':'合成路段','communityName':'合成小区',
-             'districtCode':'440106','layout':'2室','area':85,'totalPrice':100})
+             'districtCode':'440106','layout':'2室','area':85,'totalPrice':100, 'projectName':'packaged-ucid45-cutover合成项目','projectAddress':'packaged-ucid45-cutover合成项目地址','buildingNo':'1栋','unitNo':'无单元','roomNo':str('ucid-listing-' + suffix)})
     lid=ident(row)
     if opened:
         url=f'/listings/{lid}/listing-applications'

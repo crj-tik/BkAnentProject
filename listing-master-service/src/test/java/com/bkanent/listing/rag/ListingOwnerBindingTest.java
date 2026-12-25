@@ -9,6 +9,7 @@ import com.bkanent.listing.controller.ListingRagExceptionHandler;
 import com.bkanent.listing.controller.ListingRelistController;
 import com.bkanent.listing.model.ListingDelistRequest;
 import com.bkanent.listing.service.ListingOwnerBindingService;
+import com.bkanent.listing.customer.CustomerProfileVerifyClient;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.networknt.schema.JsonSchemaFactory;
 import com.networknt.schema.SchemaLocation;
@@ -42,12 +43,22 @@ class ListingOwnerBindingTest extends ListingApplicationH2Fixture {
         var service = new ListingOwnerBindingService(jdbc, tx.getTransactionManager(), this.service, outbox, customer);
         bindings = MockMvcBuilders.standaloneSetup(new ListingOwnerBindingController(service), new ListingRelistController(this.service))
                 .setControllerAdvice(new ListingRagExceptionHandler(), new AuthzRestExceptionHandler()).build();
-        when(customer.verifyForListingOwnerBinding(anyLong(), anyLong(), anyLong(), anyString()))
+        when(customer.verifyFormalOwner(eq(UPDATE),anyString(),matches("[0-9a-f]{64}"),anyLong(),anyLong(),anyLong(),eq(100L)))
                 .thenAnswer(call -> {
                     assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
-                    return freshUntil();
+                    return new CustomerProfileVerifyClient.FormalOwnerEvidence(null,freshUntil());
                 });
         reviewScopes.setGrants(List.of(new ScopeGrant(123, 11, 123L, null)));
+    }
+
+    @Test void legacyUnknownPhysicalIdentityKeepsOriginalOwnerAssociationWithoutFormalClaim() throws Exception {
+        long cycle=delist();
+        jdbc.update("UPDATE listing_info SET physical_identity_key=NULL,physical_address_guard_key=NULL WHERE id=11");
+        when(customer.verifyForListingOwnerBinding(11,6,902,"legacy-ordinary-owner")).thenReturn(freshUntil());
+        bind("legacy-ordinary-owner",6,cycle,902).accepted();
+        verify(customer).verifyForListingOwnerBinding(11,6,902,"legacy-ordinary-owner");
+        verify(customer,never()).verifyFormalOwner(anyString(),anyString(),anyString(),anyLong(),anyLong(),anyLong(),anyLong());
+        assertNull(jdbc.queryForObject("SELECT seller_first_actor FROM listing_info WHERE id=11",Long.class));
     }
 
     @Test void newOwnerRequiresNewApplicationAndApprovalBeforeReturningToCandidates() throws Exception {
@@ -93,7 +104,7 @@ class ListingOwnerBindingTest extends ListingApplicationH2Fixture {
         assertTrue(eligible());
         assertEquals(receipt, bind("new-owner", 7, cycle, 902).accepted());
         assertEquals(1, value("SELECT COUNT(*) FROM listing_owner_binding_change"));
-        verify(customer).verifyForListingOwnerBinding(11, 7, 902, "new-owner");
+        verify(customer).verifyFormalOwner(eq(UPDATE),eq("new-owner"),matches("[0-9a-f]{64}"),eq(11L),eq(7L),eq(902L),eq(100L));
         verify(customer).verifyForListingSubmissionEvidence(11, 8, 902, "relist-new-owner");
     }
 
@@ -124,7 +135,7 @@ class ListingOwnerBindingTest extends ListingApplicationH2Fixture {
         }
         bind("confirm-current", 8, cycle, 902).accepted();
         assertEquals("902", application("allowed-after-verification", 9, cycle).get("facts").get("ownerCustomerId").asText());
-        verify(customer, times(2)).verifyForListingOwnerBinding(anyLong(), anyLong(), anyLong(), anyString());
+        verify(customer, times(2)).verifyFormalOwner(eq(UPDATE),anyString(),matches("[0-9a-f]{64}"),anyLong(),anyLong(),anyLong(),eq(100L));
     }
 
     @Test void anotherCycleNeverInheritsAnEarlierBindingDecision() throws Exception {
@@ -141,7 +152,7 @@ class ListingOwnerBindingTest extends ListingApplicationH2Fixture {
             call(submit(11, "no-proof-for-second", 9, second)).rejected(409, "OWNER_ADJUSTMENT_REQUIRED");
         }
         assertFalse(eligible());
-        verify(customer, times(1)).verifyForListingOwnerBinding(anyLong(), anyLong(), anyLong(), anyString());
+        verify(customer, times(1)).verifyFormalOwner(eq(UPDATE),anyString(),matches("[0-9a-f]{64}"),anyLong(),anyLong(),anyLong(),eq(100L));
     }
 
     @Test void aNewBindingStalesThePendingApplicationButKeepsItsFrozenHistory() throws Exception {
@@ -177,18 +188,18 @@ class ListingOwnerBindingTest extends ListingApplicationH2Fixture {
             execute(putBinding("assigned", 6, cycle, 902)).rejected(403, "PERMISSION_DENIED");
             execute(putBinding("wrong-owner", 7, cycle, 903)).rejected(403, "PERMISSION_DENIED");
         }
-        verify(customer, times(1)).verifyForListingOwnerBinding(anyLong(), anyLong(), anyLong(), anyString());
+        verify(customer, times(1)).verifyFormalOwner(eq(UPDATE),anyString(),matches("[0-9a-f]{64}"),anyLong(),anyLong(),anyLong(),eq(100L));
     }
 
     @Test void customerRejectionAndSameVersionDriftCannotSaveAnAssociation() throws Exception {
         long cycle = delist();
-        when(customer.verifyForListingOwnerBinding(11, 6, 902, "denied"))
+        when(customer.verifyFormalOwner(eq(UPDATE),eq("denied"),matches("[0-9a-f]{64}"),eq(11L),eq(6L),eq(902L),eq(100L)))
                 .thenThrow(new RagException(RagErrorCode.FORBIDDEN, "ownerProfile"));
         bind("denied", 6, cycle, 902).rejected(403, "FORBIDDEN");
-        when(customer.verifyForListingOwnerBinding(11, 6, 902, "raced")).thenAnswer(call -> {
+        when(customer.verifyFormalOwner(eq(UPDATE),eq("raced"),matches("[0-9a-f]{64}"),eq(11L),eq(6L),eq(902L),eq(100L))).thenAnswer(call -> {
             assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
             jdbc.update("UPDATE listing_info SET address='corrected while verifying' WHERE id=11");
-            return freshUntil();
+            return new CustomerProfileVerifyClient.FormalOwnerEvidence(null,freshUntil());
         });
         bind("raced", 6, cycle, 902).rejected(409, "LISTING_VERSION_CONFLICT");
         assertListingUnchanged("OFFLINE", 6, 1);
@@ -198,7 +209,7 @@ class ListingOwnerBindingTest extends ListingApplicationH2Fixture {
 
     @Test void expiryOrFailedProjectionRollBackBothAssociationAndRecord() throws Exception {
         long cycle = delist();
-        when(customer.verifyForListingOwnerBinding(11, 6, 902, "expired")).thenReturn(1L);
+        when(customer.verifyFormalOwner(eq(UPDATE),eq("expired"),matches("[0-9a-f]{64}"),eq(11L),eq(6L),eq(902L),eq(100L))).thenReturn(new CustomerProfileVerifyClient.FormalOwnerEvidence(null,1L));
         bind("expired", 6, cycle, 902).rejected(409, "OWNER_VERIFICATION_EXPIRED");
         jdbc.execute("ALTER TABLE listing_rag_outbox ADD CONSTRAINT no_second_revision CHECK (revision<2)");
         assertThrows(jakarta.servlet.ServletException.class, () -> bind("failed", 6, cycle, 902));
@@ -213,10 +224,10 @@ class ListingOwnerBindingTest extends ListingApplicationH2Fixture {
     @Test void twoCommandsWithTheSameStartingVersionOnlyOneWins() throws Exception {
         long cycle = delist();
         var arrived = new CountDownLatch(2);
-        when(customer.verifyForListingOwnerBinding(anyLong(), anyLong(), anyLong(), anyString())).thenAnswer(call -> {
+        when(customer.verifyFormalOwner(eq(UPDATE),anyString(),matches("[0-9a-f]{64}"),anyLong(),anyLong(),anyLong(),eq(100L))).thenAnswer(call -> {
             arrived.countDown();
             await(arrived);
-            return freshUntil();
+            return new CustomerProfileVerifyClient.FormalOwnerEvidence(null,freshUntil());
         });
         var executor = Executors.newFixedThreadPool(2);
         try {
@@ -255,7 +266,7 @@ class ListingOwnerBindingTest extends ListingApplicationH2Fixture {
         assertEquals(0, value("SELECT COUNT(*) FROM listing_delist_snapshot"));
         jdbc.update("UPDATE listing_info SET status='SOLD' WHERE id=11");
         unbind("sold", 6, null).rejected(409, "OWNER_CHANGE_NOT_ALLOWED");
-        verify(customer, times(1)).verifyForListingOwnerBinding(11, 5, 902, "missing-history");
+        verify(customer, times(1)).verifyFormalOwner(eq(UPDATE),eq("missing-history"),matches("[0-9a-f]{64}"),eq(11L),eq(5L),eq(902L),eq(100L));
     }
 
     @ParameterizedTest @ValueSource(strings = {

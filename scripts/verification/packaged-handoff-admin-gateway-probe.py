@@ -108,7 +108,7 @@ if phase=='prepare':
     owner=login('pilot-agent')
     customer=call('/customers',{'profileType':'CUSTOMER','name':'隔离接手首看客户','mobile':'00000000291'},owner)
     listing=call('/listings',{'ownerCustomerId':70001,'requestId':'isolated-handoff-origin-listing',
-        'title':'隔离合成房源','address':'隔离地址','communityName':'隔离小区','districtCode':'440106','layout':'3室2厅','area':110,'totalPrice':100},owner)
+        'title':'隔离合成房源','address':'隔离地址','communityName':'隔离小区','districtCode':'440106','layout':'3室2厅','area':110,'totalPrice':100, 'projectName':'packaged-handoff-admin-gateway-probe合成项目','projectAddress':'packaged-handoff-admin-gateway-probe合成项目地址','buildingNo':'1栋','unitNo':'无单元','roomNo':str('isolated-handoff-origin-listing')},owner)
     root=f"/listings/{listing['id']}/listing-applications"
     opened=call(root,{'requestId':'isolated-handoff-origin-listing-review','expectedVersion':0},owner)
     sold=call(root+'/'+opened['applicationId']+'/review',{'requestId':'isolated-handoff-origin-listing-approved','expectedSubmittedVersion':0,

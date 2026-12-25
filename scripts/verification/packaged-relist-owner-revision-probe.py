@@ -56,7 +56,7 @@ while True:
 def setup(tag):
     created = call("/listings", {"ownerCustomerId": 70001, "requestId": "real-relist-create-" + tag,
         "title": "隔离重新送审房源 " + tag, "address":"隔离地址 " + tag, "communityName":"隔离小区",
-        "districtCode":"440106","layout":"4室2厅","area":200,"totalPrice":950},owner)
+        "districtCode":"440106","layout":"4室2厅","area":200,"totalPrice":950, 'projectName':'packaged-relist-owner-revision-probe合成项目','projectAddress':'packaged-relist-owner-revision-probe合成项目地址','buildingNo':'1栋','unitNo':'无单元','roomNo':str('real-relist-create-' + tag)},owner)
     lid=str(created["id"])
     root=f"/listings/{lid}"
     apps=root+"/listing-applications"

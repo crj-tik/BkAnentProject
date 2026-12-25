@@ -37,6 +37,10 @@ public class CustomerProfileVerifyRpcServiceImpl implements CustomerProfileVerif
     @org.springframework.beans.factory.annotation.Autowired(required=false)
     void bindHrCaseFence(com.bkanent.customer.service.CustomerHrCaseBusinessFence fence) { this.caseFence=fence; }
 
+    private com.bkanent.customer.service.CustomerIdentityAttestationService formalOwners;
+    @org.springframework.beans.factory.annotation.Autowired
+    void bindFormalOwners(com.bkanent.customer.service.CustomerIdentityAttestationService service) {formalOwners=service;}
+
     private final CustomerRpcIdentity identity;
     private final CustomerDomainService customerDomainService;
 
@@ -123,6 +127,30 @@ public class CustomerProfileVerifyRpcServiceImpl implements CustomerProfileVerif
         return verifyListingCommand(request.contractVersion(), request.requestId(), request.ownerCustomerId(),
                 request.authorizationEvidenceHash(), RagCanonicalHash.requestHash(request),
                 ListingRegistrationOwnerVerifyRequest.OPERATION, authentication, authorization);
+    }
+
+    @Override
+    public com.bkanent.common.rpc.ListingFormalOwnerVerifyReceipt verifyForListingFormalOwner(
+            com.bkanent.common.rag.ListingFormalOwnerVerifyRequest request,RagAuthEnvelope authentication,AuthzResponse authorization) {
+        if(request==null) throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
+        var ordinary=verifyListingCommand(ListingSubmissionOwnerVerifyRequest.VERSION,request.requestId(),request.ownerCustomerId(),
+                request.authorizationEvidenceHash(),RagCanonicalHash.requestHash(request),request.operation(),authentication,authorization);
+        if(authorization.context().companyId()==null || authorization.context().companyId()!=request.companyId())
+            throw new RagException(RagErrorCode.FORBIDDEN);
+        boolean accessible=ordinary.result()==ListingSubmissionOwnerVerifyReceipt.Result.VERIFIED;
+        com.bkanent.customer.service.CustomerIdentityAttestationService.FormalOwnerSourceEvidence evidence=null;
+        if(accessible) {
+            if(formalOwners==null) throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+            try {evidence=formalOwners.currentFormalOwnerSourceEvidence(request.ownerCustomerId(),request.companyId());}
+            catch(com.bkanent.common.authz.AuthzException failure) {
+                throw new RagException(failure.code()==com.bkanent.common.authz.AuthzErrorCode.PERMISSION_DENIED?
+                        RagErrorCode.FORBIDDEN:RagErrorCode.DEPENDENCY_UNAVAILABLE);
+            }
+        }
+        String proof=evidence==null?null:evidence.attestationRef();
+        Long sourceRevision=evidence==null?null:evidence.identityRevision();
+        return new com.bkanent.common.rpc.ListingFormalOwnerVerifyReceipt(accessible,proof,sourceRevision,
+                identity.signListingFormalOwnerResult(authentication,accessible,proof,sourceRevision));
     }
 
     private ListingSubmissionOwnerVerifyReceipt verifyListingCommand(int version, String requestId, long ownerId,

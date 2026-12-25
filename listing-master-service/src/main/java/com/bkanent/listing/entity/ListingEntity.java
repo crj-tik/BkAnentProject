@@ -127,6 +127,77 @@ public class ListingEntity extends BaseEntity {
      */
     private Long version;
 
+    // 固定物理房身份和首次责任仅由正式登记/原件明确补全写入，普通更新不得覆盖。
+    @TableField(updateStrategy = FieldStrategy.NEVER)
+    private String projectName;
+    @TableField(updateStrategy = FieldStrategy.NEVER)
+    private String projectAddress;
+    @TableField(updateStrategy = FieldStrategy.NEVER)
+    private String buildingNo;
+    @TableField(updateStrategy = FieldStrategy.NEVER)
+    private String unitNo;
+    @TableField(updateStrategy = FieldStrategy.NEVER)
+    private String roomNo;
+    @TableField(updateStrategy = FieldStrategy.NEVER)
+    private String physicalIdentityKey;
+    @TableField(updateStrategy = FieldStrategy.NEVER)
+    private String physicalAddressGuardKey;
+    @TableField(updateStrategy = FieldStrategy.NEVER)
+    private String physicalIdentityOrigin;
+    @TableField(updateStrategy = FieldStrategy.NEVER)
+    private Long sellerFirstActor;
+    @TableField(updateStrategy = FieldStrategy.NEVER)
+    private Long sellerFirstBroker;
+    @TableField(updateStrategy = FieldStrategy.NEVER)
+    private Long sellerFirstCompany;
+    @TableField(updateStrategy = FieldStrategy.NEVER)
+    private Long sellerFirstStore;
+    @TableField(updateStrategy = FieldStrategy.NEVER)
+    private Long sellerFirstOwnerSourceId;
+    @TableField(updateStrategy = FieldStrategy.NEVER)
+    private String sellerFirstAttestationRef;
+    @TableField(updateStrategy = FieldStrategy.NEVER)
+    private Long sellerFirstSourceRevision;
+    @TableField(updateStrategy = FieldStrategy.NEVER)
+    private Long sellerFirstBoundMs;
+    @TableField(updateStrategy = FieldStrategy.NEVER)
+    private String sellerFirstCommandHash;
+
+    public String getProjectName() { return projectName; }
+    public void setProjectName(String value) { this.projectName=value; }
+    public String getProjectAddress() { return projectAddress; }
+    public void setProjectAddress(String value) { this.projectAddress=value; }
+    public String getBuildingNo() { return buildingNo; }
+    public void setBuildingNo(String value) { this.buildingNo=value; }
+    public String getUnitNo() { return unitNo; }
+    public void setUnitNo(String value) { this.unitNo=value; }
+    public String getRoomNo() { return roomNo; }
+    public void setRoomNo(String value) { this.roomNo=value; }
+    public String getPhysicalIdentityKey() { return physicalIdentityKey; }
+    public void setPhysicalIdentityKey(String value) { this.physicalIdentityKey=value; }
+    public String getPhysicalAddressGuardKey(){return physicalAddressGuardKey;}
+    public void setPhysicalAddressGuardKey(String value){this.physicalAddressGuardKey=value;}
+    public String getPhysicalIdentityOrigin() { return physicalIdentityOrigin; }
+    public void setPhysicalIdentityOrigin(String value) { this.physicalIdentityOrigin=value; }
+    public Long getSellerFirstActor() { return sellerFirstActor; }
+    public void setSellerFirstActor(Long value) { this.sellerFirstActor=value; }
+    public Long getSellerFirstBroker() { return sellerFirstBroker; }
+    public void setSellerFirstBroker(Long value) { this.sellerFirstBroker=value; }
+    public Long getSellerFirstCompany() { return sellerFirstCompany; }
+    public void setSellerFirstCompany(Long value) { this.sellerFirstCompany=value; }
+    public Long getSellerFirstStore() { return sellerFirstStore; }
+    public void setSellerFirstStore(Long value) { this.sellerFirstStore=value; }
+    public Long getSellerFirstOwnerSourceId() { return sellerFirstOwnerSourceId; }
+    public void setSellerFirstOwnerSourceId(Long value) { this.sellerFirstOwnerSourceId=value; }
+    public String getSellerFirstAttestationRef() { return sellerFirstAttestationRef; }
+    public void setSellerFirstAttestationRef(String value) { this.sellerFirstAttestationRef=value; }
+    public Long getSellerFirstSourceRevision(){return sellerFirstSourceRevision;}
+    public void setSellerFirstSourceRevision(Long value){sellerFirstSourceRevision=value;}
+    public Long getSellerFirstBoundMs() { return sellerFirstBoundMs; }
+    public void setSellerFirstBoundMs(Long value) { this.sellerFirstBoundMs=value; }
+    public String getSellerFirstCommandHash() { return sellerFirstCommandHash; }
+    public void setSellerFirstCommandHash(String value) { this.sellerFirstCommandHash=value; }
+
     public Long getBrokerId() {
         return brokerId;
     }

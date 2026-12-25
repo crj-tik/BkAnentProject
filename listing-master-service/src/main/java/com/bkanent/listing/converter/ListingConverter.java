@@ -75,7 +75,12 @@ public class ListingConverter {
                 entity.getUpdatedAt(),
                 entity.getVersion(),
                 entity.getDescription(),
-                askingPriceYuan(entity)
+                askingPriceYuan(entity),entity.getDistrictCode(),entity.getProjectName(),entity.getProjectAddress(),
+                entity.getBuildingNo(),entity.getUnitNo(),entity.getRoomNo(),
+                entity.getPhysicalIdentityKey()==null?"LEGACY_UNCONFIRMED":"FORMAL",
+                entity.getSellerFirstActor()==null?"UNCONFIRMED":"CONFIRMED",
+                com.bkanent.listing.model.ListingPhysicalAddress.canEdit(entity),
+                com.bkanent.listing.model.ListingPhysicalAddress.canConfirmSeller(entity)
         );
     }
 

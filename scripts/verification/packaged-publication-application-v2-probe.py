@@ -299,7 +299,7 @@ artist=login('pilot-buyer')
 # 普通待审原工作流的本人显式确认不是部门受理；两真实身份分别完成各自入口。
 owner=call('/customers',{'profileType':'OWNER','name':'申请合成房主','mobile':'00000000076'},broker)
 listing=call('/listings',{'ownerCustomerId':int(owner['id']),'requestId':'app-v2-listing','title':'隔离申请在售',
-  'address':'合成地址','communityName':'合成小区','districtCode':'440106','layout':'3室2厅','area':100,'totalPrice':100},broker)
+  'address':'合成地址','communityName':'合成小区','districtCode':'440106','layout':'3室2厅','area':100,'totalPrice':100, 'projectName':'packaged-publication-application-v2-probe合成项目','projectAddress':'packaged-publication-application-v2-probe合成项目地址','buildingNo':'1栋','unitNo':'无单元','roomNo':str('app-v2-listing')},broker)
 path='/listings/'+str(listing['id'])+'/listing-applications'
 opened=call(path,{'requestId':'app-v2-listing-submit','expectedVersion':int(listing['version'])},broker)
 assert call(path+'/'+opened['applicationId']+'/review',{'requestId':'app-v2-open-approved',
@@ -557,7 +557,7 @@ if queue_mode:
     records['unknown']={'route':queue_uri(unknown_application['applicationId'],str(uuid.uuid4())),'application':unknown_application}
     # 另一个真实挂牌先取得已受理原件，再由原挂牌人按真实业务入口换版本。
     other=call('/listings',{'ownerCustomerId':int(owner['id']),'requestId':'app-v2-queue-drift-listing','title':'合成版本漂移挂牌',
-       'address':'合成地址','communityName':'合成小区','districtCode':'440106','layout':'3室2厅','area':100,'totalPrice':100},broker)
+       'address':'合成地址','communityName':'合成小区','districtCode':'440106','layout':'3室2厅','area':100,'totalPrice':100, 'projectName':'packaged-publication-application-v2-probe合成项目','projectAddress':'packaged-publication-application-v2-probe合成项目地址','buildingNo':'1栋','unitNo':'无单元','roomNo':str('app-v2-queue-drift-listing')},broker)
     p='/listings/'+str(other['id'])
     opened2=call(p+'/listing-applications',{'requestId':'app-v2-drift-submit','expectedVersion':int(other['version'])},broker)
     listing_approved=call(p+'/listing-applications/'+opened2['applicationId']+'/review',
@@ -638,7 +638,7 @@ print('PUBLICATION_APPLICATION_V2_NATIVE_TWO_REAL_IMAGES_EXPIRY_REGRANT_AND_EXPL
 # 另一位实际经纪人以其真实原挂牌完成普通审核，站内保存授权由真实作者簽发；申请人不继承作者。
 orig_owner=call('/customers',{'profileType':'OWNER','name':'原作经纪合成挂牌房主','mobile':'00000000077'},artist)
 orig_listing=call('/listings',{'ownerCustomerId':int(orig_owner['id']),'requestId':'app-v2-writer-listing','title':'合成作者在售',
-    'address':'合成地址','communityName':'合成小区','districtCode':'440106','layout':'3室2厅','area':100,'totalPrice':100},artist)
+    'address':'合成地址','communityName':'合成小区','districtCode':'440106','layout':'3室2厅','area':100,'totalPrice':100, 'projectName':'packaged-publication-application-v2-probe合成项目','projectAddress':'packaged-publication-application-v2-probe合成项目地址','buildingNo':'1栋','unitNo':'无单元','roomNo':str('app-v2-writer-listing')},artist)
 orig_path='/listings/'+str(orig_listing['id'])+'/listing-applications'
 orig_sub=call(orig_path,{'requestId':'app-v2-writer-submit','expectedVersion':int(orig_listing['version'])},artist)
 assert call(orig_path+'/'+orig_sub['applicationId']+'/review',{'requestId':'app-v2-writer-approved',

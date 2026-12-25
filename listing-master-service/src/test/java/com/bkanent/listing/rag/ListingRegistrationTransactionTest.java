@@ -7,6 +7,8 @@ import com.bkanent.listing.config.ListingApplicationReviewScopeProperties.ScopeG
 import com.fasterxml.jackson.databind.JsonNode;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.MediaType;
+import org.springframework.http.HttpMethod;
+import com.bkanent.listing.customer.CustomerProfileVerifyClient;
 import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
@@ -35,6 +37,83 @@ class ListingRegistrationTransactionTest extends ListingRegistrationHttpFixture 
         assertEquals(3, journey.evidence().path("indexEvents").asInt());
     }
 
+    @Test void mandatoryStructuredIdentityBeforeCreationAndNormalizedDuplicateConflicts() throws Exception {
+        for(String field:List.of("districtCode","projectName","projectAddress","buildingNo","unitNo","roomNo")){
+            var missing=(com.fasterxml.jackson.databind.node.ObjectNode)json.valueToTree(request("missing-"+field,null));
+            missing.remove(field);
+            rejected(registrationMvc.perform(signed(json.writeValueAsBytes(missing),List.of(CREATE,"customer.read"),
+                    Map.of("BROKER",41L,"STORE",8L,"COMPANY",100L,"ORG_STORE",88L))).andReturn(),400,"INVALID_ARGUMENT");
+        }
+        verifyNoInteractions(customer);
+        assertNothingPersisted();
+        var first=request("physical-one",null);
+        var original=accepted(registrationMvc.perform(signed(first)).andReturn());
+        assertEquals("FORMAL",original.path("physicalIdentityStatus").asText());
+        assertEquals("CONFIRMED",original.path("sellerAttributionStatus").asText());
+        var duplicate=(com.fasterxml.jackson.databind.node.ObjectNode)json.valueToTree(first);
+        duplicate.put("requestId","physical-two").put("buildingNo","１栋").put("title","另一个展示标题");
+        rejected(registrationMvc.perform(signed(json.writeValueAsBytes(duplicate),List.of(CREATE,"customer.read"),
+                Map.of("BROKER",41L,"STORE",8L,"COMPANY",100L,"ORG_STORE",88L))).andReturn(),409,"PHYSICAL_IDENTITY_CONFLICT");
+        duplicate.put("requestId","physical-renamed-project").put("projectName","同一物理坐标的新项目名称");
+        rejected(registrationMvc.perform(signed(json.writeValueAsBytes(duplicate),List.of(CREATE,"customer.read"),
+                Map.of("BROKER",41L,"STORE",8L,"COMPANY",100L,"ORG_STORE",88L))).andReturn(),409,"PHYSICAL_IDENTITY_CONFLICT");
+        assertCompleteRegistration(original.path("id").asLong(),"physical-one");
+    }
+
+    @Test void unverifiedNewOwnerCannotReservePhysicalHouseBeforeVerifiedRegistration() throws Exception {
+        var unverified=request("unverified-would-be",null);
+        doReturn(new CustomerProfileVerifyClient.FormalOwnerEvidence(null,freshUntil())).when(customer)
+                .verifyFormalOwner(eq(CREATE),eq("unverified-would-be"),anyString(),isNull(),isNull(),eq(901L),eq(100L));
+        rejected(registrationMvc.perform(signed(unverified)).andReturn(),409,"FORMAL_OWNER_REQUIRED");
+        assertNothingPersisted();
+        var verified=(com.fasterxml.jackson.databind.node.ObjectNode)json.valueToTree(unverified);
+        verified.put("requestId","verified-formal").put("ownerCustomerId",902L).put("brokerId",42L);
+        var accepted=accepted(registrationMvc.perform(signedAs(json.writeValueAsBytes(verified),List.of(CREATE,"customer.read"),
+                Map.of("BROKER",42L,"STORE",8L,"COMPANY",100L,"ORG_STORE",88L),PATH,false,"456",HttpMethod.POST)).andReturn());
+        assertEquals("FORMAL",accepted.path("physicalIdentityStatus").asText());
+        assertEquals("CONFIRMED",accepted.path("sellerAttributionStatus").asText());
+        long id=accepted.path("id").asLong();
+        assertEquals(456L,jdbc.queryForObject("SELECT seller_first_actor FROM listing_info WHERE id=?",Long.class,id));
+        assertEquals(902L,jdbc.queryForObject("SELECT seller_first_owner_source_id FROM listing_info WHERE id=?",Long.class,id));
+        assertCompleteRegistration(id,"verified-formal",456L,42L,902L);
+    }
+
+    @Test void actualFormalOwnerBindingFirstFactAndUnverifiedConfirmationDoNotChangeListingVersion() throws Exception {
+        var first=accepted(registrationMvc.perform(signed(request("formal-owner-now",null))).andReturn());
+        long id=first.path("id").asLong();
+        // 独占 H2 历史夹具：模拟新规则之前已登记、尚无首位证据的原记录，不通过新入口制造未核实房源。
+        assertEquals(1,jdbc.update("UPDATE listing_info SET seller_first_actor=NULL,seller_first_broker=NULL,seller_first_company=NULL,seller_first_store=NULL,seller_first_owner_source_id=NULL,seller_first_attestation_ref=NULL,seller_first_source_revision=NULL,seller_first_bound_ms=NULL,seller_first_command_hash=NULL WHERE id=?",id));
+        when(customer.verifyFormalOwner(eq("listing.update.own"),anyString(),anyString(),eq(id),eq(0L),eq(901L),eq(100L)))
+                .thenReturn(new CustomerProfileVerifyClient.FormalOwnerEvidence(null,freshUntil()));
+        String path="/listings/"+id;
+        byte[] confirm=json.writeValueAsBytes(Map.of("expectedVersion",0,"confirmSellerAttribution",true));
+        var identities=Map.of("BROKER",41L,"STORE",8L,"COMPANY",100L,"ORG_STORE",88L);
+        rejected(registrationMvc.perform(signedAs(confirm,List.of("listing.update.own","listing.read","customer.read"),identities,path,false,"123",HttpMethod.PUT)).andReturn(),
+                409,"FORMAL_OWNER_REQUIRED");
+        String attestation=UUID.randomUUID().toString();
+        when(customer.verifyFormalOwner(eq("listing.update.own"),anyString(),anyString(),eq(id),eq(0L),eq(901L),eq(100L)))
+                .thenReturn(new CustomerProfileVerifyClient.FormalOwnerEvidence(attestation,freshUntil(),17L));
+        var confirmed=accepted(registrationMvc.perform(signedAs(confirm,List.of("listing.update.own","listing.read","customer.read"),identities,path,false,"123",HttpMethod.PUT)).andReturn());
+        assertEquals("CONFIRMED",confirmed.path("sellerAttributionStatus").asText());
+        assertEquals(0,confirmed.path("version").asLong());
+        assertEquals(attestation,jdbc.queryForObject("SELECT seller_first_attestation_ref FROM listing_info WHERE id=?",String.class,id));
+        assertEquals(123L,jdbc.queryForObject("SELECT seller_first_actor FROM listing_info WHERE id=?",Long.class,id));
+        assertEquals(17L,jdbc.queryForObject("SELECT seller_first_source_revision FROM listing_info WHERE id=?",Long.class,id));
+        var frozen=jdbc.queryForMap("SELECT seller_first_actor,seller_first_attestation_ref,seller_first_source_revision,seller_first_bound_ms,seller_first_command_hash FROM listing_info WHERE id=?",id);
+        var replay=accepted(registrationMvc.perform(signedAs(confirm,List.of("listing.update.own","listing.read","customer.read"),identities,path,false,"123",HttpMethod.PUT)).andReturn());
+        assertEquals(confirmed,replay);
+        assertEquals(frozen,jdbc.queryForMap("SELECT seller_first_actor,seller_first_attestation_ref,seller_first_source_revision,seller_first_bound_ms,seller_first_command_hash FROM listing_info WHERE id=?",id));
+        verify(customer,times(2)).verifyFormalOwner(eq("listing.update.own"),anyString(),anyString(),eq(id),eq(0L),eq(901L),eq(100L));
+        String firstKey=jdbc.queryForObject("SELECT physical_identity_key FROM listing_info WHERE id=?",String.class,id);
+        var corrected=accepted(registrationMvc.perform(signedAs(json.writeValueAsBytes(Map.of("expectedVersion",0,"address","修改展示地址")),
+                List.of("listing.update.own","listing.read"),identities,path,false,"123",HttpMethod.PUT)).andReturn());
+        assertEquals(1,corrected.path("version").asLong());
+        rejected(registrationMvc.perform(signedAs(json.writeValueAsBytes(Map.of("expectedVersion",1,"roomNo","不是真实原房号")),
+                List.of("listing.update.own","listing.read"),identities,path,false,"123",HttpMethod.PUT)).andReturn(),409,"PHYSICAL_IDENTITY_IMMUTABLE");
+        assertEquals(firstKey,jdbc.queryForObject("SELECT physical_identity_key FROM listing_info WHERE id=?",String.class,id));
+        assertEquals(attestation,jdbc.queryForObject("SELECT seller_first_attestation_ref FROM listing_info WHERE id=?",String.class,id));
+    }
+
     @Test void signedOrdinaryHttpRegistersPendingDraftAndCommitsAllArtifactsTogether() throws Exception {
         var request = request("register-first", null);
         JsonNode detail = accepted(registrationMvc.perform(signed(request)).andReturn());
@@ -46,8 +125,7 @@ class ListingRegistrationTransactionTest extends ListingRegistrationHttpFixture 
         assertEquals("广州市天河区测试路1号", detail.path("address").asText());
         assertEquals("image://front", detail.path("imageUrls").path(0).asText());
         assertCompleteRegistration(id, "register-first");
-        verify(customer).verifyForListingRegistration(901L, "register-first",
-                HexFormat.of().formatHex(tx.execute(ignored -> receipts.requestHash(request))));
+        verify(customer).verifyFormalOwner(CREATE,"register-first",HexFormat.of().formatHex(tx.execute(ignored -> receipts.requestHash(request))),null,null,901L,100L);
         verify(customer, never()).verifyOwnerProfile(anyLong());
         assertFalse(AuthzRequestScope.present(), "入口完成后必须清理可信上下文");
     }
@@ -60,7 +138,7 @@ class ListingRegistrationTransactionTest extends ListingRegistrationHttpFixture 
         assertEquals(1, count("listing_status_record"));
         String generated = jdbc.queryForObject("SELECT request_id FROM listing_status_record", String.class);
         assertDoesNotThrow(() -> UUID.fromString(generated));
-        verify(customer).verifyForListingRegistration(eq(901L), eq(generated), matches("[0-9a-f]{64}"));
+        verify(customer).verifyFormalOwner(eq(CREATE),eq(generated),matches("[0-9a-f]{64}"),isNull(),isNull(),eq(901L),eq(100L));
         assertEquals(0, detail.path("version").asLong());
     }
 
@@ -101,7 +179,7 @@ class ListingRegistrationTransactionTest extends ListingRegistrationHttpFixture 
         var second = accepted(registrationMvc.perform(signed(request)).andReturn());
         assertEquals(first, second);
         assertCompleteRegistration(first.path("id").asLong(), "register-replay");
-        verify(customer, times(1)).verifyForListingRegistration(anyLong(), anyString(), anyString());
+        verify(customer, times(1)).verifyFormalOwner(eq(CREATE),anyString(),anyString(),isNull(),isNull(),anyLong(),anyLong());
     }
 
     @Test void reusedKeyWithChangedFactsFailsWithoutNewProofOrWrites() throws Exception {
@@ -112,7 +190,7 @@ class ListingRegistrationTransactionTest extends ListingRegistrationHttpFixture 
         rejected(registrationMvc.perform(signed(json.writeValueAsBytes(changed), List.of(CREATE), Map.of("BROKER", 41L)))
                 .andReturn(), 400, "INVALID_ARGUMENT");
         assertCompleteRegistration(first.path("id").asLong(), "register-collision");
-        verify(customer, times(1)).verifyForListingRegistration(anyLong(), anyString(), anyString());
+        verify(customer, times(1)).verifyFormalOwner(eq(CREATE),anyString(),anyString(),isNull(),isNull(),anyLong(),anyLong());
     }
 
     @Test void replayRequiresCurrentListingOwnerDespiteAnExistingReceipt() throws Exception {
@@ -122,26 +200,26 @@ class ListingRegistrationTransactionTest extends ListingRegistrationHttpFixture 
         rejected(registrationMvc.perform(signed(request)).andReturn(), 403, "PERMISSION_DENIED");
         assertEquals(1, count("listing_info"));
         assertEquals(1, count("listing_command_receipt"));
-        verify(customer, times(1)).verifyForListingRegistration(anyLong(), anyString(), anyString());
+        verify(customer, times(1)).verifyFormalOwner(eq(CREATE),anyString(),anyString(),isNull(),isNull(),anyLong(),anyLong());
     }
 
     @Test void unusableOwnerIsRejectedBeforeAnyWrite() throws Exception {
         doThrow(new RagException(RagErrorCode.FORBIDDEN)).when(customer)
-                .verifyForListingRegistration(anyLong(), anyString(), anyString());
+                .verifyFormalOwner(eq(CREATE),anyString(),anyString(),isNull(),isNull(),anyLong(),anyLong());
         rejected(registrationMvc.perform(signed(request("owner-forbidden", null))).andReturn(), 403, "FORBIDDEN");
         assertNothingPersisted();
     }
 
     @Test void unavailableCustomerFailsClosedBeforeAnyWrite() throws Exception {
         doThrow(new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE)).when(customer)
-                .verifyForListingRegistration(anyLong(), anyString(), anyString());
+                .verifyFormalOwner(eq(CREATE),anyString(),anyString(),isNull(),isNull(),anyLong(),anyLong());
         rejected(registrationMvc.perform(signed(request("owner-unavailable", null))).andReturn(), 503, "DEPENDENCY_UNAVAILABLE");
         assertNothingPersisted();
     }
 
     @Test void expiredCustomerEvidenceCannotCreateDraftOrReceipt() throws Exception {
-        doReturn(Instant.now().getEpochSecond() - 1).when(customer)
-                .verifyForListingRegistration(anyLong(), anyString(), anyString());
+        doReturn(new CustomerProfileVerifyClient.FormalOwnerEvidence(null,Instant.now().getEpochSecond()-1)).when(customer)
+                .verifyFormalOwner(eq(CREATE),anyString(),anyString(),isNull(),isNull(),anyLong(),anyLong());
         rejected(registrationMvc.perform(signed(request("owner-expired", null))).andReturn(), 409, "OWNER_VERIFICATION_EXPIRED");
         assertNothingPersisted();
     }
@@ -232,8 +310,8 @@ class ListingRegistrationTransactionTest extends ListingRegistrationHttpFixture 
             assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
             bothVerified.countDown();
             assertTrue(bothVerified.await(10, TimeUnit.SECONDS));
-            return Instant.now().getEpochSecond() + 60;
-        }).when(customer).verifyForListingRegistration(anyLong(), anyString(), anyString());
+            return new CustomerProfileVerifyClient.FormalOwnerEvidence("00000000-0000-0000-0000-000000000017",Instant.now().getEpochSecond()+60,17L);
+        }).when(customer).verifyFormalOwner(eq(CREATE),anyString(),anyString(),isNull(),isNull(),anyLong(),anyLong());
         var executor = Executors.newFixedThreadPool(2);
         try {
             var first = executor.submit(() -> accepted(registrationMvc.perform(signed(request("concurrent", null))).andReturn()));
@@ -267,15 +345,19 @@ class ListingRegistrationTransactionTest extends ListingRegistrationHttpFixture 
     }
 
     private void assertCompleteRegistration(long id, String command) throws Exception {
+        assertCompleteRegistration(id,command,123L,41L,901L);
+    }
+
+    private void assertCompleteRegistration(long id, String command,long actor,long broker,long owner) throws Exception {
         for (String table : List.of("listing_info", "listing_price_record", "listing_status_record", "listing_command_receipt",
                 "listing_rag_revision", "listing_rag_outbox")) {
             assertEquals(1, count(table), table);
         }
         assertEquals(3, count("listing_asset"));
         var listing = jdbc.queryForMap("SELECT * FROM listing_info WHERE id=?", id);
-        assertEquals(123L, ((Number) listing.get("OWNER_USER_ID")).longValue());
-        assertEquals(41L, ((Number) listing.get("BROKER_ID")).longValue());
-        assertEquals(901L, ((Number) listing.get("OWNER_CUSTOMER_ID")).longValue());
+        assertEquals(actor, ((Number) listing.get("OWNER_USER_ID")).longValue());
+        assertEquals(broker, ((Number) listing.get("BROKER_ID")).longValue());
+        assertEquals(owner, ((Number) listing.get("OWNER_CUSTOMER_ID")).longValue());
         assertEquals("PENDING_REVIEW", listing.get("STATUS"));
         assertEquals(0L, ((Number) listing.get("VERSION")).longValue());
         assertEquals(0, new BigDecimal("3202500.00").compareTo((BigDecimal) listing.get("ASKING_PRICE_YUAN")));
@@ -285,7 +367,7 @@ class ListingRegistrationTransactionTest extends ListingRegistrationHttpFixture 
         assertNull(price.get("OLD_PRICE_YUAN"));
         assertEquals(0, new BigDecimal("3202500.00").compareTo((BigDecimal) price.get("NEW_PRICE_YUAN")));
         assertEquals(command, price.get("REQUEST_ID"));
-        assertEquals(123L, ((Number) price.get("OPERATOR_USER_ID")).longValue());
+        assertEquals(actor, ((Number) price.get("OPERATOR_USER_ID")).longValue());
         var status = jdbc.queryForMap("SELECT * FROM listing_status_record");
         assertEquals(id, ((Number) status.get("LISTING_ID")).longValue());
         assertNull(status.get("FROM_STATUS"));

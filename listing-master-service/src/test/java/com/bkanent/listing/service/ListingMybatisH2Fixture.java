@@ -98,6 +98,7 @@ public final class ListingMybatisH2Fixture implements AutoCloseable {
                 + "property_certificate_url VARCHAR(512), contract_url VARCHAR(512), image_urls CLOB, "
                 + "floor_plan_urls CLOB, video_urls CLOB, ocr_status VARCHAR(32), verification_status VARCHAR(32), "
                 + "verification_source VARCHAR(64), verification_remark VARCHAR(512), version BIGINT, "
+                + "project_name VARCHAR(128), project_address VARCHAR(255), building_no VARCHAR(64), unit_no VARCHAR(64), room_no VARCHAR(64), physical_identity_key VARCHAR(64) UNIQUE, physical_address_guard_key VARCHAR(64) UNIQUE, physical_identity_origin VARCHAR(32), seller_first_actor BIGINT, seller_first_broker BIGINT, seller_first_company BIGINT, seller_first_store BIGINT, seller_first_owner_source_id BIGINT, seller_first_attestation_ref VARCHAR(36), seller_first_source_revision BIGINT, seller_first_bound_ms BIGINT, seller_first_command_hash VARCHAR(64), "
                 + "created_at TIMESTAMP NULL, updated_at TIMESTAMP NULL, deleted INT DEFAULT 0)");
         jdbc.execute("CREATE TABLE listing_asset ("
                 + "id BIGINT NOT NULL AUTO_INCREMENT, listing_id BIGINT NOT NULL, asset_type VARCHAR(32) NOT NULL, "

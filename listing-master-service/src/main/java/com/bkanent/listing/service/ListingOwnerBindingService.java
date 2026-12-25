@@ -17,6 +17,9 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.sql.Timestamp;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.HexFormat;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.UUID;
@@ -71,17 +74,22 @@ public class ListingOwnerBindingService {
         var prepared = read.execute(tx -> {
             delists.requireOwnedListing(id, OPERATION, false);
             Receipt previous = replay(id, actor, request);
-            if (previous != null) return new Preparation(previous, null);
+            if (previous != null) return new Preparation(previous, null,null);
             var draft = delists.readDraftFacts(id, OPERATION);
             requireEditable(draft, request);
-            return new Preparation(null, draft);
+            return new Preparation(null,draft,physical(id));
         });
         if (prepared.replay() != null) return prepared.replay();
 
         // Customer 核验在事务和房源锁外。解除关联无需读取外域档案。
         Long owner = request.ownerCustomerId();
-        long proofExpiry = owner == null ? Long.MAX_VALUE
-                : customers.verifyForListingOwnerBinding(id, request.expectedVersion(), owner, request.requestId());
+        boolean canFirst=owner!=null&&prepared.physical().key()!=null&&prepared.physical().firstActor()==null;
+        String facts=canFirst?bindingFacts(id,request,prepared.physical().key()):null;
+        var formal=canFirst?customers.verifyFormalOwner(OPERATION,request.requestId(),facts,id,request.expectedVersion(),
+                owner,ListingSellerAttribution.company()):null;
+        if(canFirst&&formal==null) throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+        long proofExpiry=owner==null?Long.MAX_VALUE:canFirst?formal.expiresAt():
+                customers.verifyForListingOwnerBinding(id,request.expectedVersion(),owner,request.requestId());
         try {
             return write.execute(tx -> {
                 outbox.lock(id);
@@ -90,9 +98,11 @@ public class ListingOwnerBindingService {
                 if (previous != null) return previous;
                 var draft = delists.readDraftFacts(id, OPERATION);
                 requireEditable(draft, request);
-                if (!draft.equals(prepared.draft())) throw LISTING_VERSION_CONFLICT.failure();
+                if (!draft.equals(prepared.draft())||!physical(id).equals(prepared.physical())) throw LISTING_VERSION_CONFLICT.failure();
                 requireLiveProof(proofExpiry);
                 Receipt receipt = save(id, actor, draft, request);
+                if(formal!=null&&formal.attestationRef()!=null)
+                    ListingSellerAttribution.appendFirst(jdbc,id,Long.parseLong(receipt.resultingVersion()),prepared.physical().key(),owner,formal,facts);
                 outbox.publishCurrent(id);
                 requireLiveProof(proofExpiry);
                 return receipt;
@@ -191,7 +201,22 @@ public class ListingOwnerBindingService {
         return value == null ? null : value.toString();
     }
 
-    private record Preparation(Receipt replay, ManagedDraft draft) { }
+    private record Physical(String key,Long firstActor){}
+    private Physical physical(long id) {
+        var rows=jdbc.query("SELECT physical_identity_key,seller_first_actor FROM listing_info WHERE id=? AND deleted=0",
+                (r,n)->new Physical(r.getString(1),r.getObject(2,Long.class)),id);
+        if(rows.size()!=1) throw LISTING_VERSION_CONFLICT.failure();
+        return rows.get(0);
+    }
+    private static String bindingFacts(long id,ListingOwnerConfirmRequest request,String key) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(
+                ("physical-owner-binding:v1\u001f"+id+"\u001f"+request.expectedVersion()+"\u001f"+
+                 request.expectedDelistRecordId()+"\u001f"+request.ownerCustomerId()+"\u001f"+request.requestId()+"\u001f"+key)
+                        .getBytes(StandardCharsets.UTF_8)));
+        } catch(java.security.NoSuchAlgorithmException failure) {throw new IllegalStateException(failure);}
+    }
+    private record Preparation(Receipt replay,ManagedDraft draft,Physical physical) { }
 
     public record Receipt(String listingId, String requestId, String changeId, String delistRecordId,
                           String previousOwnerCustomerId, String ownerCustomerId, String listingStatus,

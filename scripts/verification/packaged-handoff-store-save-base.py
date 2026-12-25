@@ -63,7 +63,7 @@ while True:
         if time.monotonic()>=until: raise
         time.sleep(.6)
 listing=call('/listings',{'ownerCustomerId':70001,'requestId':'store-save-source','title':'隔离在售房源',
-  'address':'合成地址','communityName':'合成小区','districtCode':'440106','layout':'3室2厅','area':100,'totalPrice':100},owner)
+  'address':'合成地址','communityName':'合成小区','districtCode':'440106','layout':'3室2厅','area':100,'totalPrice':100, 'projectName':'packaged-handoff-store-save-base合成项目','projectAddress':'packaged-handoff-store-save-base合成项目地址','buildingNo':'1栋','unitNo':'无单元','roomNo':str('store-save-source')},owner)
 root=f"/listings/{listing['id']}/listing-applications"
 created=call(root,{'requestId':'store-save-listing-submit','expectedVersion':0},owner)
 approved=call(root+'/'+created['applicationId']+'/review',{'requestId':'store-save-listing-approve',

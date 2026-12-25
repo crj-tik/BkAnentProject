@@ -60,6 +60,7 @@ class CustomerPersonRegistrationTest {
              person_id CHAR(36),role_code VARCHAR(16),archived_by_user_id BIGINT,archived_ms BIGINT,archive_attestation_id CHAR(36))
             """);
         jdbc.execute("CREATE TABLE customer_person_identity(person_id CHAR(36) PRIMARY KEY,canonical_profile_id BIGINT UNIQUE,current_attestation_id CHAR(36))");
+        jdbc.execute("CREATE TABLE customer_owner_source_confirmation(profile_id BIGINT NOT NULL,identity_revision BIGINT NOT NULL,canonical_attestation_id VARCHAR(36) NOT NULL,person_id VARCHAR(36) NOT NULL,source_fingerprint BINARY(32) NOT NULL,verified_by_user_id BIGINT NOT NULL,verified_at_ms BIGINT NOT NULL,PRIMARY KEY(profile_id,identity_revision,canonical_attestation_id))");
         jdbc.execute("""
             CREATE TABLE customer_person_registration_receipt(actor_user_id BIGINT,request_id VARCHAR(96),request_hash BINARY(32),
              role_code VARCHAR(16),mode_code VARCHAR(16),broker_id BIGINT,receipt_id CHAR(36) UNIQUE,result_state VARCHAR(32),
@@ -117,6 +118,29 @@ class CustomerPersonRegistrationTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM customer_person_source WHERE person_id<>provisional_person_id AND archived_by_user_id=22",Integer.class)).isOne();
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM customer_person_registration_receipt",Integer.class)).isEqualTo(2);
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM customer_profile_role WHERE (profile_id=1 AND owner_user_id=21 AND role_code='OWNER') OR (profile_id=2 AND owner_user_id=22 AND role_code='CUSTOMER')",Integer.class)).isEqualTo(2);
+    }
+
+    @Test void archivedOwnerRequiresItsOwnCurrentVersionBeforeAttribution() {
+        try(var b=scope(22,42,51,attest)){
+            registration.register(check("canonical-buyer","CUSTOMER",2,151,"Synthetic Person"));
+        }
+        assertThat(identity.currentFormalOwnerEvidence(1,51)).isNull();
+        try(var a=scope(21,41,51,attest)){
+            assertThat(registration.register(check("own-owner-verified","OWNER",1,151,"Synthetic Person")).status()).isEqualTo("IDENTITY_ARCHIVED");
+        }
+        var proof=identity.currentFormalOwnerEvidence(1,51);
+        assertThat(proof).isNotNull();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM customer_identity_attestation",Integer.class)).isOne();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM customer_owner_source_confirmation WHERE profile_id=1",Integer.class)).isOne();
+        // 当前源身份修订变化后旧核验证据只作为历史；不得由共同人员姓名替代当前核实。
+        jdbc.update("UPDATE customer_profile SET identity_revision=identity_revision+1 WHERE id=1");
+        assertThat(identity.currentFormalOwnerEvidence(1,51)).isNull();
+        try(var a=scope(21,41,51,attest)){
+            registration.register(check("own-owner-reverified","OWNER",1,151,"Synthetic Person"));
+        }
+        assertThat(identity.currentFormalOwnerEvidence(1,51)).isEqualTo(proof);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM customer_owner_source_confirmation WHERE profile_id=1",Integer.class)).isEqualTo(2);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM customer_identity_attestation",Integer.class)).isOne();
     }
 
     @Test void onePersonTwoRolesMultipleSourceOwnersAndCurrentProofOnly(){

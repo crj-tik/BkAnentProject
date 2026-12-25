@@ -130,8 +130,73 @@ public class CustomerIdentityAttestationService {
         var targetRole=people.currentRole(target,targetProfile.role());
         people.requireSameCompany(id,target,targetRole);
         people.archiveOwnSource(id,role,target,targetProfile.role(),proof.id());
+        // 1.7 归档本源实际核验的身份版本；既有唯一证件证明仍只有原件。
+        if ("OWNER".equals(role)) recordOwnerSourceConfirmation(id,profile,proof.id());
         AuthzRequestScope.requireOperation(ATTEST);
         return "IDENTITY_ARCHIVED";
+    }
+
+    private void recordOwnerSourceConfirmation(long id, Profile profile, String proof) {
+        var sources = jdbc.queryForList("SELECT person_id FROM customer_person_source WHERE profile_id=? AND role_code='OWNER' AND person_id<>provisional_person_id", String.class,id);
+        if (sources.size()!=1) throw conflict();
+        var current = jdbc.queryForList("""
+            SELECT person_id FROM customer_owner_source_confirmation
+            WHERE profile_id=? AND identity_revision=? AND canonical_attestation_id=? FOR UPDATE
+            """,String.class,id,profile.revision(),proof);
+        if (current.isEmpty()) {
+            jdbc.update("""
+                INSERT INTO customer_owner_source_confirmation(profile_id,identity_revision,canonical_attestation_id,
+                    person_id,source_fingerprint,verified_by_user_id,verified_at_ms)
+                VALUES (?,?,?,?,?,?,?)
+                """,id,profile.revision(),proof,sources.get(0),fingerprint(id,profile),
+                AuthzRequestScope.actorId(),System.currentTimeMillis());
+        } else if (current.size()!=1 || !sources.equals(current)) throw conflict();
+    }
+
+    /** 仅供已验证 Listing 当前原 OWNER 窄操作调用，不授予原档资料读取或新版签约资格。 */
+    public record FormalOwnerSourceEvidence(String attestationRef,long identityRevision) {}
+
+    public String currentFormalOwnerEvidence(long id,long company) {
+        var evidence=currentFormalOwnerSourceEvidence(id,company);
+        return evidence==null?null:evidence.attestationRef();
+    }
+
+    public FormalOwnerSourceEvidence currentFormalOwnerSourceEvidence(long id, long company) {
+        var origins=jdbc.queryForList("""
+            SELECT company_id FROM customer_profile_creation_origin WHERE profile_id=?
+            UNION SELECT company_id FROM customer_profile_original_store WHERE profile_id=?
+            """,Long.class,id,id);
+        if (origins.size()>1 || (!origins.isEmpty() && !Objects.equals(origins.get(0),company))) throw denied();
+        // 原公司未证实或原档仍未核验，保留普通资料但不能记正式首归属。
+        if (origins.isEmpty()) return null;
+        var sources=jdbc.query("""
+            SELECT name,profile_type,identity_revision FROM customer_profile
+             WHERE id=? AND deleted=0 AND profile_type='OWNER'
+            """,(r,n)->new Profile(r.getString(1),r.getString(2),r.getLong(3)),id);
+        if (sources.size()!=1) throw denied();
+        var source=sources.get(0);
+        var direct=find(id);
+        if (direct!=null) {
+            checkKey(false);
+            return MessageDigest.isEqual(direct.profile(),fingerprint(id,source))?new FormalOwnerSourceEvidence(direct.id(),source.revision()):null;
+        }
+        record Archived(String person,String proof,byte[] fingerprint){}
+        var archived=jdbc.query("""
+            SELECT s.person_id,i.current_attestation_id,c.source_fingerprint
+              FROM customer_person_source s JOIN customer_person_identity i ON i.person_id=s.person_id
+              JOIN customer_owner_source_confirmation c ON c.profile_id=s.profile_id AND c.person_id=s.person_id
+                AND c.identity_revision=? AND c.canonical_attestation_id=i.current_attestation_id
+             WHERE s.profile_id=? AND s.role_code='OWNER' AND s.person_id<>s.provisional_person_id
+               AND s.archived_by_user_id IS NOT NULL AND s.archived_ms IS NOT NULL AND s.archive_attestation_id IS NOT NULL
+            """,(r,n)->new Archived(r.getString(1),r.getString(2),r.getBytes(3)),source.revision(),id);
+        if (archived.isEmpty()) return null;
+        if (archived.size()!=1) throw conflict();
+        var row=archived.get(0);
+        checkKey(false);
+        String verifiedName=verifiedNameForPerson(row.person());
+        // 同一人员的另一角色仅证明共同身份；本 OWNER 原源必须另有当前真实核验记录。
+        return verifiedName!=null && name(verifiedName).equals(name(source.name()))
+                && MessageDigest.isEqual(row.fingerprint(),fingerprint(id,source))?new FormalOwnerSourceEvidence(row.proof(),source.revision()):null;
     }
 
     @Transactional

@@ -35,6 +35,7 @@ import org.mybatis.spring.SqlSessionTemplate;
 import org.mybatis.spring.transaction.SpringManagedTransactionFactory;
 import org.springframework.beans.factory.support.StaticListableBeanFactory;
 import org.springframework.http.MediaType;
+import com.bkanent.listing.customer.CustomerProfileVerifyClient;
 import org.springframework.http.HttpMethod;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
@@ -96,10 +97,12 @@ abstract class ListingRegistrationHttpFixture extends ListingApplicationH2Fixtur
                 session.getMapper(ListingPrivateInfoMapper.class), domain, encryption));
         var identity = new ListingRagIdentity(new ListingRagProperties(),
                 new StaticListableBeanFactory().getBeanProvider(RagPrincipalRpcService.class));
-        management = transactional(new ListingManagementServiceImpl(domain, new ListingConverter(), null,
+        var rawManagement = new ListingManagementServiceImpl(domain, new ListingConverter(), null,
                 new ListingKnowledgeDocumentAssembler(), outbox, identity,
                 session.getMapper(ListingPriceRecordMapper.class), history, receipts, customer, assets,
-                privateInfo, tx.getTransactionManager(), session.getMapper(ListingCorrectionRecordMapper.class)));
+                privateInfo, tx.getTransactionManager(), session.getMapper(ListingCorrectionRecordMapper.class));
+        org.springframework.test.util.ReflectionTestUtils.setField(rawManagement,"physicalJdbc",jdbc);
+        management=transactional(rawManagement);
         authority = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var ingress = new ListingAuthorizationProperties();
         ingress.setEnabled(true);
@@ -112,12 +115,12 @@ abstract class ListingRegistrationHttpFixture extends ListingApplicationH2Fixtur
                         new ListingMarketingCandidateController(candidates))
                 .setControllerAdvice(new ListingRagExceptionHandler(), new AuthzRestExceptionHandler())
                 .addFilters(new ListingAuthorizationIngressFilter(ingress)).build();
-        when(customer.verifyForListingRegistration(anyLong(), anyString(), anyString())).thenAnswer(invocation -> {
+        when(customer.verifyFormalOwner(anyString(),anyString(),anyString(),nullable(Long.class),nullable(Long.class),anyLong(),anyLong())).thenAnswer(invocation -> {
             assertFalse(TransactionSynchronizationManager.isActualTransactionActive(), "远程核验必须在写事务外");
             var context = AuthzRequestScope.requireCurrent().context();
             assertNull(context.runId(), "普通管理 HTTP 不伪造 Agent run");
             assertNull(context.sessionId(), "普通管理 HTTP 不伪造会话");
-            return Instant.now().getEpochSecond() + 60;
+            return new CustomerProfileVerifyClient.FormalOwnerEvidence("00000000-0000-0000-0000-000000000017",Instant.now().getEpochSecond()+60,17L);
         });
     }
 
@@ -125,12 +128,12 @@ abstract class ListingRegistrationHttpFixture extends ListingApplicationH2Fixtur
         return new ListingUpsertRequest(41L, 901L, requestId, "广州测试房源", "广州市天河区测试路1号",
                 "测试小区", "440106", "3室2厅", new BigDecimal("88.50"), new BigDecimal("320.25"),
                 "中层", "精装", "", "地铁", "测试业主", certificate, null, null,
-                List.of("image://front"), List.of("plan://layout"), List.of("video://tour"));
+                List.of("image://front"), List.of("plan://layout"), List.of("video://tour"),"测试小区","测试楼盘地址1号","1栋","无单元",requestId==null?"合成无键号":requestId);
     }
 
     MockHttpServletRequestBuilder signed(ListingUpsertRequest request) throws Exception {
         return signed(json.writeValueAsBytes(request), List.of(CREATE, "customer.read"),
-                Map.of("BROKER", 41L, "STORE", 8L));
+                Map.of("BROKER", 41L, "STORE", 8L,"COMPANY",100L,"ORG_STORE",88L));
     }
 
     MockHttpServletRequestBuilder signed(byte[] body, List<String> operations, Map<String, Long> identities) {

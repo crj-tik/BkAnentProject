@@ -140,9 +140,12 @@ print('CUSTOMER_IDENTITY13_NATIVE_REAL_TWO_UNVERIFIED_DRAFTS_ONE_DOCUMENT_ATTEST
 # 两经纪分别用其本人真实业主和在售房源；不使用对方源或增加房源读权来通过测试。
 def approved_house(actor,suffix,mobile):
     owner=int(call('POST','/customers',actor,{'profileType':'OWNER','name':'合成十三业主'+suffix,'mobile':mobile})['id'])
+    # 原带看契约不变；新正式房源必须先在原本人业主档案完成真实核验。
+    proof=attest(owner,'合成十三业主'+suffix,135 if suffix=='a' else 136,actor)
+    assert proof['status']=='DOCUMENT_CHECK_RECORDED' and proof['attestationId']
     house=call('POST','/listings',actor,{'ownerCustomerId':owner,'requestId':'identity13-register-'+suffix,
         'title':'临客十三合成房源'+suffix,'address':'隔离地址'+suffix,'communityName':'隔离小区','districtCode':'440106',
-        'layout':'2室','area':85,'totalPrice':100})
+        'layout':'2室','area':85,'totalPrice':100, 'projectName':'packaged-customer-identity13-native合成项目','projectAddress':'packaged-customer-identity13-native合成项目地址','buildingNo':'1栋','unitNo':'无单元','roomNo':str('identity13-register-' + suffix)})
     lid=int(house['id']);ver=int(house['version']);path=f'/listings/{lid}';app_path=path+'/listing-applications'
     app=call('POST',app_path,actor,{'requestId':'identity13-apply-'+suffix,'expectedVersion':ver})
     approved=call('POST',app_path+'/'+app['applicationId']+'/review',reviewer,

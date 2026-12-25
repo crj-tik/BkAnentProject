@@ -235,7 +235,7 @@ profile = call("/customers", {"profileType": "OWNER", "name": "推广隔离合�
                               "mobile": "00000000763"}, owner)
 listing = call("/listings", {"ownerCustomerId": profile["id"], "requestId": "promotion76-listing",
      "title": "推广隔离房源", "address": "合成地址", "communityName": "合成小区",
-     "districtCode": "440106", "layout": "2室", "area": 80, "totalPrice": 100}, owner)
+     "districtCode": "440106", "layout": "2室", "area": 80, "totalPrice": 100, 'projectName':'packaged-promotion76-native合成项目','projectAddress':'packaged-promotion76-native合成项目地址','buildingNo':'1栋','unitNo':'无单元','roomNo':str('promotion76-listing')}, owner)
 lid = int(listing["id"])
 path = f"/listings/{lid}/listing-applications"
 opened = call(path, {"requestId": "promotion76-submit", "expectedVersion": int(listing["version"])}, owner)

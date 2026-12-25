@@ -36,6 +36,13 @@ public interface CustomerProfileVerifyRpcService {
         throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
     }
 
+    /** 物理房原业务绑定仅核实本次已有 OWNER 访问权限及当前正式身份证据，不返回身份资料。 */
+    default ListingFormalOwnerVerifyReceipt verifyForListingFormalOwner(
+            com.bkanent.common.rag.ListingFormalOwnerVerifyRequest request,
+            RagAuthEnvelope authentication, AuthzResponse authorization) {
+        throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+    }
+
     /** 首次登记专用，不以虚构房源或会话编号调用既有协议。 */
     default ListingSubmissionOwnerVerifyReceipt verifyForListingRegistration(ListingRegistrationOwnerVerifyRequest request,
                                                                              RagAuthEnvelope authentication,

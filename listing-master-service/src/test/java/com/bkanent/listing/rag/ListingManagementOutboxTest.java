@@ -49,7 +49,7 @@ class ListingManagementOutboxTest {
         when(outbox.publishCurrent(11L)).thenReturn(event);
         when(receipts.find(anyLong(), anyString(), anyString())).thenReturn(Optional.empty());
         when(receipts.requestHash(any())).thenReturn(new byte[32]);
-        when(ownerVerify.verifyForListingRegistration(eq(55L), anyString(), anyString())).thenReturn(Long.MAX_VALUE);
+        when(ownerVerify.verifyFormalOwner(eq("listing.create"),anyString(),anyString(),isNull(),isNull(),eq(55L),anyLong())).thenReturn(new CustomerProfileVerifyClient.FormalOwnerEvidence("00000000-0000-0000-0000-000000000017",Long.MAX_VALUE,17L));
         when(identity.requireReader(any())).thenReturn(new com.bkanent.common.rag.AuthRagPrincipal(7L,"ADMIN",true,true,Long.MAX_VALUE));
         var service = managementService(domain, search, outbox, identity, ownerVerify, receipts);
         var entity = new ListingEntity(); entity.setDeleted(0); entity.setId(11L); entity.setBrokerId(9L);
@@ -60,15 +60,15 @@ class ListingManagementOutboxTest {
         when(domain.save(any())).thenAnswer(call -> { ((ListingEntity)call.getArgument(0)).setId(11L); return true; });
         when(domain.update(any(ListingEntity.class), any())).thenReturn(true);
         when(domain.update(isNull(), any())).thenReturn(true);
-        var request = new ListingUpsertRequest(9L, 55L, null, "title", "address", null, null, "layout",
+        var request = new ListingUpsertRequest(9L, 55L, null, "title", "address", "合成小区", "440106", "layout",
                 BigDecimal.ONE, BigDecimal.TEN, "floor", "decoration", "school", "traffic", "owner",
-                "certificate", "certificateUrl", "contractUrl", List.of(), List.of(), List.of());
+                "certificate", "certificateUrl", "contractUrl", List.of(), List.of(), List.of(),"项目","项目地址","1栋","无单元","101号");
         try (var authz = ListingAuthzScopeFixture.open(false,
                 List.of("listing.create", "listing.update.own", "listing.status.update.own", "listing.assets.bind.own",
                         "listing.ocr.own", "listing.verify.own", "listing.delete.own"),
                 List.of("listing.create", "listing.update.own", "listing.status.update.own", "listing.assets.bind.own",
                         "listing.ocr.own", "listing.verify.own", "listing.delete.own"),
-                java.util.Map.of("BROKER", 9L))) {
+                java.util.Map.of("BROKER",9L,"COMPANY",100L,"ORG_STORE",88L))) {
             try (var credentials = ListingRagCredentialContext.open(
                     new com.bkanent.common.rag.RagCredentialContext("test-access"))) {
         service.createListing(request);

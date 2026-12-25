@@ -76,7 +76,7 @@ if phase == "create":
     B, L, R = [row["accessToken"] for row in (buyer, listing_reviewer, signing_reviewer)]
     row = call("/listings", {"ownerCustomerId": 70001, "requestId": "inbox-listing", "title": "隔离通知房源",
         "address": "隔离合成地址", "communityName": "隔离合成小区", "districtCode": "440106",
-        "layout": "4室2厅", "area": 200, "totalPrice": 950}, S)
+        "layout": "4室2厅", "area": 200, "totalPrice": 950, 'projectName':'packaged-appointment-inbox-probe合成项目','projectAddress':'packaged-appointment-inbox-probe合成项目地址','buildingNo':'1栋','unitNo':'无单元','roomNo':str('inbox-listing')}, S)
     path = "/listings/" + str(row["id"])
     app = call(path + "/listing-applications", {"requestId": "inbox-application", "expectedVersion": 0}, S)
     active = call(path + "/listing-applications/" + app["applicationId"] + "/review",

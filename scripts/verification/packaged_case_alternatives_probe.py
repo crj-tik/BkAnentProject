@@ -16,7 +16,7 @@ def verify(request, owner, reviewer, foreign, other_broker, converted, registrat
 
     def listed(key, district, actor=owner, owner_customer=70001, approve=True):
         data = {**registration, "requestId": f"alternative-create-{key}", "districtCode": district,
-                "ownerCustomerId": owner_customer, "title": f"隔离候选{key}", "address": f"合成候选{key}，非真实地址"}
+                "ownerCustomerId": owner_customer, "title": f"隔离候选{key}", "address": f"合成候选{key}，非真实地址", "roomNo":f"alternative-{key}"}
         fresh = request("POST", "/listings", data, actor)
         assert fresh["status"] == "PENDING_REVIEW"
         listing = str(fresh["id"])

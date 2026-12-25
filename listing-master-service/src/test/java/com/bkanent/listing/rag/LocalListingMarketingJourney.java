@@ -15,7 +15,7 @@ import static org.junit.jupiter.api.Assertions.*;
 /** No seeded listing facts: all business writes go through signed management HTTP on the same database. */
 public final class LocalListingMarketingJourney extends ListingRegistrationHttpFixture {
     private static final String OWNER = "42";
-    private static final Map<String, Long> IDENTITIES = Map.of("BROKER", 41L, "STORE", 8L, "COMPANY", 100L);
+    private static final Map<String, Long> IDENTITIES = Map.of("BROKER", 41L, "STORE", 8L, "COMPANY", 100L, "ORG_STORE", 88L);
     private final long id;
 
     public LocalListingMarketingJourney() throws Exception {
@@ -82,11 +82,11 @@ public final class LocalListingMarketingJourney extends ListingRegistrationHttpF
     }
 
     private long registerAndApproveReplacement(String key, String actor, long broker, String price) throws Exception {
-        var identity = Map.of("BROKER", broker, "STORE", 8L, "COMPANY", 100L);
+        var identity = Map.of("BROKER", broker, "STORE", 8L, "COMPANY", 100L, "ORG_STORE", 88L);
         var payload = new ListingUpsertRequest(broker, 901L, key + "-register", "广州联验房源 " + key,
                 "广州市天河区测试路 " + key, "测试小区 " + key, "440106", "2室1厅", new BigDecimal("62.50"),
                 new BigDecimal(price), "中层", "简装", "", "", "测试业主", null, null, null,
-                List.of(), List.of(), List.of());
+                List.of(), List.of(), List.of(),"联验项目","联验项目地址","1栋","无单元",key);
         var register = accepted(registrationMvc.perform(signedAs(json.writeValueAsBytes(payload), List.of(CREATE, "customer.read"),
                 identity, "/listings", false, actor, HttpMethod.POST)).andReturn());
         long replacement = register.path("id").asLong();

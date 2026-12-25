@@ -232,6 +232,51 @@ public class CustomerProfileVerifyClient {
                         rpcId, registrationCommandId, registrationFactsHash, ownerCustomerId, evidenceHash)).expiresAtEpochSecond();
     }
 
+    public record FormalOwnerEvidence(String attestationRef,long expiresAt,Long sourceIdentityRevision) {
+        public FormalOwnerEvidence {if((attestationRef==null)!=(sourceIdentityRevision==null)||sourceIdentityRevision!=null&&sourceIdentityRevision<0) throw new IllegalArgumentException("Missing source proof version");}
+        public FormalOwnerEvidence(String attestationRef,long expiresAt){this(attestationRef,expiresAt,null);}
+    }
+
+    /** 仅现有房源登记/明确原房源结构化绑定使用，不变更普通核验或原交易协议。 */
+    public FormalOwnerEvidence verifyFormalOwner(String operation,String commandId,String factsHash,
+            Long listingId,Long listingVersion,long ownerCustomerId,long company) {
+        if(customerProfileVerify==null || !StringUtils.hasText(keyId) || !StringUtils.hasText(secret)
+                || secret.getBytes(StandardCharsets.UTF_8).length<32) throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+        try {
+            var authorization=AuthzRequestScope.requireCurrent();
+            var context=authorization.context();
+            if(!CALLER.equals(context.audience()) || context.runId()!=null || context.sessionId()!=null
+                    || context.companyId()==null || context.companyId()!=company) throw new RagException(RagErrorCode.FORBIDDEN);
+            AuthzRequestScope.requireOperation(operation);
+            if(!AuthzRequestScope.hasOperation("customer.read.all")) AuthzRequestScope.requireOperation("customer.read");
+            long now=Instant.now().getEpochSecond();
+            long expiry=Math.min(now+RagAuthEnvelope.MAX_TTL_SECONDS,
+                    AuthzDeadlines.effectiveDeadline(context,authorization.snapshot(),authorization.freshness())-1);
+            if(expiry<=now) throw new RagException(RagErrorCode.AUTHENTICATION_EXPIRED);
+            var request=new com.bkanent.common.rag.ListingFormalOwnerVerifyRequest(1,UUID.randomUUID().toString(),operation,
+                    commandId,factsHash,listingId,listingVersion,ownerCustomerId,company,AuthzCanonicalHash.signedResponseHash(authorization));
+            String hash=RagCanonicalHash.requestHash(request);
+            byte[] signingSecret=secret.getBytes(StandardCharsets.UTF_8);
+            var envelope=RagRequestSigner.sign(new RagAuthEnvelope(1,keyId,AUDIENCE,CALLER,RagOperation.READ,
+                    request.requestId(),hash,RagActorMode.USER,context.actorId(),now,expiry,null,null),signingSecret);
+            var answer=customerProfileVerify.verifyForListingFormalOwner(request,envelope,authorization);
+            if(answer==null || answer.proof()==null || answer.proof().expiresAtEpochSecond()!=expiry
+                    || answer.proof().issuedAtEpochSecond()<now || answer.proof().actorMode()!=RagActorMode.USER
+                    || !context.actorId().equals(answer.proof().actorId()))
+                throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+            RagRequestSigner.verify(answer.proof(),RagCanonicalHash.listingFormalOwnerProofHash(hash,answer.accessible(),answer.attestationRef(),answer.sourceIdentityRevision()),
+                    CALLER,RagOperation.READ,request.requestId(),null,new RagSigningKey(keyId,AUDIENCE,null,Set.of(RagOperation.READ),signingSecret),Instant.now());
+            if(!answer.accessible()) throw new RagException(RagErrorCode.FORBIDDEN,"ownerProfile");
+            return new FormalOwnerEvidence(answer.attestationRef(),expiry,answer.sourceIdentityRevision());
+        } catch(RagException failure) {throw failure;}
+        catch(AuthzException failure) {throw new RagException(switch(failure.code()){
+            case EXPIRED -> RagErrorCode.AUTHENTICATION_EXPIRED;
+            case PERMISSION_DENIED -> RagErrorCode.FORBIDDEN;
+            default -> RagErrorCode.AUTHENTICATION_FAILED;
+        });}
+        catch(RuntimeException failure) {throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);}
+    }
+
     private ListingSubmissionOwnerVerifyReceipt verifyForListingCommand(String operation, BiFunction<String, String, Object> selector) {
         if (customerProfileVerify == null || !StringUtils.hasText(keyId) || !StringUtils.hasText(secret)
                 || secret.getBytes(StandardCharsets.UTF_8).length < 32) {

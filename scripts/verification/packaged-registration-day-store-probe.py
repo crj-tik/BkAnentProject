@@ -66,7 +66,8 @@ def main():
     key = {"after": "new", "next": "next", "replay": "first", "cold": "first",
            "wrong-body": "first", "closed-replay": "first"}.get(stage, stage)
     materials = {"ownerCustomerId": 70005 if stage == "next" else 70001, "requestId": f"fixture-day-store-{key}",
-                 "title": "可信日归属合成房源", "address": "隔离交易地址", "layout": "2室", "area": 70, "totalPrice": 100}
+                 "title": "可信日归属合成房源", "address": "隔离交易地址", "layout": "2室", "area": 70, "totalPrice": 100,
+                 "districtCode":"440106","projectName":"日归属合成项目","projectAddress":"日归属合成项目地址","buildingNo":"1栋","unitNo":"无单元","roomNo":str(key)}
     if stage == "wrong-body":
         materials["address"] = "不同的合成地址"
     status, reply = call("/listings", materials, token)

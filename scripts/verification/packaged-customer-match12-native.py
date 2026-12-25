@@ -52,9 +52,15 @@ for actor in (103,105):
 time.sleep(1.05)
 buyer=int(call('POST','/customers',a,{**body,'mobile':'00000007122'})['id'])
 owner=int(call('POST','/customers',a,{'profileType':'OWNER','name':'隔离合成卖方','mobile':'00000007123'})['id'])
+# 本次实际匹配仍使用原本人已正式核验业主的真上架房源。
+bare='99999919900101121'
+document=bare+'10X98765432'[sum(int(n)*i for n,i in zip(bare,[7,9,10,5,8,4,2,1,6,3,7,9,10,5,8,4,2]))%11]
+proof=call('POST',f'/customers/{owner}/identity-attestation',a,
+    {'documentName':'隔离合成卖方','documentNumber':document,'originalChecked':True})
+assert proof['status']=='DOCUMENT_CHECK_RECORDED' and proof['attestationId']
 house=call('POST','/listings',a,{'ownerCustomerId':owner,'requestId':'match12-origin-register',
     'title':'匹配隔离甲区合成房源','address':'匹配隔离甲区合成地址','communityName':'匹配隔离甲区合成小区',
-    'districtCode':'440106','layout':'2室','area':85,'totalPrice':100})
+    'districtCode':'440106','layout':'2室','area':85,'totalPrice':100, 'projectName':'packaged-customer-match12-native合成项目','projectAddress':'packaged-customer-match12-native合成项目地址','buildingNo':'1栋','unitNo':'无单元','roomNo':str('match12-origin-register')})
 lid=int(house['id']);ver=int(house['version'])
 app_path=f'/listings/{lid}/listing-applications'
 app=call('POST',app_path,a,{'requestId':'match12-origin-apply','expectedVersion':ver})

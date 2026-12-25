@@ -135,6 +135,8 @@ abstract class ListingDelistH2Fixture {
                   area,total_price,status,version,deleted,certificate_no,updated_at)
                 VALUES (?,41,123,901,'original title','original address','2BR',88.50,320.25,'ON_SALE',5,0,'private-cert',CURRENT_TIMESTAMP)
                 """, id);
+        var identity=new com.bkanent.listing.model.ListingPhysicalAddress("440106","合成楼盘","合成楼盘路1号","1栋","无单元",Long.toString(id));
+        jdbc.update("UPDATE listing_info SET district_code=?,project_name=?,project_address=?,building_no=?,unit_no=?,room_no=?,physical_identity_key=?,physical_address_guard_key=?,physical_identity_origin='NEW_REGISTRATION' WHERE id=?",identity.districtCode(),identity.projectName(),identity.projectAddress(),identity.buildingNo(),identity.unitNo(),identity.roomNo(),identity.key(),identity.addressGuardKey(),id);
     }
 
     @AfterEach void close() { db.close(); }

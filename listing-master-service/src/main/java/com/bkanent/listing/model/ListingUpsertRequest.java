@@ -50,6 +50,20 @@ public record ListingUpsertRequest(
         /** 业务属性：floorPlanUrls。 */
         List<String> floorPlanUrls,
         /** 业务属性：videoUrls。 */
-        List<String> videoUrls
+        List<String> videoUrls,
+        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL) String projectName,
+        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL) String projectAddress,
+        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL) String buildingNo,
+        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL) String unitNo,
+        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL) String roomNo
 ) {
+    // 旧构造/请求只供兼容反序列化和原回执重放，新增登记仍由服务端强制完整身份。
+    public ListingUpsertRequest(Long brokerId,Long ownerCustomerId,String requestId,String title,String address,
+            String communityName,String districtCode,String layout,BigDecimal area,BigDecimal totalPrice,String floorLevel,
+            String decoration,String schoolZone,String traffic,String ownerName,String certificateNo,String propertyCertificateUrl,
+            String contractUrl,List<String> imageUrls,List<String> floorPlanUrls,List<String> videoUrls) {
+        this(brokerId,ownerCustomerId,requestId,title,address,communityName,districtCode,layout,area,totalPrice,floorLevel,
+            decoration,schoolZone,traffic,ownerName,certificateNo,propertyCertificateUrl,contractUrl,imageUrls,floorPlanUrls,
+            videoUrls,null,null,null,null,null);
+    }
 }

@@ -36,7 +36,7 @@ public final class RagCanonicalHash {
             RagContextAuthorizedListingAssetWriteRequest.class,
             RagListingIndexRequest.class, MemoryRagSearchRequest.class,
             RagCandidateAuthorizationRequest.class, A2aBeaconBinding.class, ListingSubmissionOwnerVerifyRequest.class,
-            ListingApprovalOwnerCheckRequest.class, ListingOwnerBindingVerifyRequest.class, ListingRegistrationOwnerVerifyRequest.class, ListingSigningIdentityRequest.class, ListingSigningBuyerRequest.class, ListingSigningSellerRequest.class, ListingSigningCorrectionIdentityRequest.class, ListingViewingAppointmentRequest.class,
+            ListingApprovalOwnerCheckRequest.class, ListingOwnerBindingVerifyRequest.class, ListingRegistrationOwnerVerifyRequest.class, ListingFormalOwnerVerifyRequest.class, ListingSigningIdentityRequest.class, ListingSigningBuyerRequest.class, ListingSigningSellerRequest.class, ListingSigningCorrectionIdentityRequest.class, ListingViewingAppointmentRequest.class,
             ListingViewingAppointmentEligibilityRequest.class,
             ListingActualViewingCheckRequest.class, ListingDirectActualViewingCheckRequest.class, ListingTemporaryAppointmentRequest.class, ListingAppointmentHistoryRequest.class, ListingDirectInquiryVerifyRequest.class, ListingOwnerEntrustCheck.class, ListingAcceptedPublicationCheck.class, ListingTradeCaseStatusCheck.class);
     private static final Set<Class<?>> BUSINESS = Set.of(RagSearchRequest.class, RagRecallOptions.class,
@@ -60,6 +60,11 @@ public final class RagCanonicalHash {
     /** 签名结果绑定原命令摘要，不能把不匹配回执改成匹配。 */
     public static String listingApprovalOwnerProofHash(String requestHash, boolean matches) {
         return hash(encode("rag.listing-approval-owner-check-proof.v1", List.of(requestHash, matches), false));
+    }
+
+    /** 物理房归属核验结果签名包含实际原命令及证据标识，不能把未核实改成已核实。 */
+    public static String listingFormalOwnerProofHash(String requestHash,boolean accessible,String attestationRef,Long sourceIdentityRevision) {
+        return hash(encode("rag.listing-formal-owner-proof.v1",Arrays.asList(requestHash,accessible,attestationRef,sourceIdentityRevision),false));
     }
 
     /** Search omission and explicit effective defaults share a hash; all explicit illegal values reject. */
@@ -101,6 +106,11 @@ public final class RagCanonicalHash {
             return hash(encode("rag.listing-owner-binding-verify.v2", List.of(binding.contractVersion(),
                     binding.requestId(), binding.changeRequestId(), binding.listingId(), binding.listingVersion(),
                     binding.ownerCustomerId(), binding.authorizationEvidenceHash()), false));
+        }
+        if (request instanceof ListingFormalOwnerVerifyRequest formal) {
+            return hash(encode("rag.listing-formal-owner-check.v1",Arrays.asList(formal.contractVersion(),formal.requestId(),
+                formal.operation(),formal.commandId(),formal.factsHash(),formal.listingId(),formal.listingVersion(),
+                formal.ownerCustomerId(),formal.companyId(),formal.authorizationEvidenceHash()),false));
         }
         if (request instanceof ListingRegistrationOwnerVerifyRequest registration) {
             return hash(encode("rag.listing-registration-owner-verify.v2", List.of(registration.contractVersion(),

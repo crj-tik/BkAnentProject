@@ -63,7 +63,7 @@ if phase=='warm':
     owner,manager,history=map(login,('pilot-agent','pilot-exact-manager','pilot-history-manager'))
     baseline=call(SUMMARY,token=owner)
     row=call('/listings',{'ownerCustomerId':70001,'requestId':'native-exact-anomaly-listing','title':'隔离异常历史件',
-        'address':'隔离地址','communityName':'合成小区','districtCode':'440106','layout':'3室2厅','area':120,'totalPrice':100},owner)
+        'address':'隔离地址','communityName':'合成小区','districtCode':'440106','layout':'3室2厅','area':120,'totalPrice':100, 'projectName':'packaged-viewing-anomaly-native合成项目','projectAddress':'packaged-viewing-anomaly-native合成项目地址','buildingNo':'1栋','unitNo':'无单元','roomNo':str('native-exact-anomaly-listing')},owner)
     ls=int(row['id']); path=f'/listings/{ls}'
     applications=path+'/listing-applications'
     a=call(applications,{'requestId':'native-exact-anomaly-apply','expectedVersion':0},owner)
