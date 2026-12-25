@@ -252,6 +252,79 @@ class CustomerPersonRegistrationTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM customer_person_source WHERE person_id=?",Integer.class,person)).isEqualTo(3);
     }
 
+    @Test void actualSharedContactChangesOnlyConfirmedProjectionAndExactVersionReceipt() {
+        // 独立受控数据库型服务回归；原身份、角色、证据使用真实登记方法，远端仅测试替身。
+        try(var a=scope(21,41,51,attest)){registration.register(check("contact-owner","OWNER",1,151,"Synthetic Person"));}
+        try(var a=scope(22,42,51,attest)){registration.register(check("contact-buyer","CUSTOMER",2,151,"Synthetic Person"));}
+        jdbc.update("INSERT INTO customer_profile(id,profile_type,name,mobile,owner_user_id,broker_id,deleted,identity_revision) VALUES(6,'OWNER','Synthetic Person','+12025550156',22,42,0,0)");
+        jdbc.update("INSERT INTO customer_profile_role VALUES(6,'OWNER',22,42,1)");
+        jdbc.update("INSERT INTO customer_profile_original_store VALUES(6,51)");
+        try(var a=scope(22,42,51,attest)){registration.register(check("contact-owner-second","OWNER",6,151,"Synthetic Person"));}
+        jdbc.execute("""
+                CREATE TABLE customer_person_shared_contact(person_id VARCHAR(36) PRIMARY KEY,mobile VARCHAR(32),wechat_no VARCHAR(64),
+                    confirmed_version BIGINT,confirmed_by_user_id BIGINT,confirmed_ms BIGINT)
+                """);
+        jdbc.execute("""
+                CREATE TABLE customer_person_shared_contact_change(actor_user_id BIGINT,request_id VARCHAR(96),command_digest VARCHAR(64),
+                  person_id VARCHAR(36),source_profile_id BIGINT,listing_id BIGINT,listing_version BIGINT,company_id BIGINT,binding_ref VARCHAR(64),
+                  permission_revision BIGINT,prior_version BIGINT,resulting_version BIGINT,prior_confirmed BOOLEAN,prior_mobile VARCHAR(32),
+                  prior_wechat_no VARCHAR(64),new_mobile VARCHAR(32),new_wechat_no VARCHAR(64),recorded_ms BIGINT,PRIMARY KEY(actor_user_id,request_id))
+                """);
+        var actualPerson=jdbc.queryForObject("SELECT person_id FROM customer_person_source WHERE profile_id=1",String.class);
+        var before=jdbc.queryForList("SELECT id,profile_type,name,mobile,owner_user_id,broker_id,identity_revision FROM customer_profile ORDER BY id");
+        var proofBefore=jdbc.queryForList("SELECT profile_id,attestation_id,verified_by_user_id,verified_at_ms FROM customer_identity_attestation");
+        var readMock=mock(ListingInquiryVerifyClient.class);
+        String op=com.bkanent.common.rag.ListingOwnerContactReadRequest.OWN;
+        var proxy=new ProxyFactory(new CustomerOwnerContactService(jdbc,readMock,identity));
+        proxy.addAdvice(new TransactionInterceptor(new JdbcTransactionManager(database),new AnnotationTransactionAttributeSource()));
+        var service=(CustomerOwnerContactService)proxy.getProxy();
+        org.mockito.Mockito.when(readMock.readOwnerContact(org.mockito.ArgumentMatchers.anyLong(),org.mockito.ArgumentMatchers.anyList(),org.mockito.ArgumentMatchers.anyBoolean()))
+            .thenAnswer(call->{
+                long listing=call.getArgument(0),actor=com.bkanent.common.authz.AuthzRequestScope.actorId();
+                java.util.List<Long> sources=call.getArgument(1);
+                if(actor!=22&&actor!=21)throw new AuthzException(com.bkanent.common.authz.AuthzErrorCode.PERMISSION_DENIED);
+                long source=listing==100?1:6; // 同人两原OWNER源，当前房源经办不必是原档经办。
+                long now=java.time.Instant.now().getEpochSecond();
+                var auth=new com.bkanent.common.rag.RagAuthEnvelope(1,"fixture","customer-service","listing-master-service",
+                    com.bkanent.common.rag.RagOperation.READ,"proof","a".repeat(64),com.bkanent.common.rag.RagActorMode.USER,
+                    Long.toString(actor),now,now+20,null,null);
+                var own=sources.isEmpty()?java.util.List.<com.bkanent.common.rpc.ListingOwnerContactReadReply.Owned>of():
+                    java.util.List.of(new com.bkanent.common.rpc.ListingOwnerContactReadReply.Owned(listing,5,"Synthetic Listing","ON_SALE"));
+                if(!sources.isEmpty())assertThat(sources).containsExactly(1L,6L);
+                return new com.bkanent.common.rpc.ListingOwnerContactReadReply("proof",listing,5,source,51,actor,actor==22?42:41,true,
+                    com.bkanent.common.authz.AuthzRequestScope.hasOperation(op),own,auth);
+            });
+        CustomerOwnerContactService.View initial;
+        try(var b=scope(22,42,51,"customer.read")){
+            initial=service.read(100);
+            assertThat(initial.verifiedName()).isEqualTo("Synthetic Person");
+            assertThat(initial.contactStatus()).isEqualTo("UNCONFIRMED");assertThat(initial.mobile()).isNull();
+            assertThat(initial.canCorrect()).isFalse();
+            assertThatThrownBy(()->service.correct(100,new CustomerOwnerContactService.Command("no",Long.parseLong(initial.personVersion()),initial.bindingRef(),"+12025550188",null))).isInstanceOf(AuthzException.class);
+        }
+        var cmd=new CustomerOwnerContactService.Command("exact",Long.parseLong(initial.personVersion()),initial.bindingRef(),"+12025550188",null);
+        CustomerOwnerContactService.Receipt receipt;
+        try(var b=scope(22,42,51,op)){
+            receipt=service.correct(100,cmd);
+            assertThat(service.correct(100,cmd)).isEqualTo(receipt);
+            assertThat(receipt.personVersion()).isEqualTo(Long.toString(cmd.expectedPersonVersion()+1));
+            assertThatThrownBy(()->service.correct(100,new CustomerOwnerContactService.Command("other",cmd.expectedPersonVersion(),cmd.bindingRef(),"+12025550199",null))).isInstanceOf(AuthzException.class);
+            assertThatThrownBy(()->service.correct(100,new CustomerOwnerContactService.Command("exact",cmd.expectedPersonVersion(),cmd.bindingRef(),"+12025550199",null))).isInstanceOf(AuthzException.class);
+        }
+        try(var a=scope(21,41,51,"customer.read")){
+            var view=service.read(101);
+            assertThat(view.mobile()).isEqualTo("+12025550188");assertThat(view.contactStatus()).isEqualTo("CONFIRMED");
+            assertThat(view.bindingRef()).isNotEqualTo(initial.bindingRef());assertThat(view.personVersion()).isEqualTo(receipt.personVersion());
+            assertThat(view.myListings()).extracting(CustomerOwnerContactService.ListingView::listingId).containsExactly("101");
+        }
+        try(var foreign=scope(23,43,52,op)){
+            assertThatThrownBy(()->service.read(100)).isInstanceOf(AuthzException.class);
+        }
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM customer_person_shared_contact_change WHERE person_id=?",Integer.class,actualPerson)).isOne();
+        assertThat(jdbc.queryForList("SELECT id,profile_type,name,mobile,owner_user_id,broker_id,identity_revision FROM customer_profile ORDER BY id")).isEqualTo(before);
+        assertThat(jdbc.queryForList("SELECT profile_id,attestation_id,verified_by_user_id,verified_at_ms FROM customer_identity_attestation")).isEqualTo(proofBefore);
+    }
+
     private static com.bkanent.common.model.CustomerProfileDTO profile(long id,String role,String phone,long broker){
         return new com.bkanent.common.model.CustomerProfileDTO(id,role,"Synthetic Person",phone,null,null,"test",null,null,
                 null,null,null,null,broker,null,null);

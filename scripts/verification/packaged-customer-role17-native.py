@@ -53,7 +53,8 @@ def doc(seq):
     return bare+'10X98765432'[sum(int(n)*i for n,i in zip(bare,[7,9,10,5,8,4,2,1,6,3,7,9,10,5,8,4,2]))%11]
 def owner(t,key):
     name='合成十七原业主'+key
-    p=call('POST','/customers',t,{'profileType':'OWNER','name':name,'mobile':'+12025550170'})
+    mobile='+12025550190' if (w/'customer-role19-contact-fixture').exists() and t==b and key=='同一自然人' else '+12025550170'
+    p=call('POST','/customers',t,{'profileType':'OWNER','name':name,'mobile':mobile})
     return int(p['id']),name
 oa,na=owner(a,'同一自然人');ob,nb=owner(b,'同一自然人');oc,nc=owner(b,'独立人员')
 def attest(t,source,name,seq,key,expected='IDENTITY_CONFIRMED'):

@@ -459,6 +459,47 @@ public class ListingRagIdentity {
         }
     }
 
+    /** 绑定真实共享资料 HTTP 路径、用途与当前原签上下文，不把原档读权限或咨询权限转成写权。 */
+    public com.bkanent.common.authz.AuthzRequestScope.Scope openOwnerContactScope(
+            com.bkanent.common.rag.ListingOwnerContactReadRequest check,RagAuthEnvelope envelope,
+            com.bkanent.common.authz.AuthzResponse authorization,com.bkanent.common.authz.RequestBinding ingress,
+            java.util.Map<String,java.security.PublicKey> authorityKeys) {
+        if(check==null||envelope==null||authorization==null||ingress==null||
+                !"customer-service".equals(envelope.callerService())||!"customer-service".equals(ingress.audience())
+                ||!"gateway".equals(ingress.callerService())||!(check.correction()?"PUT":"GET").equals(ingress.method())
+                ||!ingress.query().isEmpty())throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
+        var context=authorization.context();
+        var path=com.bkanent.common.rag.ListingOwnerContactReadRequest.path(check.listingId());
+        if(!path.equals(ingress.originalPath())||!path.equals(ingress.targetPath())
+                ||ingress.runId()!=null||ingress.sessionId()!=null||context.runId()!=null||context.sessionId()!=null
+                ||!context.requestId().equals(ingress.requestId())||!context.nonce().equals(ingress.nonce())
+                ||!check.ingressHash().equals(com.bkanent.common.authz.AuthzCanonicalHash.requestBindingHash(ingress))
+                ||!context.requestHash().equals(com.bkanent.common.authz.AuthzCanonicalHash.resolveRequestHashFromDigest(check.credentialDigest(),ingress))
+                ||envelope.expiresAtEpochSecond()>com.bkanent.common.authz.AuthzDeadlines.effectiveDeadline(context,authorization.snapshot(),authorization.freshness()))
+            throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
+        var scope=openAuthorizedOperationScope(check,check.requestId(),check.authorizationEvidenceHash(),
+                envelope,authorization,authorityKeys,"customer.read","customer.read.all");
+        try {
+            com.bkanent.common.authz.AuthzRequestScope.requireOperation(
+                    com.bkanent.common.authz.AuthzRequestScope.hasOperation("listing.read.all")?"listing.read.all":"listing.read");
+            if(check.correction())com.bkanent.common.authz.AuthzRequestScope.requireOperation(
+                    com.bkanent.common.authz.AuthzRequestScope.hasOperation(com.bkanent.common.rag.ListingOwnerContactReadRequest.ALL)?
+                    com.bkanent.common.rag.ListingOwnerContactReadRequest.ALL:com.bkanent.common.rag.ListingOwnerContactReadRequest.OWN);
+            return scope;
+        }catch(RuntimeException failure){scope.close();throw failure;}
+    }
+
+    public RagAuthEnvelope signOwnerContact(RagAuthEnvelope original,com.bkanent.common.rpc.ListingOwnerContactReadReply result) {
+        var caller=properties.getTrustedCallers().get(original.keyId());long now=Instant.now().getEpochSecond();
+        if(caller==null||!"customer-service".equals(caller.getCallerService())||!"customer-service".equals(original.callerService())
+                ||original.actorMode()!=RagActorMode.USER||original.operation()!=RagOperation.READ)
+            throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
+        if(now>=original.expiresAtEpochSecond())throw new RagException(RagErrorCode.AUTHENTICATION_EXPIRED);
+        return RagRequestSigner.sign(new RagAuthEnvelope(1,original.keyId(),"customer-service",SERVICE,RagOperation.READ,
+                original.requestId(),com.bkanent.common.rag.RagCanonicalHash.listingOwnerContactProofHash(original.requestHash(),result),
+                RagActorMode.USER,original.actorId(),now,original.expiresAtEpochSecond(),null,null),bytes(caller.getSecret()));
+    }
+
     /** 校验普通咨询的原入口签名及两种用途权限，不把它降级为 Agent 或通用房源读取。 */
     public com.bkanent.common.authz.AuthzRequestScope.Scope openDirectInquiryScope(
             com.bkanent.common.rag.ListingDirectInquiryVerifyRequest request, RagAuthEnvelope envelope,

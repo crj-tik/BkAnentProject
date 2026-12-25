@@ -15,6 +15,9 @@ public interface ListingInquiryVerifyRpcService {
     ListingInquiryVerifyResponse verifyDirectInquiry(
             ListingDirectInquiryVerifyRequest request, RagAuthEnvelope authentication, AuthzResponse authorization);
 
+    ListingOwnerContactReadReply readOwnerContactBinding(com.bkanent.common.rag.ListingOwnerContactReadRequest request,
+            RagAuthEnvelope authentication,AuthzResponse authorization,RequestBinding ingress);
+
     /** 单独的委托用途，复用 Customer 与 Listing 已签连接；不借用买方咨询的授权。 */
     boolean checkOwnerEntrust(ListingOwnerEntrustCheck request, RagAuthEnvelope authentication,
                               AuthzResponse authorization, RequestBinding ingress);

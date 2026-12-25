@@ -144,6 +144,40 @@ public class ListingInquiryVerifyClient {
         }
     }
 
+    public com.bkanent.common.rpc.ListingOwnerContactReadReply readOwnerContact(long listingId,java.util.List<Long> sources,boolean correction) {
+        var auth=AuthzRequestScope.requireCurrent(); var origin=AuthzRequestScope.requireOriginalIngress();
+        if(listings==null||secret==null||secret.isBlank()||secret.getBytes(StandardCharsets.UTF_8).length<32)
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        long now=Instant.now().getEpochSecond(),expires=Math.min(now+15,
+                AuthzDeadlines.effectiveDeadline(auth.context(),auth.snapshot(),auth.freshness())-1);
+        if(expires<=now)throw new AuthzException(AuthzErrorCode.EXPIRED);
+        var input=new com.bkanent.common.rag.ListingOwnerContactReadRequest(1,UUID.randomUUID().toString(),listingId,sources,correction,
+                AuthzCanonicalHash.signedResponseHash(auth),AuthzCanonicalHash.requestBindingHash(origin.binding()),origin.credentialDigest());
+        var envelope=RagRequestSigner.sign(new RagAuthEnvelope(1,keyId,LISTING_SERVICE,CALLER_SERVICE,RagOperation.READ,
+                input.requestId(),RagCanonicalHash.requestHash(input),RagActorMode.USER,auth.context().actorId(),
+                now,expires,null,null),secret.getBytes(StandardCharsets.UTF_8));
+        try {
+            var result=listings.readOwnerContactBinding(input,envelope,auth,origin.binding());
+            if(result==null||result.proof()==null||result.listingId()!=listingId||result.sourceId()<=0||result.version()<0
+                    ||result.currentActor()<=0||result.currentBroker()<=0||!input.requestId().equals(result.requestId())
+                    ||!Long.valueOf(result.companyId()).equals(auth.context().companyId())||
+                    result.proof().actorMode()!=RagActorMode.USER||!auth.context().actorId().equals(result.proof().actorId())
+                    ||result.proof().issuedAtEpochSecond()<now||result.proof().expiresAtEpochSecond()!=expires)
+                throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+            RagRequestSigner.verify(result.proof(),RagCanonicalHash.listingOwnerContactProofHash(envelope.requestHash(),result),
+                    CALLER_SERVICE,RagOperation.READ,envelope.requestId(),null,
+                    new com.bkanent.common.rag.RagSigningKey(keyId,LISTING_SERVICE,null,java.util.Set.of(RagOperation.READ),secret.getBytes(StandardCharsets.UTF_8)),Instant.now());
+            return result;
+        }catch(RagException failure){
+            throw new AuthzException(switch(failure.code()){
+                case FORBIDDEN,NOT_FOUND->AuthzErrorCode.PERMISSION_DENIED;
+                case AUTHENTICATION_EXPIRED->AuthzErrorCode.EXPIRED;
+                default->AuthzErrorCode.AUTHORIZATION_UNAVAILABLE;
+            });
+        }catch(AuthzException failure){throw failure;}
+        catch(RuntimeException failure){throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);}
+    }
+
     private void requireProjectProof(ListingInquiryVerifyResponse response,RagAuthEnvelope original) {
         if(response.project()==null) {
             if(response.projectProof()!=null) throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);

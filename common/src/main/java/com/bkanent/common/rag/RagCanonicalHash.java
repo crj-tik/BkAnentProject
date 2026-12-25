@@ -38,7 +38,7 @@ public final class RagCanonicalHash {
             RagCandidateAuthorizationRequest.class, A2aBeaconBinding.class, ListingSubmissionOwnerVerifyRequest.class,
             ListingApprovalOwnerCheckRequest.class, ListingOwnerBindingVerifyRequest.class, ListingRegistrationOwnerVerifyRequest.class, ListingFormalOwnerVerifyRequest.class, ListingSigningIdentityRequest.class, ListingSigningBuyerRequest.class, ListingSigningSellerRequest.class, ListingSigningCorrectionIdentityRequest.class, ListingViewingAppointmentRequest.class,
             ListingViewingAppointmentEligibilityRequest.class,
-            ListingActualViewingCheckRequest.class, ListingDirectActualViewingCheckRequest.class, ListingTemporaryAppointmentRequest.class, ListingAppointmentHistoryRequest.class, ListingDirectInquiryVerifyRequest.class, ListingOwnerEntrustCheck.class, ListingAcceptedPublicationCheck.class, ListingTradeCaseStatusCheck.class);
+            ListingActualViewingCheckRequest.class, ListingDirectActualViewingCheckRequest.class, ListingTemporaryAppointmentRequest.class, ListingAppointmentHistoryRequest.class, ListingDirectInquiryVerifyRequest.class, ListingOwnerEntrustCheck.class, ListingOwnerContactReadRequest.class, ListingAcceptedPublicationCheck.class, ListingTradeCaseStatusCheck.class);
     private static final Set<Class<?>> BUSINESS = Set.of(RagSearchRequest.class, RagRecallOptions.class,
             RagFusionOptions.class, RagFilter.class, RagValue.class, RagDocument.class, RagIndexEvent.class,
             RagStatusRequest.class, RagInspectRequest.class, RagProvisionRequest.class, RagReplayRequest.class,
@@ -67,6 +67,12 @@ public final class RagCanonicalHash {
         return hash(encode("rag.listing-formal-owner-proof.v1",Arrays.asList(requestHash,accessible,attestationRef,sourceIdentityRevision),false));
     }
 
+    public static String listingOwnerContactProofHash(String original,com.bkanent.common.rpc.ListingOwnerContactReadReply reply) {
+        var rows=reply.owned().stream().map(x->Arrays.asList(x.listingId(),x.version(),x.title(),x.status())).toList();
+        return hash(encode("listing.owner-contact.proof.v1",List.of(original,reply.requestId(),reply.listingId(),reply.version(),
+                reply.sourceId(),reply.companyId(),reply.currentActor(),reply.currentBroker(),reply.own(),reply.canCorrect(),rows),false));
+    }
+
     /** Search omission and explicit effective defaults share a hash; all explicit illegal values reject. */
     public static String requestHash(Object request) {
         RagContract.require(request != null && REQUESTS.contains(request.getClass()), "request");
@@ -81,6 +87,10 @@ public final class RagCanonicalHash {
                     check.applicationId(),check.commandId(),check.company(),check.department(),check.issuer(),
                     check.applicant(),check.listing(),check.listingVersion(),check.sourceHash(),check.authorizationEvidenceHash(),
                     check.ingressHash(),check.credentialDigest()),false));
+        }
+        if(request instanceof ListingOwnerContactReadRequest check) {
+            return hash(encode("listing.owner-contact.read.v1",List.of(check.version(),check.requestId(),check.listingId(),
+                    check.sourceIds(),check.correction(),check.authorizationEvidenceHash(),check.ingressHash(),check.credentialDigest()),false));
         }
         if (request instanceof ListingOwnerEntrustCheck check) {
             return hash(encode("listing.owner-entrust-check.v1", List.of(check.contractVersion(), check.requestId(),

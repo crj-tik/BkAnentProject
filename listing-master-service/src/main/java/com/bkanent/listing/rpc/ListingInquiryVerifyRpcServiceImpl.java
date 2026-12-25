@@ -107,6 +107,67 @@ public class ListingInquiryVerifyRpcServiceImpl implements ListingInquiryVerifyR
         }
     }
 
+    @Autowired
+    private org.springframework.jdbc.core.JdbcTemplate ownerContacts;
+    private record ContactListing(long id,long version,long source,long actor,long broker,Long firstCompany,Long originCompany,String title,String status) {
+        boolean inCompany(long company) {
+            return (firstCompany!=null||originCompany!=null)&&(firstCompany==null||firstCompany==company)
+                    &&(originCompany==null||originCompany==company);
+        }
+        boolean owned(long user,Long currentBroker){return actor==user&&currentBroker!=null&&broker==currentBroker;}
+    }
+    private static final String CONTACT_SQL="""
+            SELECT l.id,l.version,l.owner_customer_id,l.owner_user_id,l.broker_id,l.seller_first_company,
+                   o.company_id,l.title,l.status FROM listing_info l LEFT JOIN listing_registration_store_origin o ON o.listing_id=l.id
+            WHERE l.deleted=0 AND l.owner_customer_id>0 AND l.owner_user_id>0 AND l.broker_id>0 AND l.version>=0
+            """;
+    private ContactListing contactListing(java.sql.ResultSet r,int i)throws java.sql.SQLException {
+        return new ContactListing(r.getLong(1),r.getLong(2),r.getLong(3),r.getLong(4),r.getLong(5),
+                r.getObject(6,Long.class),r.getObject(7,Long.class),r.getString(8),r.getString(9));
+    }
+
+    @Override
+    public com.bkanent.common.rpc.ListingOwnerContactReadReply readOwnerContactBinding(
+            com.bkanent.common.rag.ListingOwnerContactReadRequest input,RagAuthEnvelope envelope,
+            AuthzResponse authorization,RequestBinding ingress) {
+        if(!authorizationProperties.isEnabled()||ownerContacts==null)throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+        try(var scope=identity.openOwnerContactScope(input,envelope,authorization,ingress,authorizationProperties.decodedAuthorityPublicKeys())){
+            var context=AuthzRequestScope.requireCurrent().context();Long company=context.companyId();
+            if(company==null||company<=0)throw new RagException(RagErrorCode.FORBIDDEN);
+            long user=AuthzRequestScope.actorId();Long broker=AuthzRequestScope.businessIdentity("BROKER");
+            var rows=ownerContacts.query(CONTACT_SQL+" AND l.id=?",this::contactListing,input.listingId());
+            if(rows.size()!=1||!rows.get(0).inCompany(company))throw new RagException(RagErrorCode.FORBIDDEN);
+            ContactListing target=rows.get(0);
+            boolean own=target.owned(user,broker);
+            if(!own&&!AuthzRequestScope.hasOperation("customer.read.all"))throw new RagException(RagErrorCode.FORBIDDEN);
+            boolean canCorrect=AuthzRequestScope.hasOperation(com.bkanent.common.rag.ListingOwnerContactReadRequest.ALL)
+                    ||(own&&AuthzRequestScope.hasOperation(com.bkanent.common.rag.ListingOwnerContactReadRequest.OWN));
+            if(input.correction()&&!canCorrect)throw new RagException(RagErrorCode.FORBIDDEN);
+            // 只对 Customer 由同一已获准原源推导的候选源，返回真实当前本人房源；不会开放其他经纪房屋。
+            java.util.List<com.bkanent.common.rpc.ListingOwnerContactReadReply.Owned> owned=new java.util.ArrayList<>();
+            if(!input.sourceIds().isEmpty()){
+                if(!input.sourceIds().contains(target.source()))throw new RagException(RagErrorCode.FORBIDDEN);
+                if(broker!=null){
+                    var binds=new java.util.ArrayList<Object>();binds.add(user);binds.add(broker);binds.addAll(input.sourceIds());
+                    var marks=String.join(",",java.util.Collections.nCopies(input.sourceIds().size(),"?"));
+                    var hits=ownerContacts.query(CONTACT_SQL+" AND l.owner_user_id=? AND l.broker_id=? AND l.owner_customer_id IN ("+marks+") ORDER BY l.id LIMIT 201",this::contactListing,binds.toArray());
+                    if(hits.size()>200)throw new RagException(RagErrorCode.RESOURCE_SCOPE_TOO_LARGE);
+                    for(var hit:hits)if(hit.inCompany(company))owned.add(new com.bkanent.common.rpc.ListingOwnerContactReadReply.Owned(
+                            hit.id(),hit.version(),hit.title(),hit.status()));
+                }
+            }
+            AuthzRequestScope.requireCurrent();
+            var result=new com.bkanent.common.rpc.ListingOwnerContactReadReply(input.requestId(),target.id(),target.version(),
+                    target.source(),company,target.actor(),target.broker(),own,canCorrect,owned,null);
+            return new com.bkanent.common.rpc.ListingOwnerContactReadReply(result.requestId(),result.listingId(),result.version(),
+                    result.sourceId(),result.companyId(),result.currentActor(),result.currentBroker(),result.own(),result.canCorrect(),result.owned(),
+                    identity.signOwnerContact(envelope,result));
+        }catch(com.bkanent.common.authz.AuthzException failure){
+            throw new RagException(failure.code()==com.bkanent.common.authz.AuthzErrorCode.EXPIRED?
+                    RagErrorCode.AUTHENTICATION_EXPIRED:RagErrorCode.FORBIDDEN);
+        }
+    }
+
     private ListingInquiryVerifyResponse accessible(ListingEntity listing,String version,RagAuthEnvelope original) {
         var project=com.bkanent.listing.model.ListingPhysicalAddress.project(listing);
         var proof=project==null?null:identity.signInquiryProject(original,project,listing.getId(),version);

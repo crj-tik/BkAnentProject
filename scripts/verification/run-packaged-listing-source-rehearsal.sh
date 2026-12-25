@@ -110,6 +110,9 @@ customer_person15_probe="${BK_CUSTOMER_PERSON15_NATIVE:-0}"
 customer_role16_probe="${BK_CUSTOMER_ROLE16_NATIVE:-0}"
 customer_role17_probe="${BK_CUSTOMER_ROLE17_NATIVE:-0}"
 customer_role18_probe="${BK_CUSTOMER_ROLE18_NATIVE:-0}"
+customer_role19_probe="${BK_CUSTOMER_ROLE19_NATIVE:-0}"
+[[ "$customer_role19_probe" == 0 || ( "$customer_role19_probe" == 1 && "$customer_role18_probe" == 0 ) ]] || exit 64
+if [[ "$customer_role19_probe" == 1 ]]; then customer_role18_probe=1; fi
 [[ "$customer_role18_probe" == 0 || ( "$customer_role18_probe" == 1 && "$customer_role17_probe" == 0 ) ]] || exit 64
 if [[ "$customer_role18_probe" == 1 ]]; then customer_role17_probe=1; fi
 [[ "$customer_role17_probe" == 0 || ( "$customer_role17_probe" == 1 && "$customer_role16_probe" == 0
@@ -1601,10 +1604,15 @@ if [[ "$customer_match12_probe" == 1 ]]; then
                 customer_role16_verify
                 if [[ "$customer_role17_probe" == 1 ]]; then
                     source "$p/packaged-customer-role17-native.sh"
+                    if [[ "$customer_role19_probe" == 1 ]]; then touch "$w/customer-role19-contact-fixture"; fi
                     customer_role17_verify
                     if [[ "$customer_role18_probe" == 1 ]]; then
                         source "$p/packaged-customer-role18-native.sh"
                         customer_role18_verify
+                        if [[ "$customer_role19_probe" == 1 ]]; then
+                            source "$p/packaged-customer-role19-native.sh"
+                            customer_role19_verify
+                        fi
                     fi
                 fi
             fi
