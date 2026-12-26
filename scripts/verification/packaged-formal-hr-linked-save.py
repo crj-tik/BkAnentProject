@@ -8,6 +8,7 @@ recipient_login='pilot-buyer'
 
 import hashlib
 from collections import Counter
+from pathlib import Path
 from datetime import datetime,timezone,timedelta
 
 combined=(w/'hr-full-combined').is_file()
@@ -61,6 +62,11 @@ if sales22:
     sales_probe=runpy.run_path(str(Path(__file__).with_name('packaged-sales22-waitlist-probe.py')))
 library='/marketing/draft-images/library/imports'
 project_hr=(w/'customer-role110-hr-native').is_file()
+coverage111=(w/'customer-role111-native').is_file()
+capacity111=(w/'customer-role111-capacity-native').is_file()
+coexist111=(w/'customer-role111-coexist-native').is_file()
+paged111=(w/'customer-role111-paged-native').is_file()
+
 
 def available(owner,token,key):
     body={'ownerCustomerId':int(owner),'requestId':key+'-register',
@@ -100,6 +106,46 @@ def project_fixture(token,house,name,serial,key):
     view=call('GET',root+'/'+rel,token)
     assert view['relationId']==rel and view['relationVersion']=='1' and view['currentActor']==view['firstActor']
     return {'source':source,'relation':int(rel),'initial':view}
+
+def seed_capacity111(data,old,listing):
+    # 普通档案和已核证买方均从真实本人 API 产生，不写源表；同一真实楼盘的不同人是不同关系。
+    projects=[project_fixture(old,data['vhome'],f'容量核证买方{n:03}',400+n,f'role111-capacity-project-{n}') for n in range(65)]
+    profiles=[x['source'] for x in projects]
+    for n in range(195):
+        receipt=call('POST','/customers',old,{'profileType':'CUSTOMER','name':f'容量普通档案{n:03}','mobile':'00000000309'})
+        profiles.append(int(receipt['id']))
+    assert len(set(profiles))==260 and len({x['relation'] for x in projects})==65
+    data['capacityProfiles']=profiles;data['capacityProjects']=projects
+    if coverage111:
+        # 私图上传原每作者32限制保留；预留最后一个槽给冻结后真实补入。
+        imports=[];roots=[]
+        for n in range(30):
+            result=call('POST',library+f'?requestId=role111-capacity-import-{n}',old,raw_body=png(16+n),mime='image/png')
+            assert result['visibility']=='PRIVATE' and result['publishable'] is False
+            imports.append(result['image'])
+        import runpy
+        probe=runpy.run_path(str(Path(__file__).with_name('packaged-formal-hr-shared-root.py')))
+        for n in range(34):
+            roots.append(probe['verified_root'](w,call,old,listing,png,128+n,192+n,publish=False))
+        assert len({x['imageUuid'] for x in imports+roots+[data['image']]})==65
+        data['capacityImports']=imports;data['capacityRoots']=roots
+    print('CUSTOMER_ROLE111_NATIVE_CAPACITY_REAL_NORMAL_SOURCE_260_PROFILES_65_PROJECTS'+('_65_MATERIALS' if coverage111 else '')+'_OK',flush=True)
+
+def enable_coexist111(admin,target,expect_id):
+    # 唯一隔离账户：原已授角色保持，仅复用现行管理接口添加实际平台管理角色。
+    before=call('GET','/auth/me',target)
+    assert int(before['userId'])==expect_id and before['businessAdmin'] is False
+    grants=f'/auth/authorization/users/{expect_id}/roles'
+    old=call('GET',grants,admin)
+    platform=next(x for x in call('GET','/auth/authorization/roles',admin) if x['code']=='PLATFORM_ADMIN')
+    assert old and platform['id'] not in {x['roleId'] for x in old}
+    result=call('PUT',f'/auth/authorization/users/{expect_id}/platform-administrator',admin,{'enabled':True})
+    assert result['targetId']==expect_id
+    observed=call('GET','/auth/me',target)
+    assert observed['businessAdmin'] is True and observed['permissionRevision']>before['permissionRevision']
+    actual=call('GET',grants,admin)
+    assert {x['roleId'] for x in actual}=={x['roleId'] for x in old}|{platform['id']}
+    assert [x for x in actual if x['roleId']!=platform['id']]==old
 
 def independent_project_before_hr(old,receiver,house):
     data=project_fixture(old,house,'前次独立转入合成买方',301,'role110-hr-admin-first-inquiry')
@@ -611,11 +657,60 @@ def exact_customer_visibility_read(path,receiver):
     return parsed['data']
 
 
+def capacity_current_checks(data,previous,receiver,outsider):
+    current_id=str(call('GET','/auth/me',receiver)['userId'])
+    assert current_id in ('105','236')
+    version='2' if current_id=='105' else '3'
+    immutable=('relationId','projectKey','firstListingId','firstActor','firstBroker','firstStore')
+    for project in data['capacityProjects']:
+        path='/customers/buyer-project-relations/'+str(project['relation'])
+        assigned=call('GET',path,receiver)
+        assert all(assigned[k]==project['initial'][k] for k in immutable)
+        assert assigned['firstActor']=='103' and assigned['currentActor']==current_id and assigned['relationVersion']==version
+        call('GET',path,previous,expect=403)
+    for source in (data['capacityProfiles'][0],data['capacityProfiles'][len(data['capacityProfiles'])//2],data['capacityProfiles'][-1]):
+        path='/customers/'+str(source)
+        profile=call('GET',path,receiver)['profile']
+        assert int(profile['id'])==source and int(profile['brokerId'])==(403 if current_id=='105' else 436)
+        call('GET',path,previous,expect=403);call('GET',path,outsider,expect=403)
+    print('CUSTOMER_ROLE111_NATIVE_CAPACITY_REAL_ALL_65_ORIGINAL_RELATIONS_NEW_HANDLER_NO_PRIOR_ACCESS_OK '+phase,flush=True)
+    if coverage111:
+        assert current_id=='105' or (paged111 and current_id=='236')
+        for image in data['capacityImports']:
+            path=library+'/'+image['imageUuid'];exact=path+'/versions/1/'+image['contentHash']
+            head=call('GET',path,receiver)
+            assert head['visibility']=='PRIVATE' and head['publishable'] is False and head['image']==image
+            code,body=raw('GET',exact,receiver)
+            assert code==200 and hashlib.sha256(body).hexdigest()==image['contentHash']
+            assert raw('GET',exact,previous)[0] in (403,404) and raw('GET',exact,outsider)[0] in (403,404)
+        for image in data['capacityRoots']:
+            path='/marketing/draft-images/library/'+image['imageUuid']+'/draft'
+            exact=path+'/versions/'+str(image['version'])+'/'+image['contentHash']
+            assert call('GET',path,receiver)==image
+            code,body=raw('GET',exact,receiver)
+            assert code==200 and hashlib.sha256(body).hexdigest()==image['contentHash']
+            assert raw('GET',exact,previous)[0] in (403,404) and raw('GET',exact,outsider)[0] in (403,404)
+        print('CUSTOMER_ROLE111_NATIVE_CAPACITY_REAL_ALL_64_ADDITIONAL_PRIVATE_BYTES_AND_OLD_OWNER_DENIAL_OK '+phase,flush=True)
+
 def combined_checks(data,previous,receiver,outsider,effective,act_now=False,previous_private_status=403):
     buyer='/customers/'+str(data['buyer']); inquiries=buyer+'/inquiries'
     app=f"/listings/{data['vhome']}/viewing-appointments/{data['appointment']}"
     submit=data['return_reg']+'/transfer-submissions'
     pic=library+'/'+data['image']['imageUuid']; exact=pic+'/versions/1/'+data['image']['contentHash']
+    if coverage111:
+        # 新图始终未引用、未共享；按实际原版本和字节核对，不把管理责任等同发布用权。
+        second=data['latePrivate']; second_path=library+'/'+second['imageUuid']
+        call('GET',second_path,outsider,expect=404)
+        if effective:
+            call('GET',second_path,previous,expect=previous_private_status)
+            managed=call('GET',second_path,receiver)
+            assert managed['visibility']=='PRIVATE' and managed['publishable'] is False and managed['image']==second
+            code,body=raw('GET',second_path+'/versions/1/'+second['contentHash'],receiver)
+        else:
+            call('GET',second_path,receiver,expect=404)
+            code,body=raw('GET',second_path+'/versions/1/'+second['contentHash'],previous)
+        assert code==200 and hashlib.sha256(body).hexdigest()==second['contentHash']
+        print('CUSTOMER_ROLE111_NATIVE_REAL_IDLE_SECOND_PRIVATE_EXACT_BYTES_VISIBILITY_OK '+('EFFECTIVE' if effective else 'UNCOMMITTED'),flush=True)
     if not effective:
         call('GET',buyer,receiver,expect=403); call('GET',app,receiver,expect=403)
         call('GET',pic,receiver,expect=404); call('GET',submit+'/current',receiver,expect=403)
@@ -623,7 +718,7 @@ def combined_checks(data,previous,receiver,outsider,effective,act_now=False,prev
         assert pre_status==200 and hashlib.sha256(pre_bytes).hexdigest()==data['image']['contentHash'],('原作者私图不应提前失权',pre_status)
         if sales22:sales_probe['handoff_reads'](call,data['candidate_origin'],previous,receiver,outsider)
         return
-    customer_probe=(shared and phase=='cold') or (
+    customer_probe=((shared or coverage111) and phase=='cold') or (
         successor_reuse and phase in ('resume','cold','successor-warm','successor-cold') and not act_now)
     if customer_probe:
         # RPC 端口已就绪并不等于本条惰性证据链已连接；用本案获准人真实 GET，之后仍分别要求前经办和外人403。
@@ -641,6 +736,8 @@ def combined_checks(data,previous,receiver,outsider,effective,act_now=False,prev
             temperature='COLD' if phase.endswith('cold') else 'WARM'
             marker='HR_REPEAT_'+case+'_CASE_CUSTOMER_'+temperature+'_REAL_READ_AND_DENIALS_OK'
         print(marker,flush=True)
+    if capacity111 and effective and not act_now and phase in ('resume','cold','successor-warm','successor-cold'):
+        capacity_current_checks(data,previous,receiver,outsider)
     if (w/'customer-role11-native').is_file():
         from urllib.parse import urlencode
         query='/customers?'+urlencode({'profileType':'CUSTOMER','keyword':'同案合成买方'})
@@ -869,6 +966,29 @@ elif publication_v2 and phase.startswith('v2-send-'):
     v2_hr['dispatch'](w,port,login,phase.removeprefix('v2-send-'))
 elif phase=='seed':
     seed=login('pilot-admin')
+    def initial_authorized_read(path,token):
+        # 本轮真实已授身份的入站只读预检；只允许原503依赖未就绪短暂重读，非业务写、更不得忽略403。
+        deadline=time.monotonic()+16;attempts=0
+        while True:
+            attempts+=1;remaining=deadline-time.monotonic()
+            assert remaining>0,'原只读签名传输就绪窗口结束'
+            code,reply=raw('GET',path,token,timeout=remaining)
+            if code==200:
+                result=json.loads(reply)
+                if isinstance(result,dict) and 'success' in result:
+                    assert result['success'] is True
+                    result=result['data']
+                print('HR_ROLE111_NATIVE_CURRENT_AUTHORIZED_READ_READY attempts='+str(attempts),flush=True)
+                return result
+            if code!=503 or attempts>=2 or deadline-time.monotonic()<1:
+                raise AssertionError(('当前实际只读入站未就绪',code,attempts))
+            time.sleep(.25)
+    if capacity111:
+        orgs=initial_authorized_read('/auth/authorization/organizations',seed)
+        assert isinstance(orgs,list)
+        for org in (881,882):
+            present=[x for x in orgs if int(x['id'])==org]
+            assert len(present)==1 and present[0]['type']=='STORE' and present[0]['status']=='ACTIVE'
     people=((103,881),(105,881),(214,882))+(((215,881),(216,881)) if station else (((216,881),) if shared else ()))
     if (w/'hr-full-successor-reuse').is_file():
         people+=((236,881),)
@@ -877,11 +997,20 @@ elif phase=='seed':
     # 任职按微秒生效，网关签名以整秒记时；首次挂牌的签名要晚于已响应的合成任职。
     time.sleep(1.05)
     old=login(old_login)
+    if coexist111 and coverage111:enable_coexist111(seed,old,103)
+    if capacity111:
+        from urllib.parse import urlencode
+        assert initial_authorized_read('/customers?'+urlencode({'profileType':'OWNER','keyword':'原店合成房主'}),old)==[]
+        assert initial_authorized_read('/listings?'+urlencode({'keyword':'原店合成在售挂牌'}),old)==[]
     owner=call('POST','/customers',old,{'profileType':'OWNER','name':'原店合成房主','mobile':'00000000045'})
     # 真实原经纪人核实本人业主原件；新正式房源不再允许未核实资料预占物理键。
     proof=call('POST',f"/customers/{owner['id']}/identity-attestation",old,{'documentName':'原店合成房主',
         'documentNumber':synthetic_document(170),'originalChecked':True})
     assert proof['status']=='DOCUMENT_CHECK_RECORDED' and proof['attestationId']
+    if capacity111:
+        current=call('GET',f"/customers/{owner['id']}/identity-attestation",old)
+        assert current['status']=='DOCUMENT_CHECK_RECORDED' and current['profileRole']=='OWNER' and current['attestationId']==proof['attestationId']
+        print('HR_ROLE111_NATIVE_CURRENT_VERIFIED_OWNER_ORIGINAL_PROOF_READ_OK',flush=True)
     house=call('POST','/listings',old,{'ownerCustomerId':int(owner['id']),'requestId':'hr-linked-real-home',
         'title':'原店合成在售挂牌','address':'合成样本地址','communityName':'合成样本小区','districtCode':'440106','layout':'2室','area':85,'totalPrice':100, 'projectName':'packaged-formal-hr-linked-save合成项目','projectAddress':'packaged-formal-hr-linked-save合成项目地址','buildingNo':'1栋','unitNo':'无单元','roomNo':str('hr-linked-real-home')})
     if (w/'customer-role17-hr-native').is_file():
@@ -927,7 +1056,7 @@ elif phase=='seed':
         if original_store_review:orig_approved=settle_original_review(path+'/commands',old,other,True)
     side=seed_combined(old,login(recipient_login)) if combined else {}
     if publication_v2:side['v2OriginalSaveReceipt']=plain['saveReceipt']
-    if sales22:side['candidate_origin']=sales_probe['handoff_seed'](call,synthetic_document,login,available,old,side)
+    if sales22:side['candidate_origin']=sales_probe['handoff_seed'](call,synthetic_document,login,available,old,side,project_qualified=coexist111 and project_hr)
     if multi:side['multi_listing']=seed_multi_listing(old,side['buyer'])
     if completed_trade:side['completed_trade']=seed_completed_trade(old,side['buyer'])
     if internal_case_mq:side['internal_case_mq']=mq_probe['seed'](w,call,raw,login,old,side['completed_trade'])
@@ -955,6 +1084,7 @@ elif phase=='seed':
         assert untouched['status']=='VISIBLE' and untouched['body']==site_data['body']
         side['site_display']=site_data
         print('HR_V2_SITE_REAL_RENDER_WITHOUT_MQ_AND_IMMEDIATE_EXACT_REVOCATION_OK',flush=True)
+    if capacity111:seed_capacity111(side,old,lid)
     if multi_listings:side['second_listing']=second_listing
     if original_store_review:
         assert orig_wait and orig_approved and orig_wait['ref']!=orig_approved['ref']
@@ -965,7 +1095,7 @@ else:
     assert phase in ('prepare-negative','resume','cold','combined-actions','committed-negative','revoke-while-committed',
                      'activation-rollback','revoke-before-commit','precommit-cold','store-continuation','trade-continuation',
                      'generated-warm-material','generated-warm-save','generated-cold-replay',
-                     'successor-seed','successor-warm','successor-observe-approved','successor-cold','sales22-confirm','sales22-finish')
+                     'successor-seed','successor-warm','successor-observe-approved','successor-cold','sales22-confirm','sales22-finish','role111-frozen','paged-start')
     old=login(old_login);receiver=login(recipient_login);reviewer=login('pilot-hr-custodian');outsider=login('pilot-hr-outsider')
     case=str(uuid.UUID((w/'hr-full-one-case-ref').read_text()))
     data=json.loads((w/'hr-full-data').read_text());versions=f'/marketing/handoff/cases/{case}/versions/'
@@ -973,8 +1103,135 @@ else:
         return call('POST',versions+str(data['version'])+'/'+op,token,expect=status,
             raw_body=(str(key)+'\n'+(manifest or data['manifest'])+'\n').encode('ascii'),mime='text/plain')
     def read(version,token,status=200):
-        return call('GET',versions+str(version)+'/participant-list?handoff=hr',token,expect=status)
-    if phase=='sales22-confirm':
+        path=versions+str(version)+'/participant-list?handoff=hr'
+        if not capacity111 or status!=200:return call('GET',path,token,expect=status)
+        # 已知同案本人正向只读：仅真实503依赖失败在原有HTTP观察窗口再次读取；403不重查，不重发任何写。
+        deadline=time.monotonic()+16;attempts=0
+        while True:
+            attempts+=1;remaining=deadline-time.monotonic()
+            assert remaining>0,'已知原版本的只读窗口结束'
+            code,reply=raw('GET',path,token,timeout=remaining)
+            if code==200:
+                parsed=json.loads(reply)
+                assert parsed['success'] is True
+                if attempts>1:print('HR_ROLE111_NATIVE_KNOWN_EXACT_READ_REAL_503_RECOVERED attempts='+str(attempts),flush=True)
+                return parsed['data']
+            if code!=503 or attempts>=2 or deadline-time.monotonic()<1:
+                raise AssertionError(('原已知版本的真实读取未通过',code,attempts))
+            print('HR_ROLE111_NATIVE_KNOWN_EXACT_READ_REAL_503_READ_ONLY_RECOVERY',flush=True)
+            time.sleep(.25)
+    if phase=='role111-frozen':
+        assert coverage111 and combined and not shared and (not successor_reuse or paged111)
+        def frozen(after=0):
+            start=time.monotonic();deadline=start+125;states=Counter()
+            while True:
+                code,reply=raw('GET',versions+'0/participant-list?handoff=hr',receiver)
+                states[f"HTTP_{code}"]+=1
+                if code==200:
+                    view=json.loads(reply)['data']
+                    assert view['caseRef']==case and len(view['coveredFamilies'])==19
+                    if view['archiveVersion']>after:
+                        assert view['state']=='FROZEN' and view['confirmable'] is True
+                        peer=read(view['archiveVersion'],reviewer)
+                        assert peer['archiveVersion']==view['archiveVersion'] and peer['listDigest']==view['listDigest'] and peer['items']==view['items']
+                        print(f'HR_ROLE111_NATIVE_FROZEN_REAL_HTTP_OBSERVATION states={dict(sorted(states.items()))}',flush=True)
+                        return view
+                else:assert code in (403,409,503),code
+                if time.monotonic()>=deadline:
+                    # 仅固定 HTTP 分类和耗时，不输出原清单、身份或签名。
+                    raise AssertionError(f'完整同案清单未更新 elapsed_ms={int((time.monotonic()-start)*1000)} states={dict(sorted(states.items()))}')
+                time.sleep(.8)
+        before=frozen()
+        assert len([x for x in before['items'] if x['family']=='MARKETING_MATERIALS'])==1+64*int(capacity111)
+        if capacity111:
+            counts=Counter(x['family'] for x in before['items'])
+            qualified=int(bool(sales22 and data['candidate_origin'].get('projectQualified'))) if paged111 else 0
+            # 与既有独立项目交接及候补的真实原业务来源相同：后续新增的一次原咨询/档案不推导新首位。
+            assert counts['CUSTOMER_PROFILES']==263+int(paged111)*(2*int(sales22)+int(project_hr))
+            assert counts['CUSTOMER_SCOPE_CONTINUITY']==66+2*qualified
+            assert counts['CUSTOMER_OPEN_INQUIRIES']==66+int(paged111 and project_hr)+2*qualified and len(before['items'])>256
+            late_profile=call('POST','/customers',old,{'profileType':'CUSTOMER','name':'冻结后新增真实后页合成档案','mobile':'00000000309'})
+            assert int(late_profile['id']) not in data['capacityProfiles']
+            data['capacityProfiles'].append(int(late_profile['id']))
+        # 原作者合法新增一张未用私图；旧冻结版本不能签收。
+        late=call('POST',library+'?requestId=hr-111-unreferenced-after-freeze',old,raw_body=png(0x6d),mime='image/png')
+        assert late['visibility']=='PRIVATE' and late['publishable'] is False and late['image']['version']==1 and late['image']!=data['image']
+        data['latePrivate']=late['image']; data['version']=before['archiveVersion']; data['manifest']=before['listDigest']
+        act('accept',receiver,uuid.uuid4(),409)
+        after=frozen(before['archiveVersion'])
+        assert after['archiveVersion']==before['archiveVersion']+1 and after['listDigest']!=before['listDigest']
+        before_items={(x['family'],x['itemRef'],x['versionDigest']) for x in before['items']}
+        after_items={(x['family'],x['itemRef'],x['versionDigest']) for x in after['items']}
+        assert before_items<after_items
+        additions=Counter(x[0] for x in after_items-before_items)
+        assert additions==({'MARKETING_MATERIALS':1,'CUSTOMER_PROFILES':1} if capacity111 else {'MARKETING_MATERIALS':1})
+        assert late['image']['imageUuid'] not in json.dumps(after) and late['image']['contentHash'] not in json.dumps(after)
+        data['staleVersion']=before['archiveVersion']; data['version']=after['archiveVersion']; data['manifest']=after['listDigest']
+        # 本轮合成接手人仅缺一项真实办理权限，使用现行角色配置入口，其他授权保持；不改共享角色。
+        admin=login('pilot-admin'); roles='/auth/authorization/roles'; grants='/auth/authorization/users/105/roles'
+        stored=call('GET',grants,admin)
+        assert [r['roleId'] for r in stored]==[13]
+        exact=next(r for r in call('GET',roles,admin) if r['id']==13)
+        active_catalog={r['code'] for r in call('GET','/auth/authorization/catalog',admin) if r['active']}
+        permissions=set(exact['permissionCodes']) & active_catalog; removed='marketing.draft.write.own'
+        assert removed in permissions and len(permissions)>1
+        # 配置入口只接现行有效目录码；历史不生效项留在原角色，不复制、不修改。
+        definition={'code':'HR111_ONE_PERMISSION_MISSING','name':'隔离接手人单项权限不足','description':'仅本次同案真实验收','active':True,'assignable':True,'roleType':'JOB','permissionCodes':sorted(permissions-{removed})}
+        restricted=call('POST',roles,admin,definition)['targetId']
+        actual=next(r for r in call('GET',roles,admin) if r['id']==restricted)
+        assert set(actual['permissionCodes'])==permissions-{removed}
+        before_revision=call('GET','/auth/me',receiver)['permissionRevision']
+        replacement=[{'roleId':restricted,'validFrom':None,'validUntil':None}]
+        changed=call('PUT',grants,admin,{'grants':replacement})
+        assert changed['targetId']==105 and [r['roleId'] for r in call('GET',grants,admin)]==[restricted]
+        current_auth=call('GET','/auth/me',receiver)
+        assert current_auth['permissionRevision']>before_revision
+        read(after['archiveVersion'],receiver,403)
+        act('accept',receiver,uuid.uuid4(),403)
+        act('approve',reviewer,uuid.uuid4(),409)
+        call('PUT',grants,admin,{'grants':stored})
+        assert call('GET',grants,admin)==stored and call('GET','/auth/me',receiver)['permissionRevision']>current_auth['permissionRevision']
+        call('DELETE',roles+'/'+str(restricted),admin)
+        assert read(after['archiveVersion'],receiver)==after
+        read(after['archiveVersion'],admin,403)
+        if coexist111:
+            enable_coexist111(admin,receiver,105)
+            review_identity=int(call('GET','/auth/me',reviewer)['userId'])
+            assert review_identity not in (101,103,105)
+            enable_coexist111(admin,reviewer,review_identity)
+            # 同一实际接手人/独审账号仍须读取同版，管理员专属标记不能替工作权限。
+            assert read(after['archiveVersion'],receiver)==after
+            peer=read(after['archiveVersion'],reviewer)
+            assert not peer['confirmable'] and all(peer[k]==after[k] for k in ('caseRef','archiveVersion','listDigest','coveredFamilies','items'))
+            read(after['archiveVersion'],admin,403)
+            print('CUSTOMER_ROLE111_NATIVE_REAL_QUALIFIED_COEXISTING_SOURCE_RECEIVER_REVIEWER_AND_UNGRANTED_ADMIN_OK',flush=True)
+        combined_checks(data,old,receiver,outsider,False)
+        (w/'hr-full-data').write_text(json.dumps(data))
+        print('CUSTOMER_ROLE111_NATIVE_REAL_STALE_COMPLETE_LIST_REFUSED_NEW_IDLE_IMAGE_AND_PARTIAL_ROLE_DENIED_OK',flush=True)
+    elif phase=='paged-start':
+        assert paged111 and coverage111 and capacity111
+        view=read(data['version'],receiver)
+        assert view['caseRef']==case and view['listDigest']==data['manifest'] and view['state']=='FROZEN'
+        assert len(view['coveredFamilies'])==19 and len(view['items'])>256
+        actual=read(data['version'],reviewer)
+        assert actual['items']==view['items'] and actual['listDigest']==view['listDigest'] and not actual['confirmable']
+        data['pagedManifestItems']=view['items']
+        data['accept']=str(uuid.uuid4());data['approve']=str(uuid.uuid4())
+        (w/'hr-full-data').write_text(json.dumps(data))
+        act('approve',reviewer,uuid.uuid4(),409)
+        act('accept',old,uuid.uuid4(),403)
+        act('accept',receiver,uuid.uuid4(),409,manifest='0'*64)
+        assert act('accept',receiver,data['accept'])['state']=='ACCEPTED'
+        act('approve',outsider,uuid.uuid4(),403)
+        combined_checks(data,old,receiver,outsider,False)
+        station_checks(data,old,receiver,outsider,False)
+        try:result=act('approve',reviewer,data['approve'])
+        except TimeoutError:
+            print('HR_PAGED_NATIVE_ORIGINAL_SINGLE_APPROVAL_HTTP_UNKNOWN_READBACK_ONLY',flush=True)
+            raise SystemExit(78) from None
+        assert result['caseRef']==case and result['version']==data['version'] and result['state'] in ('ACCEPTED','APPROVED')
+        print('HR_PAGED_NATIVE_ONE_REAL_APPROVAL_REQUEST_NOT_EFFECTIVE_OK',flush=True)
+    elif phase=='sales22-confirm':
         assert sales22
         sales_probe['confirm_after_cold'](call,data['candidate_origin'],receiver,login('pilot-hr-repeat-successor'),outsider,w)
     elif phase=='sales22-finish':
@@ -1103,7 +1360,18 @@ else:
                     expected['CUSTOMER_PROFILES']+=2
                     expected['CUSTOMER_OPEN_INQUIRIES']+=2
                     expected['CUSTOMER_SCOPE_CONTINUITY']=3
+                if sales22 and data['candidate_origin'].get('projectQualified'):
+                    expected['CUSTOMER_OPEN_INQUIRIES']+=2;expected['CUSTOMER_SCOPE_CONTINUITY']+=2
+                if capacity111:
+                    expected['CUSTOMER_PROFILES']+=260;expected['CUSTOMER_OPEN_INQUIRIES']+=65;expected['CUSTOMER_SCOPE_CONTINUITY']+=65
+                    assert len(view['items'])>256
+                    if paged111 and coverage111:
+                        expected['MARKETING_MATERIALS']+=65
+                        expected['CUSTOMER_PROFILES']+=1  # 冻结后合法新增的原真实档案也随B继续交接。
                 assert Counter(x['family'] for x in view['items'])==expected
+                if paged111:
+                    z['pagedManifestItems']=view['items']
+                    after.write_text(json.dumps(z))
                 v=view['archiveVersion']; h=view['listDigest']
                 assert h!=data['manifest']
                 here_get(v+1,current,403); here_get(v,outsider,403)
@@ -1124,6 +1392,9 @@ else:
                 except TimeoutError:
                     print(f'HR_REPEAT_SECOND_APPROVAL_HTTP_SOCKET_TIMEOUT elapsed_ms={int((time.monotonic()-started)*1000)}',flush=True)
                     raise SystemExit(79) from None
+                if paged111:
+                    assert result['caseRef']==new_ref and result['version']==v and result['state'] in ('ACCEPTED','APPROVED')
+                    raise SystemExit(78)
                 assert result['state']=='COMPLETE'
                 successor_done(v,h)
             elif phase=='successor-observe-approved':
@@ -1309,6 +1580,7 @@ else:
         assert facts['effective'] is False
         print('HR_STATION_REAL_UPSTREAM_REVOKE_WHILE_COMMITTED_NO_INHERITANCE_OK',flush=True)
     elif phase=='prepare-negative':
+        if coexist111 and sales22 and successor_reuse:enable_coexist111(login('pilot-admin'),receiver,105)
         end=time.monotonic()+125
         while True:
             code,_=raw('GET',versions+'0/participant-list?handoff=hr',receiver)
@@ -1335,9 +1607,16 @@ else:
                 expected['LISTING_APPOINTMENTS_AND_OTHER_WORK']+=2
             if publication_v2:expected['MARKETING_CONFIRM']=4
             expected['CUSTOMER_SCOPE_CONTINUITY']=1
+            if coverage111:expected['MARKETING_MATERIALS']+=1
             if project_hr:
                 expected['CUSTOMER_PROFILES']+=1
                 expected['CUSTOMER_OPEN_INQUIRIES']+=1
+            if sales22 and data['candidate_origin'].get('projectQualified'):
+                expected['CUSTOMER_OPEN_INQUIRIES']+=2;expected['CUSTOMER_SCOPE_CONTINUITY']+=2
+            if capacity111:
+                expected['CUSTOMER_PROFILES']+=len(data['capacityProfiles']);expected['CUSTOMER_OPEN_INQUIRIES']+=65;expected['CUSTOMER_SCOPE_CONTINUITY']+=65
+                if coverage111:expected['MARKETING_MATERIALS']+=64
+                assert len(view['items'])>256
             assert Counter(x['family'] for x in view['items'])==expected
             if publication_v2:
                 for party in (receiver,old,outsider):
@@ -1364,11 +1643,14 @@ else:
         assert read(data['version'],receiver)['state']=='APPROVED'
     else:
         if phase=='resume':act('approve',reviewer,uuid.uuid4(),409)
-        if successor_reuse and phase=='cold':
+        if paged111 and phase in ('resume','cold'):
+            # 已确实观察到原动作八份回执；后续只读取原同案，不用重复独审冒称恢复。
+            assert read(data['version'],receiver)['state']=='COMPLETE'
+        elif successor_reuse and phase=='cold':
             # 初案原审批已在暖态故障恢复真实重放，当前只冷读同版办结；不再发审批。
             pass
-        elif shared and phase=='cold':
-            # 冷启动首次惰性 RPC 建连超时，只允许证据明确的原号回放一次；不放宽服务端验权。
+        elif (shared or coverage111) and phase=='cold':
+            # 暖态该原审批已完成；冷启动首次惰性 RPC 建连仅确证超时后回读一次原键，不重新执行业务。
             import os
             coldlog=Path(os.environ['BK_HR_SHARED_COLD_LOG'])
             offset=coldlog.stat().st_size
@@ -1430,6 +1712,9 @@ else:
         if combined:
             assert data['image']['imageUuid'] not in json.dumps(c) and data['correction']['expectedReturnId'] not in json.dumps(c)
             combined_checks(data,old,receiver,outsider,True)
+            if coexist111 and sales22 and successor_reuse and phase=='resume':
+                sales_probe['confirm_coexisting_first_holder'](call,data['candidate_origin'],old,receiver,outsider,login('pilot-admin'))
+                (w/'hr-full-data').write_text(json.dumps(data))
             station_checks(data,old,receiver,outsider,True)
             if derivative_manager and phase in ('resume','cold'):
                 direct_manager_checks(data,old,receiver,outsider,phase)

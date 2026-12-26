@@ -24,7 +24,7 @@ final class MarketingHrBundleReceipt {
     MarketingHrBundleReceipt(JdbcTemplate jdbc) { this.jdbc=Objects.requireNonNull(jdbc); }
 
     static List<Member> sorted(Collection<Member> members) {
-        if(members.isEmpty()||members.size()>128)throw conflict();
+        if(members.isEmpty())throw conflict();
         var canonical=new TreeMap<String,Member>();
         for(var member:members)if(canonical.put(member.key(),member)!=null)throw conflict();
         return List.copyOf(canonical.values());
@@ -35,7 +35,7 @@ final class MarketingHrBundleReceipt {
             SELECT target_digest FROM marketing_hr_bundle_claim WHERE case_ref=? AND version_no=?
             """,String.class,ref(t),t.version());
         if(rows.size()>1||!rows.isEmpty()&&!rows.get(0).equals(t.binding()))throw conflict();
-        return !rows.isEmpty();
+        return !rows.isEmpty()||new MarketingHrPagedReceipt(jdbc).present(t);
     }
 
     Snapshot lock(Target t,String source,String approved,String exactPrepared) {
@@ -57,13 +57,18 @@ final class MarketingHrBundleReceipt {
         return new Snapshot(h,e);
     }
 
-    List<Entry> entries(Target t,boolean lock) {return entries(ref(t),t.version(),lock);}
+    List<Entry> entries(Target t,boolean lock) {
+        var old=entries(ref(t),t.version(),lock);
+        if(!old.isEmpty())return old;
+        var paged=new MarketingHrPagedReceipt(jdbc);
+        return paged.present(t)?paged.entries(t):old;
+    }
 
     private List<Entry> entries(String ref,long version,boolean lock) {
-        return jdbc.query("""
+        return com.bkanent.common.authz.HrHandoffJdbcPages.query(jdbc,"""
             SELECT member_kind,member_id,member_version,member_prepare,member_effect
               FROM marketing_hr_bundle_member WHERE case_ref=? AND version_no=?
-              ORDER BY member_kind,member_id LIMIT 129
+              ORDER BY member_kind,member_id /* HR_PAGE */
             """+(lock?" FOR UPDATE":""),(r,n)->new Entry(new Member(Kind.valueOf(r.getString(1)),r.getString(2),r.getString(3)),r.getString(4),r.getString(5)),ref,version);
     }
 
@@ -117,7 +122,7 @@ final class MarketingHrBundleReceipt {
             SELECT target_digest,source_digest,approved_digest,domain_prepare,domain_effect
               FROM marketing_hr_bundle_claim WHERE case_ref=? AND version_no=?
             """,(r,n)->new Head(r.getString(1),r.getString(2),r.getString(3),r.getString(4),r.getString(5)),ref.toString(),version);
-        if(head.isEmpty())return null;
+        if(head.isEmpty())return new MarketingHrPagedReceipt(jdbc).aggregate(ref,version,target,kind,id,local);
         if(head.size()!=1)throw conflict();
         var h=head.get(0);
         if(!target.equals(h.target())||!hash(h.source())||!hash(h.approved())||!hash(h.prepared())||!hash(h.effective()))throw conflict();

@@ -169,15 +169,19 @@ class HrHandoffRegistrationControllerTest {
         var scopedAuth=new Pin("fixture-auth",authority.getPublic());
         var pins=new EnumMap<Domain,MarketingHrCaseWorkflow.DomainBinding>(Domain.class);var hashes=new EnumMap<Domain,String>(Domain.class);
         var source=ledger.exact(ref);var rows=new java.util.ArrayList<String>(); var now=Instant.now();
-        rows.add("HR_CASE_SET_V1:"+HrHandoffCompletionEvidence.caseKey(source,881));
-        var item=HrHandoffCompletionEvidence.digest("one-private-fixture")+":"+HrHandoffCompletionEvidence.digest("one-private-version");
+        var key=HrHandoffCompletionEvidence.caseKey(source,881);
+        rows.add("HR_CASE_SET_V1:"+key);
+        var item=new Item(HrHandoffCompletionEvidence.digest("one-private-fixture"),HrHandoffCompletionEvidence.digest("one-private-version"));
         for(var d:Domain.values()){
-            hashes.put(d,HrHandoffCompletionEvidence.digest("fixture-domain:"+d));
-            rows.add(d.name()+":"+hashes.get(d));
+            var cuts=new java.util.ArrayList<FamilyCut>();
             for(var f:Family.values())if(f.domain()==d){
-                String count=f==Family.MARKETING_MATERIALS?"1":"0";
-                rows.add(f.name()+":"+HrHandoffCompletionEvidence.digest("fixture-family:"+f)+":"+count);
-                if(count.equals("1"))rows.add(item);
+                cuts.add(new FamilyCut(f,HrHandoffCompletionEvidence.digest("fixture-family:"+f),f==Family.MARKETING_MATERIALS?List.of(item):List.of()));
+            }
+            hashes.put(d,HrHandoffCompletionEvidence.sourceDigest(d,key,cuts));
+            rows.add(d.name()+":"+hashes.get(d));
+            for(var c:cuts){
+                rows.add(c.family().name()+":"+c.coverageRevision()+":"+c.items().size());
+                for(var member:c.items())rows.add(member.opaqueRef()+":"+member.versionDigest());
             }
             pins.put(d,new MarketingHrCaseWorkflow.DomainBinding(new Pin(d.name(),gen.generateKeyPair().getPublic()),new MarketingHrCaseWorkflow.DomainPort(){
                 @Override public SourceSeal read(HrHandoffCustomerOriginRpc.CaseSource c,long s,UUID n){throw new AssertionError("专用 Auth 组件夹具不直执行域");}
@@ -190,10 +194,13 @@ class HrHandoffRegistrationControllerTest {
         var authorityPort=new MarketingHrCaseWorkflow.AuthLive(){
             @Override public long originalStore(HrHandoffCustomerOriginRpc.CaseSource c){throw new AssertionError("当前本案精确版本");}
             @Override public UserSeal authorize(Action op,Target t2,MarketingHrCaseWorkflow.Ingress b,UUID request,String prior){
-                assertEquals(t,t2);assertEquals(t.manifestDigest(),prior);called.incrementAndGet();
-                assertEquals(b.actor()==105?Action.RECIPIENT_MANIFEST_READ:Action.REVIEW_MANIFEST_READ,op);
+                assertEquals(t.source(),t2.source());assertTrue(t2.version()==1||t2.version()==2);
+                assertEquals(t2.manifestDigest(),prior);called.incrementAndGet();
+                var statusRead=b.original().binding().originalPath().endsWith("/status");
+                assertEquals(b.actor()==105?(statusRead?Action.RECIPIENT_STATUS_READ:Action.RECIPIENT_MANIFEST_READ)
+                        :(statusRead?Action.REVIEW_STATUS_READ:Action.REVIEW_MANIFEST_READ),op);
                 if(b.actor()!=105&&(!hasReviewer.get()||b.actor()!=106)) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
-                return signAction(authority,Instant.now(),op,t,request,b.actor(),43,b.bindingDigest(),prior);
+                return signAction(authority,Instant.now(),op,t2,request,b.actor(),op==Action.REVIEW_STATUS_READ?0:43,b.bindingDigest(),prior);
             }
         };
         var bindings=new MarketingHrCaseWorkflow.Bindings(scopedAuth,authorityPort,"fixture-market",market.getPrivate(),pins);
@@ -219,6 +226,85 @@ class HrHandoffRegistrationControllerTest {
         assertEquals(0,jdbc.queryForObject("SELECT COUNT(*) FROM marketing_hr_case_user_action WHERE case_ref=?",Integer.class,ref.toString()));
         assertEquals(0,jdbc.queryForObject("SELECT COUNT(*) FROM marketing_hr_case_domain_receipt WHERE case_ref=?",Integer.class,ref.toString()));
         System.out.println("HR_SIGNED_EXISTING_PARTICIPANT_LIST_READ_EXACT_VERSION_NO_DECISION_OR_EFFECT_COMPONENT_OK");
+        for(var path0:List.of("20261225_marketing_hr_case_batch_progress.sql","20261225_marketing_hr_final_page_progress.sql",
+                "20261225_marketing_hr_review_pending.sql","20261225_marketing_hr_committed_progress.sql")){
+            var sql=Files.readString(Path.of("../sql/migrations",path0)).replace(" CHARACTER SET ascii COLLATE ascii_bin","").replace(" ENGINE=InnoDB","");
+            for(var statement:sql.split(";\\s*\\n"))if(!statement.isBlank())jdbc.execute(statement);
+        }
+        String summary=path.replace("/versions/0/participant-list","/versions/1/status");
+        var ownerOps=List.of("marketing.draft.write.own");
+        preview(mvc,summary,authority,105,881,ownerOps).andExpect(status().isForbidden()); // 未签收不得以角色/原店猜权
+        var accepted=persistAction(ledger,t,authority,Instant.now(),Action.RECIPIENT_ACCEPT,105,UUID.randomUUID(),t.manifestDigest());
+        var reviewerKey=UUID.randomUUID();var stamp=Instant.now();var command=HrHandoffCompletionEvidence.digest("summary-original");
+        var receipt=HrHandoffReviewCommandRpc.IntentReceipt.sign(t,reviewerKey,106,accepted.digest(),command,stamp.getEpochSecond(),
+                stamp.plusSeconds(60).getEpochSecond(),stamp,scopedAuth.id(),authority.getPrivate());
+        ledger.recordPendingReview(t,106,reviewerKey,accepted.digest(),receipt,scopedAuth,Clock.systemUTC());
+        hasReviewer.set(true);
+        preview(mvc,summary,authority,105,881,ownerOps).andExpect(status().isOk()).andExpect(jsonPath("$.data.accepted").value(true))
+                .andExpect(jsonPath("$.data.approved").value(false)).andExpect(jsonPath("$.data.state").value("ACCEPTED"))
+                .andExpect(jsonPath("$.data.items").doesNotExist()).andExpect(jsonPath("$.data.stationResources").doesNotExist())
+                .andExpect(jsonPath("$.data.withdrawnPermission").doesNotExist());
+        preview(mvc,summary,authority,106,891,List.of(MarketingHandoffOperations.FINALIZE)).andExpect(status().isOk());
+        preview(mvc,summary,authority,105,881,List.of()).andExpect(status().isForbidden());
+        preview(mvc,summary,authority,105,882,ownerOps).andExpect(status().isForbidden());
+        preview(mvc,summary,authority,109,881,ownerOps).andExpect(status().isForbidden());
+        preview(mvc,summary,authority,107,891,List.of(MarketingHandoffOperations.FINALIZE)).andExpect(status().isForbidden());
+        preview(mvc,summary.replace("/versions/1","/versions/2"),authority,105,881,ownerOps).andExpect(status().isForbidden());
+        var marketPin=new Pin("fixture-market",market.getPublic());
+        var q=HrHandoffInventoryEvidenceRpc.Request.sign(t,reviewerKey,command,HrHandoffInventoryEvidenceRpc.Mode.SOURCE_RECHECK,
+                HrHandoffInventoryEvidenceRpc.Step.BEGIN,null,null,null,Instant.now(),marketPin.id(),market.getPrivate());
+        var deniedView=HrHandoffInventoryEvidenceRpc.CurrentView.sign(q,HrHandoffInventoryEvidenceRpc.CurrentState.PERMISSION_WITHDRAWN,
+                MarketingHandoffOperations.FINALIZE,Instant.now(),scopedAuth.id(),authority.getPrivate());
+        assertTrue(ledger.recordCurrentInvalidation(q,deniedView,marketPin,scopedAuth,Clock.systemUTC()));
+        hasReviewer.set(false);
+        preview(mvc,summary,authority,106,891,List.of()).andExpect(status().isForbidden()); // 旧审核人撤权不能借摘要恢复
+        preview(mvc,summary,authority,106,891,List.of(MarketingHandoffOperations.FINALIZE)).andExpect(status().isForbidden()); // 旧有效标记也必须复核当下
+        var result=preview(mvc,summary,authority,105,881,ownerOps).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.state").value("STALE")).andExpect(jsonPath("$.data.accepted").value(true))
+                .andExpect(jsonPath("$.data.approved").value(false)).andExpect(jsonPath("$.data.activated").value(false))
+                .andExpect(jsonPath("$.data.failureStage").value("REVIEW_RECHECK"))
+                .andExpect(jsonPath("$.data.failureReason").value("PERMISSION_WITHDRAWN"))
+                .andExpect(jsonPath("$.data.withdrawnPermission").value(MarketingHandoffOperations.FINALIZE))
+                .andExpect(jsonPath("$.data.items").doesNotExist()).andExpect(jsonPath("$.data.listDigest").doesNotExist())
+                .andReturn().getResponse().getContentAsString();
+        assertFalse(result.contains(item.opaqueRef()));assertFalse(result.contains(command));assertFalse(result.contains(deniedView.signature()));
+        preview(mvc,path.replace("/versions/0","/versions/1"),authority,105,881,ownerOps).andExpect(status().isForbidden());
+        var next=ledger.archive(source,881,new MarketingHrCaseLedger.Cut(String.join("\n",rows),hashes)).target();
+        assertEquals(2,next.version());
+        preview(mvc,summary,authority,105,881,ownerOps).andExpect(status().isOk()).andExpect(jsonPath("$.data.version").value(1));
+        assertEquals(1,jdbc.queryForObject("SELECT COUNT(*) FROM marketing_hr_case_user_action WHERE case_ref=?",Integer.class,ref.toString()));
+        // 第二版真实账本已审批但尚未提交：撤权只终止当前步骤，原本人签收和审批历史仍完成。
+        var nextAccept=persistAction(ledger,next,authority,Instant.now(),Action.RECIPIENT_ACCEPT,105,UUID.randomUUID(),next.manifestDigest());
+        var nextRequest=UUID.randomUUID();var nextCommand=HrHandoffCompletionEvidence.digest("summary-next-original");var nextStamp=Instant.now();
+        var nextIntent=HrHandoffReviewCommandRpc.IntentReceipt.sign(next,nextRequest,106,nextAccept.digest(),nextCommand,
+                nextStamp.getEpochSecond(),nextStamp.plusSeconds(60).getEpochSecond(),nextStamp,scopedAuth.id(),authority.getPrivate());
+        ledger.recordPendingReview(next,106,nextRequest,nextAccept.digest(),nextIntent,scopedAuth,Clock.systemUTC());
+        var nextReview=HrHandoffBackgroundReviewRpc.Request.sign(next,nextRequest,nextCommand,UUID.randomUUID(),Instant.now(),marketPin.id(),market.getPrivate());
+        var nextSeal=signAction(authority,Instant.now(),Action.INDEPENDENT_REVIEW,next,nextRequest,106,43,
+                HrHandoffCompletionEvidence.digest("next-original-review-ingress"),nextAccept.digest());
+        var nextReply=HrHandoffBackgroundReviewRpc.Reply.sign(nextReview,nextSeal,Instant.now(),scopedAuth.id(),authority.getPrivate());
+        var nextApproved=ledger.completePendingReview(nextReview,nextReply,marketPin,scopedAuth,Clock.systemUTC());
+        var nextSummary=summary.replace("/versions/1","/versions/2");
+        preview(mvc,nextSummary,authority,105,881,ownerOps).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.state").value("APPROVED")).andExpect(jsonPath("$.data.approved").value(true))
+                .andExpect(jsonPath("$.data.withdrawnPermission").doesNotExist());
+        var nextQuery=HrHandoffInventoryEvidenceRpc.Request.sign(next,nextRequest,nextCommand,HrHandoffInventoryEvidenceRpc.Mode.PREPARE_RECHECK,
+                HrHandoffInventoryEvidenceRpc.Step.BEGIN,null,null,null,Instant.now(),marketPin.id(),market.getPrivate());
+        var nextDenied=HrHandoffInventoryEvidenceRpc.CurrentView.sign(nextQuery,HrHandoffInventoryEvidenceRpc.CurrentState.PERMISSION_WITHDRAWN,
+                MarketingHandoffOperations.FINALIZE,Instant.now(),scopedAuth.id(),authority.getPrivate());
+        assertTrue(ledger.recordCurrentInvalidation(nextQuery,nextDenied,marketPin,scopedAuth,Clock.systemUTC()));
+        preview(mvc,nextSummary,authority,105,881,ownerOps).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.state").value("STALE")).andExpect(jsonPath("$.data.accepted").value(true))
+                .andExpect(jsonPath("$.data.approved").value(true)).andExpect(jsonPath("$.data.activated").value(false))
+                .andExpect(jsonPath("$.data.failureStage").value("PREPARATION_OR_FINAL_RECHECK"))
+                .andExpect(jsonPath("$.data.withdrawnPermission").value(MarketingHandoffOperations.FINALIZE))
+                .andExpect(jsonPath("$.data.items").doesNotExist());
+        assertEquals(nextAccept,ledger.action(next,Action.RECIPIENT_ACCEPT));assertEquals(nextApproved,ledger.action(next,Action.INDEPENDENT_REVIEW));
+        assertEquals(3,jdbc.queryForObject("SELECT COUNT(*) FROM marketing_hr_case_user_action WHERE case_ref=?",Integer.class,ref.toString()));
+        System.out.println("HR_STATUS_REAL_SIGNED_HTTP_REVOKED_AFTER_APPROVAL_ORIGINAL_UPSTREAM_COMPLETE_NO_ACTIVATION_OK");
+        assertEquals(0,jdbc.queryForObject("SELECT COUNT(*) FROM marketing_hr_case_domain_receipt WHERE case_ref=?",Integer.class,ref.toString()));
+        System.out.println("HR_STATUS_REAL_SIGNED_HTTP_EXACT_ORIGINAL_PARTIES_WITHDRAWN_CAUSE_NO_STALE_LIST_OR_NEW_EFFECT_OK");
+
     }
     private static org.springframework.test.web.servlet.ResultActions preview(MockMvc mvc,String path,KeyPair auth,long actor,long store,List<String> ops)throws Exception{
         return preview(mvc,path,auth,actor,store,ops,false);
@@ -295,13 +381,81 @@ class HrHandoffRegistrationControllerTest {
         assertEquals(3,jdbc.queryForObject("SELECT COUNT(*) FROM marketing_hr_case_user_action WHERE case_ref=?",Integer.class,ref.toString()));
         System.out.println("HR_COMMITTED_EXACT_REVIEW_REPLAY_READ_SCOPE_ONLY_WITHOUT_FOUR_DOMAIN_REREAD_OK");
     }
+    @Test void originalSignedReviewerClickOnlyRecordsOnePendingIntentThroughCurrentAuthReadBeforeCreate() throws Exception{
+        var db=new EmbeddedDatabaseBuilder().setName(UUID.randomUUID()+";MODE=MySQL").setType(EmbeddedDatabaseType.H2).build();
+        try{
+            var jdbc=new JdbcTemplate(db);
+            for(var ddl:List.of("../scripts/verification/fixtures/marketing-hr-handoff-ingress.sql",
+                    "../scripts/verification/fixtures/marketing-hr-handoff-case-workflow.sql","../sql/migrations/20261225_marketing_hr_review_pending.sql")){
+                var raw=Files.readString(Path.of(ddl)).replace(" CHARACTER SET ascii COLLATE ascii_bin","").replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4","").replace(" ENGINE=InnoDB","");
+                for(var sql:raw.split(";\\s*\\n"))if(!sql.isBlank())jdbc.execute(sql);
+            }
+            var source=MarketingHrNativeLibraryFixture.caseFixture(jdbc,101,102).source();
+            var ledger=new MarketingHrCaseLedger(jdbc,source.company());
+            var roots=new EnumMap<Domain,String>(Domain.class);var seals=new ArrayList<SourceSeal>();
+            var keys=KeyPairGenerator.getInstance("Ed25519");var market=keys.generateKeyPair();var auth=keys.generateKeyPair();
+            var marketPin=new Pin("fixture-market",market.getPublic());var authPin=new Pin("fixture-auth",auth.getPublic());
+            var domainBindings=new EnumMap<Domain,MarketingHrCaseWorkflow.DomainBinding>(Domain.class);
+            for(var d:Domain.values()){
+                var domainKey=keys.generateKeyPair();var pin=new Pin("fixture-"+d.name(),domainKey.getPublic());
+                var cuts=Arrays.stream(Family.values()).filter(f->f.domain()==d).map(f->new FamilyCut(f,HrHandoffCompletionEvidence.digest("empty:"+f.name()),List.of())).toList();
+                var s0=new SourceSeal(d,HrHandoffCompletionEvidence.caseKey(source,881),UUID.randomUUID(),cuts,100,108,pin.id(),null);
+                seals.add(s0);roots.put(d,s0.stableDigest());
+                domainBindings.put(d,new MarketingHrCaseWorkflow.DomainBinding(pin,new MarketingHrCaseWorkflow.DomainPort(){
+                    public SourceSeal read(HrHandoffCustomerOriginRpc.CaseSource c,long store,UUID challenge){throw new AssertionError("待核不是同步盘点");}
+                    public DomainReceipt execute(MarketingHrCaseWorkflow.WorkOrder work){throw new AssertionError("待核不执行业务");}
+                }));
+            }
+            var target=ledger.archive(source,881,new MarketingHrCaseLedger.Cut(HrHandoffAuthorityRpc.manifest(source,881,seals),roots)).target();
+            var acceptKey=UUID.randomUUID();var accept=signAction(auth,Instant.now(),Action.RECIPIENT_ACCEPT,target,acceptKey,102,43,
+                    HrHandoffCompletionEvidence.digest("accept-ingress"),target.manifestDigest());
+            var accepted=ledger.recordUser(target,Action.RECIPIENT_ACCEPT,102,acceptKey,
+                    MarketingHrCaseWorkflow.actionDigest(Action.RECIPIENT_ACCEPT,target,102,acceptKey,target.manifestDigest()),MarketingHrCaseWorkflow.authorityWire(accept));
+            var bindings=new MarketingHrCaseWorkflow.Bindings(authPin,new MarketingHrCaseWorkflow.AuthLive(){
+                public long originalStore(HrHandoffCustomerOriginRpc.CaseSource c){throw new AssertionError("已固定原店");}
+                public UserSeal authorize(Action op,Target t,MarketingHrCaseWorkflow.Ingress ingress,UUID request,String prior){throw new AssertionError("待核不调用原同步审批");}
+            },marketPin.id(),market.getPrivate(),domainBindings);
+            var workflow=new MarketingHrCaseWorkflow(ledger,null,bindings,Clock.systemUTC());
+            var request=UUID.randomUUID();var stored=new java.util.concurrent.atomic.AtomicReference<HrHandoffReviewCommandRpc.IntentReceipt>();
+            var creates=new java.util.concurrent.atomic.AtomicInteger();var observes=new java.util.concurrent.atomic.AtomicInteger();
+            HrHandoffReviewCommandRpc controlled=new HrHandoffReviewCommandRpc(){
+                private void verify(IntentRequest q){
+                    q.verifyCaller(marketPin,Instant.now());
+                    if(!target.equals(q.target())||!request.equals(q.userRequest())||!"106".equals(q.ingress().context().actorId()))
+                        throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+                }
+                @Override public IntentReceipt remember(IntentRequest q){
+                    verify(q);assertNull(stored.get());creates.incrementAndGet();
+                    var now=Instant.now();
+                    var actual=IntentReceipt.sign(target,request,106,accepted.digest(),HrHandoffCompletionEvidence.digest("actual-original-intent"),
+                            now.getEpochSecond(),now.plusSeconds(30).getEpochSecond(),now,authPin.id(),auth.getPrivate());
+                    stored.set(actual);return actual;
+                }
+                @Override public Observation observe(IntentRequest q){
+                    verify(q);observes.incrementAndGet();
+                    return Observation.sign(q,stored.get(),Instant.now(),authPin.id(),auth.getPrivate());
+                }
+            };
+            var client=new MarketingHrReviewIntentClient(ledger,controlled,marketPin,authPin,market.getPrivate(),Clock.systemUTC());
+            MarketingHrCaseLedger.PendingReview initial;
+            try(var opened=originalApprove(auth,target,request,106)){initial=workflow.beginBackgroundReview(target,request,client);}
+            try(var opened=originalApprove(auth,target,request,106)){assertEquals(initial,workflow.beginBackgroundReview(target,request,client));}
+            try(var opened=originalApprove(auth,target,request,108)){assertThrows(AuthzException.class,()->workflow.beginBackgroundReview(target,request,client));}
+            assertEquals(1,creates.get());assertEquals(2,observes.get());
+            assertEquals(MarketingHrCaseLedger.Phase.ACCEPTED,ledger.current(target).phase());
+            assertNull(ledger.action(target,Action.INDEPENDENT_REVIEW));assertTrue(ledger.receipts(target,Effect.PREPARED_NO_EFFECT).isEmpty());
+            assertEquals(1,jdbc.queryForObject("SELECT COUNT(*) FROM marketing_hr_case_review_pending",Integer.class));
+            System.out.println("HR_REAL_ORIGINAL_REVIEWER_INGRESS_PENDING_READ_BEFORE_CREATE_ONCE_NO_APPROVAL_OK");
+        }finally{db.shutdown();}
+    }
+
     private static AuthzRequestScope.Scope originalApprove(KeyPair auth,Target t,UUID key,long who){
         long ts=Instant.now().getEpochSecond();
         var nonce=Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
         var path="/marketing/handoff/cases/"+t.source().caseRef()+"/versions/"+t.version()+"/approve";
         var body=HrHandoffCompletionEvidence.digest(key+"\n"+t.manifestDigest()+"\n");
         var b=new RequestBinding("gateway","marketing-content-service","POST",path,path,List.of(),key.toString(),null,null,body,"b".repeat(64),nonce,ts,ts+20);
-        var ops=List.of(MarketingHandoffOperations.FINALIZE);var ids=Map.of("COMPANY",50L,"DEPARTMENT",401L);
+        var ops=List.of(MarketingHandoffOperations.FINALIZE);var ids=Map.of("COMPANY",t.source().company(),"DEPARTMENT",401L);
         var name=Long.toString(who);String token="synthetic-repeat-auth";
         var s=AuthzSignature.sign(new AuthorizationSnapshot(name,2,3,false,ops,null,ids,AuthzContract.ALGORITHM,"fixture-auth",null),auth.getPrivate());
         var h=AuthzCanonicalHash.snapshotHash(s);

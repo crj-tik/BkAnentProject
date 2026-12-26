@@ -34,7 +34,7 @@ public final class MarketingHrPrivateImportOrigin {
         var broker=ctx.businessIdentities().get("BROKER");
         // 缺原店、无经纪身份或代办仍走普通上传，不补猜测的交接证。
         if (store==null || store<1 || broker==null || broker<1 || !Objects.equals(ctx.companyId(),company)
-                || auth.snapshot().businessAdmin() || owner!=AuthzRequestScope.actorId()
+                || !com.bkanent.common.authz.HrRolePolicyEvidence.permitsVerified(auth) || owner!=AuthzRequestScope.actorId()
                 || !AuthzRequestScope.hasOperation(MarketingDraftWorkflowHandler.WRITE)) return;
         final RequestBinding ingress;
         try { ingress=AuthzRequestScope.requireOriginalIngress().binding(); }

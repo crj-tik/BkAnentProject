@@ -58,18 +58,54 @@ public final class MarketingHrDirectSourceEffectFixture {
         var src=new EnumMap<Domain,String>(Domain.class);
         var local=keys.generateKeyPair();
         nativePin=new Pin("fixture-source-marketing",local.getPublic());
-        nativePort=nativeGuard?MarketingHrPrivateOnlyDomainBinding.port(new MarketingHrPrivateOnlyScope(jdbc,11,
-                new MarketingHrNativeLibraryCoverage(jdbc,11),effect),effect,nativePin,marketingPin,authPin,local.getPrivate(),clock):null;
+        var realScope=nativeGuard?new MarketingHrPrivateOnlyScope(jdbc,11,new MarketingHrNativeLibraryCoverage(jdbc,11),effect):null;
+        nativePort=realScope==null?null:MarketingHrPrivateOnlyDomainBinding.port(realScope,effect,nativePin,marketingPin,authPin,local.getPrivate(),clock);
         final List<FamilyCut> cuts;
         if(nativePort!=null){
             var nonce=UUID.randomUUID();var real=nativePort.read(root.source(),111,nonce);
             real.verify(Domain.MARKETING,HrHandoffCompletionEvidence.caseKey(root.source(),111),nonce,nativePin,clock.instant());
             assertEquals(List.of(item),real.cuts().get(0).items());
             assertEquals(7,real.cuts().size());assertTrue(real.cuts().subList(1,7).stream().allMatch(c->c.items().isEmpty()));
+            var actualSnapshot=new com.bkanent.common.authz.HrHandoffReadSnapshot(jdbc.getDataSource(),4);
+            var captured=realScope.captureSnapshot(root,actualSnapshot,()->{});
+            assertEquals(real.cuts(),captured.families());
+            assertEquals(real.stableDigest(),captured.digest());
+            assertEquals(List.of(image),captured.images());
+            System.out.println("HR_MARKETING_SNAPSHOT_EXACT_PRIVATE_IMAGE_SEVEN_FAMILY_SOURCE_OK");
+            // 这段仍只在原已配置实际MySQL隔离守卫中执行；H2不假冒真实盘点。
+            for(var sql:java.nio.file.Files.readString(java.nio.file.Path.of("../sql/migrations/20261225_hr_local_source_index.sql")).split(";\\s*\\n"))
+                if(!sql.isBlank())jdbc.execute(sql);
+            var holder=com.bkanent.common.authz.ControlledHrDomainSourceFixture.create(root,Domain.MARKETING,marketingPin,market.getPrivate(),
+                    nativePin,local.getPrivate(),authPin,auth.getPrivate(),clock,real.cuts());
+            var index=new HrHandoffLocalSourceIndex(jdbc,Domain.MARKETING,nativePin,clock);
+            var publication=new HrHandoffLocalSourcePublication(Domain.MARKETING,index,nativePin,local.getPrivate(),clock);
+            var actual=new MarketingHrBackgroundSource(realScope,actualSnapshot,publication);
+            var published=actual.captureAndPublish(holder.observation());
+            assertEquals(real.stableDigest(),published.root());assertEquals(7,published.pages());assertEquals(7,holder.pages().size());
+            var stored=index.page(root,published.capture(),published.root(),Family.MARKETING_MATERIALS,0,()->{});
+            assertEquals(List.of(image.toString()),stored.members().get(0).locators());
+            assertEquals(1,stored.total());
+            System.out.println("HR_MARKETING_BACKGROUND_TWO_ACTUAL_PRIVATE_SOURCES_SEVEN_EXPLICIT_PAGES_ORIGINAL_IMAGE_OK");
+
             assertThrows(AuthzException.class,()->nativePort.read(root.source(),222,nonce));
             cuts=real.cuts();
         } else cuts=Arrays.stream(Family.values()).filter(f->f.domain()==Domain.MARKETING).map(f->new FamilyCut(f,digest("fixture-only:"+f.name()),
                     f==Family.MARKETING_MATERIALS?List.of(item):List.of())).toList();
+        if(privateOnly&&nativePort==null){
+            // 既有H2私图真实原件的映射检查；其余空族仍是明示受控前提，不宣称真实七族盘点。
+            var localCut=new MarketingHrPrivateOnlyScope.Cut(List.of(image),List.of(),List.of(),List.of(),
+                    MarketingHrSiteLoss.Cut.NONE,MarketingHrPublicationV2FollowUp.Cut.NONE,cuts,
+                    HrHandoffCompletionEvidence.sourceDigest(Domain.MARKETING,HrHandoffCompletionEvidence.caseKey(root.source(),111),cuts),false,false);
+            var mapped=MarketingHrBackgroundSource.local(root,localCut);
+            assertEquals(1,mapped.members().size());assertEquals(item,mapped.members().get(0).item());
+            assertEquals(List.of(image.toString()),mapped.members().get(0).locators());
+            var tx=new org.springframework.transaction.support.TransactionTemplate(
+                    new org.springframework.jdbc.datasource.DataSourceTransactionManager(jdbc.getDataSource()));
+            tx.setIsolationLevel(org.springframework.transaction.TransactionDefinition.ISOLATION_SERIALIZABLE);
+            var checked=tx.execute(status->effect.requirePrivatePage(root,image));
+            assertNotNull(checked);assertEquals(item,checked.item());
+            assertThrows(AuthzException.class,()->tx.execute(status->effect.requirePrivatePage(root,UUID.randomUUID())));
+        }
         this.scope=privateOnly?HrHandoffCompletionEvidence.sourceDigest(Domain.MARKETING,
                 HrHandoffCompletionEvidence.caseKey(root.source(),111),cuts):digest("synthetic-marketing-domain-cut");
         for(var d:Domain.values())src.put(d,d==Domain.MARKETING?scope:digest("fixture-no-live-source:"+d));

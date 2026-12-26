@@ -64,7 +64,7 @@ public final class EffectivePermissionService {
         return new Snapshot(user.userId(), user.permissionRevision(), user.credentialEpoch(),
                 eligible ? "ACTIVE" : user.deleted() ? "DELETED" : "DISABLED",
                 eligible && (legacyAdminExpansion || projection.platformAdministrator()), catalogVersion, List.copyOf(permissions), deadline,
-                eligible ? facts.businessIdentities() : Map.of());
+                eligible ? facts.businessIdentities() : Map.of(),facts.roleOnlyMode());
     }
 
     /** Shadow calculation for migration; it never changes an issued authorization snapshot. */
@@ -125,10 +125,17 @@ public final class EffectivePermissionService {
 
     public record Snapshot(long userId, long permissionRevision, long credentialEpoch, String status,
                            boolean businessAdmin, long catalogVersion, List<String> permissions,
-                           Instant grantDeadline, Map<String, Long> businessIdentities) {
+                           Instant grantDeadline, Map<String, Long> businessIdentities, boolean roleOnlyMode) {
         public Snapshot {
             permissions = List.copyOf(new TreeSet<>(permissions));
             businessIdentities = com.bkanent.common.authz.AuthzContract.businessIdentities(businessIdentities);
+        }
+
+        // 原调用/合成旧证默认没有纯角色证明；只由实际仓库 facts 生成当前模式。
+        public Snapshot(long userId,long permissionRevision,long credentialEpoch,String status,
+                        boolean businessAdmin,long catalogVersion,List<String> permissions,
+                        Instant grantDeadline,Map<String,Long> businessIdentities){
+            this(userId,permissionRevision,credentialEpoch,status,businessAdmin,catalogVersion,permissions,grantDeadline,businessIdentities,false);
         }
 
         public Snapshot(long userId, long permissionRevision, long credentialEpoch, String status,

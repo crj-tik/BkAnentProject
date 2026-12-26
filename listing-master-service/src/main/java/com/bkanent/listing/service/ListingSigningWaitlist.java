@@ -136,7 +136,7 @@ public class ListingSigningWaitlist {
 
     public Receipt read(long listing,UUID order){
         return Objects.requireNonNull(write.execute(tx->{
-            lock(listing);Entry row=exact(listing,order,false); Who actor=actor(row.mode()); requireHolder(row,actor,false);
+            lock(listing);Entry row=exact(listing,order,false); Who actor=actorForExisting(row); requireHolder(row,actor,false);
             return view(row);
         }));
     }
@@ -146,7 +146,7 @@ public class ListingSigningWaitlist {
         if(input==null||input.expectedVersion()==null||input.expectedVersion()<1||!validKey(input.requestId()))throw invalid();
         String digest=stamp(action,listing,order,input.expectedVersion());
         return Objects.requireNonNull(write.execute(tx->{
-            House house=lock(listing);Entry row=exact(listing,order,true);Who actor=actor(row.mode());
+            House house=lock(listing);Entry row=exact(listing,order,true);Who actor=actorForExisting(row);
             requireHolder(row,actor,false);
             var previous=old(actor.actor(),input.requestId());
             if(previous!=null)return replay(previous,listing,action,digest,actor);
@@ -162,7 +162,7 @@ public class ListingSigningWaitlist {
                 requireEligible(row,actor);
                 now=clock.millis();
                 if(now>=row.expires())throw new AuthzException(AuthzErrorCode.EXPIRED);
-                actor(row.mode());
+                if(!actorForExisting(row).equals(actor))throw deny();
                 expectOne(jdbc.update("""
                     UPDATE listing_signing_waitlist_entry SET stage='CONFIRMED',version_no=version_no+1,confirmed_ms=?,confirmed_by=?
                      WHERE waitlist_id=? AND version_no=? AND promotion_id=? AND expires_ms=? AND stage='RESERVED'
@@ -372,13 +372,22 @@ public class ListingSigningWaitlist {
         if(exists("SELECT 1 FROM listing_hr_waitlist_handler WHERE waitlist_id=?",row.id().toString()))throw unavailable();
         return new Who(row.originActor(),row.originBroker(),row.company(),row.store());
     }
-    static Who actor(Mode mode){
+    private Who actorForExisting(Entry row){
+        if(!AuthzRequestScope.requireCurrent().snapshot().businessAdmin())return actor(row.mode());
+        var actual=actor(row.mode(),true);
+        var responsibility=handoff.getIfAvailable();
+        // 仅原已真实办结正式交接的当前候补；普通登记、新入队或未移交候补仍走原业务门。
+        if(responsibility==null||!responsibility.isCompletedCurrentHolder(row,actual))throw deny();
+        return actual;
+    }
+    static Who actor(Mode mode){return actor(mode,false);}
+    private static Who actor(Mode mode,boolean currentHandoffOnly){
         SigningWaitlistQualification.buyerOperations(mode).forEach(AuthzRequestScope::requireOperation);
         var a=AuthzRequestScope.requireCurrent();
         var company=a.context().companyId();var shop=a.context().orgStoreId();
         var binding=AuthzRequestScope.requireOriginalIngress().binding();
         if(company==null||company<=0||shop==null||shop<=0||a.context().departmentId()!=null
-                ||a.snapshot().businessAdmin()||!"gateway".equals(binding.callerService())
+                ||a.snapshot().businessAdmin()&&(!currentHandoffOnly||!com.bkanent.common.authz.HrRolePolicyEvidence.permitsVerified(a))||!"gateway".equals(binding.callerService())
                 ||!"listing-master-service".equals(binding.audience())||a.context().runId()!=null||a.context().sessionId()!=null)throw deny();
         return new Who(AuthzRequestScope.actorId(),AuthzRequestScope.requireBrokerIdentity(),company,shop);
     }

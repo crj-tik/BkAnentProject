@@ -54,13 +54,13 @@ final class MarketingHrNativeLibraryCoverage {
     Coverage observeInSnapshot(Target t){return observeInSnapshot(t,null);}
     Coverage observeInSnapshot(Target t,List<Item> inherited){
         if(t==null||!TransactionSynchronizationManager.isActualTransactionActive()
-                ||!Objects.equals(TransactionSynchronizationManager.getCurrentTransactionIsolationLevel(),java.sql.Connection.TRANSACTION_SERIALIZABLE))
+                ||(!Objects.equals(TransactionSynchronizationManager.getCurrentTransactionIsolationLevel(),java.sql.Connection.TRANSACTION_SERIALIZABLE)
+                    &&!HrHandoffReadSnapshot.isActiveReadOnly(jdbc)))
             throw denied();
         var exact=MarketingHrCustomerOriginLookup.loadPendingCase(jdbc,company,t.source().caseRef());
         if(!exact.equals(t.source()))throw denied();
         long actor=exact.outgoing();
-        var rows=MarketingOwnedMaterialInventory.read(jdbc,actor,null,65);
-        if(rows.size()>64)return new Coverage(false,64,1,List.of());
+        var rows=MarketingOwnedMaterialInventory.readForHr(jdbc,actor);
         var versionKeys=new HashSet<UUID>();var refs=new HashSet<String>();var result=new TreeMap<String,Item>();int unknown=0;
         for(var item:rows){
             if(!versionKeys.add(item.id()))throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
@@ -78,8 +78,7 @@ final class MarketingHrNativeLibraryCoverage {
                 ||unknownOutside(refs,actor,"EXTERNAL_UPLOAD:","SELECT image_uuid FROM marketing_hr_private_import_origin WHERE original_author_id=?")
                 ||inherited==null&&Boolean.TRUE.equals(jdbc.queryForObject("SELECT EXISTS(SELECT 1 FROM marketing_hr_private_import_manager WHERE manager_user_id=?)",Boolean.class,actor)))unknown++;
         if(inherited!=null)for(var item:inherited)if(result.put(item.opaqueRef(),item)!=null)throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
-        int count=rows.size()+(inherited==null?0:inherited.size());
-        if(count>64)throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        int count=Math.addExact(rows.size(),inherited==null?0:inherited.size());
         return new Coverage(count>0&&unknown==0,count,unknown,List.copyOf(result.values()));
     }
     record PrivateAuthored(Entry nativeEntry,Item item,String batch) { }
@@ -124,8 +123,8 @@ final class MarketingHrNativeLibraryCoverage {
         return new Item(alias,version);
     }
     private boolean unknownOutside(Set<String> refs,long actor,String prefix,String template){
-        var rows=jdbc.queryForList(template+" LIMIT 65",String.class,actor);
-        return rows.size()>64||rows.stream().anyMatch(i->!refs.contains(prefix+i));
+        var rows=com.bkanent.common.authz.HrHandoffJdbcPages.list(jdbc,template+" ORDER BY 1 /* HR_PAGE */",String.class,actor);
+        return rows.stream().anyMatch(i->!refs.contains(prefix+i));
     }
     private Bound proof(Target t,Entry e){return proof(t,e,t.source().outgoing());}
     private Bound proof(Target t,Entry e,long author){

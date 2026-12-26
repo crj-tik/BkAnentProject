@@ -94,9 +94,18 @@ final class ListingHrReturnedTransfer {
                 HrHandoffCompletionEvidence.digest(hit.commitment()+"\n"+String.join("\n",f)));
     }
     record Admitted(Origin origin,String draft,String closedApplication) {}
-    List<Admitted> bounded(Target t,ListingHrRegisteredProperty property) {
+    List<Admitted> bounded(Target t,ListingHrRegisteredProperty property){return bounded(t,property,null);}
+    List<Admitted> boundedPage(Target t,ListingHrRegisteredProperty property,List<String> selected){
+        if(selected==null||selected.isEmpty()||selected.size()>HrHandoffJdbcPages.PAGE_SIZE
+                ||!selected.equals(selected.stream().distinct().sorted().toList()))throw conflict();
+        return bounded(t,property,selected);
+    }
+    private List<Admitted> bounded(Target t,ListingHrRegisteredProperty property,List<String> selected) {
+        var args=new java.util.ArrayList<Object>(List.of(t.source().outgoing(),t.source().outgoing(),t.source().outgoing()));
+        var exactFilter=selected==null?"":" AND s.signing_id IN ("+String.join(",",java.util.Collections.nCopies(selected.size(),"?"))+")";
+        if(selected!=null)args.addAll(selected);
         // 枚举原经办人真实退回的候选；任何额外原始未结行仍由整域逐表检查，不能因已有一条就被排除。
-        var keys=jdbc.query("""
+        var keys=com.bkanent.common.authz.HrHandoffJdbcPages.query(jdbc,"""
             SELECT s.listing_id,s.signing_id,x.return_id FROM listing_transfer_submission s
              JOIN listing_transfer_return x ON x.submission_id=s.submission_id AND x.listing_id=s.listing_id
                  AND x.signing_id=s.signing_id AND x.evidence_revision=s.evidence_revision
@@ -105,9 +114,9 @@ final class ListingHrReturnedTransfer {
               OR EXISTS(SELECT 1 FROM listing_hr_successor_handler h WHERE h.member_kind='RETURNED_TRANSFER'
                 AND h.stable_id=s.signing_id AND h.next_actor=?))
             AND NOT EXISTS (SELECT 1 FROM listing_transfer_submission n WHERE n.signing_id=s.signing_id AND n.evidence_revision>s.evidence_revision)
-            ORDER BY s.listing_id,s.signing_id LIMIT 65
-            """,(r,n)->List.of(r.getString(1),r.getString(2),r.getString(3)),t.source().outgoing(),t.source().outgoing(),t.source().outgoing());
-        if(keys.size()>64||property==null&&!keys.isEmpty())throw conflict();
+            """+exactFilter+" ORDER BY s.listing_id,s.signing_id /* HR_PAGE */",
+            (r,n)->List.of(r.getString(1),r.getString(2),r.getString(3)),args.toArray());
+        if(property==null&&!keys.isEmpty())throw conflict();
         var exact=new java.util.ArrayList<Admitted>();
         for(var k:keys){
             long listing=Long.parseLong(k.get(0));
@@ -118,12 +127,15 @@ final class ListingHrReturnedTransfer {
             var f=forward(t,o);if(f==null)throw conflict();
             exact.add(new Admitted(o,f.get(0),property.closedOriginalApplication(t,o.listing(),o.actor())));
         }
-        var previous=jdbc.query("""
+        if(selected!=null){
+            if(!exact.stream().map(x->x.origin().signing()).sorted().toList().equals(selected))throw conflict();
+            return List.copyOf(exact);
+        }
+        var previous=com.bkanent.common.authz.HrHandoffJdbcPages.query(jdbc,"""
             SELECT DISTINCT listing_id,signing_id FROM listing_hr_transfer_handler WHERE next_actor=?
             UNION SELECT DISTINCT listing_id,stable_id FROM listing_hr_successor_handler
-             WHERE member_kind='RETURNED_TRANSFER' AND next_actor=? LIMIT 65
+             WHERE member_kind='RETURNED_TRANSFER' AND next_actor=? ORDER BY listing_id,signing_id /* HR_PAGE */
             """,(r,n)->new String[]{r.getString(1),r.getString(2)},t.source().outgoing(),t.source().outgoing());
-        if(previous.size()>64)throw conflict();
         for(var h:previous){
             var c=chain(Long.parseLong(h[0]),h[1],false);if(c==null)throw conflict();
             if(c.head().current()==t.source().outgoing()&&exact.stream().noneMatch(x->x.origin().signing().equals(h[1])))throw conflict();
@@ -230,7 +242,10 @@ final class ListingHrReturnedTransfer {
         }
         var h=base(o.listing(),o.signing(),true);if(h==null)throw conflict();return h.preparedId();
     }
+    private HrHandoffLocalPartialPreparation partial;
+    void bindPartial(HrHandoffLocalPartialPreparation value){if(partial!=null)throw conflict();partial=Objects.requireNonNull(value);}
     Handler lookup(long listing,String signing,boolean lock){
+        if(lock&&partial!=null)partial.allowResource(new HrHandoffLocalPartialPreparation.Resource("RETURNED_TRANSFER",listing+":"+signing));
         var first=base(listing,signing,lock);if(first==null||first.effect()==null)return first;
         var c=chain(listing,signing,lock);if(c==null)return first;
         if(lock)successors.fence(c,true); // 普通续办不能在新案准备时写。
@@ -270,6 +285,7 @@ final class ListingHrReturnedTransfer {
     void requireIndependentMutationOpen(long listing,String signing){
         if(!org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()
                 ||org.springframework.transaction.support.TransactionSynchronizationManager.isCurrentTransactionReadOnly())throw conflict();
+        if(partial!=null)partial.allowResource(new HrHandoffLocalPartialPreparation.Resource("RETURNED_TRANSFER",listing+":"+signing));
         var c=chain(listing,signing,true);
         if(c!=null){successors.fence(c,true);return;}
         var h=base(listing,signing,true);if(h==null)return;

@@ -37,7 +37,7 @@ final class ListingHrCollaborationOrigin {
                    ||!TransactionSynchronizationManager.hasResource(Objects.requireNonNull(jdbc.getDataSource())))throw denied();
         if(!Set.of("buyer","seller").contains(side))throw denied();
         var auth=AuthzRequestScope.requireCurrent();var scope=auth.context();var shop=scope.orgStoreId();
-        if(this.company!=company||!Long.valueOf(company).equals(scope.companyId())||shop==null||shop<1||scope.departmentId()!=null||auth.snapshot().businessAdmin()
+        if(this.company!=company||!Long.valueOf(company).equals(scope.companyId())||shop==null||shop<1||scope.departmentId()!=null||!com.bkanent.common.authz.HrRolePolicyEvidence.permitsVerified(auth)
                 ||actor!=AuthzRequestScope.actorId()||!Long.valueOf(broker).equals(scope.businessIdentities().get("BROKER")))return;
         RequestBinding b;
         try{b=AuthzRequestScope.requireOriginalIngress().binding();}

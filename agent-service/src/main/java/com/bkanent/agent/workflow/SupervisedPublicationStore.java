@@ -239,7 +239,7 @@ final class SupervisedPublicationStore {
 
     private java.util.List<ScopedClick> readClicks(String actor,long company,Long department,long cutoff,int limit) {
         // 按原经办人的原命令全集取样；只有已认得的其它动作或已证异域能排除。
-        var candidates=jdbc.query("""
+        var sql="""
                 SELECT w.run_id,w.department_id,w.state_json,w.active_request_id,w.lease_until_ms,
                        w.actor_id AS workflow_actor,c.outbound_json,c.response_json,o.company_id,o.department_id,o.actor_id,o.operation,
                        o.outbound_hash,o.task_id,o.message_id,o.wait_message_id,o.content_id,o.content_revision,
@@ -250,12 +250,16 @@ final class SupervisedPublicationStore {
                  WHERE (w.actor_id=? OR (?=1 AND EXISTS(SELECT 1 FROM agent_supervised_publication_command root
                       LEFT JOIN agent_supervised_publication_click_origin entered ON entered.run_id=root.run_id AND entered.request_id=root.request_id
                       WHERE root.run_id=w.run_id AND (root.prepare_actor_id=? OR entered.actor_id=?))))
-                  ORDER BY w.run_id,c.request_id LIMIT ?
-                """,(rs,n)->new ClickCandidate(rs.getString(1),rs.getLong(2),rs.getString(3),rs.getString(4),rs.getLong(5),rs.getString(6),
+                  ORDER BY w.run_id,c.request_id
+                """;
+        org.springframework.jdbc.core.RowMapper<ClickCandidate> mapper=(rs,n)->new ClickCandidate(rs.getString(1),rs.getLong(2),rs.getString(3),rs.getString(4),rs.getLong(5),rs.getString(6),
                 rs.getString(7),rs.getString(8),rs.getObject(9,Long.class),rs.getObject(10,Long.class),rs.getString(11),
                 rs.getString(12),rs.getString(13),rs.getString(14),rs.getString(15),rs.getString(16),rs.getString(17),
-                rs.getLong(18),rs.getString(19),rs.getString(20),rs.getLong(21),rs.getString(22)),actor,department==null?1:0,actor,actor,limit+1);
-        if (candidates.size()>limit) return null;
+                rs.getLong(18),rs.getString(19),rs.getString(20),rs.getLong(21),rs.getString(22));
+        // 只改变正式交接的全域盘点；原按部门检查及单工作历史边界保持。
+        var candidates=department==null?com.bkanent.common.authz.HrHandoffJdbcPages.query(jdbc,sql+" /* HR_PAGE */",mapper,actor,1,actor,actor)
+                :jdbc.query(sql+" LIMIT ?",mapper,actor,0,actor,actor,limit+1);
+        if (department!=null&&candidates.size()>limit) return null;
         var hashes=new OrchestrationStore(jdbc,json);
         var result=new java.util.ArrayList<ScopedClick>();
         for(var c:candidates) {

@@ -98,6 +98,11 @@ class CustomerHrResponsibilityCasTest {
             assertEquals(1,fence.completedResponsibility("PROJECT",902,new HashMap<>()).size());
             assertEquals(1,fence.completedResponsibility("PROJECT",903,new HashMap<>()).size());
             assertEquals(0,fence.completedResponsibility("PROJECT",904,new HashMap<>()).size());
+            var sameCut=new HashMap<String,Boolean>();
+            var completedPage=fence.completedResponsibilityBatch("PROJECT",List.of(902L,903L,904L),sameCut);
+            assertEquals(fence.completedResponsibility("PROJECT",902,new HashMap<>()),completedPage.get(902L));
+            assertEquals(fence.completedResponsibility("PROJECT",903,new HashMap<>()),completedPage.get(903L));
+            assertEquals(List.of(),completedPage.get(904L));assertEquals(1,sameCut.size());
             assertEquals(1,jdbc.queryForObject("SELECT COUNT(*) FROM customer_hr_case_effect",Integer.class));
             System.out.println("HR_CUSTOMER_REAL_SQL_DUAL_CAS_ROLLBACK_PREPARE_AND_PARTIAL_VISIBILITY_FIXTURE_OK");
         } finally { db.shutdown(); }
@@ -112,9 +117,9 @@ class CustomerHrResponsibilityCasTest {
             var jdbc=new JdbcTemplate(db);var keys=KeyPairGenerator.getInstance("Ed25519");
             var market=keys.generateKeyPair(); var customer=keys.generateKeyPair(); var clock=Clock.systemUTC();
             var ref=UUID.randomUUID();
-            jdbc.execute("CREATE TABLE customer_hr_case_fence(case_ref VARCHAR(36),version_no BIGINT,resource_kind VARCHAR(16),resource_id BIGINT,next_owner BIGINT,next_broker BIGINT)");
+            jdbc.execute("CREATE TABLE customer_hr_case_fence(case_ref VARCHAR(36),version_no BIGINT,resource_kind VARCHAR(16),resource_id BIGINT,original_owner BIGINT,original_broker BIGINT,next_owner BIGINT,next_broker BIGINT)");
             jdbc.execute("CREATE TABLE customer_hr_case_effect(case_ref VARCHAR(36),version_no BIGINT,target_digest VARCHAR(64),receipt_id VARCHAR(64),applied_seq BIGINT)");
-            jdbc.update("INSERT INTO customer_hr_case_fence VALUES (?,1,'PROFILE',901,124,42)",ref.toString());
+            jdbc.update("INSERT INTO customer_hr_case_fence VALUES (?,1,'PROFILE',901,123,41,124,42)",ref.toString());
             jdbc.update("INSERT INTO customer_hr_case_effect VALUES (?,1,?,?,1)",ref.toString(),"1".repeat(64),"2".repeat(64));
             var cause=new java.util.concurrent.atomic.AtomicReference<RuntimeException>();
             HrHandoffEffectiveVisibilityRpc rpc=q->{throw cause.get();};

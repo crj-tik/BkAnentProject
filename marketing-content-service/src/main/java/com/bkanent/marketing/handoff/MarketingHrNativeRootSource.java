@@ -16,11 +16,10 @@ final class MarketingHrNativeRootSource {
     MarketingHrNativeRootSource(JdbcTemplate jdbc) { this.jdbc = jdbc; }
 
     List<MarketingHrDirectSourceEffect.Direct> bounded(Target target) {
-        var ids = jdbc.queryForList("""
+        var ids = com.bkanent.common.authz.HrHandoffJdbcPages.list(jdbc,"""
                 SELECT image_uuid FROM marketing_hr_image_origin
-                WHERE kind='ORIGINAL' AND author_user=? ORDER BY image_uuid LIMIT 65
+                WHERE kind='ORIGINAL' AND author_user=? ORDER BY image_uuid /* HR_PAGE */
                 """, String.class, target.source().outgoing());
-        if(ids.size()>64)throw unknown();
         var result=new ArrayList<MarketingHrDirectSourceEffect.Direct>();
         var batches=new java.util.TreeSet<String>();
         for(String raw:ids){
@@ -30,9 +29,9 @@ final class MarketingHrNativeRootSource {
             batches.add(source.batch());
             result.add(new MarketingHrDirectSourceEffect.Direct(source,null));
         }
-        var landed=jdbc.queryForList("""
+        var landed=com.bkanent.common.authz.HrHandoffJdbcPages.list(jdbc,"""
                 SELECT b.batch_id FROM marketing_draft_image_batch b
-                WHERE b.owner_user_id=? ORDER BY b.batch_id LIMIT 65
+                WHERE b.owner_user_id=? ORDER BY b.batch_id /* HR_PAGE */
                 """,String.class,target.source().outgoing());
         // 无同案已证原件的失败批、未知老批、超限都不能视为完整的空范围。
         if(!landed.equals(new ArrayList<>(batches)))throw unknown();
@@ -79,7 +78,7 @@ final class MarketingHrNativeRootSource {
                 anchor.batchIngress(),anchor.batchScope(),anchor.ingress(),anchor.scope(),anchor.originDigest()));
 
         // 原用途许可仍是原版、原申请及原签名人。只把可核实的当前状态写进同案版本，不回填旧证。
-        var applications = jdbc.query("""
+        var applications = com.bkanent.common.authz.HrHandoffJdbcPages.query(jdbc,"""
                 SELECT a.application_id,a.requester_id,a.source_revision,a.source_hash,a.requested_use,a.prior_decision_id,
                        a.request_id,a.requested_at,d.decision_id,d.decided_by,d.outcome,d.rejection_reason,d.decided_at,
                        g.grant_id,r.revocation_id,r.revoked_by,r.revoked_at,z.company_id,z.requester_id,b.application_id
@@ -89,7 +88,7 @@ final class MarketingHrNativeRootSource {
                 LEFT JOIN marketing_derivative_decision d ON d.application_id=a.application_id
                 LEFT JOIN marketing_derivative_root_grant g ON g.decision_id=d.decision_id
                 LEFT JOIN marketing_derivative_root_revocation r ON r.grant_id=g.grant_id
-                WHERE a.source_uuid=? ORDER BY a.application_id LIMIT 65
+                WHERE a.source_uuid=? ORDER BY a.application_id /* HR_PAGE */
                 """, (r,n)->read(r,20), work.toString());
         if (applications.size()>64) throw unknown();
         for(var a:applications) {
@@ -100,14 +99,14 @@ final class MarketingHrNativeRootSource {
             attach(witness,a);
         }
         // 只有 2800 审计过且原人签发的该作品许可可纳入；其它作品、主体与旧证不参与本案。
-        var grants = jdbc.query("""
+        var grants = com.bkanent.common.authz.HrHandoffJdbcPages.query(jdbc,"""
                 SELECT g.grant_id,g.grantee_user_id,g.channel,g.grant_version,g.granted_at_ms,g.valid_from_ms,g.expires_at_ms,
                        g.purpose_note,g.revoked_at_ms,q.grant_id,q.grant_source_ref,q.revoked_at_ms,q.revoked_by_user_id,
                        g.approver_user_id,q.grant_authority_version,q.revoke_authority_version,q.revoke_source_ref
                 FROM marketing_publication_work_grant g
                 LEFT JOIN marketing_publication_work_grant_proof q ON q.grant_id=g.grant_id
                  AND q.company_id=g.company_id AND q.granted_by_user_id=g.approver_user_id
-                WHERE g.work_uuid=? AND g.company_id=? ORDER BY g.grant_id LIMIT 65
+                WHERE g.work_uuid=? AND g.company_id=? ORDER BY g.grant_id /* HR_PAGE */
                 """,(r,n)->read(r,17),work.toString(),target.source().company());
         if (grants.size()>64) throw unknown();
         for (var g:grants) {

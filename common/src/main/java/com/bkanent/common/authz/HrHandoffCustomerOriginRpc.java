@@ -66,7 +66,7 @@ public interface HrHandoffCustomerOriginRpc {
         private static final String PURPOSE="bkanent:customer-to-marketing:hr-handoff-original-store:v1";
         public ChallengeResult {
             AuthzContract.hash(requestDigest);
-            AuthzContract.require(status!=null && boundedMatches>=0 && boundedMatches<=64);
+            AuthzContract.require(status!=null && boundedMatches>=0);
             AuthzContract.require(status==OriginStatus.UNKNOWN ? observedStore==null && boundedMatches==0
                     : observedStore!=null && observedStore>0 && boundedMatches>0);
             AuthzContract.period(observed,expires,10);
@@ -130,7 +130,7 @@ public interface HrHandoffCustomerOriginRpc {
         private static final String PURPOSE="bkanent:customer-to-marketing:hr-handoff-profile-version-cut:v1";
         public VersionResult {
             AuthzContract.hash(requestDigest);
-            AuthzContract.require(status!=null && items!=null && items.size()<=64);
+            AuthzContract.require(status!=null && items!=null);
             items=List.copyOf(items);
             AuthzContract.require(status==VersionStatus.UNKNOWN ? observedStore==null && items.isEmpty()
                     : observedStore!=null && observedStore>0 && !items.isEmpty());
@@ -195,7 +195,7 @@ public interface HrHandoffCustomerOriginRpc {
         private static final String PURPOSE="bkanent:customer-to-marketing:hr-handoff-customer-asset-cut:v1";
         public AssetResult {
             AuthzContract.hash(requestDigest);
-            AuthzContract.require(status!=null && profiles!=null && inquiries!=null && profiles.size()<=64 && inquiries.size()<=64);
+            AuthzContract.require(status!=null && profiles!=null && inquiries!=null);
             profiles=List.copyOf(profiles); inquiries=List.copyOf(inquiries);
             AuthzContract.require(status==AssetStatus.UNKNOWN ? observedStore==null && profiles.isEmpty() && inquiries.isEmpty()
                     : observedStore!=null && observedStore>0 && !profiles.isEmpty());

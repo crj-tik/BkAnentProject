@@ -59,11 +59,16 @@ final class MarketingHrTradeCaseResponsibility {
     private record Original(String id,long revision,String listing,String listingVersion,String basis,byte[] content,String system,String use,
                             Long store,Long broker,Long company,byte[] origin,String auth,long author) { }
 
-    List<Draft> cut(Target t){
+    List<Draft> cut(Target t){return cut(t,null);}
+    List<Draft> cutPage(Target t,List<String> ids){
+        if(ids==null||ids.isEmpty()||ids.size()>HrHandoffJdbcPages.PAGE_SIZE||!ids.equals(ids.stream().distinct().sorted().toList()))throw unknown();
+        return cut(t,ids);
+    }
+    private List<Draft> cut(Target t,List<String> exactIds){
         long actor=t.source().outgoing();
         var selected=new HashMap<String,MarketingHrSuccessorMember.Head>();
-        if(successors!=null)for(var id:successors.candidates("TRADE_DRAFT",actor,"SELECT old_draft_id AS member FROM marketing_hr_trade_draft_handler WHERE receiver_user_id=?")){
-            var base=successors.tradeBase(id);if(base==null)throw unknown();
+        if(successors!=null)for(var id:exactIds==null?successors.candidates("TRADE_DRAFT",actor,"SELECT old_draft_id AS member FROM marketing_hr_trade_draft_handler WHERE receiver_user_id=?"):exactIds){
+            var base=successors.tradeBase(id);if(base==null){if(exactIds!=null)continue;throw unknown();}
             var current=successors.current(base);
             if(successors.localForCase("TRADE_DRAFT",id,t)!=null)current=successors.previousOf(base,t);
             verifier.verifyPreviousMember(current);
@@ -75,7 +80,8 @@ final class MarketingHrTradeCaseResponsibility {
         }
         String predicate=selected.isEmpty()?"d.actor_user_id=?":"(d.actor_user_id=? OR d.draft_id IN ("+String.join(",",Collections.nCopies(selected.size(),"?"))+"))";
         var args=new ArrayList<Object>();args.add(actor);args.addAll(selected.keySet());
-        var rows=jdbc.query("""
+        if(exactIds!=null){predicate="("+predicate+") AND d.draft_id IN ("+String.join(",",Collections.nCopies(exactIds.size(),"?"))+")";args.addAll(exactIds);}
+        var rows=com.bkanent.common.authz.HrHandoffJdbcPages.query(jdbc,"""
           SELECT d.draft_id,d.current_revision,r.source_id,r.listing_version,r.basis_ref,r.content_digest,r.source_system,r.marketing_use,
                  o.store_id,o.author_broker_id,o.company_id,o.content_digest,o.auth_digest,d.actor_user_id
             FROM marketing_trade_draft d
@@ -84,11 +90,11 @@ final class MarketingHrTradeCaseResponsibility {
                   AND r.marketing_use=d.marketing_use
             LEFT JOIN marketing_hr_trade_draft_store_origin o ON o.draft_id=d.draft_id AND o.revision_no=d.current_revision
                   AND o.author_user_id=d.actor_user_id
-           WHERE %s ORDER BY d.draft_id LIMIT 65
+           WHERE %s ORDER BY d.draft_id /* HR_PAGE */
           """.formatted(predicate),(r,n)->new Original(r.getString(1),r.getLong(2),r.getString(3),r.getString(4),r.getString(5),r.getBytes(6),
                     r.getString(7),r.getString(8),r.getObject(9,Long.class),r.getObject(10,Long.class),r.getObject(11,Long.class),
                     r.getBytes(12),r.getString(13),r.getLong(14)),args.toArray());
-        if(rows.size()>64||!rows.stream().map(Original::id).collect(java.util.stream.Collectors.toSet()).containsAll(selected.keySet()))throw unknown();
+        if(!rows.stream().map(Original::id).collect(java.util.stream.Collectors.toSet()).containsAll(selected.keySet()))throw unknown();
         var out=new ArrayList<Draft>();
         for(var r:rows){
             if(!Long.valueOf(t.source().company()).equals(r.company())||r.store()==null||r.store()<1||r.broker()==null||r.broker()<1
@@ -115,6 +121,7 @@ final class MarketingHrTradeCaseResponsibility {
             if(inherited!=null)source=digest(source+"\n"+MarketingHrSuccessorMember.witness(inherited));
             out.add(new Draft(r.id(),r.revision(),listing,version,r.basis(),new Item(item,source),HrHandoffStoreDraftJoin.tradeDraftLink(item,factual)));
         }
+        if(exactIds!=null&&!out.stream().map(Draft::id).sorted().toList().equals(exactIds))throw unknown();
         return List.copyOf(out);
     }
 
@@ -127,12 +134,15 @@ final class MarketingHrTradeCaseResponsibility {
     }
 
     String verifyStage(MarketingHrCaseWorkflow.WorkOrder o,UserSeal seal,Draft expected,String previous){
+        return verifyMember(MarketingHrNativeMemberOrder.legacy(o),seal,expected,previous);
+    }
+    String verifyMember(MarketingHrNativeMemberOrder o,UserSeal seal,Draft expected,String previous){
         if(!TransactionSynchronizationManager.isActualTransactionActive()||TransactionSynchronizationManager.isCurrentTransactionReadOnly())throw unknown();
         var t=o.target();
         var prior=previous(t,expected.id());
         if(!jdbc.queryForList("""
             SELECT draft_id FROM marketing_trade_draft WHERE draft_id=? AND actor_user_id=? AND current_revision=? FOR UPDATE
-            """,String.class,expected.id(),prior==null?t.source().outgoing():prior.author(),expected.revision()).equals(List.of(expected.id()))||!cut(t).contains(expected))throw unknown();
+            """,String.class,expected.id(),prior==null?t.source().outgoing():prior.author(),expected.revision()).equals(List.of(expected.id()))||!(o.paged()?cutPage(t,List.of(expected.id())):cut(t)).contains(expected))throw unknown();
         String p=digest(String.join("\n","hr-trade-draft-prepared:v1",t.binding(),o.sourceDigest(),o.approvedDecision(),
                 expected.item().versionDigest(),Long.toString(seal.recipientBroker())));
         if(o.effect()==Effect.PREPARED_NO_EFFECT){

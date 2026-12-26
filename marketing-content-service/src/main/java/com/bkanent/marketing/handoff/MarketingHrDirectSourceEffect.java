@@ -226,6 +226,10 @@ final class MarketingHrDirectSourceEffect {
     }
     private String stepPrivateInVerifiedTransaction(MarketingHrCaseWorkflow.WorkOrder order,UserSeal act,UUID image,
             String localPrepare,Checked checked,boolean sole){
+        return stepPrivateMember(MarketingHrNativeMemberOrder.legacy(order),act,image,localPrepare,checked,sole);
+    }
+    private String stepPrivateMember(MarketingHrNativeMemberOrder order,UserSeal act,UUID image,
+            String localPrepare,Checked checked,boolean sole){
         var t=checked.target();var s=checked.source();
             // 保持与导入同一物理主键锁；只改现经办映射，不复制、改写或转公开原图。
             if(successor!=null){
@@ -424,6 +428,181 @@ final class MarketingHrDirectSourceEffect {
         return entries.stream().filter(e->e.member().kind()==MarketingHrBundleReceipt.Kind.DIRECT_SOURCE)
             .map(e->e.member().id()).toList();
     }
+    MarketingHrCaseWorkflow.ActivationFence pagedActivationFence(HrHandoffFinalActivateRpc.Request q,MarketingHrPrivateOnlyScope scope){
+        outside();if(q==null||scope==null)throw denied();q.verify(market,clock.instant());
+        var t=q.target();var local=q.domains().get(Domain.MARKETING);var command=local.command().request();var permit=local.command().permit();
+        if(!t.equals(command.target())||command.domain()!=Domain.MARKETING||!q.approval().equals(command.approval())
+                ||!q.originalRequest().equals(command.originalRequest())||!q.command().equals(command.command())
+                ||!q.preparedAttempt().equals(command.preparedAttempt())||!q.finalAttempt().equals(command.finalAttempt())
+                ||!hash(local.view().preparedReceipt())||!command.partialRef().equals(local.view().partialRef()))throw conflict();
+        // 已封真实原件来自本库逐项准备的原存证，而非客户端ID清单；直接素材与权限两族共用实际根锁。
+        var frozen=pagedFrozenMembers(t);var direct=frozen.stream().filter(m->m.kind().equals("DIRECT_IMAGE")||m.kind().equals("DIRECT_PRIVATE_RIGHT"))
+                .map(m->m.locators().get(0)).distinct().sorted().toList();
+        return new MarketingHrCaseWorkflow.ActivationFence(()->{
+            lockBundleRoots(t,direct); // 与真实上游授予、撤回的原顺序和锁一致。
+            scope.lockPartialScope(t);
+        },()->{
+            q.verify(market,clock.instant());
+            var count=jdbc.queryForList("""
+                 SELECT f.item_count FROM hr_final_prepare_scope f JOIN hr_local_partial_scope p
+                   ON p.case_ref=f.case_ref AND p.version_no=f.version_no AND p.partial_ref=f.partial_ref
+                 WHERE f.case_ref=? AND f.version_no=? AND f.domain_name='MARKETING' AND f.target_digest=?
+                   AND f.partial_ref=? AND f.prepared_attempt=? AND f.final_attempt=? AND f.source_digest=? AND f.approved_digest=?
+                   AND f.recipient_broker=? AND f.prepared_receipt=? AND p.target_digest=f.target_digest
+                   AND p.user_request=? AND p.command_digest=? AND p.status='PAGES_SEALED' AND p.active_slot=1
+                 FOR UPDATE
+                 """,Long.class,t.source().caseRef().toString(),t.version(),t.binding(),command.partialRef(),q.preparedAttempt().toString(),
+                        q.finalAttempt().toString(),permit.source(),q.approval(),permit.recipientBroker(),local.view().preparedReceipt(),
+                        q.originalRequest().toString(),q.command());
+            if(!count.equals(List.of((long)frozen.size()))||!frozen.equals(pagedFrozenMembers(t)))throw conflict();
+            var current=scope.requirePagedActivationScope(t,permit.source());
+            var exact=MarketingHrBackgroundSource.local(t,current).members();
+            if(!frozen.equals(exact))throw conflict();
+            q.verify(market,clock.instant());
+        });
+    }
+    void lockCommittedPageRoots(Target t,HrHandoffLocalSourceIndex.Page page){
+        var images=page.members().stream().filter(m->m.kind().equals("DIRECT_IMAGE")||m.kind().equals("DIRECT_PRIVATE_RIGHT"))
+                .map(m->m.locators().get(0)).distinct().sorted().toList();
+        lockBundleRoots(t,images);
+        // 私图与原导入、后补真实管理权共用实际物理锁，再锁中央原案。
+        for(var m:page.members())if(m.kind().equals("PRIVATE_IMAGE"))requirePrivatePage(t,UUID.fromString(m.locators().get(0)));
+    }
+    private String stageFrozenDirect(MarketingHrNativeMemberOrder order,UserSeal act,Source frozen,Checked checked){
+        var t=checked.target();var s=t.source();UUID image=frozen.image();lockWork(t,image);lockExact(checked);
+        String prepared=digest("marketing-direct-source:prepared:v1\n"+t.binding()+"\n"+order.sourceDigest()+"\n"+checked.review().digest()+"\n"
+                +frozen.item().opaqueRef()+"\n"+frozen.item().versionDigest()+"\n"+act.recipientBroker());
+        var before=read(image);
+        if(directSuccessors!=null&&before!=null&&!before.target().equals(t.binding())&&before.effect()!=null){
+            var history=directHistory(t,image);if(history.isEmpty())throw conflict();
+            directSuccessors.prepare(t,directSuccessors.directBase(image.toString()),history.get(history.size()-1),frozen.item().versionDigest(),prepared,act.recipientBroker());
+            directSuccessors.saveDirectFact(t,image.toString(),prepared,new MarketingHrSuccessorMember.DirectFact(frozen.publication(),frozen.responsibilityKind(),frozen.revision(),frozen.hash()));
+        }else{
+            if(before!=null&&!before.target().equals(t.binding())&&before.effect()==null&&releaseEarlier(t,image,before))before=null;
+            // 原真实提交页没有效时才可立原冻结物理准备。发布许可可能已撤，仍只核原不可变出版事实，不复活许可。
+            var exact=new Existing(frozen.publication(),t.binding(),frozen.item().versionDigest(),s.receiver(),act.recipientBroker(),prepared,null,
+                    frozen.responsibilityKind(),frozen.revision(),frozen.hash());
+            if(before!=null&&!before.equals(exact))throw conflict();
+            if(!matchesCommittedPublication(t,image,exact))throw conflict();
+            if(before==null&&jdbc.update("""
+                INSERT INTO marketing_hr_direct_source_responsibility(image_uuid,publication_id,case_ref,case_version,target_digest,source_version,
+                       parent_hash,company_id,original_store,author_user,manager_user,manager_broker,prepared_receipt,source_kind,source_revision)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,image.toString(),frozen.publication(),s.caseRef().toString(),t.version(),t.binding(),frozen.item().versionDigest(),frozen.hash(),
+                    s.company(),t.originalStore(),s.outgoing(),s.receiver(),act.recipientBroker(),prepared,frozen.responsibilityKind(),frozen.revision())!=1)throw conflict();
+        }
+        order.verify(market,clock);return prepared;
+    }
+    List<HrHandoffCommittedPageJournal.ItemEffect> applyCommittedPage(HrHandoffCommittedPageRpc.Command q,HrHandoffLocalSourceIndex.Page page,
+                MarketingHrPrivateOnlyScope scope){
+        if(page.family()==Family.MARKETING_MATERIALS||page.family()==Family.MARKETING_MATERIAL_RIGHTS)return applyCommittedAssets(q,page);
+        var t=q.target();var act=q.activation();ledger.requireLocalCommitted(q);
+        var preparing=MarketingHrNativeMemberOrder.committed(q,true,market,auth,clock);
+        var applying=MarketingHrNativeMemberOrder.committed(q,false,market,auth,clock);
+        var repo=new MarketingHrPagedReceipt(jdbc);var out=new ArrayList<HrHandoffCommittedPageJournal.ItemEffect>();
+        for(var m:page.members()){
+            String id=m.locators().get(0);String p,result;Long revision=null;
+            var kind=switch(m.kind()){
+                case "STORE_SAVE_DRAFT" -> MarketingHrBundleReceipt.Kind.STORE_DRAFT;
+                case "TRADE_DRAFT" -> MarketingHrBundleReceipt.Kind.TRADE_DRAFT;
+                case "STATION_FOLLOWUP" -> MarketingHrBundleReceipt.Kind.V2_PUBLICATION;
+                case "SITE_LOSS_FOLLOWUP" -> MarketingHrBundleReceipt.Kind.SITE_LOSS;
+                default -> throw conflict();
+            };
+            var member=new MarketingHrBundleReceipt.Member(kind,id,m.item().versionDigest());
+            if(repo.resource(t,member)!=null)throw conflict();
+            switch(kind){
+                case STORE_DRAFT -> {
+                    if(page.family()!=Family.MARKETING_DRAFTS)throw conflict();
+                    var row=only(scope.drafts().observeCommittedPage(t,List.of(id),page.total()));
+                    if(!row.item().equals(m.item()))throw conflict();
+                    p=scope.drafts().stepMember(preparing,act,row,null,page.total()>1);
+                    result=scope.drafts().stepMember(applying,act,row,p,page.total()>1);
+                }
+                case TRADE_DRAFT -> {
+                    if(page.family()!=Family.MARKETING_DRAFTS)throw conflict();
+                    var row=only(scope.trade().cutPage(t,List.of(id)));revision=row.revision();
+                    if(!row.item().equals(m.item()))throw conflict();
+                    p=scope.trade().verifyMember(preparing,act,row,null);
+                    result=scope.trade().verifyMember(applying,act,row,p);
+                }
+                case V2_PUBLICATION -> {
+                    if(page.family()!=Family.MARKETING_CONFIRM)throw conflict();
+                    // 原已入队/原未结事实不重发。当前合法队列回包不被原提交恢复倒退。
+                    p=scope.publications().prepareCommittedMember(preparing,act,member);
+                    result=scope.publications().effectiveMember(applying,act,member,p);
+                }
+                case SITE_LOSS -> {
+                    if(page.family()!=Family.MARKETING_RIGHTS_DISPOSITION)throw conflict();
+                    var row=scope.site().historical(t,id);
+                    if(!row.item().equals(m.item()))throw conflict();
+                    p=scope.site().prepareMember(preparing,act,row);
+                    result=scope.site().effectiveMember(applying,act,member,p);
+                }
+                default -> throw conflict();
+            }
+            var actual=repo.record(t,m.item(),new MarketingHrBundleReceipt.Entry(member,p,result),revision);
+            out.add(repo.member(t,m.item(),actual));
+        }
+        applying.verify(market,clock);return List.copyOf(out);
+    }
+    private static <T> T only(List<T> rows){if(rows.size()!=1)throw conflict();return rows.get(0);}
+    void completeCommittedPage(HrHandoffCommittedPageRpc.Command q,String effect){
+        ledger.requireLocalCommitted(q);new MarketingHrPagedReceipt(jdbc).complete(q,effect);
+    }
+    void requireCommittedComplete(Target t,String effect){
+        var proof=ledger.completedPredecessor(t.source().caseRef(),t.version(),t.binding());
+        if(!effect.equals(proof.effective().get(Domain.MARKETING)))throw conflict();
+        var broker=jdbc.queryForList("SELECT recipient_broker FROM hr_committed_scope WHERE case_ref=? AND version_no=? AND target_digest=? AND effect_receipt=?",
+                Long.class,t.source().caseRef().toString(),t.version(),t.binding(),effect);
+        if(broker.size()!=1)throw conflict();verifyPreviousAuthority(proof,t.source().receiver(),broker.get(0));
+    }
+    List<HrHandoffCommittedPageJournal.ItemEffect> applyCommittedAssets(HrHandoffCommittedPageRpc.Command q,HrHandoffLocalSourceIndex.Page page){
+        var t=q.target();var act=q.activation();
+        var original=ledger.requireLocalCommitted(q);
+        var preparing=MarketingHrNativeMemberOrder.committed(q,true,market,auth,clock);
+        var applying=MarketingHrNativeMemberOrder.committed(q,false,market,auth,clock);
+        var stage=new Checked(original.version(),original.review(),t.source(),t,true);
+        var effective=new Checked(original.version(),original.review(),t.source(),t,false);
+        var repo=new MarketingHrPagedReceipt(jdbc);var out=new ArrayList<HrHandoffCommittedPageJournal.ItemEffect>();
+        for(var m:page.members()){
+            var id=UUID.fromString(m.locators().get(0));
+            MarketingHrBundleReceipt.Member member;MarketingHrPagedReceipt.Resource actual;
+            if("PRIVATE_IMAGE".equals(m.kind())){
+                if(!requirePrivatePage(t,id).item().equals(m.item()))throw conflict();
+                member=new MarketingHrBundleReceipt.Member(MarketingHrBundleReceipt.Kind.PRIVATE_PNG,id.toString(),m.item().versionDigest());
+                if(repo.resource(t,member)!=null)throw conflict();
+                String p=stepPrivateMember(preparing,act,id,null,stage,false);
+                String result=stepPrivateMember(applying,act,id,p,effective,false);
+                actual=repo.record(t,m.item(),new MarketingHrBundleReceipt.Entry(member,p,result),null);
+            }else if("DIRECT_IMAGE".equals(m.kind())||"DIRECT_PRIVATE_RIGHT".equals(m.kind())){
+                var frozen=MarketingHrBackgroundSource.frozenDirect(m);
+                if(!frozen.image().equals(id)||"DIRECT_PRIVATE_RIGHT".equals(m.kind())&&!m.item().equals(frozen.item()))throw conflict();
+                member=new MarketingHrBundleReceipt.Member(MarketingHrBundleReceipt.Kind.DIRECT_SOURCE,id.toString(),frozen.item().versionDigest());
+                actual=repo.resource(t,member);
+                if(actual==null){
+                    if(!"DIRECT_IMAGE".equals(m.kind()))throw conflict(); // 素材原成员先处分，原权利成员后核同一效果。
+                    String p=stageFrozenDirect(preparing,act,frozen,stage);
+                    String result=committedDirectNativeMember(applying,act,id,p);
+                    actual=repo.record(t,m.item(),new MarketingHrBundleReceipt.Entry(member,p,result),null);
+                }else if(!"DIRECT_PRIVATE_RIGHT".equals(m.kind())||frozen.draftOnly())throw conflict();
+            }else throw conflict();
+            out.add(repo.member(t,m.item(),actual));
+        }
+        applying.verify(market,clock);return List.copyOf(out);
+    }
+    private List<HrHandoffLocalSourceIndex.Member> pagedFrozenMembers(Target t){
+        var json=new com.fasterxml.jackson.databind.ObjectMapper()
+                .enable(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+                .enable(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+        return HrHandoffJdbcPages.query(jdbc,"""
+             SELECT member_evidence FROM hr_local_partial_member WHERE case_ref=? AND version_no=?
+              ORDER BY family_no,item_ref /* HR_PAGE */
+             """,(r,n)->{
+                try{return json.readValue(r.getString(1),HrHandoffLocalSourceIndex.Member.class);}
+                catch(com.fasterxml.jackson.core.JsonProcessingException invalid){throw conflict();}
+             },t.source().caseRef().toString(),t.version());
+    }
     MarketingHrCaseWorkflow.ActivationFence bundleActivationFence(Target t,String manifest,String prepared,long broker,
             MarketingHrPrivateOnlyScope scope) {
         outside();
@@ -560,6 +739,9 @@ final class MarketingHrDirectSourceEffect {
         });
     }
     private String committedDirectMember(MarketingHrCaseWorkflow.WorkOrder o,UserSeal act,UUID image,String prep){
+        return committedDirectNativeMember(MarketingHrNativeMemberOrder.legacy(o),act,image,prep);
+    }
+    private String committedDirectNativeMember(MarketingHrNativeMemberOrder o,UserSeal act,UUID image,String prep){
         var t=o.target();lockWork(t,image);var item=read(image);
         if(directSuccessors!=null&&item!=null&&item.effect()!=null&&!item.target().equals(t.binding())){
             var prior=directHistory(t,image);if(prior.isEmpty())throw conflict();var last=prior.get(prior.size()-1);
@@ -621,10 +803,9 @@ final class MarketingHrDirectSourceEffect {
         return all.isEmpty()?null:all.get(0);
     }
     List<Direct> boundedDirects(Target t) {
-        var exact=jdbc.queryForList("SELECT image_uuid FROM marketing_root_derivative_draft WHERE creator_id=? ORDER BY image_uuid LIMIT 65",
+        var exact=com.bkanent.common.authz.HrHandoffJdbcPages.list(jdbc,"SELECT image_uuid FROM marketing_root_derivative_draft WHERE creator_id=? ORDER BY image_uuid /* HR_PAGE */",
                 String.class,t.source().outgoing());
         var rows=new ArrayList<>(new MarketingHrNativeRootSource(jdbc).bounded(t));
-        if(exact.size()+rows.size()>64)throw unavailable();
         for(var raw:exact){
             UUID id=UUID.fromString(raw);
             if(!id.toString().equals(raw))throw unavailable();
@@ -641,7 +822,7 @@ final class MarketingHrDirectSourceEffect {
             else if(kind.equals(List.of("DERIVATIVE")))rows.add(directDerivative(t,id));else throw unavailable();
         }
         rows.sort(Comparator.comparing(x->x.source().image()));
-        if(rows.size()>64||rows.stream().map(x->x.source().image()).distinct().count()!=rows.size())throw unavailable();
+        if(rows.stream().map(x->x.source().image()).distinct().count()!=rows.size())throw unavailable();
         return List.copyOf(rows);
     }
     private Direct directDerivative(Target t,UUID id){
@@ -676,9 +857,36 @@ final class MarketingHrDirectSourceEffect {
         return new Direct(observed,upstream.get(0));
     }
 
+    // 本页实际原私图：现行原作者/接手链与原图库物理行须分别吻合，不读图字节或把旧授权当作当前许可。
+    PrivateSource requirePrivatePage(Target t,UUID image){
+        var actual=requirePrivateSourceInSnapshot(t,image);
+        var prior=successor==null?null:successor.currentPrivate(image);
+        long author=t.source().outgoing();String witness=null;
+        if(prior!=null&&!prior.ref().equals(t.source().caseRef())){
+            verifyPrevious(prior);author=prior.author();
+            witness="CURRENT:"+prior.ref()+":"+prior.version()+":"+prior.target()+":"+prior.local()+":"+prior.sourceVersion()+":"+prior.generation();
+        }
+        var library=new MarketingHrNativeLibraryCoverage(jdbc,t.source().company()).exactPrivateAuthored(t,image,"EXTERNAL_UPLOAD",true,author,witness);
+        if(!actual.item().equals(library.item()))throw unavailable();
+        return actual;
+    }
+    Direct requireDirectPage(Target t,UUID image){
+        if(!TransactionSynchronizationManager.isActualTransactionActive()
+                ||!Integer.valueOf(java.sql.Connection.TRANSACTION_SERIALIZABLE).equals(TransactionSynchronizationManager.getCurrentTransactionIsolationLevel()))throw denied();
+        lockWork(t,image);
+        var actual=source(t,image);
+        return actual.original()?new Direct(actual,null):directDerivative(t,image);
+    }
+    Item directAssetPage(Target t,Direct actual){
+        var h=directHistory(t,actual.source().image());var p=h.isEmpty()?null:h.get(h.size()-1);
+        return new MarketingHrNativeLibraryCoverage(jdbc,t.source().company()).exactInheritedAsset(t,actual.source().image(),
+                p==null?t.source().outgoing():p.author(),p==null?null:MarketingHrSuccessorMember.witness(p));
+    }
+
     PrivateSource requirePrivateSourceInSnapshot(Target t,UUID image){
         if(!TransactionSynchronizationManager.isActualTransactionActive()
-                ||!Objects.equals(TransactionSynchronizationManager.getCurrentTransactionIsolationLevel(),java.sql.Connection.TRANSACTION_SERIALIZABLE))throw denied();
+                ||(!Objects.equals(TransactionSynchronizationManager.getCurrentTransactionIsolationLevel(),java.sql.Connection.TRANSACTION_SERIALIZABLE)
+                    &&!HrHandoffReadSnapshot.isActiveReadOnly(jdbc)))throw denied();
         return privateSource(t,image);
     }
     private PrivateSource privateSource(Target t,UUID image){
@@ -714,7 +922,7 @@ final class MarketingHrDirectSourceEffect {
         return new PrivateSource(image,p.get(0),new Item(k,digest(witness)));
     }
 
-    private void requireSolePrivateCut(String manifest,MarketingHrCaseWorkflow.WorkOrder order,Item item){
+    private void requireSolePrivateCut(String manifest,MarketingHrNativeMemberOrder order,Item item){
         var lines=Arrays.asList(manifest.split("\n",-1));
         int start=lines.indexOf("MARKETING:"+order.sourceDigest());
         int end=lines.indexOf("MARKETING:"+order.sourceDigest())+1;
@@ -841,7 +1049,7 @@ final class MarketingHrDirectSourceEffect {
         if(nativeRows.size()!=1)throw unavailable();
         var anchor=nativeRows.get(0);
         // 追溯原申请、原决定和授权/撤回；不从旧请求方门店倒推素材原属。
-        var rights=jdbc.query("""
+        var rights=com.bkanent.common.authz.HrHandoffJdbcPages.query(jdbc,"""
           SELECT a.application_id,a.requester_id,a.source_revision,a.source_hash,a.requested_use,a.prior_decision_id,a.request_id,a.requested_at,
                  b.source_publication_id,b.parent_grant_id,d.decision_id,d.decided_by,d.outcome,d.rejection_reason,d.decided_at,
                  g.grant_id,r.revocation_id,r.revoked_by,r.revoked_at
@@ -850,7 +1058,7 @@ final class MarketingHrDirectSourceEffect {
             LEFT JOIN marketing_derivative_decision d ON d.application_id=a.application_id
             LEFT JOIN marketing_derivative_root_grant g ON g.decision_id=d.decision_id
             LEFT JOIN marketing_derivative_root_revocation r ON r.grant_id=g.grant_id
-           WHERE a.source_uuid=? ORDER BY a.application_id LIMIT 65
+           WHERE a.source_uuid=? ORDER BY a.application_id /* HR_PAGE */
           """,(r,n)->{var fields=new ArrayList<String>();
                 for(int i=1;i<=19;i++)fields.add(r.getString(i));return fields;},image.toString());
         if(rights.size()>64 || rights.stream().anyMatch(r->!"1".equals(r.get(2))||!anchor.get(1).equals(r.get(3))

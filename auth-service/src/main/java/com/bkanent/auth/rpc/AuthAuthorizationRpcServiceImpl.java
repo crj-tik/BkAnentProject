@@ -82,6 +82,17 @@ public class AuthAuthorizationRpcServiceImpl implements AuthAuthorizationRpcServ
 
     @Override
     public AuthzResponse resolveRequestAuthorization(String token, RequestBinding binding, CallerProof proof) {
+        return resolveRequest(token,binding,proof,false);
+    }
+
+    @Override
+    public AuthzResponse resolveRequestAuthorizationWithHrPolicy(String token,RequestBinding binding,CallerProof proof){
+        require(binding!=null&&"gateway".equals(binding.callerService())&&java.util.Set.of("customer-service","listing-master-service","marketing-content-service","agent-service").contains(binding.audience()),
+                AuthzErrorCode.PERMISSION_DENIED);
+        return resolveRequest(token,binding,proof,true);
+    }
+
+    private AuthzResponse resolveRequest(String token,RequestBinding binding,CallerProof proof,boolean hrPolicyOptIn){
         try {
             Instant checkedAt = clock.instant();
             require(binding != null && proof != null, AuthzErrorCode.AUTHENTICATION_REQUIRED);
@@ -98,10 +109,16 @@ public class AuthAuthorizationRpcServiceImpl implements AuthAuthorizationRpcServ
                     principal.expiresAt(), deadline(facts));
             requireCurrent(facts);
             consume(proof, checkedAt);
-            return registerActive(response(facts, AuthzOperationPolicy.contextOperations(facts.permissions()),
+            var admitted=response(facts, AuthzOperationPolicy.contextOperations(facts.permissions()),
                     binding.audience(), binding.requestId(), binding.runId(),
                     binding.sessionId(), binding.policyDigest(), requestHash, binding.nonce(), checkedAt,
-                    hardDeadline, hardDeadline));
+                    hardDeadline, hardDeadline);
+            // 必须是本次真实权限计算所得的纯角色模式，默认入口和其他主体仍返回原三件事实。
+            if(hrPolicyOptIn&&facts.businessAdmin()&&facts.roleOnlyMode()){
+                var evidence=HrRolePolicyEvidence.sign(admitted,checkedAt,properties.getResponseKeyId(),signingKey);
+                admitted=new AuthzResponse(admitted.snapshot(),admitted.context(),admitted.freshness(),evidence);
+            }
+            return registerActive(admitted);
         } catch (AuthzException exception) {
             throw exception;
         } catch (RuntimeException exception) {

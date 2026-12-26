@@ -26,22 +26,32 @@ final class ListingHrCompletedTradeScope {
     private record Completion(long listing,long version,String id,long transferred,String draft,String submission,
                               long saleVersion,long broker,String content,String sign,String transfer,String status) { }
 
-    List<Closed> closed(Target t,boolean committed){
+    List<Closed> closed(Target t,boolean committed){return closed(t,committed,null);}
+    List<Closed> closedPage(Target t,List<Long> selected){
+        if(selected==null||selected.isEmpty()||selected.size()>HrHandoffJdbcPages.PAGE_SIZE
+                ||selected.stream().anyMatch(id->id==null||id<=0)||!selected.equals(selected.stream().distinct().sorted().toList()))throw unknown();
+        return closed(t,false,selected);
+    }
+    private List<Closed> closed(Target t,boolean committed,List<Long> selected){
         if(t==null||!TransactionSynchronizationManager.isActualTransactionActive()
-                ||!Integer.valueOf(java.sql.Connection.TRANSACTION_SERIALIZABLE).equals(TransactionSynchronizationManager.getCurrentTransactionIsolationLevel()))
+                ||(!Integer.valueOf(java.sql.Connection.TRANSACTION_SERIALIZABLE).equals(TransactionSynchronizationManager.getCurrentTransactionIsolationLevel())
+                   &&(committed||!com.bkanent.common.authz.HrHandoffReadSnapshot.isActiveReadOnly(jdbc))))
             throw unknown();
         long actor=t.source().outgoing(),company=t.source().company(),store=t.originalStore();
+        var args=new ArrayList<Object>(List.of(company,actor));
+        var filter=selected==null?"":" AND l.id IN ("+String.join(",",Collections.nCopies(selected.size(),"?"))+")";
+        if(selected!=null)args.addAll(selected);
         // 用真实完成行枚举，不依赖 SOLD；确认原完成时不会改挂牌状态。只有一笔真实相交证才可从未完成族中剔除历史。
-        var raw=jdbc.query("""
+        var raw=com.bkanent.common.authz.HrHandoffJdbcPages.query(jdbc,"""
             SELECT l.id,o.current_store_org_id FROM listing_info l
             JOIN listing_transfer_completion c ON c.listing_id=l.id
             LEFT JOIN listing_registration_day_store_origin o ON o.listing_id=l.id AND o.actor_user_id=l.owner_user_id
               AND o.company_id=? AND o.broker_id=l.broker_id AND o.listing_version=0 AND o.current_membership_id>0
               AND o.current_mapping_version>0 AND o.verified_at_epoch>0 AND CHAR_LENGTH(o.receipt_digest)=64
-            WHERE l.owner_user_id=? ORDER BY l.id LIMIT 65
-            """,(r,n)->new AbstractMap.SimpleImmutableEntry<>(r.getLong(1),r.getObject(2,Long.class)),company,actor);
-        if(raw.size()>64||raw.stream().map(Map.Entry::getKey).distinct().count()!=raw.size())throw unknown();
-        var prior=leafReceiptCandidates(t);var out=new ArrayList<Closed>();
+            WHERE l.owner_user_id=?
+            """+filter+" ORDER BY l.id /* HR_PAGE */",(r,n)->new AbstractMap.SimpleImmutableEntry<>(r.getLong(1),r.getObject(2,Long.class)),args.toArray());
+        if(raw.stream().map(Map.Entry::getKey).distinct().count()!=raw.size())throw unknown();
+        var prior=leafReceiptCandidates(t,selected);var out=new ArrayList<Closed>();
         var transferred=new HashSet<Long>();
         for(var old:prior){
             if(!transferred.add(old.listing()))throw unknown();
@@ -56,7 +66,8 @@ final class ListingHrCompletedTradeScope {
             if(candidate.getValue()!=store||transferred.contains(candidate.getKey()))continue;
             out.add(verifyOriginal(t,candidate.getKey(),actor,committed,null));
         }
-        if(out.size()>64||out.stream().map(Closed::listing).distinct().count()!=out.size())throw unknown();
+        if(out.stream().map(Closed::listing).distinct().count()!=out.size()
+                ||selected!=null&&!out.stream().map(Closed::listing).sorted().toList().equals(selected))throw unknown();
         return out.stream().sorted(Comparator.comparingLong(Closed::listing)).toList();
     }
     private Closed verifyOriginal(Target t,long id,long actor,boolean committed,Prior prior){
@@ -160,21 +171,21 @@ final class ListingHrCompletedTradeScope {
         if(!p.local().equals(id)||!p.aggregate().equals(aggregate))throw unknown();
         return p;
     }
-    private List<Prior> leafReceiptCandidates(Target t){
+    private List<Prior> leafReceiptCandidates(Target t,List<Long> selected){
+        String selectedFilter=selected==null?"":" AND h.listing_id IN ("+String.join(",",Collections.nCopies(selected.size(),"?"))+")";
+        Object[] args=selected==null?new Object[0]:selected.toArray();
         // 每个前件只允许一个已生效后件。遗漏物理域收据、未知项、过多项都不能视为无待办。
         var broken=jdbc.queryForObject("""
             SELECT EXISTS(SELECT 1 FROM listing_hr_completed_trade_receipt h WHERE h.effect_id IS NOT NULL
               AND NOT EXISTS(SELECT 1 FROM listing_hr_vacant_receipt d WHERE d.case_ref=h.case_ref AND d.version_no=h.version_no
-                 AND d.binding_digest=h.target_digest AND d.effect_digest IS NOT NULL))
-            """,Boolean.class);
+                 AND d.binding_digest=h.target_digest AND d.effect_digest IS NOT NULL)
+            """+selectedFilter+")",Boolean.class,args);
         if(!Boolean.FALSE.equals(broken))throw unknown();
-        var rows=jdbc.query(PRIOR_SELECT+"""
+        var rows=com.bkanent.common.authz.HrHandoffJdbcPages.query(jdbc,PRIOR_SELECT+"""
             WHERE h.effect_id IS NOT NULL AND d.effect_digest IS NOT NULL
              AND NOT EXISTS(SELECT 1 FROM listing_hr_successor_handler s WHERE s.member_kind='TRADE_COMPLETION_EVIDENCE'
                 AND s.previous_effect=h.effect_id AND s.effect_id IS NOT NULL)
-            ORDER BY h.listing_id,h.case_ref LIMIT 65
-            """,this::prior);
-        if(rows.size()>64)throw unknown();
+            """+selectedFilter+" ORDER BY h.listing_id,h.case_ref /* HR_PAGE */",this::prior,args);
         return rows;
     }
     private boolean applies(Target t,Prior p){
@@ -225,37 +236,41 @@ final class ListingHrCompletedTradeScope {
                 local(t,c).toString(),c.listing(),t.source().caseRef().toString(),t.version());
     }
     ListingHrEffectMembership.Member step(HrHandoffListingVacantRpc.Order order,Closed c,String prior){
+        return stepPage(order.target(),order.effect(),order.activation(),order.approved(),order.source(),order.review().recipientBroker(),c,prior);
+    }
+    ListingHrEffectMembership.Member stepPage(Target t,Effect mode,UserSeal activation,String approved,String source,long broker,Closed c,String prior){
         ListingHrEffectMembership.writable();
-        var t=order.target();var id=local(t,c);var kind=ListingHrEffectMembership.Kind.TRADE_COMPLETION_EVIDENCE;
+        if((mode==Effect.EFFECTIVE)!=(activation!=null))throw unknown();
+        var id=local(t,c);var kind=ListingHrEffectMembership.Kind.TRADE_COMPLETION_EVIDENCE;
         if(!jdbc.queryForList("SELECT id FROM listing_info WHERE id=? AND deleted=0 FOR UPDATE",Long.class,c.listing()).equals(List.of(c.listing())))throw unknown();
         if(c.predecessor()!=null){
-            var exact=verifyOriginal(t,c.listing(),c.author(),order.effect()==Effect.EFFECTIVE,c.predecessor());
+            var exact=verifyOriginal(t,c.listing(),c.author(),mode==Effect.EFFECTIVE,c.predecessor());
             if(!c.equals(exact)||!applies(t,c.predecessor()))throw unknown();
         }
         var rows=stage(t,c,true);
-        String prep=HrHandoffCompletionEvidence.digest("listing-hr-completed-trade-prepare:v1\n"+t.binding()+"\n"+order.approved()+"\n"
-                +order.source()+"\n"+c.item().opaqueRef()+"\n"+c.item().versionDigest());
+        String prep=HrHandoffCompletionEvidence.digest("listing-hr-completed-trade-prepare:v1\n"+t.binding()+"\n"+approved+"\n"
+                +source+"\n"+c.item().opaqueRef()+"\n"+c.item().versionDigest());
         if(rows.size()>1||!rows.isEmpty()&&!same(t,c,rows.get(0),prep))throw unknown();
-        if(order.effect()==Effect.PREPARED_NO_EFFECT){
+        if(mode==Effect.PREPARED_NO_EFFECT){
             if(!rows.isEmpty()&&rows.get(0).effect()!=null)throw unknown();
             if(rows.isEmpty()&&jdbc.update("""
                INSERT INTO listing_hr_completed_trade_receipt(local_ref,listing_id,case_ref,version_no,target_digest,source_ref,source_version,prepared_id)
                VALUES(?,?,?,?,?,?,?,?)
                """,id.toString(),c.listing(),t.source().caseRef().toString(),t.version(),t.binding(),c.item().opaqueRef(),c.item().versionDigest(),prep)!=1)
                 throw unknown();
-            if(c.predecessor()!=null)stageSuccessor(t,c,id,prep,null,order.review().recipientBroker());
+            if(c.predecessor()!=null)stageSuccessor(t,c,id,prep,null,broker);
             return new ListingHrEffectMembership.Member(kind,c.listing(),id,prep);
         }
         if(rows.size()!=1||prior==null||!prior.equals(new ListingHrEffectMembership(jdbc).requirePrepared(t.source().caseRef(),t.version(),
                 t.binding(),new ListingHrEffectMembership.Member(kind,c.listing(),id,prep))))throw unknown();
         String effect=HrHandoffCompletionEvidence.digest("listing-hr-completed-trade-effect:v1\n"+prep+"\n"+
-                order.activation().request()+"\n"+order.activation().previousStep());
+                activation.request()+"\n"+activation.previousStep());
         var old=rows.get(0);
         if(old.effect()!=null&&!effect.equals(old.effect()))throw unknown();
         if(old.effect()==null&&jdbc.update("""
             UPDATE listing_hr_completed_trade_receipt SET effect_id=? WHERE local_ref=? AND target_digest=? AND prepared_id=? AND effect_id IS NULL
             """,effect,id.toString(),t.binding(),prep)!=1)throw unknown();
-        if(c.predecessor()!=null)stageSuccessor(t,c,id,prep,effect,order.activation().recipientBroker());
+        if(c.predecessor()!=null)stageSuccessor(t,c,id,prep,effect,activation.recipientBroker());
         return new ListingHrEffectMembership.Member(kind,c.listing(),id,effect);
     }
     private record Pending(UUID ref,long version,String target,UUID item,String source,String prepared,String effect,long receiver,long broker) {}

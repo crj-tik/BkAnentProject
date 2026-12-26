@@ -59,7 +59,7 @@ public final class MarketingHrPrivateImportManager {
     Access access(UUID image,String requestedHash) {
         var actor=AuthzRequestScope.actorId(); AuthzRequestScope.requireOperation(MarketingDraftWorkflowHandler.WRITE);
         var auth=AuthzRequestScope.requireCurrent(); var c=auth.context();
-        if (auth.snapshot().businessAdmin() || c.orgStoreId()==null || c.companyId()==null || c.businessIdentities().get("BROKER")==null) throw denied();
+        if (!com.bkanent.common.authz.HrRolePolicyEvidence.permitsVerified(auth) || c.orgStoreId()==null || c.companyId()==null || c.businessIdentities().get("BROKER")==null) throw denied();
         var original=AuthzRequestScope.requireOriginalIngress().binding();
         var path=PREFIX+image+(requestedHash==null?"":"/versions/1/"+requestedHash);
         // 必须是这张图的现行私用 HTTP 入口。内部预览、站外或别图调用不能借用此许可。

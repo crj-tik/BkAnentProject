@@ -30,7 +30,7 @@ final class MarketingHrMediaOrigin {
         var auth=AuthzRequestScope.requireCurrent();var c=auth.context();
         var shop=c.orgStoreId();var broker=c.businessIdentities().get("BROKER");
         if(user!=AuthzRequestScope.actorId()||!Objects.equals(company,c.companyId())||shop==null||shop<=0||broker==null||broker<=0
-                ||auth.snapshot().businessAdmin()||!AuthzRequestScope.hasOperation(MarketingDraftWorkflowHandler.WRITE))return null;
+                ||!com.bkanent.common.authz.HrRolePolicyEvidence.permitsVerified(auth)||!AuthzRequestScope.hasOperation(MarketingDraftWorkflowHandler.WRITE))return null;
         final RequestBinding b;
         try{b=AuthzRequestScope.requireOriginalIngress().binding();}
         catch(AuthzException noOriginal){if(noOriginal.code()==AuthzErrorCode.PERMISSION_DENIED)return null;throw noOriginal;}

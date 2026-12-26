@@ -28,9 +28,18 @@ final class ListingHrRegisteredProperty {
         this.successors=new ListingHrSuccessorHandler(j,visibility,listing.id(),marketing,key,clock);
     }
     List<Property> read(Target t){return read(t,Set.of());}
-    List<Property> read(Target t,Set<Long> signedWorkListings){
+    List<Property> read(Target t,Set<Long> signedWorkListings){return read(t,signedWorkListings,null);}
+    List<Property> readPage(Target t,List<Long> selected){
+        if(selected==null||selected.isEmpty()||selected.size()>HrHandoffJdbcPages.PAGE_SIZE
+                ||selected.stream().anyMatch(id->id==null||id<=0)||!selected.equals(selected.stream().distinct().sorted().toList()))throw missing();
+        return read(t,Set.of(),selected);
+    }
+    private List<Property> read(Target t,Set<Long> signedWorkListings,List<Long> selected){
         if(t.source().company()!=company)throw ListingHrScopeAdmission.denied();
-        var rows=jdbc.query("""
+        var args=new ArrayList<Object>(List.of(company,t.source().outgoing(),t.source().outgoing(),t.source().outgoing()));
+        var exactFilter=selected==null?"":" AND l.id IN ("+String.join(",",Collections.nCopies(selected.size(),"?"))+")";
+        if(selected!=null)args.addAll(selected);
+        var rows=com.bkanent.common.authz.HrHandoffJdbcPages.query(jdbc,"""
             SELECT l.id,a.original_store,l.version,l.status,l.broker_id,o.actor_user_id,o.broker_id,o.current_store_org_id,
                    o.current_store_business_id,o.verified_at_epoch,o.receipt_digest,a.authority_digest
             FROM listing_info l
@@ -39,15 +48,13 @@ final class ListingHrRegisteredProperty {
             LEFT JOIN listing_registration_day_store_origin o ON o.listing_id=l.id AND o.company_id=a.company_id
                   AND o.current_store_org_id=a.original_store AND o.listing_version=0
                   AND o.current_membership_id>0 AND o.current_mapping_version>0
-            WHERE l.owner_user_id=? OR EXISTS(SELECT 1 FROM listing_hr_registered_property_handler h
+            WHERE (l.owner_user_id=? OR EXISTS(SELECT 1 FROM listing_hr_registered_property_handler h
                   WHERE h.listing_id=l.id AND h.next_actor=?)
                OR EXISTS(SELECT 1 FROM listing_hr_successor_handler h WHERE h.member_kind='REGISTERED_PROPERTY'
-                  AND h.listing_id=l.id AND h.next_actor=?)
-             ORDER BY l.id LIMIT 65
-            """,(r,n)->new Observed(r.getLong(1),r.getObject(2,Long.class),r.getObject(3,Long.class),r.getString(4),r.getObject(5,Long.class),
+                  AND h.listing_id=l.id AND h.next_actor=?))
+            """+exactFilter+" ORDER BY l.id /* HR_PAGE */",(r,n)->new Observed(r.getLong(1),r.getObject(2,Long.class),r.getObject(3,Long.class),r.getString(4),r.getObject(5,Long.class),
             r.getObject(6,Long.class),r.getObject(7,Long.class),r.getObject(8,Long.class),r.getObject(9,Long.class),r.getObject(10,Long.class),r.getString(11),r.getString(12)),
-            company,t.source().outgoing(),t.source().outgoing(),t.source().outgoing());
-        if(rows.size()>64)throw missing();
+            args.toArray());
         var live=new ArrayList<Property>();
         for(var r:rows){
             if(!positive(r.store())||!Objects.equals(r.store(),r.storeProof())||!positive(r.storeBusiness())||!positive(r.issued())
@@ -74,7 +81,8 @@ final class ListingHrRegisteredProperty {
             live.add(new Property(r.id(),UUID.nameUUIDFromBytes(ref.getBytes(StandardCharsets.US_ASCII)),new Item(ref,version),closed.get(0)));
         }
         // 同一原店可以有多笔在售，逐项保留真实原收件、审批及独立清单引用。
-        if(live.stream().map(Property::id).distinct().count()!=live.size())throw missing();
+        if(live.stream().map(Property::id).distinct().count()!=live.size()
+                ||selected!=null&&!live.stream().map(Property::id).sorted().toList().equals(selected))throw missing();
         return List.copyOf(live);
     }
     String closedApplicationForReturned(Target t,long listing){ return closedOriginalApplication(t,listing,t.source().outgoing()); }
@@ -122,7 +130,7 @@ final class ListingHrRegisteredProperty {
     List<ListingHrEffectMembership.Member> applyAll(HrHandoffListingVacantRpc.Order o,List<Property> archived,
                                                       String aggregate,Set<Long> signedWorkListings){
         ListingHrEffectMembership.writable();
-        if(archived==null||archived.size()>64)throw missing();
+        if(archived==null)throw missing();
         var t=o.target();
         long receiver=o.verify(marketing,auth,clock.instant());
         var ordered=archived.stream().sorted(Comparator.comparingLong(Property::id)).toList();
@@ -131,16 +139,20 @@ final class ListingHrRegisteredProperty {
         for(var home:ordered)lockParent(home.id());
         if(!read(t,signedWorkListings).equals(ordered))throw missing();
         var members=new ArrayList<ListingHrEffectMembership.Member>();
-        for(var home:ordered)members.add(applyLocked(o,home,aggregate,receiver));
+        for(var home:ordered)members.add(applyLocked(o.target(),o.effect(),o.activation(),home,aggregate,receiver));
         o.verify(marketing,auth,clock.instant());
         return List.copyOf(members);
     }
-    private ListingHrEffectMembership.Member applyLocked(HrHandoffListingVacantRpc.Order o,Property previous,
+    ListingHrEffectMembership.Member applyPageMember(Target t,Property original,long receiver,String aggregate,UserSeal activation){
+        ListingHrEffectMembership.writable();lockParent(original.id());
+        if(!readPage(t,List.of(original.id())).equals(List.of(original))||(aggregate==null)!=(activation==null))throw missing();
+        return applyLocked(t,activation==null?Effect.PREPARED_NO_EFFECT:Effect.EFFECTIVE,activation,original,aggregate,receiver);
+    }
+    private ListingHrEffectMembership.Member applyLocked(Target t,Effect mode,UserSeal activation,Property previous,
                                                             String aggregate,long receiver){
-        var t=o.target();
         var chain=chain(previous.id(),true);
         if(chain!=null){
-            var receipt=successors.persist(t,chain,previous.link(),previous.item().versionDigest(),receiver,aggregate,o.activation());
+            var receipt=successors.persist(t,chain,previous.link(),previous.item().versionDigest(),receiver,aggregate,activation);
             return new ListingHrEffectMembership.Member(ListingHrEffectMembership.Kind.REGISTERED_PROPERTY,previous.id(),previous.link(),receipt);
         }
         var physical=existing(previous.id(),true);
@@ -150,7 +162,7 @@ final class ListingHrRegisteredProperty {
                 ||!physical.source().equals(previous.item().versionDigest())||physical.actor()!=t.source().receiver()
                 ||physical.broker()!=receiver||!prepared.equals(physical.prepared())))throw ListingHrScopeAdmission.conflict();
         var kind=ListingHrEffectMembership.Kind.REGISTERED_PROPERTY;
-        if(o.effect()==Effect.PREPARED_NO_EFFECT){
+        if(mode==Effect.PREPARED_NO_EFFECT){
             if(physical==null&&jdbc.update("""
                  INSERT INTO listing_hr_registered_property_handler(property_ref,listing_id,case_ref,version_no,target_digest,
                    source_version,original_actor,original_store,next_actor,next_broker,prepared_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)
@@ -161,7 +173,7 @@ final class ListingHrRegisteredProperty {
         if(physical==null||aggregate==null||!aggregate.equals(new ListingHrEffectMembership(jdbc).requirePrepared(exact,t.version(),t.binding(),
                 new ListingHrEffectMembership.Member(kind,previous.id(),previous.link(),prepared))))throw ListingHrScopeAdmission.conflict();
         if(physical.effect()!=null)return new ListingHrEffectMembership.Member(kind,previous.id(),previous.link(),physical.effect());
-        String effect=HrHandoffCompletionEvidence.digest("listing-home-effective:v1\n"+prepared+"\n"+o.activation().request()+"\n"+o.activation().previousStep());
+        String effect=HrHandoffCompletionEvidence.digest("listing-home-effective:v1\n"+prepared+"\n"+activation.request()+"\n"+activation.previousStep());
         if(jdbc.update("""
                UPDATE listing_hr_registered_property_handler SET effect_id=? WHERE listing_id=? AND property_ref=? AND prepared_id=?
                  AND effect_id IS NULL
@@ -232,9 +244,13 @@ final class ListingHrRegisteredProperty {
         }));
     }
     private record Received(long original,UUID property,String target,String effect,long broker){ }
+    private HrHandoffLocalPartialPreparation partial;
+    void bindPartial(HrHandoffLocalPartialPreparation value){if(partial!=null)throw missing();partial=Objects.requireNonNull(value);}
     void fence(long home){
         if(!TransactionSynchronizationManager.isActualTransactionActive()||TransactionSynchronizationManager.isCurrentTransactionReadOnly())throw missing();
-        lockParent(home);var chain=chain(home,true);
+        lockParent(home);
+        if(partial!=null)partial.allowResource(new HrHandoffLocalPartialPreparation.Resource("PROPERTY",Long.toString(home)));
+        var chain=chain(home,true);
         if(chain!=null){successors.fence(chain,true);return;}
         var h=existing(home,true);if(h==null)return;
         var ids=jdbc.queryForList("SELECT property_ref FROM listing_hr_registered_property_handler WHERE listing_id=?",String.class,home);

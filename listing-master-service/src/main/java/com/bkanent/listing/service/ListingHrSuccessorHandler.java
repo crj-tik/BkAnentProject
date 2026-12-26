@@ -37,8 +37,9 @@ final class ListingHrSuccessorHandler {
         Object conn=connection(jdbc);
         if(conn==null||!org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()
                 ||org.springframework.transaction.support.TransactionSynchronizationManager.isCurrentTransactionReadOnly()!=readOnly
-                ||!Integer.valueOf(java.sql.Connection.TRANSACTION_SERIALIZABLE)
+                ||(!Integer.valueOf(java.sql.Connection.TRANSACTION_SERIALIZABLE)
                    .equals(org.springframework.transaction.support.TransactionSynchronizationManager.getCurrentTransactionIsolationLevel())
+                   &&(!readOnly||!com.bkanent.common.authz.HrHandoffReadSnapshot.isActiveReadOnly(jdbc)))
                 ||VISIBILITY_SCOPE.get()!=null)throw fail();
         VISIBILITY_SCOPE.set(new VisibilityScope(conn,applyingCase,new HashMap<>()));
         try{return body.get();}finally{VISIBILITY_SCOPE.remove();}

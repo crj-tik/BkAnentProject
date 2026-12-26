@@ -25,7 +25,7 @@ public final class HrHandoffCompletionEvidence {
         Family(Domain domain) { this.domain=domain; }
         public Domain domain() { return domain; }
     }
-    public enum Action { RECIPIENT_ACCEPT, INDEPENDENT_REVIEW, INDEPENDENT_REJECT, REVIEW_REVOKE, ACTIVATE, REVIEW_RECEIPT_READ, RECIPIENT_MANIFEST_READ, REVIEW_MANIFEST_READ }
+    public enum Action { RECIPIENT_ACCEPT, INDEPENDENT_REVIEW, INDEPENDENT_REJECT, REVIEW_REVOKE, ACTIVATE, REVIEW_RECEIPT_READ, RECIPIENT_MANIFEST_READ, REVIEW_MANIFEST_READ, RECIPIENT_STATUS_READ, REVIEW_STATUS_READ }
     public enum Effect { PREPARED_NO_EFFECT, EFFECTIVE }
     public record Target(HrHandoffCustomerOriginRpc.CaseSource source,long originalStore,long version,String manifestDigest)
             implements Serializable {
@@ -57,7 +57,7 @@ public final class HrHandoffCompletionEvidence {
             this(family,coverageRevision,items,List.of());
         }
         public FamilyCut {
-            AuthzContract.require(family!=null && items!=null && items.size()<=64);
+            AuthzContract.require(family!=null && items!=null);
             AuthzContract.hash(coverageRevision);
             String prior="";
             for (Item item:items) {
@@ -109,7 +109,7 @@ public final class HrHandoffCompletionEvidence {
             long issued,long expires,String keyId,String signature) implements Serializable {
         public UserSeal {
             AuthzContract.require(action!=null && request!=null && actor>0 &&
-                    (HrHandoffAuthorityRpc.requiresLiveDomains(action) ? recipientBroker>0 : recipientBroker==0));
+                    ((HrHandoffAuthorityRpc.requiresLiveDomains(action)||action==Action.RECIPIENT_STATUS_READ) ? recipientBroker>0 : recipientBroker==0));
             AuthzContract.hash(target); AuthzContract.hash(originalRequestDigest); AuthzContract.hash(previousStep);
             AuthzContract.period(issued,expires,10);
             AuthzContract.signature(AuthzContract.ALGORITHM,keyId,signature);

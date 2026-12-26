@@ -69,17 +69,29 @@ final class MarketingHrWorkflowSaveResponsibility {
     List<Draft> observeAll(Target t,boolean withTrade){return observeAll(t,true,withTrade);}
     List<Draft> observeCommitted(Target t){return observeAll(t,false,false);}
     List<Draft> observeCommitted(Target t,boolean withTrade){return observeAll(t,false,withTrade);}
-    private List<Draft> observeAll(Target t,boolean live,boolean withTrade){
+    private List<Draft> observeAll(Target t,boolean live,boolean withTrade){return observeAll(t,live,withTrade,null);}
+    List<Draft> observePage(Target t,List<String> selected,int wholeFamilyTotal){
+        if(selected==null||selected.isEmpty()||selected.size()>HrHandoffJdbcPages.PAGE_SIZE||!selected.equals(selected.stream().distinct().sorted().toList())
+                ||wholeFamilyTotal<selected.size())throw unknown();
+        return observeAll(t,true,wholeFamilyTotal>1,selected);
+    }
+    List<Draft> observeCommittedPage(Target t,List<String> selected,int wholeFamilyTotal){
+        if(selected==null||selected.isEmpty()||selected.size()>HrHandoffJdbcPages.PAGE_SIZE||!selected.equals(selected.stream().distinct().sorted().toList())
+                ||wholeFamilyTotal<selected.size())throw unknown();
+        return observeAll(t,false,wholeFamilyTotal>1,selected);
+    }
+    private List<Draft> observeAll(Target t,boolean live,boolean withTrade,List<String> selected){
         if(!TransactionSynchronizationManager.isActualTransactionActive()
-               ||!Integer.valueOf(java.sql.Connection.TRANSACTION_SERIALIZABLE).equals(TransactionSynchronizationManager.getCurrentTransactionIsolationLevel()))throw unknown();
+               ||(!Integer.valueOf(java.sql.Connection.TRANSACTION_SERIALIZABLE).equals(TransactionSynchronizationManager.getCurrentTransactionIsolationLevel())
+                   &&!HrHandoffReadSnapshot.isActiveReadOnly(jdbc)))throw unknown();
         long a=t.source().outgoing();
         if(successors==null&&exists("SELECT 1 FROM marketing_hr_workflow_save_handler WHERE receiver_user_id=?",a))throw unknown();
-        var inheritedIds=successors==null?List.<String>of():successors.candidates("STORE_DRAFT",a,
+        var inheritedIds=successors==null?List.<String>of():selected!=null?selected:successors.candidates("STORE_DRAFT",a,
             "SELECT content_id AS member FROM marketing_hr_workflow_save_handler WHERE receiver_user_id=?");
         var inherited=new HashMap<String,MarketingHrSuccessorMember.Head>();
         for(var id:inheritedIds){
             var base=successors.storeBase(id);
-            if(base==null)throw unknown();
+            if(base==null){if(selected!=null)continue;throw unknown();}
             if(!live&&base.ref().equals(t.source().caseRef()))continue;
             if(!live&&successors.caseIds("STORE_DRAFT",t).contains(id)){inherited.put(id,prior(t,id,false));continue;}
             var cur=successors.current(base);previousVerifier.verifyPreviousMember(cur);
@@ -87,9 +99,11 @@ final class MarketingHrWorkflowSaveResponsibility {
             inherited.put(id,prior(t,id,live));
         }
         var predicate=inherited.isEmpty()?"o.author_user_id=?":"(o.author_user_id=? OR o.content_id IN ("+String.join(",",Collections.nCopies(inherited.size(),"?"))+"))";
-        var params=new ArrayList<Object>();params.add(a);params.addAll(inherited.keySet());params.add(t.source().company());params.add(t.originalStore());
+        var params=new ArrayList<Object>();params.add(a);params.addAll(inherited.keySet());
+        if(selected!=null){predicate="("+predicate+") AND o.content_id IN ("+String.join(",",Collections.nCopies(selected.size(),"?"))+")";params.addAll(selected);}
+        params.add(t.source().company());params.add(t.originalStore());
         // 不按原店丢弃原稿；没有当前版同事务回执证明者继续由外层整案根拦截。
-        var all=jdbc.query("""
+        var all=com.bkanent.common.authz.HrHandoffJdbcPages.query(jdbc,"""
              SELECT o.content_id,o.task_id,o.run_id,o.request_id,o.listing_id,o.author_broker_id,
                     o.continuation_id,o.initial_request_digest,o.continuation_digest,o.result_message_id,o.content_hash,
                     o.initial_authority_digest,o.finish_authority_digest,t.initial_request_json,r.result_json,
@@ -103,14 +117,15 @@ final class MarketingHrWorkflowSaveResponsibility {
                JOIN marketing_workflow_draft_revision v ON v.content_id=d.content_id AND v.revision_no=o.revision_no AND v.content_hash=o.content_hash
                JOIN marketing_workflow_draft_revision c ON c.content_id=d.content_id AND c.revision_no=d.current_revision
               WHERE %s AND o.company_id=? AND o.store_org_id=? AND o.revision_no=1
-              ORDER BY o.task_id LIMIT 65
+              ORDER BY o.task_id /* HR_PAGE */
               """.formatted(predicate),(r,n)->new Facts(r.getString(1),r.getString(2),r.getString(3),r.getString(4),r.getLong(5),r.getLong(6),
                 r.getString(7),r.getString(8),r.getString(9),r.getString(10),r.getString(11),r.getString(12),r.getString(13),r.getString(14),r.getString(15),
                 r.getString(16),r.getTimestamp(17)==null?null:r.getTimestamp(17).toInstant(),r.getLong(18),r.getString(19),r.getString(20),r.getLong(21)),
                 params.toArray());
-        if(all.size()>64||!jdbc.queryForList("SELECT task_id FROM marketing_hr_workflow_save_origin WHERE author_user_id=? ORDER BY task_id LIMIT 65",String.class,a)
-            .equals(all.stream().filter(x->x.author()==a).map(Facts::task).toList())
+        if((selected==null&&!com.bkanent.common.authz.HrHandoffJdbcPages.list(jdbc,"SELECT task_id FROM marketing_hr_workflow_save_origin WHERE author_user_id=? ORDER BY task_id /* HR_PAGE */",String.class,a)
+            .equals(all.stream().filter(x->x.author()==a).map(Facts::task).toList()))
             ||!all.stream().map(Facts::content).collect(java.util.stream.Collectors.toSet()).containsAll(inherited.keySet()))throw unknown();
+        if(selected!=null&&!all.stream().map(Facts::content).sorted().toList().equals(selected))throw unknown();
         var drafts=all.stream().map(x->{
             if(x.author()!=a&&!inherited.containsKey(x.content()))throw unknown();
             return exact(t,x,all.size()>1||withTrade,live,inherited.get(x.content()));
@@ -122,7 +137,10 @@ final class MarketingHrWorkflowSaveResponsibility {
             var owner=all.stream().filter(x->x.content().equals(d.content())).findFirst().orElseThrow().author();
             byAuthor.computeIfAbsent(owner,x->new ArrayList<>()).addAll(d.pending().selected());
         }
-        for(var perAuthor:byAuthor.entrySet())if(!perAuthor.getValue().isEmpty())MarketingHrFirstImageSelections.requireExact(jdbc,perAuthor.getKey(),perAuthor.getValue());
+        for(var perAuthor:byAuthor.entrySet())if(!perAuthor.getValue().isEmpty()){
+            if(selected==null)MarketingHrFirstImageSelections.requireExact(jdbc,perAuthor.getKey(),perAuthor.getValue());
+            else MarketingHrFirstImageSelections.requireExactPage(jdbc,perAuthor.getKey(),perAuthor.getValue());
+        }
         return drafts;
     }
     private Draft exact(Target t,Facts x,boolean multi,boolean live,MarketingHrSuccessorMember.Head previous) {
@@ -249,13 +267,16 @@ final class MarketingHrWorkflowSaveResponsibility {
         return stepInVerifiedTransaction(o,checked,item,parent,false);
     }
     String stepInVerifiedTransaction(MarketingHrCaseWorkflow.WorkOrder o,UserSeal checked,Draft item,String parent,boolean withTrade){
+        return stepMember(MarketingHrNativeMemberOrder.legacy(o),checked,item,parent,withTrade);
+    }
+    String stepMember(MarketingHrNativeMemberOrder o,UserSeal checked,Draft item,String parent,boolean withTrade){
         if(!TransactionSynchronizationManager.isActualTransactionActive()||TransactionSynchronizationManager.isCurrentTransactionReadOnly()
             ||!Integer.valueOf(java.sql.Connection.TRANSACTION_SERIALIZABLE).equals(TransactionSynchronizationManager.getCurrentTransactionIsolationLevel()))throw conflict();
         var t=o.target();var s=t.source();boolean prepare=o.effect()==Effect.PREPARED_NO_EFFECT;
-            var prior=prior(t,item.content(),prepare);
+            var prior=prior(t,item.content(),prepare&&!o.paged());
             long author=prior==null?s.outgoing():prior.author();
             if(!jdbc.queryForList("SELECT content_id FROM marketing_workflow_draft WHERE content_id=? AND owner_user_id=? FOR UPDATE",
-                    String.class,item.content(),author).equals(List.of(item.content()))||!(prepare?observeAll(t,withTrade):observeCommitted(t,withTrade)).contains(item))throw conflict();
+                    String.class,item.content(),author).equals(List.of(item.content()))||!(o.paged()?observeAll(t,false,withTrade,List.of(item.content())):prepare?observeAll(t,withTrade):observeCommitted(t,withTrade)).contains(item))throw conflict();
             if(prior!=null){
                 String expected=HrHandoffCompletionEvidence.digest("marketing-store-draft-prepare:v1\n"+t.binding()+"\n"+o.sourceDigest()+"\n"+o.approvedDecision()
                     +"\n"+item.item().versionDigest()+"\n"+checked.recipientBroker());

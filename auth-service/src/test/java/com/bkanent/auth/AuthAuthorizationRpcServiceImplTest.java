@@ -80,6 +80,26 @@ class AuthAuthorizationRpcServiceImplTest {
     }
 
     @Test
+    void formalRolePolicyResolutionIsExplicitAndOnlyCurrentPureModeCanAttest() throws Exception {
+        for(boolean currentPureMode:java.util.List.of(false,true)){
+            var f=new Fixture();
+            var ids=Map.of("COMPANY",100L,"ORG_STORE",101L,"BROKER",23L);
+            when(f.repository.snapshot(eq(7L),any())).thenReturn(Optional.of(new EffectivePermissionService.Snapshot(
+                    7,1,1,"ACTIVE",true,1,PERMISSIONS,null,ids,currentPureMode)));
+            var optIn=f.service.resolveRequestAuthorizationWithHrPolicy(TOKEN,f.request,f.entryProof());
+            assertThat(optIn.hrRolePolicy()!=null).isEqualTo(currentPureMode);
+            assertThat(optIn.context().allowedOperations()).containsExactlyElementsOf(AuthzOperationPolicy.contextOperations(PERMISSIONS));
+            assertThat(optIn.snapshot().businessIdentities()).isEqualTo(ids);
+            AuthzSignature.verifyResponse(optIn,"agent-service",f.request.requestId(),
+                    AuthzCanonicalHash.resolveRequestHash(TOKEN,f.request),f.request.nonce(),f.authorityKeys(),f.clock.instant());
+        }
+        var old=new Fixture();
+        when(old.repository.snapshot(eq(7L),any())).thenReturn(Optional.of(new EffectivePermissionService.Snapshot(
+                7,1,1,"ACTIVE",true,1,PERMISSIONS,null,Map.of("COMPANY",100L),true)));
+        assertThat(old.entry().hrRolePolicy()).isNull();
+    }
+
+    @Test
     void libraryOrgClaimsAreSignedAndEndAtTheMembershipDeadlineWithoutGrantingOperations() throws Exception {
         Fixture f = new Fixture();
         var identities = Map.of("COMPANY", 100L, "ORG_STORE", 101L, "STORE", 23L);

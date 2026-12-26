@@ -32,7 +32,7 @@ final class MarketingHrSiteLoss {
 
     Cut cut(Target t){return cut(t,false);}
     Cut cut(Target t,boolean verifiedQueueCoverage) {
-        var rows=jdbc.query("""
+        var rows=com.bkanent.common.authz.HrHandoffJdbcPages.query(jdbc,"""
             SELECT o.application_id,o.application_task_id,d.display_id,o.original_store
             FROM marketing_v2_publication_site_origin o
             JOIN marketing_v2_publication_application a ON a.application_id=o.application_id
@@ -43,10 +43,10 @@ final class MarketingHrSiteLoss {
                AND w.action_name='marketing.publication.apply-v2' AND w.owner_user_id=o.author_id AND w.stage='DONE'
             WHERE o.author_id=? AND o.company_id=?
               AND (? OR NOT EXISTS (SELECT 1 FROM marketing_v2_publication_queue_attempt q WHERE q.application_id=o.application_id))
-            ORDER BY o.application_id LIMIT 65
+            ORDER BY o.application_id /* HR_PAGE */
             """,(r,n)->new Display(r.getString(1),r.getString(2),r.getString(3),r.getLong(4)),
                 t.source().outgoing(),t.source().company(),verifiedQueueCoverage);
-        if(rows.size()>64||rows.stream().anyMatch(x->x.store()!=t.originalStore()))throw unavailable();
+        if(rows.stream().anyMatch(x->x.store()!=t.originalStore()))throw unavailable();
         var grants=new TreeSet<String>();var items=new ArrayList<Episode>();
         for(var d:rows){
             com.bkanent.marketing.campaign.AcceptedPublicationSiteDisplay.requireKnownSiteLosses(jdbc,d.application(),t.source().company(),d.display());
@@ -67,7 +67,7 @@ final class MarketingHrSiteLoss {
             if(head.store()!=t.originalStore()||head.company()!=t.source().company())throw unavailable();
             var item=exact(t,id,false);if(item.withdrawn()==null){if(items.stream().anyMatch(x->x.id().equals(id)))throw conflict();items.add(item);}
         }
-        if(items.size()>64||items.stream().anyMatch(e->e.withdrawn()!=null))throw unavailable();
+        if(items.stream().anyMatch(e->e.withdrawn()!=null))throw unavailable();
         return new Cut(rows.stream().map(Display::application).toList(),rows.stream().map(Display::task).toList(),
                 List.copyOf(grants),items.stream().sorted(Comparator.comparing(e->e.item().opaqueRef())).toList());
     }
@@ -104,8 +104,12 @@ final class MarketingHrSiteLoss {
     }
 
     String prepare(MarketingHrCaseWorkflow.WorkOrder order,UserSeal act,Episode expected){
+        return prepareMember(MarketingHrNativeMemberOrder.legacy(order),act,expected);
+    }
+    String prepareMember(MarketingHrNativeMemberOrder order,UserSeal act,Episode expected){
         var t=order.target();var row=exact(t,expected.id(),true);
-        if(!row.equals(expected)||row.withdrawn()!=null||act.recipientBroker()<=0)throw conflict();
+        // 已提交后上游真实撤回可以发生；只续原冻结项的经办事实，不把撤回改回生效。
+        if(!(order.paged()?row.item().equals(expected.item()):row.equals(expected)&&row.withdrawn()==null)||act.recipientBroker()<=0)throw conflict();
         String p=prepared(t,act.recipientBroker(),order.approvedDecision(),row);
         var old=previous(t,row.id(),false);
         if(old!=null)successors.prepare(t,successors.siteBase(row.id()),old,row.item().versionDigest(),p,act.recipientBroker());
@@ -113,6 +117,9 @@ final class MarketingHrSiteLoss {
     }
 
     String effective(MarketingHrCaseWorkflow.WorkOrder order,UserSeal act,MarketingHrBundleReceipt.Member member,String previous){
+        return effectiveMember(MarketingHrNativeMemberOrder.legacy(order),act,member,previous);
+    }
+    String effectiveMember(MarketingHrNativeMemberOrder order,UserSeal act,MarketingHrBundleReceipt.Member member,String previous){
         var t=order.target();
         var known=successors==null?null:successors.localForCase("SITE_LOSS",member.id(),t);
         var row=exact(t,member.id(),true,known!=null);

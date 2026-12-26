@@ -13,6 +13,18 @@ def profile(call, document, token, role, n):
     assert proof["status"]=="DOCUMENT_CHECK_RECORDED" and proof["attestationId"]
     return int(person["id"])
 
+def qualify_project(call,listing,buyer,token,tag):
+    # 现行项目正式签约约束：实际已核证买方先有自己的有效原咨询，不伪造核验或归属。
+    receipt=call("POST",f"/customers/{buyer}/inquiries",token,{"listingId":listing,"requestId":tag+"-inquiry",
+                "inquiryChannel":"OTHER","inquiryContent":"隔离实际合成正式候补业务咨询"})
+    original=str(receipt["id"]);deadline=time.monotonic()+15
+    while True:
+        current=[x for x in call("GET",f"/customers/{buyer}/inquiries",token) if str(x["id"])==original]
+        assert len(current)==1
+        if current[0]["validationState"]=="CONFIRMED" and current[0]["projectAttributionStatus"] in ("FIRST_CONFIRMED","NOT_FIRST"):return
+        assert current[0]["projectAttributionStatus"]=="PENDING_VERIFICATION" and time.monotonic()<deadline
+        time.sleep(.2)
+
 def make_draft(call, listing, version, buyer, token, tag):
     root=f"/listings/{listing}/signing/drafts"
     saved=call("POST",root,token,{"buyerProfileId":buyer,"expectedVersion":version,"requestId":tag+"-draft"})
@@ -29,11 +41,12 @@ def seal_body(key):
 def order_path(listing, order):
     return f"/listings/{listing}/signing/waitlist/{order['waitlistId']}"
 
-def handoff_seed(call, document, login, available, old, subject):
+def handoff_seed(call, document, login, available, old, subject,project_qualified=False):
     listing=int(subject["return_reg"].split("/")[2])
     current=call("GET",f"/listings/{listing}",old)
     v=int(current["version"])
     who=profile(call,document,old,"CUSTOMER",153)
+    if project_qualified:qualify_project(call,subject["vhome"],who,old,"sales22-hr-original-qualified")
     draft=make_draft(call,listing,v,who,old,"sales22-hr-original")
     saved=select(call,draft,v,old,"sales22-waitlist-before-hr")
     assert saved["status"]=="WAITING" and saved["position"]==1 and saved.get("originalDeadline") is None
@@ -42,10 +55,12 @@ def handoff_seed(call, document, login, available, old, subject):
     seller=login("pilot-hr-outsider")
     home,version=available(profile(call,document,seller,"OWNER",154),seller,"sales22-hr-reserved-home")
     own=profile(call,document,seller,"CUSTOMER",163)
+    if project_qualified:qualify_project(call,home,own,seller,"sales22-hr-original-seller-qualified")
     original_draft=make_draft(call,home,version,own,seller,"sales22-hr-reserved-main")
     main=call("POST",original_draft+"/submit",seller,seal_body("sales22-hr-reserved-main-sign"))
     assert main["originalStatus"]=="PENDING_REVIEW"
     buyer=profile(call,document,old,"CUSTOMER",162)
+    if project_qualified:qualify_project(call,subject["vhome"],buyer,old,"sales22-hr-reserved-qualified")
     collab=f"/listings/{home}/signing/collaborations"
     opened=call("POST",collab,seller,{"buyerUserId":103,"expectedListingVersion":version,"requestId":"sales22-original-buyer-invite"})
     intake=collab+"/"+opened["collaborationId"]
@@ -69,14 +84,15 @@ def handoff_seed(call, document, login, available, old, subject):
     assert reserved["waitlistId"]==queued["waitlistId"] and reserved["version"]==queued["version"]+1
     assert call("POST",main_path+"/cancel",signer,cancellation)==released
     notices(call,old,"LISTING_SIGNING_WAITLIST_PROMOTED",1)
-    return {"listing":listing,"path":order_path(listing,saved),"original":saved,
+    return {"listing":listing,"path":order_path(listing,saved),"original":saved,"projectQualified":project_qualified,
             "reserved":{"listing":home,"path":reserve_path,"original":reserved,"signing":main["signingId"],
                         "hold":main["holdId"],"cancel":released["cancellationId"],"buyer":buyer,
                         "listingVersion":version,"oldCollaborationPath":intake,"oldCollaboration":opened["collaborationId"]}}
 
 def handoff_reads(call, member, holder, denied, outsider):
     for entry in (member,member["reserved"]):
-        assert call("GET",entry["path"],holder)==entry["original"]
+        expected=member.get("coexistConfirmed",entry["original"]) if entry is member["reserved"] else entry["original"]
+        assert call("GET",entry["path"],holder)==expected
         call("GET",entry["path"],denied,expect=403)
         call("GET",entry["path"],outsider,expect=403)
 
@@ -90,9 +106,33 @@ def notices(call, token, scene, minimum):
         assert time.monotonic()<deadline,("候补有真实站内落账要求",scene,len(rows),minimum)
         time.sleep(.35)
 
+def confirm_coexisting_first_holder(call,member,old,receiver,outsider,ungranted_admin):
+    me=call("GET","/auth/me",receiver)
+    assert int(me["userId"])==105 and me["businessAdmin"] is True
+    handoff_reads(call,member,receiver,old,outsider)
+    reserved=member["reserved"]
+    command={"requestId":"role111-real-first-handoff-current-reservation-confirm","expectedVersion":reserved["original"]["version"]}
+    for denied in (old,outsider,ungranted_admin):
+        call("GET",reserved["path"],denied,expect=403)
+        call("POST",reserved["path"]+"/confirm",denied,command,expect=403)
+    accepted=call("POST",reserved["path"]+"/confirm",receiver,command)
+    assert accepted["status"]=="CONFIRMED" and accepted["waitlistId"]==reserved["original"]["waitlistId"]
+    assert accepted["originalDeadline"]==reserved["original"]["originalDeadline"] and accepted["version"]==reserved["original"]["version"]+1
+    assert call("POST",reserved["path"]+"/confirm",receiver,command)==accepted
+    member["coexistConfirmed"]=accepted
+    print("CUSTOMER_ROLE111_NATIVE_REAL_COEXISTING_FIRST_HOLDER_CONFIRMS_ORIGINAL_CANDIDATE_NO_OTHER_ROLE_OK",flush=True)
+
 def confirm_after_cold(call,member,old,current,outsider,work):
     handoff_reads(call,member,current,old,outsider)
     reserved=member["reserved"]
+    if "coexistConfirmed" in member:
+        # C 接的是 B 真实已确认原候补，不冒用 B 的原请求，也不再确认一次。
+        accepted=member["coexistConfirmed"]
+        assert call("GET",reserved["path"],current)==accepted and accepted["status"]=="CONFIRMED"
+        assert accepted["originalDeadline"]==reserved["original"]["originalDeadline"]
+        with (work/"sales22-cold-confirmed-original.json").open("x") as out:json.dump(accepted,out)
+        print("CUSTOMER_ROLE111_NATIVE_COLD_C_REUSES_B_CONFIRMED_EXACT_ORIGINAL_72H_NO_DUPLICATE_OK",flush=True)
+        return
     accept={"requestId":"sales22-hr-two-cases-original-reservation-confirm",
             "expectedVersion":reserved["original"]["version"]}
     call("POST",reserved["path"]+"/confirm",old,accept,expect=403)
@@ -151,6 +191,8 @@ def finish_after_cold(call,raw,login,data,member,old,current,outsider,available,
     owner=outsider
     lid,v=available(profile(call,document,owner,"OWNER",155),owner,"sales22-independent-sale")
     profiles=[profile(call,document,owner,"CUSTOMER",n) for n in range(156,161)]
+    if member.get("projectQualified"):
+        for i,buyer in enumerate(profiles):qualify_project(call,lid,buyer,owner,f"sales22-independent-qualified-{i}")
     drafts=[make_draft(call,lid,v,buyer,owner,"sales22-independent-"+str(i)) for i,buyer in enumerate(profiles)]
     initial=call("POST",drafts[0]+"/submit",owner,seal_body("sales22-initial-fact"))
     assert initial["originalStatus"]=="PENDING_REVIEW"

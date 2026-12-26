@@ -14,6 +14,11 @@ public final class CustomerHrCaseAdmission {
     private final JdbcTemplate jdbc; private final long company;
     private final HrHandoffEffectiveVisibilityRpc release; private final Pin market;
     private final String keyId; private final PrivateKey key; private final Clock clock;
+    private CustomerHrPartialPreparation partial;
+    void bindPartial(CustomerHrPartialPreparation value){if(partial!=null)throw reject();partial=Objects.requireNonNull(value);}
+    void requireOldOutgoingAvailable(Target t){
+        start(t);for(var old:holding(t.source().outgoing(),t.originalStore()))clear(t.source().outgoing(),old);
+    }
     CustomerHrCaseAdmission(JdbcTemplate jdbc,long company,HrHandoffEffectiveVisibilityRpc release,Pin market,String keyId,PrivateKey key,Clock clock){
         this.jdbc=jdbc;this.company=company;this.release=release;this.market=market;this.keyId=keyId;this.key=key;this.clock=clock;
     }
@@ -49,6 +54,7 @@ public final class CustomerHrCaseAdmission {
         if(t.source().company()!=company)throw reject();
         lock(Math.min(t.source().outgoing(),t.source().receiver()));
         lock(Math.max(t.source().outgoing(),t.source().receiver()));
+        if(partial!=null)partial.allowIncomingHandoff(t.source().outgoing(),t.originalStore());
     }
     void checkReceiver(Target t){
         // 接手人不能在另一仍有效的出库窗口收到本次项目后被漏交。
@@ -56,6 +62,7 @@ public final class CustomerHrCaseAdmission {
     }
     void hold(Target t,String prepared) {
         start(t);long actor=t.source().outgoing();
+        if(partial!=null)partial.allowScope(actor,t.originalStore());
         var exact=new Hold(t.originalStore(),t.source().caseRef(),t.version(),t.binding(),prepared);
         var old=holding(actor,t.originalStore());
         if(old.equals(List.of(exact)))return;
@@ -72,6 +79,7 @@ public final class CustomerHrCaseAdmission {
     }
     private void allow(long actor,Long store) {
         lock(actor);
+        if(partial!=null)partial.allowScope(actor,store);
         var held=holding(actor,store);
         if(held.size()>16)throw reject();
         for(var one:held)clear(actor,one);

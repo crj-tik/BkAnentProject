@@ -119,6 +119,13 @@ public final class HrHandoffStoreDraftJoin {
         var agent=exact(domains,Domain.AGENT,Family.AGENT_RECOVERY_AND_OTHER_WORK);
         if(marketing.items().isEmpty()&&agent.items().isEmpty())return;
         var properties=exact(domains,Domain.LISTING,Family.LISTING_APPOINTMENTS_AND_OTHER_WORK);
+        requirePairedCuts(marketing,agent,properties);
+    }
+    static void requirePairedCuts(FamilyCut marketing,FamilyCut agent,FamilyCut properties){
+        if(marketing==null||agent==null||properties==null||marketing.family()!=Family.MARKETING_DRAFTS
+                ||agent.family()!=Family.AGENT_RECOVERY_AND_OTHER_WORK||properties.family()!=Family.LISTING_APPOINTMENTS_AND_OTHER_WORK)
+            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        if(marketing.items().isEmpty()&&agent.items().isEmpty())return;
         if(marketing.storeDraftLinks().stream().anyMatch(HrHandoffStoreDraftJoin::tradeDraft)){
             verifyCoverage(marketing.family(),marketing.coverageRevision(),marketing.items(),marketing.storeDraftLinks());
             var listing=properties.items();

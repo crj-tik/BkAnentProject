@@ -33,6 +33,11 @@ public final class AgentHrScopeAdmission {
     private final HrHandoffEffectiveVisibilityRpc visibility;
     private final Pin marketing,signer;
     private final PrivateKey key;
+    private HrHandoffLocalPartialPreparation partial;
+    void bindPartial(HrHandoffLocalPartialPreparation value){if(partial!=null)throw conflict();partial=Objects.requireNonNull(value);}
+    void requireOldScope(Target target){
+        lock(target);for(var previous:held(target.source().outgoing(),target.originalStore()))release(target.source().outgoing(),previous);
+    }
     AgentHrScopeAdmission(JdbcTemplate j,long c,HrHandoffEffectiveVisibilityRpc visibility,Pin marketing,Pin signer,PrivateKey key,Clock time){
         this.jdbc=Objects.requireNonNull(j);this.company=c;this.clock=time;this.visibility=visibility;this.marketing=marketing;this.signer=signer;this.key=key;
         mysql=Boolean.TRUE.equals(j.execute((org.springframework.jdbc.core.ConnectionCallback<Boolean>) connection ->
@@ -53,6 +58,7 @@ public final class AgentHrScopeAdmission {
                 if(!before.equals(List.of(subject)))throw denied();
                 return write.get();
             }
+            if(partial!=null)partial.allowScope(actor,live==null?null:live.store());
             for(var prior:held(actor,live==null?null:live.store()))release(actor,prior);
             var out=write.get();
             if(!nativeOwner(kind,id).equals(List.of(subject)))throw conflict();
@@ -68,7 +74,11 @@ public final class AgentHrScopeAdmission {
     }
     void lock(Target t){
         if(t==null||company!=t.source().company())throw denied();
-        lockActor(t.source().outgoing());
+        if(partial==null){lockActor(t.source().outgoing());return;}
+        lockActor(Math.min(t.source().outgoing(),t.source().receiver()));
+        lockActor(Math.max(t.source().outgoing(),t.source().receiver()));
+        partial.allowIncomingHandoff(t.source().outgoing(),t.originalStore());partial.allowScope(t.source().receiver(),t.originalStore());
+        for(var held:held(t.source().receiver(),t.originalStore()))release(t.source().receiver(),held);
     }
     private void lockActor(long actor){
         if(!TransactionSynchronizationManager.isActualTransactionActive()
@@ -82,6 +92,7 @@ public final class AgentHrScopeAdmission {
         // 与实际 Agent PREPARE 的来源重核和回执写入共用 actor 锁；不改现有事项或经营权。
         lock(t);
         long actor=t.source().outgoing(),shop=t.originalStore();
+        if(partial!=null)partial.allowScope(actor,shop);
         var previous=held(actor,shop);
         if(!previous.isEmpty()){
             var h=previous.get(0);
@@ -103,7 +114,21 @@ public final class AgentHrScopeAdmission {
     void lockStoreDraftActor(String signedActor){
         try{lockActor(Long.parseLong(signedActor));}catch(NumberFormatException malformed){throw denied();}
     }
+    void requireCompletedEffect(Target t,String effect){
+        var q=HrHandoffEffectiveVisibilityRpc.Query.sign(Domain.AGENT,t.source().caseRef(),t.version(),t.binding(),effect,
+                clock.instant(),signer.id(),key);
+        var proof=visibility.check(q);if(proof==null)throw conflict();proof.verify(q,marketing,clock.instant());
+    }
+    void requireStoreDraftForHandoff(Target t,String run){
+        var prior=current(t,run);
+        if(prior!=null){
+            if(prior.receiver()!=t.source().outgoing()||prior.shop()!=t.originalStore())throw conflict();
+            return; // 只承接实际已生效职责；旧原SAVE仍禁重发。
+        }
+        if(!releaseStoreDraft(run))throw conflict();
+    }
     boolean releaseStoreDraft(String run){
+        if(partial!=null)partial.allowResource(new HrHandoffLocalPartialPreparation.Resource("STORE_SAVE_RUN",run));
         var current=jdbc.query("""
              SELECT d.case_ref,d.version_no,d.target_digest,d.prepared_receipt,d.original_store,d.effect_receipt,w.actor_id
               FROM agent_hr_business_domain_state d JOIN agent_hr_business_domain_items i
@@ -136,14 +161,13 @@ public final class AgentHrScopeAdmission {
     /** 已有原件的当前责任证明只认确切已生效回执；无登记或未办结不作为空。 */
     Lineage lineage(Target t) {
         long outgoing=t.source().outgoing();
-        var relevant=jdbc.queryForList("""
+        var relevant=com.bkanent.common.authz.HrHandoffJdbcPages.list(jdbc,"""
             SELECT DISTINCT i.original_run FROM agent_hr_business_domain_items i
             JOIN agent_hr_business_domain_state d ON d.case_ref=i.case_ref AND d.version_no=i.version_no
             LEFT JOIN agent_supervised_draft_workflow w ON w.run_id=i.original_run
             WHERE i.family='AGENT_RECOVERY_AND_OTHER_WORK' AND (d.receiver_user=? OR w.actor_id=?)
-            AND NOT(d.case_ref=? AND d.version_no=?) ORDER BY i.original_run LIMIT 65
+            AND NOT(d.case_ref=? AND d.version_no=?) ORDER BY i.original_run /* HR_PAGE */
             """,String.class,outgoing,Long.toString(outgoing),t.source().caseRef().toString(),t.version());
-        if(relevant.size()>64)throw conflict();
         var inherited=new TreeMap<String,Prior>();var retired=new TreeSet<String>();
         for(String run:relevant){
             var p=current(t,run);
@@ -153,13 +177,30 @@ public final class AgentHrScopeAdmission {
         }
         return new Lineage(Map.copyOf(inherited),Set.copyOf(retired));
     }
+    // 当前真实接手链只重核本页实际运行ID；不能把别人的私工作带入，也不能用页代替全域闭合检查。
+    Lineage lineagePage(Target t,List<String> runs){
+        if(t==null||company!=t.source().company()||!TransactionSynchronizationManager.isActualTransactionActive()
+                ||runs==null||runs.isEmpty()||runs.size()>HrHandoffJdbcPages.PAGE_SIZE||!runs.equals(runs.stream().distinct().sorted().toList()))throw conflict();
+        var inherited=new TreeMap<String,Prior>();var retired=new TreeSet<String>();long outgoing=t.source().outgoing();
+        for(String run:runs){
+            var prior=current(t,run);
+            if(prior!=null){
+                if(prior.receiver()==outgoing&&prior.shop()==t.originalStore())inherited.put(run,prior);
+                else if(prior.actor().equals(Long.toString(outgoing)))retired.add(run);
+                else throw conflict();
+            }else if(!exists("SELECT 1 FROM agent_hr_scope_admission WHERE kind='SUPERVISED_DRAFT' AND "
+                    +sameText("entry_id","?")+" AND actor_id=? AND company_id=? AND original_store=? AND CHAR_LENGTH(ingress_digest)=64",
+                    run,outgoing,company,t.originalStore()))throw conflict();
+        }
+        return new Lineage(Map.copyOf(inherited),Set.copyOf(retired));
+    }
     private Prior current(Target t,String run) {
         var heads=jdbc.query("""
             SELECT case_ref,version_no FROM agent_hr_current_member WHERE original_run=? AND family='AGENT_RECOVERY_AND_OTHER_WORK'
             """,(r,n)->new Head(r.getString(1),r.getLong(2)),run);
         if(heads.size()>1)throw conflict();
         // 升级前历史主键只允许一笔；缺少现行指针不允许猜测多笔历史的先后次序。
-        var rows=jdbc.query("""
+        var rows=com.bkanent.common.authz.HrHandoffJdbcPages.query(jdbc,"""
             SELECT d.case_ref,d.version_no,d.target_digest,d.effect_receipt,d.receiver_user,d.original_store,
                    i.original_run,i.original_request,i.item_ref,i.item_version,w.actor_id,d.prepared_receipt
               FROM agent_hr_business_domain_state d JOIN agent_hr_business_domain_items i
@@ -168,7 +209,7 @@ public final class AgentHrScopeAdmission {
               JOIN agent_hr_draft_original_scope o ON o.run_id=i.original_run AND o.request_id=i.original_request
                AND o.actor_id=w.actor_id AND o.company_id=? AND o.original_store=d.original_store
              WHERE i.original_run=? AND i.family='AGENT_RECOVERY_AND_OTHER_WORK'
-               AND NOT(d.case_ref=? AND d.version_no=?) ORDER BY d.case_ref,d.version_no LIMIT 65
+               AND NOT(d.case_ref=? AND d.version_no=?) ORDER BY d.case_ref,d.version_no /* HR_PAGE */
             """,(r,n)->new Prior(r.getString(7),r.getString(8),r.getString(11),r.getLong(6),r.getLong(5),r.getString(1),
                     r.getLong(2),r.getString(3),r.getString(4),r.getString(9),r.getString(10),!heads.isEmpty(),r.getString(12)),
                     company,run,t.source().caseRef().toString(),t.version());
@@ -221,7 +262,7 @@ public final class AgentHrScopeAdmission {
     boolean closedExceptDrafts(Target t,List<DraftKey> chosen){return closedExceptDrafts(t,chosen,lineage(t));}
     boolean closedExceptDrafts(Target t,List<DraftKey> chosen,Lineage scope){
         if(t==null||t.source().company()!=company||!TransactionSynchronizationManager.isActualTransactionActive())throw denied();
-        if(chosen.size()>64||chosen.stream().anyMatch(k->k.run()==null||k.request()==null)
+        if(chosen.stream().anyMatch(k->k.run()==null||k.request()==null)
             ||chosen.stream().map(DraftKey::run).distinct().count()!=chosen.size())return false;
         long actor=t.source().outgoing();String name=Long.toString(actor);long shop=t.originalStore();
         // 只从确切新写下的原店原件排除另店，老原件和没有归属的旁路保持未知。
@@ -326,7 +367,7 @@ public final class AgentHrScopeAdmission {
                 ||!Objects.equals(c.sessionId(),binding.sessionId())||!c.requestId().equals(binding.requestId())
                 ||!c.businessIdentities().equals(initial.businessIdentities())||c.permissionRevision()!=initial.permissionRevision()||c.credentialEpoch()!=initial.credentialEpoch())throw denied();
         if(!Long.valueOf(company).equals(c.companyId())||c.orgStoreId()==null||c.orgStoreId()<=0||c.departmentId()!=null
-                ||session.snapshot().businessAdmin()||c.businessIdentities().get("BROKER")==null)return null;
+                ||!com.bkanent.common.authz.HrRolePolicyEvidence.permitsBoundVerified(entry.response(),c,session.snapshot())||c.businessIdentities().get("BROKER")==null)return null;
         session.requirePermission(SupervisedDraftCoordinator.WRITE);
         // Agent 的 HTTP 验签作用域独立于普通 Auth 作用域；原网关入站和本次真实执行均入摘要，不能补写旧流程。
         return new Site(c.orgStoreId(),HrHandoffCompletionEvidence.digest(AuthzCanonicalHash.signedResponseHash(entry.response())
@@ -337,7 +378,7 @@ public final class AgentHrScopeAdmission {
         var auth=AuthzRequestScope.requireCurrent(); var c=auth.context();
         if(AuthzRequestScope.actorId()!=actor)throw denied();
         if(!Long.valueOf(company).equals(c.companyId())||c.orgStoreId()==null||c.orgStoreId()<=0||c.departmentId()!=null
-                ||auth.snapshot().businessAdmin()||c.businessIdentities().get("BROKER")==null)return null;
+                ||!com.bkanent.common.authz.HrRolePolicyEvidence.permitsVerified(auth)||c.businessIdentities().get("BROKER")==null)return null;
         try {
             var original=AuthzRequestScope.requireOriginalIngress().binding();
             // 只承认实际 Agent 用户入站；异步复用/内部消息不能为旧 work 补认原店。

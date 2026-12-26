@@ -60,8 +60,12 @@ public interface HrHandoffAuthorityRpc {
         public byte[] bytes() { return ascii(domain.name()+"\n"+target+"\n"+recipient+"\n"+sourceDigest+"\n"
                 +String.join(",",departments.stream().map(Object::toString).toList())+"\n"+nonce+"\n"+issued+"\n"+expires+"\n"+keyId); }
         public void verify(Target t,SourceSeal source,Pin pin,Instant now) {
-            AuthzContract.check(domain==source.domain() && target.equals(t.binding()) && recipient==t.source().receiver()
-                    && sourceDigest.equals(source.stableDigest()) && nonce.equals(source.nonce()) && expires<=source.expires(), AuthzErrorCode.PERMISSION_DENIED);
+            verifyCapturedRoot(t,source.domain(),source.stableDigest(),source.nonce(),source.expires(),pin,now);
+        }
+        // 仅供本包已独立验域原采集签名的锚使用；旧完整来源验签仍走完全相同条件/原签名。
+        void verifyCapturedRoot(Target t,Domain actualDomain,String actualRoot,UUID actualNonce,long sourceExpires,Pin pin,Instant now){
+            AuthzContract.check(domain==actualDomain && target.equals(t.binding()) && recipient==t.source().receiver()
+                    && sourceDigest.equals(actualRoot) && nonce.equals(actualNonce) && expires<=sourceExpires, AuthzErrorCode.PERMISSION_DENIED);
             checkSignature("bkanent:domain-to-auth:hr-case-rights:v1:"+HrHandoffCompletionEvidence.purposeToken(domain),bytes(),issued,expires,keyId,signature,pin,now);
         }
     }
@@ -100,9 +104,9 @@ public interface HrHandoffAuthorityRpc {
             checkSignature(PURPOSE,bytes(),issued,expires,keyId,signature,marketing,now);
             var ctx=ingress.context();
             String path="/marketing/handoff/cases/"+target.source().caseRef()+"/versions/"+target.version()+"/"+verb(action);
-            boolean reading=manifestRead(action);
+            boolean reading=manifestRead(action)||statusRead(action);
             var currentPath="/marketing/handoff/cases/"+target.source().caseRef()+"/versions/0/participant-list";
-            if(reading&&currentPath.equals(original.originalPath()))path=currentPath;
+            if(manifestRead(action)&&currentPath.equals(original.originalPath()))path=currentPath;
             if(reading)AuthzContract.check(userRequest.equals(manifestReadKey(original,credentialDigest))
                     && prior.equals(target.manifestDigest()),AuthzErrorCode.PERMISSION_DENIED);
             UUID actualKey=action==Action.ACTIVATE?activationKey(target,userRequest):userRequest;
@@ -142,44 +146,50 @@ public interface HrHandoffAuthorityRpc {
             for (var f:s.cuts()) {
                 rows.add(f.family().name()+":"+f.coverageRevision()+":"+f.items().size());
                 for (var item:f.items()) {
-                    AuthzContract.check(seen.add(item.opaqueRef()) && seen.size()<=256,AuthzErrorCode.CONTEXT_CONFLICT);
+                    AuthzContract.check(seen.add(item.opaqueRef()),AuthzErrorCode.CONTEXT_CONFLICT);
                     rows.add(item.opaqueRef()+":"+item.versionDigest());
                 }
             }
         }
         return String.join("\n",rows);
     }
-    /** 只从已封的清单读取旧事项原版本；同哈希的别族项目或篡改/截断的清单均拒绝。 */
-    static boolean archivedMember(Target target,String archived,Family family,Item item) {
-        if(target==null||archived==null||family==null||item==null||archived.length()>42000
-                ||!target.manifestDigest().equals(HrHandoffCompletionEvidence.digest(archived)))return false;
-        var rows=archived.split("\n",-1);
-        if(rows.length<2||!rows[0].equals("HR_CASE_SET_V1:"+HrHandoffCompletionEvidence.caseKey(target.source(),target.originalStore())))return false;
-        int i=1,total=0;boolean found=false;
-        var seen=new java.util.HashSet<String>();
-        for(var domain:Domain.values()){
-            if(i>=rows.length||!rows[i++].matches(domain.name()+":[0-9a-f]{64}"))return false;
-            for(var f:Family.values()){
-                if(f.domain()!=domain)continue;
-                if(i>=rows.length)return false;
-                var header=rows[i++].split(":",-1);
-                if(header.length!=3||!header[0].equals(f.name())||!header[1].matches("[0-9a-f]{64}")
-                        ||!header[2].matches("0|[1-9][0-9]?"))return false;
-                int count=Integer.parseInt(header[2]);total+=count;
-                if(count>64||total>256||i+count>rows.length)return false;
-                String last="";
+    /** 按同案根核完整归档：旧清单原字节不变；十进制数量由实际源决定，不设业务项上限。 */
+    static List<FamilyCut> parseManifest(Target target,String archived) {
+        if(target==null||archived==null||!target.manifestDigest().equals(HrHandoffCompletionEvidence.digest(archived)))throw conflict();
+        var exact=HrHandoffCompletionEvidence.caseKey(target.source(),target.originalStore());var rows=archived.split("\\n",-1);
+        if(rows.length<2||!rows[0].equals("HR_CASE_SET_V1:"+exact))throw conflict();
+        int i=1;var seen=new HashSet<String>();var all=new ArrayList<FamilyCut>();
+        for(var d:Domain.values()){
+            if(i>=rows.length||!rows[i].matches(d.name()+":[0-9a-f]{64}"))throw conflict();
+            var domainDigest=rows[i++].substring(d.name().length()+1);
+            var cuts=new ArrayList<FamilyCut>();
+            for(var f:Family.values())if(f.domain()==d){
+                if(i>=rows.length)throw conflict();var h=rows[i++].split(":",-1);
+                if(h.length!=3||!h[0].equals(f.name())||!h[1].matches("[0-9a-f]{64}")||!h[2].matches("0|[1-9][0-9]*"))throw conflict();
+                final int count;try{count=Integer.parseInt(h[2]);}catch(NumberFormatException invalid){throw conflict();}
+                if(count>rows.length-i)throw conflict();
+                String last="";var items=new ArrayList<Item>();
                 for(int n=0;n<count;n++){
-                    String row=rows[i++];
-                    if(!row.matches("[0-9a-f]{64}:[0-9a-f]{64}"))return false;
-                    String ref=row.substring(0,64);
-                    if(ref.compareTo(last)<=0||!seen.add(ref))return false;
-                    if(f==family&&ref.equals(item.opaqueRef())&&row.substring(65).equals(item.versionDigest()))found=true;
-                    last=ref;
+                    var row=rows[i++];
+                    if(!row.matches("[0-9a-f]{64}:[0-9a-f]{64}"))throw conflict();
+                    var ref=row.substring(0,64);
+                    if(ref.compareTo(last)<=0||!seen.add(ref))throw conflict();
+                    items.add(new Item(ref,row.substring(65)));last=ref;
                 }
+                var cut=new FamilyCut(f,h[1],items);cuts.add(cut);all.add(cut);
             }
+            if(!domainDigest.equals(HrHandoffCompletionEvidence.sourceDigest(d,exact,cuts)))throw conflict();
         }
-        return i==rows.length&&found;
+        if(i!=rows.length)throw conflict();
+        return List.copyOf(all);
     }
+    /** 只认同版完整归档中的特定原项；未知、重复、截断和错族均拒绝。 */
+    static boolean archivedMember(Target target,String archived,Family family,Item item) {
+        if(family==null||item==null)return false;
+        try{return parseManifest(target,archived).stream().filter(f->f.family()==family).anyMatch(f->f.items().contains(item));}
+        catch(AuthzException invalid){return false;}
+    }
+    private static AuthzException conflict(){return new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);}
     static UUID activationKey(Target t,UUID reviewRequest) { return UUID.nameUUIDFromBytes(ascii("activate:"+t.binding()+":"+reviewRequest)); }
     static boolean requiresLiveDomains(Action action) {
         return action==Action.RECIPIENT_ACCEPT || action==Action.INDEPENDENT_REVIEW || action==Action.ACTIVATE || manifestRead(action);
@@ -187,11 +197,13 @@ public interface HrHandoffAuthorityRpc {
     static boolean manifestRead(Action action) {
         return action==Action.RECIPIENT_MANIFEST_READ||action==Action.REVIEW_MANIFEST_READ;
     }
+    static boolean statusRead(Action action) { return action==Action.RECIPIENT_STATUS_READ||action==Action.REVIEW_STATUS_READ; }
     static UUID manifestReadKey(RequestBinding binding,String credentialDigest) {
         return UUID.nameUUIDFromBytes(ascii("hr-manifest-read:"+AuthzCanonicalHash.requestBindingHash(binding)+":"+credentialDigest));
     }
     static String verb(Action action) { return switch(action) {
         case RECIPIENT_MANIFEST_READ, REVIEW_MANIFEST_READ -> "participant-list";
+        case RECIPIENT_STATUS_READ, REVIEW_STATUS_READ -> "status";
         case RECIPIENT_ACCEPT -> "accept";
         case INDEPENDENT_REVIEW, ACTIVATE, REVIEW_RECEIPT_READ -> "approve";
         case INDEPENDENT_REJECT -> "reject";

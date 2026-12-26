@@ -20,7 +20,7 @@ final class ListingHrTemporaryAppointmentOrigin {
                 ||!TransactionSynchronizationManager.hasResource(Objects.requireNonNull(jdbc.getDataSource())))throw denied();
         var sealed=AuthzRequestScope.requireCurrent();var c=sealed.context();
         var store=c.orgStoreId();long actor=AuthzRequestScope.actorId(),broker=AuthzRequestScope.requireBrokerIdentity();
-        if(!Long.valueOf(company).equals(c.companyId())||store==null||store<1||c.departmentId()!=null||sealed.snapshot().businessAdmin())return;
+        if(!Long.valueOf(company).equals(c.companyId())||store==null||store<1||c.departmentId()!=null||!com.bkanent.common.authz.HrRolePolicyEvidence.permitsVerified(sealed))return;
         final RequestBinding b;
         try{b=AuthzRequestScope.requireOriginalIngress().binding();}
         catch(AuthzException failed){if(failed.code()==AuthzErrorCode.PERMISSION_DENIED)return;throw failed;}

@@ -102,6 +102,8 @@ hr_nonempty_probe="${BK_HANDOFF_HR_NONEMPTY_NATIVE:-0}"
 hr_linked_probe="${BK_HANDOFF_HR_LINKED_SAVE_NATIVE:-0}"
 hr_combined_probe="${BK_HANDOFF_HR_COMBINED_NATIVE:-0}"
 hr_repeat_probe="${BK_HANDOFF_HR_SUCCESSOR_REUSE_NATIVE:-0}"
+hr_role111_capacity="${BK_CUSTOMER_ROLE111_CAPACITY_NATIVE:-0}"
+hr_role111_coexist="${BK_CUSTOMER_ROLE111_ROLE_MODE_NATIVE:-0}"
 customer_role11_probe="${BK_CUSTOMER_ROLE11_NATIVE:-0}"
 customer_match12_probe="${BK_CUSTOMER_MATCH12_NATIVE:-0}"
 customer_identity13_probe="${BK_CUSTOMER_IDENTITY13_NATIVE:-0}"
@@ -139,6 +141,8 @@ if [[ "$customer_identity13_probe" == 1 ]]; then customer_match12_probe=1; fi
     && "$ucid45_probe" == 0 && "$registration_day_probe" == 0 ) ]] || exit 64
 customer_role17_hr_probe="${BK_CUSTOMER_ROLE17_HR_NATIVE:-0}"
 customer_role110_hr_probe="${BK_CUSTOMER_ROLE110_HR_NATIVE:-0}"
+[[ "$hr_role111_capacity" == 0 || ( "$hr_role111_capacity" == 1 && "$mode" == --source-only && "$hr_combined_probe" == 1 && ( "${BK_CUSTOMER_ROLE111_NATIVE:-0}" == 1 || "$customer_role110_hr_probe" == 1 ) ) ]] || exit 64
+[[ "$hr_role111_coexist" == 0 || ( "$hr_role111_coexist" == 1 && "$mode" == --source-only && ( "${BK_CUSTOMER_ROLE111_NATIVE:-0}" == 1 || ( "$customer_role110_hr_probe" == 1 && "${BK_SALES22_WAITLIST_NATIVE:-0}" == 1 ) ) ) ]] || exit 64
 [[ "$customer_role110_hr_probe" == 0 || ( "$customer_role110_hr_probe" == 1 && "${BK_CUSTOMER_ROLE18_HR_NATIVE:-0}" == 1 ) ]] || exit 64
 customer_role18_hr_probe="${BK_CUSTOMER_ROLE18_HR_NATIVE:-0}"
 [[ "$customer_role18_hr_probe" == 0 || ( "$customer_role18_hr_probe" == 1 && "$customer_role17_hr_probe" == 0 ) ]] || exit 64
@@ -408,6 +412,9 @@ launch_packaged_app() {
             --server.tomcat.accesslog.prefix=customer-hr-cold-business-access --server.tomcat.accesslog.file-date-format=
             "--server.tomcat.accesslog.pattern=%m %U %s" --server.tomcat.accesslog.buffered=false)
     fi
+    if [[ "$name" == gateway && "$hr_role111_coexist" == 1 ]]; then
+        probe_args+=(--gateway.authorization.hr-role-policy-audiences=customer-service,listing-master-service,marketing-content-service,agent-service)
+    fi
     "${stored[@]}" "${probe_args[@]}" "$@" > "$logs/$name$app_stage.log" 2>&1 & app_pids["$name"]=$!
 }
 wait_frontend_mq_app_rpc() {
@@ -442,6 +449,16 @@ while time.monotonic() < deadline:
 else:
     sys.exit(f"隔离服务分段启动未就绪：{name}")
 PYWAIT
+    if [[ "$name" == listing && "$hr_role111_capacity" == 1 ]]; then
+        # 端口开启之外，必须本次同一个注入的档案RPC本地真实回声已就绪，不能用业务写预热。
+        local deadline=$((SECONDS+45))
+        while ! grep -Fq 'HR_ISOLATED_LISTING_CUSTOMER_TRANSPORT_READY elapsed_ms=' "$logs/$name$app_stage.log"; do
+            kill -0 "${app_pids[$name]}" 2>/dev/null || return 1
+            (( SECONDS<deadline )) || return 1
+            sleep .25
+        done
+        echo HR_ROLE111_NATIVE_LISTING_ORIGINAL_CUSTOMER_RPC_READY
+    fi
 }
 register_packaged_app() {
     local name="$1"; shift
@@ -505,7 +522,8 @@ stop() {
     local original=$? pid
     if [[ "${hr_site_display_probe:-0}" == 1 || "${application_v2_loss_probe:-0}" == 1 || "${derivative_site_probe:-0}" == 1 ||
           "${hr_derivative_manager_probe:-0}" == 1 || "${hr_store_first_image_probe:-0}" == 1 ||
-          "${hr_trade_void_probe:-0}" == 1 || "${hr_repeat_probe:-0}" == 1 || "$ucid45_probe" == 1 || "$promotion76_native" == 1 ]]; then stop_site_native "$original"; fi
+          "${hr_trade_void_probe:-0}" == 1 || "${hr_repeat_probe:-0}" == 1 || "${BK_CUSTOMER_ROLE111_NATIVE:-0}" == 1 ||
+          "$ucid45_probe" == 1 || "$promotion76_native" == 1 ]]; then stop_site_native "$original"; fi
     for pid in "${app_pids[@]}" "${pids[@]}" ${redis_pid:-} ${broker:-} ${ns:-} ${sale_mysql_pid:-}; do kill "$pid" 2>/dev/null || true; done
     wait 2>/dev/null || true
     rm -rf -- "$w"
@@ -564,7 +582,7 @@ if [[ "$appointment_inbox" == 1 ]]; then key_types+=(notification listing-notice
 if [[ "$derivative_inbox" == 1 ]]; then key_types+=(marketing-derivative); fi
 if [[ "$hr_trade_void_probe" == 1 ]]; then key_types+=(marketing-trade-void); fi
 if "$live_sale"; then key_types+=(agent marketing); fi
-if [[ "$hr_shared_root_probe" == 1 ]]; then key_types+=(hr-shared-root-media); fi
+if [[ "$hr_shared_root_probe" == 1 || ( "$hr_role111_capacity" == 1 && "${BK_CUSTOMER_ROLE111_NATIVE:-0}" == 1 ) ]]; then key_types+=(hr-shared-root-media); fi
 if [[ "$application_v2_probe" == 1 ]]; then key_types+=(application-v2-media); fi
 if [[ "$customer_role110_probe" == 1 || "$customer_role110_hr_probe" == 1 ]]; then key_types+=(customer-buyer-project-transfer); fi
 for type in "${key_types[@]}"; do

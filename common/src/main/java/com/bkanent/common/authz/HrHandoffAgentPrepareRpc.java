@@ -104,7 +104,7 @@ public interface HrHandoffAgentPrepareRpc {
         private static final String PURPOSE="bkanent:agent-to-marketing:hr-handoff-first-prepare-joins:v1";
         public Reply {
             AuthzContract.hash(requestDigest);
-            AuthzContract.require(state!=null && joins!=null && joins.size()<=64 && (state!=State.UNPROVEN || joins.isEmpty()));
+            AuthzContract.require(state!=null && joins!=null && (state!=State.UNPROVEN || joins.isEmpty()));
             joins=List.copyOf(joins);
             for (int i=0;i<joins.size();i++) {
                 AuthzContract.hash(joins.get(i));
@@ -162,7 +162,7 @@ public interface HrHandoffAgentPrepareRpc {
         private static final String PURPOSE="bkanent:agent-to-marketing:hr-handoff-original-publish-observation:v1";
         public ClickReply {
             AuthzContract.hash(requestDigest);
-            AuthzContract.require(state!=null && joins!=null && joins.size()<=64 && (state!=State.UNPROVEN || joins.isEmpty()));
+            AuthzContract.require(state!=null && joins!=null && (state!=State.UNPROVEN || joins.isEmpty()));
             joins=List.copyOf(joins);
             for (int i=0;i<joins.size();i++) {
                 AuthzContract.hash(joins.get(i));

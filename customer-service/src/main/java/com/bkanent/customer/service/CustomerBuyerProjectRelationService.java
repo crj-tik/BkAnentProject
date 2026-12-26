@@ -238,41 +238,157 @@ public class CustomerBuyerProjectRelationService {
     }
     static Current resolveForCompany(JdbcTemplate jdbc,CustomerHrCaseBusinessFence caseFence,long relation,boolean lock,long company){
         if(relation<=0)throw invalid();
+        Original o;
         if(lock){
             var ids=jdbc.queryForList("SELECT first_source_profile_id FROM customer_buyer_project_relationship WHERE first_inquiry_id=?",Long.class,relation);
             if(ids.size()!=1)throw denied();
-            // 同现行咨询锁次序：原源、原咨询再原关系；原关系锁串行化首次独立分配。
-            if(jdbc.queryForList("SELECT id FROM customer_profile WHERE id=? FOR UPDATE",Long.class,ids.get(0)).size()!=1
-                    ||jdbc.queryForList("SELECT id FROM customer_listing_inquiry WHERE id=? FOR UPDATE",Long.class,relation).size()!=1
-                    ||jdbc.queryForList("SELECT first_inquiry_id FROM customer_buyer_project_relationship WHERE first_inquiry_id=? FOR UPDATE",Long.class,relation).size()!=1)throw denied();
+            o=lockOriginal(jdbc,relation,ids.get(0));
+        }else{
+            var rows=jdbc.query(ORIGINAL,(r,j)->originalRow(r),relation);
+            if(rows.size()!=1)throw denied();
+            o=rows.get(0);
         }
-        var rows=jdbc.query(ORIGINAL+(lock?" FOR UPDATE":""),(r,j)->new Original(r.getLong(1),r.getString(2),r.getString(3),r.getLong(4),r.getLong(5),
+        if(o.company()!=company)throw denied();
+        return validateOriginal(o,company,sourceCompany(jdbc,o.source()),new ProjectProofs(){
+            @Override public void assigned(Original row){
+                if(caseFence!=null)caseFence.completedResponsibility("PROJECT",row.relation(),new java.util.HashMap<>());
+            }
+            @Override public boolean visible(Original row){
+                return caseFence==null||(caseFence.visibleProfile(row.source(),row.sourceActor(),row.sourceBroker())
+                        &&caseFence.visibleInquiry(row.relation(),row.inquiryActor(),row.inquiryBroker()));
+            }
+            @Override public boolean inherited(Original row,CustomerHrCompletedLineage.Party first,CustomerHrCompletedLineage.Party now){
+                return caseFence!=null&&caseFence.sameCompletedHolder("PROFILE",row.source(),first,now)
+                        &&caseFence.sameCompletedHolder("INQUIRY",row.relation(),first,now);
+            }
+        });
+    }
+    private static Original lockOriginal(JdbcTemplate jdbc,long relation,long source){
+        // 同现行咨询原锁次序完全一致：原源、原咨询、原关系，再原来整行关系查询 FOR UPDATE。
+        if(source<1||jdbc.queryForList("SELECT id FROM customer_profile WHERE id=? FOR UPDATE",Long.class,source).size()!=1
+                ||jdbc.queryForList("SELECT id FROM customer_listing_inquiry WHERE id=? FOR UPDATE",Long.class,relation).size()!=1
+                ||jdbc.queryForList("SELECT first_inquiry_id FROM customer_buyer_project_relationship WHERE first_inquiry_id=? FOR UPDATE",Long.class,relation).size()!=1)throw denied();
+        var rows=jdbc.query(ORIGINAL+" FOR UPDATE",(r,j)->originalRow(r),relation);
+        if(rows.size()!=1||rows.get(0).source()!=source)throw denied();
+        return rows.get(0);
+    }
+    private static Original originalRow(java.sql.ResultSet r)throws java.sql.SQLException{
+        return new Original(r.getLong(1),r.getString(2),r.getString(3),r.getLong(4),r.getLong(5),
                 r.getLong(6),r.getLong(7),r.getLong(8),r.getLong(9),r.getLong(10),r.getLong(11),r.getLong(12),
-                r.getObject(13,Long.class),r.getObject(14,Long.class),r.getObject(15,Long.class),r.getObject(16,Long.class),r.getObject(17,Long.class)),relation);
-        if(rows.size()!=1)throw denied();
-        var o=rows.get(0);
-        if(o.company()!=company||sourceCompany(jdbc,o.source())!=o.company())throw denied();
+                r.getObject(13,Long.class),r.getObject(14,Long.class),r.getObject(15,Long.class),r.getObject(16,Long.class),r.getObject(17,Long.class));
+    }
+    private interface ProjectProofs{
+        void assigned(Original row);
+        boolean visible(Original row);
+        boolean inherited(Original row,CustomerHrCompletedLineage.Party first,CustomerHrCompletedLineage.Party now);
+    }
+    private static Current validateOriginal(Original o,long company,long provenCompany,ProjectProofs proofs){
+        if(o.company()!=company||provenCompany!=o.company())throw denied();
         if(o.assignedVersion()!=null){
             // 独立已转关系不依赖旧源/首咨以后是否软删除；仍核其历史同人、首位和原公司事实。
             // 该当前关系既不是对已删除档案的读取权，也不是正式身份/签约核验，原业务硬门禁不变。
             if(o.assignedActor()==null||o.assignedBroker()==null||o.assignedActor()<=0||o.assignedBroker()<=0||o.assignedVersion()<2)throw unavailable();
             // 已接入原交接的项目在四域正式生效前不可作为任何一方的普通可操作关系。
-            if(caseFence!=null)caseFence.completedResponsibility("PROJECT",relation,new java.util.HashMap<>());
+            proofs.assigned(o);
             return new Current(o,o.assignedActor(),o.assignedBroker(),o.assignedVersion(),binding(o,o.assignedActor(),o.assignedBroker(),o.assignedVersion(),0));
         }
         // 历史没有独立转交时不回填；只以实际首咨与原档的共同当前经办及已完成的既有HR链读出原事实。
         if(o.inquiryActor()==null||o.inquiryBroker()==null||o.inquiryActor()!=o.sourceActor()||o.inquiryBroker()!=o.sourceBroker())throw denied();
-        if(caseFence!=null&&(!caseFence.visibleProfile(o.source(),o.sourceActor(),o.sourceBroker())||
-                !caseFence.visibleInquiry(o.relation(),o.inquiryActor(),o.inquiryBroker())))throw denied();
+        if(!proofs.visible(o))throw denied();
         if(o.sourceActor()!=o.firstActor()||o.sourceBroker()!=o.firstBroker()){
-            if(caseFence==null)throw denied();
             var first=new CustomerHrCompletedLineage.Party(o.firstActor(),o.firstBroker());
             var now=new CustomerHrCompletedLineage.Party(o.sourceActor(),o.sourceBroker());
-            if(!caseFence.sameCompletedHolder("PROFILE",o.source(),first,now)
-                    ||!caseFence.sameCompletedHolder("INQUIRY",o.relation(),first,now))throw denied();
+            if(!proofs.inherited(o,first,now))throw denied();
         }
         return new Current(o,o.sourceActor(),o.sourceBroker(),1,binding(o,o.sourceActor(),o.sourceBroker(),1,o.sourceVersion()));
     }
+    /** 仅正式HR读取：同一已有可序列化只读快照内的确定项目页；普通查询和写锁序保持原入口。 */
+    static List<Current> resolveHrReadPage(JdbcTemplate jdbc,CustomerHrCaseBusinessFence caseFence,
+            List<Long> relations,long company,java.util.Map<String,Boolean> verified){
+        requireHrPage(jdbc,relations,company,true);
+        var rows=jdbc.query(ORIGINAL.replace("WHERE f.first_inquiry_id=?","WHERE f.first_inquiry_id IN ("+marks(relations)+")")
+                +" ORDER BY f.first_inquiry_id",(r,n)->originalRow(r),relations.toArray());
+        return validateHrPage(jdbc,caseFence,relations,company,verified,rows);
+    }
+    /** 只在原正式HR可写锁切片内预读本页源键；每项旧锁及整行 FOR UPDATE 一次且同原顺序。 */
+    static List<Current> resolveHrLockedPage(JdbcTemplate jdbc,CustomerHrCaseBusinessFence caseFence,
+            List<Long> relations,long company,java.util.Map<String,Boolean> verified){
+        requireHrPage(jdbc,relations,company,false);
+        var sourceRows=jdbc.query("SELECT first_inquiry_id,first_source_profile_id FROM customer_buyer_project_relationship WHERE first_inquiry_id IN ("
+                +marks(relations)+") ORDER BY first_inquiry_id",(r,n)->new long[]{r.getLong(1),r.getLong(2)},relations.toArray());
+        var sourceIds=new java.util.HashMap<Long,Long>();
+        for(var row:sourceRows){
+            if(!relations.contains(row[0])||row[1]<1||sourceIds.putIfAbsent(row[0],row[1])!=null)throw denied();
+        }
+        if(sourceIds.size()!=relations.size())throw denied();
+        var locked=new java.util.ArrayList<Original>();
+        // 不批合并原锁、不调整不同项的锁顺序。预读的源键在每项完整当前锁读后再次核对。
+        for(long relation:relations)locked.add(lockOriginal(jdbc,relation,sourceIds.get(relation)));
+        return validateHrPage(jdbc,caseFence,relations,company,verified,locked);
+    }
+    private static void requireHrPage(JdbcTemplate jdbc,List<Long> relations,long company,boolean readOnly){
+        if(company<=0||relations.isEmpty()||relations.size()>HrHandoffJdbcPages.PAGE_SIZE
+                ||relations.stream().anyMatch(i->i==null||i<=0)||java.util.Set.copyOf(relations).size()!=relations.size()
+                ||!org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()
+                ||org.springframework.transaction.support.TransactionSynchronizationManager.isCurrentTransactionReadOnly()!=readOnly
+                ||(!Integer.valueOf(java.sql.Connection.TRANSACTION_SERIALIZABLE).equals(
+                    org.springframework.transaction.support.TransactionSynchronizationManager.getCurrentTransactionIsolationLevel())
+                    &&(!readOnly||!com.bkanent.common.authz.HrHandoffReadSnapshot.isActiveReadOnly(jdbc)))
+                ||!org.springframework.transaction.support.TransactionSynchronizationManager.hasResource(jdbc.getDataSource()))throw denied();
+    }
+    private static List<Current> validateHrPage(JdbcTemplate jdbc,CustomerHrCaseBusinessFence caseFence,List<Long> relations,
+            long company,java.util.Map<String,Boolean> verified,List<Original> rows){
+        if(rows.size()!=relations.size())throw denied();
+        var byRelation=new java.util.HashMap<Long,Original>();
+        for(var row:rows){
+            if(!relations.contains(row.relation())||row.company()!=company||byRelation.putIfAbsent(row.relation(),row)!=null)throw denied();
+        }
+        var sources=rows.stream().map(Original::source).distinct().sorted().toList();
+        var args=new java.util.ArrayList<Long>(sources);args.addAll(sources);
+        var companyRows=jdbc.query("SELECT profile_id,company_id FROM customer_profile_creation_origin WHERE profile_id IN ("+marks(sources)
+                    +") UNION SELECT profile_id,company_id FROM customer_profile_original_store WHERE profile_id IN ("+marks(sources)+")",
+                (r,n)->new long[]{r.getLong(1),r.getLong(2)},args.toArray());
+        var companies=new java.util.HashMap<Long,Long>();
+        for(var row:companyRows){
+            if(!sources.contains(row[0])||row[1]<=0||companies.putIfAbsent(row[0],row[1])!=null)throw denied();
+        }
+        if(companies.size()!=sources.size())throw denied();
+        var assigned=rows.stream().filter(r->r.assignedVersion()!=null).map(Original::relation).toList();
+        var unassigned=rows.stream().filter(r->r.assignedVersion()==null).toList();
+        var profileIds=unassigned.stream().map(Original::source).distinct().sorted().toList();
+        var inquiryIds=unassigned.stream().map(Original::relation).toList();
+        // 当前切片内同一原案的中央完整生效凭证只核一次；本地每个成员边、主体和现经办仍逐项核。
+        var projectHops=caseFence==null||assigned.isEmpty()?java.util.Map.<Long,List<CustomerHrCompletedLineage.Hop>>of():
+                caseFence.completedResponsibilityBatch("PROJECT",assigned,verified);
+        var profileHops=caseFence==null||profileIds.isEmpty()?java.util.Map.<Long,List<CustomerHrCompletedLineage.Hop>>of():
+                caseFence.completedResponsibilityBatch("PROFILE",profileIds,verified);
+        var inquiryHops=caseFence==null||inquiryIds.isEmpty()?java.util.Map.<Long,List<CustomerHrCompletedLineage.Hop>>of():
+                caseFence.completedResponsibilityBatch("INQUIRY",inquiryIds,verified);
+        var proofs=new ProjectProofs(){
+            @Override public void assigned(Original row){
+                if(caseFence!=null&&!projectHops.containsKey(row.relation()))throw denied();
+            }
+            @Override public boolean visible(Original row){
+                return caseFence==null||(visibleHops(profileHops.get(row.source()),row.sourceActor(),row.sourceBroker())
+                        &&visibleHops(inquiryHops.get(row.relation()),row.inquiryActor(),row.inquiryBroker()));
+            }
+            @Override public boolean inherited(Original row,CustomerHrCompletedLineage.Party first,CustomerHrCompletedLineage.Party now){
+                return caseFence!=null&&CustomerHrCompletedLineage.matches(profileHops.get(row.source()),first,now)
+                        &&CustomerHrCompletedLineage.matches(inquiryHops.get(row.relation()),first,now);
+            }
+        };
+        // 全页精确回到调用方原顺序，原档和首咨的空值/冲突判定统一使用正式原关系校验。
+        return relations.stream().map(id->{var row=byRelation.get(id);if(row==null)throw denied();
+            return validateOriginal(row,company,companies.get(row.source()),proofs);}).toList();
+    }
+    private static boolean visibleHops(List<CustomerHrCompletedLineage.Hop> hops,Long actor,Long broker){
+        if(hops==null)return false;
+        if(hops.isEmpty())return true;
+        var last=hops.get(hops.size()-1).after();
+        return actor!=null&&broker!=null&&last.user()==actor&&last.broker()==broker;
+    }
+    private static String marks(List<Long> ids){return String.join(",",java.util.Collections.nCopies(ids.size(),"?"));}
+
     private Source source(long id){
         if(id<=0)throw invalid();
         var values=jdbc.query("""

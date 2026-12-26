@@ -9,6 +9,11 @@ public interface AuthAuthorizationRpcService {
     AuthzResponse resolveRequestAuthorization(String token, RequestBinding requestBinding, CallerProof callerProof)
             throws AuthzException;
 
+    /** 配套 Gateway 显式 opt-in 的正式交接事实；沿用原 resolve 权限、绑定和一次性 nonce。 */
+    default AuthzResponse resolveRequestAuthorizationWithHrPolicy(String token,RequestBinding requestBinding,CallerProof callerProof){
+        throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+    }
+
     /** Binds an unbound, fully signed ingress once; never refreshes or replaces an existing execution. */
     AuthzResponse bindExecution(AuthzResponse ingress, ExecutionBinding binding, CallerProof proof)
             throws AuthzException;

@@ -33,7 +33,7 @@ final class MarketingHrCaseMaintenance implements SmartLifecycle {
         // 未装好真正四域，不盘库、不认作空，更不自动签发任何票。
         if(!workflow.authoritativeRuntime()) return;
         try {
-            var scan=ledger.nextAutomatic(cursor);
+            var scan=ledger.nextAutomatic(cursor,workflow.pagedExecution());
             // 每次只办一案，失败也顺延水位，避免一笔未知遮住下一案。
             cursor=scan.after();
             if(scan.next()!=null) workflow.maintain(scan.next());
@@ -54,7 +54,7 @@ final class MarketingHrCaseMaintenance implements SmartLifecycle {
             thread.setDaemon(true);
             return thread;
         });
-        executor.scheduleWithFixedDelay(this::tick,1,15,TimeUnit.SECONDS);
+        executor.scheduleWithFixedDelay(this::tick,1,workflow.pagedExecution()?1:15,TimeUnit.SECONDS);
     }
     @Override public synchronized void stop() {
         var running=executor;

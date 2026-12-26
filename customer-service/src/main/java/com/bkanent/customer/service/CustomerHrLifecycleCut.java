@@ -4,11 +4,18 @@ import com.bkanent.common.authz.AuthzCanonicalHash;
 import com.bkanent.common.authz.HrHandoffCustomerOriginRpc.CaseSource;
 import java.nio.charset.StandardCharsets;
 import java.util.Objects;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Collections;
+import java.util.Set;
+import com.bkanent.common.authz.HrHandoffJdbcPages;
 import org.springframework.jdbc.core.JdbcTemplate;
 
 /** 同一 Customer 快照的原属和寿命依据；未签全域、接手或写操作。 */
 final class CustomerHrLifecycleCut {
-    private static final int LIMIT=128, PER_ITEM=64;
+    private static final int PER_ITEM=64; // 原单项历史链安全界限，不是本案项目数量。
     private final JdbcTemplate jdbc;
     CustomerHrLifecycleCut(JdbcTemplate jdbc) { this.jdbc=jdbc; }
     static final Observation UNKNOWN=new Observation(false,null,null,0,0,0);
@@ -26,6 +33,22 @@ final class CustomerHrLifecycleCut {
     }
     Observation readCurrent(CaseSource scope,String caseDigest,java.util.function.Function<LiveItems,String> exactActiveCut,
             Long requestedOldStore,CustomerHrCompletedLineage.Reader settled,Long provenProjectStore) {
+        return readCurrent(scope,caseDigest,exactActiveCut,requestedOldStore,settled,provenProjectStore,null);
+    }
+    // 本库已封同案页的局部重核，沿原生命周期逐项判定；只返回本页证据，不能当作完整来源。
+    Observation readCurrentPage(CaseSource scope,String caseDigest,java.util.Set<Long> profileIds,java.util.Set<Long> inquiryIds,
+            java.util.function.Function<LiveItems,String> exactActiveCut,Long requestedOldStore,CustomerHrCompletedLineage.Reader settled){
+        if(profileIds==null||inquiryIds==null||profileIds.isEmpty()||profileIds.size()>HrHandoffJdbcPages.PAGE_SIZE
+                ||inquiryIds.size()>HrHandoffJdbcPages.PAGE_SIZE||profileIds.stream().anyMatch(n->n==null||n<1)
+                ||inquiryIds.stream().anyMatch(n->n==null||n<1))return UNKNOWN;
+        var ids=new ArrayList<Id>();
+        inquiryIds.stream().sorted().forEach(n->ids.add(new Id("INQUIRY",n)));
+        profileIds.stream().sorted().forEach(n->ids.add(new Id("PROFILE",n)));
+        return readCurrent(scope,caseDigest,live->live.profiles().equals(profileIds)&&live.inquiries().equals(inquiryIds)
+                ?exactActiveCut.apply(live):null,requestedOldStore,settled,null,List.copyOf(ids));
+    }
+    private Observation readCurrent(CaseSource scope,String caseDigest,java.util.function.Function<LiveItems,String> exactActiveCut,
+            Long requestedOldStore,CustomerHrCompletedLineage.Reader settled,Long provenProjectStore,List<Id> exactPage) {
         if(requestedOldStore!=null&&requestedOldStore<1)return UNKNOWN;
         long who=scope.outgoing();
         var dangling=jdbc.queryForObject("""
@@ -36,7 +59,7 @@ final class CustomerHrLifecycleCut {
                 """,Integer.class);
         // 不可归属的遗留资料不可用现经纪编号/门店猜一个人，也不可伪造与本案无关。
         if (!Integer.valueOf(0).equals(dangling)) return UNKNOWN;
-        var relevant=jdbc.query("""
+        var relevant=exactPage!=null?exactPage:com.bkanent.common.authz.HrHandoffJdbcPages.query(jdbc,"""
                 SELECT item_kind,resource_id FROM (
                   SELECT 'PROFILE' AS item_kind,p.id AS resource_id FROM customer_profile p
                    LEFT JOIN customer_profile_original_store o ON o.profile_id=p.id
@@ -46,23 +69,39 @@ final class CustomerHrLifecycleCut {
                    WHERE i.owner_user_id=? OR q.actor_user_id=? OR p.owner_user_id=? OR o.initial_owner_user_id=?
                   UNION SELECT item_kind,resource_id FROM customer_hr_creation_coverage WHERE operation_actor_id=? OR asset_owner_at_create=?
                   UNION SELECT item_kind,resource_id FROM customer_hr_lifecycle_event WHERE before_owner=? OR after_owner=?
-                ) candidates ORDER BY item_kind,resource_id LIMIT 129
+                ) candidates ORDER BY item_kind,resource_id /* HR_PAGE */
                 """,(r,n)->new Id(r.getString(1),r.getLong(2)),who,who,who,who,who,who,who,who,who,who);
-        if ((relevant.isEmpty()&&provenProjectStore==null) || relevant.size()>LIMIT) return UNKNOWN; // 无可信原属时，不签整个 Customer 为空。
+        if (relevant.isEmpty()&&provenProjectStore==null) return UNKNOWN; // 无可信原属时，不签整个 Customer 为空。
         Long store=provenProjectStore; int closed=0;
         var profiles=new java.util.LinkedHashSet<Long>();
         var inquiries=new java.util.LinkedHashSet<Long>();
         var seal=new StringBuilder("customer-hr-forward-lifecycle-v1\n").append(caseDigest);
-        for(var id:relevant) {
-            boolean profile="PROFILE".equals(id.kind());
-            if ((!profile && !"INQUIRY".equals(id.kind())) || id.value()<1) return UNKNOWN;
-            var anchor=source(id,scope);
+        // 按原确定顺序和类型在同一事务有界批读，逐项证明仍使用原判定（缺项绝不等价为空）。
+        for(int offset=0;offset<relevant.size();){
+            String kind=relevant.get(offset).kind();
+            boolean profile="PROFILE".equals(kind);
+            if(!profile&&!"INQUIRY".equals(kind))return UNKNOWN;
+            int end=offset;
+            while(end<relevant.size()&&end-offset<HrHandoffJdbcPages.PAGE_SIZE&&kind.equals(relevant.get(end).kind()))end++;
+            var part=relevant.subList(offset,end);
+            offset=end;
+            var ids=part.stream().map(Id::value).toList();
+            if(ids.stream().anyMatch(n->n<1)||Set.copyOf(ids).size()!=ids.size())return UNKNOWN;
+            var anchors=sources(kind,ids,scope);
+            var physicals=physicals(kind,ids);
+            var histories=histories(kind,ids);
+            var completed=settled.completedBatch(kind,ids);
+            if(anchors.size()!=ids.size()||physicals.size()!=ids.size()||histories.size()!=ids.size()
+                    ||!completed.keySet().equals(Set.copyOf(ids)))return UNKNOWN;
+            for(var id:part){
+            var anchor=anchors.get(id.value());
             if(anchor==null)return UNKNOWN;
-            var current=physical(id);
+            var current=physicals.get(id.value());
             if(current==null||!Long.valueOf(anchor.profile()).equals(current.profile()))return UNKNOWN;
-            var events=history(id);
-            if (events.isEmpty() || events.size()>PER_ITEM) return UNKNOWN;
-            var hops=settled.completed(id.kind(),id.value());
+            var events=histories.get(id.value());
+            if(events==null||events.isEmpty()||events.size()>PER_ITEM)return UNKNOWN;
+            var hops=completed.get(id.value());
+            if(hops==null)return UNKNOWN;
             var original=new CustomerHrCompletedLineage.Party(anchor.owner(),anchor.broker());
             var active=original;
             Snap state=null; Long terminal=null; String closingBefore=null;
@@ -123,6 +162,7 @@ final class CustomerHrLifecycleCut {
                 if (proof==null) return UNKNOWN;
                 seal.append(':').append(terminal).append(':').append(proof); closed++;
             } else if (profile) profiles.add(id.value()); else inquiries.add(id.value());
+            }
         }
         // 真实来源的内容版本按本次现属清单再核；权威范围不能由原演员字段替代。
         if (!profiles.isEmpty()||!inquiries.isEmpty()) {
@@ -133,9 +173,9 @@ final class CustomerHrLifecycleCut {
         return store==null?UNKNOWN:new Observation(true,store,sha(seal.toString()),profiles.size(),inquiries.size(),closed);
     }
 
-    private Anchor source(Id id,CaseSource scope) {
+    private Map<Long,Anchor> sources(String kind,List<Long> ids,CaseSource scope) {
         var rows=jdbc.query("""
-                SELECT j.profile_id,j.company_id,j.original_store_id,j.operation_actor_id,j.asset_owner_at_create,
+                SELECT j.resource_id,j.profile_id,j.company_id,j.original_store_id,j.operation_actor_id,j.asset_owner_at_create,
                     j.ingress_digest,j.source_primary_digest,j.source_secondary_digest,
                     p.profile_type,o.profile_type AS origin_type,p.deleted AS profile_deleted,
                     o.company_id AS pc,o.store_org_id AS ps,o.initial_owner_user_id AS po,o.initial_broker_id AS pb,
@@ -146,44 +186,76 @@ final class CustomerHrLifecycleCut {
                   LEFT JOIN customer_profile_original_store o ON o.profile_id=j.profile_id
                   LEFT JOIN customer_listing_inquiry i ON i.id=j.inquiry_id
                   LEFT JOIN customer_inquiry_day_store_origin q ON q.inquiry_id=i.id
-                 WHERE j.item_kind=? AND j.resource_id=?
-                """,(r,n)->{
-            boolean profileKind="PROFILE".equals(id.kind());
+                 WHERE j.item_kind=? AND j.resource_id IN (
+                """+placeholders(ids)+") ORDER BY j.resource_id",(r,n)->{
+            var id=new Id(kind,r.getLong("resource_id"));
+            boolean profileKind="PROFILE".equals(kind);
             long store=r.getLong("original_store_id"),profile=r.getLong("profile_id");
             long broker=r.getLong(profileKind?"pb":"qb"),originalOwner=r.getLong(profileKind?"po":"qa");
             String primary=r.getString("source_primary_digest"),second=r.getString("source_secondary_digest"),ingress=r.getString("ingress_digest");
             if (profile<=0 || store<=0 || broker<=0 || r.getLong("company_id")!=scope.company() || r.getLong("pc")!=scope.company()
                     || originalOwner<1 || r.getLong("operation_actor_id")!=originalOwner || r.getLong("asset_owner_at_create")!=originalOwner
                     || r.getLong("ps")!=store || !hash(ingress) || !hash(primary) || !hash(second)
-                    || !Objects.equals(r.getString("profile_type"),r.getString("origin_type"))) return null;
+                    || !Objects.equals(r.getString("profile_type"),r.getString("origin_type"))) return new SourceRow(id.value(),null);
             if ("PROFILE".equals(id.kind())) {
                 if(profile!=id.value() || !("CUSTOMER".equals(r.getString("profile_type")) || "OWNER".equals(r.getString("profile_type")))
                         || !ingress.equals(r.getString("ingress_binding_sha256")) || !primary.equals(ingress)
-                        || !second.equals(r.getString("signed_scope_sha256"))) return null;
+                        || !second.equals(r.getString("signed_scope_sha256"))) return new SourceRow(id.value(),null);
             } else if (!"CUSTOMER".equals(r.getString("profile_type")) || profile!=r.getLong("customer_id")
                     || r.getLong("listing_id")<1 || r.getLong("listing_id")!=r.getLong("qlisting")
                     || r.getLong("qa")!=originalOwner || r.getLong("qb")!=broker || r.getLong("qc")!=scope.company() || r.getLong("qs")!=store
                     || !primary.equals(r.getString("command_digest")) || !second.equals(r.getString("receipt_digest"))
-                    || !ingress.equals(r.getString("ingress_body_hash"))) return null;
-            return new Anchor(store,originalOwner,broker,profile,primary,second);
-        },id.kind(),id.value());
-        return rows.size()==1?rows.get(0):null;
+                    || !ingress.equals(r.getString("ingress_body_hash"))) return new SourceRow(id.value(),null);
+            return new SourceRow(id.value(),new Anchor(store,originalOwner,broker,profile,primary,second));
+        },kindArgs(kind,ids));
+        var byId=new HashMap<Long,Anchor>();
+        for(var row:rows){
+            if(row.anchor()==null||!ids.contains(row.id())||byId.putIfAbsent(row.id(),row.anchor())!=null)return Map.of();
+        }
+        return byId;
     }
 
-    private Snap physical(Id id) {
-        String sql="PROFILE".equals(id.kind()) ? "SELECT id,owner_user_id,broker_id,deleted,NULL FROM customer_profile WHERE id=?"
-                : "SELECT customer_id,owner_user_id,broker_id,deleted,status FROM customer_listing_inquiry WHERE id=?";
-        var list=jdbc.query(sql,(r,n)->new Snap(r.getObject(1,Long.class),r.getObject(2,Long.class),r.getObject(3,Long.class),r.getObject(4,Integer.class),r.getString(5)),id.value());
-        return list.size()==1?list.get(0):null;
+    private Map<Long,Snap> physicals(String kind,List<Long> ids) {
+        String sql="PROFILE".equals(kind) ? "SELECT id,id,owner_user_id,broker_id,deleted,NULL FROM customer_profile WHERE id IN ("
+                : "SELECT id,customer_id,owner_user_id,broker_id,deleted,status FROM customer_listing_inquiry WHERE id IN (";
+        var rows=jdbc.query(sql+placeholders(ids)+") ORDER BY id",(r,n)->new PhysicalRow(r.getLong(1),
+                new Snap(r.getObject(2,Long.class),r.getObject(3,Long.class),r.getObject(4,Long.class),r.getObject(5,Integer.class),r.getString(6))),ids.toArray());
+        var byId=new HashMap<Long,Snap>();
+        for(var row:rows){
+            if(!ids.contains(row.id())||byId.putIfAbsent(row.id(),row.snap())!=null)return Map.of();
+        }
+        return byId;
     }
-    private java.util.List<Edge> history(Id id) {
-        return jdbc.query("""
-                SELECT event_id,edge,before_profile_id,before_owner,before_broker,before_deleted,before_status,
+    private Map<Long,List<Edge>> histories(String kind,List<Long> ids) {
+        // 每项仍只取到原上限加一，用于识别超长历史；不是截掉超限事件后继续放行。
+        var rows=jdbc.query("""
+                SELECT resource_id,event_id,edge,before_profile_id,before_owner,before_broker,before_deleted,before_status,
                     after_profile_id,after_owner,after_broker,after_deleted,after_status
-                FROM customer_hr_lifecycle_event WHERE item_kind=? AND resource_id=? ORDER BY event_id LIMIT 65
-                """,(r,n)->new Edge(r.getLong(1),r.getString(2),new Snap(r.getObject(3,Long.class),r.getObject(4,Long.class),r.getObject(5,Long.class),r.getObject(6,Integer.class),r.getString(7)),
-                   new Snap(r.getObject(8,Long.class),r.getObject(9,Long.class),r.getObject(10,Long.class),r.getObject(11,Integer.class),r.getString(12))),id.kind(),id.value());
+                FROM (
+                    SELECT resource_id,event_id,edge,before_profile_id,before_owner,before_broker,before_deleted,before_status,
+                        after_profile_id,after_owner,after_broker,after_deleted,after_status,
+                        ROW_NUMBER() OVER (PARTITION BY resource_id ORDER BY event_id) AS item_history_row
+                    FROM customer_hr_lifecycle_event WHERE item_kind=? AND resource_id IN (
+                """+placeholders(ids)+")) h WHERE item_history_row<="+(PER_ITEM+1)+" ORDER BY resource_id,event_id",
+                (r,n)->new HistoryRow(r.getLong(1),new Edge(r.getLong(2),r.getString(3),
+                        new Snap(r.getObject(4,Long.class),r.getObject(5,Long.class),r.getObject(6,Long.class),r.getObject(7,Integer.class),r.getString(8)),
+                        new Snap(r.getObject(9,Long.class),r.getObject(10,Long.class),r.getObject(11,Long.class),r.getObject(12,Integer.class),r.getString(13)))),kindArgs(kind,ids));
+        var byId=new HashMap<Long,List<Edge>>();
+        for(var row:rows){
+            if(!ids.contains(row.id()))return Map.of();
+            byId.computeIfAbsent(row.id(),ignored->new ArrayList<>()).add(row.edge());
+        }
+        return byId;
     }
+    private static String placeholders(List<Long> ids){
+        return String.join(",",Collections.nCopies(ids.size(),"?"));
+    }
+    private static Object[] kindArgs(String kind,List<Long> ids){
+        var args=new ArrayList<Object>();args.add(kind);args.addAll(ids);return args.toArray();
+    }
+    private record SourceRow(long id,Anchor anchor){}
+    private record PhysicalRow(long id,Snap snap){}
+    private record HistoryRow(long id,Edge edge){}
     private String terminal(Id id,Anchor anchor,CaseSource scope,CustomerHrCompletedLineage.Party current,long event,String statusBefore) {
         var rows=jdbc.query("""
                 SELECT ingress_body_digest,signed_scope_digest FROM customer_hr_lifecycle_terminal

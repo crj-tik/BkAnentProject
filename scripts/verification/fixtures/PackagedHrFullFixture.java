@@ -27,9 +27,14 @@ public final class PackagedHrFullFixture {
             case "trigger" -> trigger(w,false);
             case "trigger-successor" -> trigger(w,true);
             case "root-media" -> {
-                if(!Files.isRegularFile(w.resolve("hr-shared-root")))throw new IllegalArgumentException("缺当次隔离作品标记");
-                var fact=new com.bkanent.common.model.MediaImageFact(args[4],args[5],1,args[6]);
                 String actor=args.length==7?"103":args[7];
+                // 容量场景只允许当前双标记和原合成作者，不进入其他共享作品脚本分支。
+                boolean capacity=Files.isRegularFile(w.resolve("customer-role111-native"))
+                    &&Files.isRegularFile(w.resolve("customer-role111-capacity-native"))
+                    &&"103".equals(actor);
+                if(!Files.isRegularFile(w.resolve("hr-shared-root"))&&!capacity)
+                    throw new IllegalArgumentException("缺当次隔离作品标记");
+                var fact=new com.bkanent.common.model.MediaImageFact(args[4],args[5],1,args[6]);
                 if(!"103".equals(actor)&&!(actor.equals("216")&&(Files.isRegularFile(w.resolve("hr-multimember"))
                         ||Files.isRegularFile(w.resolve("hr-legacy-work-grant"))))
                         &&!(actor.equals("214")&&Files.isRegularFile(w.resolve("hr-site-display"))))

@@ -75,7 +75,7 @@ public final class MarketingHrDirectSourceManagement {
         var binding=AuthzRequestScope.requireOriginalIngress().binding();
         var context=signed.context();
         // 仅本人原有私稿入口、原店及冻结图版；不把接手当共享、上游素材许可或发布权限。
-        if(signed.snapshot().businessAdmin()||!Long.valueOf(e.company()).equals(context.companyId())
+        if(!com.bkanent.common.authz.HrRolePolicyEvidence.permitsVerified(signed)||!Long.valueOf(e.company()).equals(context.companyId())
                 ||!Long.valueOf(e.store()).equals(context.orgStoreId())||!Long.valueOf(e.broker()).equals(context.businessIdentities().get("BROKER"))
                 ||!"gateway".equals(binding.callerService())||!"marketing-content-service".equals(binding.audience())
                 ||!"GET".equals(binding.method())||!signedPath.equals(binding.originalPath())
@@ -111,7 +111,7 @@ public final class MarketingHrDirectSourceManagement {
     void requireManager(Entry e,long actor,String method,String suffix) {
         var sealed=AuthzRequestScope.requireCurrent(); var c=sealed.context();
         var b=AuthzRequestScope.requireOriginalIngress().binding();
-        if(actor!=e.manager() || sealed.snapshot().businessAdmin() || !Long.valueOf(e.company()).equals(c.companyId())
+        if(actor!=e.manager() || !com.bkanent.common.authz.HrRolePolicyEvidence.permitsVerified(sealed) || !Long.valueOf(e.company()).equals(c.companyId())
                 || !Long.valueOf(e.store()).equals(c.orgStoreId()) || !Long.valueOf(e.broker()).equals(c.businessIdentities().get("BROKER"))
                 || !"gateway".equals(b.callerService()) || !"marketing-content-service".equals(b.audience())
                 || !method.equals(b.method()) || !(BASE+suffix).equals(b.originalPath()) || !b.originalPath().equals(b.targetPath())
@@ -177,7 +177,7 @@ public final class MarketingHrDirectSourceManagement {
         var effective=entry(image,publication,hash,author);
         if(effective!=null&&effective.company()!=company)throw conflict();
         if(effective!=null&&effective.effect()!=null) {
-            if(auth.snapshot().businessAdmin()||!Long.valueOf(effective.company()).equals(signed.companyId())
+            if(!com.bkanent.common.authz.HrRolePolicyEvidence.permitsVerified(auth)||!Long.valueOf(effective.company()).equals(signed.companyId())
                     ||!Long.valueOf(effective.store()).equals(signed.orgStoreId())
                     ||!Long.valueOf(effective.broker()).equals(signed.businessIdentities().get("BROKER"))
                     ||AuthzRequestScope.actorId()!=effective.manager())throw denied();

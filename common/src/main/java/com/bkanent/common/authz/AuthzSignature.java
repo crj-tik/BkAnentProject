@@ -90,6 +90,7 @@ public final class AuthzSignature {
         authenticate(Objects.equals(context.requestId(), expectedRequestId)
                 && Objects.equals(context.requestHash(), expectedRequestHash)
                 && Objects.equals(context.nonce(), expectedNonce));
+        if(response.hrRolePolicy()!=null)response.hrRolePolicy().verify(response,authorityKeys,now);
     }
 
     /**

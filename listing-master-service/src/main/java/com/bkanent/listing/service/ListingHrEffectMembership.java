@@ -32,7 +32,7 @@ final class ListingHrEffectMembership {
     // 仅由已核全域范围和执行权的本地事务调用；物理效果必须在同一事务。
     String record(Target t,String source,List<Member> items) {
         writable();
-        if(t==null||!hash(source)||items==null||items.isEmpty()||items.size()>192||items.stream().anyMatch(Objects::isNull))throw conflict();
+        if(t==null||!hash(source)||items==null||items.isEmpty()||items.stream().anyMatch(Objects::isNull))throw conflict();
         var sorted=items.stream().sorted(Comparator.comparing(Member::row)).toList();
         if(sorted.stream().map(m->m.kind()+":"+m.item()).distinct().count()!=sorted.size())throw conflict();
         var c=t.source().caseRef().toString();
@@ -54,7 +54,7 @@ final class ListingHrEffectMembership {
     // 与各资源 PREPARED 在同一事务写整域凭据。这里只验证实际成员，不证明清单范围。
     String recordPrepared(Target t,String source,String approval,List<Member> items){
         writable();
-        if(t==null||!hash(source)||!hash(approval)||items==null||items.isEmpty()||items.size()>192||items.stream().anyMatch(Objects::isNull))
+        if(t==null||!hash(source)||!hash(approval)||items==null||items.isEmpty()||items.stream().anyMatch(Objects::isNull))
             throw conflict();
         var ms=items.stream().sorted(Comparator.comparing(Member::row)).toList();
         if(ms.stream().map(m->m.kind()+":"+m.item()).distinct().count()!=ms.size())throw conflict();
@@ -95,11 +95,45 @@ final class ListingHrEffectMembership {
         return jdbc.queryForList("SELECT "+col+" FROM listing_hr_successor_handler WHERE member_id=? AND listing_id=? AND case_ref=? AND version_no=? AND target_digest=? AND member_kind=? FOR UPDATE",
                 String.class,args[0],args[1],args[2],args[3],args[4],m.kind().name()).equals(List.of(m.effect()));
     }
+    void recordPagedPrepared(Target t,HrHandoffCompletionEvidence.Item item,Member prepared){
+        writable();if(item==null||!physical(t,prepared,true))throw conflict();
+        if(jdbc.update("""
+               INSERT INTO listing_hr_paged_member(case_ref,version_no,item_ref,member_kind,listing_id,member_id,prepared_id)
+               VALUES(?,?,?,?,?,?,?)
+               """,t.source().caseRef().toString(),t.version(),item.opaqueRef(),prepared.kind().name(),prepared.listing(),prepared.item().toString(),prepared.effect())!=1)
+            throw conflict();
+    }
+    void recordPagedEffect(Target t,HrHandoffCompletionEvidence.Item item,Member effect){
+        writable();if(item==null||!physical(t,effect,false))throw conflict();
+        if(jdbc.update("""
+               UPDATE listing_hr_paged_member SET effect_id=? WHERE case_ref=? AND version_no=? AND item_ref=? AND member_kind=? AND listing_id=?
+                  AND member_id=? AND effect_id IS NULL
+               """,effect.effect(),t.source().caseRef().toString(),t.version(),item.opaqueRef(),effect.kind().name(),effect.listing(),effect.item().toString())!=1)
+            throw conflict();
+    }
+    private String requirePaged(UUID c,long v,String target,Member m,boolean preparing){
+        var sql=preparing?"""
+            SELECT h.prepared_receipt FROM listing_hr_paged_member p JOIN hr_final_prepare_scope h
+                ON h.case_ref=p.case_ref AND h.version_no=p.version_no
+            WHERE p.case_ref=? AND p.version_no=? AND h.target_digest=? AND p.member_kind=? AND p.listing_id=? AND p.member_id=?
+               AND p.prepared_id=? AND h.prepared_receipt IS NOT NULL
+            """:"""
+            SELECT h.effect_receipt FROM listing_hr_paged_member p JOIN hr_committed_scope h
+                ON h.case_ref=p.case_ref AND h.version_no=p.version_no
+            WHERE p.case_ref=? AND p.version_no=? AND h.target_digest=? AND p.member_kind=? AND p.listing_id=? AND p.member_id=?
+               AND p.effect_id=? AND h.effect_receipt IS NOT NULL
+            """;
+        try{
+            var rows=jdbc.queryForList(sql,String.class,c.toString(),v,target,m.kind().name(),m.listing(),m.item().toString(),m.effect());
+            if(rows.size()!=1||!hash(rows.get(0)))throw conflict();return rows.get(0);
+        }catch(org.springframework.dao.DataAccessException unavailable){throw conflict();}
+    }
     String requirePrepared(UUID c,long v,String target,Member m){
         var rows=jdbc.queryForList("""
             SELECT h.domain_prepared FROM listing_hr_domain_prepare h JOIN listing_hr_domain_prepare_item i ON i.domain_prepared=h.domain_prepared
             WHERE h.case_ref=? AND h.version_no=? AND h.target_digest=? AND i.member_key=?
             """,String.class,c.toString(),v,target,m.row());
+        if(rows.isEmpty())return requirePaged(c,v,target,m,true);
         if(rows.size()!=1||!hash(rows.get(0)))throw conflict();return rows.get(0);
     }
     String require(UUID c,long v,String target,Member m){
@@ -107,6 +141,7 @@ final class ListingHrEffectMembership {
             SELECT h.domain_effect FROM listing_hr_domain_effect h JOIN listing_hr_domain_effect_item i ON i.domain_effect=h.domain_effect
             WHERE h.case_ref=? AND h.version_no=? AND h.target_digest=? AND i.member_key=?
             """,String.class,c.toString(),v,target,m.row());
+        if(rows.isEmpty())return requirePaged(c,v,target,m,false);
         if(rows.size()!=1||!hash(rows.get(0)))throw conflict();return rows.get(0);
     }
     static void writable(){

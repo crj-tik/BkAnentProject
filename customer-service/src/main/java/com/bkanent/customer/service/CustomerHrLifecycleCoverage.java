@@ -39,7 +39,7 @@ public final class CustomerHrLifecycleCoverage {
         var actor=AuthzRequestScope.actorId(); var company=AuthzRequestScope.businessIdentity(AuthzContract.COMPANY_IDENTITY);
         var broker=AuthzRequestScope.businessIdentity("BROKER"); var store=auth.context().orgStoreId();
         if (company==null || company<=0 || broker==null || broker<=0 || store==null || store<=0
-                || auth.snapshot().businessAdmin() || !AuthzRequestScope.hasOperation(operation)) return;
+                || !com.bkanent.common.authz.HrRolePolicyEvidence.permitsVerified(auth) || !AuthzRequestScope.hasOperation(operation)) return;
         final RequestBinding bind;
         try { bind=AuthzRequestScope.requireOriginalIngress().binding(); }
         catch (AuthzException absent) { if (absent.code()==AuthzErrorCode.PERMISSION_DENIED) return; throw absent; }

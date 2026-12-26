@@ -209,6 +209,19 @@ class GatewayAuthorizationFilterTest {
     }
 
     @Test
+    void formalPolicyOptInDoesNotFallbackToOldResolver() {
+        properties.setHrRolePolicyAudiences(java.util.Set.of("agent-service"));
+        doThrow(new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE))
+                .when(rpc).resolveRequestAuthorizationWithHrPolicy(anyString(),any(),any());
+        MockServerWebExchange target=exchange(MockServerHttpRequest.get("/agent/run")
+                .header(HttpHeaders.AUTHORIZATION,"token").build());
+        filter.filter(target,accepted->{fail("unsupported paired provider forwarded");return Mono.empty();}).block();
+        assertEquals(503,target.getResponse().getStatusCode().value());
+        verify(rpc,times(1)).resolveRequestAuthorizationWithHrPolicy(anyString(),any(),any());
+        verify(rpc,never()).resolveRequestAuthorization(anyString(),any(),any());
+    }
+
+    @Test
     void responseCorrelationAndWrongKidRejectWithNoFallback() {
         doAnswer(call -> response(call.getArgument(0), call.getArgument(1), "wrong-request", "auth-key", authKey))
                 .when(rpc).resolveRequestAuthorization(anyString(), any(), any());

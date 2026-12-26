@@ -26,7 +26,10 @@ hr_full_scope_args(){
         "--$q.listing-case-execution-enabled=true" "--$q.listing-physical-vacancy-enabled=true" "--$q.listing-scope-admission-enabled=true"
         "--$q.agent-case-execution-enabled=true" "--$q.agent-physical-vacancy-enabled=true" "--$q.agent-scoped-admission-enabled=true"
         "--$pfx.marketing.private-key-file=$w/hr-case-marketing.pem" "--$pfx.source-marketing.private-key-file=$w/source-marketing.pem")
-    if [[ "${hr_repeat_probe:-0}" == 1 ]]; then hr_marketing_props+=("--$q.case-source-diagnostic=true"); fi
+    if [[ "${hr_repeat_probe:-0}" == 1 || ( "$hr_role111_capacity" == 1 && "${BK_CUSTOMER_ROLE111_NATIVE:-0}" == 1 ) ]]; then
+        hr_marketing_props+=("--$q.case-source-diagnostic=true")
+    fi
+    if [[ "$hr_role111_capacity" == 1 ]]; then hr_listing_props+=("--$q.listing-customer-transport-probe=true"); fi
     if [[ "$hr_v2_publication_probe" == 1 ]]; then
         # 新验收只启真实站内申请和原队列；不启站内展示、不启旧渠道。
         hr_marketing_props+=(--marketing.publication.application-v2.enabled=true
@@ -93,7 +96,7 @@ hr_full_scope_args(){
     if [[ "${hr_studio_domain_probe:-0}" == 1 ]]; then
         hr_marketing_props+=(--marketing.derivative.studio-watch.enabled=true)
     fi
-    if [[ "${hr_shared_root_probe:-0}" == 1 ]]; then
+    if [[ "${hr_shared_root_probe:-0}" == 1 || ( "$hr_role111_capacity" == 1 && "${BK_CUSTOMER_ROLE111_NATIVE:-0}" == 1 ) ]]; then
         hr_marketing_props+=("--$q.marketing-direct-source-enabled=true" "--$q.marketing-linked-direct-case-enabled=true"
             "--marketing.publication.work-grant.enabled=true" "--marketing.image-evidence.key-id=hr-shared-root-media"
             "--marketing.image-evidence.public-key=$(cat "$w/hr-shared-root-media.pub")")
@@ -119,6 +122,49 @@ hr_full_scope_args(){
     hr_marketing_rpc+=("$hr_rpc_arg")
     hr_full_rpc HrHandoffAgentExecutionRpc "$agentrpc" isolated-hr-case-agent 1.0.0
     hr_marketing_rpc+=("$hr_rpc_arg")
+    if [[ "${BK_CUSTOMER_ROLE111_PAGED_NATIVE:-0}" == 1 ]]; then
+        # 本次正式业务正常回环；不对普通旧入口打开任何后台协议。
+        [[ "$hr_role111_capacity" == 1 && "$hr_role111_coexist" == 1 && "${BK_CUSTOMER_ROLE111_NATIVE:-0}" == 1
+            && "${hr_repeat_probe:-0}" == 1 && "${customer_role110_hr_probe:-0}" == 1 && "${sales22_waitlist_probe:-0}" == 1 ]] || return 64
+        local protocol=( "--$q.review-command-enabled=true" "--$q.command-state-enabled=true" "--$q.inventory-evidence-rpc-enabled=true" )
+        local local_pages=( "--$q.domain-snapshot-task-enabled=true" "--$q.domain-prepare-page-enabled=true" "--$q.domain-final-page-enabled=true" "--$q.committed-page-enabled=true" )
+        local authorities=( "--$q.batch-prepare-enabled=true" "--$q.final-prepare-page-enabled=true" "--$q.final-activate-enabled=true" "--$q.background-review-enabled=true" )
+        local central_url="dubbo://[::1]:$marketingrpc/com.bkanent.common.authz.HrHandoffCommandStateRpc?group=handoff-hr-command-state-isolated-v1&version=1.0&serialization=fastjson2ctor"
+        local central_prop="--$q.paged-rpc.central=$central_url"
+        hr_auth_props+=("${protocol[@]}" "${authorities[@]}" "$central_prop" "--$q.inventory-evidence-worker-enabled=true")
+        hr_customer_props+=("${protocol[@]}" "${local_pages[@]}" "$central_prop")
+        hr_listing_props+=("${protocol[@]}" "${local_pages[@]}" "$central_prop")
+        hr_agent_props+=("${protocol[@]}" "${local_pages[@]}" "$central_prop")
+        hr_marketing_props+=("${protocol[@]}" "${local_pages[@]}" "${authorities[@]}" "$central_prop" "--$q.paged-case-execution-enabled=true")
+        local kind iface port domain route group
+        for kind in inventory background-review review-command batch-authority final-authority activate-authority; do
+            case "$kind" in
+                inventory) iface=HrHandoffInventoryEvidenceRpc; group=handoff-hr-inventory-evidence-isolated-v1;;
+                background-review) iface=HrHandoffBackgroundReviewRpc; group=handoff-hr-background-review-isolated-v1;;
+                review-command) iface=HrHandoffReviewCommandRpc; group=handoff-hr-review-command-isolated-v1;;
+                batch-authority) iface=HrHandoffBatchPrepareRpc; group=handoff-hr-batch-prepare-isolated-v1;;
+                final-authority) iface=HrHandoffFinalPreparePageRpc; group=handoff-hr-final-prepare-page-isolated-v1;;
+                activate-authority) iface=HrHandoffFinalActivateRpc; group=handoff-hr-final-activate-isolated-v1;;
+            esac
+            route="--$q.paged-rpc.$kind=dubbo://[::1]:$authrpc/com.bkanent.common.authz.$iface?group=$group&version=1.0&serialization=fastjson2ctor"
+            hr_marketing_props+=("$route")
+            if [[ "$kind" == inventory ]]; then
+                hr_customer_props+=("$route"); hr_listing_props+=("$route"); hr_agent_props+=("$route")
+            fi
+        done
+        for domain in customer listing marketing agent; do
+            case "$domain" in customer) port="$customerrpc";; listing) port="$listingrpc";; marketing) port="$marketingrpc";; agent) port="$agentrpc";; esac
+            for kind in snapshot prepare ending committed; do
+                case "$kind" in
+                    snapshot) iface=HrHandoffDomainSnapshotTaskRpc; group=handoff-hr-domain-snapshot-task-isolated-v1;;
+                    prepare) iface=HrHandoffDomainPreparePageRpc; group=handoff-hr-domain-prepare-page-isolated-v1;;
+                    ending) iface=HrHandoffDomainFinalPageRpc; group=handoff-hr-domain-final-page-isolated-v1;;
+                    committed) iface=HrHandoffCommittedPageRpc; group=handoff-hr-committed-page-isolated-v1;;
+                esac
+                hr_marketing_props+=("--$q.paged-rpc.$kind-$domain=dubbo://[::1]:$port/com.bkanent.common.authz.$iface?group=$group-$domain&version=1.0&serialization=fastjson2ctor")
+            done
+        done
+    fi
     local permission_wire=fastjson2ctor
     # AuthPermission 是既有普通 fastjson2 服务；独立 AuthAuthorization 等合同仍使用 ctor。
     if [[ "${hr_trade_void_probe:-0}" == 1 ]]; then permission_wire=fastjson2; fi
@@ -133,10 +179,40 @@ hr_full_jvm(){
     local c="$w/hr-full-java"
     "${java_local[@]}" -cp "$c/classes:$c/auth/BOOT-INF/classes:$c/marketing/BOOT-INF/classes:$c/auth/BOOT-INF/lib/*:$c/marketing/BOOT-INF/lib/*" com.bkanent.auth.authorization.PackagedHrFullFixture "$1" "$w"
 }
+hr_role111_physical_preflight(){
+    # 同一受管新库只读 EXPLAIN：提前校验本轮新增证据物理列，不以空计划证明业务通过。
+    sale_mysql_root bk_marketing -e "EXPLAIN SELECT first_inquiry_id,first_source_profile_id,first_actor,first_broker,first_store,first_project_proof,first_effective_ms FROM bk_customer.customer_buyer_project_relationship WHERE first_actor=103 ORDER BY first_inquiry_id" >/dev/null
+    sale_mysql_root bk_marketing -e "EXPLAIN SELECT image_uuid,author_user,author_broker,original_store,base_hash,source_digest FROM bk_marketing.marketing_hr_image_origin WHERE author_user=103 ORDER BY image_uuid" >/dev/null
+    sale_mysql_root bk_marketing -e "EXPLAIN SELECT e.image_uuid,e.image_revision,e.image_hash FROM bk_marketing.marketing_draft_image_edit e JOIN bk_marketing.marketing_hr_image_origin o ON o.image_uuid=e.image_uuid WHERE o.author_user=103 ORDER BY e.image_uuid,e.image_revision" >/dev/null
+    sale_mysql_root bk_customer -e "EXPLAIN SELECT resource_kind,resource_id,original_owner,next_owner,next_broker FROM customer_hr_case_fence WHERE case_ref='00000000-0000-0000-0000-000000000000' AND version_no=1 ORDER BY resource_kind,resource_id" >/dev/null
+    sale_mysql_root bk_customer -e "EXPLAIN SELECT p.id,p.owner_user_id,p.broker_id,r.owner_user_id,r.broker_id,r.role_version,r.created_by_user_id,o.store_org_id,o.initial_owner_user_id,o.initial_broker_id FROM customer_profile p JOIN customer_profile_role r ON r.profile_id=p.id JOIN customer_profile_original_store o ON o.profile_id=p.id JOIN customer_hr_case_fence f ON f.resource_kind='PROFILE' AND f.resource_id=p.id AND f.case_ref='00000000-0000-0000-0000-000000000000' AND f.version_no=1 ORDER BY p.id" >/dev/null
+    sale_mysql_root bk_customer -e "EXPLAIN SELECT d.first_inquiry_id,d.first_source_profile_id,d.first_actor,d.first_broker,d.first_store,c.current_actor,c.current_broker,c.relation_version FROM customer_buyer_project_relationship d JOIN customer_buyer_project_current c ON c.first_inquiry_id=d.first_inquiry_id JOIN customer_hr_case_fence f ON f.resource_kind='PROJECT' AND f.resource_id=d.first_inquiry_id AND f.case_ref='00000000-0000-0000-0000-000000000000' AND f.version_no=1 ORDER BY d.first_inquiry_id" >/dev/null
+    sale_mysql_root bk_marketing -e "EXPLAIN SELECT COUNT(*) FROM marketing_hr_private_import_origin WHERE original_author_id=103 AND original_store_id=881" >/dev/null
+    sale_mysql_root bk_marketing -e "EXPLAIN SELECT phase FROM marketing_hr_case_version WHERE case_ref='00000000-0000-0000-0000-000000000000' AND version_no=1" >/dev/null
+    sale_mysql_root bk_marketing -e "EXPLAIN SELECT COUNT(*) FROM marketing_hr_case_user_action WHERE case_ref='00000000-0000-0000-0000-000000000000'" >/dev/null
+    sale_mysql_root bk_marketing -e "EXPLAIN SELECT COUNT(*) FROM marketing_hr_case_domain_receipt WHERE case_ref='00000000-0000-0000-0000-000000000000'" >/dev/null
+    sale_mysql_root bk_marketing -e "EXPLAIN SELECT m.image_uuid,m.author_user_id,m.manager_user_id,m.manager_broker_id,m.original_store,m.private_hash,x.member_effect,d.receipt_id FROM bk_marketing.marketing_hr_private_import_manager m JOIN bk_marketing.marketing_hr_bundle_member x ON x.case_ref=m.case_ref AND x.version_no=m.case_version AND x.member_kind='PRIVATE_PNG' AND x.member_id=m.image_uuid AND x.member_effect=m.domain_receipt JOIN bk_marketing.marketing_hr_bundle_claim b ON b.case_ref=m.case_ref AND b.version_no=m.case_version AND b.target_digest=m.target_digest JOIN bk_marketing.marketing_hr_case_domain_receipt d ON d.case_ref=b.case_ref AND d.version_no=b.version_no AND d.domain_name='MARKETING' AND d.effect_name='EFFECTIVE' AND d.receipt_id=b.domain_effect JOIN bk_marketing.marketing_private_image_import i ON i.image_uuid=m.image_uuid AND i.owner_user_id=m.author_user_id AND i.content_hash=m.private_hash WHERE m.case_ref='00000000-0000-0000-0000-000000000000' AND m.case_version=1 AND m.author_user_id=103 AND m.manager_user_id=105 AND m.manager_broker_id=403 AND m.original_store=881 AND x.member_effect IS NOT NULL ORDER BY m.image_uuid" >/dev/null
+    sale_mysql_root bk_marketing -e "EXPLAIN SELECT m.image_uuid,m.author_user,m.manager_user,m.manager_broker,m.original_store,m.source_version,m.effect_receipt FROM bk_marketing.marketing_hr_direct_source_responsibility m JOIN bk_marketing.marketing_hr_bundle_member x ON x.case_ref=m.case_ref AND x.version_no=m.case_version AND x.member_kind='DIRECT_SOURCE' AND x.member_id=m.image_uuid AND x.member_effect=m.effect_receipt JOIN bk_marketing.marketing_hr_bundle_claim b ON b.case_ref=m.case_ref AND b.version_no=m.case_version JOIN bk_marketing.marketing_hr_case_domain_receipt d ON d.case_ref=b.case_ref AND d.version_no=b.version_no AND d.domain_name='MARKETING' AND d.effect_name='EFFECTIVE' AND d.receipt_id=b.domain_effect WHERE m.case_ref='00000000-0000-0000-0000-000000000000' AND m.case_version=1 AND m.author_user=103 AND m.manager_user=105 AND m.manager_broker=403 AND m.original_store=881 AND m.source_kind='ORIGINAL_DRAFT' AND m.source_revision=2 AND m.publication_id IS NULL AND m.effect_receipt IS NOT NULL ORDER BY m.image_uuid" >/dev/null
+    sale_mysql_root bk_marketing -e "EXPLAIN SELECT COUNT(*) FROM marketing_draft_image_share" >/dev/null
+    sale_mysql_root bk_marketing -e "EXPLAIN SELECT COUNT(*) FROM marketing_draft_image_publication p JOIN marketing_hr_image_origin o ON o.image_uuid=p.image_uuid WHERE o.author_user=103" >/dev/null
+    echo CUSTOMER_ROLE111_NATIVE_MANAGED_PHYSICAL_READ_SCHEMA_EXPLAIN_OK
+}
 hr_full_prepare_native(){
     local c="$w/hr-full-java"
     [[ "$mode" == --source-only && "$(sale_mysql_root -e 'SELECT @@bind_address')" == 127.0.0.1 && "$(sale_mysql_root -e 'SELECT @@version')" == 8.4.11 ]]
     printf 'DISPOSABLE_FORMAL_HR_V1\n' > "$w/hr-full-isolated"
+    if [[ "${BK_CUSTOMER_ROLE111_NATIVE:-0}" == 1 ]]; then
+        [[ "$hr_combined_probe" == 1 && "$hr_repeat_probe" == 0 && "$hr_shared_root_probe" == 0 && "$hr_station_rights_probe" == 0 ]]
+        : > "$w/customer-role111-native"
+    fi
+    if [[ "$hr_role111_capacity" == 1 ]]; then
+        hr_role111_physical_preflight
+        : > "$w/customer-role111-capacity-native"
+        if [[ -f "$w/customer-role111-native" ]]; then
+            printf '%s\n' "$(command -v "$java_bin")" > "$w/hr-root-java"
+        fi
+    fi
+    if [[ "$hr_role111_coexist" == 1 ]]; then : > "$w/customer-role111-coexist-native"; fi
     if [[ "${hr_repeat_probe:-0}" == 1 ]]; then : > "$w/hr-full-successor-reuse"; fi
     if [[ "${customer_role17_hr_probe:-0}" == 1 ]]; then
         : > "$w/customer-role17-hr-native"
@@ -171,10 +247,14 @@ hr_full_prepare_native(){
             fi
         fi
         if [[ "$hr_combined_probe" == 1 ]]; then printf 'DISPOSABLE_HR_COMBINED_V1\n' > "$w/hr-full-combined"; fi
+        if [[ "${BK_CUSTOMER_ROLE111_PAGED_NATIVE:-0}" != 1 ]]; then
         sale_mysql_root bk_listing <<'SQL'
 CREATE TRIGGER hr_test_linked_prepare_rollback BEFORE INSERT ON listing_hr_domain_prepare FOR EACH ROW
  SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO=33927,MESSAGE_TEXT='isolated linked store draft prepare rollback';
 SQL
+        else
+            : > "$w/customer-role111-paged-native"
+        fi
     fi
     # 仅建立合成角色与目录；必须通过实际 Auth 维护服务两人复核产生唯一专项授权。
     sale_mysql_root bk_auth <<'SQL'
@@ -400,7 +480,7 @@ SQL
     printf '%s\n' "$auth_app_pw" > "$w/hr-full-auth-db-secret"
     hr_full_jvm marketing-ddl
     sale_mysql_root -e "GRANT EXECUTE ON PROCEDURE bk_marketing.marketing_hr_private_scope_guard_read TO 'bk_sale_app'@'127.0.0.1'"
-    if [[ "${customer_role11_probe:-0}" == 1 ]]; then
+    if [[ "${customer_role11_probe:-0}" == 1 || -f "$w/customer-role111-native" ]]; then
         source "$p/packaged-customer-role11-native.sh"
         customer_role11_pure_role
     fi
@@ -528,6 +608,13 @@ hr_linked_immutable_source(){
         sale_mysql_root -e "SELECT appointment_id,listing_id,actor_user_id,broker_id,planned_ms FROM bk_listing.listing_viewing_appointment"
         sale_mysql_root -e "SELECT profile_id,initial_owner_user_id,initial_broker_id,store_org_id,ingress_binding_sha256 FROM bk_customer.customer_profile_original_store ORDER BY profile_id"
         sale_mysql_root -e "SELECT inquiry_id,actor_user_id,broker_id,current_store_org_id,receipt_digest FROM bk_customer.customer_inquiry_day_store_origin"
+        if [[ "$hr_role111_capacity" == 1 ]]; then
+            sale_mysql_root -e "SELECT first_inquiry_id,first_source_profile_id,first_actor,first_broker,first_store,first_project_proof,first_effective_ms FROM bk_customer.customer_buyer_project_relationship WHERE first_actor=103 ORDER BY first_inquiry_id"
+            if [[ -f "$w/customer-role111-native" ]]; then
+                sale_mysql_root -e "SELECT image_uuid,author_user,author_broker,original_store,base_hash,source_digest FROM bk_marketing.marketing_hr_image_origin WHERE author_user=103 ORDER BY image_uuid"
+                sale_mysql_root -e "SELECT e.image_uuid,e.image_revision,e.image_hash FROM bk_marketing.marketing_draft_image_edit e JOIN bk_marketing.marketing_hr_image_origin o ON o.image_uuid=e.image_uuid WHERE o.author_user=103 ORDER BY e.image_uuid,e.image_revision"
+            fi
+        fi
         if [[ "${hr_shared_root_probe:-0}" == 1 ]]; then
             sale_mysql_root -e "SELECT p.image_uuid,p.image_revision,p.image_hash,p.owner_user_id,o.source_digest FROM bk_marketing.marketing_draft_image_publication p JOIN bk_marketing.marketing_hr_image_origin o ON o.image_uuid=p.image_uuid WHERE o.author_user=103 ORDER BY p.image_uuid"
             sale_mysql_root -e "SELECT image_uuid,image_revision,image_hash,owner_user_id,published_at FROM bk_marketing.marketing_draft_image_publication_history WHERE owner_user_id=103 ORDER BY image_uuid,image_revision"
@@ -714,11 +801,12 @@ assert str(uuid.UUID(x))==x and str(uuid.UUID(y))==y and x!=y
 print(x,y)' "$w/hr-full-data"
 }
 sales22_waitlist_snapshot(){
-    local order reserved
+    local order reserved state_fields='stage,version_no,'
+    if [[ "${1:-current}" == immutable ]]; then state_fields=''; fi
     read -r order reserved < <(sales22_original_order_ids)
     [[ "$order" =~ ^[0-9a-f-]{36}$ && "$reserved" =~ ^[0-9a-f-]{36}$ ]]
     sale_mysql_root bk_listing -e "SELECT SHA2(CONCAT_WS(':',waitlist_id,listing_id,sale_review_id,queue_sequence,company_id,original_store,
-        listing_version,buyer_profile,seller_profile,original_actor,original_broker,intake_origin,intake_digest,stage,version_no,
+        listing_version,buyer_profile,seller_profile,original_actor,original_broker,intake_origin,intake_digest,${state_fields}
         COALESCE(promotion_id,'-'),COALESCE(promotion_trigger_id,'-'),COALESCE(promoted_ms,0),COALESCE(expires_ms,0)),256)
           FROM listing_signing_waitlist_entry WHERE waitlist_id IN ('$order','$reserved') AND original_actor=103 AND original_store=881
           ORDER BY waitlist_id;
@@ -743,7 +831,14 @@ sales22_waitlist_snapshot(){
 compare_waitlist_hr_exact(){
     local first="$1" second="$2" order reserved
     read -r order reserved < <(sales22_original_order_ids)
-    diff -q "$w/sales22-original-order.before" <(sales22_waitlist_snapshot)
+    local expected_stage=RESERVED
+    if [[ "$hr_role111_coexist" == 1 ]]; then
+        diff -q "$w/sales22-original-immutable.before" <(sales22_waitlist_snapshot immutable)
+        diff -q "$w/sales22-B-confirmed.before-second" <(sales22_waitlist_snapshot)
+        expected_stage=CONFIRMED
+    else
+        diff -q "$w/sales22-original-order.before" <(sales22_waitlist_snapshot)
+    fi
     [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_hr_waitlist_handler h JOIN listing_hr_domain_effect e
         ON e.case_ref=h.case_ref AND e.version_no=h.version_no AND e.target_digest=h.target_digest
         JOIN listing_hr_domain_effect_item i ON i.domain_effect=e.domain_effect
@@ -754,22 +849,26 @@ compare_waitlist_hr_exact(){
     [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_signing_waitlist_entry e
         JOIN listing_signing_cancellation c ON c.cancellation_id=e.promotion_trigger_id AND c.listing_id=e.listing_id
         JOIN listing_signing_registration r ON r.signing_id=c.signing_id AND r.initial_hold_id=c.released_hold_id
-        WHERE e.waitlist_id='$reserved' AND e.stage='RESERVED' AND e.expires_ms=e.promoted_ms+259200000
+        WHERE e.waitlist_id='$reserved' AND e.stage='$expected_stage' AND e.expires_ms=e.promoted_ms+259200000
           AND e.signing_id IS NULL AND r.status='CANCELLED' AND r.registration_revision=c.revision_after
           AND NOT EXISTS(SELECT 1 FROM listing_signing_primary_hold h WHERE h.listing_id=e.listing_id)")" == 1 ]]
     echo SALES22_NATIVE_TWO_FORMAL_CASES_ORIGINAL_ORDER_POSITION_STORE_AND_EXACT_EFFECT_UNCHANGED_OK
     echo SALES22_NATIVE_TWO_FORMAL_CASES_ORIGINAL_72H_HOLD_AND_CANCELLED_PRIMARY_BYTES_UNCHANGED_OK
 }
 verify_sales22_handoff_confirm_only(){
-    local order reserved
+    local order reserved confirm_actor=236
+    if [[ "$hr_role111_coexist" == 1 ]]; then confirm_actor=105; fi
     read -r order reserved < <(sales22_original_order_ids)
     [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*) FROM listing_signing_waitlist_entry e
-        WHERE e.waitlist_id='$reserved' AND e.stage='CONFIRMED' AND e.confirmed_by=236 AND e.confirmed_ms<e.expires_ms
+        WHERE e.waitlist_id='$reserved' AND e.stage='CONFIRMED' AND e.confirmed_by=$confirm_actor AND e.confirmed_ms<e.expires_ms
           AND e.expires_ms=e.promoted_ms+259200000 AND e.signing_id IS NULL
           AND NOT EXISTS(SELECT 1 FROM listing_signing_primary_hold h WHERE h.listing_id=e.listing_id)")" == 1 ]]
-    echo SALES22_NATIVE_PHYSICAL_C_CONFIRMATION_WITHOUT_CONTRACT_OR_FAKE_PRIMARY_OK
+    if [[ "$hr_role111_coexist" == 1 ]]; then echo CUSTOMER_ROLE111_NATIVE_PHYSICAL_B_CONFIRMATION_C_NO_RECONFIRM_OK
+    else echo SALES22_NATIVE_PHYSICAL_C_CONFIRMATION_WITHOUT_CONTRACT_OR_FAKE_PRIMARY_OK; fi
 }
 verify_sales22_real_physical(){
+    local confirm_actor=236
+    if [[ "$hr_role111_coexist" == 1 ]]; then confirm_actor=105; fi
     local listing first expired registered tail signed hold done dual dual_signed dual_hold approved today_appt next_appt unrelated_appt fresh_collaboration
     read -r listing first expired registered tail signed hold done dual dual_signed dual_hold approved today_appt next_appt unrelated_appt fresh_collaboration < <(python3 -c '
 import json,sys,uuid
@@ -822,7 +921,7 @@ print(x["listing"],*(x[k] for k in keys))' "$w/sales22-native-final.json")
         JOIN listing_signing_seller_confirmation s ON s.collaboration_id=c.collaboration_id
           AND s.collaboration_version=1 AND s.seller_user_id=c.seller_user_id AND s.seller_profile_id=e.seller_profile
           AND s.seller_attestation_id=e.seller_attestation AND s.seller_identity_revision=e.seller_identity_version
-        WHERE e.waitlist_id='$dual' AND e.stage='REGISTERED' AND e.original_actor=103 AND e.confirmed_by=236
+        WHERE e.waitlist_id='$dual' AND e.stage='REGISTERED' AND e.original_actor=103 AND e.confirmed_by=$confirm_actor
           AND e.original_store=881 AND e.expires_ms=e.promoted_ms+259200000 AND e.confirmed_ms<e.expires_ms
           AND c.collaboration_id='$fresh_collaboration' AND c.collaboration_id<>e.intake_origin
           AND c.buyer_user_id=236 AND c.seller_user_id=214 AND e.seller_actor=214 AND e.promotion_id='$dual_hold'
@@ -841,6 +940,114 @@ print(x["listing"],*(x[k] for k in keys))' "$w/sales22-native-final.json")
     echo SALES22_NATIVE_PHYSICAL_TWO_REAL_PROMOTION_CONTRACTS_ORIGINAL_CYCLE_ONE_STATION_PER_NOTICE_OK
 }
 
+# 新版大案只等原一次人审后的后台真页；原同步回滚脚本仍由默认分支独立验证。
+hr_paged_wait_case(){
+    local ref=$1 version=$2 accept=$3 approve=$4 end=$((SECONDS+600)) previous= state
+    [[ "$ref" =~ ^[0-9a-f-]{36}$ && "$version" =~ ^[1-9][0-9]{0,17}$ && "$accept" =~ ^[0-9a-f-]{36}$ && "$approve" =~ ^[0-9a-f-]{36}$ ]]
+    while (( SECONDS < end )); do
+        state=$(sale_mysql_root bk_marketing -e "SELECT CONCAT(v.phase,':',
+          (SELECT COUNT(*) FROM marketing_hr_case_review_pending p WHERE p.case_ref=v.case_ref AND p.version_no=v.version_no AND p.request_id='$approve' AND p.status IN ('PENDING','VERIFIED')),':',
+          (SELECT COUNT(*) FROM marketing_hr_case_user_action a WHERE a.case_ref=v.case_ref AND a.version_no=v.version_no AND a.action_name='RECIPIENT_ACCEPT' AND a.request_id='$accept'),':',
+          (SELECT COUNT(*) FROM marketing_hr_case_user_action a WHERE a.case_ref=v.case_ref AND a.version_no=v.version_no AND a.action_name='INDEPENDENT_REVIEW' AND a.request_id='$approve'),':',
+          (SELECT COUNT(*) FROM marketing_hr_case_user_action a WHERE a.case_ref=v.case_ref AND a.version_no=v.version_no AND a.action_name='ACTIVATE'),':',
+          (SELECT COUNT(*) FROM marketing_hr_case_domain_receipt r WHERE r.case_ref=v.case_ref AND r.version_no=v.version_no AND r.effect_name='PREPARED_NO_EFFECT'),':',
+          (SELECT COUNT(*) FROM marketing_hr_case_domain_receipt r WHERE r.case_ref=v.case_ref AND r.version_no=v.version_no AND r.effect_name='EFFECTIVE'),':',
+          (SELECT COUNT(*) FROM marketing_hr_case_batch_progress p WHERE p.case_ref=v.case_ref AND p.version_no=v.version_no),':',
+          (SELECT COUNT(*) FROM marketing_hr_case_final_progress p WHERE p.case_ref=v.case_ref AND p.version_no=v.version_no),':',
+          (SELECT COUNT(*) FROM marketing_hr_case_committed_progress p WHERE p.case_ref=v.case_ref AND p.version_no=v.version_no))
+          FROM marketing_hr_case_version v WHERE v.case_ref='$ref' AND v.version_no=$version")
+        if [[ "$state" != "$previous" ]]; then
+            [[ "$state" =~ ^(ACCEPTED|APPROVED|APPLYING|COMPLETE|REJECTED|STALE)(:[0-9]+){9}$ ]] || return 1
+            printf 'HR_PAGED_NATIVE_ORIGINAL_ACTIONS_AND_PAGE_COUNTS %s
+' "$state"
+            previous=$state
+        fi
+        case "$state" in
+            ACCEPTED:1:1:0:0:0:0:0:0:0|APPROVED:1:1:1:0:0:0:*:*:0|APPLYING:1:1:1:1:4:[0-3]:*) ;;
+            COMPLETE:1:1:1:1:4:4:*) return 0 ;;
+            *) return 1 ;;
+        esac
+        sleep .5
+    done
+    return 1
+}
+hr_paged_exact_case(){
+    local ref=$1 version=$2 expected=$3 prior=$4 actor=$5 broker=$6 revision=$7 db domain
+    [[ "$ref" =~ ^[0-9a-f-]{36}$ && "$version" =~ ^[1-9][0-9]{0,17}$ ]]
+    hr_capacity111_assert_case "$ref" "$version" "$prior" "$actor" "$broker" "$revision"
+    for db in customer listing marketing agent; do
+        domain=$(tr '[:lower:]' '[:upper:]' <<< "$db")
+        sale_mysql_root "bk_$db" -e "SELECT m.item_ref,m.item_version FROM hr_committed_member m JOIN hr_committed_scope s ON s.case_ref=m.case_ref AND s.version_no=m.version_no
+          WHERE m.case_ref='$ref' AND m.version_no=$version AND s.domain_name='$domain' AND s.recipient_broker=$broker AND s.effect_receipt IS NOT NULL ORDER BY m.item_ref" > "$w/paged-members-$db"
+        sale_mysql_root "bk_$db" -e "SELECT s.domain_name,s.item_count,s.page_count,s.effect_receipt,s.prepared_receipt
+          FROM hr_committed_scope s WHERE s.case_ref='$ref' AND s.version_no=$version AND s.effect_receipt IS NOT NULL
+          AND s.recipient_broker=$broker AND s.page_count=(SELECT COUNT(*) FROM hr_committed_page m WHERE m.case_ref=s.case_ref AND m.version_no=s.version_no)
+          AND s.item_count=(SELECT COUNT(*) FROM hr_committed_member m WHERE m.case_ref=s.case_ref AND m.version_no=s.version_no)" > "$w/paged-scope-$db"
+    done
+    sale_mysql_root bk_marketing -e "SELECT domain_name,effect_name,receipt_id FROM marketing_hr_case_domain_receipt
+      WHERE case_ref='$ref' AND version_no=$version ORDER BY domain_name,effect_name" > "$w/paged-central-receipts"
+    sale_mysql_root bk_marketing -e "SELECT domain_name,COUNT(*) FROM marketing_hr_case_committed_progress
+      WHERE case_ref='$ref' AND version_no=$version GROUP BY domain_name ORDER BY domain_name" > "$w/paged-central-pages"
+    python3 - "$w" "$expected" <<'PY_PAGED'
+import json,sys
+from pathlib import Path
+base=Path(sys.argv[1]); expected=json.loads(Path(sys.argv[2]).read_text())['pagedManifestItems']
+families={x['itemRef']:(x['family'].split('_',1)[0],x['versionDigest']) for x in expected}
+assert len(families)==len(expected)>256
+assert sum(d=='CUSTOMER' for d,_ in families.values())>64
+actual={}; receipts={}; pages={}
+for db in ('customer','listing','marketing','agent'):
+    domain=db.upper()
+    scope=(base/f'paged-scope-{db}').read_text().splitlines();assert len(scope)==1
+    d,n,p,e,prep=scope[0].split('\t');assert d==domain and len(e)==len(prep)==64
+    rows=(base/f'paged-members-{db}').read_text().splitlines()
+    assert len(rows)==int(n) and int(p)>0
+    pages[domain]=int(p)
+    receipts[(domain,'EFFECTIVE')]=e;receipts[(domain,'PREPARED_NO_EFFECT')]=prep
+    for row in rows:
+        item,version=row.split('\t');assert item not in actual
+        actual[item]=(domain,version)
+assert actual==families
+assert {(d,k):r for d,k,r in (x.split('\t') for x in (base/'paged-central-receipts').read_text().splitlines())}==receipts
+assert len(receipts)==8
+assert {d:int(n) for d,n in (x.split('\t') for x in (base/'paged-central-pages').read_text().splitlines())}==pages
+print('HR_PAGED_NATIVE_ALL_EXACT_ORIGINAL_MANIFEST_MEMBERS_AND_FOUR_DOMAIN_RECEIPTS_OK',flush=True)
+PY_PAGED
+}
+hr_paged_role111_normal(){
+    local ref version accept approve
+    ref=$(cat "$w/hr-full-one-case-ref")
+    local submit_status
+    if python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" paged-start; then
+        : # 原实际待核回执。
+    else
+        submit_status=$?
+        [[ "$submit_status" == 78 ]] || return "$submit_status"
+        # 仅观察这一原键是否实际受理；未证已接单即失败，不重发。
+    fi
+    read -r version accept approve < <(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["version"],d["accept"],d["approve"])' "$w/hr-full-data")
+    hr_paged_wait_case "$ref" "$version" "$accept" "$approve"
+    python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" resume
+    hr_paged_exact_case "$ref" "$version" "$w/hr-full-data" 103 105 403 2
+    diff -q "$w/linked.before" <(hr_linked_immutable_source)
+    hr_repeat_case_snapshot "$ref" > "$w/paged-first-history.before"
+    stop_packaged_apps
+    kill "$redis_pid";wait "$redis_pid" || true;redis_pid=
+    [[ ! -e "$w/dump.rdb" && ! -e "$w/appendonlydir" ]]
+    restart_sale_mysql;start_sale_redis cold
+    app_stage=-hr-linked-cold
+    hr_launch_all_linked_cold
+    hr_read_linked_cold cold
+    hr_paged_exact_case "$ref" "$version" "$w/hr-full-data" 103 105 403 2
+    diff -q "$w/paged-first-history.before" <(hr_repeat_case_snapshot "$ref")
+    diff -q "$w/linked.before" <(hr_linked_immutable_source)
+    [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_draft_image_share')" == 0 ]]
+    [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_draft_image_publication p JOIN marketing_hr_image_origin o ON o.image_uuid=p.image_uuid WHERE o.author_user=103")" == 0 ]]
+    verify_repeat_linked_hr "$ref"
+    diff -q "$w/paged-first-history.before" <(hr_repeat_case_snapshot "$ref")
+    echo HR_PAGED_NATIVE_ORIGINAL_TWO_CASES_AND_ALL_COLD_RECEIPTS_OK
+}
+
 hr_repeat_case_snapshot() {
     local old=$1
     sale_mysql_root bk_marketing -e "
@@ -852,21 +1059,75 @@ hr_repeat_case_snapshot() {
           FROM marketing_hr_case_user_action WHERE case_ref='$old' ORDER BY version_no,action_name;
         SELECT version_no,domain_name,effect_name,receipt_id FROM marketing_hr_case_domain_receipt
           WHERE case_ref='$old' ORDER BY version_no,domain_name,effect_name;"
+    if [[ "${BK_CUSTOMER_ROLE111_PAGED_NATIVE:-0}" == 1 ]]; then
+        local db table order
+        # 不输出原命令/签名正文；全列固定顺序哈希，旧真页及原审批观察不能被后续接手或冷重建覆盖。
+        for table in marketing_hr_case_review_pending marketing_hr_case_batch_progress marketing_hr_case_final_progress marketing_hr_case_committed_progress; do
+            case "$table" in
+                marketing_hr_case_review_pending) order=version_no ;;
+                marketing_hr_case_batch_progress) order=version_no,domain_name,effect_name,page_sequence ;;
+                *) order=version_no,domain_name,page_sequence ;;
+            esac
+            printf '%s ' "$table"
+            sale_mysql_root bk_marketing -e "SELECT * FROM $table WHERE case_ref='$old' ORDER BY $order" | sha256sum
+        done
+        for db in customer listing marketing agent; do
+            for table in hr_final_prepare_scope hr_final_prepare_page hr_committed_scope hr_committed_page hr_committed_member; do
+                case "$table" in *scope) order=version_no;; hr_committed_member) order=version_no,item_ref;; *) order=version_no,family_no,page_offset;; esac
+                printf '%s.%s ' "$db" "$table"
+                sale_mysql_root "bk_$db" -e "SELECT * FROM $table WHERE case_ref='$old' ORDER BY $order" | sha256sum
+            done
+        done
+    fi
 }
+hr_capacity111_assert_case(){
+    local ref=$1 version=$2 prior=$3 actor=$4 broker=$5 relation_version=$6
+    [[ "$ref" =~ ^[0-9a-f-]{36}$ && "$version:$prior:$actor:$broker:$relation_version" =~ ^[0-9]+:[0-9]+:[0-9]+:[0-9]+:[0-9]+$ ]]
+    sale_mysql_root bk_customer -e "SELECT resource_kind,resource_id,original_owner,next_owner,next_broker FROM customer_hr_case_fence WHERE case_ref='$ref' AND version_no=$version ORDER BY resource_kind,resource_id" > "$w/role111-capacity-fences.tsv"
+    sale_mysql_root bk_customer -e "SELECT p.id,p.owner_user_id,p.broker_id,r.owner_user_id,r.broker_id,r.role_version,r.created_by_user_id,o.store_org_id,o.initial_owner_user_id,o.initial_broker_id FROM customer_profile p JOIN customer_profile_role r ON r.profile_id=p.id JOIN customer_profile_original_store o ON o.profile_id=p.id JOIN customer_hr_case_fence f ON f.resource_kind='PROFILE' AND f.resource_id=p.id AND f.case_ref='$ref' AND f.version_no=$version ORDER BY p.id" > "$w/role111-capacity-profiles.tsv"
+    sale_mysql_root bk_customer -e "SELECT d.first_inquiry_id,d.first_source_profile_id,d.first_actor,d.first_broker,d.first_store,c.current_actor,c.current_broker,c.relation_version FROM customer_buyer_project_relationship d JOIN customer_buyer_project_current c ON c.first_inquiry_id=d.first_inquiry_id JOIN customer_hr_case_fence f ON f.resource_kind='PROJECT' AND f.resource_id=d.first_inquiry_id AND f.case_ref='$ref' AND f.version_no=$version ORDER BY d.first_inquiry_id" > "$w/role111-capacity-projects.tsv"
+    python3 - "$w" "$prior" "$actor" "$broker" "$relation_version" <<'PY_CAPACITY111'
+import json,sys
+from pathlib import Path
+w=Path(sys.argv[1]);prior,actor,broker,revision=map(int,sys.argv[2:])
+d=json.loads((w/'hr-full-data').read_text());ids=set(d['capacityProfiles']);projects={x['relation']:x['source'] for x in d['capacityProjects']}
+assert len(ids) in (260,261) and len(projects)==65 and set(projects.values())<=ids
+fences={}
+for r in (w/'role111-capacity-fences.tsv').read_text().splitlines():
+    kind,rid,old,new,b=r.split('\t');key=(kind,int(rid));assert key not in fences;fences[key]=tuple(map(int,(old,new,b)))
+for kind,values in (('PROFILE',ids),('INQUIRY',projects),('PROJECT',projects)):
+    for rid in values:assert fences.get((kind,rid))==(prior,actor,broker)
+profiles={}
+for r in (w/'role111-capacity-profiles.tsv').read_text().splitlines():
+    rid,*v=map(int,r.split('\t'));assert rid not in profiles;profiles[rid]=v
+for rid in ids:assert profiles.get(rid)==[actor,broker,actor,broker,revision,103,881,103,401]
+relations={}
+for r in (w/'role111-capacity-projects.tsv').read_text().splitlines():
+    rid,*v=map(int,r.split('\t'));assert rid not in relations;relations[rid]=v
+for rid,source in projects.items():assert relations.get(rid)==[source,103,401,881,actor,broker,revision]
+print('CUSTOMER_ROLE111_NATIVE_CAPACITY_PHYSICAL_ALL_ORIGINAL_PROFILES_INQUIRIES_PROJECTS_FENCES_EXACT_OK')
+PY_CAPACITY111
+}
+
 hr_repeat_second_heads() {
     local first=$1 second=$2 version=$3
+    if [[ "$hr_role111_capacity" == 1 ]]; then hr_capacity111_assert_case "$second" "$version" 105 236 436 3; fi
     # 逐域对账独立案的接手关系，不把只读老回执误当成现经办。
+    local late_profile_count=0
+    if [[ "${BK_CUSTOMER_ROLE111_PAGED_NATIVE:-0}" == 1 ]]; then late_profile_count=1; fi
     [[ "$(sale_mysql_root bk_customer -e "SELECT COUNT(*) FROM customer_hr_case_fence
-        WHERE case_ref='$second' AND version_no=$version AND original_owner=105 AND next_owner=236 AND next_broker=436")" == "$((6+2*${sales22_waitlist_probe:-0}+1+6*${customer_role110_hr_probe:-0}))" ]]
+        WHERE case_ref='$second' AND version_no=$version AND original_owner=105 AND next_owner=236 AND next_broker=436")" == "$((6+2*${sales22_waitlist_probe:-0}+1+6*${customer_role110_hr_probe:-0}+390*hr_role111_capacity+late_profile_count+4*hr_role111_coexist*sales22_waitlist_probe))" ]]
     [[ "$(sale_mysql_root bk_listing -e "SELECT COUNT(*),COUNT(DISTINCT member_kind) FROM listing_hr_successor_handler
         WHERE case_ref='$second' AND version_no=$version AND previous_actor=105 AND next_actor=236 AND next_broker=436
           AND original_actor=103 AND original_store=881 AND effect_id IS NOT NULL" | tr '	' ':')" == 3:3 ]]
+    local expected_marketing_heads=2:2
+    if [[ "${BK_CUSTOMER_ROLE111_PAGED_NATIVE:-0}" == 1 ]]; then expected_marketing_heads=67:3; fi
     [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*),COUNT(DISTINCT t.resource_kind)
         FROM marketing_hr_successor_transition t JOIN marketing_hr_successor_head h ON h.resource_kind=t.resource_kind
           AND h.resource_id=t.resource_id AND h.case_ref=t.case_ref AND h.case_version=t.case_version AND h.generation=t.generation
         WHERE t.case_ref='$second' AND t.case_version=$version AND t.prev_case_ref='$first' AND t.original_store=881
           AND t.original_actor=103 AND t.outgoing_user=105 AND t.receiver_user=236 AND t.receiver_broker=436
-          AND t.generation=2 AND t.member_effect IS NOT NULL" | tr '	' ':')" == 2:2 ]]
+          AND t.generation=2 AND t.member_effect IS NOT NULL" | tr '	' ':')" == "$expected_marketing_heads" ]]
     [[ "$(sale_mysql_root bk_agent -e "SELECT COUNT(DISTINCT i.case_ref),COUNT(h.case_ref) FROM agent_hr_business_domain_items i
         LEFT JOIN agent_hr_current_member h ON h.case_ref=i.case_ref AND h.version_no=i.version_no
            AND h.original_run=i.original_run AND h.family=i.family AND h.case_ref='$second' AND h.version_no=$version
@@ -877,7 +1138,7 @@ hr_launch_linked_cold_app(){
     local name=$1
     if [[ "$name" == customer && "${hr_repeat_probe:-0}" == 1 ]]; then
         launch_packaged_app "$name" --handoff.hr-rehearsal.customer-visibility-transport-probe=true
-    elif [[ "$name" == customer && "${hr_shared_root_probe:-0}" == 1 ]]; then
+    elif [[ "$name" == customer && ( "${hr_shared_root_probe:-0}" == 1 || -f "$w/customer-role111-native" ) ]]; then
         # 只留本机合成请求的方法、路径、状态；不记录认证头、查询或正文。
         launch_packaged_app "$name" --handoff.hr-rehearsal.customer-cold-visibility-diagnostic=true \
             --server.tomcat.accesslog.enabled=true "--server.tomcat.accesslog.directory=$logs" \
@@ -1000,11 +1261,18 @@ verify_repeat_linked_hr() {
         hr_trace_repeat_second_approval 0
     else
         result=$?
-        [[ "$result" == 79 ]] || return "$result"
-        # 只等待原一次审核的确定落库与四域回执，不重发，也不把审批中当成功。
-        hr_trace_repeat_second_approval 1 || return "$result"
-        python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" successor-observe-approved
-        echo HR_REPEAT_SECOND_APPROVAL_EXACT_ORIGINAL_KEY_AND_EIGHT_RECEIPTS_AFTER_SOCKET_TIMEOUT_OK
+        if [[ "${BK_CUSTOMER_ROLE111_PAGED_NATIVE:-0}" == 1 && ( "$result" == 78 || "$result" == 79 ) ]]; then
+            local digest accept approve
+            read -r second version digest accept approve < "$w/hr-successor-approval-sent"
+            hr_paged_wait_case "$second" "$version" "$accept" "$approve"
+            python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" successor-observe-approved
+        else
+            [[ "$result" == 79 ]] || return "$result"
+            # 只等待原一次审核的确定落库与四域回执，不重发，也不把审批中当成功。
+            hr_trace_repeat_second_approval 1 || return "$result"
+            python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" successor-observe-approved
+            echo HR_REPEAT_SECOND_APPROVAL_EXACT_ORIGINAL_KEY_AND_EIGHT_RECEIPTS_AFTER_SOCKET_TIMEOUT_OK
+        fi
     fi
     second=$(cat "$w/hr-full-successor-case-ref")
     [[ "$second" =~ ^[0-9a-f-]{36}$ && "$second" != "$first" ]]
@@ -1019,6 +1287,9 @@ verify_repeat_linked_hr() {
     [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(DISTINCT r.receipt_id) FROM marketing_hr_case_domain_receipt r
         WHERE r.effect_name='EFFECTIVE' AND r.case_ref IN ('$first','$second')")" == 8 ]]
     hr_repeat_second_heads "$first" "$second" "$version"
+    if [[ "${BK_CUSTOMER_ROLE111_PAGED_NATIVE:-0}" == 1 ]]; then
+        hr_paged_exact_case "$second" "$version" "$w/hr-successor-expected" 105 236 436 3
+    fi
     hr_repeat_case_snapshot "$second" > "$w/hr-repeat-second-history.before"
     diff -q "$w/hr-repeat-first-history.before" <(hr_repeat_case_snapshot "$first")
     diff -q "$w/hr-repeat-original-sources.before" <(hr_linked_immutable_source)
@@ -1052,6 +1323,9 @@ verify_repeat_linked_hr() {
         customer_role11_assert_physical 236 436 3 second-cold
     fi
     hr_repeat_second_heads "$first" "$second" "$version"
+    if [[ "${BK_CUSTOMER_ROLE111_PAGED_NATIVE:-0}" == 1 ]]; then
+        hr_paged_exact_case "$second" "$version" "$w/hr-successor-expected" 105 236 436 3
+    fi
     if [[ "${customer_role17_hr_probe:-0}" == 1 ]]; then customer_role17_hr_assert second-cold "$first" "$second"; fi
     if [[ "${customer_role110_hr_probe:-0}" == 1 ]]; then
         diff -q "$w/role110-hr-all-first-and-audit.before" <(role110_hr_immutable)
@@ -1257,6 +1531,7 @@ verify_packaged_formal_linked_hr(){
         if [[ "${sales22_waitlist_probe:-0}" == 1 ]]; then
             sales22_waitlist_snapshot > "$w/sales22-original-order.before"
             [[ "$(wc -l < "$w/sales22-original-order.before")" == 4 ]]
+            if [[ "$hr_role111_coexist" == 1 ]]; then sales22_waitlist_snapshot immutable > "$w/sales22-original-immutable.before"; fi
         fi
         [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_signing_single_submission_day_store_origin')" == "$((1+hr_station_rights_probe-hr_dual_pending_probe+3*${hr_multimember_probe:-0}+completed_count+${sales22_waitlist_probe:-0}))" ]]
         if [[ "${hr_dual_pending_probe:-0}" == 1 ]]; then
@@ -1266,7 +1541,13 @@ verify_packaged_formal_linked_hr(){
         fi
         [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_transfer_first_day_store_origin')" == "$((save_count+completed_count))" ]]
         [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_transfer_return')" == "$save_count" ]]
-        [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_private_import_origin WHERE original_author_id=103 AND original_store_id=881")" == "$((1+${hr_multimember_probe:-0}))" ]]
+        local initial_private_import_count
+        initial_private_import_count="$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_private_import_origin WHERE original_author_id=103 AND original_store_id=881")"
+        [[ "$initial_private_import_count" == "$((1+${hr_multimember_probe:-0}+30*hr_role111_capacity*$(test -f "$w/customer-role111-native" && echo 1 || echo 0)))" ]] || {
+            printf 'HR_FORMAL_NATIVE_INITIAL_PRIVATE_IMPORT_COUNT_MISMATCH actual=%s\n' "$initial_private_import_count" >&2
+            return 1
+        }
+        printf 'HR_FORMAL_NATIVE_INITIAL_PRIVATE_IMPORT_COUNT_OK actual=%s\n' "$initial_private_import_count"
     else
         [[ "$(sale_mysql_root bk_listing -e 'SELECT COUNT(*) FROM listing_viewing_appointment')" == 0 ]]
     fi
@@ -1336,6 +1617,26 @@ verify_packaged_formal_linked_hr(){
     fi
     hr_full_jvm trigger
     if [[ "$site_count" == 1 ]]; then sale_mysql_root bk_marketing -e 'DROP TRIGGER hr_test_site_business_registration_clock'; fi
+    if [[ -f "$w/customer-role111-native" ]]; then
+        python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" role111-frozen
+        # 既有全部源不变；容量案另外真实添加一个原档，旧冻结版均无人工或域生效。
+        hr_linked_immutable_source > "$w/linked.late"
+        [[ -z "$(LC_ALL=C comm -23 <(LC_ALL=C sort "$w/linked.before") <(LC_ALL=C sort "$w/linked.late"))" ]]
+        [[ "$(LC_ALL=C comm -13 <(LC_ALL=C sort "$w/linked.before") <(LC_ALL=C sort "$w/linked.late") | wc -l)" == "$((1+hr_role111_capacity))" ]]
+        local stale_ref stale_version
+        stale_ref="$(cat "$w/hr-full-one-case-ref")"; [[ "$stale_ref" =~ ^[0-9a-f-]{36}$ ]]
+        stale_version="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert type(d["staleVersion"]) is int and d["staleVersion"]>0; print(d["staleVersion"])' "$w/hr-full-data")"
+        [[ "$(sale_mysql_root bk_marketing -e "SELECT phase FROM marketing_hr_case_version WHERE case_ref='$stale_ref' AND version_no=$stale_version")" == STALE ]]
+        [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_case_user_action WHERE case_ref='$stale_ref'")" == 0 ]]
+        [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_case_domain_receipt WHERE case_ref='$stale_ref'")" == 0 ]]
+        [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_private_import_origin WHERE original_author_id=103 AND original_store_id=881")" == "$((2+30*hr_role111_capacity))" ]]
+        mv "$w/linked.late" "$w/linked.before"
+        echo CUSTOMER_ROLE111_NATIVE_PHYSICAL_OLD_SOURCE_AND_UNACCEPTED_STALE_VERSION_ZERO_EFFECT_OK
+    fi
+    if [[ "${BK_CUSTOMER_ROLE111_PAGED_NATIVE:-0}" == 1 ]]; then
+        hr_paged_role111_normal
+        return
+    fi
     python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" prepare-negative
     local ref version original hash query a
     ref="$(cat "$w/hr-full-one-case-ref")"; [[ "$ref" =~ ^[0-9a-f-]{36}$ ]]
@@ -1412,6 +1713,11 @@ SQL
     BK_HR_SHARED_CUSTOMER_COLD_LOG="$logs/customer$app_stage.log" \
         BK_HR_SHARED_CUSTOMER_COLD_ACCESS="$logs/customer-hr-cold-business-access.log" \
         python3 "$p/packaged-formal-hr-probe.py" "$gwport" "$w" resume
+    if [[ "$sales22_waitlist_probe" == 1 && "$hr_role111_coexist" == 1 ]]; then
+        diff -q "$w/sales22-original-immutable.before" <(sales22_waitlist_snapshot immutable)
+        verify_sales22_handoff_confirm_only
+        sales22_waitlist_snapshot > "$w/sales22-B-confirmed.before-second"
+    fi
     if [[ "$hr_v2_publication_probe" == 1 ]]; then
         hr_v2_assert_original_queue
         echo HR_V2_PUBLICATION_NATIVE_OLD_SAVE_COMMAND_EXCHANGES_WORKFLOW_AND_QUEUE_PHYSICAL_UNCHANGED_OK
@@ -1448,6 +1754,26 @@ SQL
     fi
     query="SELECT domain_name,effect_name,receipt_id FROM marketing_hr_case_domain_receipt WHERE case_ref='$ref' AND version_no=$version ORDER BY domain_name,effect_name"
     sale_mysql_root bk_marketing -e "$query" > "$w/linked.receipts"
+    if [[ "$hr_role111_capacity" == 1 ]]; then hr_capacity111_assert_case "$ref" "$version" 103 105 403 2; fi
+    if [[ -f "$w/customer-role111-native" ]]; then
+        local role111_q="SELECT m.image_uuid,m.author_user_id,m.manager_user_id,m.manager_broker_id,m.original_store,m.private_hash,x.member_effect,d.receipt_id FROM bk_marketing.marketing_hr_private_import_manager m JOIN bk_marketing.marketing_hr_bundle_member x ON x.case_ref=m.case_ref AND x.version_no=m.case_version AND x.member_kind='PRIVATE_PNG' AND x.member_id=m.image_uuid AND x.member_effect=m.domain_receipt JOIN bk_marketing.marketing_hr_bundle_claim b ON b.case_ref=m.case_ref AND b.version_no=m.case_version AND b.target_digest=m.target_digest JOIN bk_marketing.marketing_hr_case_domain_receipt d ON d.case_ref=b.case_ref AND d.version_no=b.version_no AND d.domain_name='MARKETING' AND d.effect_name='EFFECTIVE' AND d.receipt_id=b.domain_effect JOIN bk_marketing.marketing_private_image_import i ON i.image_uuid=m.image_uuid AND i.owner_user_id=m.author_user_id AND i.content_hash=m.private_hash WHERE m.case_ref='$ref' AND m.case_version=$version AND m.author_user_id=103 AND m.manager_user_id=105 AND m.manager_broker_id=403 AND m.original_store=881 AND x.member_effect IS NOT NULL ORDER BY m.image_uuid"
+        sale_mysql_root -e "$role111_q" > "$w/role111-private.before"
+        [[ "$(wc -l < "$w/role111-private.before")" == "$((2+30*hr_role111_capacity))" ]]
+        [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_draft_image_share')" == 0 ]]
+        if [[ "$hr_role111_capacity" == 1 ]]; then
+            local role111_generated_q="SELECT m.image_uuid,m.author_user,m.manager_user,m.manager_broker,m.original_store,m.source_version,m.effect_receipt FROM bk_marketing.marketing_hr_direct_source_responsibility m JOIN bk_marketing.marketing_hr_bundle_member x ON x.case_ref=m.case_ref AND x.version_no=m.case_version AND x.member_kind='DIRECT_SOURCE' AND x.member_id=m.image_uuid AND x.member_effect=m.effect_receipt JOIN bk_marketing.marketing_hr_bundle_claim b ON b.case_ref=m.case_ref AND b.version_no=m.case_version JOIN bk_marketing.marketing_hr_case_domain_receipt d ON d.case_ref=b.case_ref AND d.version_no=b.version_no AND d.domain_name='MARKETING' AND d.effect_name='EFFECTIVE' AND d.receipt_id=b.domain_effect WHERE m.case_ref='$ref' AND m.case_version=$version AND m.author_user=103 AND m.manager_user=105 AND m.manager_broker=403 AND m.original_store=881 AND m.source_kind='ORIGINAL_DRAFT' AND m.source_revision=2 AND m.publication_id IS NULL AND m.effect_receipt IS NOT NULL ORDER BY m.image_uuid"
+            sale_mysql_root -e "$role111_generated_q" > "$w/role111-generated.before"
+            python3 - "$w" <<'PY_ROOT111'
+import json,sys
+from pathlib import Path
+w=Path(sys.argv[1]);d=json.loads((w/'hr-full-data').read_text())
+expected={x['imageUuid'] for x in d['capacityRoots']};assert len(expected)==34
+rows=[line.split('\t') for line in (w/'role111-generated.before').read_text().splitlines()]
+assert len(rows)==34 and {r[0] for r in rows}==expected and all(r[1:5]==['103','105','403','881'] for r in rows)
+print('CUSTOMER_ROLE111_NATIVE_CAPACITY_PHYSICAL_GENERATED_34_PRIVATE_ORIGINAL_MEMBERS_AND_RECEIPT_OK')
+PY_ROOT111
+        fi
+    fi
     if [[ "${hr_multimember_probe:-0}" == 1 ]]; then
         local bundle_q="SELECT x.member_kind,x.member_id,x.member_version,x.member_prepare,x.member_effect FROM bk_marketing.marketing_hr_bundle_member x JOIN bk_marketing.marketing_hr_bundle_claim m ON m.case_ref=x.case_ref AND m.version_no=x.version_no JOIN bk_marketing.marketing_hr_case_domain_receipt d ON d.case_ref=m.case_ref AND d.version_no=m.version_no AND d.receipt_id=m.domain_effect AND d.domain_name='MARKETING' AND d.effect_name='EFFECTIVE' WHERE m.case_ref='$ref' AND m.version_no=$version AND x.member_effect IS NOT NULL ORDER BY x.member_kind,x.member_id"
         sale_mysql_root -e "$bundle_q" > "$w/linked.bundle"
@@ -1584,6 +1910,17 @@ SQL
         diff -q "$w/linked.bundle" <(sale_mysql_root -e "$bundle_q")
     fi
     diff -q "$w/linked.before" <(hr_linked_immutable_source)
+    if [[ "$hr_role111_capacity" == 1 ]]; then hr_capacity111_assert_case "$ref" "$version" 103 105 403 2; fi
+    if [[ -f "$w/customer-role111-native" ]]; then
+        diff -q "$w/role111-private.before" <(sale_mysql_root -e "$role111_q")
+        [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_draft_image_share')" == 0 ]]
+        if [[ "$hr_role111_capacity" == 1 ]]; then
+            diff -q "$w/role111-generated.before" <(sale_mysql_root -e "$role111_generated_q")
+            [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_draft_image_publication p JOIN marketing_hr_image_origin o ON o.image_uuid=p.image_uuid WHERE o.author_user=103")" == 0 ]]
+            echo CUSTOMER_ROLE111_NATIVE_CAPACITY_PHYSICAL_66_PRIVATE_MEMBERS_ORIGINAL_UNCHANGED_COLD_ZERO_PUBLICATION_OK
+        fi
+        echo CUSTOMER_ROLE111_NATIVE_PHYSICAL_BOTH_IDLE_PRIVATE_SAME_CASE_RECEIPTS_COLD_OK
+    fi
     [[ "$(sale_mysql_root bk_marketing -e "$original")" == "$hash" ]]
     [[ "$(sale_mysql_root bk_marketing -e 'SELECT COUNT(*) FROM marketing_workflow_draft_approval')" == "$((${hr_store_original_review_probe:-0}+site_count+hr_v2_publication_probe))" ]]
     if [[ "$hr_v2_publication_probe" == 1 ]]; then hr_v2_assert_original_queue; fi
@@ -1627,7 +1964,7 @@ SQL
         return
     fi
     if [[ "$hr_combined_probe" == 1 ]]; then
-        if [[ "${hr_multimember_probe:-0}" == 1 ]]; then
+        if [[ "${hr_multimember_probe:-0}" == 1 || -f "$w/customer-role111-native" ]]; then
             [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_mixed_claim WHERE case_ref='$ref' AND version_no=$version")" == 0 ]]
         else
             [[ "$(sale_mysql_root bk_marketing -e "SELECT COUNT(*) FROM marketing_hr_mixed_claim m JOIN marketing_hr_case_domain_receipt d ON d.case_ref=m.case_ref AND d.version_no=m.version_no AND d.receipt_id=m.domain_effect AND d.domain_name='MARKETING' AND d.effect_name='EFFECTIVE' WHERE m.case_ref='$ref' AND m.version_no=$version AND m.image_effect<>m.draft_effect")" == 1 ]]

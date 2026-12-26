@@ -28,6 +28,9 @@ final class MarketingHrCaseWorkflow {
     private final MarketingHrCustomerOriginLookup customer;
     private final Bindings wired;
     private final Clock clock;
+    private MarketingHrPagedCaseExecution paged;
+    void bindPagedExecution(MarketingHrPagedCaseExecution execution){if(paged!=null)throw conflict();paged=execution;}
+    boolean pagedExecution(){return paged!=null;}
     private final boolean showStoreSaveStation;
     private final boolean storeContinuation;
     private final boolean tradeContinuation;
@@ -66,10 +69,33 @@ final class MarketingHrCaseWorkflow {
         if (!first.equals(latest) || !source.equals(ledger.exact(ref))) throw conflict();
         return ledger.archive(source,store,latest);
     }
+    /** 同一首版/过期清单重盘点，仅消费两次完整独立实际域证；不接受候选根自报，不改变审批。 */
+    MarketingHrCaseLedger.Version archivePagedCandidate(UUID ref,long expectedVersion,
+            HrHandoffManifestAccumulator.InitialCandidate first,HrHandoffManifestAccumulator.InitialCandidate latest){
+        outside();var b=ready();
+        if(first==null||latest==null||!first.independentlySame(latest)||expectedVersion<0)throw conflict();
+        var source=ledger.exact(ref);var head=ledger.automaticHead(ref);
+        if(expectedVersion==0?head!=null:head==null||head.target().version()!=expectedVersion||head.phase()!=MarketingHrCaseLedger.Phase.STALE)
+            throw conflict();
+        long store=head==null?b.auth().originalStore(source):head.target().originalStore();
+        var pins=new EnumMap<Domain,Pin>(Domain.class);
+        for(var domain:Domain.values())pins.put(domain,b.domains().get(domain).pin());
+        if(store<=0||!first.matchesPins(pins)||!latest.matchesPins(pins)
+                ||!source.equals(latest.target().source())||store!=latest.target().originalStore()
+                ||Math.incrementExact(expectedVersion)!=latest.target().version()
+                ||!source.equals(ledger.exact(ref)))throw conflict();
+        // 仍由现有原账本锁住真实前一版本，候选绝无执行资格。
+        var result=ledger.archiveAutomatically(source,store,new MarketingHrCaseLedger.Cut(latest.manifest(),latest.sources()),expectedVersion);
+        if(!result.target().equals(latest.target())||result.phase()!=MarketingHrCaseLedger.Phase.FROZEN)throw conflict();
+        return result;
+    }
     boolean authoritativeRuntime() { return wired!=null; }
     void maintain(UUID ref) {
         outside();var b=ready();
         var head=ledger.automaticHead(ref);
+        if(paged!=null&&head!=null&&(head.phase()==MarketingHrCaseLedger.Phase.ACCEPTED
+                ||head.phase()==MarketingHrCaseLedger.Phase.APPROVED||head.phase()==MarketingHrCaseLedger.Phase.APPLYING)
+                &&paged.advance(head.target(),head.phase(),()->storedSeal(head.target(),Action.INDEPENDENT_REVIEW)))return;
         if(head!=null && head.phase()==MarketingHrCaseLedger.Phase.APPLYING) {
             resumeCommitted(head.target()); // 继续已经签过的本版本，只认各域原回执。
             return;
@@ -97,6 +123,43 @@ final class MarketingHrCaseWorkflow {
     }
     record ManifestView(UUID caseRef,long archiveVersion,String listDigest,String state,boolean confirmable,
                         List<ManifestItem> items,List<Family> coveredFamilies,List<StationResource> stationResources) { }
+    record StatusView(UUID caseRef,long version,String state,boolean accepted,boolean approved,boolean activated,
+                      long preparedPages,long finalPages,long committedPages,int preparedDomains,int effectiveDomains,
+                      String failureStage,String failureReason,String withdrawnPermission){}
+    StatusView status(UUID ref,long version){
+        outside();var b=ready();var original=AuthzRequestScope.requireOriginalIngress();var incoming=AuthzRequestScope.requireCurrent();
+        var rb=original.binding();long actor=AuthzRequestScope.actorId();
+        var path="/marketing/handoff/cases/"+ref+"/versions/"+version+"/status";
+        if(ref==null||version<1||!"gateway".equals(rb.callerService())||!"marketing-content-service".equals(rb.audience())
+                ||!"GET".equals(rb.method())||!path.equals(rb.originalPath())||!path.equals(rb.targetPath())
+                ||!rb.query().equals(List.of(new RequestBinding.QueryParameter("handoff","hr")))||rb.runId()!=null||rb.sessionId()!=null
+                ||incoming.context().runId()!=null||incoming.context().sessionId()!=null
+                ||!HrRolePolicyEvidence.permitsVerified(incoming)||!HrHandoffCompletionEvidence.digest("").equals(rb.bodyHash()))throw denied();
+        var source=ledger.exact(ref);
+        if(!Long.valueOf(source.company()).equals(AuthzRequestScope.businessIdentity(AuthzContract.COMPANY_IDENTITY))||actor==source.outgoing())throw denied();
+        boolean recipient=actor==source.receiver();
+        AuthzRequestScope.requireOperation(recipient?"marketing.draft.write.own":MarketingHandoffOperations.FINALIZE);
+        var basis=ledger.statusBasis(ref,version,actor,b.authPin());var t=basis.target();
+        if(!source.equals(t.source()))throw denied();
+        if(recipient){
+            AuthzRequestScope.requireOperation("marketing.draft.write.own");
+            if(!Long.valueOf(t.originalStore()).equals(incoming.context().orgStoreId())||AuthzRequestScope.requireBrokerIdentity()!=basis.recipientBroker())throw denied();
+        }else{
+            if(basis.reviewer()==null||basis.reviewer()!=actor||actor==t.source().outgoing())throw denied();
+            AuthzRequestScope.requireOperation(MarketingHandoffOperations.FINALIZE);
+        }
+        var action=recipient?Action.RECIPIENT_STATUS_READ:Action.REVIEW_STATUS_READ;
+        var request=HrHandoffAuthorityRpc.manifestReadKey(rb,original.credentialDigest());
+        var ingress=new Ingress(incoming,original,actor,request,HrHandoffCompletionEvidence.digest(AuthzCanonicalHash.requestBindingHash(rb)+"\n"+original.credentialDigest()));
+        var permit=b.auth().authorize(action,t,ingress,request,t.manifestDigest());
+        if(permit==null)throw unavailable();
+        permit.verify(action,t,request,actor,ingress.bindingDigest(),t.manifestDigest(),b.authPin(),clock.instant());
+        if(recipient&&permit.recipientBroker()!=basis.recipientBroker())throw denied();
+        if(!basis.equals(ledger.statusBasis(ref,version,actor,b.authPin())))throw conflict();
+        return new StatusView(ref,version,basis.phase().name(),true,basis.approved(),basis.activated(),basis.preparedPages(),basis.finalPages(),
+                basis.committedPages(),basis.preparedDomains(),basis.effectiveDomains(),basis.failureStage(),basis.failureReason(),basis.withdrawnPermission());
+    }
+
     ManifestView preview(UUID ref,long version) {
         outside();var b=ready();var original=AuthzRequestScope.requireOriginalIngress();var incoming=AuthzRequestScope.requireCurrent();
         long actor=AuthzRequestScope.actorId();var rb=original.binding();
@@ -106,7 +169,7 @@ final class MarketingHrCaseWorkflow {
         if(ref==null||version<0||!"gateway".equals(rb.callerService())||!"marketing-content-service".equals(rb.audience())
                 ||!"GET".equals(rb.method())||!path.equals(rb.originalPath())||!path.equals(rb.targetPath())||rb.runId()!=null
                 ||rb.sessionId()!=null||incoming.context().runId()!=null||incoming.context().sessionId()!=null
-                ||incoming.snapshot().businessAdmin()||!(privateStation||rb.query().equals(standardQuery))
+                ||!com.bkanent.common.authz.HrRolePolicyEvidence.permitsVerified(incoming)||!(privateStation||rb.query().equals(standardQuery))
                 ||!HrHandoffCompletionEvidence.digest("").equals(rb.bodyHash()))throw denied();
         var exact=ledger.exact(ref);
         if(!Long.valueOf(exact.company()).equals(AuthzRequestScope.businessIdentity(AuthzContract.COMPANY_IDENTITY)))throw denied();
@@ -143,24 +206,10 @@ final class MarketingHrCaseWorkflow {
         var after=ledger.current(t);
         if(!at.equals(after))throw conflict();
         var items=new ArrayList<ManifestItem>();var families=new ArrayList<Family>();
-        var rows=Arrays.asList(at.manifest().split("\n",-1));int i=0;
-        if(!("HR_CASE_SET_V1:"+HrHandoffCompletionEvidence.caseKey(exact,t.originalStore())).equals(rows.get(i++)))throw conflict();
-        for(var d:Domain.values()){
-            if(i>=rows.size()||!rows.get(i++).matches(d.name()+":[0-9a-f]{64}"))throw conflict();
-            for(var fam:Family.values())if(fam.domain()==d){
-                if(i>=rows.size())throw conflict();
-                var two=rows.get(i++).split(":",-1);
-                if(two.length!=3||!fam.name().equals(two[0])||!two[1].matches("[a-f0-9]{64}")||!two[2].matches("[0-9]{1,2}"))throw conflict();
-                int count=Integer.parseInt(two[2]);if(count>64||i+count>rows.size()||items.size()+count>256)throw conflict();
-                families.add(fam);
-                for(int j=0;j<count;j++){
-                    var one=rows.get(i++).split(":",-1);
-                    if(one.length!=2||!one[0].matches("[a-f0-9]{64}")||!one[1].matches("[a-f0-9]{64}"))throw conflict();
-                    items.add(new ManifestItem(fam,one[0],one[1]));
-                }
-            }
+        for(var family:HrHandoffAuthorityRpc.parseManifest(t,at.manifest())){
+            families.add(family.family());
+            for(var item:family.items())items.add(new ManifestItem(family.family(),item.opaqueRef(),item.versionDigest()));
         }
-        if(i!=rows.size())throw conflict();
         var resources=new ArrayList<StationResource>();
         if(privateStation){
             var broker=AuthzRequestScope.requireBrokerIdentity();
@@ -182,11 +231,36 @@ final class MarketingHrCaseWorkflow {
         if (ledger.action(t,Action.RECIPIENT_ACCEPT)==null) liveCut(t,b);
         return user(b,Action.RECIPIENT_ACCEPT,t,ingress,request,t.manifestDigest());
     }
+    /** 现行原独审入口的后台用法：受理不是通过，不触发原同步全量准备。 */
+    MarketingHrCaseLedger.PendingReview beginBackgroundReview(Target t,UUID request,MarketingHrReviewIntentClient intent){
+        outside();var b=ready();var ingress=command(t,request,"approve",true);
+        if(intent==null||ledger.current(t).phase()!=MarketingHrCaseLedger.Phase.ACCEPTED)throw conflict();
+        var accepted=verifiedPast(t,Action.RECIPIENT_ACCEPT,t.manifestDigest(),b);
+        if(accepted.actor()!=t.source().receiver())throw conflict();
+        return intent.receive(t,ingress,accepted,storedSeal(t,Action.RECIPIENT_ACCEPT));
+    }
     MarketingHrCaseLedger.Version review(Target t,UUID request,boolean approve) {
         outside(); var b=ready(); var ingress=command(t,request,approve?"approve":"reject",true);
         var accept=ledger.action(t,Action.RECIPIENT_ACCEPT);
         if (accept==null || accept.actor()!=t.source().receiver()) throw conflict();
         var step=ledger.current(t).phase();
+        if(approve&&paged!=null){
+            var pending=ledger.pendingReview(t);
+            if(step==MarketingHrCaseLedger.Phase.ACCEPTED){
+                beginBackgroundReview(t,request,paged.intent);return ledger.current(t);
+            }
+            if(pending!=null){
+                if(!pending.receipt().request().equals(request)||pending.actor()!=ingress.actor()
+                        ||pending.status()!=MarketingHrCaseLedger.PendingStatus.VERIFIED
+                        ||(step!=MarketingHrCaseLedger.Phase.APPROVED&&step!=MarketingHrCaseLedger.Phase.APPLYING&&step!=MarketingHrCaseLedger.Phase.COMPLETE))throw conflict();
+                // 重复点击只读取当前原批准/原执行事实；只读短证不触发旧同步分支或新业务。
+                var original=verifiedPast(t,Action.INDEPENDENT_REVIEW,accept.digest(),b);
+                var read=b.auth().authorize(Action.REVIEW_RECEIPT_READ,t,ingress,request,original.digest());
+                if(read==null)throw unavailable();
+                read.verify(Action.REVIEW_RECEIPT_READ,t,request,ingress.actor(),ingress.bindingDigest(),original.digest(),b.authPin(),clock.instant());
+                return ledger.current(t);
+            }
+        }
         if(approve&&(step==MarketingHrCaseLedger.Phase.APPLYING||step==MarketingHrCaseLedger.Phase.COMPLETE)){
             // 此请求可能是上次事务提交后丢失响应；精确回读不要求已移交的旧经办仍有同一清单。
             var earlier=requireCommittedAuthority(t).decision();
@@ -285,7 +359,7 @@ final class MarketingHrCaseWorkflow {
         if(broker!=verifyStored(t,Action.INDEPENDENT_REVIEW,accept.digest(),b,review,r.wire()).recipientBroker()
                 ||broker!=verifyStored(t,Action.ACTIVATE,prior,b,activation,x.wire()).recipientBroker())throw denied();
     }
-    private static Map<Domain,String> archivedSourceDigests(MarketingHrCaseLedger.Version v) {
+    static Map<Domain,String> archivedSourceDigests(MarketingHrCaseLedger.Version v) {
         var out=new EnumMap<Domain,String>(Domain.class);
         for (var d:Domain.values()) {
             var rows=Arrays.stream(v.manifest().split("\n",-1)).filter(row->row.matches(d.name()+":[0-9a-f]{64}")).toList();
@@ -345,8 +419,7 @@ final class MarketingHrCaseWorkflow {
             }
         }
         var stable=actionDigest(action,t,ingress.actor(),request,previous);
-        var wire=String.join("\n",signed.originalRequestDigest(),Long.toString(signed.issued()),Long.toString(signed.expires()),
-                signed.previousStep(),signed.keyId(),signed.signature(),Long.toString(signed.recipientBroker()));
+        var wire=authorityWire(signed);
         if(action!=Action.ACTIVATE)return ledger.recordUser(t,action,ingress.actor(),request,stable,wire);
         var marketing=b.domains().get(Domain.MARKETING).port();
         var fence=marketing.activationFence(t,ledger.current(t).manifest(),
@@ -359,13 +432,18 @@ final class MarketingHrCaseWorkflow {
         try { return Long.parseLong(ledger.storedAuthority(t,a).split("\n",-1)[6]); }
         catch (IllegalArgumentException malformed) { throw denied(); }
     }
-    private static String actionDigest(Action action,Target t,long actor,UUID request,String prior) {
+    static String authorityWire(UserSeal signed){
+        return String.join("\n",signed.originalRequestDigest(),Long.toString(signed.issued()),Long.toString(signed.expires()),
+                signed.previousStep(),signed.keyId(),signed.signature(),Long.toString(signed.recipientBroker()));
+    }
+    static String actionDigest(Action action,Target t,long actor,UUID request,String prior) {
         return HrHandoffCompletionEvidence.digest(action.name()+"\n"+t.binding()+"\n"+actor+"\n"+request+"\n"+prior);
     }
     private MarketingHrCaseLedger.Cut liveCut(Target t,Bindings b) {
         var v=ledger.current(t);
         // 原店在首份真实归档已固定；各域仍就该原店验当前清单，Auth 会再核真实原店历史及双方资格。
-        var current=sealed(t.source(),t.originalStore(),b);
+        // 冻结后复核必须使用本案实际版本；候选草图版本不能把本轮已准备成员误作旧案待释放。
+        var current=sealed(t.source(),t.originalStore(),b,false,t);
         if (!v.manifest().equals(current.manifest()) || !t.manifestDigest().equals(current.hash())) {
             // 只有完整且验签的新实况证明发生变化；哪怕一个来源不可用都不以超时宣判漂移。
             ledger.markSourceDrift(t);
@@ -374,7 +452,9 @@ final class MarketingHrCaseWorkflow {
         return current;
     }
     private MarketingHrCaseLedger.Cut sealed(CaseSource c,long store,Bindings b) {return sealed(c,store,b,false);}
-    private MarketingHrCaseLedger.Cut sealed(CaseSource c,long store,Bindings b,boolean diagnostic) {
+    private MarketingHrCaseLedger.Cut sealed(CaseSource c,long store,Bindings b,boolean diagnostic) {return sealed(c,store,b,diagnostic,null);}
+    private MarketingHrCaseLedger.Cut sealed(CaseSource c,long store,Bindings b,boolean diagnostic,Target frozen) {
+        if(frozen!=null&&(!frozen.source().equals(c)||frozen.originalStore()!=store))throw conflict();
         var src=new EnumMap<Domain,String>(Domain.class); var bytes=new ArrayList<String>(); var seen=new HashSet<String>(); var paired=new ArrayList<SourceSeal>();
         var exact=HrHandoffCompletionEvidence.caseKey(c,store); bytes.add("HR_CASE_SET_V1:"+exact);
         RuntimeException firstFailure=null;
@@ -382,7 +462,7 @@ final class MarketingHrCaseWorkflow {
             var endpoint=b.domains().get(d); var challenge=UUID.randomUUID();
             final SourceSeal proof;
             try {
-                proof=endpoint.port().read(c,store,challenge);
+                proof=frozen==null?endpoint.port().read(c,store,challenge):endpoint.port().readCurrent(frozen,challenge);
                 if(proof==null)throw unavailable();
                 proof.verify(d,exact,challenge,endpoint.pin(),clock.instant());
             } catch(RuntimeException blocked){
@@ -396,7 +476,7 @@ final class MarketingHrCaseWorkflow {
             for (var f:proof.cuts()) {
                 bytes.add(f.family().name()+":"+f.coverageRevision()+":"+f.items().size());
                 for (var item:f.items()) {
-                    if (!seen.add(item.opaqueRef()) || seen.size()>256) throw conflict();
+                    if (!seen.add(item.opaqueRef())) throw conflict();
                     bytes.add(item.opaqueRef()+":"+item.versionDigest());
                 }
             }
@@ -469,6 +549,8 @@ final class MarketingHrCaseWorkflow {
         default ActivationFence activationFence(Target t,String manifest,String prepared,long broker){return ActivationFence.NONE;}
         // 实现只有核完整受管生命周期和本案真实写能力才可签发；未知无成功票。
         SourceSeal read(CaseSource exact,long store,UUID challenge);
+        // 现版由协调器的真实冻结账确定；缺现版接线不能用候选草图冒充。
+        default SourceSeal readCurrent(Target target,UUID challenge) { throw unavailable(); }
         default HrHandoffAuthorityRpc.RightsSeal verifyRecipient(Target target,SourceSeal source) { throw unavailable(); }
         DomainReceipt execute(WorkOrder order);
         default DomainReceipt executeVerified(WorkOrder order,UserSeal actual,String preparedReceipt) { return execute(order); }
@@ -511,7 +593,7 @@ class MarketingHrCaseWorkflowConfiguration {
     MarketingHrCaseWorkflow marketingHrCaseWorkflow(JdbcTemplate jdbc,Environment env,MarketingHrCustomerOriginLookup customer,
             ObjectProvider<MarketingHrCaseWorkflow.Bindings> authoritativeBindings,
             ObjectProvider<com.bkanent.marketing.campaign.MarketingHrInternalCaseMq> internalMq,
-            com.fasterxml.jackson.databind.ObjectMapper json) {
+            com.fasterxml.jackson.databind.ObjectMapper json,ObjectProvider<MarketingHrPagedCaseExecution> paged) {
         if (!"127.0.0.1".equals(env.getProperty("server.address"))) throw new IllegalStateException("正式交接候选只允许显式隔离回环");
         var ledger=new MarketingHrCaseLedger(jdbc,env.getRequiredProperty("handoff.hr-rehearsal.company-id",Long.class),internalMq.getIfAvailable(),
                         env.getProperty(HrHandoffStoreDraftJoin.REVIEW_SWITCH,Boolean.class,false));
@@ -525,8 +607,13 @@ class MarketingHrCaseWorkflowConfiguration {
             if(env.getProperty(com.bkanent.marketing.campaign.PublicationFollowUpEvidence.SWITCH,Boolean.class,false))
                 ledger.bindPublications(new MarketingHrPublicationV2FollowUp(jdbc,json,verifier));
         }
-        return new MarketingHrCaseWorkflow(ledger,customer,authoritativeBindings.getIfAvailable(),Clock.systemUTC(),env.getProperty(MarketingHrWorkflowSaveResponsibility.SWITCH,Boolean.class,false),
+        var workflow=new MarketingHrCaseWorkflow(ledger,customer,authoritativeBindings.getIfAvailable(),Clock.systemUTC(),env.getProperty(MarketingHrWorkflowSaveResponsibility.SWITCH,Boolean.class,false),
                 env.getProperty(HrHandoffStoreContinuation.SWITCH,Boolean.class,false),
                 env.getProperty("handoff.hr-rehearsal.marketing-completed-trade-case-enabled",Boolean.class,false));
+        if(env.getProperty(MarketingHrPagedCaseExecution.SWITCH,Boolean.class,false)){
+            var execution=paged.getIfAvailable();if(execution==null)throw new IllegalStateException("原正式交接后台执行配置不完整");
+            workflow.bindPagedExecution(execution);
+        }
+        return workflow;
     }
 }

@@ -40,6 +40,14 @@ public final class AuthzCanonicalHash {
 
     /** Digest of all three signed Auth facts for a bounded downstream service request proof. */
     public static String signedResponseHash(AuthzResponse response) {
+        String original=baseSignedResponseHash(response);
+        var policy=response.hrRolePolicy();
+        if(policy==null)return original; // 未 opt-in 原签名与摘要完全不变。
+        AuthzContract.require(policy.signature()!=null);
+        return digest(encode("signed-response-hr-role-policy-v1",Arrays.asList(original,policy.originalResponseHash(),policy.issued(),policy.expires(),policy.keyId(),policy.signature())));
+    }
+
+    static String baseSignedResponseHash(AuthzResponse response) {
         AuthzContract.require(response != null && response.snapshot().signature() != null
                 && response.context().signature() != null && response.freshness().signature() != null);
         return digest(encode("signed-response-v1", Arrays.asList(snapshotHash(response.snapshot()),

@@ -41,11 +41,11 @@ public final class MarketingHrSuccessorMember {
                     h.outgoing_user_id,h.receiver_user_id,h.receiver_broker_id,LOWER(HEX(o.content_digest))
                FROM marketing_hr_trade_draft_handler h JOIN marketing_hr_trade_draft_store_origin o ON o.draft_id=h.old_draft_id
                  AND o.revision_no=h.old_revision AND o.author_user_id=h.outgoing_user_id AND o.company_id=h.company_id AND o.store_id=h.original_store
-               JOIN marketing_hr_bundle_member b ON b.case_ref=h.case_ref AND b.version_no=h.case_version
+               JOIN %s b ON b.case_ref=h.case_ref AND b.version_no=h.case_version
                  AND b.member_kind='TRADE_DRAFT' AND b.member_id=h.old_draft_id AND b.member_effect IS NOT NULL
                JOIN marketing_trade_draft d ON d.draft_id=h.old_draft_id AND d.actor_user_id=o.author_user_id AND d.current_revision=h.old_revision
               WHERE h.old_draft_id=?
-             """,(r,n)->new Head("TRADE_DRAFT",id,UUID.fromString(r.getString(1)),r.getLong(2),r.getString(3),r.getString(4),r.getString(5),r.getLong(6),
+             """.formatted(MarketingHrPagedReceipt.memberRelation(jdbc)),(r,n)->new Head("TRADE_DRAFT",id,UUID.fromString(r.getString(1)),r.getLong(2),r.getString(3),r.getString(4),r.getString(5),r.getLong(6),
                  r.getLong(7),r.getLong(8),r.getLong(9),r.getLong(10),r.getString(11),1),id);
         if(rows.size()>1)throw conflict();return rows.isEmpty()?null:rows.get(0);
     }
@@ -128,15 +128,14 @@ public final class MarketingHrSuccessorMember {
         throw conflict();
     }
     List<String> candidates(String kind,long actor,String firstSql){
-        var ids=jdbc.queryForList(firstSql+" UNION SELECT resource_id AS member FROM marketing_hr_successor_transition WHERE resource_kind=? AND receiver_user=? ORDER BY member LIMIT 65",
+        var ids=com.bkanent.common.authz.HrHandoffJdbcPages.list(jdbc,firstSql+" UNION SELECT resource_id AS member FROM marketing_hr_successor_transition WHERE resource_kind=? AND receiver_user=? ORDER BY member /* HR_PAGE */",
             String.class,actor,kind,actor);
-        if(ids.size()>64)throw conflict();
         return ids;
     }
     List<String> caseIds(String kind,Target t){
-        return jdbc.queryForList("""
+        return com.bkanent.common.authz.HrHandoffJdbcPages.list(jdbc,"""
             SELECT resource_id FROM marketing_hr_successor_transition WHERE resource_kind=? AND case_ref=? AND case_version=?
-                 AND target_digest=? AND member_effect IS NOT NULL ORDER BY resource_id LIMIT 65
+                 AND target_digest=? AND member_effect IS NOT NULL ORDER BY resource_id /* HR_PAGE */
             """,String.class,kind,t.source().caseRef().toString(),t.version(),t.binding());
     }
     String localForCase(String kind,String id,Target t){

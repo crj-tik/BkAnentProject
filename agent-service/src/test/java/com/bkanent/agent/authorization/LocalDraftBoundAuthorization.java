@@ -53,6 +53,36 @@ public final class LocalDraftBoundAuthorization {
         this.identities = Map.copyOf(identities);
     }
 
+    /** Isolated signed ingress plus real binding verification. No live HTTP or Auth RPC is implied. */
+    public AutoCloseable openWithVerifiedIngress(String run,String requestId,String executionHash,byte[] body){
+        String algo=AuthzContract.ALGORITHM;long now=clock.instant().getEpochSecond();
+        byte[] bytes=new byte[32];RANDOM.nextBytes(bytes);String ingressNonce=Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
+        String path="/agent/supervisor/marketing-draft-runs/"+run+"/commands",credential="synthetic-local-draft-ingress";
+        var inbound=new com.bkanent.common.authz.RequestBinding("gateway",CALLER,"POST",path,path,List.of(),java.util.UUID.randomUUID().toString(),
+                null,null,AuthzCanonicalHash.bodyHash(body),POLICY,ingressNonce,now,now+25);
+        var snapshot=AuthzSignature.sign(new AuthorizationSnapshot(actor,1,1,false,permissions,null,identities,algo,AUTH_KEY_ID,null),authority.getPrivate());
+        String ph=AuthzCanonicalHash.snapshotHash(snapshot),initialHash=AuthzCanonicalHash.resolveRequestHash(credential,inbound);
+        var initialContext=AuthzSignature.sign(new AuthorizationContext(actor,1,0,ph,permissions,CALLER,inbound.requestId(),null,null,POLICY,
+                initialHash,ingressNonce,now,now+30,now+30,identities,algo,AUTH_KEY_ID,null),authority.getPrivate());
+        var initialFresh=AuthzSignature.sign(new AuthzFreshness(actor,1,0,AuthorizationStatus.ACTIVE,ph,now,now+25,ingressNonce,
+                algo,AUTH_KEY_ID,null),authority.getPrivate());
+        var incoming=new AuthzResponse(snapshot,initialContext,initialFresh);var keys=Map.of(AUTH_KEY_ID,authority.getPublic());
+        com.bkanent.common.authz.AuthzWireCodec.verifyIngress(incoming,inbound,credential,CALLER,"POST",path,List.of(),body,keys,clock.instant());
+        var initial=AuthorizationSession.fromEntry(incoming,CALLER,new AuthorizationSession.ResponseCorrelation(inbound.requestId(),initialHash,ingressNonce),cache,keys,clock);
+        RANDOM.nextBytes(bytes);String boundNonce=Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
+        var binding=new ExecutionBinding(CALLER,actor,run,sessionId,permissions,initialHash,executionHash,POLICY,requestId,boundNonce,now,now+25,algo);
+        String boundHash=AuthzCanonicalHash.executionBindingRequestHash(incoming,binding);
+        var context=AuthzSignature.sign(new AuthorizationContext(actor,1,0,ph,permissions,CALLER,requestId,run,sessionId,POLICY,boundHash,
+                boundNonce,now,now+30,now+30,identities,algo,AUTH_KEY_ID,null),authority.getPrivate());
+        var fresh=AuthzSignature.sign(new AuthzFreshness(actor,1,0,AuthorizationStatus.ACTIVE,ph,now,now+25,boundNonce,algo,AUTH_KEY_ID,null),authority.getPrivate());
+        var verified=new AuthzResponse(snapshot,context,fresh);
+        AuthzSignature.verifyExecutionBindingResponse(incoming,binding,verified,keys,clock.instant());
+        var bound=AuthorizationSession.fromEntry(verified,CALLER,new AuthorizationSession.ResponseCorrelation(requestId,boundHash,boundNonce),cache,keys,clock);
+        var entry=new AgentAuthorizationScope.Entry(incoming,inbound,initial);
+        entry.installBoundSession(bound,binding,AuthzCanonicalHash.executionBindingTupleHash(incoming,binding));
+        return AgentAuthorizationScope.open(entry);
+    }
+
     public AutoCloseable open(String run, String requestId, String executionHash) {
         return open(run, requestId, executionHash, permissions);
     }

@@ -31,7 +31,7 @@ final class MarketingHrTradeDraftOrigin {
         var a=AuthzRequestScope.requireCurrent(); var c=a.context();
         var store=c.orgStoreId(); var broker=c.businessIdentities().get("BROKER");
         if (store==null || store<=0 || broker==null || broker<=0 || !Long.valueOf(company).equals(c.companyId()) || c.departmentId()!=null
-                || actor!=AuthzRequestScope.actorId() || a.snapshot().businessAdmin() || !AuthzRequestScope.hasOperation(MarketingDraftWorkflowHandler.WRITE)) return;
+                || actor!=AuthzRequestScope.actorId() || !com.bkanent.common.authz.HrRolePolicyEvidence.permitsVerified(a) || !AuthzRequestScope.hasOperation(MarketingDraftWorkflowHandler.WRITE)) return;
         final RequestBinding original;
         // 普通内部保存不含 Gateway 原始输入，仍正常保存，但不记前向原店证。
         try { original=AuthzRequestScope.requireOriginalIngress().binding(); }

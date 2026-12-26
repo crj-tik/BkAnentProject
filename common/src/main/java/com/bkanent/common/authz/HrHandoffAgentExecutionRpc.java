@@ -45,7 +45,7 @@ public interface HrHandoffAgentExecutionRpc {
     record Order(Effect effect,Target target,String manifest,String approved,String source,UUID nonce,long issued,long expires,
                  String signer,UserSeal accept,UserSeal review,UserSeal activation,Map<Domain,String> prepares,String signature) implements Serializable {
         public Order {
-            if(effect==null||target==null||manifest==null||manifest.length()>80000||!hash(approved)||!hash(source)||nonce==null
+            if(effect==null||target==null||manifest==null||!hash(approved)||!hash(source)||nonce==null
                     ||signer==null||accept==null||review==null||prepares==null)throw denied();
             prepares=Map.copyOf(prepares);
         }

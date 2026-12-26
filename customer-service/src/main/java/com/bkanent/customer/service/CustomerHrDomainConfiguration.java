@@ -21,8 +21,10 @@ import org.springframework.jdbc.core.JdbcTemplate;
         CustomerHrLifecycleCoverage.SWITCH,"handoff.hr-rehearsal.customer-creation-coverage-enabled"},havingValue="true")
 class CustomerHrDomainConfiguration {
     private static final String P="handoff.hr-rehearsal.case-authority.";
+    record NativeSource(long company,Pin market,Pin auth,Pin customer,PrivateKey key,HrHandoffCustomerOriginReader source,
+                        CustomerHrResponsibilityCas writer,Clock clock){}
     @Bean
-    ServiceBean<HrHandoffCustomerDomainRpc> customerHrCaseDomain(JdbcTemplate jdbc,Environment env,ApplicationContext ctx,
+    NativeSource customerHrNativeSource(JdbcTemplate jdbc,Environment env,
             CustomerInquiryCommandReceiptStore receipts,CustomerHrCaseBusinessFence actualFence,CustomerReminderProperties reminder) {
         HandoffIsolatedAdminSupport.requireLoopback(env);
         HrHandoffManagedStorage.require(jdbc.getDataSource(),HrHandoffManagedStorage.Domain.CUSTOMER);
@@ -34,8 +36,13 @@ class CustomerHrDomainConfiguration {
         var source=new HrHandoffCustomerOriginReader(jdbc,clock,company,market.id(),market.key(),customer.id(),key,receipts)
                 .completedResponsibility(actualFence);
         var writer=new CustomerHrResponsibilityCas(jdbc,company,market,auth,source.nativeOwnerCasAuthority(),clock,actualFence);
+        return new NativeSource(company,market,auth,customer,key,source,writer,clock);
+    }
+    @Bean
+    ServiceBean<HrHandoffCustomerDomainRpc> customerHrCaseDomain(NativeSource nativeSource,ApplicationContext ctx){
         var service=new ServiceBean<HrHandoffCustomerDomainRpc>(ctx);
-        service.setInterface(HrHandoffCustomerDomainRpc.class);service.setRef(provider(company,market,auth,customer,key,source,writer,clock));
+        service.setInterface(HrHandoffCustomerDomainRpc.class);service.setRef(provider(nativeSource.company(),nativeSource.market(),nativeSource.auth(),
+                nativeSource.customer(),nativeSource.key(),nativeSource.source(),nativeSource.writer(),nativeSource.clock()));
         service.setGroup(HrHandoffCustomerDomainRpc.GROUP);service.setVersion(HrHandoffCustomerDomainRpc.VERSION);service.setRegister(false);
         service.setSerialization("fastjson2ctor");service.setPreferSerialization("fastjson2ctor");return service;
     }

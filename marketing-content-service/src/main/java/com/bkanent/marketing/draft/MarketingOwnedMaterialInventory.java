@@ -62,6 +62,17 @@ public final class MarketingOwnedMaterialInventory {
                 owner, owner, owner, after == null ? "" : after, limit));
     }
 
+    /** 正式交接同一串行快照内盘点全量；普通素材列表的原技术游标不变。 */
+    public static List<Entry> readForHr(JdbcTemplate jdbc,long owner) {
+        if(owner<1||!TransactionSynchronizationManager.isActualTransactionActive()
+                ||!Integer.valueOf(java.sql.Connection.TRANSACTION_SERIALIZABLE)
+                    .equals(TransactionSynchronizationManager.getCurrentTransactionIsolationLevel())) {
+            throw new IllegalArgumentException("正式交接盘点要求同一串行事务");
+        }
+        return List.copyOf(com.bkanent.common.authz.HrHandoffJdbcPages.query(jdbc,
+                SOURCE.formatted("", "", "")+" ORDER BY inventory_ref /* HR_PAGE */",ENTRY,owner,owner,owner));
+    }
+
     public static List<Entry> readExact(JdbcTemplate jdbc,long owner,UUID image) {
         if(owner<1||image==null)throw new IllegalArgumentException("不合法的确切素材");
         String id=image.toString();

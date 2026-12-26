@@ -28,6 +28,8 @@ public final class CustomerHrCaseBusinessFence {
     private final Clock clock;
     private final boolean coldVisibilityDiagnostic;
     private CustomerHrCaseAdmission admission;
+    private CustomerHrPartialPreparation partial;
+    void bindPartial(CustomerHrPartialPreparation value){if(partial!=null)throw denied();partial=java.util.Objects.requireNonNull(value);}
     void bindAdmission(CustomerHrCaseAdmission source){this.admission=source;}
     CustomerHrCaseAdmission nativeAdmission(){return admission;}
     public void lockNativeAdmission(){if(admission!=null)admission.lockSignedActor();}
@@ -58,8 +60,12 @@ public final class CustomerHrCaseBusinessFence {
         check(kind,resource,owner,broker,false);
     }
     void releaseReservationIfSafe(String kind,long resource) {
+        releaseReservationIfSafe(kind,resource,new java.util.HashMap<>());
+    }
+    void releaseReservationIfSafe(String kind,long resource,Map<String,ReleaseProof> verified) {
         if (!org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()
                 || org.springframework.transaction.support.TransactionSynchronizationManager.isCurrentTransactionReadOnly()) throw denied();
+        if(partial!=null)partial.allowResources(kind,List.of(resource));
         var holds=jdbc.query("""
                 SELECT h.case_ref,h.version_no,p.target_digest,p.receipt_id FROM customer_hr_case_reservation h
                 JOIN customer_hr_case_prepared p ON p.case_ref=h.case_ref AND p.version_no=h.version_no
@@ -67,25 +73,124 @@ public final class CustomerHrCaseBusinessFence {
                 """,(r,n)->new Row(UUID.fromString(r.getString(1)),r.getLong(2),r.getString(3),r.getString(4),0,0),kind,resource);
         if (holds.isEmpty()) return;
         if (holds.size()!=1) throw denied();
-        var held=holds.get(0);
-        var q=HrHandoffEffectiveVisibilityRpc.Query.sign(HrHandoffEffectiveVisibilityRpc.Purpose.RELEASE_PREPARED,Domain.CUSTOMER,
-                held.ref(),held.version(),held.target(),held.receipt(),clock.instant(),id,key);
-        var signed=marketing.check(q);
-        if (signed==null) throw denied();
-        signed.verify(q,pin,clock.instant());
-        if (jdbc.update("DELETE FROM customer_hr_case_reservation WHERE resource_kind=? AND resource_id=? AND case_ref=? AND version_no=?",
-                kind,resource,held.ref().toString(),held.version())!=1) throw denied();
+        releaseExact(kind,resource,holds.get(0),verified);
+    }
+    record ReleaseProof(HrHandoffEffectiveVisibilityRpc.Query query,HrHandoffEffectiveVisibilityRpc.Proof proof){}
+    void releaseReservationPageIfSafe(String kind,List<Long> resources,Map<String,ReleaseProof> verified){
+        if(!org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()
+                ||org.springframework.transaction.support.TransactionSynchronizationManager.isCurrentTransactionReadOnly()
+                ||resources.isEmpty()||resources.size()>com.bkanent.common.authz.HrHandoffJdbcPages.PAGE_SIZE
+                ||(!"PROFILE".equals(kind)&&!"INQUIRY".equals(kind))
+                ||resources.stream().anyMatch(i->i==null||i<=0)
+                ||!resources.equals(resources.stream().distinct().sorted().toList()))throw denied();
+        if(partial!=null)partial.allowResources(kind,resources);
+        // 原档、原咨询已先按相同实ID顺序锁定；只查当前这页预约锁，保留原旧案中央释放凭证。
+        String markers=String.join(",",java.util.Collections.nCopies(resources.size(),"?"));
+        var args=new java.util.ArrayList<Object>();args.add(kind);args.addAll(resources);
+        record Held(long resource,Row row){}
+        var holds=jdbc.query("""
+                SELECT h.resource_id,h.case_ref,h.version_no,p.target_digest,p.receipt_id FROM customer_hr_case_reservation h
+                JOIN customer_hr_case_prepared p ON p.case_ref=h.case_ref AND p.version_no=h.version_no
+                WHERE h.resource_kind=? AND h.resource_id IN (
+                """+markers+") ORDER BY h.resource_id FOR UPDATE",(r,n)->new Held(r.getLong(1),
+                    new Row(UUID.fromString(r.getString(2)),r.getLong(3),r.getString(4),r.getString(5),0,0)),args.toArray());
+        var byId=new java.util.HashMap<Long,Row>();
+        for(var h:holds){
+            if(!resources.contains(h.resource())||byId.putIfAbsent(h.resource(),h.row())!=null)throw denied();
+        }
+        for(long resource:resources){
+            var held=byId.get(resource);if(held==null)continue;
+            releaseExact(kind,resource,held,verified);
+        }
+    }
+    private void releaseExact(String kind,long resource,Row held,Map<String,ReleaseProof> verified){
+        String binding=held.ref()+"\n"+held.version()+"\n"+held.target()+"\n"+held.receipt();
+        var prior=verified.get(binding);
+        if(prior==null){
+            var q=HrHandoffEffectiveVisibilityRpc.Query.sign(HrHandoffEffectiveVisibilityRpc.Purpose.RELEASE_PREPARED,Domain.CUSTOMER,
+                    held.ref(),held.version(),held.target(),held.receipt(),clock.instant(),id,key);
+            var signed=marketing.check(q);if(signed==null)throw denied();
+            signed.verify(q,pin,clock.instant());
+            prior=new ReleaseProof(q,signed);verified.put(binding,prior);
+        }else{
+            // 仅当前事务同一原案的确切释放凭证可复用，每项仍核原签名、期限和精确预约行。
+            prior.proof().verify(prior.query(),pin,clock.instant());
+        }
+        if(jdbc.update("DELETE FROM customer_hr_case_reservation WHERE resource_kind=? AND resource_id=? AND case_ref=? AND version_no=?",
+                kind,resource,held.ref().toString(),held.version())!=1)throw denied();
+    }
+    private String actualHistory(){
+        String old="""
+                SELECT f.resource_kind,f.resource_id,e.case_ref,e.version_no,e.target_digest,e.receipt_id,
+                       f.original_owner,f.original_broker,f.next_owner,f.next_broker,e.applied_seq
+                FROM customer_hr_case_fence f JOIN customer_hr_case_effect e ON e.case_ref=f.case_ref AND e.version_no=f.version_no
+                """;
+        if(partial==null)return old;
+        return old+"""
+                UNION ALL
+                SELECT f.resource_kind,f.resource_id,e.case_ref,e.version_no,e.target_digest,e.receipt_id,
+                       f.original_owner,f.original_broker,f.next_owner,f.next_broker,e.applied_seq
+                FROM customer_hr_committed_resource f JOIN customer_hr_case_effect e ON e.case_ref=f.case_ref AND e.version_no=f.version_no
+                """;
+    }
+    private void requireNoLocalPartialEffect(String kind,List<Long> resources,boolean inList){
+        if(partial==null)return;
+        var args=new java.util.ArrayList<Object>();args.add(kind);args.addAll(resources);
+        String placeholders=String.join(",",java.util.Collections.nCopies(resources.size(),"?"));
+        boolean pending=Boolean.TRUE.equals(jdbc.queryForObject("SELECT EXISTS(SELECT 1 FROM customer_hr_committed_resource r"
+                +" LEFT JOIN customer_hr_case_effect e ON e.case_ref=r.case_ref AND e.version_no=r.version_no"
+                +" WHERE r.resource_kind=? AND r.resource_id IN ("+placeholders+") AND e.case_ref IS NULL)",Boolean.class,args.toArray()));
+        if(pending){if(inList)throw new PendingResource();throw denied();}
     }
     List<CustomerHrCompletedLineage.Hop> completedResponsibility(String kind,long resource,Map<String,Boolean> verified) {
         if (resource<=0 || (!"PROFILE".equals(kind) && !"INQUIRY".equals(kind) && !"PROJECT".equals(kind))) throw denied();
+        requireNoLocalPartialEffect(kind,List.of(resource),false);
         var hops=jdbc.query("""
-                SELECT e.case_ref,e.version_no,e.target_digest,e.receipt_id,
-                       f.original_owner,f.original_broker,f.next_owner,f.next_broker
-                FROM customer_hr_case_fence f JOIN customer_hr_case_effect e ON e.case_ref=f.case_ref AND e.version_no=f.version_no
-                WHERE f.resource_kind=? AND f.resource_id=? ORDER BY e.applied_seq LIMIT 17
-                """,(r,n)->new CustomerHrCompletedLineage.Hop(UUID.fromString(r.getString(1)),r.getLong(2),r.getString(3),r.getString(4),
+                SELECT case_ref,version_no,target_digest,receipt_id,original_owner,original_broker,next_owner,next_broker
+                FROM (
+                """+actualHistory()+") h WHERE resource_kind=? AND resource_id=? ORDER BY applied_seq LIMIT 17",(r,n)->new CustomerHrCompletedLineage.Hop(UUID.fromString(r.getString(1)),r.getLong(2),r.getString(3),r.getString(4),
                         new CustomerHrCompletedLineage.Party(r.getLong(5),r.getLong(6)),
                         new CustomerHrCompletedLineage.Party(r.getLong(7),r.getLong(8))),kind,resource);
+        verifyCompletedHops(hops,verified);
+        return List.copyOf(hops);
+    }
+    Map<Long,List<CustomerHrCompletedLineage.Hop>> completedResponsibilityBatch(String kind,List<Long> resources,Map<String,Boolean> verified){
+        if(resources.isEmpty()||resources.size()>com.bkanent.common.authz.HrHandoffJdbcPages.PAGE_SIZE
+                ||resources.stream().anyMatch(n->n==null||n<=0)||java.util.Set.copyOf(resources).size()!=resources.size()
+                ||(!"PROFILE".equals(kind)&&!"INQUIRY".equals(kind)&&!"PROJECT".equals(kind)))throw denied();
+        String markers=String.join(",",java.util.Collections.nCopies(resources.size(),"?"));
+        var args=new java.util.ArrayList<Object>();args.add(kind);args.addAll(resources);
+        record ResourceHop(long resource,CustomerHrCompletedLineage.Hop hop){}
+        // 每个原项的历史边仍限定到第17项以拒绝超限，既不漏原完成案也不扩大范围。
+        requireNoLocalPartialEffect(kind,resources,false);
+        var rows=jdbc.query("""
+                SELECT resource_id,case_ref,version_no,target_digest,receipt_id,original_owner,original_broker,next_owner,next_broker
+                FROM (
+                    SELECT f.resource_id,f.case_ref,f.version_no,f.target_digest,f.receipt_id,
+                        f.original_owner,f.original_broker,f.next_owner,f.next_broker,
+                        ROW_NUMBER() OVER (PARTITION BY f.resource_id ORDER BY f.applied_seq) AS item_hop
+                    FROM (
+                """+actualHistory()+") f WHERE f.resource_kind=? AND f.resource_id IN ("+markers+")) h WHERE item_hop<=17 ORDER BY resource_id,item_hop",
+                (r,n)->new ResourceHop(r.getLong(1),new CustomerHrCompletedLineage.Hop(UUID.fromString(r.getString(2)),
+                    r.getLong(3),r.getString(4),r.getString(5),new CustomerHrCompletedLineage.Party(r.getLong(6),r.getLong(7)),
+                    new CustomerHrCompletedLineage.Party(r.getLong(8),r.getLong(9)))),args.toArray());
+        var grouped=new java.util.LinkedHashMap<Long,List<CustomerHrCompletedLineage.Hop>>();
+        for(long resource:resources)grouped.put(resource,new java.util.ArrayList<>());
+        for(var row:rows){
+            var hops=grouped.get(row.resource());if(hops==null)throw denied();hops.add(row.hop());
+        }
+        for(var pair:grouped.entrySet()){
+            verifyCompletedHops(pair.getValue(),verified);
+            pair.setValue(List.copyOf(pair.getValue()));
+        }
+        return Map.copyOf(grouped);
+    }
+    Runnable completedEffectProof(Target t,String receipt){
+        var q=HrHandoffEffectiveVisibilityRpc.Query.sign(Domain.CUSTOMER,t.source().caseRef(),t.version(),t.binding(),receipt,clock.instant(),id,key);
+        var result=checkedVisibilityRpc(q);if(result==null)throw denied();
+        result.verify(q,pin,clock.instant());return ()->result.verify(q,pin,clock.instant());
+    }
+    private void verifyCompletedHops(List<CustomerHrCompletedLineage.Hop> hops,Map<String,Boolean> verified){
         if(hops.size()>16)throw denied();
         for(var hop:hops) {
             // 只有中央确认四域全部生效才接受旧案责任；本域本地写入不能单独成为完成证。
@@ -97,29 +202,20 @@ public final class CustomerHrCaseBusinessFence {
             p.verify(q,pin,clock.instant());
             verified.put(bound,Boolean.TRUE);
         }
-        return List.copyOf(hops);
     }
     boolean sameCompletedHolder(String kind,long resource,CustomerHrCompletedLineage.Party origin,CustomerHrCompletedLineage.Party current) {
         if(!origin.valid()||!current.valid())return false;
-        var cases=new java.util.HashSet<UUID>();
-        var expected=origin;
-        for(var hop:completedResponsibility(kind,resource,new java.util.HashMap<>())){
-            if(!hop.before().equals(expected)||!hop.after().valid()||hop.before().user()==hop.after().user()
-                    ||!cases.add(hop.ref()))return false;
-            expected=hop.after();
-        }
-        return expected.equals(current);
+        return CustomerHrCompletedLineage.matches(completedResponsibility(kind,resource,new java.util.HashMap<>()),origin,current);
     }
     private static final class PendingResource extends RuntimeException { }
     private record Row(UUID ref,long version,String target,String receipt,long owner,long broker) { }
     private boolean check(String kind,long resource,Long observedOwner,Long observedBroker,boolean inList) {
         if (resource<=0) throw denied();
         try {
+            requireNoLocalPartialEffect(kind,List.of(resource),inList);
             final var rows=jdbc.query("""
-                    SELECT f.case_ref,f.version_no,e.target_digest,e.receipt_id,f.next_owner,f.next_broker
-                    FROM customer_hr_case_fence f JOIN customer_hr_case_effect e ON e.case_ref=f.case_ref AND e.version_no=f.version_no
-                    WHERE f.resource_kind=? AND f.resource_id=? ORDER BY e.applied_seq DESC LIMIT 17
-                    """,(r,n)->new Row(UUID.fromString(r.getString(1)),r.getLong(2),r.getString(3),r.getString(4),r.getLong(5),r.getLong(6)),kind,resource);
+                    SELECT case_ref,version_no,target_digest,receipt_id,next_owner,next_broker FROM (
+                    """+actualHistory()+") h WHERE resource_kind=? AND resource_id=? ORDER BY applied_seq DESC LIMIT 17",(r,n)->new Row(UUID.fromString(r.getString(1)),r.getLong(2),r.getString(3),r.getString(4),r.getLong(5),r.getLong(6)),kind,resource);
             if (rows.isEmpty()) return false;
             try {
                 if (rows.size()>16 || observedOwner==null || observedBroker==null || observedOwner!=rows.get(0).owner() || observedBroker!=rows.get(0).broker()) throw denied();

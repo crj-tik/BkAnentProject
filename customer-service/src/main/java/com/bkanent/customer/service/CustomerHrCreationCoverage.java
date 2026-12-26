@@ -145,7 +145,7 @@ public final class CustomerHrCreationCoverage {
                     && "/customers/registrations".equals(binding.originalPath())));
         boolean original=exactPath && "gateway".equals(binding.callerService()) && "customer-service".equals(binding.audience())
                 && "POST".equals(binding.method()) && binding.query().isEmpty();
-        boolean qualified=original && company!=null && broker!=null && org!=null && !auth.snapshot().businessAdmin()
+        boolean qualified=original && company!=null && broker!=null && org!=null && com.bkanent.common.authz.HrRolePolicyEvidence.permitsVerified(auth)
                 && AuthzRequestScope.hasOperation(operation);
         return new Frame(actor,company,broker,org,qualified,original?AuthzCanonicalHash.requestBindingHash(binding):null,
                 original?AuthzCanonicalHash.signedResponseHash(auth):null,original?binding.bodyHash():null);

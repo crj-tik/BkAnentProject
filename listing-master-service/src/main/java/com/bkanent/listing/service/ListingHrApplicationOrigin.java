@@ -32,7 +32,7 @@ final class ListingHrApplicationOrigin {
         var auth=AuthzRequestScope.requireCurrent();var scope=auth.context();
         Long store=scope.orgStoreId(),broker=scope.businessIdentities().get("BROKER");
         if(!Long.valueOf(company).equals(scope.companyId())||store==null||store<1||broker==null||broker<1||scope.departmentId()!=null
-                ||auth.snapshot().businessAdmin()||actor!=AuthzRequestScope.actorId())return;
+                ||!com.bkanent.common.authz.HrRolePolicyEvidence.permitsVerified(auth)||actor!=AuthzRequestScope.actorId())return;
         RequestBinding b;
         try{b=AuthzRequestScope.requireOriginalIngress().binding();}
         catch(AuthzException bad){if(bad.code()==AuthzErrorCode.PERMISSION_DENIED)return;throw bad;}

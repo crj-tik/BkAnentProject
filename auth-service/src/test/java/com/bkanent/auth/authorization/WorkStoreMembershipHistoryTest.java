@@ -46,6 +46,17 @@ class WorkStoreMembershipHistoryTest {
         assertThrows(AuthzException.class,()->HrHandoffAuthorityConfiguration.requireHandledFamilies(covered,java.util.Set.of(read,"listing.read.all")::contains));
         assertThrows(AuthzException.class,()->HrHandoffAuthorityConfiguration.requireHandledFamilies(covered,java.util.Set.of(cancel,"listing.read.all")::contains));
     }
+    @Test
+    void sharedRecipientRuleRequiresOriginalListingReadAndBothAppointmentOperations() {
+        // 仅核已知现行预约能力，不从角色名称或完整来源推导写权。
+        var family=HrHandoffCompletionEvidence.Family.LISTING_APPOINTMENTS_AND_OTHER_WORK;
+        var cut=new HrHandoffCompletionEvidence.FamilyCut(family,HrHandoffCompletionEvidence.digest("fixture-coverage"),
+                java.util.List.of(new HrHandoffCompletionEvidence.Item(HrHandoffCompletionEvidence.digest("fixture-item"),HrHandoffCompletionEvidence.digest("fixture-revision"))));
+        var actual=java.util.Set.of("listing.viewing.appointment.read.own","listing.viewing.appointment.cancel.own");
+        assertDoesNotThrow(()->HrHandoffAuthorityConfiguration.requireRecipientOperations(null,java.util.List.of(cut),actual::contains,true));
+        assertThrows(AuthzException.class,()->HrHandoffAuthorityConfiguration.requireRecipientOperations(null,java.util.List.of(cut),actual::contains,false));
+        assertThrows(AuthzException.class,()->HrHandoffAuthorityConfiguration.requireRecipientOperations(null,java.util.List.of(cut),"listing.viewing.appointment.read.own"::equals,true));
+    }
     private JdbcTemplate jdbc;
     private AuthorizationRepository repository;
     private OrganizationManagementService org;
@@ -1093,6 +1104,13 @@ class WorkStoreMembershipHistoryTest {
     }
 
     @Test void finalizeScopeUsesAnExactAuditedGrantAndNeverBorrowsAnOldCase() throws Exception {
+        verifyFinalizeScopeFixture(false);
+    }
+    @Test void currentPendingReviewAndPagedAuthorityUseTheirOwnOriginalScopeFixture() throws Exception {
+        Assumptions.assumeTrue(System.getenv("BK_HANDOFF_REAL_CASE_BRIDGE")==null);
+        verifyFinalizeScopeFixture(true);
+    }
+    private void verifyFinalizeScopeFixture(boolean reviewOnly) throws Exception {
         jdbc.execute(Files.readString(Path.of("../sql/migrations/20261215_auth_handoff_finalize_scope_grant.sql"))
                 .replace(" CHARACTER SET ascii COLLATE ascii_bin", "").replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4", ""));
         jdbc.update("INSERT INTO auth_org_unit(id,org_code,org_name,org_type,parent_id) VALUES (105,'D105','合成部门','DEPARTMENT',100)");
@@ -1209,6 +1227,12 @@ class WorkStoreMembershipHistoryTest {
                 hrOriginal.originalDigest(),hrOriginal.prior(),hrAuth,actual));
         assertThrows(AuthzException.class,()->hr.authorize(hrReviewerRequest(authority,nonMarketing,actual,2,hrTarget)));
         assertThrows(AuthzException.class,()->hr.authorize(hrReviewerRequest(authority,hrMarketing,actual,3,hrTarget)));
+        // 本地新增分页授权是另一独立用例；不抢占旧用例最初已签发的20秒真实上下文。
+        if(reviewOnly){
+            assertNull(bridge);
+            verifyReviewCommandFixture(authority,hrMarketing,actual,hrTarget,hrOriginal);
+            return;
+        }
         assertThrows(AuthzException.class,()->hr.authorize(hrReviewerRequest(authority,hrMarketing,actual,2,
                 new HrHandoffCompletionEvidence.Target(hrCase,102,1,"8".repeat(64)))));
         assertThrows(AuthzException.class,()->new HrHandoffAuthorityRpc.Request(HrHandoffCompletionEvidence.Action.INDEPENDENT_REVIEW,
@@ -1241,6 +1265,525 @@ class WorkStoreMembershipHistoryTest {
             jdbc.update("UPDATE auth_handoff_finalize_scope_grant SET revoked_at=NULL");
             jdbc.update("UPDATE auth_org_unit SET revision=2 WHERE id=101");
             assertThrows(AuthzException.class, () -> select.issue(subject,"scope",ticket.getPrivate()));
+        }
+    }
+
+    // 本地真实Auth仓库/实际配置范围的受控验收：合成 accept 签名样本，不冒称四域原生已实际承接。
+    private void verifyReviewCommandFixture(java.security.KeyPair authority,java.security.KeyPair marketing,Instant at,
+            HrHandoffCompletionEvidence.Target originalTarget,HrHandoffAuthorityRpc.Request reject) throws Exception {
+        jdbc.execute(Files.readString(Path.of("../sql/migrations/20261225_auth_hr_review_command.sql"))
+                .replace(" CHARACTER SET ascii COLLATE ascii_bin","").replace(" ENGINE=InnoDB",""));
+        for(var statement:Files.readString(Path.of("../sql/migrations/20261225_auth_hr_inventory_evidence.sql"))
+                .replace(" CHARACTER SET ascii COLLATE ascii_bin","").replace(" ENGINE=InnoDB","").split(";\s*\n"))
+            if(!statement.isBlank())jdbc.execute(statement);
+        var domainKeys=new java.util.EnumMap<HrHandoffCompletionEvidence.Domain,java.security.KeyPair>(HrHandoffCompletionEvidence.Domain.class);
+        var domainPins=new java.util.EnumMap<HrHandoffCompletionEvidence.Domain,HrHandoffCompletionEvidence.Pin>(HrHandoffCompletionEvidence.Domain.class);
+        var seals=new java.util.ArrayList<HrHandoffCompletionEvidence.SourceSeal>();
+        for(var domain:HrHandoffCompletionEvidence.Domain.values()){
+            var pair=java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();domainKeys.put(domain,pair);
+            var pin=new HrHandoffCompletionEvidence.Pin("test-"+domain.name(),pair.getPublic());domainPins.put(domain,pin);
+            var cuts=new java.util.ArrayList<HrHandoffCompletionEvidence.FamilyCut>();
+            for(var family:HrHandoffCompletionEvidence.Family.values())if(family.domain()==domain){
+                var items=new java.util.ArrayList<HrHandoffCompletionEvidence.Item>();
+                if(family==HrHandoffCompletionEvidence.Family.CUSTOMER_PROFILES)for(int i=1;i<=65;i++)
+                    items.add(new HrHandoffCompletionEvidence.Item(String.format("%064x",i),HrHandoffCompletionEvidence.digest("fixture-item:"+i)));
+                cuts.add(new HrHandoffCompletionEvidence.FamilyCut(family,HrHandoffCompletionEvidence.digest("fixture-coverage:"+family),items));
+            }
+            seals.add(new HrHandoffCompletionEvidence.SourceSeal(domain,HrHandoffCompletionEvidence.caseKey(originalTarget.source(),originalTarget.originalStore()),
+                java.util.UUID.randomUUID(),cuts,at.getEpochSecond(),at.getEpochSecond()+8,pin.id(),null));
+        }
+        String frozenManifest=HrHandoffAuthorityRpc.manifest(originalTarget.source(),originalTarget.originalStore(),seals);
+        var t=new HrHandoffCompletionEvidence.Target(originalTarget.source(),originalTarget.originalStore(),originalTarget.version(),
+                HrHandoffCompletionEvidence.digest(frozenManifest));
+        jdbc.update("INSERT INTO user_account(id,username,password_hash,display_name,role_code,tenant_code,business_admin) VALUES (6,'pending-review-recipient','test-only','test','UNKNOWN','test',0)");
+        jdbc.update("INSERT INTO auth_user_authorization_state(user_id,permission_revision,credential_epoch,status) VALUES (6,1,1,'ACTIVE')");
+        org.addPrimaryMember(admin,101,6);
+        jdbc.update("INSERT INTO auth_user_business_identity(user_id,identity_type,identity_id) VALUES (6,'BROKER',906)");
+        int previousMode=jdbc.queryForObject("SELECT role_only_mode FROM auth_authorization_policy WHERE policy_id=1",Integer.class);
+        jdbc.update("UPDATE auth_authorization_policy SET role_only_mode=1 WHERE policy_id=1");
+        try{
+            // 仅独立H2合成接手人，以原已存在的站内业务权限目录码配置真实角色。
+            jdbc.update("INSERT INTO auth_permission(permission_code,domain,operation,active,version) VALUES ('marketing.draft.write.own','marketing','draft.write.own',1,5)");
+            jdbc.update("INSERT INTO auth_role(id,role_code,role_name,active,assignable,deleted) VALUES (63,'HR_STATUS_RECEIVER_FIXTURE','fixture',1,1,0)");
+            jdbc.update("INSERT INTO auth_role_permission VALUES (63,'marketing.draft.write.own')");
+            jdbc.update("INSERT INTO auth_user_role(user_id,role_id,active) VALUES(6,63,1)");
+            var actual=repository.snapshot(2,at).orElseThrow();
+            assertTrue(actual.roleOnlyMode());
+            assertTrue(actual.hasPermission(MarketingHandoffOperations.FINALIZE,at));
+            var authPin=new HrHandoffCompletionEvidence.Pin("fixture-auth",authority.getPublic());
+            var marketingPin=new HrHandoffCompletionEvidence.Pin("hr-marketing-test",marketing.getPublic());
+            var ts=at.getEpochSecond();var key=java.util.UUID.randomUUID();
+            var accept0=new HrHandoffCompletionEvidence.UserSeal(HrHandoffCompletionEvidence.Action.RECIPIENT_ACCEPT,t.binding(),
+                    java.util.UUID.randomUUID(),6,906,"3".repeat(64),t.manifestDigest(),ts-1,ts+7,authPin.id(),null);
+            var accept=new HrHandoffCompletionEvidence.UserSeal(accept0.action(),accept0.target(),accept0.request(),accept0.actor(),accept0.recipientBroker(),
+                    accept0.originalRequestDigest(),accept0.previousStep(),accept0.issued(),accept0.expires(),accept0.keyId(),
+                    com.bkanent.common.security.ServiceIdentityCrypto.encodeSignature(com.bkanent.common.security.ServiceIdentityCrypto.sign(
+                    "bkanent:hr-handoff:completion:v1:auth:"+HrHandoffCompletionEvidence.purposeToken(accept0.action()),AuthzContract.ALGORITHM,accept0.bytes(),authority.getPrivate())));
+            String path="/marketing/handoff/cases/"+t.source().caseRef()+"/versions/"+t.version()+"/approve";
+            String credential=AuthzCanonicalHash.credentialDigest("synthetic-pending-review-fixture");
+            var nonce=nonce();var binding=new RequestBinding("gateway","marketing-content-service","POST",path,path,List.of(),
+                    key.toString(),null,null,HrHandoffCompletionEvidence.digest(key+"\n"+t.manifestDigest()+"\n"),"3".repeat(64),nonce,ts,ts+25);
+            var claims=actual.businessIdentities();
+            var snapshot=AuthzSignature.sign(new AuthorizationSnapshot("2",actual.permissionRevision(),actual.catalogVersion(),actual.businessAdmin(),
+                    actual.permissions(),null,claims,AuthzContract.ALGORITHM,authPin.id(),null),authority.getPrivate());
+            var hash=AuthzCanonicalHash.snapshotHash(snapshot);
+            var context=AuthzSignature.sign(new AuthorizationContext("2",actual.permissionRevision(),actual.credentialEpoch(),hash,
+                    List.of(MarketingHandoffOperations.FINALIZE),"marketing-content-service",binding.requestId(),null,null,binding.policyDigest(),
+                    AuthzCanonicalHash.resolveRequestHashFromDigest(credential,binding),nonce,ts,ts+20,ts+25,claims,AuthzContract.ALGORITHM,authPin.id(),null),authority.getPrivate());
+            var freshness=AuthzSignature.sign(new AuthzFreshness("2",actual.permissionRevision(),actual.credentialEpoch(),AuthorizationStatus.ACTIVE,
+                    hash,ts,ts+18,nonce,AuthzContract.ALGORITHM,authPin.id(),null),authority.getPrivate());
+            var base=new AuthzResponse(snapshot,context,freshness);
+            var pure=actual.businessAdmin()
+                    ?new AuthzResponse(snapshot,context,freshness,HrRolePolicyEvidence.sign(base,at,authPin.id(),authority.getPrivate())):base;
+            var request=HrHandoffReviewCommandRpc.IntentRequest.sign(t,binding,credential,pure,key,accept,at,marketingPin.id(),marketing.getPrivate());
+            var provider=HrHandoffAuthorityConfiguration.reviewCommandProvider(repository,100,marketingPin,authPin,authority.getPrivate(),clock);
+            var store=new AuthHrReviewCommandStore(repository,authPin,clock,100);
+            assertThrows(AuthzException.class,()->store.currentFacts(t,key,"4".repeat(64)));
+            assertThrows(AuthzException.class,()->provider.remember(HrHandoffReviewCommandRpc.IntentRequest.sign(t,reject.original(),
+                    reject.credentialDigest(),reject.ingress(),reject.userRequest(),accept,at,marketingPin.id(),marketing.getPrivate())));
+            String actualAccept=HrHandoffCompletionEvidence.digest(HrHandoffCompletionEvidence.Action.RECIPIENT_ACCEPT.name()+"\n"+t.binding()+"\n6\n"+accept.request()+"\n"+t.manifestDigest());
+            var absent=provider.observe(request);absent.verify(request,2,actualAccept,authPin,at);assertNull(absent.receipt());
+            var receipt=provider.remember(request);
+            receipt.verify(t,key,2,actualAccept,authPin,at);
+            // 同一实际用户原键的新的合法入站只能观察原事实；不能用新原请求摘要覆盖原命令。
+            var nonce2=nonce();var replayBinding=new RequestBinding("gateway","marketing-content-service","POST",path,path,List.of(),
+                    java.util.UUID.randomUUID().toString(),null,null,HrHandoffCompletionEvidence.digest(key+"\n"+t.manifestDigest()+"\n"),"3".repeat(64),nonce2,ts,ts+25);
+            var replayContext=AuthzSignature.sign(new AuthorizationContext("2",actual.permissionRevision(),actual.credentialEpoch(),hash,
+                    List.of(MarketingHandoffOperations.FINALIZE),"marketing-content-service",replayBinding.requestId(),null,null,replayBinding.policyDigest(),
+                    AuthzCanonicalHash.resolveRequestHashFromDigest(credential,replayBinding),nonce2,ts,ts+20,ts+25,claims,AuthzContract.ALGORITHM,authPin.id(),null),authority.getPrivate());
+            var replayFresh=AuthzSignature.sign(new AuthzFreshness("2",actual.permissionRevision(),actual.credentialEpoch(),AuthorizationStatus.ACTIVE,
+                    hash,ts,ts+18,nonce2,AuthzContract.ALGORITHM,authPin.id(),null),authority.getPrivate());
+            var replayBase=new AuthzResponse(snapshot,replayContext,replayFresh);
+            var replayResponse=actual.businessAdmin()?new AuthzResponse(snapshot,replayContext,replayFresh,HrRolePolicyEvidence.sign(replayBase,at,authPin.id(),authority.getPrivate())):replayBase;
+            var replayRequest=HrHandoffReviewCommandRpc.IntentRequest.sign(t,replayBinding,credential,replayResponse,key,accept,at,marketingPin.id(),marketing.getPrivate());
+            assertNotEquals(request.originalDigest(),replayRequest.originalDigest());
+            var originalOnly=provider.observe(replayRequest);originalOnly.verify(replayRequest,2,actualAccept,authPin,at);
+            assertEquals(receipt.commandDigest(),originalOnly.receipt().commandDigest());
+            assertEquals(receipt.recorded(),originalOnly.receipt().recorded());assertEquals(receipt.deadline(),originalOnly.receipt().deadline());
+            assertThrows(AuthzException.class,()->provider.remember(replayRequest));
+            System.out.println("HR_PENDING_COMMAND_FRESH_REQUEST_OBSERVES_ONLY_ORIGINAL_NO_REWRITE_OK");
+            assertThrows(AuthzException.class,()->receipt.verify(t,key,3,actualAccept,authPin,at));
+            assertEquals(at.plusSeconds(30).getEpochSecond(),receipt.deadline());
+            var command=store.currentFacts(t,key,receipt.commandDigest());
+            assertEquals(receipt.commandDigest(),provider.remember(request).commandDigest());
+            assertEquals(1,jdbc.queryForObject("SELECT COUNT(*) FROM auth_hr_review_command",Integer.class));
+            assertEquals(906,command.recipientBroker());
+            // 域和中央是受控签名对手；Auth实际验原中央短证、仓库、原权限、逐页持久和原旧根。
+            var liveCentral=new java.util.concurrent.atomic.AtomicBoolean(true);
+            var transientUnavailable=new java.util.concurrent.atomic.AtomicBoolean(false);
+            var approvedCentral=new java.util.concurrent.atomic.AtomicBoolean(false);
+            String realApproval=HrHandoffCompletionEvidence.digest("INDEPENDENT_REVIEW\n"+t.binding()+"\n"+command.reviewer()+"\n"+command.request()+"\n"+command.accept());
+            HrHandoffCommandStateRpc central=q->{
+                q.verify(authPin,clock.instant());
+                if(transientUnavailable.get())throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+                var expected=approvedCentral.get()?HrHandoffCommandStateRpc.Purpose.AUTH_APPROVED:HrHandoffCommandStateRpc.Purpose.AUTH_PENDING;
+                if(!liveCentral.get()||q.purpose()!=expected
+                        ||!q.target().equals(t)||!q.request().equals(key)||!q.command().equals(command.digest()))
+                    throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+                return HrHandoffCommandStateRpc.Proof.sign(q,approvedCentral.get()?realApproval:null,clock.instant(),marketingPin.id(),marketing.getPrivate());
+            };
+            var inventory=new AuthHrInventoryEvidenceStore(repository,store,clock,domainPins,
+                    new AuthHrCentralObservation(central,authPin,marketingPin,authority.getPrivate(),clock));
+            var purpose=AuthHrInventoryEvidenceStore.Purpose.SOURCE_RECHECK;
+            var inventoryRpc=AuthHrInventoryConfiguration.provider(inventory,marketingPin,authPin,domainPins,authority.getPrivate(),clock);
+            var beginReq=HrHandoffInventoryEvidenceRpc.Request.sign(t,key,command.digest(),HrHandoffInventoryEvidenceRpc.Mode.SOURCE_RECHECK,
+                    HrHandoffInventoryEvidenceRpc.Step.BEGIN,null,null,null,clock.instant(),marketingPin.id(),marketing.getPrivate());
+            var observed=inventoryRpc.inspectCurrent(beginReq);observed.verify(beginReq,authPin,clock.instant());
+            assertEquals(HrHandoffInventoryEvidenceRpc.CurrentState.CURRENT,observed.state());assertNull(observed.withdrawnPermission());
+            assertEquals(0,jdbc.queryForObject("SELECT COUNT(*) FROM auth_hr_inventory_attempt",Integer.class));
+            transientUnavailable.set(true);
+            try{assertEquals(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE,assertThrows(AuthzException.class,()->inventoryRpc.inspectCurrent(beginReq)).code());}
+            finally{transientUnavailable.set(false);}
+            // 合成独立H2的原实际业务角色撤回；只验证本库已确认的原权限事实，不发新票。
+            assertEquals(1,jdbc.update("DELETE FROM auth_role_permission WHERE role_id=20 AND permission_code=?",MarketingHandoffOperations.FINALIZE));
+            try{
+                assertFalse(repository.snapshot(2,clock.instant()).orElseThrow().hasPermission(MarketingHandoffOperations.FINALIZE,clock.instant()));
+                var withdrawn=inventoryRpc.inspectCurrent(beginReq);withdrawn.verify(beginReq,authPin,clock.instant());
+                assertEquals(HrHandoffInventoryEvidenceRpc.CurrentState.PERMISSION_WITHDRAWN,withdrawn.state());
+                assertEquals(MarketingHandoffOperations.FINALIZE,withdrawn.withdrawnPermission());
+                assertThrows(AuthzException.class,()->inventoryRpc.evidence(beginReq));
+                assertEquals(0,jdbc.queryForObject("SELECT COUNT(*) FROM auth_hr_inventory_attempt",Integer.class));
+            }finally{jdbc.update("INSERT INTO auth_role_permission VALUES (20,?)",MarketingHandoffOperations.FINALIZE);}
+            var statusPath="/marketing/handoff/cases/"+t.source().caseRef()+"/versions/"+t.version()+"/status";
+            var readBinding=new RequestBinding(binding.callerService(),binding.audience(),"GET",statusPath,statusPath,
+                    List.of(new RequestBinding.QueryParameter("handoff","hr")),binding.requestId(),null,null,
+                    HrHandoffCompletionEvidence.digest(""),binding.policyDigest(),binding.nonce(),ts,ts+25);
+            var readContext=AuthzSignature.sign(new AuthorizationContext("2",actual.permissionRevision(),actual.credentialEpoch(),hash,
+                    List.of(MarketingHandoffOperations.FINALIZE),"marketing-content-service",readBinding.requestId(),null,null,readBinding.policyDigest(),
+                    AuthzCanonicalHash.resolveRequestHashFromDigest(credential,readBinding),nonce,ts,ts+20,ts+25,claims,AuthzContract.ALGORITHM,authPin.id(),null),authority.getPrivate());
+            var readBase=new AuthzResponse(snapshot,readContext,freshness);
+            var readSigned=actual.businessAdmin()?new AuthzResponse(snapshot,readContext,freshness,HrRolePolicyEvidence.sign(readBase,at,authPin.id(),authority.getPrivate())):readBase;
+            var readKey=HrHandoffAuthorityRpc.manifestReadKey(readBinding,credential);
+            var summary=HrHandoffAuthorityRpc.Request.sign(HrHandoffCompletionEvidence.Action.REVIEW_STATUS_READ,t,readBinding,credential,readSigned,
+                    readKey,readKey,t.manifestDigest(),List.of(),at,marketingPin.id(),marketing.getPrivate());
+            var authorityPort=HrHandoffAuthorityConfiguration.provider(repository,100,marketingPin,authPin,authority.getPrivate(),domainPins,clock);
+            var readSeal=authorityPort.authorize(summary);
+            readSeal.verify(HrHandoffCompletionEvidence.Action.REVIEW_STATUS_READ,t,readKey,2,summary.originalDigest(),t.manifestDigest(),authPin,at);
+            assertEquals(0,readSeal.recipientBroker());
+            var receiverFacts=repository.snapshot(6,at).orElseThrow();var receiverClaims=receiverFacts.businessIdentities();
+            var receiverNonce=nonce();
+            var receiverBinding=new RequestBinding("gateway","marketing-content-service","GET",statusPath,statusPath,
+                    List.of(new RequestBinding.QueryParameter("handoff","hr")),java.util.UUID.randomUUID().toString(),null,null,
+                    HrHandoffCompletionEvidence.digest(""),binding.policyDigest(),receiverNonce,ts,ts+25);
+            var receiverSnap=AuthzSignature.sign(new AuthorizationSnapshot("6",receiverFacts.permissionRevision(),receiverFacts.catalogVersion(),receiverFacts.businessAdmin(),
+                    receiverFacts.permissions(),null,receiverClaims,AuthzContract.ALGORITHM,authPin.id(),null),authority.getPrivate());
+            var receiverHash=AuthzCanonicalHash.snapshotHash(receiverSnap);
+            var receiverCtx=AuthzSignature.sign(new AuthorizationContext("6",receiverFacts.permissionRevision(),receiverFacts.credentialEpoch(),receiverHash,
+                    List.of("marketing.draft.write.own"),"marketing-content-service",receiverBinding.requestId(),null,null,receiverBinding.policyDigest(),
+                    AuthzCanonicalHash.resolveRequestHashFromDigest(credential,receiverBinding),receiverNonce,ts,ts+20,ts+25,receiverClaims,
+                    AuthzContract.ALGORITHM,authPin.id(),null),authority.getPrivate());
+            var receiverFresh=AuthzSignature.sign(new AuthzFreshness("6",receiverFacts.permissionRevision(),receiverFacts.credentialEpoch(),AuthorizationStatus.ACTIVE,
+                    receiverHash,ts,ts+18,receiverNonce,AuthzContract.ALGORITHM,authPin.id(),null),authority.getPrivate());
+            var receiverResponse=new AuthzResponse(receiverSnap,receiverCtx,receiverFresh);
+            var receiverKey=HrHandoffAuthorityRpc.manifestReadKey(receiverBinding,credential);
+            var receiverRead=HrHandoffAuthorityRpc.Request.sign(HrHandoffCompletionEvidence.Action.RECIPIENT_STATUS_READ,t,receiverBinding,credential,
+                    receiverResponse,receiverKey,receiverKey,t.manifestDigest(),List.of(),at,marketingPin.id(),marketing.getPrivate());
+            var ownStatus=authorityPort.authorize(receiverRead);
+            ownStatus.verify(HrHandoffCompletionEvidence.Action.RECIPIENT_STATUS_READ,t,receiverKey,6,receiverRead.originalDigest(),t.manifestDigest(),authPin,at);
+            assertEquals(906,ownStatus.recipientBroker());
+            jdbc.update("DELETE FROM auth_role_permission WHERE role_id=63 AND permission_code='marketing.draft.write.own'");
+            try{assertThrows(AuthzException.class,()->authorityPort.authorize(receiverRead));}
+            finally{jdbc.update("INSERT INTO auth_role_permission VALUES (63,'marketing.draft.write.own')");}
+            jdbc.update("UPDATE auth_handoff_finalize_scope_grant SET revoked_at=?",Timestamp.from(at));
+            try{assertThrows(AuthzException.class,()->authorityPort.authorize(summary));}
+            finally{jdbc.update("UPDATE auth_handoff_finalize_scope_grant SET revoked_at=NULL");}
+            var initialReply=inventoryRpc.evidence(beginReq);initialReply.verify(beginReq,authPin,clock.instant());
+            assertEquals(HrHandoffInventoryEvidenceRpc.State.COLLECTING,initialReply.state());
+            assertThrows(AuthzException.class,()->inventory.begin(t,key,command.digest(),AuthHrInventoryEvidenceStore.Purpose.PREPARE_RECHECK));
+            var discarded=inventory.begin(t,key,command.digest(),purpose);
+            assertEquals(initialReply.attempt(),discarded.id());
+            assertEquals(discarded,inventory.begin(t,key,command.digest(),purpose));
+            inventory.abandonIncomplete(t,discarded.id(),key,command.digest(),purpose);
+            var attempt=inventory.begin(t,key,command.digest(),purpose);
+            assertNotEquals(discarded.id(),attempt.id());
+            var domain=HrHandoffCompletionEvidence.Domain.CUSTOMER;
+            var ownQuery=HrHandoffInventoryEvidenceRpc.DomainQuery.sign(t,key,command.digest(),HrHandoffInventoryEvidenceRpc.Mode.SOURCE_RECHECK,
+                    attempt.id(),domain,attempt.captures().get(domain),clock.instant(),domainPins.get(domain).id(),domainKeys.get(domain).getPrivate());
+            inventoryRpc.observe(ownQuery).verify(ownQuery,authPin,clock.instant());
+            var oldCaptureQuery=HrHandoffInventoryEvidenceRpc.DomainQuery.sign(t,key,command.digest(),HrHandoffInventoryEvidenceRpc.Mode.SOURCE_RECHECK,
+                    attempt.id(),domain,discarded.captures().get(domain),clock.instant(),domainPins.get(domain).id(),domainKeys.get(domain).getPrivate());
+            assertThrows(AuthzException.class,()->inventoryRpc.observe(oldCaptureQuery));
+            var activeReply=inventoryRpc.evidence(beginReq);activeReply.verify(beginReq,authPin,clock.instant());
+            assertEquals(attempt.id(),activeReply.attempt());
+            var sourceObservers=new java.util.EnumMap<HrHandoffCompletionEvidence.Domain,HrHandoffDomainSourceObservation>(HrHandoffCompletionEvidence.Domain.class);
+            for(var d0:HrHandoffCompletionEvidence.Domain.values()){
+                var observer=new HrHandoffDomainSourceObservation(inventoryRpc,beginReq,activeReply,d0,marketingPin,domainPins.get(d0),authPin,
+                        domainKeys.get(d0).getPrivate(),clock);
+                observer.requireCurrent();sourceObservers.put(d0,observer);
+            }
+            assertThrows(AuthzException.class,()->inventory.verifyWhole(t,attempt.id(),key,command.digest(),purpose));
+            assertNull(inventory.nextReady());
+            // 域锚必须先在真实短窗口验签持久化；缺少该锚不能接受来源页。
+            var first=seals.get(0);var cut0=first.cuts().get(0);
+            var unanchored=HrHandoffManifestPage.sign(t,attempt.captures().get(first.domain()),cut0.family(),first.stableDigest(),cut0.coverageRevision(),
+                    0,cut0.items().size(),cut0.items().subList(0,Math.min(HrHandoffJdbcPages.PAGE_SIZE,cut0.items().size())),List.of(),attempt.started(),at,
+                    domainPins.get(first.domain()).id(),domainKeys.get(first.domain()).getPrivate());
+            assertThrows(AuthzException.class,()->inventory.record(t,attempt.id(),key,command.digest(),unanchored,purpose));
+            for(var seal:seals){
+                var d=seal.domain();var pin=domainPins.get(d);var pair=domainKeys.get(d);
+                var actualSource=new HrHandoffCompletionEvidence.SourceSeal(d,seal.caseKey(),attempt.captures().get(d),
+                        seal.cuts(),ts,ts+8,pin.id(),null);
+                var signedSource=new HrHandoffCompletionEvidence.SourceSeal(d,actualSource.caseKey(),actualSource.nonce(),
+                        actualSource.cuts(),actualSource.issued(),actualSource.expires(),pin.id(),
+                        com.bkanent.common.security.ServiceIdentityCrypto.encodeSignature(com.bkanent.common.security.ServiceIdentityCrypto.sign(
+                        "bkanent:hr-handoff:completion:v1:source:"+HrHandoffCompletionEvidence.purposeToken(d),AuthzContract.ALGORITHM,actualSource.bytes(),pair.getPrivate())));
+                var rights0=new HrHandoffAuthorityRpc.RightsSeal(d,t.binding(),t.source().receiver(),signedSource.stableDigest(),List.of(),signedSource.nonce(),ts,ts+8,pin.id(),null);
+                var rights=new HrHandoffAuthorityRpc.RightsSeal(d,t.binding(),t.source().receiver(),signedSource.stableDigest(),List.of(),signedSource.nonce(),ts,ts+8,pin.id(),
+                        com.bkanent.common.security.ServiceIdentityCrypto.encodeSignature(com.bkanent.common.security.ServiceIdentityCrypto.sign(
+                        "bkanent:domain-to-auth:hr-case-rights:v1:"+HrHandoffCompletionEvidence.purposeToken(d),AuthzContract.ALGORITHM,rights0.bytes(),pair.getPrivate())));
+                var anchor=HrHandoffDomainAnchor.from(signedSource,rights);
+                var anchorReq=HrHandoffInventoryEvidenceRpc.Request.sign(t,key,command.digest(),HrHandoffInventoryEvidenceRpc.Mode.SOURCE_RECHECK,
+                        HrHandoffInventoryEvidenceRpc.Step.ANCHOR,attempt.id(),anchor,null,clock.instant(),marketingPin.id(),marketing.getPrivate());
+                inventoryRpc.evidence(anchorReq).verify(anchorReq,authPin,clock.instant());
+                sourceObservers.get(d).anchor(anchor);
+                inventory.recordAnchor(t,attempt.id(),key,command.digest(),anchor,purpose);
+            }
+            assertEquals(4,jdbc.queryForObject("SELECT COUNT(*) FROM auth_hr_inventory_anchor",Integer.class));
+            int actualPages=0;
+            for(var seal:seals)for(var cut:seal.cuts()){
+                int offset=0;
+                do {
+                    int end=offset+Math.min(HrHandoffJdbcPages.PAGE_SIZE,cut.items().size()-offset);
+                    var page=HrHandoffManifestPage.sign(t,attempt.captures().get(seal.domain()),cut.family(),seal.stableDigest(),cut.coverageRevision(),
+                            offset,cut.items().size(),cut.items().subList(offset,end),List.of(),attempt.started(),at,
+                            domainPins.get(seal.domain()).id(),domainKeys.get(seal.domain()).getPrivate());
+                    var pageReq=HrHandoffInventoryEvidenceRpc.Request.sign(t,key,command.digest(),HrHandoffInventoryEvidenceRpc.Mode.SOURCE_RECHECK,
+                            HrHandoffInventoryEvidenceRpc.Step.PAGE,attempt.id(),null,page,clock.instant(),marketingPin.id(),marketing.getPrivate());
+                    var response=sourceObservers.get(seal.domain()).page(page);
+                    // 原中枢同签页重复观察也必须保留已实际记账的唯一页。
+                    var repeated=inventoryRpc.evidence(pageReq);repeated.verify(pageReq,authPin,clock.instant());
+                    var progress=inventory.record(t,attempt.id(),key,command.digest(),page,purpose);
+                    assertEquals(response.nextFamily(),progress.nextFamily());assertEquals(response.nextOffset(),progress.nextOffset());
+                    assertEquals(repeated.nextFamily(),response.nextFamily());assertEquals(repeated.nextOffset(),response.nextOffset());
+                    assertEquals(progress,inventory.record(t,attempt.id(),key,command.digest(),page,purpose));
+                    actualPages++;offset=end;
+                }while(offset<cut.items().size());
+            }
+            assertThrows(AuthzException.class,()->inventoryRpc.observe(ownQuery));
+            assertThrows(AuthzException.class,()->sourceObservers.get(domain).requireCurrent());
+            assertEquals(20,actualPages);
+            assertEquals(20,jdbc.queryForObject("SELECT COUNT(*) FROM auth_hr_inventory_page",Integer.class));
+            // 新组件仅从本库恢复同一真实READY目标；不依赖原API请求线程或旧用户短票。
+            var recovered=new AuthHrInventoryEvidenceStore(repository,store,clock,domainPins,
+                    new AuthHrCentralObservation(central,authPin,marketingPin,authority.getPrivate(),clock));
+            var ready=recovered.nextReady();
+            assertEquals(new AuthHrInventoryEvidenceStore.ReadyCandidate(attempt.id(),t,key,command.digest(),purpose),ready);
+            try(var worker=new AuthHrInventoryWorker(recovered)){
+                transientUnavailable.set(true);
+                try{
+                    assertTrue(worker.runOne());
+                    assertEquals(ready,recovered.nextReady());
+                    assertEquals("READY",jdbc.queryForObject("SELECT status FROM auth_hr_inventory_attempt WHERE active_slot=1",String.class));
+                }finally{transientUnavailable.set(false);}
+                assertTrue(worker.runOne());
+                assertNull(recovered.nextReady());
+                assertFalse(worker.runOne());
+            }
+            var statusRequest=HrHandoffInventoryEvidenceRpc.Request.sign(t,key,command.digest(),HrHandoffInventoryEvidenceRpc.Mode.SOURCE_RECHECK,
+                    HrHandoffInventoryEvidenceRpc.Step.STATUS,attempt.id(),null,null,clock.instant(),marketingPin.id(),marketing.getPrivate());
+            var statusReply=inventoryRpc.evidence(statusRequest);statusReply.verify(statusRequest,authPin,clock.instant());
+            assertEquals(HrHandoffInventoryEvidenceRpc.State.VERIFIED,statusReply.state());assertEquals(t.manifestDigest(),statusReply.verifiedRoot());            // 真Auth原命令+刚核完整旧根，签的仅原独审动作。其旧源时间绝不因重读或短签续期。
+            var reviewBackend=AuthHrBackgroundReviewConfiguration.provider(recovered,marketingPin,authPin,authority.getPrivate(),clock);
+            var originalReview=HrHandoffBackgroundReviewRpc.Request.sign(t,key,command.digest(),attempt.id(),clock.instant(),marketingPin.id(),marketing.getPrivate());
+            var originalReviewReply=reviewBackend.reviewed(originalReview);
+            originalReviewReply.verify(originalReview,2,actualAccept,authPin,clock.instant());
+            assertEquals(HrHandoffCompletionEvidence.Action.INDEPENDENT_REVIEW,originalReviewReply.actual().action());
+            assertEquals(command.original(),originalReviewReply.actual().originalRequestDigest());
+            assertEquals(906,originalReviewReply.actual().recipientBroker());assertEquals(at.plusSeconds(8).getEpochSecond(),originalReviewReply.actual().expires());
+            clock.set(at.plusSeconds(8));
+            try {
+                var expired=HrHandoffBackgroundReviewRpc.Request.sign(t,key,command.digest(),attempt.id(),clock.instant(),marketingPin.id(),marketing.getPrivate());
+                assertEquals(AuthzErrorCode.EXPIRED,assertThrows(AuthzException.class,()->reviewBackend.reviewed(expired)).code());
+            }finally{clock.set(at);}
+            System.out.println("HR_AUTH_BACKGROUND_EXACT_ORIGINAL_REVIEW_ONLY_FRESH_FULL_ROOT_NO_OLD_PROOF_REISSUE_OK");
+
+            assertEquals(t.manifestDigest(),jdbc.queryForObject("SELECT verified_root FROM auth_hr_inventory_attempt WHERE active_slot=1",String.class));
+            // 不晚到覆盖原完整验根；该方法只允许记录仍在READY的实际本地交接证核验结果。
+            recovered.recordReadyFailure(ready,AuthzErrorCode.PERMISSION_DENIED);
+            assertNull(recovered.nextReady());
+            assertEquals("VERIFIED",jdbc.queryForObject("SELECT status FROM auth_hr_inventory_attempt WHERE active_slot=1",String.class));
+            liveCentral.set(false);
+            try{assertThrows(AuthzException.class,()->inventory.verifyWhole(t,attempt.id(),key,command.digest(),purpose));}
+            finally{liveCentral.set(true);}
+            System.out.println("HR_AUTH_PERSISTED_20_SIGNED_PAGES_OLD_COMPLETE_ROOT_NO_PARTIAL_OK");
+            jdbc.update("UPDATE auth_handoff_finalize_scope_grant SET revoked_at=?",Timestamp.from(at));
+            try{
+                assertThrows(AuthzException.class,()->store.currentFacts(t,key,receipt.commandDigest()));
+                assertThrows(AuthzException.class,()->inventory.verifyWhole(t,attempt.id(),key,command.digest(),purpose));
+                var scopeLost=inventoryRpc.inspectCurrent(beginReq);scopeLost.verify(beginReq,authPin,clock.instant());
+                assertEquals(HrHandoffInventoryEvidenceRpc.CurrentState.AUTH_CONTEXT_CHANGED,scopeLost.state());assertNull(scopeLost.withdrawnPermission());
+            }finally{jdbc.update("UPDATE auth_handoff_finalize_scope_grant SET revoked_at=NULL");}
+            jdbc.update("UPDATE auth_user_authorization_state SET permission_revision=permission_revision+1 WHERE user_id=2");
+            try{
+                assertThrows(AuthzException.class,()->store.currentFacts(t,key,receipt.commandDigest()));
+                var changed=inventoryRpc.inspectCurrent(beginReq);changed.verify(beginReq,authPin,clock.instant());
+                assertEquals(HrHandoffInventoryEvidenceRpc.CurrentState.AUTH_CONTEXT_CHANGED,changed.state());assertNull(changed.withdrawnPermission());
+            }finally{jdbc.update("UPDATE auth_user_authorization_state SET permission_revision=? WHERE user_id=2",actual.permissionRevision());}
+            clock.set(at.plusSeconds(8));
+            try {
+                var next=recovered.begin(t,key,command.digest(),purpose);
+                assertNotEquals(attempt.id(),next.id());
+                assertEquals(AuthHrInventoryEvidenceStore.State.COLLECTING,next.state());
+                assertEquals(0,next.nextFamily());assertEquals(0,next.nextOffset());
+                for(var d:HrHandoffCompletionEvidence.Domain.values())assertNotEquals(attempt.captures().get(d),next.captures().get(d));
+                assertEquals(next,recovered.begin(t,key,command.digest(),purpose));
+                assertEquals("VERIFIED",jdbc.queryForObject("SELECT status FROM auth_hr_inventory_attempt WHERE attempt_id=?",String.class,attempt.id().toString()));
+                assertEquals(t.manifestDigest(),jdbc.queryForObject("SELECT verified_root FROM auth_hr_inventory_attempt WHERE attempt_id=?",String.class,attempt.id().toString()));
+                assertEquals(20,jdbc.queryForObject("SELECT COUNT(*) FROM auth_hr_inventory_page",Integer.class));
+                assertEquals(4,jdbc.queryForObject("SELECT COUNT(*) FROM auth_hr_inventory_anchor",Integer.class));
+                var expiredAgain=HrHandoffBackgroundReviewRpc.Request.sign(t,key,command.digest(),attempt.id(),clock.instant(),marketingPin.id(),marketing.getPrivate());
+                assertEquals(AuthzErrorCode.EXPIRED,assertThrows(AuthzException.class,()->reviewBackend.reviewed(expiredAgain)).code());
+                assertThrows(AuthzException.class,()->recovered.freshReview(t,next.id(),key,command.digest()));
+                System.out.println("HR_AUTH_EXPIRED_VERIFIED_ROOT_IMMUTABLE_NEW_READ_CAPTURE_REQUIRES_COMPLETE_NEW_PROOF_OK");
+            }finally{clock.set(at);}
+            assertEquals(AuthzErrorCode.EXPIRED,assertThrows(AuthzException.class,()->recovered.freshReview(t,attempt.id(),key,command.digest())).code());
+            // 受控中央原真审批状态配合本库真实原命令/逐页历史校验，只观察本页准备依据，不签执行许可。
+            approvedCentral.set(true);clock.set(at.plusSeconds(10));
+            var preparing=AuthHrInventoryEvidenceStore.Purpose.PREPARE_RECHECK;
+            var preparation=recovered.begin(t,key,command.digest(),preparing);
+            var plan=HrHandoffBatchPlan.fromFrozenManifest(t,frozenManifest);
+            var customer=HrHandoffCompletionEvidence.Domain.CUSTOMER;
+            var planned=plan.first(customer);
+            assertThrows(AuthzException.class,()->recovered.preparationPage(t,preparation.id(),key,command.digest(),customer,planned,realApproval));
+            // SOURCE_RECHECK即使完整也不能替PREPARE_RECHECK的实际完整根。
+            assertThrows(AuthzException.class,()->recovered.preparationPage(t,attempt.id(),key,command.digest(),customer,planned,realApproval));
+            for(var seal:seals){
+                var d=seal.domain();var pin=domainPins.get(d);var pair=domainKeys.get(d);long stamp=clock.instant().getEpochSecond();
+                var s0=new HrHandoffCompletionEvidence.SourceSeal(d,seal.caseKey(),preparation.captures().get(d),seal.cuts(),stamp,stamp+8,pin.id(),null);
+                var signedSource=new HrHandoffCompletionEvidence.SourceSeal(d,s0.caseKey(),s0.nonce(),s0.cuts(),s0.issued(),s0.expires(),s0.keyId(),
+                        com.bkanent.common.security.ServiceIdentityCrypto.encodeSignature(com.bkanent.common.security.ServiceIdentityCrypto.sign(
+                                "bkanent:hr-handoff:completion:v1:source:"+HrHandoffCompletionEvidence.purposeToken(d),AuthzContract.ALGORITHM,s0.bytes(),pair.getPrivate())));
+                var r0=new HrHandoffAuthorityRpc.RightsSeal(d,t.binding(),t.source().receiver(),signedSource.stableDigest(),List.of(),s0.nonce(),stamp,stamp+8,pin.id(),null);
+                var rights=new HrHandoffAuthorityRpc.RightsSeal(d,t.binding(),t.source().receiver(),signedSource.stableDigest(),List.of(),s0.nonce(),stamp,stamp+8,pin.id(),
+                        com.bkanent.common.security.ServiceIdentityCrypto.encodeSignature(com.bkanent.common.security.ServiceIdentityCrypto.sign(
+                                "bkanent:domain-to-auth:hr-case-rights:v1:"+HrHandoffCompletionEvidence.purposeToken(d),AuthzContract.ALGORITHM,r0.bytes(),pair.getPrivate())));
+                recovered.recordAnchor(t,preparation.id(),key,command.digest(),HrHandoffDomainAnchor.from(signedSource,rights),preparing);
+                for(var cut:seal.cuts()){
+                    int offset=0;
+                    do{
+                        int end=offset+Math.min(HrHandoffJdbcPages.PAGE_SIZE,cut.items().size()-offset);
+                        var page=HrHandoffManifestPage.sign(t,preparation.captures().get(d),cut.family(),seal.stableDigest(),cut.coverageRevision(),offset,
+                                cut.items().size(),cut.items().subList(offset,end),List.of(),preparation.started(),clock.instant(),pin.id(),pair.getPrivate());
+                        recovered.record(t,preparation.id(),key,command.digest(),page,preparing);
+                        offset=end;
+                    }while(offset<cut.items().size());
+                }
+            }
+            assertEquals(t.manifestDigest(),recovered.verifyWhole(t,preparation.id(),key,command.digest(),preparing));
+            var fact=recovered.preparationPage(t,preparation.id(),key,command.digest(),customer,planned,realApproval);
+            assertEquals(preparation.captures().get(customer),fact.capture());assertEquals(planned,fact.page());
+            assertEquals(realApproval,fact.approval());assertEquals(seals.get(0).stableDigest(),fact.source());assertEquals(906,fact.recipientBroker());
+            assertEquals(at.plusSeconds(18).getEpochSecond(),fact.expires());
+            var batchAuthority=new AuthHrBatchPrepareAuthority(recovered,marketingPin,authPin,authority.getPrivate(),clock);
+            var prepareRequest=HrHandoffBatchPrepareRpc.Request.sign(t,key,command.digest(),realApproval,preparation.id(),customer,planned,
+                    clock.instant(),marketingPin.id(),marketing.getPrivate());
+            var permit=batchAuthority.authorize(prepareRequest);
+            permit.verify(prepareRequest,customer,marketingPin,authPin,clock.instant());
+            assertEquals(fact.capture(),permit.capture());assertEquals(fact.source(),permit.source());assertEquals(fact.recipientBroker(),permit.recipientBroker());
+            assertEquals(fact.expires(),permit.expires());
+            var anotherPage=plan.next(customer,planned).orElseThrow();
+            var different=HrHandoffBatchPrepareRpc.Request.sign(t,key,command.digest(),realApproval,preparation.id(),customer,anotherPage,
+                    clock.instant(),marketingPin.id(),marketing.getPrivate());
+            assertThrows(AuthzException.class,()->permit.verify(different,customer,marketingPin,authPin,clock.instant()));
+            assertThrows(AuthzException.class,()->permit.verify(prepareRequest,HrHandoffCompletionEvidence.Domain.LISTING,marketingPin,authPin,clock.instant()));
+            var wrongPurpose=HrHandoffBatchPrepareRpc.Request.sign(t,key,command.digest(),realApproval,attempt.id(),customer,planned,
+                    clock.instant(),marketingPin.id(),marketing.getPrivate());
+            assertThrows(AuthzException.class,()->batchAuthority.authorize(wrongPurpose));
+            var wrongApproval=HrHandoffBatchPrepareRpc.Request.sign(t,key,command.digest(),HrHandoffCompletionEvidence.digest("wrong-approval"),
+                    preparation.id(),customer,planned,clock.instant(),marketingPin.id(),marketing.getPrivate());
+            assertThrows(AuthzException.class,()->batchAuthority.authorize(wrongApproval));
+            var falsePage=new HrHandoffBatchPlan.Page(planned.family(),planned.coverageRevision(),planned.from(),planned.total(),planned.items(),
+                    HrHandoffCompletionEvidence.digest("wrong-page-digest"));
+            assertThrows(AuthzException.class,()->recovered.preparationPage(t,preparation.id(),key,command.digest(),customer,falsePage,realApproval));
+            assertThrows(AuthzException.class,()->recovered.preparationPage(t,preparation.id(),key,command.digest(),customer,planned,HrHandoffCompletionEvidence.digest("wrong-approval")));
+            liveCentral.set(false);
+            try{assertThrows(AuthzException.class,()->recovered.preparationPage(t,preparation.id(),key,command.digest(),customer,planned,realApproval));}
+            finally{liveCentral.set(true);}
+            clock.set(at.plusSeconds(19));
+            assertThrows(AuthzException.class,()->permit.verify(prepareRequest,customer,marketingPin,authPin,clock.instant()));
+            var exactCurrentRequest=HrHandoffBatchPrepareRpc.Request.sign(t,key,command.digest(),realApproval,preparation.id(),customer,planned,
+                    clock.instant(),marketingPin.id(),marketing.getPrivate());
+            var exactCurrent=batchAuthority.authorize(exactCurrentRequest);
+            exactCurrent.verify(exactCurrentRequest,customer,marketingPin,authPin,clock.instant());
+            assertEquals(permit.capture(),exactCurrent.capture());assertEquals(at.plusSeconds(27).getEpochSecond(),exactCurrent.expires());
+            var samePageCurrent=recovered.preparationPage(t,preparation.id(),key,command.digest(),customer,planned,realApproval);
+            assertEquals(fact.capture(),samePageCurrent.capture());assertEquals(at.plusSeconds(27).getEpochSecond(),samePageCurrent.expires());
+            assertEquals(40,jdbc.queryForObject("SELECT COUNT(*) FROM auth_hr_inventory_page",Integer.class));
+            assertEquals(8,jdbc.queryForObject("SELECT COUNT(*) FROM auth_hr_inventory_anchor",Integer.class));
+            var finalPurpose=AuthHrInventoryEvidenceStore.Purpose.FINAL_RECHECK;
+            var finalRead=recovered.begin(t,key,command.digest(),finalPurpose);
+            var finalAuthority=new AuthHrFinalPreparePageAuthority(recovered,marketingPin,authPin,authority.getPrivate(),clock);
+            var finalRequest=com.bkanent.common.authz.HrHandoffFinalPreparePageRpc.Request.sign(t,key,command.digest(),realApproval,
+                    preparation.id(),finalRead.id(),customer,planned,HrHandoffCompletionEvidence.digest("actual-local-partial-reference"),
+                    clock.instant(),marketingPin.id(),marketing.getPrivate());
+            assertThrows(AuthzException.class,()->finalAuthority.authorize(finalRequest));
+            for(var seal:seals){
+                var d=seal.domain();var pin=domainPins.get(d);var pair=domainKeys.get(d);long stamp=clock.instant().getEpochSecond();
+                var s0=new HrHandoffCompletionEvidence.SourceSeal(d,seal.caseKey(),finalRead.captures().get(d),seal.cuts(),stamp,stamp+8,pin.id(),null);
+                var signedSource=new HrHandoffCompletionEvidence.SourceSeal(d,s0.caseKey(),s0.nonce(),s0.cuts(),s0.issued(),s0.expires(),s0.keyId(),
+                        com.bkanent.common.security.ServiceIdentityCrypto.encodeSignature(com.bkanent.common.security.ServiceIdentityCrypto.sign(
+                                "bkanent:hr-handoff:completion:v1:source:"+HrHandoffCompletionEvidence.purposeToken(d),AuthzContract.ALGORITHM,s0.bytes(),pair.getPrivate())));
+                var r0=new HrHandoffAuthorityRpc.RightsSeal(d,t.binding(),t.source().receiver(),signedSource.stableDigest(),List.of(),s0.nonce(),stamp,stamp+8,pin.id(),null);
+                var rights=new HrHandoffAuthorityRpc.RightsSeal(d,t.binding(),t.source().receiver(),signedSource.stableDigest(),List.of(),s0.nonce(),stamp,stamp+8,pin.id(),
+                        com.bkanent.common.security.ServiceIdentityCrypto.encodeSignature(com.bkanent.common.security.ServiceIdentityCrypto.sign(
+                                "bkanent:domain-to-auth:hr-case-rights:v1:"+HrHandoffCompletionEvidence.purposeToken(d),AuthzContract.ALGORITHM,r0.bytes(),pair.getPrivate())));
+                recovered.recordAnchor(t,finalRead.id(),key,command.digest(),HrHandoffDomainAnchor.from(signedSource,rights),finalPurpose);
+                for(var cut:seal.cuts()){
+                    int offset=0;
+                    do{
+                        int end=offset+Math.min(HrHandoffJdbcPages.PAGE_SIZE,cut.items().size()-offset);
+                        var page=HrHandoffManifestPage.sign(t,finalRead.captures().get(d),cut.family(),seal.stableDigest(),cut.coverageRevision(),offset,
+                                cut.items().size(),cut.items().subList(offset,end),List.of(),finalRead.started(),clock.instant(),pin.id(),pair.getPrivate());
+                        recovered.record(t,finalRead.id(),key,command.digest(),page,finalPurpose);
+                        offset=end;
+                    }while(offset<cut.items().size());
+                }
+            }
+            assertEquals(t.manifestDigest(),recovered.verifyWhole(t,finalRead.id(),key,command.digest(),finalPurpose));
+            var finalPermit=finalAuthority.authorize(finalRequest);
+            finalPermit.verify(finalRequest,customer,marketingPin,authPin,clock.instant());
+            assertEquals(preparation.captures().get(customer),finalPermit.preparedCapture());
+            assertEquals(finalRead.captures().get(customer),finalPermit.finalCapture());
+            assertEquals(fact.source(),finalPermit.source());assertEquals(fact.recipientBroker(),finalPermit.recipientBroker());
+            assertEquals(at.plusSeconds(27).getEpochSecond(),finalPermit.expires());
+            assertThrows(AuthzException.class,()->finalPermit.verify(finalRequest,HrHandoffCompletionEvidence.Domain.LISTING,marketingPin,authPin,clock.instant()));
+            assertThrows(AuthzException.class,()->recovered.finalPreparationPage(t,attempt.id(),finalRead.id(),key,command.digest(),customer,planned,realApproval));
+            liveCentral.set(false);
+            try{assertThrows(AuthzException.class,()->finalAuthority.authorize(finalRequest));}
+            finally{liveCentral.set(true);}
+            assertEquals(60,jdbc.queryForObject("SELECT COUNT(*) FROM auth_hr_inventory_page",Integer.class));
+            assertEquals(12,jdbc.queryForObject("SELECT COUNT(*) FROM auth_hr_inventory_anchor",Integer.class));
+            var proofMap=new java.util.EnumMap<HrHandoffCompletionEvidence.Domain,com.bkanent.common.authz.HrHandoffFinalActivateRpc.DomainProof>(HrHandoffCompletionEvidence.Domain.class);
+            for(var d:HrHandoffCompletionEvidence.Domain.values()){
+                var page=plan.first(d);
+                for(;;){var next=plan.next(d,page);if(next.isEmpty())break;page=next.orElseThrow();}
+                var q=com.bkanent.common.authz.HrHandoffFinalPreparePageRpc.Request.sign(t,key,command.digest(),realApproval,preparation.id(),finalRead.id(),d,page,
+                        HrHandoffCompletionEvidence.digest("controlled-local-scope:"+d),clock.instant(),marketingPin.id(),marketing.getPrivate());
+                var qPermit=finalAuthority.authorize(q);
+                var localCommand=com.bkanent.common.authz.HrHandoffDomainFinalPageRpc.Command.sign(com.bkanent.common.authz.HrHandoffDomainFinalPageRpc.Mode.FINALIZE,
+                        q,qPermit,clock.instant(),marketingPin.id(),marketing.getPrivate());
+                // 域末页真实签名的受控对手：Auth测试不冒称任何域已经执行。
+                var localResult=new com.bkanent.common.authz.HrHandoffFinalPageJournal.Result(q.partialRef(),page.digest(),
+                        HrHandoffCompletionEvidence.digest("controlled-local-final-page:"+d),page.items().size(),HrHandoffCompletionEvidence.digest("controlled-local-prepared:"+d));
+                var view=com.bkanent.common.authz.HrHandoffDomainFinalPageRpc.View.sign(localCommand,localResult,clock.instant(),domainPins.get(d).id(),domainKeys.get(d).getPrivate());
+                proofMap.put(d,new com.bkanent.common.authz.HrHandoffFinalActivateRpc.DomainProof(localCommand,view));
+            }
+            var commitPurpose=AuthHrInventoryEvidenceStore.Purpose.COMMIT_RECHECK;
+            var commitRead=recovered.begin(t,key,command.digest(),commitPurpose);
+            var activateAuthority=new AuthHrFinalActivateAuthority(recovered,marketingPin,authPin,authority.getPrivate(),clock);
+            var requestActivate=com.bkanent.common.authz.HrHandoffFinalActivateRpc.Request.sign(t,key,command.digest(),realApproval,
+                    preparation.id(),finalRead.id(),commitRead.id(),proofMap,clock.instant(),marketingPin.id(),marketing.getPrivate());
+            assertThrows(AuthzException.class,()->activateAuthority.authorize(requestActivate));
+            for(var seal:seals){
+                var d=seal.domain();var pin=domainPins.get(d);var pair=domainKeys.get(d);long stamp=clock.instant().getEpochSecond();
+                var s0=new HrHandoffCompletionEvidence.SourceSeal(d,seal.caseKey(),commitRead.captures().get(d),seal.cuts(),stamp,stamp+8,pin.id(),null);
+                var signedSource=new HrHandoffCompletionEvidence.SourceSeal(d,s0.caseKey(),s0.nonce(),s0.cuts(),s0.issued(),s0.expires(),s0.keyId(),
+                        com.bkanent.common.security.ServiceIdentityCrypto.encodeSignature(com.bkanent.common.security.ServiceIdentityCrypto.sign(
+                                "bkanent:hr-handoff:completion:v1:source:"+HrHandoffCompletionEvidence.purposeToken(d),AuthzContract.ALGORITHM,s0.bytes(),pair.getPrivate())));
+                var r0=new HrHandoffAuthorityRpc.RightsSeal(d,t.binding(),t.source().receiver(),signedSource.stableDigest(),List.of(),s0.nonce(),stamp,stamp+8,pin.id(),null);
+                var rights=new HrHandoffAuthorityRpc.RightsSeal(d,t.binding(),t.source().receiver(),signedSource.stableDigest(),List.of(),s0.nonce(),stamp,stamp+8,pin.id(),
+                        com.bkanent.common.security.ServiceIdentityCrypto.encodeSignature(com.bkanent.common.security.ServiceIdentityCrypto.sign(
+                                "bkanent:domain-to-auth:hr-case-rights:v1:"+HrHandoffCompletionEvidence.purposeToken(d),AuthzContract.ALGORITHM,r0.bytes(),pair.getPrivate())));
+                recovered.recordAnchor(t,commitRead.id(),key,command.digest(),HrHandoffDomainAnchor.from(signedSource,rights),commitPurpose);
+                for(var cut:seal.cuts()){
+                    int offset=0;
+                    do{
+                        int end=offset+Math.min(HrHandoffJdbcPages.PAGE_SIZE,cut.items().size()-offset);
+                        var page=HrHandoffManifestPage.sign(t,commitRead.captures().get(d),cut.family(),seal.stableDigest(),cut.coverageRevision(),offset,
+                                cut.items().size(),cut.items().subList(offset,end),List.of(),commitRead.started(),clock.instant(),pin.id(),pair.getPrivate());
+                        recovered.record(t,commitRead.id(),key,command.digest(),page,commitPurpose);
+                        offset=end;
+                    }while(offset<cut.items().size());
+                }
+            }
+            assertEquals(t.manifestDigest(),recovered.verifyWhole(t,commitRead.id(),key,command.digest(),commitPurpose));
+            var activation=activateAuthority.authorize(requestActivate);
+            activation.verify(requestActivate,authPin,originalReviewReply.actual(),clock.instant());
+            assertEquals(command.reviewer(),activation.activation().actor());assertEquals(command.original(),activation.activation().originalRequestDigest());
+            assertEquals(at.plusSeconds(27).getEpochSecond(),activation.activation().expires());
+            liveCentral.set(false);
+            try{assertThrows(AuthzException.class,()->activateAuthority.authorize(requestActivate));}
+            finally{liveCentral.set(true);}
+            clock.set(at.plusSeconds(27));
+            assertThrows(AuthzException.class,()->activation.verify(requestActivate,authPin,originalReviewReply.actual(),clock.instant()));
+            var commitAgain=recovered.begin(t,key,command.digest(),commitPurpose);
+            assertNotEquals(commitRead.id(),commitAgain.id());assertEquals(AuthHrInventoryEvidenceStore.State.COLLECTING,commitAgain.state());
+            var renewed=com.bkanent.common.authz.HrHandoffFinalActivateRpc.Request.sign(t,key,command.digest(),realApproval,
+                    preparation.id(),finalRead.id(),commitAgain.id(),proofMap,clock.instant(),marketingPin.id(),marketing.getPrivate());
+            assertThrows(AuthzException.class,()->activateAuthority.authorize(renewed));
+            assertEquals(80,jdbc.queryForObject("SELECT COUNT(*) FROM auth_hr_inventory_page",Integer.class));
+            assertEquals(16,jdbc.queryForObject("SELECT COUNT(*) FROM auth_hr_inventory_anchor",Integer.class));
+            System.out.println("HR_AUTH_REAL_FOUR_COMPLETE_ROOTS_EXACT_DOMAIN_FINAL_RECEIPTS_ACTIVATE_SHORT_PROOF_NOT_COMMITTED_OK");
+            clock.set(at.plusSeconds(30));
+            assertThrows(AuthzException.class,()->finalAuthority.authorize(finalRequest));
+            assertThrows(AuthzException.class,()->recovered.preparationPage(t,preparation.id(),key,command.digest(),customer,planned,realApproval));
+            System.out.println("HR_AUTH_FINAL_PREPARE_EXACT_INDEPENDENT_ACTUAL_VERIFIED_CURRENT_ROOTS_ROLE_DENIAL_NO_EXECUTION_OK");
+            clock.set(at);
+            System.out.println("HR_AUTH_PREPARE_READ_EXACT_ACTUAL_APPROVED_PAGE_OLD_ROOT_WRONG_OR_EXPIRED_DENIED_NO_EXECUTION_OK");
+            System.out.println("HR_AUTH_SHORT_PREPARE_ONLY_EXACT_PAGE_SOURCE_ORIGINAL_REVIEW_AND_CURRENT_AUTHORITY_OK");
+            System.out.println("HR_AUTH_PENDING_COMMAND_EXACT_ORIGINAL_CURRENT_REAL_SCOPE_AND_REVISION_FAIL_CLOSED_OK");
+        }finally{
+            jdbc.update("UPDATE auth_authorization_policy SET role_only_mode=? WHERE policy_id=1",previousMode);
         }
     }
 

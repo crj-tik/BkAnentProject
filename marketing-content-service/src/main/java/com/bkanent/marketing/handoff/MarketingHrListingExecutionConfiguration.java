@@ -60,6 +60,9 @@ class MarketingHrListingExecutionConfiguration {
             @Override public SourceSeal read(HrHandoffCustomerOriginRpc.CaseSource exact,long store,UUID challenge){
                 return writer.readVacant(jdbc,company,exact,store,challenge);
             }
+            @Override public SourceSeal readCurrent(Target target,UUID challenge){
+                return writer.readTarget(jdbc,company,target,challenge);
+            }
             @Override public HrHandoffAuthorityRpc.RightsSeal verifyRecipient(Target exact,SourceSeal snapshot){
                 return writer.verifyVacantRights(jdbc,company,exact,snapshot);
             }
@@ -76,9 +79,12 @@ class MarketingHrListingExecutionConfiguration {
     }
     record ListingWriter(HrHandoffListingVacantRpc rpc,Pin marketing,Pin listing,PrivateKey signer,Clock clock) {
         SourceSeal readVacant(JdbcTemplate jdbc,long company,HrHandoffCustomerOriginRpc.CaseSource exact,long store,UUID challenge) {
+            return readTarget(jdbc,company,new Target(exact,store,1,HrHandoffCompletionEvidence.digest("listing-native-vacant-source-only")),challenge);
+        }
+        SourceSeal readTarget(JdbcTemplate jdbc,long company,Target target,UUID challenge) {
+            var exact=target.source();long store=target.originalStore();
             check(jdbc,company,exact);
-            var sketch=new Target(exact,store,1,HrHandoffCompletionEvidence.digest("listing-native-vacant-source-only"));
-            var query=HrHandoffListingVacantRpc.ScopeRequest.sign(HrHandoffListingVacantRpc.Read.SOURCE,sketch,null,challenge,clock.instant(),marketing,signer);
+            var query=HrHandoffListingVacantRpc.ScopeRequest.sign(HrHandoffListingVacantRpc.Read.SOURCE,target,null,challenge,clock.instant(),marketing,signer);
             var reply=rpc.source(query);
             if(reply==null)throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
             reply.verify(Domain.LISTING,HrHandoffCompletionEvidence.caseKey(exact,store),challenge,listing,clock.instant());

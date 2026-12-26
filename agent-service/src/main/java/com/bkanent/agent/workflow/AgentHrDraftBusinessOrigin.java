@@ -34,7 +34,7 @@ final class AgentHrDraftBusinessOrigin {
                 ||!row.run().equals(binding.runId())||!row.session().equals(binding.sessionId()))throw denied();
         var ref=root.at("/payload/listingRef");var broker=c.businessIdentities().get("BROKER");var shop=c.orgStoreId();
         if(!Long.valueOf(company).equals(c.companyId())||shop==null||shop<1||broker==null||broker<1||c.departmentId()!=null
-                ||s.snapshot().businessAdmin()||!"legacy-local".equals(ref.path("sourceSystem").textValue()))return;
+                ||!com.bkanent.common.authz.HrRolePolicyEvidence.permitsBoundVerified(checked.response(),c,s.snapshot())||!"legacy-local".equals(ref.path("sourceSystem").textValue()))return;
         long listing=positive(ref.path("sourceId").textValue());
         if(listing<=0||!root(root,row.run(),request))return;
         s.requirePermission(SupervisedDraftCoordinator.WRITE);
@@ -53,25 +53,36 @@ final class AgentHrDraftBusinessOrigin {
 
     DraftCut cut(Target t,long now,boolean lock) {return cut(t,now,lock,Map.of(),Set.of());}
     DraftCut cut(Target t,long now,boolean lock,Map<String,AgentHrScopeAdmission.Prior> inherited,Set<String> retired) {
+        return cut(t,now,lock,inherited,retired,null);
+    }
+    DraftCut cutPage(Target t,long now,Map<String,AgentHrScopeAdmission.Prior> inherited,Set<String> retired,List<String> selected){
+        if(selected==null||selected.isEmpty()||selected.size()>HrHandoffJdbcPages.PAGE_SIZE
+                ||selected.stream().anyMatch(id->id==null||!id.matches("[A-Za-z0-9._:-]{1,128}"))
+                ||!selected.equals(selected.stream().distinct().sorted().toList())||!selected.containsAll(inherited.keySet())
+                ||!selected.containsAll(retired))throw denied();
+        return cut(t,now,true,inherited,retired,selected);
+    }
+    private DraftCut cut(Target t,long now,boolean lock,Map<String,AgentHrScopeAdmission.Prior> inherited,Set<String> retired,List<String> selected) {
         if(t.source().company()!=company)throw denied();
         String outgoing=Long.toString(t.source().outgoing());
         var args=new ArrayList<Object>(List.of(outgoing,outgoing));
         args.addAll(inherited.keySet());
         String inheritedClause=inherited.isEmpty()?"":" OR w.run_id IN ("+"?,".repeat(inherited.size()-1)+"?)";
+        String pageClause=selected==null?"":" AND w.run_id IN ("+String.join(",",Collections.nCopies(selected.size(),"?"))+")";
+        if(selected!=null)args.addAll(selected);
         // 不按原店筛掉历史；没有期限、原门店或业务正证的活跃命令都保留待核。
-        var rows=jdbc.query("""
+        var rows=com.bkanent.common.authz.HrHandoffJdbcPages.query(jdbc,"""
               SELECT w.run_id,w.active_request_id,w.state_json,w.lease_token,w.lease_until_ms,w.approval_id,w.approval_expires_ms,
                      c.required_operation,c.result_json,c.input_hash,o.actor_id,w.actor_id,o.company_id,o.original_store,o.original_broker,
                      o.admission_hash,o.root_hash,o.listing_id
                 FROM agent_supervised_draft_workflow w
                 LEFT JOIN agent_supervised_draft_command c ON c.run_id=w.run_id AND c.request_id=w.active_request_id
                 LEFT JOIN agent_hr_draft_original_scope o ON o.run_id=w.run_id AND o.request_id=w.active_request_id
-               WHERE w.actor_id=? OR EXISTS(SELECT 1 FROM agent_hr_draft_original_scope p WHERE p.run_id=w.run_id AND p.actor_id=?)
-             """+inheritedClause+" ORDER BY w.run_id LIMIT 65",(r,n)->new Raw(r.getString(1),r.getString(2),r.getString(3),r.getString(4),r.getLong(5),
+               WHERE (w.actor_id=? OR EXISTS(SELECT 1 FROM agent_hr_draft_original_scope p WHERE p.run_id=w.run_id AND p.actor_id=?)
+             """+inheritedClause+")"+pageClause+" ORDER BY w.run_id /* HR_PAGE */",(r,n)->new Raw(r.getString(1),r.getString(2),r.getString(3),r.getString(4),r.getLong(5),
                 r.getString(6),r.getObject(7,Long.class),r.getString(8),r.getString(9),r.getString(10),r.getString(11),r.getString(12),
                 r.getObject(13,Long.class),r.getObject(14,Long.class),r.getObject(15,Long.class),r.getString(16),r.getString(17),
                 r.getObject(18,Long.class)),args.toArray());
-        if(rows.size()>64)return new DraftCut(List.of(),true);
         var items=new ArrayList<Recovery>();boolean unknown=false;
         for(var x:rows){
             if(retired.contains(x.run()))continue;
@@ -131,7 +142,8 @@ final class AgentHrDraftBusinessOrigin {
                 items.add(new Recovery(x.run(),x.request(),new Item(key,version),pairing,HrHandoffStoreDraftJoin.listingPointer(t,x.listing())));
             }catch(com.fasterxml.jackson.core.JsonProcessingException|IllegalArgumentException|IllegalStateException|NullPointerException malformed){unknown=true;}
         }
-        if(!items.stream().map(Recovery::run).collect(java.util.stream.Collectors.toSet()).containsAll(inherited.keySet()))unknown=true;
+        var actual=items.stream().map(Recovery::run).collect(java.util.stream.Collectors.toSet());
+        if(!actual.containsAll(inherited.keySet())||selected!=null&&!actual.equals(Set.copyOf(selected)))unknown=true;
         // 通用 Agent 运行没有原店/业务种类；只读否定能力。不读 JSON，不把无关联私人运行迁移给接手人。
         if(!Integer.valueOf(0).equals(jdbc.queryForObject("""
              SELECT CASE WHEN EXISTS(SELECT 1 FROM agent_hr_draft_original_scope x LEFT JOIN agent_supervised_draft_workflow w ON w.run_id=x.run_id

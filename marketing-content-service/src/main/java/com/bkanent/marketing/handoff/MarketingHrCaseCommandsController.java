@@ -41,6 +41,12 @@ final class MarketingHrCaseCommandsController {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(workflow.preview(ref,version)));
     }
 
+    @GetMapping(path=ROOT+"{caseRef}/versions/{version}/status",params="handoff=hr")
+    ResponseEntity<ApiResponse<MarketingHrCaseWorkflow.StatusView>> caseStatus(@PathVariable("caseRef") UUID ref,
+            @PathVariable("version") long version){
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(workflow.status(ref,version)));
+    }
+
     @PostMapping(path=ROOT+"{caseRef}/versions/{version}/{action:accept|approve|reject|revoke-review}",consumes=MediaType.TEXT_PLAIN_VALUE)
     ResponseEntity<ApiResponse<Result>> act(@PathVariable("caseRef") UUID ref,@PathVariable("version") long version,
             @PathVariable("action") String verb,@RequestBody byte[] wire) {
@@ -51,7 +57,7 @@ final class MarketingHrCaseCommandsController {
                 || !"POST".equals(original.method()) || !path.equals(original.originalPath()) || !path.equals(original.targetPath())
                 || !original.query().isEmpty() || original.runId()!=null || original.sessionId()!=null || current.context().runId()!=null
                 || current.context().sessionId()!=null || !Long.valueOf(company).equals(current.context().companyId())
-                || current.snapshot().businessAdmin() || !AuthzCanonicalHash.bodyHash(wire).equals(original.bodyHash())) throw denied();
+                || !com.bkanent.common.authz.HrRolePolicyEvidence.permitsVerified(current) || !AuthzCanonicalHash.bodyHash(wire).equals(original.bodyHash())) throw denied();
         if (wire.length!=102) throw invalid();
         String body=new String(wire,StandardCharsets.US_ASCII);
         if (!body.matches("[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\\n[0-9a-f]{64}\\n")) throw invalid();

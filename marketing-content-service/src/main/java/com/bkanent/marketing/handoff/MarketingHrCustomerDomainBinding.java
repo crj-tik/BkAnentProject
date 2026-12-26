@@ -36,14 +36,18 @@ class MarketingHrCustomerDomainBinding {
     static MarketingHrCaseWorkflow.DomainPort port(JdbcTemplate jdbc,long company,HrHandoffCustomerDomainRpc rpc,Pin market,PrivateKey signer,Clock clock) {
         return new MarketingHrCaseWorkflow.DomainPort() {
             @Override public SourceSeal read(CaseSource exact,long store,UUID challenge) {
-                check(exact);
-                // 盘点挑战此时没有可供人确认的版本，只绑定 HR 原案、店和 nonce；回票不签候选版本的权力。
-                var sourceOnly=new Target(exact,store,1,HrHandoffCompletionEvidence.digest("customer-native-source-only"));
-                return rpc.source(HrHandoffCustomerDomainRpc.Cut.sign(HrHandoffCustomerDomainRpc.Read.SOURCE,sourceOnly,null,challenge,clock.instant(),market.id(),signer));
+                // 首次盘点挑战尚无可确认版本；回票不签候选版本的权力。
+                return readCurrent(new Target(exact,store,1,HrHandoffCompletionEvidence.digest("customer-native-source-only")),challenge);
+            }
+            @Override public SourceSeal readCurrent(Target target,UUID challenge) {
+                check(target.source());
+                var wire=HrHandoffCustomerDomainRpc.Cut.sign(HrHandoffCustomerDomainRpc.Read.SOURCE,target,null,challenge,clock.instant(),market.id(),signer);
+                return readTransport(()->rpc.source(wire));
             }
             @Override public HrHandoffAuthorityRpc.RightsSeal verifyRecipient(Target target,SourceSeal proof) {
                 check(target.source());
-                return rpc.rights(HrHandoffCustomerDomainRpc.Cut.sign(HrHandoffCustomerDomainRpc.Read.RIGHTS,target,proof,UUID.randomUUID(),clock.instant(),market.id(),signer));
+                var wire=HrHandoffCustomerDomainRpc.Cut.sign(HrHandoffCustomerDomainRpc.Read.RIGHTS,target,proof,UUID.randomUUID(),clock.instant(),market.id(),signer);
+                return readTransport(()->rpc.rights(wire));
             }
             @Override public DomainReceipt execute(MarketingHrCaseWorkflow.WorkOrder o) { throw denied(); }
             @Override public DomainReceipt executeVerified(MarketingHrCaseWorkflow.WorkOrder o,UserSeal checked,String preparedReceipt) {
@@ -59,6 +63,15 @@ class MarketingHrCustomerDomainBinding {
                 if(c==null || !c.equals(MarketingHrCustomerOriginLookup.loadPendingCase(jdbc,company,c.caseRef()))) throw denied();
             }
         };
+    }
+    // 当前只读传输故障不是无权，也不是空清单；沿用既有503，不重发业务写。
+    static <T> T readTransport(java.util.function.Supplier<T> read){
+        try{return read.get();}
+        catch(org.apache.dubbo.rpc.RpcException failed){
+            if(failed.isTimeout()||failed.isNetwork()||failed.isNoInvokerAvailableAfterFilter())
+                throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+            throw failed;
+        }
     }
     private static AuthzException denied(){ return new AuthzException(AuthzErrorCode.PERMISSION_DENIED);}
 }

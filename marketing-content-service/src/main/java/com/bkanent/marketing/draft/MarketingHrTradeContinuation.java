@@ -74,7 +74,7 @@ public final class MarketingHrTradeContinuation {
         if (q==null) throw denied();
         var a=AuthzRequestScope.requireCurrent(); var c=a.context();
         if (actor!=AuthzRequestScope.actorId() || c.companyId()==null || c.orgStoreId()==null || c.businessIdentities().get("BROKER")==null
-                || a.snapshot().businessAdmin()) throw denied();
+                || !com.bkanent.common.authz.HrRolePolicyEvidence.permitsVerified(a)) throw denied();
         if(successor!=null){
             var base=successor.tradeBase(q.originalDraft());
             if(base!=null){

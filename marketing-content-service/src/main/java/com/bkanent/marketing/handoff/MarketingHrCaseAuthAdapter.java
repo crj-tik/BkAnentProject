@@ -48,7 +48,8 @@ final class MarketingHrCaseAuthAdapter implements MarketingHrCaseWorkflow.AuthLi
             var exact=HrHandoffCompletionEvidence.caseKey(t.source(),t.originalStore());
             var bound=domains.get(d); var nonce=UUID.randomUUID();
             if (bound==null) throw unavailable();
-            var source=bound.port().read(t.source(),t.originalStore(),nonce);
+            // 人工确认/独审/提交的实时证据必须再核当前冻结版，不能重新用首版草图盘点。
+            var source=bound.port().readCurrent(t,nonce);
             if (source==null) throw unavailable();
             source.verify(d,exact,nonce,bound.pin(),clock.instant());
             var rights=bound.port().verifyRecipient(t,source);

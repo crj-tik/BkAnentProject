@@ -99,18 +99,27 @@ final class ListingHrPendingSigning {
                 digest(found.version()+"\n"+String.join("\n",f)));
     }
     record Admitted(Origin origin,String draft,String closedApplication){ }
-    List<Admitted> bounded(Target t,ListingHrRegisteredProperty properties){
+    List<Admitted> bounded(Target t,ListingHrRegisteredProperty properties){return bounded(t,properties,null);}
+    List<Admitted> boundedPage(Target t,ListingHrRegisteredProperty properties,List<String> selected){
+        if(selected==null||selected.isEmpty()||selected.size()>HrHandoffJdbcPages.PAGE_SIZE
+                ||!selected.equals(selected.stream().distinct().sorted().toList()))throw conflict();
+        return bounded(t,properties,selected);
+    }
+    private List<Admitted> bounded(Target t,ListingHrRegisteredProperty properties,List<String> selected){
+        var args=new ArrayList<Object>(List.of(t.source().outgoing(),t.source().outgoing(),t.source().outgoing()));
+        var filter=selected==null?"":" AND r.signing_id IN ("+String.join(",",Collections.nCopies(selected.size(),"?"))+")";
+        if(selected!=null)args.addAll(selected);
         // 已登记双经纪须比对正式原件；仅有草稿或两份确认均不能当成待审。
-        var rows=jdbc.query("""
+        var rows=com.bkanent.common.authz.HrHandoffJdbcPages.query(jdbc,"""
             SELECT r.signing_id,COALESCE(d.listing_id,0) FROM listing_signing_registration r
                  LEFT JOIN listing_signing_draft d ON d.draft_id=r.draft_id
                WHERE (r.actor_user_id=? OR EXISTS(SELECT 1 FROM listing_hr_signing_followup h
                     WHERE h.signing_id=r.signing_id AND h.next_actor=?)
                   OR EXISTS(SELECT 1 FROM listing_hr_successor_handler h WHERE h.member_kind='PENDING_SIGNING'
                     AND h.stable_id=r.signing_id AND h.next_actor=?))
-                 AND r.status='PENDING_REVIEW' ORDER BY r.signing_id LIMIT 65
-            """,(r,n)->new String[]{r.getString(1),r.getString(2)},t.source().outgoing(),t.source().outgoing(),t.source().outgoing());
-        if(rows.size()>64||properties==null&&!rows.isEmpty())throw conflict();
+                 AND r.status='PENDING_REVIEW'
+            """+filter+" ORDER BY r.signing_id /* HR_PAGE */",(r,n)->new String[]{r.getString(1),r.getString(2)},args.toArray());
+        if(properties==null&&!rows.isEmpty())throw conflict();
         var exact=new ArrayList<Admitted>();
         for(var k:rows){
             long house=Long.parseLong(k[1]);
@@ -128,13 +137,16 @@ final class ListingHrPendingSigning {
                 exact.add(new Admitted(observed,origin.get(0),properties.closedOriginalApplication(t,house,observed.actor())));
             }
         }
+        if(selected!=null){
+            if(!exact.stream().map(x->x.origin().signing().toString()).sorted().toList().equals(selected))throw conflict();
+            return exact.stream().sorted(Comparator.comparingLong(x->x.origin().listing())).toList();
+        }
         // 非当前实际待审的历史成员不得被静默假定为可交接。
-        var previous=jdbc.query("""
+        var previous=com.bkanent.common.authz.HrHandoffJdbcPages.query(jdbc,"""
             SELECT DISTINCT listing_id,signing_id FROM listing_hr_signing_followup WHERE next_actor=?
             UNION SELECT DISTINCT listing_id,stable_id FROM listing_hr_successor_handler
-             WHERE member_kind='PENDING_SIGNING' AND next_actor=? LIMIT 65
+             WHERE member_kind='PENDING_SIGNING' AND next_actor=? ORDER BY listing_id,signing_id /* HR_PAGE */
             """,(r,n)->new String[]{r.getString(1),r.getString(2)},t.source().outgoing(),t.source().outgoing());
-        if(previous.size()>64)throw conflict();
         for(var h:previous){
             var c=chain(Long.parseLong(h[0]),UUID.fromString(h[1]),false);
             if(c==null)throw conflict();
@@ -235,9 +247,12 @@ final class ListingHrPendingSigning {
                 r.getLong(6),r.getLong(7),r.getLong(8),r.getLong(9),r.getString(10),r.getString(11)),listing,signing.toString());
         if(rows.size()>1)throw conflict();return rows.isEmpty()?null:rows.get(0);
     }
+    private HrHandoffLocalPartialPreparation partial;
+    void bindPartial(HrHandoffLocalPartialPreparation value){if(partial!=null)throw conflict();partial=Objects.requireNonNull(value);}
     void requireMutationOpen(long listing,UUID signing){
         if(!org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()
                 ||org.springframework.transaction.support.TransactionSynchronizationManager.isCurrentTransactionReadOnly())throw conflict();
+        if(partial!=null)partial.allowResource(new HrHandoffLocalPartialPreparation.Resource("PENDING_SIGNING",listing+":"+signing));
         var chain=chain(listing,signing,true);
         if(chain!=null){successors.fence(chain,true);return;}
         var h=find(listing,signing,true);

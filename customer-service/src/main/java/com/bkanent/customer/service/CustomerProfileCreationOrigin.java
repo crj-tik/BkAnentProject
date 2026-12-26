@@ -29,7 +29,9 @@ public final class CustomerProfileCreationOrigin {
         boolean buyer = "CUSTOMER".equals(type);
         Long originalStore = auth.context().orgStoreId();
         // 只认 Auth 签出的唯一现行组织门店，不拿旧业务门店号或管理代录认定原店。
-        boolean recordStore = originalStore != null && originalStore > 0 && !auth.snapshot().businessAdmin();
+        // 仅已有同本人经纪、实际建档操作与原门店，兼任还需本次 Auth 纯角色正证，不把管理代录当原店。
+        boolean recordStore = originalStore != null && originalStore > 0
+                && com.bkanent.common.authz.HrRolePolicyEvidence.permitsVerified(auth);
         if ((!buyer && !"OWNER".equals(type)) || (!buyer && !recordStore) || company == null || company <= 0
                 || broker == null || broker <= 0 || actor == null || actor <= 0
                 || !actor.equals(profile.getOwnerUserId()) || !broker.equals(profile.getBrokerId())

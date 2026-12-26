@@ -21,6 +21,7 @@ public class GatewayAuthorizationProperties {
     private Map<String, String> authorityPublicKeys = new LinkedHashMap<>();
     private Map<String, String> routeAudiences = new LinkedHashMap<>();
     private Map<String, String> serviceAudiences = new LinkedHashMap<>();
+    private java.util.Set<String> hrRolePolicyAudiences = new java.util.LinkedHashSet<>();
     private List<PublicRoute> publicRoutes = new ArrayList<>(List.of(
             new PublicRoute("POST", "/auth/login"), new PublicRoute("POST", "/auth/logout"),
             new PublicRoute("POST", "/auth/refresh"), new PublicRoute("GET", "/auth/health"),
@@ -44,6 +45,9 @@ public class GatewayAuthorizationProperties {
         });
         validateMappings(routeAudiences);
         validateMappings(serviceAudiences);
+        if(hrRolePolicyAudiences==null||!java.util.Set.of("customer-service","listing-master-service","marketing-content-service","agent-service").containsAll(hrRolePolicyAudiences)) {
+            throw new IllegalStateException("Formal HR policy opt-in requires exact existing business audiences");
+        }
         if (publicRoutes == null || publicRoutes.stream().anyMatch(rule -> rule == null
                 || rule.method() == null || !rule.method().matches("[A-Z]{1,16}")
                 || rule.path() == null || !rule.path().startsWith("/")
@@ -77,6 +81,8 @@ public class GatewayAuthorizationProperties {
     public void setRouteAudiences(Map<String, String> mappings) { this.routeAudiences = mappings; }
     public Map<String, String> getServiceAudiences() { return serviceAudiences; }
     public void setServiceAudiences(Map<String, String> mappings) { this.serviceAudiences = mappings; }
+    public java.util.Set<String> getHrRolePolicyAudiences(){return hrRolePolicyAudiences;}
+    public void setHrRolePolicyAudiences(java.util.Set<String> audiences){this.hrRolePolicyAudiences=audiences;}
     public List<PublicRoute> getPublicRoutes() { return publicRoutes; }
     public void setPublicRoutes(List<PublicRoute> routes) { this.publicRoutes = routes; }
     public record PublicRoute(String method, String path) { }

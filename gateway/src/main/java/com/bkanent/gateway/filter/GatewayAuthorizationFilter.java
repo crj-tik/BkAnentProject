@@ -123,7 +123,10 @@ public class GatewayAuthorizationFilter {
                 now, now + 60, AuthzContract.ALGORITHM, properties.getKeyId(), null), privateKey);
         AuthzResponse response;
         try {
-            response = authorizationRpcService.resolveRequestAuthorization(token, binding, proof);
+            // 配套组显式协商；旧默认只走原方法，失败不二次复用一次性请求。
+            response = properties.getHrRolePolicyAudiences().contains(audience)
+                    ? authorizationRpcService.resolveRequestAuthorizationWithHrPolicy(token,binding,proof)
+                    : authorizationRpcService.resolveRequestAuthorization(token,binding,proof);
         } catch (AuthzException exception) {
             throw exception;
         } catch (RuntimeException exception) {

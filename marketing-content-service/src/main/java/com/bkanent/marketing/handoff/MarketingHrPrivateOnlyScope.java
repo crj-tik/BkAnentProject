@@ -105,6 +105,14 @@ final class MarketingHrPrivateOnlyScope {
         try { return Objects.requireNonNull(reads.execute(ignored->inSnapshot(t))); }
         catch(org.springframework.dao.DataAccessException | org.springframework.transaction.TransactionException unavailable){throw unknown();}
     }
+    // 同一实际只读快照同时核私人闲置图、既有授权/草稿和原业务关系，不接入普通营销写。
+    Cut captureSnapshot(Target t,com.bkanent.common.authz.HrHandoffReadSnapshot snapshot,Runnable requireCurrent){
+        if(snapshot==null||TransactionSynchronizationManager.isActualTransactionActive())throw deny();
+        return snapshot.capture(requireCurrent,pages->{
+            if(!com.bkanent.common.authz.HrHandoffReadSnapshot.isActiveReadOnly(jdbc))throw unknown();
+            return inSnapshot(t);
+        });
+    }
     void checkedApply(MarketingHrCaseWorkflow.WorkOrder order,UUID image,MarketingHrWorkflowSaveResponsibility.Draft draft){
         checkedApply(order,image,draft,null);
     }
@@ -126,7 +134,7 @@ final class MarketingHrPrivateOnlyScope {
             ||!Objects.equals(TransactionSynchronizationManager.getCurrentTransactionIsolationLevel(),Connection.TRANSACTION_SERIALIZABLE))throw deny();
         long who=t.source().outgoing();
         verifyGuards();
-        jdbc.update("INSERT INTO "+GATE+"(actor_id) VALUES(?) ON DUPLICATE KEY UPDATE actor_id=actor_id",who);
+        lockActors(t);
         var x=jdbc.query("SELECT case_ref,version_no,target_digest FROM "+GATE+" WHERE actor_id=? FOR UPDATE",
             (r,n)->new Holding(r.getString(1),r.getLong(2),r.getString(3)),who);
         if(x.size()!=1)throw conflict();
@@ -142,6 +150,159 @@ final class MarketingHrPrivateOnlyScope {
         if(!images.equals(current.images())||!drafts.equals(current.drafts())||!directs.equals(current.directs())||!order.sourceDigest().equals(current.digest()))throw conflict();
         if(preparing&&!own.equals(prior)&&jdbc.update("UPDATE "+GATE+
                 " SET case_ref=?,version_no=?,target_digest=? WHERE actor_id=?",own.ref(),own.version(),own.target(),who)!=1)throw conflict();
+    }
+    // 只有真实获准准备页进入原 actor 事务围栏；FROZEN 时的只读盘点不持有它。
+    private HrHandoffLocalPartialPreparation partial;
+    void bindPartial(HrHandoffLocalPartialPreparation value){if(partial!=null)throw conflict();partial=Objects.requireNonNull(value);}
+    private void lockActors(Target t){
+        if(partial==null){
+            jdbc.update("INSERT INTO "+GATE+"(actor_id) VALUES(?) ON DUPLICATE KEY UPDATE actor_id=actor_id",t.source().outgoing());
+            return;
+        }
+        for(long actor:java.util.stream.LongStream.of(t.source().outgoing(),t.source().receiver()).distinct().sorted().toArray()){
+            jdbc.update("INSERT INTO "+GATE+"(actor_id) VALUES(?) ON DUPLICATE KEY UPDATE actor_id=actor_id",actor);
+            if(!jdbc.queryForList("SELECT actor_id FROM "+GATE+" WHERE actor_id=? FOR UPDATE",Long.class,actor).equals(List.of(actor)))throw conflict();
+        }
+        partial.allowIncomingHandoff(t.source().outgoing(),t.originalStore());partial.allowScope(t.source().receiver(),t.originalStore());
+        var rows=jdbc.query("SELECT case_ref,version_no FROM "+GATE+" WHERE actor_id=?", (r,n)->new Object[]{r.getString(1),r.getLong(2)},t.source().receiver());
+        if(rows.size()!=1)throw conflict();
+        var prior=rows.get(0);
+        if(prior[0]!=null&&!Boolean.TRUE.equals(jdbc.queryForObject(
+                "SELECT EXISTS(SELECT 1 FROM marketing_hr_case_version WHERE case_ref=? AND version_no=? AND phase IN ('COMPLETE','STALE','REJECTED'))",
+                Boolean.class,prior[0],prior[1])))throw conflict();
+    }
+    void lockPartialScope(Target t){
+        if(!TransactionSynchronizationManager.isActualTransactionActive()||TransactionSynchronizationManager.isCurrentTransactionReadOnly()
+                ||!Integer.valueOf(Connection.TRANSACTION_SERIALIZABLE).equals(TransactionSynchronizationManager.getCurrentTransactionIsolationLevel())
+                ||t.source().company()!=company||!t.source().equals(MarketingHrCustomerOriginLookup.loadPendingCase(jdbc,company,t.source().caseRef())))throw deny();
+        verifyGuards();
+        lockActors(t);
+        partialHolding(t);
+    }
+    private Holding partialHolding(Target t){
+        var rows=jdbc.query("SELECT case_ref,version_no,target_digest FROM "+GATE+" WHERE actor_id=? FOR UPDATE",
+                (r,n)->new Holding(r.getString(1),r.getLong(2),r.getString(3)),t.source().outgoing());
+        if(rows.size()!=1)throw conflict();
+        return rows.get(0);
+    }
+    void requireOldScope(Target t){
+        var prior=partialHolding(t);
+        var own=new Holding(t.source().caseRef().toString(),t.version(),t.binding());
+        // 旧同步路径的准备占位不能伪装成新协议首批；只有同案旧失败版可交还既有围栏。
+        if(prior.ref()!=null&&(!own.ref().equals(prior.ref())||prior.version()>=own.version()||!terminal(prior)))throw conflict();
+        if(jdbc.update("UPDATE "+GATE+" SET case_ref=?,version_no=?,target_digest=? WHERE actor_id=?",
+                own.ref(),own.version(),own.target(),t.source().outgoing())!=1)throw conflict();
+    }
+    void validateSnapshotPage(Target t,HrHandoffLocalSourceIndex.Page page){
+        if(!new Holding(t.source().caseRef().toString(),t.version(),t.binding()).equals(partialHolding(t)))throw conflict();
+        var actual=new ArrayList<HrHandoffLocalSourceIndex.Member>();
+        var saved=new ArrayList<String>();var trades=new ArrayList<String>();
+        for(var m:page.members()){
+            if(m.family()!=page.family())throw conflict();
+            var ids=m.locators();String id=ids.get(0);
+            switch(m.kind()){
+                case "PRIVATE_IMAGE" -> {
+                    var image=writers.requirePrivatePage(t,uuid(id));
+                    actual.add(member(Family.MARKETING_MATERIALS,image.item(),null,m.kind(),image.image()));
+                }
+                case "DIRECT_IMAGE","DIRECT_PRIVATE_RIGHT" -> {
+                    if(!directEnabled)throw unknown();
+                    var direct=writers.requireDirectPage(t,uuid(id));
+                    var d=direct.source();
+                    if(m.kind().equals("DIRECT_IMAGE"))actual.add(new HrHandoffLocalSourceIndex.Member(Family.MARKETING_MATERIALS,writers.directAssetPage(t,direct),null,m.kind(),
+                            MarketingHrBackgroundSource.directLocators(direct)));
+                    else{
+                        if(d.draftOnly())throw conflict();
+                        actual.add(new HrHandoffLocalSourceIndex.Member(Family.MARKETING_MATERIAL_RIGHTS,d.item(),null,m.kind(),MarketingHrBackgroundSource.directLocators(direct)));
+                    }
+                }
+                case "STORE_SAVE_DRAFT" -> saved.add(id);
+                case "TRADE_DRAFT" -> trades.add(id);
+                case "STATION_FOLLOWUP" -> {
+                    var w=publications().currentPage(t,id);
+                    actual.add(member(Family.MARKETING_CONFIRM,w.item(),null,m.kind(),w.id()));
+                }
+                case "SITE_LOSS_FOLLOWUP" -> {
+                    var l=site().exact(t,id,true);
+                    if(l.withdrawn()!=null)throw conflict();
+                    actual.add(member(Family.MARKETING_RIGHTS_DISPOSITION,l.item(),null,m.kind(),l.id(),l.lossAt(),l.cutoff(),l.withdrawn()));
+                }
+                default -> throw conflict();
+            }
+        }
+        if(!saved.isEmpty()){
+            if(draftSource==null||!saved.stream().distinct().sorted().toList().equals(saved.stream().sorted().toList()))throw unknown();
+            for(var d:draftSource.observePage(t,saved.stream().sorted().toList(),page.total()))actual.add(member(Family.MARKETING_DRAFTS,d.item(),
+                    page.total()>1?d.link():null,"STORE_SAVE_DRAFT",d.content(),d.task(),d.reviewTask()));
+        }
+        if(!trades.isEmpty()){
+            if(!trades.stream().distinct().sorted().toList().equals(trades.stream().sorted().toList()))throw conflict();
+            for(var d:trade().cutPage(t,trades.stream().sorted().toList()))actual.add(member(Family.MARKETING_DRAFTS,d.item(),d.link(),
+                    "TRADE_DRAFT",d.id(),d.revision(),d.listing(),d.listingVersion(),d.basis()));
+        }
+        actual.sort(Comparator.comparing(x->x.item().opaqueRef()));
+        if(!actual.equals(page.members()))throw conflict();
+    }
+    void lockCommittedPage(Target t,HrHandoffLocalSourceIndex.Page page,Runnable actorLock){
+        writers.lockCommittedPageRoots(t,page);actorLock.run();
+        if(!new Holding(t.source().caseRef().toString(),t.version(),t.binding()).equals(partialHolding(t)))throw conflict();
+    }
+    List<HrHandoffCommittedPageJournal.ItemEffect> applyCommittedPage(HrHandoffCommittedPageRpc.Command q,HrHandoffLocalSourceIndex.Page page){
+        return writers.applyCommittedPage(q,page,this);
+    }
+    void completeCommittedPage(HrHandoffCommittedPageRpc.Command q,String effect){writers.completeCommittedPage(q,effect);}
+    void requireCommittedComplete(Target t,String effect){writers.requireCommittedComplete(t,effect);}
+    MarketingHrWorkflowSaveResponsibility drafts(){if(draftSource==null)throw unknown();return draftSource;}
+    void requireOldResource(HrHandoffLocalPartialPreparation.Resource r){
+        String key=r.key();
+        switch(r.kind()){
+            case "IMAGE" -> {
+                uuid(key);
+                requireNoLiveOldResource("marketing_hr_private_import_prepare","image_uuid",key);
+                if(directEnabled)requireNoLiveOldResource("marketing_hr_direct_source_responsibility","image_uuid",key);
+                requireNoLiveSuccessor("PRIVATE_PNG",key);requireNoLiveSuccessor("DIRECT_SOURCE",key);
+            }
+            case "STORE_DRAFT" -> {
+                requireNoLiveOldResource("marketing_hr_workflow_save_handler","content_id",key);
+                requireNoLiveSuccessor("STORE_DRAFT",key);
+            }
+            case "TRADE_DRAFT" -> {
+                requireNoLiveOldResource("marketing_hr_trade_draft_handler","old_draft_id",key);
+                requireNoLiveSuccessor("TRADE_DRAFT",key);
+            }
+            case "STATION_FOLLOWUP" -> requireNoLiveOldResource("marketing_hr_v2_publication_handler","application_id",key);
+            case "SITE_LOSS_FOLLOWUP" -> {
+                requireNoLiveOldResource("marketing_hr_site_loss_handler","loss_id",key);requireNoLiveSuccessor("SITE_LOSS",key);
+            }
+            default -> throw conflict();
+        }
+    }
+    private void requireNoLiveOldResource(String table,String locator,String key){
+        // 表和字段仅来自上述固定现行业务映射；任何未完成或无法证实的旧领取继续拒绝。
+        if(!jdbc.queryForList("SELECT h.case_ref FROM "+table+" h LEFT JOIN marketing_hr_case_version v"
+                +" ON v.case_ref=h.case_ref AND v.version_no=h.case_version WHERE h."+locator+"=?"
+                +" AND (v.phase IS NULL OR v.phase NOT IN ('STALE','REJECTED','COMPLETE')) FOR UPDATE",String.class,key).isEmpty())throw conflict();
+    }
+    private void requireNoLiveSuccessor(String kind,String key){
+        if(!writers.successivePrivateEnabled())return;
+        if(!jdbc.queryForList("SELECT h.case_ref FROM marketing_hr_successor_transition h LEFT JOIN marketing_hr_case_version v"
+                +" ON v.case_ref=h.case_ref AND v.version_no=h.case_version WHERE h.resource_kind=? AND h.resource_id=?"
+                +" AND (v.phase IS NULL OR v.phase NOT IN ('STALE','REJECTED','COMPLETE')) FOR UPDATE",String.class,kind,key).isEmpty())throw conflict();
+    }
+    private static HrHandoffLocalSourceIndex.Member member(Family family,Item item,HrHandoffStoreDraftJoin.Link link,String kind,Object... values){
+        return new HrHandoffLocalSourceIndex.Member(family,item,link,kind,Arrays.stream(values).filter(Objects::nonNull).map(Object::toString).toList());
+    }
+    private static UUID uuid(String raw){
+        try{var id=UUID.fromString(raw);if(!id.toString().equals(raw))throw conflict();return id;}
+        catch(IllegalArgumentException e){throw conflict();}
+    }
+    Cut requirePagedActivationScope(Target t,String source){
+        if(!TransactionSynchronizationManager.isActualTransactionActive()
+                ||TransactionSynchronizationManager.isCurrentTransactionReadOnly()
+                ||!Integer.valueOf(Connection.TRANSACTION_SERIALIZABLE).equals(TransactionSynchronizationManager.getCurrentTransactionIsolationLevel())
+                ||!new Holding(t.source().caseRef().toString(),t.version(),t.binding()).equals(partialHolding(t)))throw conflict();
+        // 不能只用上一轮短证：在中央唯一提交的同一本库事务内重核真实原域根，原上游即时撤回仍有效。
+        var cut=inSnapshot(t);if(!source.equals(cut.digest()))throw conflict();return cut;
     }
     Cut requireBundleActivation(Target t,String source) {
         if(!TransactionSynchronizationManager.isActualTransactionActive()
@@ -214,10 +375,10 @@ final class MarketingHrPrivateOnlyScope {
         if(writers.successivePrivateEnabled()&&site==null&&exists("marketing_hr_site_loss_handler","receiver_id=?",who))throw unknown();
         var inherited=writers.inheritedPrivate(t);
         if(!writers.successivePrivateEnabled()&&exists(MANAGED.table(),"manager_user_id=?",who))throw unknown();
-        var ids=new ArrayList<>(jdbc.queryForList("SELECT image_uuid FROM marketing_private_image_import WHERE owner_user_id=? ORDER BY image_uuid LIMIT 65",String.class,who));
+        var ids=new ArrayList<>(com.bkanent.common.authz.HrHandoffJdbcPages.list(jdbc,"SELECT image_uuid FROM marketing_private_image_import WHERE owner_user_id=? ORDER BY image_uuid /* HR_PAGE */",String.class,who));
         for(var item:inherited)if(!ids.contains(item.image().toString()))ids.add(item.image().toString());else throw unknown();
         ids.sort(String::compareTo);
-        if(ids.size()+directs.size()>64||(ids.isEmpty()&&drafts.isEmpty()&&directs.isEmpty()&&tradeDrafts.isEmpty()&&siteCut.losses().isEmpty()&&pub.open().isEmpty()))throw unknown();
+        if((ids.isEmpty()&&drafts.isEmpty()&&directs.isEmpty()&&tradeDrafts.isEmpty()&&siteCut.losses().isEmpty()&&pub.open().isEmpty()))throw unknown();
         if(draftSource==null&&ids.size()>1)throw unknown(); // 未安装成员库的旧隔离配置不签新整版。
         var images=new ArrayList<UUID>();
         for(var raw:ids){
@@ -239,7 +400,7 @@ final class MarketingHrPrivateOnlyScope {
         var assets=new ArrayList<Item>();
         for(var image:images)assets.add(writers.requirePrivateSourceInSnapshot(t,image).item());
         for(var direct:directs){
-            var alias=digest("marketing-hr-asset-item:v1\n"+HrHandoffCompletionEvidence.caseKey(t.source(),t.originalStore())+"\n"+direct.source().kind()+":"+direct.source().image());
+            var alias=assetAlias(t,direct.source().kind(),direct.source().image());
             var nativeImage=observed.items().stream().filter(i->i.opaqueRef().equals(alias)).toList();
             if(nativeImage.size()!=1)throw unknown();
             assets.add(nativeImage.get(0));
@@ -274,6 +435,10 @@ final class MarketingHrPrivateOnlyScope {
         var result=new Cut(List.copyOf(images),drafts,directs,tradeDrafts,siteCut,pub,List.copyOf(rows),HrHandoffCompletionEvidence.sourceDigest(Domain.MARKETING,key,rows),!inheritedAssets.isEmpty(),draftSource!=null&&drafts.stream().anyMatch(d->draftSource.inherited(t,d)));
         if(result.bundle()&&draftSource==null)throw unknown();
         return result;
+    }
+    // 后台原物理定位使用和真实素材清单完全相同的已存在槽位编码。
+    static String assetAlias(Target t,String kind,UUID image){
+        return digest("marketing-hr-asset-item:v1\n"+HrHandoffCompletionEvidence.caseKey(t.source(),t.originalStore())+"\n"+kind+":"+image);
     }
     private static List<String> merged(List<String> one,List<String> two){
         return java.util.stream.Stream.concat(one.stream(),two.stream()).distinct().sorted().toList();

@@ -267,7 +267,6 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
 
     @Test
     void nativeVacantHrScopeFencesExactBothPartyInvitationWithoutCreatingPrimary() throws Exception {
-        var c=com.bkanent.listing.service.ListingHrVacancyFixture.prepare(jdbc,collaborationForDayStore);
         var shop=new java.util.concurrent.atomic.AtomicLong(881);
         doAnswer(call->{
             var request=call.<SigningBrokerPair.Request>getArgument(0);
@@ -276,6 +275,12 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
         }).when(pair).check(any());
         var seller=Map.of("BROKER",41L,"COMPANY",101L,"STORE",8L,"ORG_STORE",887L);
         var bytes=body("same-case-invitation",456,5);
+        var c=com.bkanent.listing.service.ListingHrVacancyFixture.prepare(jdbc,collaborationForDayStore,()->{
+            http.perform(signedAs(bytes,INVITE,seller,PATH,false,"123",HttpMethod.POST)).andExpect(status().isConflict());
+            assertEquals(0,value("SELECT COUNT(*) FROM listing_signing_collaboration"));
+            assertEquals(0,value("SELECT COUNT(*) FROM listing_hr_scope_admission"));
+            assertEquals(0,value("SELECT COUNT(*) FROM listing_hr_vacant_receipt"));
+        });
         http.perform(signedAs(bytes,INVITE,seller,PATH,false,"123",HttpMethod.POST)).andExpect(status().isConflict());
         assertEquals(0,value("SELECT COUNT(*) FROM listing_signing_collaboration"));
         assertEquals(0,value("SELECT COUNT(*) FROM listing_hr_scope_admission"));

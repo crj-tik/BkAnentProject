@@ -171,6 +171,7 @@ public class ListingAppointmentLifecycleService {
             Journal prior = journal(actor, input.requestId(), false);
             if (prior != null) return replay(prior, source, listing, appointment, broker, hash);
             if (!"SCHEDULED".equals(row.status())) throw conflict();
+            if(hrAppointments!=null)hrAppointments.requirePartialFormalWrite(source,listing,appointment);
 
             String cancellationId = UUID.randomUUID().toString();
             jdbc.update("""

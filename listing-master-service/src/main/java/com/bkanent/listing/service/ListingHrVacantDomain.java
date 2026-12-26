@@ -45,6 +45,13 @@ final class ListingHrVacantDomain {
         Item item(Target t){return new Item(ListingHrAppointmentResponsibility.formalItem(t,listing,id),version);}
     }
     record Cut(List<FamilyCut> families,List<Appointment> appointments,List<ListingHrRegisteredProperty.Property> properties,List<ListingHrReturnedTransfer.Admitted> transfers,List<ListingHrPendingSigning.Admitted> signings,Set<Long> signedHouses,List<ListingHrCompletedTradeScope.Closed> completed,List<ListingHrWaitlistResponsibility.Candidate> waitlist){ }
+    // 后台物理定位仍以原域真实条目编码为准，不另外设计房源/签约身份。
+    static Item returnedTransferItem(Target t,ListingHrReturnedTransfer.Admitted x){
+        return new Item(ListingHrScopeAdmission.digest("listing-hr-returned-transfer:v1\n"+HrHandoffCompletionEvidence.caseKey(t.source(),t.originalStore())+"\n"+x.origin().signing()),x.origin().commitment());
+    }
+    static Item pendingSigningItem(Target t,ListingHrPendingSigning.Admitted x){
+        return new Item(ListingHrScopeAdmission.digest("listing-hr-pending-signing:v1\n"+HrHandoffCompletionEvidence.caseKey(t.source(),t.originalStore())+"\n"+x.origin().signing()),x.origin().version());
+    }
     private final long company;
     private final Pin marketing,auth;
     private final Clock clock;
@@ -84,6 +91,15 @@ final class ListingHrVacantDomain {
         outside(t);
         try{return Objects.requireNonNull(read.execute(tx->ListingHrSuccessorHandler.withinSourceRead(jdbc,()->coverage(t,clock.millis(),false,true).families())));}
         catch(org.springframework.dao.DataAccessException|org.springframework.transaction.TransactionException err){throw missing();}
+    }
+    // 后台专用快照返回同一权威源的原族及本库实际对应关系，不签局部准备回执。
+    Cut captureSnapshot(Target t,com.bkanent.common.authz.HrHandoffReadSnapshot snapshot,Runnable requireCurrent){
+        outside(t);
+        if(snapshot==null)throw missing();
+        return snapshot.capture(requireCurrent,pages->{
+            if(!com.bkanent.common.authz.HrHandoffReadSnapshot.isActiveReadOnly(jdbc))throw missing();
+            return ListingHrSuccessorHandler.withinSourceRead(jdbc,()->coverage(t,clock.millis(),false,true));
+        });
     }
     ListingHrCompletedTradeScope.Closed completedTrade(HrHandoffListingVacantRpc.CompletedTradeRead q){
         var t=q.target();outside(t);
@@ -175,13 +191,9 @@ final class ListingHrVacantDomain {
         var members=java.util.stream.Stream.of(appointments.stream().map(a->a.item(t)),properties.stream().map(ListingHrRegisteredProperty.Property::item),
                         completed.stream().map(ListingHrCompletedTradeScope.Closed::item),candidateOrders.stream().map(ListingHrWaitlistResponsibility.Candidate::item))
                 .flatMap(x->x).sorted(Comparator.comparing(Item::opaqueRef)).toList();
-        if(members.size()>64||members.stream().map(Item::opaqueRef).distinct().count()!=members.size())throw missing();
-        var transferItems=transfers.stream().map(x->new Item(ListingHrScopeAdmission.digest(
-                "listing-hr-returned-transfer:v1\n"+HrHandoffCompletionEvidence.caseKey(t.source(),t.originalStore())+"\n"+x.origin().signing()),
-                x.origin().commitment())).sorted(Comparator.comparing(Item::opaqueRef)).toList();
-        var signingItems=signings.stream().map(x->new Item(ListingHrScopeAdmission.digest(
-                "listing-hr-pending-signing:v1\n"+HrHandoffCompletionEvidence.caseKey(t.source(),t.originalStore())+"\n"+x.origin().signing()),
-                x.origin().version())).sorted(Comparator.comparing(Item::opaqueRef)).toList();
+        if(members.stream().map(Item::opaqueRef).distinct().count()!=members.size())throw missing();
+        var transferItems=transfers.stream().map(x->returnedTransferItem(t,x)).sorted(Comparator.comparing(Item::opaqueRef)).toList();
+        var signingItems=signings.stream().map(x->pendingSigningItem(t,x)).sorted(Comparator.comparing(Item::opaqueRef)).toList();
         var completedWitnesses=HrHandoffStoreDraftJoin.ordered(java.util.stream.Stream.concat(completed.stream()
                 .map(c->HrHandoffStoreDraftJoin.completedWitness(c.item().opaqueRef())),candidateOrders.stream()
                 .map(c->HrHandoffStoreDraftJoin.signingWaitlistWitness(c.item().opaqueRef(),c.row().mode()))).toList());
@@ -197,20 +209,23 @@ final class ListingHrVacantDomain {
         args.addAll(known);
         return " AND ("+field+" IS NULL OR CAST("+field+typ+" NOT IN ("+String.join(",",Collections.nCopies(known.size(),"CAST(?"+typ))+"))";
     }
-    private List<Appointment> formalCut(Target t,long observed){
-        var actor=t.source().outgoing();
-        var rows=jdbc.query("""
+    private List<Appointment> formalCut(Target t,long observed){return formalCut(t,observed,null);}
+    private List<Appointment> formalCut(Target t,long observed,List<String> selected){
+        if(selected!=null&&(selected.isEmpty()||selected.size()>HrHandoffJdbcPages.PAGE_SIZE
+                ||!selected.equals(selected.stream().distinct().sorted().toList())))throw missing();
+        var actor=t.source().outgoing();var args=new ArrayList<Object>(List.of(company,actor,actor,actor));
+        String pageFilter=selected==null?"":" AND a.appointment_id IN ("+String.join(",",Collections.nCopies(selected.size(),"?"))+")";
+        if(selected!=null)args.addAll(selected);
+        var rows=com.bkanent.common.authz.HrHandoffJdbcPages.query(jdbc,"""
             SELECT a.appointment_id,a.listing_id,a.planned_ms,p.original_store,p.authority_digest,l.owner_user_id
               FROM listing_viewing_appointment a
               LEFT JOIN listing_hr_scope_admission p ON p.kind='FORMAL' AND p.entry_id=a.appointment_id
                    AND p.actor_id=a.actor_user_id AND p.company_id=?
               LEFT JOIN listing_info l ON l.id=a.listing_id AND l.deleted=0
-             WHERE a.actor_user_id=? OR EXISTS(SELECT 1 FROM listing_hr_appointment_handler h WHERE h.appointment_id=a.appointment_id AND h.next_actor=?)
-                    OR EXISTS(SELECT 1 FROM listing_hr_successor_handler h WHERE h.member_kind='APPOINTMENT' AND h.stable_id=a.appointment_id AND h.next_actor=?)
-             ORDER BY a.listing_id,a.appointment_id LIMIT 65
-            """,(r,n)->new AppointmentCandidate(r.getString(1),r.getLong(2),r.getLong(3),
-                r.getObject(4,Long.class),r.getString(5),r.getObject(6,Long.class)),company,actor,actor,actor);
-        if(rows.size()>64)throw missing();
+             WHERE (a.actor_user_id=? OR EXISTS(SELECT 1 FROM listing_hr_appointment_handler h WHERE h.appointment_id=a.appointment_id AND h.next_actor=?)
+                    OR EXISTS(SELECT 1 FROM listing_hr_successor_handler h WHERE h.member_kind='APPOINTMENT' AND h.stable_id=a.appointment_id AND h.next_actor=?))
+            """+pageFilter+" ORDER BY a.listing_id,a.appointment_id /* HR_PAGE */",(r,n)->new AppointmentCandidate(r.getString(1),r.getLong(2),r.getLong(3),
+                r.getObject(4,Long.class),r.getString(5),r.getObject(6,Long.class)),args.toArray());
         var out=new ArrayList<Appointment>();
         for(var r:rows){
             if(r.store()==null||r.store()<=0||!ListingHrEffectMembership.hash(r.authority()))throw missing();
@@ -231,9 +246,188 @@ final class ListingHrVacantDomain {
             out.add(new Appointment(r.listing(),id,r.planned(),fact.version()));
         }
         if(out.stream().map(Appointment::id).distinct().count()!=out.size())throw missing();
-        formal.requirePriorCoverage(t,out.stream().map(Appointment::id).toList());
+        if(selected==null)formal.requirePriorCoverage(t,out.stream().map(Appointment::id).toList());
+        else if(!out.stream().map(a->a.id().toString()).sorted().toList().equals(selected))throw missing();
         return List.copyOf(out);
     }
+    /** 实际选页逐项重锁原业务身份/原店及历史真源；不根据前端ID或标签授权，也不取代最终全域闭合。 */
+    void validateSnapshotPage(Target t,HrHandoffLocalSourceIndex.Page page){validateSnapshotPage(t,page,clock.millis());}
+    private void validateSnapshotPage(Target t,HrHandoffLocalSourceIndex.Page page,long cutoff){
+        if(t==null||t.source().company()!=company||page==null||page.family().domain()!=Domain.LISTING
+                ||page.members().size()>HrHandoffJdbcPages.PAGE_SIZE||!TransactionSynchronizationManager.isActualTransactionActive()
+                ||TransactionSynchronizationManager.isCurrentTransactionReadOnly()
+                ||!Integer.valueOf(Connection.TRANSACTION_SERIALIZABLE).equals(TransactionSynchronizationManager.getCurrentTransactionIsolationLevel())
+                ||!TransactionSynchronizationManager.hasResource(jdbc.getDataSource()))throw missing();
+        scope.lockHandoff(t);
+        if(page.members().isEmpty()){if(page.total()!=0)throw missing();return;}
+        ListingHrSuccessorHandler.withinCaseApply(jdbc,t,()->{
+            var members=page.members();var actual=new ArrayList<HrHandoffLocalSourceIndex.Member>();
+            if(members.stream().anyMatch(m->m.family()!=page.family()))throw missing();
+            var primary=Family.LISTING_APPOINTMENTS_AND_OTHER_WORK;
+            if(page.family()==primary){
+                if(members.stream().anyMatch(m->!Set.of("APPOINTMENT","PROPERTY","COMPLETED_TRADE_WITNESS","WAITLIST").contains(m.kind())))throw missing();
+                var appointments=keys(members,"APPOINTMENT",1);
+                if(!appointments.isEmpty()){
+                    if(formal==null)throw missing();
+                    for(var a:formalCut(t,cutoff,appointments))actual.add(member(primary,a.item(t),null,"APPOINTMENT",a.listing(),a.id(),a.planned()));
+                }
+                var properties=numericKeys(members,"PROPERTY",0);
+                if(!properties.isEmpty()){
+                    if(property==null)throw missing();
+                    for(var p:property.readPage(t,properties))actual.add(member(primary,p.item(),null,"PROPERTY",p.id(),p.link(),p.closedApplication()));
+                }
+                var completed=numericKeys(members,"COMPLETED_TRADE_WITNESS",0);
+                if(!completed.isEmpty()){
+                    if(completedTrade==null)throw missing();
+                    for(var c:completedTrade.closedPage(t,completed))actual.add(member(primary,c.item(),HrHandoffStoreDraftJoin.completedWitness(c.item().opaqueRef()),
+                            "COMPLETED_TRADE_WITNESS",c.listing(),c.draft(),c.submission(),c.application(),c.predecessor()==null?null:c.predecessor().caseRef()));
+                }
+                var orders=keys(members,"WAITLIST",1);
+                if(!orders.isEmpty()){
+                    if(waitlist==null||!hasWaitlistStorage())throw missing();
+                    for(var c:waitlist.boundedPage(t,orders))actual.add(member(primary,c.item(),
+                        HrHandoffStoreDraftJoin.signingWaitlistWitness(c.item().opaqueRef(),c.row().mode()),"WAITLIST",
+                        c.row().listing(),c.row().id(),c.row().cycle(),c.row().sequence(),c.predecessor()));
+                }
+            }else if(page.family()==Family.LISTING_RETURNED_TRANSFER){
+                if(returned==null||members.stream().anyMatch(m->!"RETURNED_TRANSFER".equals(m.kind())))throw missing();
+                for(var r:returned.boundedPage(t,property,keys(members,"RETURNED_TRANSFER",1)))actual.add(member(page.family(),returnedTransferItem(t,r),null,
+                        "RETURNED_TRANSFER",r.origin().listing(),r.origin().signing(),r.draft(),r.closedApplication()));
+            }else if(page.family()==Family.LISTING_PENDING_SIGNING){
+                if(pending==null||members.stream().anyMatch(m->!"PENDING_SIGNING".equals(m.kind())))throw missing();
+                for(var s:pending.boundedPage(t,property,keys(members,"PENDING_SIGNING",1)))actual.add(member(page.family(),pendingSigningItem(t,s),null,
+                        "PENDING_SIGNING",s.origin().listing(),s.origin().signing(),s.draft(),s.closedApplication()));
+            }else throw missing();
+            actual.sort(Comparator.comparing(m->m.item().opaqueRef()));
+            if(!actual.equals(members))throw missing();
+            return Boolean.TRUE;
+        });
+    }
+    List<HrHandoffCommittedPageJournal.ItemEffect> applyTypedPage(HrHandoffCommittedPageRpc.Command q,HrHandoffLocalSourceIndex.Page page){
+        Runnable current=()->q.verify(HrHandoffCommittedPageRpc.Mode.APPLY,Domain.LISTING,marketing,auth,clock.instant());current.run();
+        long cutoff=Math.multiplyExact(q.activation().issued(),1000);
+        validateSnapshotPage(q.target(),page,cutoff);
+        // 提交前实际原范围已全部占位、重核。旧每件准备与其真实效果在同一已提交页事务内落账，绝不残留旧半准备。
+        typedPage(q.target(),page,q.activation().recipientBroker(),q.approval(),q.source(),null,null,cutoff,current);
+        current.run();
+        return typedPage(q.target(),page,q.activation().recipientBroker(),q.approval(),q.source(),q.prepared().get(Domain.LISTING),q.activation(),cutoff,current);
+    }
+    private static <T> T exactOne(List<T> values){if(values.size()!=1)throw missing();return values.get(0);}
+    private List<HrHandoffCommittedPageJournal.ItemEffect> typedPage(Target t,HrHandoffLocalSourceIndex.Page page,long broker,
+                String approval,String source,String aggregate,UserSeal activation,long cutoff,Runnable current){
+        if((aggregate==null)!=(activation==null)||page.family().domain()!=Domain.LISTING||broker<=0)throw missing();
+        boolean applying=activation!=null;var mode=applying?Effect.EFFECTIVE:Effect.PREPARED_NO_EFFECT;
+        var membership=new ListingHrEffectMembership(jdbc);
+        return ListingHrSuccessorHandler.withinCaseApply(jdbc,t,()->{
+            var out=new ArrayList<HrHandoffCommittedPageJournal.ItemEffect>();
+            // 仅使用这页已独立真实重核的当前权威资源。原有各族锁、具体来源、前驱与实际CAS全部复用。
+            for(var m:page.members()){
+                current.run();var ids=m.locators();var kind=m.kind();long listing=id(ids.get(0));
+                ListingHrEffectMembership.Member result;
+                switch(kind){
+                    case "PROPERTY" -> {
+                        var home=exactOne(property.readPage(t,List.of(listing)));
+                        if(!m.item().equals(home.item()))throw missing();
+                        result=property.applyPageMember(t,home,broker,aggregate,activation);
+                    }
+                    case "APPOINTMENT" -> {
+                        var row=exactOne(formalCut(t,cutoff,List.of(ids.get(1))));
+                        if(row.listing()!=listing||!m.item().equals(row.item(t)))throw missing();
+                        String prior=applying?formal.prepareOf(t,listing,row.id()):null;
+                        var k=ListingHrEffectMembership.Kind.APPOINTMENT;
+                        if(applying&&(Math.multiplyExact(Math.addExact(activation.issued(),1),1000)>row.planned()
+                                ||!aggregate.equals(membership.requirePrepared(t.source().caseRef(),t.version(),t.binding(),
+                                   new ListingHrEffectMembership.Member(k,listing,row.id(),prior)))))throw missing();
+                        String effect=formal.persistFormalPage(t,listing,row.id(),row.version(),prior,cutoff,aggregate,broker,activation,true,current);
+                        result=new ListingHrEffectMembership.Member(k,listing,row.id(),effect);
+                    }
+                    case "WAITLIST" -> {
+                        var row=exactOne(waitlist.boundedPage(t,List.of(ids.get(1))));
+                        if(row.row().listing()!=listing||!m.item().equals(row.item()))throw missing();
+                        result=waitlist.stepPage(t,mode,activation,row,broker,aggregate);
+                    }
+                    case "COMPLETED_TRADE_WITNESS" -> {
+                        var row=exactOne(completedTrade.closedPage(t,List.of(listing)));
+                        if(!m.item().equals(row.item()))throw missing();
+                        result=completedTrade.stepPage(t,mode,activation,approval,source,broker,row,aggregate);
+                    }
+                    case "PENDING_SIGNING" -> {
+                        var row=exactOne(pending.boundedPage(t,property,List.of(ids.get(1))));
+                        var o=row.origin();var item=o.signing();var k=ListingHrEffectMembership.Kind.PENDING_SIGNING;
+                        if(o.listing()!=listing||!m.item().equals(pendingSigningItem(t,row)))throw missing();
+                        String prior=applying?pending.preparedId(t,o):null;
+                        if(applying&&!aggregate.equals(membership.requirePrepared(t.source().caseRef(),t.version(),t.binding(),
+                               new ListingHrEffectMembership.Member(k,listing,item,prior))))throw missing();
+                        String effect=pending.persistVerified(t,o,broker,prior,applying,aggregate,activation);
+                        result=new ListingHrEffectMembership.Member(k,listing,item,effect);
+                    }
+                    case "RETURNED_TRANSFER" -> {
+                        var row=exactOne(returned.boundedPage(t,property,List.of(ids.get(1))));
+                        var o=row.origin();var item=UUID.fromString(o.signing());var k=ListingHrEffectMembership.Kind.RETURNED_TRANSFER;
+                        if(o.listing()!=listing||!m.item().equals(returnedTransferItem(t,row)))throw missing();
+                        String prior=applying?returned.preparedId(t,o):null;
+                        if(applying&&!aggregate.equals(membership.requirePrepared(t.source().caseRef(),t.version(),t.binding(),
+                               new ListingHrEffectMembership.Member(k,listing,item,prior))))throw missing();
+                        String effect=returned.persistVerified(t,o,broker,prior,applying,aggregate,activation);
+                        result=new ListingHrEffectMembership.Member(k,listing,item,effect);
+                    }
+                    default -> throw missing();
+                }
+                if(applying){membership.recordPagedEffect(t,m.item(),result);out.add(new HrHandoffCommittedPageJournal.ItemEffect(m.item(),result.effect()));}
+                else membership.recordPagedPrepared(t,m.item(),result);
+            }
+            current.run();return List.copyOf(out);
+        });
+    }
+    void completeTypedPage(HrHandoffCommittedPageRpc.Command q,String effect){
+        // 新整域父票已在原末页同事务落账。每项必须具有实际物理效果，空族也已显式验完。
+        var t=q.target();var exact=jdbc.queryForObject("""
+             SELECT item_count FROM hr_committed_scope WHERE case_ref=? AND version_no=? AND target_digest=? AND effect_receipt=?
+             """,Long.class,t.source().caseRef().toString(),t.version(),t.binding(),effect);
+        var rows=jdbc.queryForObject("SELECT COUNT(*) FROM listing_hr_paged_member WHERE case_ref=? AND version_no=? AND effect_id IS NOT NULL",
+                Long.class,t.source().caseRef().toString(),t.version());
+        if(exact==null||!exact.equals(rows))throw missing();
+    }
+    void requireTypedComplete(Target t,String effect){scope.requireCompletedEffect(t,effect);}
+    private static List<String> keys(List<HrHandoffLocalSourceIndex.Member> members,String kind,int offset){
+        var out=new TreeSet<String>();
+        for(var m:members)if(kind.equals(m.kind())){
+            if(m.locators().size()<=offset||!out.add(m.locators().get(offset)))throw missing();
+        }
+        return List.copyOf(out);
+    }
+    private static List<Long> numericKeys(List<HrHandoffLocalSourceIndex.Member> members,String kind,int offset){
+        var out=new ArrayList<Long>();
+        for(String key:keys(members,kind,offset)){
+            try{long id=Long.parseLong(key);if(id<=0||!key.equals(Long.toString(id)))throw missing();out.add(id);}
+            catch(NumberFormatException invalid){throw missing();}
+        }
+        return out.stream().sorted().toList();
+    }
+    private static HrHandoffLocalSourceIndex.Member member(Family family,Item item,HrHandoffStoreDraftJoin.Link link,String kind,Object... actual){
+        return new HrHandoffLocalSourceIndex.Member(family,item,link,kind,Arrays.stream(actual).filter(Objects::nonNull).map(Object::toString).toList());
+    }
+    void bindPartial(HrHandoffLocalPartialPreparation journal){
+        scope.bindPartial(journal);if(formal!=null)formal.bindPartial(journal);if(property!=null)property.bindPartial(journal);
+        if(returned!=null)returned.bindPartial(journal);if(pending!=null)pending.bindPartial(journal);if(waitlist!=null)waitlist.bindPartial(journal);
+    }
+    void requireOldScope(Target t){scope.requireOldScope(t);}
+    void lockPartialScope(Target t){scope.lockHandoff(t);}
+    void requireOldResource(HrHandoffLocalPartialPreparation.Resource r){
+        String[] ids=r.key().split(":",-1);
+        switch(r.kind()){
+            case "PROPERTY" -> {if(property==null||ids.length!=1)throw missing();property.fence(id(ids[0]));}
+            case "APPOINTMENT" -> {if(formal==null||ids.length!=2)throw missing();formal.requireOldFormalMutationOpen(id(ids[0]),UUID.fromString(ids[1]));}
+            case "PENDING_SIGNING" -> {if(pending==null||ids.length!=2)throw missing();pending.requireMutationOpen(id(ids[0]),UUID.fromString(ids[1]));}
+            case "RETURNED_TRANSFER" -> {if(returned==null||ids.length!=2)throw missing();returned.requireIndependentMutationOpen(id(ids[0]),ids[1]);}
+            case "WAITLIST" -> {if(waitlist==null||ids.length!=1)throw missing();waitlist.requireOldMutationOpen(ids[0]);}
+            case "COMPLETED_TRADE_WITNESS" -> {if(completedTrade==null||ids.length!=1)throw missing();id(ids[0]);}
+            // 已完成交易是不可重办的来源见证，实际原件由当前选页和最终完整根验证；不新增交易写权。
+            default -> throw missing();
+        }
+    }
+    private static long id(String raw){try{long id=Long.parseLong(raw);if(id<=0||!raw.equals(Long.toString(id)))throw missing();return id;}
+        catch(NumberFormatException bad){throw missing();}}
     private record AppointmentCandidate(String id,long listing,long planned,Long store,String authority,Long owner){ }
     private boolean withoutWaitlistStorage(){
         return Boolean.TRUE.equals(jdbc.execute((org.springframework.jdbc.core.ConnectionCallback<Boolean>) c->{
@@ -265,7 +459,7 @@ final class ListingHrVacantDomain {
         if(q==null)throw ListingHrScopeAdmission.denied();var t=q.target();outside(t);
         long broker=q.verify(marketing,auth,clock.instant());
         try{return Objects.requireNonNull(write.execute(state->ListingHrSuccessorHandler.withinCaseApply(jdbc,t,()->{
-            scope.locks(t.source().outgoing());
+            scope.lockHandoff(t);
             boolean prepare=q.effect()==Effect.PREPARED_NO_EFFECT;
             var rows=jdbc.query("""
                 SELECT binding_digest,source_digest,approved_digest,recipient_broker,prepare_digest,effect_digest,prepared_ms

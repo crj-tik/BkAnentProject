@@ -75,6 +75,17 @@ final class AgentHrBusinessDomain {
             }));
         } catch(org.springframework.dao.DataAccessException|org.springframework.transaction.TransactionException noNativeSource){throw unavailable();}
     }
+    // 实际原工作与原已知/未知结果在一个只读快照核完；不提前产生准备票或接续执行。
+    Cut captureSnapshot(Target t,com.bkanent.common.authz.HrHandoffReadSnapshot snapshot,Runnable requireCurrent){
+        outside(t);
+        if(snapshot==null)throw unavailable();
+        return snapshot.capture(requireCurrent,pages->{
+            if(!com.bkanent.common.authz.HrHandoffReadSnapshot.isActiveReadOnly(jdbc))throw unavailable();
+            var result=boundedCut(t,false,clock.millis());
+            if(result.unknown())throw unavailable();
+            return result;
+        });
+    }
     private Cut boundedCut(Target t,boolean lock,long cutAt){
         if(admission==null){if(verifiedVacant(t))return new Cut(List.of(),false);throw unavailable();}
         var scope=admission.lineage(t);
@@ -82,7 +93,7 @@ final class AgentHrBusinessDomain {
         if(!linkedStoreSave)throw unavailable();
         // 全量真实、无活租约的 SAVE 恢复逐项入账；不接旧 session、登录或发布动作。
         var captured=drafts.cut(t,cutAt,lock,scope.inherited(),scope.retired());
-        if(captured.unknown()||captured.items().isEmpty()||captured.items().size()>64
+        if(captured.unknown()||captured.items().isEmpty()
                 ||captured.items().stream().anyMatch(x->scope.inherited().containsKey(x.run())&&!scope.inherited().get(x.run()).request().equals(x.request())))throw unavailable();
         var keys=captured.items().stream().map(x->new AgentHrScopeAdmission.DraftKey(x.run(),x.request())).toList();
         if(!admission.closedExceptDrafts(t,keys,scope))throw unavailable();
@@ -90,6 +101,91 @@ final class AgentHrBusinessDomain {
                 ?new Item(d.item().opaqueRef(),digest(d.item().versionDigest()+"\n"+scope.inherited().get(d.run()).binding())):d.item(),null,null)).toList();
         var links=HrHandoffStoreDraftJoin.ordered(captured.items().stream().map(AgentHrDraftBusinessOrigin.Recovery::link).toList());
         return new Cut(rows,false,links,scope.inherited());
+    }
+    // 实际本域原运行逐页锁重核：仅真站内SAVE业务，保留原run/request及既有跨域配对。
+    void validateSnapshotPage(Target t,HrHandoffLocalSourceIndex.Page page){validateSnapshotPage(t,page,clock.millis());}
+    private void validateSnapshotPage(Target t,HrHandoffLocalSourceIndex.Page page,long cutoff){
+        if(t==null||t.source().company()!=company||page==null||page.family().domain()!=Domain.AGENT||admission==null
+                ||page.members().size()>HrHandoffJdbcPages.PAGE_SIZE||!TransactionSynchronizationManager.isActualTransactionActive()
+                ||TransactionSynchronizationManager.isCurrentTransactionReadOnly()
+                ||!Integer.valueOf(java.sql.Connection.TRANSACTION_SERIALIZABLE).equals(TransactionSynchronizationManager.getCurrentTransactionIsolationLevel())
+                ||!TransactionSynchronizationManager.hasResource(jdbc.getDataSource()))throw unavailable();
+        admission.lock(t);
+        if(page.members().isEmpty()){
+            if(page.total()!=0)throw conflict();
+            return; // 原历史空页显式记录，不能代替最终当前全域判断。
+        }
+        if(!linkedStoreSave||page.family()!=Family.AGENT_RECOVERY_AND_OTHER_WORK)throw unavailable();
+        var wanted=page.members();
+        if(wanted.stream().anyMatch(m->m.family()!=page.family()||!"STORE_SAVE_RUN".equals(m.kind())||m.locators().size()<2||m.locators().size()>3))throw conflict();
+        var byRun=new HashMap<String,HrHandoffLocalSourceIndex.Member>();
+        for(var m:wanted)if(byRun.putIfAbsent(m.locators().get(0),m)!=null)throw conflict();
+        var runs=byRun.keySet().stream().sorted().toList();var lineage=admission.lineagePage(t,runs);
+        if(!lineage.retired().isEmpty())throw conflict();
+        var cut=drafts.cutPage(t,cutoff,lineage.inherited(),lineage.retired(),runs);
+        if(cut.unknown()||cut.items().size()!=wanted.size())throw conflict();
+        var actual=new ArrayList<HrHandoffLocalSourceIndex.Member>();
+        for(var row:cut.items()){
+            var prior=lineage.inherited().get(row.run());
+            if(prior!=null&&!prior.request().equals(row.request()))throw conflict();
+            var locators=new ArrayList<>(List.of(row.run(),row.request()));
+            var item=row.item();
+            if(prior!=null){locators.add(prior.binding());item=new Item(item.opaqueRef(),digest(item.versionDigest()+"\n"+prior.binding()));}
+            var link=page.total()>1?row.link():null;
+            actual.add(new HrHandoffLocalSourceIndex.Member(page.family(),item,link,"STORE_SAVE_RUN",locators));
+        }
+        actual.sort(Comparator.comparing(m->m.item().opaqueRef()));
+        if(!wanted.equals(actual))throw conflict();
+    }
+    List<HrHandoffCommittedPageJournal.ItemEffect> applyCommittedPage(HrHandoffCommittedPageRpc.Command q,HrHandoffLocalSourceIndex.Page page){
+        var t=q.target();long broker=q.activation().recipientBroker();
+        // 仅核原已提交时点内的真实原站内事项；不延长原期限、重投模型/渠道，或重开原人审批。
+        long cutoff=Math.multiplyExact(q.activation().issued(),1000);
+        if(cutoff>clock.millis())throw conflict();
+        validateSnapshotPage(t,page,cutoff);
+        var prior=existing(t);
+        String prepared=q.prepared().get(Domain.AGENT);
+        if(prior==null){
+            // 此时逐项无效果最终核验、整域准备摘要和中央ACTIVATE都已真实存在。
+            // 原父表仅投影该实际准备，effect保持NULL，直到全部原成员真正落账。
+            if(jdbc.update("""
+                 INSERT INTO agent_hr_business_domain_state(case_ref,version_no,target_digest,source_digest,approved_digest,receiver_user,
+                     receiver_broker,original_store,prepared_receipt,prepared_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?)
+                 """,t.source().caseRef().toString(),t.version(),t.binding(),q.source(),q.approval(),t.source().receiver(),
+                     broker,t.originalStore(),prepared,clock.millis())!=1)throw conflict();
+        }else if(!prior.target().equals(t.binding())||!prior.source().equals(q.source())||!prior.approval().equals(q.approval())
+                ||prior.receiver()!=t.source().receiver()||prior.broker()!=broker||prior.shop()!=t.originalStore()
+                ||!prepared.equals(prior.prepared())||prior.effect()!=null)throw conflict();
+        if(page.members().isEmpty())return List.of();
+        var runs=page.members().stream().map(m->m.locators().get(0)).distinct().sorted().toList();
+        var lineage=admission.lineagePage(t,runs);
+        var result=new ArrayList<HrHandoffCommittedPageJournal.ItemEffect>();
+        for(var m:page.members()){
+            String run=m.locators().get(0),request=m.locators().get(1);var old=lineage.inherited().get(run);
+            if((old!=null)!=(m.locators().size()==3))throw conflict();
+            if(old!=null&&!old.binding().equals(m.locators().get(2)))throw conflict();
+            var row=new Row(m.family(),run,request,m.item(),null,null);
+            if(jdbc.update("""
+                 INSERT INTO agent_hr_business_domain_items(case_ref,version_no,family,original_run,original_request,item_ref,item_version,
+                      plan_deadline_ms,login_deadline_ms) VALUES(?,?,?,?,?,?,?,NULL,NULL)
+                 """,t.source().caseRef().toString(),t.version(),m.family().name(),run,request,m.item().opaqueRef(),m.item().versionDigest())!=1)throw conflict();
+            admission.advance(t,row,old);
+            result.add(new HrHandoffCommittedPageJournal.ItemEffect(m.item(),digest("agent-hr-current-member:v1\n"+t.binding()+"\n"+prepared
+                  +"\n"+m.item().opaqueRef()+":"+m.item().versionDigest()+"\n"+run+"\n"+request)));
+        }
+        return List.copyOf(result);
+    }
+    void completeCommittedPage(HrHandoffCommittedPageRpc.Command q,String effect){
+        var t=q.target();
+        if(jdbc.update("""
+            UPDATE agent_hr_business_domain_state SET effect_receipt=? WHERE case_ref=? AND version_no=? AND target_digest=?
+               AND prepared_receipt=? AND effect_receipt IS NULL
+            """,effect,t.source().caseRef().toString(),t.version(),t.binding(),q.prepared().get(Domain.AGENT))!=1)throw conflict();
+    }
+    void requireCommittedComplete(Target t,String effect){
+        var exact=existing(t);
+        if(exact==null||!t.binding().equals(exact.target())||!effect.equals(exact.effect()))throw conflict();
+        admission.requireCompletedEffect(t,effect);
     }
     private boolean verifiedVacant(Target t){
         if(admission!=null)return admission.vacant(t);
@@ -193,8 +289,8 @@ final class AgentHrBusinessDomain {
     }
     private Cut cut(Target t,boolean lock,long publicationCutoff){
         String actor=Long.toString(t.source().outgoing());
-        if(lock&&jdbc.queryForList("SELECT run_id FROM agent_supervised_publication_workflow WHERE actor_id=? ORDER BY run_id LIMIT 65 FOR UPDATE",
-                String.class,actor).size()>64)return new Cut(List.of(),true);
+        if(lock)com.bkanent.common.authz.HrHandoffJdbcPages.list(jdbc,"SELECT run_id FROM agent_supervised_publication_workflow WHERE actor_id=? ORDER BY run_id /* HR_PAGE */ FOR UPDATE",
+                String.class,actor);
         var draft=drafts.cut(t,clock.millis(),lock);
         var pub=clicks.readHrOriginalClicks(actor,company,publicationCutoff,64);
         if(pub==null)return new Cut(List.of(),true);
@@ -213,7 +309,7 @@ final class AgentHrBusinessDomain {
             rows.add(new Row(login?Family.AGENT_WAIT_LOGIN:Family.AGENT_UNKNOWN_RESULT,ids.get(0).get(0),ids.get(0).get(1),
                     new Item(f.stationPointer(subject),f.join(subject)),original.deadlineMillis(),login?f.deadline():null));
         }
-        return new Cut(List.copyOf(rows),unknown||rows.size()>64);
+        return new Cut(List.copyOf(rows),unknown);
     }
     private Existing existing(Target t){
         var rows=jdbc.query("""

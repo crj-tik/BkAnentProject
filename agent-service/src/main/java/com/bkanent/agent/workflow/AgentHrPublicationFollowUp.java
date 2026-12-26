@@ -31,7 +31,7 @@ final class AgentHrPublicationFollowUp {
     record Order(Target target,Locator original,Item item,String manifest,String approved,Map<Domain,String> prepared,
             UserSeal accept,UserSeal review,UserSeal activation,UUID nonce,long issued,long expires,String keyId,String signature) {
         Order {
-            if(target==null || original==null || item==null || manifest==null || manifest.length()>80000 || !hash(approved)
+            if(target==null || original==null || item==null || manifest==null || !hash(approved)
                     || accept==null || review==null || activation==null || nonce==null || prepared==null || prepared.size()!=Domain.values().length
                     || keyId==null || !keyId.matches("[A-Za-z0-9._-]{1,96}")) throw denied();
             prepared=Map.copyOf(prepared); for(var d:Domain.values()) if(!hash(prepared.get(d))) throw denied();
@@ -130,29 +130,8 @@ final class AgentHrPublicationFollowUp {
                 stage==ClickState.WAIT_LOGIN_NO_ATTEMPT?fact.deadline():null);
     }
     private static boolean archived(Order o) {
-        var lines=o.manifest().split("\n",-1); int i=0,found=0;
-        if(lines.length<5 || !lines[i++].equals("HR_CASE_SET_V1:"+HrHandoffCompletionEvidence.caseKey(o.target().source(),o.target().originalStore()))) return false;
         var expected=o.item().stage()==ClickState.WAIT_LOGIN_NO_ATTEMPT?Family.AGENT_WAIT_LOGIN:Family.AGENT_UNKNOWN_RESULT;
-        var seen=new HashSet<String>();
-        for(var d:Domain.values()) {
-            if(i>=lines.length || !lines[i++].matches(d.name()+":[0-9a-f]{64}")) return false;
-            for(var f:Family.values()) if(f.domain()==d) {
-                if(i>=lines.length || !lines[i].matches(f.name()+":[0-9a-f]{64}:(0|[1-9][0-9]?)")) return false;
-                String header=lines[i++]; int n=Integer.parseInt(header.substring(header.lastIndexOf(':')+1)); if(n>LIMIT) return false;
-                String prev="";
-                while(n-->0) {
-                    if(i>=lines.length || !lines[i].matches("[0-9a-f]{64}:[0-9a-f]{64}")) return false;
-                    var row=lines[i++];var p=row.substring(0,64);
-                    if(prev.compareTo(p)>=0 || !seen.add(p) || seen.size()>256) return false;
-                    prev=p;
-                    if(p.equals(o.item().pointer())) {
-                        if(f!=expected || !row.substring(65).equals(o.item().version())) return false;
-                        found++;
-                    }
-                }
-            }
-        }
-        return i==lines.length && found==1;
+        return HrHandoffAuthorityRpc.archivedMember(o.target(),o.manifest(),expected,new HrHandoffCompletionEvidence.Item(o.item().pointer(),o.item().version()));
     }
     private void root(Target t,Locator l) {
         if(t==null || l==null || t.source().company()!=company || TransactionSynchronizationManager.isActualTransactionActive()) throw denied();

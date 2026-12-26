@@ -16,7 +16,6 @@ import org.springframework.jdbc.core.JdbcTemplate;
 
 /** 核对首送冻结的原选图事实；证据不授予作品查看、使用或发布权。 */
 final class MarketingHrFirstImageSelections {
-    private static final int LIMIT=64*9;
     private MarketingHrFirstImageSelections(){}
     record Choice(String content,long draftVersion,String image,long imageVersion,String hash) {
         Choice {
@@ -57,23 +56,25 @@ final class MarketingHrFirstImageSelections {
         return List.copyOf(selected);
     }
 
-    static void requireExact(JdbcTemplate jdbc,long actor,List<Choice> expected){
+    static void requireExact(JdbcTemplate jdbc,long actor,List<Choice> expected){requireExact(jdbc,actor,expected,false);}
+    static void requireExactPage(JdbcTemplate jdbc,long actor,List<Choice> expected){requireExact(jdbc,actor,expected,true);}
+    private static void requireExact(JdbcTemplate jdbc,long actor,List<Choice> expected,boolean selectedOnly){
         var set=new HashSet<>(expected);
-        if(actor<1||expected.isEmpty()||set.size()!=expected.size()||expected.size()>LIMIT)throw unknown();
+        if(actor<1||expected.isEmpty()||set.size()!=expected.size())throw unknown();
         var ids=expected.stream().map(Choice::content).distinct().toList();
-        var params=new ArrayList<Object>();params.add(actor);params.addAll(ids);
+        var params=new ArrayList<Object>();if(!selectedOnly)params.add(actor);params.addAll(ids);
         var slots=String.join(",",Collections.nCopies(ids.size(),"?"));
+        var predicate=(selectedOnly?"":"selected_by=? OR ")+"draft_content_id IN ("+slots+")";
         // 既核原人的全部物理选择，也核涉案稿中任何错误选人；其他人无关稿不进本案。
-        var actual=jdbc.query("""
+        var actual=com.bkanent.common.authz.HrHandoffJdbcPages.query(jdbc,"""
             SELECT draft_content_id,draft_revision_no,image_uuid,selected_image_revision,selected_image_hash,selected_by
-            FROM marketing_draft_image_selection WHERE selected_by=? OR draft_content_id IN (%s)
-            LIMIT 577
-            """.formatted(slots),(r,n)->new Physical(new Choice(r.getString(1),r.getLong(2),r.getString(3),r.getLong(4),r.getString(5)),
+            FROM marketing_draft_image_selection WHERE %s
+            ORDER BY draft_content_id,draft_revision_no,image_uuid /* HR_PAGE */
+            """.formatted(predicate),(r,n)->new Physical(new Choice(r.getString(1),r.getLong(2),r.getString(3),r.getLong(4),r.getString(5)),
                     r.getLong(6)),params.toArray());
         if(actual.size()!=expected.size()||actual.stream().anyMatch(r->r.actor()!=actor||!set.remove(r.choice()))||!set.isEmpty())throw unknown();
         // 该最小分支只绑定既有图库原图选择；不能把衍生选用行混进来或默认为空。
-        var other=jdbc.queryForObject("SELECT EXISTS(SELECT 1 FROM marketing_draft_derivative_selection WHERE selected_by=? OR draft_content_id IN ("+
-                slots+"))",Boolean.class,params.toArray());
+        var other=jdbc.queryForObject("SELECT EXISTS(SELECT 1 FROM marketing_draft_derivative_selection WHERE "+predicate+")",Boolean.class,params.toArray());
         if(!Objects.equals(Boolean.FALSE,other))throw unknown();
     }
 

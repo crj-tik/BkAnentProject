@@ -36,6 +36,56 @@ class HrHandoffAuthorityConfiguration {
         service.setRef(provider(repository,env.getRequiredProperty("handoff.hr-rehearsal.company-id",Long.class),marketing,auth,props.signingKey(),domains,Clock.systemUTC()));
         return service;
     }
+    @Bean
+    @ConditionalOnProperty(name=HrHandoffReviewCommandRpc.SWITCH,havingValue="true")
+    ServiceBean<HrHandoffReviewCommandRpc> hrReviewCommand(AuthorizationRepository repository,AuthAuthorizationProperties props,
+            Environment env,ApplicationContext ctx) {
+        HandoffIsolatedAdminSupport.requireLoopback(env);
+        var marketing=pin(env,"marketing");
+        var auth=new Pin(props.getResponseKeyId(),ServiceIdentityCrypto.decodePublicKey(props.getResponsePublicKey()));
+        var service=new ServiceBean<HrHandoffReviewCommandRpc>(ctx);
+        service.setInterface(HrHandoffReviewCommandRpc.class);service.setGroup(HrHandoffReviewCommandRpc.GROUP);
+        service.setVersion(HrHandoffReviewCommandRpc.VERSION);service.setRegister(false);
+        service.setSerialization("fastjson2ctor");service.setPreferSerialization("fastjson2ctor");
+        service.setRef(reviewCommandProvider(repository,env.getRequiredProperty("handoff.hr-rehearsal.company-id",Long.class),
+                marketing,auth,props.signingKey(),Clock.systemUTC()));
+        return service;
+    }
+    static HrHandoffReviewCommandRpc reviewCommandProvider(AuthorizationRepository repository,long company,Pin marketing,Pin auth,
+            PrivateKey signer,Clock clock) {
+        if(company<1||marketing.key().equals(auth.key()))throw denied();
+        // 独立入口保持原同用途实际密钥配对约束。
+        String proof="bkanent:auth:hr-review-command:signer-check:v1";
+        if(!ServiceIdentityCrypto.verify(proof,AuthzContract.ALGORITHM,new byte[0],
+                ServiceIdentityCrypto.sign(proof,AuthzContract.ALGORITHM,new byte[0],signer),auth.key()))
+            throw new IllegalStateException("本案待核命令 Auth 签名密钥不配对");
+        var store=new AuthHrReviewCommandStore(repository,auth,clock,company);
+        var verification=Map.of(auth.id(),auth.key());
+        return new HrHandoffReviewCommandRpc() {
+            @Override public IntentReceipt remember(IntentRequest request){
+                if(request==null||request.target().source().company()!=company)throw denied();
+                request.verifyCaller(marketing,clock.instant());
+                try(var scope=AuthzRequestScope.verifyAndOpenForwarded(request.ingress(),"marketing-content-service",verification,clock.instant())){
+                    // 原用户当前动作仍须由同一原入站证明。待核命令本身不给业务执行资格。
+                    var record=store.rememberVerified(request.target(),request.userRequest(),request.originalDigest(),request.accepted());
+                    var now=clock.instant();request.verifyCaller(marketing,now);return receipt(record,now);
+                }
+            }
+            @Override public Observation observe(IntentRequest request){
+                if(request==null||request.target().source().company()!=company)throw denied();
+                request.verifyCaller(marketing,clock.instant());
+                try(var scope=AuthzRequestScope.verifyAndOpenForwarded(request.ingress(),"marketing-content-service",verification,clock.instant())){
+                    var record=store.observeVerified(request.target(),request.userRequest(),request.accepted());
+                    var now=clock.instant();request.verifyCaller(marketing,now);
+                    return Observation.sign(request,record==null?null:receipt(record,now),now,auth.id(),signer);
+                }
+            }
+            private IntentReceipt receipt(AuthHrReviewCommandStore.Command record,Instant now){
+                return IntentReceipt.sign(record.target(),record.request(),record.reviewer(),record.accept(),record.digest(),record.recorded(),
+                        record.deadline(),now,auth.id(),signer);
+            }
+        };
+    }
     private static Pin pin(Environment env,String name) {
         return new Pin(env.getRequiredProperty(P+name+".key-id"),ServiceIdentityCrypto.decodePublicKey(env.getRequiredProperty(P+name+".public-key")));
     }
@@ -80,7 +130,11 @@ class HrHandoffAuthorityConfiguration {
                     var actual=clock.instant(); request.verifyCaller(marketing,actual);
                     var scope=request.target(); var c=scope.source(); long actor=AuthzRequestScope.actorId();
                     var acted=repo.snapshot(actor,actual).orElseThrow(HrHandoffAuthorityConfiguration::denied);
-                    if (!"ACTIVE".equals(acted.status()) || (HrHandoffAuthorityRpc.manifestRead(request.action())&&request.ingress().snapshot().businessAdmin())
+                    // 基线已支持具备明确 FINALIZE 专项和独审原范围的人拒绝或读取旧收据。
+                    // 这两项的专用签名不能用于活案承接、独审通过或实际生效，且下方专项/范围检查照旧。
+                    boolean existingRestrictedReceipt=request.action()==Action.INDEPENDENT_REJECT||request.action()==Action.REVIEW_RECEIPT_READ;
+                    if (!"ACTIVE".equals(acted.status()) || acted.businessAdmin()!=request.ingress().snapshot().businessAdmin()
+                            || acted.businessAdmin()&&!existingRestrictedReceipt&&(!acted.roleOnlyMode()||!HrRolePolicyEvidence.permitsVerified(request.ingress()))
                             || acted.permissionRevision()!=request.ingress().context().permissionRevision()
                             || acted.credentialEpoch()!=request.ingress().context().credentialEpoch()
                             || !Long.valueOf(company).equals(acted.businessIdentities().get(AuthzContract.COMPANY_IDENTITY))
@@ -95,36 +149,18 @@ class HrHandoffAuthorityConfiguration {
                     if (!restrictive) {
                         var qualified=requireRecipient(repo,scope,actual);
                         var receiver=repo.snapshot(c.receiver(),actual).orElseThrow(HrHandoffAuthorityConfiguration::denied);
-                        var covered=request.domains().stream().flatMap(d->d.source().cuts().stream()).filter(f->!f.items().isEmpty())
-                                .map(FamilyCut::family).collect(java.util.stream.Collectors.toSet());
-                        if (covered.contains(Family.LISTING_APPOINTMENTS_AND_OTHER_WORK)) AuthzRequestScope.requireOperation("listing.read");
-                        var required=java.util.EnumSet.noneOf(Family.class);
-                        required.addAll(covered);
-                        if(required.remove(Family.MARKETING_CONFIRM)){
-                            var confirmation=request.domains().stream().flatMap(d->d.source().cuts().stream())
-                                .filter(f->f.family()==Family.MARKETING_CONFIRM).findFirst().orElseThrow();
-                            if(!confirmation.coverageRevision().equals(HrHandoffCompletionEvidence.v2PublicationFollowUpCoverage(scope,confirmation.items())))
-                                throw denied();
-                            // 接手人复用本人站内业务权限；绝不要求或签发原部门投递权限。
-                            requireAll(op->receiver.hasPermission(op,actual),"marketing.draft.write.own");
-                        }
-                        var work=request.domains().stream().flatMap(d->d.source().cuts().stream())
-                                .filter(familyCut->familyCut.family()==Family.LISTING_APPOINTMENTS_AND_OTHER_WORK).findFirst().orElseThrow();
-                        var waitlistItems=new java.util.HashSet<String>();
-                        for(var witness:work.storeDraftLinks()){
-                            var mode=HrHandoffStoreDraftJoin.signingWaitlistMode(witness);
-                            if(mode==null)continue;
-                            waitlistItems.add(witness.item());
-                            requireAll(op->receiver.hasPermission(op,actual),
-                                    com.bkanent.common.authz.SigningWaitlistQualification.buyerOperations(mode).toArray(String[]::new));
-                        }
-                        // 仍给原预约及其他既有成员所需权限；纯候补不以预约操作作为授权借口。
-                        if(!waitlistItems.isEmpty()&&work.items().size()==waitlistItems.size())
-                            required.remove(Family.LISTING_APPOINTMENTS_AND_OTHER_WORK);
-                        requireHandledFamilies(required,op->receiver.hasPermission(op,actual));
+                        requireRecipientOperations(scope,request.domains().stream().flatMap(d->d.source().cuts().stream()).toList(),
+                                op->receiver.hasPermission(op,actual),AuthzRequestScope.hasOperation("listing.read"));
                         broker=qualified.broker(); maxUntil=Math.min(maxUntil,qualified.until());
                     }
-                    if (request.action()==Action.RECIPIENT_ACCEPT || request.action()==Action.RECIPIENT_MANIFEST_READ) {
+                    if(request.action()==Action.RECIPIENT_STATUS_READ){
+                        // 状态摘要沿用当前本单站内接手权限，绝不签发清单或继续办理许可。
+                        var qualified=requireRecipient(repo,scope,actual);
+                        AuthzRequestScope.requireOperation("marketing.draft.write.own");
+                        if(!acted.hasPermission("marketing.draft.write.own",actual))throw denied();
+                        broker=qualified.broker();maxUntil=Math.min(maxUntil,qualified.until());
+                    }
+                    if (request.action()==Action.RECIPIENT_ACCEPT || request.action()==Action.RECIPIENT_MANIFEST_READ || request.action()==Action.RECIPIENT_STATUS_READ) {
                         if (actor!=c.receiver() || !Long.valueOf(scope.originalStore()).equals(request.ingress().context().orgStoreId())) throw denied();
                     } else {
                         AuthzRequestScope.requireOperation(MarketingHandoffOperations.FINALIZE);
@@ -146,6 +182,36 @@ class HrHandoffAuthorityConfiguration {
             }
             }
         };
+    }
+    // 同一套已生效的接手能力规则；后台完整来源不能以签名或审批事实替代接手人实际权限。
+    static void requireRecipientOperations(Target scope,List<FamilyCut> cuts,java.util.function.Predicate<String> allowed,boolean originalListingRead){
+        var covered=cuts.stream().filter(f->!f.items().isEmpty())
+                .map(FamilyCut::family).collect(java.util.stream.Collectors.toSet());
+        if (covered.contains(Family.LISTING_APPOINTMENTS_AND_OTHER_WORK)&&!originalListingRead)throw denied();
+        var required=java.util.EnumSet.noneOf(Family.class);
+        required.addAll(covered);
+        if(required.remove(Family.MARKETING_CONFIRM)){
+            var confirmation=cuts.stream()
+                .filter(f->f.family()==Family.MARKETING_CONFIRM).findFirst().orElseThrow();
+            if(!confirmation.coverageRevision().equals(HrHandoffCompletionEvidence.v2PublicationFollowUpCoverage(scope,confirmation.items())))
+                throw denied();
+            // 接手人复用本人站内业务权限；绝不要求或签发原部门投递权限。
+            requireAll(allowed,"marketing.draft.write.own");
+        }
+        var work=cuts.stream()
+                .filter(familyCut->familyCut.family()==Family.LISTING_APPOINTMENTS_AND_OTHER_WORK).findFirst().orElseThrow();
+        var waitlistItems=new java.util.HashSet<String>();
+        for(var witness:work.storeDraftLinks()){
+            var mode=HrHandoffStoreDraftJoin.signingWaitlistMode(witness);
+            if(mode==null)continue;
+            waitlistItems.add(witness.item());
+            requireAll(allowed,
+                    com.bkanent.common.authz.SigningWaitlistQualification.buyerOperations(mode).toArray(String[]::new));
+        }
+        // 仍给原预约及其他既有成员所需权限；纯候补不以预约操作作为授权借口。
+        if(!waitlistItems.isEmpty()&&work.items().size()==waitlistItems.size())
+            required.remove(Family.LISTING_APPOINTMENTS_AND_OTHER_WORK);
+        requireHandledFamilies(required,allowed);
     }
     static void requireHandledFamilies(Set<Family> covered,java.util.function.Predicate<String> allowed){
         // 只认真实本域已对齐的现有业务动作权限；原店 BROKER 或独审角色都不能替这些操作。
@@ -169,10 +235,11 @@ class HrHandoffAuthorityConfiguration {
     private static void requireAll(java.util.function.Predicate<String> allowed,String... keys){
         for(var key:keys)if(!allowed.test(key))throw denied();
     }
-    private record Recipient(long broker,long until) { }
-    private static Recipient requireRecipient(AuthorizationRepository repo,Target t,Instant now) {
+    record Recipient(long broker,long until) { }
+    static Recipient requireRecipient(AuthorizationRepository repo,Target t,Instant now) {
         var receiver=repo.snapshot(t.source().receiver(),now).orElseThrow(HrHandoffAuthorityConfiguration::denied);
-        if (!"ACTIVE".equals(receiver.status()) || !Long.valueOf(t.source().company()).equals(receiver.businessIdentities().get(AuthzContract.COMPANY_IDENTITY))
+        if (!"ACTIVE".equals(receiver.status()) || receiver.businessAdmin()&&!receiver.roleOnlyMode()
+                || !Long.valueOf(t.source().company()).equals(receiver.businessIdentities().get(AuthzContract.COMPANY_IDENTITY))
                 || !Long.valueOf(t.originalStore()).equals(receiver.businessIdentities().get(AuthzContract.ORG_STORE_IDENTITY))
                 || receiver.businessIdentities().get("BROKER")==null) throw denied();
         var at=Timestamp.from(now);
@@ -185,7 +252,7 @@ class HrHandoffAuthorityConfiguration {
         if (!stores.equals(List.of(true))) throw denied();
         return new Recipient(receiver.businessIdentities().get("BROKER"),receiver.grantDeadline()==null?Long.MAX_VALUE:receiver.grantDeadline().getEpochSecond());
     }
-    private static void requireHistoricalStore(AuthorizationRepository repo,Target t,Instant now) {
+    static void requireHistoricalStore(AuthorizationRepository repo,Target t,Instant now) {
         var at=Timestamp.from(now);
         // 只查四域已绑定的确切历史店，不以当前组织/日期猜旧店；原人员可在职、已离职、或已调店。
         var found=repo.jdbc().queryForList("""
@@ -210,10 +277,15 @@ class HrHandoffAuthorityConfiguration {
                 """,Long.class,t.source().outgoing(),t.source().company(),t.originalStore(),at,at,at);
         if (!found.equals(List.of(t.originalStore()))) throw denied();
     }
-    private static long reviewerScope(AuthorizationRepository repo,long actor,long company,long department,long store,Instant now) {
+    record ReviewerScopeEvidence(long until,String identity) { }
+    static long reviewerScope(AuthorizationRepository repo,long actor,long company,long department,long store,Instant now) {
+        return reviewerScopeEvidence(repo,actor,company,department,store,now).until();
+    }
+    static ReviewerScopeEvidence reviewerScopeEvidence(AuthorizationRepository repo,long actor,long company,long department,long store,Instant now) {
         var at=Timestamp.from(now);
         var selected=repo.jdbc().query("""
-                SELECT g.valid_until FROM auth_handoff_finalize_scope_grant g
+                SELECT g.valid_until,g.request_id,g.grant_version,g.configure_event_id,g.review_event_id,g.valid_from,g.store_org_revision
+                FROM auth_handoff_finalize_scope_grant g
                 JOIN auth_handoff_finalize_scope_request q ON q.request_id=g.request_id AND q.reviewer_user_id=g.reviewer_user_id
                   AND q.company_id=g.company_id AND q.department_id=g.department_id AND q.store_org_id=g.store_org_id
                   AND q.store_business_id=g.store_business_id AND q.store_org_revision=g.store_org_revision
@@ -230,7 +302,10 @@ class HrHandoffAuthorityConfiguration {
                     AND a.target_type='USER' AND a.target_id=g.reviewer_user_id AND a.action='HANDOFF_FINALIZE_SCOPE_CONFIGURED' AND a.created_at<=?)
                   AND EXISTS (SELECT 1 FROM auth_authorization_audit a WHERE a.event_id=g.review_event_id AND a.actor_id=g.reviewed_by
                     AND a.target_type='USER' AND a.target_id=g.reviewer_user_id AND a.action='HANDOFF_FINALIZE_SCOPE_REVIEWED' AND a.created_at<=?) LIMIT 2
-                """,(r,n)->r.getTimestamp(1).toInstant().getEpochSecond(),at,actor,company,department,store,MarketingHandoffOperations.FINALIZE,at,at,at,at);
+                """,(r,n)->new ReviewerScopeEvidence(r.getTimestamp(1).toInstant().getEpochSecond(),
+                    HrHandoffCompletionEvidence.digest("hr-review-scope:v1\n"+actor+"\n"+company+"\n"+department+"\n"+store+"\n"+r.getString(2)
+                            +"\n"+r.getLong(3)+"\n"+r.getString(4)+"\n"+r.getString(5)+"\n"+r.getTimestamp(6).toInstant()+"\n"+r.getTimestamp(1).toInstant()+"\n"+r.getLong(7))),
+                    at,actor,company,department,store,MarketingHandoffOperations.FINALIZE,at,at,at,at);
         if (selected.size()!=1) throw denied();
         return selected.get(0);
     }

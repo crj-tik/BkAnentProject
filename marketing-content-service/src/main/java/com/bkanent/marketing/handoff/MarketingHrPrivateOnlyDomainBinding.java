@@ -22,8 +22,10 @@ import org.springframework.jdbc.core.JdbcTemplate;
 class MarketingHrPrivateOnlyDomainBinding {
     private static final String P="handoff.hr-rehearsal.case-authority.";
     private static final String COMPLETION="bkanent:hr-handoff:completion:v1:";
-    @Bean(name="hrMarketingDomainBinding")
-    MarketingHrCaseWorkflow.DomainBinding binding(JdbcTemplate jdbc,Environment env,com.fasterxml.jackson.databind.ObjectMapper json,
+    record NativeSource(MarketingHrPrivateOnlyScope scope,MarketingHrDirectSourceEffect writer,Pin local,Pin market,Pin auth,
+                        PrivateKey key,Clock clock,MarketingHrWorkflowSaveResponsibility drafts){}
+    @Bean
+    NativeSource hrMarketingNativeSource(JdbcTemplate jdbc,Environment env,com.fasterxml.jackson.databind.ObjectMapper json,
             org.springframework.beans.factory.ObjectProvider<com.bkanent.marketing.campaign.MarketingHrInternalCaseMq> internalMq){
         HandoffIsolatedAdminSupport.requireLoopback(env);
         HrHandoffManagedStorage.require(jdbc.getDataSource(),HrHandoffManagedStorage.Domain.MARKETING);
@@ -58,7 +60,12 @@ class MarketingHrPrivateOnlyDomainBinding {
             new com.bkanent.marketing.campaign.PublicationFollowUpEvidence(jdbc,json).requireInstalled();
             scope.bindPublications(new MarketingHrPublicationV2FollowUp(jdbc,json,writer));
         }
-        return new MarketingHrCaseWorkflow.DomainBinding(local,port(scope,writer,local,market,auth,key,clock,drafts));
+        return new NativeSource(scope,writer,local,market,auth,key,clock,drafts);
+    }
+    @Bean(name="hrMarketingDomainBinding")
+    MarketingHrCaseWorkflow.DomainBinding binding(NativeSource source){
+        return new MarketingHrCaseWorkflow.DomainBinding(source.local(),port(source.scope(),source.writer(),source.local(),source.market(),source.auth(),
+                source.key(),source.clock(),source.drafts()));
     }
     static MarketingHrCaseWorkflow.DomainPort port(MarketingHrPrivateOnlyScope scope,MarketingHrDirectSourceEffect writer,
             Pin local,Pin market,Pin auth,PrivateKey key,Clock clock){
@@ -73,7 +80,9 @@ class MarketingHrPrivateOnlyDomainBinding {
             throw new IllegalStateException("本域私图隔离源签名密钥不配对");
         return new MarketingHrCaseWorkflow.DomainPort() {
             @Override public SourceSeal read(CaseSource source,long store,UUID challenge) {
-                var t=new Target(source,store,1,HrHandoffCompletionEvidence.digest("marketing-private-native-source-only"));
+                return readCurrent(new Target(source,store,1,HrHandoffCompletionEvidence.digest("marketing-private-native-source-only")),challenge);
+            }
+            @Override public SourceSeal readCurrent(Target t,UUID challenge) {
                 var cut=scope.collect(t);long now=clock.instant().getEpochSecond();
                 var u=new SourceSeal(Domain.MARKETING,caseKey(t),challenge,cut.families(),now,now+8,local.id(),null);
                 return new SourceSeal(u.domain(),u.caseKey(),u.nonce(),u.cuts(),u.issued(),u.expires(),u.keyId(),

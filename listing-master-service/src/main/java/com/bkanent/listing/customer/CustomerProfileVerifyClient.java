@@ -71,6 +71,11 @@ public class CustomerProfileVerifyClient {
     @Value("${listing.customer-verify.signing-secret:}")
     private String secret = "";
 
+    // 仅显式正式HR隔离启动监听器调用同一个实际RPC代理；不是新的业务能力。
+    void requireIsolatedTransportReady(){
+        ListingCustomerVerifyTransportProbe.requireEcho(customerProfileVerify);
+    }
+
     /**
      * 验证业主档案：当前已验签用户上下文 + 服务身份签名调用 Customer 受权档案验证。
      * 仅 VERIFIED 返回摘要；其余结果与依赖异常均明确失败。

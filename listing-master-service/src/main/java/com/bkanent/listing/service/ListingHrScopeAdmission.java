@@ -34,7 +34,7 @@ public final class ListingHrScopeAdmission {
         var a=AuthzRequestScope.requireCurrent();var ctx=a.context();
         if(actor!=AuthzRequestScope.actorId())throw denied();
         if(!Long.valueOf(company).equals(ctx.companyId())||ctx.orgStoreId()==null||ctx.departmentId()!=null
-                ||a.snapshot().businessAdmin()||ctx.businessIdentities().get("BROKER")==null)return new Open(actor,null,null);
+                ||!com.bkanent.common.authz.HrRolePolicyEvidence.permitsVerified(a)||ctx.businessIdentities().get("BROKER")==null)return new Open(actor,null,null);
         try{
             var b=AuthzRequestScope.requireOriginalIngress().binding();
             if("gateway".equals(b.callerService())&&"listing-master-service".equals(b.audience())&&"POST".equals(b.method()))
@@ -58,8 +58,23 @@ public final class ListingHrScopeAdmission {
                 throw conflict();
         }
     }
+    private HrHandoffLocalPartialPreparation partial;
+    void bindPartial(HrHandoffLocalPartialPreparation value){if(partial!=null)throw conflict();partial=Objects.requireNonNull(value);}
+    void lockHandoff(Target t){
+        if(t.source().company()!=company)throw denied();
+        if(partial==null){locks(t.source().outgoing());return;}
+        locks(t.source().outgoing(),t.source().receiver());
+        partial.allowIncomingHandoff(t.source().outgoing(),t.originalStore());partial.allowScope(t.source().receiver(),t.originalStore());
+        for(var old:holds(t.source().receiver(),t.originalStore()))release(t.source().receiver(),old);
+    }
+    void requireOldScope(Target target){
+        if(target.source().company()!=company)throw denied();
+        long actor=target.source().outgoing();lockHandoff(target);
+        for(var h:holds(actor,target.originalStore()))release(actor,h);
+    }
     public void allowCreation(Open open){
         locks(open.actor());
+        if(partial!=null)partial.allowScope(open.actor(),open.shop());
         for(var pending:holds(open.actor(),open.shop()))release(open.actor(),pending);
     }
     public void record(Open open,Kind kind,String id){
@@ -70,7 +85,8 @@ public final class ListingHrScopeAdmission {
     }
     void reserve(Target t,String prepare){
         if(t.source().company()!=company)throw denied();
-        long a=t.source().outgoing(),shop=t.originalStore();locks(a);
+        long a=t.source().outgoing(),shop=t.originalStore();lockHandoff(t);
+        if(partial!=null)partial.allowScope(a,shop);
         var held=holds(a,shop);
         if(!held.isEmpty()){
             var old=held.get(0);if(matches(t,prepare,old))return;
@@ -83,8 +99,13 @@ public final class ListingHrScopeAdmission {
     }
     void requireExact(Target t,String prepare){
         if(t.source().company()!=company)throw denied();
-        locks(t.source().outgoing());var holds=holds(t.source().outgoing(),t.originalStore());
+        lockHandoff(t);var holds=holds(t.source().outgoing(),t.originalStore());
         if(holds.size()!=1||!matches(t,prepare,holds.get(0)))throw conflict();
+    }
+    void requireCompletedEffect(Target t,String effect){
+        var q=HrHandoffEffectiveVisibilityRpc.Query.sign(Domain.LISTING,t.source().caseRef(),t.version(),t.binding(),effect,
+                clock.instant(),signer.id(),key);
+        var proof=central.check(q);if(proof==null)throw conflict();proof.verify(q,market,clock.instant());
     }
     private boolean matches(Target t,String p,Hold h){return h.ref().equals(t.source().caseRef())&&h.version()==t.version()
             &&h.target().equals(t.binding())&&h.prepare().equals(p);}

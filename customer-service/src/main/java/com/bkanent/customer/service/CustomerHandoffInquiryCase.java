@@ -244,8 +244,9 @@ final class CustomerHandoffInquiryCase {
         if (company<1 || actor<1 || originalStore<1 || !digest(caseDigest) || receipts==null
                 || !org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()
                 || org.springframework.transaction.support.TransactionSynchronizationManager.isCurrentTransactionReadOnly()==writing
-                || !Integer.valueOf(java.sql.Connection.TRANSACTION_SERIALIZABLE).equals(
+                || (!Integer.valueOf(java.sql.Connection.TRANSACTION_SERIALIZABLE).equals(
                     org.springframework.transaction.support.TransactionSynchronizationManager.getCurrentTransactionIsolationLevel())
+                    && (writing||!com.bkanent.common.authz.HrHandoffReadSnapshot.isActiveReadOnly(jdbc)))
                 || !org.springframework.transaction.support.TransactionSynchronizationManager.hasResource(Objects.requireNonNull(jdbc.getDataSource())))
             throw unavailable();
         // 只有更强的同事务寿命查验保证逐项核真实收尾后，才允许不走活跃内容解码。
@@ -255,7 +256,7 @@ final class CustomerHandoffInquiryCase {
         if(excludeTerminal)args.add(originalStore);
         String only=exactCurrent==null?"":" AND i.id IN ("+String.join(",",java.util.Collections.nCopies(exactCurrent.size(),"?"))+") ";
         if(exactCurrent!=null)args.addAll(exactCurrent);
-        var rows=jdbc.query("""
+        var rows=com.bkanent.common.authz.HrHandoffJdbcPages.query(jdbc,"""
                 SELECT i.id,i.customer_id,i.listing_id,i.owner_user_id,i.broker_id,i.deleted,i.status,i.validation_state,
                     i.checked_listing_version,i.inquiry_channel,i.inquiry_content,i.updated_at,i.checked_at,i.verification_generation,
                     o.company_id AS inquiry_company,o.actor_user_id AS inquiry_actor,o.broker_id AS inquiry_broker,o.listing_id AS inquiry_listing,
@@ -274,7 +275,7 @@ final class CustomerHandoffInquiryCase {
                 WHERE (i.deleted IS NULL OR i.deleted<>1)
                   AND (i.owner_user_id=? OR o.actor_user_id=? OR p.owner_user_id=? OR a.initial_owner_user_id=?
                     OR i.owner_user_id IS NULL OR i.owner_user_id<=0)
-                """.formatted(exactCurrent==null?"i.owner_user_id":"o.actor_user_id")+terminal+(excludeTerminal?" AND (a.store_org_id IS NULL OR a.store_org_id=?) ":"")+only+" ORDER BY i.id LIMIT 65"
+                """.formatted(exactCurrent==null?"i.owner_user_id":"o.actor_user_id")+terminal+(excludeTerminal?" AND (a.store_org_id IS NULL OR a.store_org_id=?) ":"")+only+" ORDER BY i.id /* HR_PAGE */"
                 ,(r,n)->{
             long inquiry=r.getLong("id"),profile=r.getLong("customer_id"),listing=r.getLong("listing_id"),broker=r.getLong("broker_id");
             long created=r.getLong("created_ms"),verified=r.getLong("verified_at_epoch");
@@ -315,7 +316,7 @@ final class CustomerHandoffInquiryCase {
                     String.valueOf(r.getString("updated_at")),String.valueOf(r.getString("checked_at"))).getBytes(StandardCharsets.US_ASCII));
             return new HrAssetRow(inquiry,new HrAssetItem(inquiry,commitment));
         },args.toArray());
-        if(rows.size()>64||exactCurrent!=null&&rows.size()!=exactCurrent.size()) return null;
+        if(exactCurrent!=null&&rows.size()!=exactCurrent.size()) return null;
         var distinct=new java.util.HashSet<Long>(); var result=new ArrayList<HrAssetItem>();
         // 无来源或碰到不能解释的项，绝不把它排除以营造“空”。
         for (var row:rows) {

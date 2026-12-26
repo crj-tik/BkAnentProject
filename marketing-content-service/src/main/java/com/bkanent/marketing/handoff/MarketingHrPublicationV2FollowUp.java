@@ -25,11 +25,10 @@ final class MarketingHrPublicationV2FollowUp {
     private record History(List<Row> edges){Row last(){return edges.isEmpty()?null:edges.get(edges.size()-1);}}
     Cut cut(Target t){
         long me=t.source().outgoing();
-        var rows=jdbc.query("""
+        var rows=com.bkanent.common.authz.HrHandoffJdbcPages.query(jdbc,"""
               SELECT application_id,state,company_id FROM marketing_v2_publication_application
-              WHERE applicant_user_id=? ORDER BY application_id LIMIT 65
+              WHERE applicant_user_id=? ORDER BY application_id /* HR_PAGE */
               """,(r,n)->List.of(r.getString(1),r.getString(2),Long.toString(r.getLong(3))),me);
-        if(rows.size()>64)throw unavailable();
         var roots=new TreeSet<String>();var tasks=new TreeSet<String>();var grants=new TreeSet<String>();
         var current=new TreeMap<String,Work>();var original=new HashSet<String>();
         for(var row:rows){
@@ -47,11 +46,10 @@ final class MarketingHrPublicationV2FollowUp {
             if(o.store()!=t.originalStore()||holder(o,h)!=me)continue;
             if(q.open())current.put(id,work(t,o,q,h));
         }
-        var inherited=jdbc.queryForList("""
+        var inherited=com.bkanent.common.authz.HrHandoffJdbcPages.list(jdbc,"""
                 SELECT DISTINCT application_id FROM marketing_hr_v2_publication_handler
-                WHERE receiver_id=? ORDER BY application_id LIMIT 65
+                WHERE receiver_id=? ORDER BY application_id /* HR_PAGE */
                 """,String.class,me);
-        if(inherited.size()>64)throw unavailable();
         for(var id:inherited){
             if(original.contains(id))continue;
             var o=facts.origin(id);var h=history(o,null);
@@ -60,9 +58,14 @@ final class MarketingHrPublicationV2FollowUp {
             if(o.store()!=t.originalStore())throw unavailable();
             var q=facts.queue(o);if(q.open())current.put(id,work(t,o,q,h));
         }
-        if(current.size()>64)throw unavailable();
         return new Cut(List.copyOf(roots),List.copyOf(tasks),List.copyOf(grants),current.values().stream()
                 .sorted(Comparator.comparing(x->x.item().opaqueRef())).toList());
+    }
+    Work currentPage(Target t,String id){
+        var origin=facts.origin(id);var current=history(origin,null);var q=facts.queue(origin);
+        if(holder(origin,current)!=t.source().outgoing()||origin.store()!=t.originalStore()
+                ||origin.company()!=t.source().company()||!q.open())throw conflict();
+        return work(t,origin,q,current);
     }
     String prepare(MarketingHrCaseWorkflow.WorkOrder order,UserSeal act,Work member){
         var t=order.target();var o=facts.origin(member.id());var h=history(o,null);var q=facts.queue(o);
@@ -70,7 +73,17 @@ final class MarketingHrPublicationV2FollowUp {
                 ||act.recipientBroker()<1||!q.open()||!work(t,o,q,h).equals(member))throw conflict();
         return prepared(t,order.approvedDecision(),act.recipientBroker(),o,member.item().versionDigest(),h);
     }
+    String prepareCommittedMember(MarketingHrNativeMemberOrder order,UserSeal act,MarketingHrBundleReceipt.Member m){
+        if(!order.paged())throw conflict();
+        var t=order.target();var o=facts.origin(m.id());var h=history(o,t);
+        if(holder(o,h)!=t.source().outgoing()||o.store()!=t.originalStore()||o.company()!=t.source().company()||act.recipientBroker()<1)throw conflict();
+        // 只恢复已经提交的原站内未结工作身份；真实队列后来正常落账不由此重发。
+        return prepared(t,order.approvedDecision(),act.recipientBroker(),o,m.version(),h);
+    }
     String effective(MarketingHrCaseWorkflow.WorkOrder order,UserSeal act,MarketingHrBundleReceipt.Member m,String p){
+        return effectiveMember(MarketingHrNativeMemberOrder.legacy(order),act,m,p);
+    }
+    String effectiveMember(MarketingHrNativeMemberOrder order,UserSeal act,MarketingHrBundleReceipt.Member m,String p){
         var t=order.target();var o=facts.origin(m.id());var h=history(o,t);
         if(holder(o,h)!=t.source().outgoing()||o.store()!=t.originalStore()||o.company()!=t.source().company()
                 ||act.recipientBroker()<1||!prepared(t,order.approvedDecision(),act.recipientBroker(),o,m.version(),h).equals(p))throw conflict();
@@ -93,12 +106,12 @@ final class MarketingHrPublicationV2FollowUp {
         return effect;
     }
     List<MarketingHrCaseWorkflow.StationResource> links(Target t,long actor,long broker,List<MarketingHrCaseWorkflow.ManifestItem> archive){
-        var ids=jdbc.queryForList("""
+        var ids=com.bkanent.common.authz.HrHandoffJdbcPages.list(jdbc,"""
                 SELECT application_id FROM marketing_hr_v2_publication_handler WHERE case_ref=? AND case_version=? AND target_digest=?
-                 ORDER BY application_id LIMIT 65
+                 ORDER BY application_id /* HR_PAGE */
                 """,String.class,t.source().caseRef().toString(),t.version(),t.binding());
         var bundle=new MarketingHrBundleReceipt(jdbc);
-        if(ids.size()>64||bundle.present(t)&&bundle.entries(t,false).stream().filter(e->e.member().kind()==
+        if(bundle.present(t)&&bundle.entries(t,false).stream().filter(e->e.member().kind()==
                 MarketingHrBundleReceipt.Kind.V2_PUBLICATION).count()!=ids.size())throw conflict();
         var answer=new ArrayList<MarketingHrCaseWorkflow.StationResource>();
         for(var id:ids){
@@ -134,15 +147,15 @@ final class MarketingHrPublicationV2FollowUp {
         return input;
     }
     private History history(PublicationFollowUpEvidence.Origin o,Target ignoreReplay){
-        var rows=jdbc.query("""
+        var rows=com.bkanent.common.authz.HrHandoffJdbcPages.query(jdbc,"""
                 SELECT h.case_ref,h.case_version,h.target_digest,h.member_effect,h.member_version,h.company_id,h.original_store,h.author_id,
                        h.receiver_id,h.receiver_broker,h.origin_digest,h.generation,h.outgoing_id,h.predecessor
                 FROM marketing_hr_v2_publication_handler h JOIN marketing_hr_handoff_request r ON r.case_ref=h.case_ref
                   AND r.company_id=h.company_id AND r.outgoing_user_id=h.outgoing_id AND r.proposed_receiver_user_id=h.receiver_id
-                JOIN marketing_hr_bundle_member m ON m.case_ref=h.case_ref AND m.version_no=h.case_version AND m.member_kind='V2_PUBLICATION'
+                JOIN %s m ON m.case_ref=h.case_ref AND m.version_no=h.case_version AND m.member_kind='V2_PUBLICATION'
                   AND m.member_id=h.application_id AND m.member_version=h.member_version AND m.member_prepare=h.member_prepare AND m.member_effect=h.member_effect
-                WHERE h.application_id=? ORDER BY h.generation LIMIT 65
-                """,(r,n)->new Row(new MarketingHrSuccessorMember.Head(KIND,o.id(),UUID.fromString(r.getString(1)),r.getLong(2),r.getString(3),
+                WHERE h.application_id=? ORDER BY h.generation /* HR_PAGE */
+                """.formatted(MarketingHrPagedReceipt.memberRelation(jdbc)),(r,n)->new Row(new MarketingHrSuccessorMember.Head(KIND,o.id(),UUID.fromString(r.getString(1)),r.getLong(2),r.getString(3),
                     r.getString(4),r.getString(5),r.getLong(6),r.getLong(7),r.getLong(8),r.getLong(9),r.getLong(10),r.getString(11),r.getLong(12)),
                     r.getLong(13),r.getString(14)),o.id());
         var count=jdbc.queryForObject("SELECT COUNT(*) FROM marketing_hr_v2_publication_handler WHERE application_id=?",Integer.class,o.id());

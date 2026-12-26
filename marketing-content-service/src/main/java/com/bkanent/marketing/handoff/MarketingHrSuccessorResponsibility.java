@@ -78,12 +78,11 @@ public final class MarketingHrSuccessorResponsibility {
         return rows.isEmpty()?null:rows.get(0);
     }
     List<UUID> candidates(long actor){
-        var ids=jdbc.queryForList("""
+        var ids=com.bkanent.common.authz.HrHandoffJdbcPages.list(jdbc,"""
              SELECT image_uuid AS member FROM marketing_hr_private_import_manager WHERE manager_user_id=?
              UNION SELECT resource_id AS member FROM marketing_hr_successor_transition WHERE resource_kind='PRIVATE_PNG' AND receiver_user=?
-             ORDER BY member LIMIT 65
+             ORDER BY member /* HR_PAGE */
              """,String.class,actor,actor);
-        if(ids.size()>64)throw conflict();
         return ids.stream().map(UUID::fromString).toList();
     }
     String localForCase(Target t,UUID id){
@@ -93,11 +92,11 @@ public final class MarketingHrSuccessorResponsibility {
              """,String.class,id.toString(),t.source().caseRef().toString(),t.version(),t.binding()).stream().findFirst().orElse(null);
     }
     List<PrivateHead> forCase(Target t){
-        return jdbc.query("""
+        return com.bkanent.common.authz.HrHandoffJdbcPages.query(jdbc,"""
              SELECT resource_id,target_digest,member_effect,source_version,company_id,original_store,original_actor,receiver_user,
                     receiver_broker,resource_evidence,generation
                FROM marketing_hr_successor_transition WHERE resource_kind='PRIVATE_PNG' AND case_ref=? AND case_version=?
-                AND target_digest=? AND member_effect IS NOT NULL ORDER BY resource_id LIMIT 65
+                AND target_digest=? AND member_effect IS NOT NULL ORDER BY resource_id /* HR_PAGE */
              """,(r,n)->new PrivateHead(UUID.fromString(r.getString(1)),t.source().caseRef(),t.version(),r.getString(2),r.getString(3),
                 r.getString(4),r.getLong(5),r.getLong(6),r.getLong(7),r.getLong(8),r.getLong(9),r.getString(10),r.getLong(11)),
                 t.source().caseRef().toString(),t.version(),t.binding());

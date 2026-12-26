@@ -1,6 +1,9 @@
 package com.bkanent.listing.service;
 
-import com.bkanent.common.authz.AuthzException;
+import com.bkanent.common.authz.*;
+import com.bkanent.common.authz.HrHandoffCompletionEvidence.*;
+import com.bkanent.common.security.ServiceIdentityCrypto;
+import java.util.*;
 import com.bkanent.common.authz.HrHandoffCompletionEvidence;
 import com.bkanent.common.authz.HrHandoffCompletionEvidence.Pin;
 import com.bkanent.common.authz.HrHandoffCompletionEvidence.Target;
@@ -12,6 +15,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.*;
 import java.util.UUID;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
@@ -103,6 +107,9 @@ class ListingSigningWaitlistStateTest {
         String sketchDigest=HrHandoffCompletionEvidence.digest("listing-native-vacant-source-only");
         var sketch=new Target(caseSource,881,1,sketchDigest);
         var first=local.bounded(actual,false).get(0);
+        assertEquals(List.of(first),local.boundedPage(actual,List.of(order.toString())));
+        assertThrows(AuthzException.class,()->local.boundedPage(actual,List.of(UUID.randomUUID().toString())));
+        System.out.println("HR_LISTING_WAITLIST_SELECTED_ORIGINAL_ACTUAL_ROW_SAME_SOURCE_NO_NEW_EFFECT_OK");
         String source=first.item().versionDigest();
         String prepared=ListingSigningWaitlist.stamp("候补交接准备",actual.binding(),source,first.predecessor(),205L);
         String aggregate="c".repeat(64);
@@ -129,6 +136,113 @@ class ListingSigningWaitlistStateTest {
         jdbc.update("UPDATE listing_signing_waitlist_entry SET version_no=2 WHERE waitlist_id=?",order.toString());
         assertThrows(AuthzException.class,()->local.bounded(sketch,true));
         verifyNoInteractions(visibility); // 准备只核本域真实原件，不能冒认为已生效。
+    }
+    @Test void committedPageUsesRealWaitlistHolderAndKeepsBusinessReceiptAndSequence() throws Exception {
+        var ds=new DriverManagerDataSource("jdbc:h2:mem:waitlist-committed-"+UUID.randomUUID()+";MODE=MySQL;DB_CLOSE_DELAY=-1","sa","");
+        var j=new JdbcTemplate(ds);j.execute("CREATE TABLE listing_info(id BIGINT PRIMARY KEY)");j.execute("CREATE TABLE listing_signing_registration(signing_id CHAR(36) PRIMARY KEY)");
+        for(var path:List.of("../scripts/verification/fixtures/listing-hr-vacant-scope.sql","../sql/migrations/20261223_listing_signing_waitlist.sql",
+                "../sql/migrations/20261225_hr_local_source_index.sql","../sql/migrations/20261225_hr_local_partial_prepare.sql",
+                "../sql/migrations/20261225_hr_final_prepare.sql","../sql/migrations/20261225_hr_committed_page.sql","../sql/migrations/20261225_listing_hr_paged_member.sql")){
+            for(var sql:Files.readString(Path.of(path)).replace(" CHARACTER SET ascii COLLATE ascii_bin","").replace(" ENGINE=InnoDB","").replace(" STORED","")
+                    .replace(",KEY ix_listing_hr_scope_actor(actor_id,company_id,original_store)","").split(";(?=\\n|$)"))if(!sql.isBlank())j.execute(sql);
+        }
+        j.execute("CREATE TABLE listing_hr_domain_prepare(domain_prepared CHAR(64),case_ref CHAR(36),version_no BIGINT,target_digest CHAR(64))");
+        j.execute("CREATE TABLE listing_hr_domain_prepare_item(domain_prepared CHAR(64),member_key VARCHAR(180))");
+        j.execute("CREATE TABLE listing_hr_domain_effect(domain_effect CHAR(64),case_ref CHAR(36),version_no BIGINT,target_digest CHAR(64))");
+        j.execute("CREATE TABLE listing_hr_domain_effect_item(domain_effect CHAR(64),member_key VARCHAR(180))");
+        UUID cycle=UUID.randomUUID(),order=UUID.randomUUID(),ref=UUID.randomUUID();
+        j.update("INSERT INTO listing_info VALUES(4)");j.update("INSERT INTO listing_signing_waitlist_cycle(listing_id,sale_review_id,opened_ms) VALUES(4,?,1)",cycle.toString());
+        seed(j,cycle,order,1,9,1);
+        var keys=KeyPairGenerator.getInstance("Ed25519");var marketKey=keys.generateKeyPair();var localKey=keys.generateKeyPair();var authKey=keys.generateKeyPair();
+        var market=new Pin("waitlist-market",marketKey.getPublic());var local=new Pin("waitlist-listing",localKey.getPublic());var auth=new Pin("waitlist-auth",authKey.getPublic());
+        var clock=Clock.systemUTC();var visible=new AtomicReference<String>();
+        HrHandoffEffectiveVisibilityRpc visibility=q->{q.verify(local,clock.instant());
+            if(visible.get()==null||q.use()!=HrHandoffEffectiveVisibilityRpc.Purpose.VISIBLE_AFTER_COMPLETE||!visible.get().equals(q.receipt()))
+                throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+            return HrHandoffEffectiveVisibilityRpc.Proof.sign(q,clock.instant(),market.id(),marketKey.getPrivate());};
+        var scope=new ListingHrScopeAdmission(j,50,clock,visibility,market,local,localKey.getPrivate());
+        var waitlist=new ListingHrWaitlistResponsibility(j,visibility,market,local,localKey.getPrivate(),clock);
+        var domain=new ListingHrVacantDomain(j,scope,50,market,auth,clock,()->true);domain.bindWaitlist(waitlist);
+        var target=new Target(new CaseSource(ref,50,103,105,"a".repeat(64)),881,1,"b".repeat(64));
+        var family=Family.LISTING_APPOINTMENTS_AND_OTHER_WORK;
+        java.util.function.Supplier<HrHandoffLocalSourcePublication.LocalCut> actual=()->{
+            var candidate=waitlist.boundedPage(target,List.of(order.toString())).get(0);
+            var link=HrHandoffStoreDraftJoin.signingWaitlistWitness(candidate.item().opaqueRef(),candidate.row().mode());
+            var member=new HrHandoffLocalSourceIndex.Member(family,candidate.item(),link,"WAITLIST",List.of("4",order.toString(),candidate.row().cycle().toString(),
+                    Long.toString(candidate.row().sequence()),candidate.predecessor()));
+            var cuts=Arrays.stream(Family.values()).filter(f->f.domain()==Domain.LISTING).map(f->new FamilyCut(f,
+                    f==family?HrHandoffStoreDraftJoin.coverage(List.of(link)):HrHandoffCompletionEvidence.digest("controlled-other-family:"+f),f==family?List.of(candidate.item()):List.of(),f==family?List.of(link):List.of())).toList();
+            return new HrHandoffLocalSourcePublication.LocalCut(cuts,List.of(member),List.of());
+        };
+        // 本测试是真实候补物理行和原权属方法，其他族与中央权限为明确受控对手，不冒称原生全域。
+        var index=new HrHandoffLocalSourceIndex(j,Domain.LISTING,local,clock);var pub=new HrHandoffLocalSourcePublication(Domain.LISTING,index,local,localKey.getPrivate(),clock);
+        var peer=ControlledHrDomainSourceFixture.create(target,Domain.LISTING,market,marketKey.getPrivate(),local,localKey.getPrivate(),auth,authKey.getPrivate(),clock,actual.get().cuts());
+        var captured=pub.publish(peer.observation(),actual);
+        var accepted=seal(Action.RECIPIENT_ACCEPT,target,UUID.randomUUID(),105,205,target.manifestDigest(),auth,authKey.getPrivate(),clock);
+        var reviewed=seal(Action.INDEPENDENT_REVIEW,target,UUID.randomUUID(),106,205,decision(target,accepted),auth,authKey.getPrivate(),clock);
+        var approval=decision(target,reviewed);var command=HrHandoffCompletionEvidence.digest("controlled-waitlist-original-command");var original=reviewed.request();var attempt=UUID.randomUUID();
+        var canCommit=new java.util.concurrent.atomic.AtomicBoolean(false);
+        HrHandoffCommandStateRpc central=q->{q.verify(local,clock.instant());assertEquals(target,q.target());assertEquals(original,q.request());assertEquals(command,q.command());
+            if(q.purpose()!=HrHandoffCommandStateRpc.Purpose.COMMITTED_EFFECT||!canCommit.get())throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+            return HrHandoffCommandStateRpc.Proof.sign(q,approval,clock.instant(),market.id(),marketKey.getPrivate());};
+        var worker=new ListingHrPartialPreparation(j,50,market,auth,local,localKey.getPrivate(),central,index,domain,clock);
+        var pages=peer.pages().stream().map(p->HrHandoffBatchPlan.fromVerifiedSourcePage(target,p)).toList();
+        String partial=null;
+        for(var page:pages){
+            var q=HrHandoffBatchPrepareRpc.Request.sign(target,original,command,approval,attempt,Domain.LISTING,page,clock.instant(),market.id(),marketKey.getPrivate());
+            var permit=HrHandoffBatchPrepareRpc.Reply.sign(q,captured.capture(),captured.root(),205,clock.instant().getEpochSecond()+8,clock.instant(),auth.id(),authKey.getPrivate());
+            partial=worker.prepare(q,permit).partialRef();
+        }
+        assertNotNull(partial);final String partialRef=partial;
+        var nextCase=new Target(new CaseSource(UUID.randomUUID(),50,105,106,"a".repeat(64)),881,1,"b".repeat(64));
+        var incomingTx=new TransactionTemplate(new DataSourceTransactionManager(ds));
+        incomingTx.setIsolationLevel(org.springframework.transaction.TransactionDefinition.ISOLATION_SERIALIZABLE);
+        assertThrows(AuthzException.class,()->incomingTx.executeWithoutResult(st->domain.lockPartialScope(nextCase)));
+
+        assertEquals(0,j.queryForObject("SELECT COUNT(*) FROM listing_hr_waitlist_handler",Integer.class));
+        var finalPeer=ControlledHrDomainSourceFixture.create(target,Domain.LISTING,market,marketKey.getPrivate(),local,localKey.getPrivate(),auth,authKey.getPrivate(),clock,actual.get().cuts());
+        var rechecked=pub.publish(finalPeer.observation(),actual);assertEquals(captured.root(),rechecked.root());
+        var finalAttempt=UUID.randomUUID();String prepared=null;
+        for(var page:pages){
+            var q=HrHandoffFinalPreparePageRpc.Request.sign(target,original,command,approval,attempt,finalAttempt,Domain.LISTING,page,partialRef,clock.instant(),market.id(),marketKey.getPrivate());
+            var permit=HrHandoffFinalPreparePageRpc.Reply.sign(q,captured.capture(),rechecked.capture(),rechecked.root(),205,clock.instant().getEpochSecond()+8,clock.instant(),auth.id(),authKey.getPrivate());
+            prepared=worker.finalizePage(q,permit).preparedReceipt();
+        }
+        assertNotNull(prepared);assertEquals(0,j.queryForObject("SELECT COUNT(*) FROM listing_hr_waitlist_handler",Integer.class));
+        var all=new EnumMap<Domain,String>(Domain.class);
+        for(var d:Domain.values())all.put(d,d==Domain.LISTING?prepared:HrHandoffCompletionEvidence.digest("controlled-other-final:"+d));
+        String prior=HrHandoffCompletionEvidence.digest(approval+"\n"+String.join("\n",Arrays.stream(Domain.values()).map(all::get).toList()));
+        var activation=seal(Action.ACTIVATE,target,HrHandoffAuthorityRpc.activationKey(target,original),106,205,prior,auth,authKey.getPrivate(),clock);
+        var before=j.queryForList("SELECT * FROM listing_signing_waitlist_entry");
+        java.util.function.BiFunction<HrHandoffCommittedPageRpc.Mode,HrHandoffBatchPlan.Page,HrHandoffCommittedPageRpc.View> commit=(mode,page)->{
+            var q=HrHandoffCommittedPageRpc.Command.sign(mode,target,command,approval,accepted,reviewed,activation,all,Domain.LISTING,captured.root(),partialRef,finalAttempt,page,clock.instant(),market.id(),marketKey.getPrivate());
+            var r=mode==HrHandoffCommittedPageRpc.Mode.APPLY?worker.committedPort().apply(q):worker.committedPort().observe(q);r.verify(q,local,clock.instant());return r;
+        };
+        assertThrows(AuthzException.class,()->commit.apply(HrHandoffCommittedPageRpc.Mode.APPLY,pages.get(0)));
+        canCommit.set(true);HrHandoffCommittedPageRpc.View last=null;
+        for(var page:pages){
+            last=commit.apply(HrHandoffCommittedPageRpc.Mode.APPLY,page);
+            assertEquals(last.localEffect(),commit.apply(HrHandoffCommittedPageRpc.Mode.OBSERVE,page).localEffect());
+            assertEquals(last.localEffect(),commit.apply(HrHandoffCommittedPageRpc.Mode.APPLY,page).localEffect());
+        }
+        assertNotNull(last);assertNotNull(last.effectReceipt());assertEquals(before,j.queryForList("SELECT * FROM listing_signing_waitlist_entry"));
+        assertEquals(1,j.queryForObject("SELECT COUNT(*) FROM listing_hr_waitlist_handler WHERE next_actor=105 AND next_broker=205 AND effect_id IS NOT NULL",Integer.class));
+        assertEquals(1,j.queryForObject("SELECT COUNT(*) FROM listing_hr_paged_member WHERE effect_id IS NOT NULL",Integer.class));
+        var row=j.query(ListingSigningWaitlist.ENTRY+" WHERE waitlist_id=?",ListingSigningWaitlist::row,order.toString()).get(0);
+        assertThrows(AuthzException.class,()->waitlist.holder(row,false));
+        visible.set(last.effectReceipt());assertEquals(105,waitlist.holder(row,false).actor());
+        incomingTx.executeWithoutResult(st->domain.lockPartialScope(nextCase));
+        assertEquals(before,j.queryForList("SELECT * FROM listing_signing_waitlist_entry"));
+        System.out.println("HR_LISTING_REAL_WAITLIST_TYPED_COMMITTED_PAGE_ORIGINAL_QUEUE_AND_COMPLETE_PROOF_OK");
+    }
+    private static String decision(Target t,UserSeal seal){
+        return HrHandoffCompletionEvidence.digest(seal.action().name()+"\n"+t.binding()+"\n"+seal.actor()+"\n"+seal.request()+"\n"+seal.previousStep());
+    }
+    private static UserSeal seal(Action a,Target t,UUID request,long actor,long broker,String previous,Pin pin,java.security.PrivateKey key,Clock clock){
+        long at=clock.instant().getEpochSecond();
+        var unsigned=new UserSeal(a,t.binding(),request,actor,broker,"d".repeat(64),previous,at,at+8,pin.id(),null);
+        return new UserSeal(a,t.binding(),request,actor,broker,"d".repeat(64),previous,at,at+8,pin.id(),ServiceIdentityCrypto.encodeSignature(ServiceIdentityCrypto.sign(
+                "bkanent:hr-handoff:completion:v1:auth:"+HrHandoffCompletionEvidence.purposeToken(a),AuthzContract.ALGORITHM,unsigned.bytes(),key)));
     }
     private static void seed(JdbcTemplate jdbc,UUID sale,UUID id,int seq,long buyer,long when){
         jdbc.update("""

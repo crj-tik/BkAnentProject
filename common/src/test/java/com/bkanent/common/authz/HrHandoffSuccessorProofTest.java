@@ -35,20 +35,43 @@ class HrHandoffSuccessorProofTest {
         var src=new HrHandoffCustomerOriginRpc.CaseSource(UUID.randomUUID(),50,103,125,"3".repeat(64));
         var family=Family.LISTING_APPOINTMENTS_AND_OTHER_WORK;
         var item=new Item("4".repeat(64),"5".repeat(64));
-        var items=new ArrayList<String>();
-        items.add("HR_CASE_SET_V1:"+HrHandoffCompletionEvidence.caseKey(src,881));
-        for(var d:Domain.values()){
-            items.add(d.name()+":"+"6".repeat(64));
-            for(var f:Family.values())if(f.domain()==d){
-                items.add(f.name()+":"+"7".repeat(64)+":"+(f==family?"1":"0"));
-                if(f==family)items.add(item.opaqueRef()+":"+item.versionDigest());
-            }
-        }
-        String archive=String.join("\n",items);
+        String archive=archive(src,881,java.util.Map.of(family,java.util.List.of(item)));
         var prior=new Target(src,881,1,HrHandoffCompletionEvidence.digest(archive));
         assertTrue(HrHandoffAuthorityRpc.archivedMember(prior,archive,family,item));
         assertFalse(HrHandoffAuthorityRpc.archivedMember(prior,archive,Family.CUSTOMER_PROFILES,item));
         assertFalse(HrHandoffAuthorityRpc.archivedMember(prior,archive,family,new Item(item.opaqueRef(),"8".repeat(64))));
         assertFalse(HrHandoffAuthorityRpc.archivedMember(prior,archive+"\n",family,item));
     }
+    @Test void largeSingleCasePreservesTheSameCanonicalRootAndEveryFamily() {
+        var src=new HrHandoffCustomerOriginRpc.CaseSource(UUID.randomUUID(),50,103,125,"3".repeat(64));
+        var first=new ArrayList<Item>();
+        for(int i=1;i<=260;i++)first.add(new Item(String.format("%064x",i),"5".repeat(64)));
+        var oneImage=new Item("e".repeat(64),"7".repeat(64));
+        var archive=archive(src,881,java.util.Map.of(Family.CUSTOMER_PROFILES,first,Family.MARKETING_MATERIALS,java.util.List.of(oneImage)));
+        var target=new Target(src,881,1,HrHandoffCompletionEvidence.digest(archive));
+        var parsed=HrHandoffAuthorityRpc.parseManifest(target,archive);
+        assertEquals(Family.values().length,parsed.size());
+        assertEquals(261,parsed.stream().mapToInt(f->f.items().size()).sum());
+        assertTrue(HrHandoffAuthorityRpc.archivedMember(target,archive,Family.CUSTOMER_PROFILES,first.get(259)));
+        assertTrue(HrHandoffAuthorityRpc.archivedMember(target,archive,Family.MARKETING_MATERIALS,oneImage));
+        assertFalse(HrHandoffAuthorityRpc.archivedMember(target,archive+"\n",Family.CUSTOMER_PROFILES,first.get(259)));
+    }
+    private static String archive(HrHandoffCustomerOriginRpc.CaseSource src,long store,java.util.Map<Family,? extends java.util.List<Item>> members){
+        var rows=new ArrayList<String>();var key=HrHandoffCompletionEvidence.caseKey(src,store);
+        rows.add("HR_CASE_SET_V1:"+key);
+        for(var d:Domain.values()){
+            var cuts=new ArrayList<FamilyCut>();
+            for(var f:Family.values())if(f.domain()==d){
+                var items=members.get(f);
+                cuts.add(new FamilyCut(f,"7".repeat(64),items==null?java.util.List.of():items));
+            }
+            rows.add(d.name()+":"+HrHandoffCompletionEvidence.sourceDigest(d,key,cuts));
+            for(var c:cuts){
+                rows.add(c.family().name()+":"+c.coverageRevision()+":"+c.items().size());
+                for(var item:c.items())rows.add(item.opaqueRef()+":"+item.versionDigest());
+            }
+        }
+        return String.join("\n",rows);
+    }
+
 }

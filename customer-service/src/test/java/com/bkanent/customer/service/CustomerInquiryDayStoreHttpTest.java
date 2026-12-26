@@ -51,8 +51,20 @@ class CustomerInquiryDayStoreHttpTest {
     @Test void signedLifecycleAuthorityFeedsExactlyThePhysicalCurrentHandlerCas() throws Exception {
         runSignedInquiry(true,true,true);
     }
+    @Test void largeSignedSourceUsesSameExactOrderedLifecycleAndKeepsFullEvidence() throws Exception {
+        runSignedInquiry(true,true,true,true);
+    }
+    @Test void largeCommittedPagesUseOriginalCasAndHidePartialBusinessFactsUntilCentralComplete() throws Exception {
+        runSignedInquiry(true,true,true,true,true);
+    }
     private void runSignedInquiry(boolean assetMode,boolean hrMode) throws Exception { runSignedInquiry(assetMode,hrMode,false); }
     private void runSignedInquiry(boolean assetMode,boolean hrMode,boolean strictMode) throws Exception {
+        runSignedInquiry(assetMode,hrMode,strictMode,false);
+    }
+    private void runSignedInquiry(boolean assetMode,boolean hrMode,boolean strictMode,boolean large) throws Exception {
+        runSignedInquiry(assetMode,hrMode,strictMode,large,false);
+    }
+    private void runSignedInquiry(boolean assetMode,boolean hrMode,boolean strictMode,boolean large,boolean committedPages) throws Exception {
         var database=new EmbeddedDatabaseBuilder().generateUniqueName(true).setType(EmbeddedDatabaseType.H2).build();
         try {
             var jdbc=new JdbcTemplate(database);
@@ -194,7 +206,7 @@ class CustomerInquiryDayStoreHttpTest {
                     jdbc.update("DELETE FROM customer_listing_inquiry");
                 } else jdbc.update("UPDATE customer_listing_inquiry SET status='CLOSED'");
                 if (strictMode) {
-                    strictLifecycleAndCas(jdbc,tx,domain,inquiries,receipts,service,mvc,filter,gateway,ids);
+                    strictLifecycleAndCas(jdbc,tx,domain,inquiries,receipts,service,mvc,filter,gateway,ids,large,committedPages);
                     return;
                 }
                 jdbc.execute(Files.readString(Path.of("../sql/migrations/20261216_customer_profile_original_store.sql"))
@@ -318,7 +330,7 @@ class CustomerInquiryDayStoreHttpTest {
 
     private static void strictLifecycleAndCas(JdbcTemplate db,JdbcTransactionManager tx,CustomerDomainService profiles,
             CustomerListingInquiryDomainService inquiries,CustomerInquiryCommandReceiptStore receipts,CustomerListingInquiryServiceImpl following,
-            org.springframework.test.web.servlet.MockMvc inquiryHttp,AuthzIngressFilter filter,java.security.KeyPair gateway,AtomicInteger ids) throws Exception {
+            org.springframework.test.web.servlet.MockMvc inquiryHttp,AuthzIngressFilter filter,java.security.KeyPair gateway,AtomicInteger ids,boolean large,boolean committedPages) throws Exception {
         db.update("DELETE FROM customer_profile WHERE id IN (9,10)"); // 只清除本测试前半部合成输入，非业务删除或回填。
         for(String sql:List.of("20261216_customer_profile_original_store.sql","20261216_customer_profile_creation_origin.sql","20261216_customer_inquiry_status_origin.sql"))
             fixtureDdl(db,Files.readString(Path.of("../sql/migrations",sql)));
@@ -369,6 +381,17 @@ class CustomerInquiryDayStoreHttpTest {
                 .andExpect(status().isOk());
         for(String tag:List.of("hr-live-real","hr-closed-real")) inquiryHttp.perform(CustomerSignedHttpFixture.signed(gateway,"POST",PATH,
                 "{\"listingId\":77,\"inquiryContent\":\"合成未结原件\",\"requestId\":\""+tag+"\"}",123,idsByStore,List.of(OP))).andExpect(status().isOk());
+        if(large){
+            // 与原签名业务入口、同一真实持久化覆盖夹具创建规模数据，不伪造来源。
+            for(int n=0;n<260;n++)profileHttp.perform(CustomerSignedHttpFixture.signed(gateway,"POST","/customers",
+                    "{\"profileType\":\"CUSTOMER\",\"name\":\"合成容量原档"+n+"\",\"mobile\":\"00000000231\",\"brokerId\":41}",123,idsByStore,List.of("customer.create")))
+                    .andExpect(status().isOk());
+            for(int n=0;n<65;n++)inquiryHttp.perform(CustomerSignedHttpFixture.signed(gateway,"POST",PATH,
+                    "{\"listingId\":77,\"inquiryContent\":\"合成容量未结原件\",\"requestId\":\"hr-capacity-"+n+"\"}",123,idsByStore,List.of(OP)))
+                    .andExpect(status().isOk());
+            verifyLargeLifecycle(db,tx,receipts,committedPages);
+            return;
+        }
         long live=value(db,"SELECT inquiry_id FROM customer_inquiry_day_store_origin WHERE command_id='hr-live-real'");
         long closing=value(db,"SELECT inquiry_id FROM customer_inquiry_day_store_origin WHERE command_id='hr-closed-real'");
         var last=inquiries.getById(closing);last.setCheckedAt(java.time.LocalDateTime.now());
@@ -521,6 +544,405 @@ class CustomerInquiryDayStoreHttpTest {
         assertEquals(nextEffect.receiptId(),provider.apply(nextCommit).receiptId());
         System.out.println("HR_CUSTOMER_ORDINARY_INDEPENDENT_NEW_CASE_KEEPS_ORIGINALS_AND_OLD_RECEIPT_OK");
     }
+    private static void verifyLargeLifecycle(JdbcTemplate db,JdbcTransactionManager tx,CustomerInquiryCommandReceiptStore receipts,boolean committedPages) throws Exception {
+        var clock=java.time.Clock.systemUTC();
+        var generator=java.security.KeyPairGenerator.getInstance("Ed25519");
+        var marketing=generator.generateKeyPair();var customer=generator.generateKeyPair();
+        var mp=new HrHandoffCompletionEvidence.Pin("capacity-marketing",marketing.getPublic());
+        var reader=new HrHandoffCustomerOriginReader(db,clock,50,mp.id(),mp.key(),"capacity-customer",customer.getPrivate(),receipts);
+        var center=new CustomerHrCaseBusinessFence(db,q->{throw new AssertionError("本新建合成范围没有已完成旧案");},
+                mp,"capacity-customer",customer.getPrivate(),clock);
+        reader.completedResponsibility(center);
+        var scope=new HrHandoffCustomerOriginRpc.CaseSource(java.util.UUID.randomUUID(),50,123,125,"a".repeat(64));
+        var baseline="b".repeat(64);var activeDigest="c".repeat(64);
+        var expectedProfiles=java.util.Set.copyOf(db.queryForList("SELECT id FROM customer_profile WHERE owner_user_id=123 ORDER BY id",Long.class));
+        var expectedInquiries=java.util.Set.copyOf(db.queryForList("SELECT id FROM customer_listing_inquiry WHERE owner_user_id=123 ORDER BY id",Long.class));
+        assertEquals(262,expectedProfiles.size());assertEquals(67,expectedInquiries.size());
+        // 独立按旧逐项承诺格式从同一组实际原始创建事实构造期望摘要。
+        var ordered=db.query("""
+                SELECT c.item_kind,c.resource_id,e.event_id,c.source_primary_digest,c.source_secondary_digest
+                FROM customer_hr_creation_coverage c JOIN customer_hr_lifecycle_event e
+                  ON e.item_kind=c.item_kind AND e.resource_id=c.resource_id
+                WHERE c.operation_actor_id=123 AND e.edge='CREATED' ORDER BY c.item_kind,c.resource_id
+                """,(r,n)->r.getString(1)+":"+r.getLong(2)+":"+r.getLong(3)+":"+r.getString(4)+":"+r.getString(5));
+        assertEquals(329,ordered.size());
+        var expected=HrHandoffCompletionEvidence.digest("customer-hr-forward-lifecycle-v1\n"+baseline+"\n"+String.join("\n",ordered)+"\n"+activeDigest);
+        var cut=new org.springframework.transaction.support.TransactionTemplate(tx);
+        cut.setReadOnly(true);cut.setIsolationLevel(org.springframework.transaction.TransactionDefinition.ISOLATION_SERIALIZABLE);
+        var observed=cut.execute(status->new CustomerHrLifecycleCut(db).readCurrent(scope,baseline,live->{
+            assertEquals(expectedProfiles,live.profiles());assertEquals(expectedInquiries,live.inquiries());return activeDigest;
+        },881L,CustomerHrCompletedLineage.PRISTINE));
+        assertNotNull(observed);assertTrue(observed.exactCurrentCustomerScope());
+        assertEquals(expected,observed.scopeDigest());assertEquals(262,observed.ongoingProfiles());assertEquals(67,observed.ongoingInquiries());
+        var challenge=HrHandoffCustomerOriginRpc.AssetChallenge.issue(scope,java.util.UUID.randomUUID(),clock.instant(),mp.id(),marketing.getPrivate());
+        long start=System.nanoTime();
+        var assets=reader.readAssetVersions(challenge);
+        long elapsed=(System.nanoTime()-start)/1_000_000;
+        assets.verify(challenge,"capacity-customer",customer.getPublic(),clock.instant());
+        assertEquals(HrHandoffCustomerOriginRpc.AssetStatus.OBSERVED_PROFILE_AND_OPEN_INQUIRY,assets.status());
+        assertEquals(881L,assets.observedStore());assertEquals(262,assets.profiles().size());assertEquals(67,assets.inquiries().size());
+        // 相同329项的真实当前锁切片和原签名业务准备回执：一整案、无提前生效、原键不增项。
+        var auth=generator.generateKeyPair();
+        var authPin=new HrHandoffCompletionEvidence.Pin("auth",auth.getPublic());
+        var customerPin=new HrHandoffCompletionEvidence.Pin("capacity-customer",customer.getPublic());
+        var target=new HrHandoffCompletionEvidence.Target(scope,881,1,"b".repeat(64));
+        var source=reader.issueNativeScope(target,java.util.UUID.randomUUID());
+        var snapshot=com.bkanent.common.authz.ControlledHrSnapshotFixture.h2(db.getDataSource());
+        var checkpoints=new java.util.concurrent.atomic.AtomicInteger();
+        var snapshotNonce=java.util.UUID.randomUUID();
+        var snapshotSource=reader.captureSnapshot(target,snapshotNonce,snapshot,checkpoints::incrementAndGet);
+        snapshotSource.source().verify(HrHandoffCompletionEvidence.Domain.CUSTOMER,source.caseKey(),snapshotNonce,customerPin,clock.instant());
+        assertEquals(source.stableDigest(),snapshotSource.source().stableDigest());
+        assertEquals(source.cuts(),snapshotSource.source().cuts());
+        assertEquals(329,snapshotSource.members().size());
+        assertEquals(expectedProfiles,snapshotSource.members().stream().filter(m->m.family()==HrHandoffCompletionEvidence.Family.CUSTOMER_PROFILES)
+                .map(m->m.row().id()).collect(java.util.stream.Collectors.toSet()));
+        assertEquals(expectedInquiries,snapshotSource.members().stream().filter(m->m.family()==HrHandoffCompletionEvidence.Family.CUSTOMER_OPEN_INQUIRIES)
+                .map(m->m.row().id()).collect(java.util.stream.Collectors.toSet()));
+        assertTrue(checkpoints.get()>5);
+        assertEquals(0,value(db,"SELECT COUNT(*) FROM customer_hr_case_prepared"));
+        assertEquals(0,value(db,"SELECT COUNT(*) FROM customer_hr_case_effect"));
+        System.out.println("HR_CUSTOMER_SNAPSHOT_329_SOURCE_AND_ORIGINAL_LOCAL_BINDINGS_EXACT_NO_EFFECT_OK");
+        fixtureDdl(db,java.nio.file.Files.readString(java.nio.file.Path.of("../sql/migrations/20261225_customer_hr_snapshot_index.sql")));
+        var archive=new CustomerHrSnapshotArchive(db,customerPin,clock);
+        var archived=archive.store(target,snapshotSource,()->{});
+        assertEquals(snapshotNonce,archived);
+        var persisted=new java.util.ArrayList<HrHandoffCustomerOriginReader.SnapshotMember>();
+        var pageTx=new org.springframework.transaction.support.TransactionTemplate(tx);
+        pageTx.setIsolationLevel(org.springframework.transaction.TransactionDefinition.ISOLATION_SERIALIZABLE);
+        for(var family:source.cuts()){
+            for(int from=0;;from+=com.bkanent.common.authz.HrHandoffJdbcPages.PAGE_SIZE){
+                var page=archive.page(target,archived,source.stableDigest(),family.family(),from,()->{});
+                assertEquals(family.coverageRevision(),page.coverage());
+                assertEquals(family.items().size(),page.total());
+                var proof=archive.provePage(target,archived,source.stableDigest(),family.family(),from,()->{},customer.getPrivate());
+                proof.verify(target,customerPin,clock.instant());
+                assertEquals(snapshotSource.source().issued(),proof.observed());
+                assertEquals(page.members().stream().map(m->m.item()).toList(),proof.items());
+                persisted.addAll(page.members());
+                if(!page.members().isEmpty())pageTx.executeWithoutResult(st->reader.validateSnapshotPage(target,page));
+                if(from+page.members().size()==page.total())break;
+            }
+        }
+        assertEquals(snapshotSource.members(),persisted);
+        assertEquals(329,value(db,"SELECT COUNT(*) FROM customer_hr_snapshot_member"));
+        var mismatch=new HrHandoffCompletionEvidence.Target(scope,881,2,target.manifestDigest());
+        assertThrows(com.bkanent.common.authz.AuthzException.class,()->archive.page(mismatch,archived,source.stableDigest(),
+                HrHandoffCompletionEvidence.Family.CUSTOMER_PROFILES,0,()->{}));
+        var interrupted=reader.captureSnapshot(target,java.util.UUID.randomUUID(),snapshot,()->{});
+        var interrupt=new java.util.concurrent.atomic.AtomicInteger();
+        assertThrows(com.bkanent.common.authz.AuthzException.class,()->archive.store(target,interrupted,()->{
+            if(interrupt.incrementAndGet()>=6)throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.CONTEXT_CONFLICT);
+        }));
+        assertEquals("BUILDING",db.queryForObject("SELECT status FROM customer_hr_snapshot_capture WHERE capture_id=?",String.class,interrupted.source().nonce().toString()));
+        assertThrows(com.bkanent.common.authz.AuthzException.class,()->archive.page(target,interrupted.source().nonce(),
+                source.stableDigest(),HrHandoffCompletionEvidence.Family.CUSTOMER_PROFILES,0,()->{}));
+        assertEquals(0,value(db,"SELECT COUNT(*) FROM customer_hr_case_prepared"));
+        assertEquals(0,value(db,"SELECT COUNT(*) FROM customer_hr_case_effect"));
+        System.out.println("HR_CUSTOMER_SNAPSHOT_ARCHIVE_329_ALL_ORIGINAL_PAGES_INCOMPLETE_UNREADABLE_ZERO_EFFECT_OK");
+        System.out.println("HR_CUSTOMER_SNAPSHOT_CURRENT_LOCKED_329_ALL_ORIGINAL_NONEMPTY_PAGES_NO_EFFECT_OK");
+        // 实际329项原业务记录经两次独立快照和本库索引送到受控Auth原证入口，不调用准备/转交。
+        var invMode=HrHandoffInventoryEvidenceRpc.Mode.SOURCE_RECHECK;
+        var invUser=java.util.UUID.randomUUID();var invAttempt=java.util.UUID.randomUUID();
+        var invCommand=HrHandoffCompletionEvidence.digest("controlled-original-command");
+        var invCaptures=new java.util.EnumMap<HrHandoffCompletionEvidence.Domain,java.util.UUID>(HrHandoffCompletionEvidence.Domain.class);
+        for(var d:HrHandoffCompletionEvidence.Domain.values())invCaptures.put(d,java.util.UUID.randomUUID());
+        var expectedCapture=invCaptures.get(HrHandoffCompletionEvidence.Domain.CUSTOMER);
+        var req=HrHandoffInventoryEvidenceRpc.Request.sign(target,invUser,invCommand,invMode,HrHandoffInventoryEvidenceRpc.Step.BEGIN,
+                null,null,null,clock.instant(),mp.id(),marketing.getPrivate());
+        var reply=HrHandoffInventoryEvidenceRpc.Reply.sign(req,invAttempt,HrHandoffInventoryEvidenceRpc.State.COLLECTING,invCaptures,
+                clock.instant().getEpochSecond(),0,0,null,null,clock.instant(),authPin.id(),auth.getPrivate());
+        var calls=new java.util.concurrent.atomic.AtomicInteger();
+        var nextFamily=new java.util.concurrent.atomic.AtomicInteger();var nextOffset=new java.util.concurrent.atomic.AtomicInteger();
+        var acceptedAnchor=new java.util.concurrent.atomic.AtomicBoolean();
+        var receivedPages=new java.util.ArrayList<HrHandoffManifestPage>();
+        HrHandoffInventoryEvidenceRpc controlled=new HrHandoffInventoryEvidenceRpc(){
+            @Override public Reply evidence(Request ignored){throw new AssertionError("Customer源不发起中央命令");}
+            private void exact(DomainQuery q){
+                q.verify(customerPin,clock.instant());assertEquals(target,q.target());assertEquals(invAttempt,q.attempt());
+                assertEquals(invUser,q.userRequest());assertEquals(invCommand,q.command());assertEquals(expectedCapture,q.capture());
+                assertEquals(HrHandoffCompletionEvidence.Domain.CUSTOMER,q.domain());assertEquals(invMode,q.mode());
+            }
+            @Override public Observation observe(DomainQuery q){
+                exact(q);calls.incrementAndGet();return Observation.sign(q,clock.instant(),authPin.id(),auth.getPrivate());
+            }
+            @Override public Recorded record(DomainRecord q){
+                exact(q.query());q.verify(customerPin,clock.instant());
+                if(q.anchor()!=null){
+                    assertFalse(acceptedAnchor.getAndSet(true));q.anchor().verify(target,customerPin,clock.instant());
+                    assertEquals(source.stableDigest(),q.anchor().root());
+                }else{
+                    assertTrue(acceptedAnchor.get());var actual=q.page();actual.verify(target,customerPin,clock.instant());
+                    assertEquals(source.stableDigest(),actual.sourceRoot());assertEquals(nextFamily.get(),actual.family().ordinal());
+                    assertEquals(nextOffset.get(),actual.from());
+                    var expected=source.cuts().get(actual.family().ordinal());
+                    assertEquals(expected.items().subList(actual.from(),actual.from()+actual.items().size()),actual.items());
+                    receivedPages.add(actual);
+                    if(actual.last()){nextFamily.incrementAndGet();nextOffset.set(0);}else nextOffset.addAndGet(actual.items().size());
+                }
+                return Recorded.sign(q,nextFamily.get(),nextOffset.get(),State.COLLECTING,clock.instant(),authPin.id(),auth.getPrivate());
+            }
+        };
+        var current=new HrHandoffDomainSourceObservation(controlled,req,reply,HrHandoffCompletionEvidence.Domain.CUSTOMER,mp,customerPin,authPin,
+                customer.getPrivate(),clock);
+        var actualSource=new CustomerHrBackgroundSource(reader,snapshot,archive,customerPin,customer.getPrivate(),clock);
+        var published=actualSource.captureAndPublish(current);
+        assertEquals(expectedCapture,published.capture());assertEquals(source.stableDigest(),published.source());
+        assertEquals(8,published.pages());assertEquals(8,receivedPages.size());assertEquals(3,nextFamily.get());assertTrue(calls.get()>8);
+        assertEquals(329,value(db,"SELECT COUNT(*) FROM customer_hr_snapshot_member WHERE capture_id='"+expectedCapture+"'"));
+        assertEquals(0,value(db,"SELECT COUNT(*) FROM customer_hr_case_prepared"));
+        assertEquals(0,value(db,"SELECT COUNT(*) FROM customer_hr_case_effect"));
+        System.out.println("HR_CUSTOMER_BACKGROUND_TWO_ACTUAL_SNAPSHOTS_329_LOCAL_INDEX_EXACT_SIGNED_PAGES_ZERO_EFFECT_OK");
+        // 不同本轮合成案、同一真实329原件，用实际Customer事务逐页锁验及独立占位。
+        fixtureDdl(db,java.nio.file.Files.readString(java.nio.file.Path.of("../sql/migrations/20261225_customer_hr_partial_prepare.sql")));
+        fixtureDdl(db,java.nio.file.Files.readString(java.nio.file.Path.of("../sql/migrations/20261225_customer_hr_final_prepare.sql")));
+        fixtureDdl(db,java.nio.file.Files.readString(java.nio.file.Path.of("../sql/migrations/20261225_hr_committed_page.sql")));
+        fixtureDdl(db,java.nio.file.Files.readString(java.nio.file.Path.of("../sql/migrations/20261225_customer_hr_committed_resource.sql")));
+        var partialCase=new HrHandoffCustomerOriginRpc.CaseSource(java.util.UUID.randomUUID(),50,123,125,"d".repeat(64));
+        var partialTarget=new HrHandoffCompletionEvidence.Target(partialCase,881,1,"e".repeat(64));
+        var partialCapture=reader.captureSnapshot(partialTarget,java.util.UUID.randomUUID(),snapshot,()->{});
+        var partialCaptureId=archive.store(partialTarget,partialCapture,()->{});
+        var partialRequest=java.util.UUID.randomUUID();var partialAttempt=java.util.UUID.randomUUID();
+        String partialCommand=HrHandoffCompletionEvidence.digest("controlled-partial-command");
+        var partialAccepted=committedSeal(auth,authPin,partialTarget,HrHandoffCompletionEvidence.Action.RECIPIENT_ACCEPT,
+                java.util.UUID.randomUUID(),125,43,partialTarget.manifestDigest(),clock);
+        String acceptDigest=HrHandoffCompletionEvidence.digest("RECIPIENT_ACCEPT\n"+partialTarget.binding()+"\n125\n"
+                +partialAccepted.request()+"\n"+partialTarget.manifestDigest());
+        var partialReviewed=committedSeal(auth,authPin,partialTarget,HrHandoffCompletionEvidence.Action.INDEPENDENT_REVIEW,
+                partialRequest,107,43,acceptDigest,clock);
+        String partialApproval=HrHandoffCompletionEvidence.digest("INDEPENDENT_REVIEW\n"+partialTarget.binding()+"\n107\n"+partialRequest+"\n"+acceptDigest);
+        var canCommit=new java.util.concurrent.atomic.AtomicBoolean(false);
+        var visibleEffect=new java.util.concurrent.atomic.AtomicReference<String>();
+        var canRelease=new java.util.concurrent.atomic.AtomicBoolean(false);
+        var releaseChecks=new java.util.concurrent.atomic.AtomicInteger();
+        HrHandoffCommandStateRpc partialCentral=q->{
+            q.verify(customerPin,clock.instant());
+            assertEquals(partialTarget,q.target());assertEquals(partialRequest,q.request());assertEquals(partialCommand,q.command());
+            if(q.purpose()==HrHandoffCommandStateRpc.Purpose.COMMITTED_EFFECT){
+                if(!canCommit.get())throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+                return HrHandoffCommandStateRpc.Proof.sign(q,partialApproval,clock.instant(),mp.id(),marketing.getPrivate());
+            }
+            assertEquals(HrHandoffCommandStateRpc.Purpose.RELEASE_PARTIAL,q.purpose());
+            releaseChecks.incrementAndGet();
+            if(!canRelease.get())throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+            return HrHandoffCommandStateRpc.Proof.sign(q,null,clock.instant(),mp.id(),marketing.getPrivate());
+        };
+        var partialFence=new CustomerHrCaseBusinessFence(db,q->{
+            if(!committedPages)throw new AssertionError("新局部准备不能使用旧父票释放");
+            q.verify(customerPin,clock.instant());assertEquals(partialTarget.source().caseRef(),q.caseRef());assertEquals(partialTarget.binding(),q.target());
+            if(visibleEffect.get()==null||!visibleEffect.get().equals(q.receipt()))throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+            return HrHandoffEffectiveVisibilityRpc.Proof.sign(q,clock.instant(),mp.id(),marketing.getPrivate());
+        },mp,customerPin.id(),customer.getPrivate(),clock);
+        var partialAdmission=new CustomerHrCaseAdmission(db,50,q->{throw new AssertionError("新局部准备不能使用旧父票释放");},
+                mp,customerPin.id(),customer.getPrivate(),clock);
+        partialFence.bindAdmission(partialAdmission);
+        var partialWorker=new CustomerHrPartialPreparation(db,50,mp,authPin,customerPin,customer.getPrivate(),partialCentral,archive,reader,partialAdmission,partialFence,clock);
+        var partialPages=new java.util.ArrayList<HrHandoffBatchPlan.Page>();
+        for(var f:partialCapture.source().cuts()){
+            for(int from=0;;from+=HrHandoffJdbcPages.PAGE_SIZE){
+                var proof=archive.provePage(partialTarget,partialCaptureId,partialCapture.source().stableDigest(),f.family(),from,()->{},customer.getPrivate());
+                partialPages.add(HrHandoffBatchPlan.fromVerifiedSourcePage(partialTarget,proof));
+                if(proof.last())break;
+            }
+        }
+        java.util.function.Function<HrHandoffBatchPlan.Page,CustomerHrPartialPreparation.Receipt> perform=p->{
+            var q=HrHandoffBatchPrepareRpc.Request.sign(partialTarget,partialRequest,partialCommand,partialApproval,partialAttempt,
+                    HrHandoffCompletionEvidence.Domain.CUSTOMER,p,clock.instant(),mp.id(),marketing.getPrivate());
+            var permit=HrHandoffBatchPrepareRpc.Reply.sign(q,partialCaptureId,partialCapture.source().stableDigest(),43,
+                    clock.instant().getEpochSecond()+8,clock.instant(),authPin.id(),auth.getPrivate());
+            var originalPageObserved=partialWorker.observe(q,permit);
+            var lookup=HrHandoffDomainPreparePageRpc.Command.sign(HrHandoffDomainPreparePageRpc.Action.OBSERVE,
+                    q,permit,clock.instant(),mp.id(),marketing.getPrivate());
+            var view=partialWorker.port().observe(lookup);view.verify(lookup,customerPin,clock.instant());
+            if(originalPageObserved==null) {assertEquals(HrHandoffDomainPreparePageRpc.State.NOT_ACCEPTED,view.state());}
+            var delivery=HrHandoffDomainPreparePageRpc.Command.sign(HrHandoffDomainPreparePageRpc.Action.PREPARE,
+                    q,permit,clock.instant(),mp.id(),marketing.getPrivate());
+            var acceptedPage=partialWorker.port().prepare(delivery);acceptedPage.verify(delivery,customerPin,clock.instant());
+            var received=partialWorker.observe(q,permit);
+            assertEquals(received.receipt(),acceptedPage.receipt());
+            assertEquals(received,partialWorker.observe(q,permit));
+            if(originalPageObserved!=null)assertEquals(received,originalPageObserved);
+            return received;
+        };
+        assertEquals(8,partialPages.size());
+        assertThrows(AuthzException.class,()->perform.apply(partialPages.get(1)));
+        assertEquals(0,value(db,"SELECT COUNT(*) FROM customer_hr_partial_prepare_scope"));
+        var firstPartial=perform.apply(partialPages.get(0));
+        assertEquals(firstPartial,perform.apply(partialPages.get(0)));
+        assertEquals(64,value(db,"SELECT COUNT(*) FROM customer_hr_partial_prepare_item"));
+        var recipientLaterCase=new HrHandoffCompletionEvidence.Target(new HrHandoffCustomerOriginRpc.CaseSource(
+                java.util.UUID.randomUUID(),50,125,126,"f".repeat(64)),881,1,"c".repeat(64));
+        assertThrows(AuthzException.class,()->pageTx.executeWithoutResult(st->partialAdmission.start(recipientLaterCase)));
+        // 同店B的普通业务仍可办理，只有新出库封案必须等待已转入的原案真实办结。
+        pageTx.executeWithoutResult(st->partialAdmission.allowProject(125,125,50,881));
+
+        assertThrows(AuthzException.class,()->pageTx.executeWithoutResult(st->partialAdmission.allowProject(123,123,50,881)));
+        var firstLocal=archive.page(partialTarget,partialCaptureId,partialCapture.source().stableDigest(),partialPages.get(0).family(),0,()->{}).members().get(0).row();
+        assertThrows(AuthzException.class,()->pageTx.executeWithoutResult(st->partialFence.releaseReservationIfSafe(firstLocal.kind().name(),firstLocal.id())));
+        pageTx.executeWithoutResult(st->partialAdmission.allowProject(123,123,50,882));
+        assertTrue(releaseChecks.get()>0);
+        int preparedCount=firstPartial.count();
+        for(int i=1;i<partialPages.size();i++){
+            var receipt=perform.apply(partialPages.get(i));preparedCount+=receipt.count();
+            assertEquals(i+1==partialPages.size(),receipt.pagesSealed());
+            assertEquals(0,value(db,"SELECT COUNT(*) FROM customer_hr_case_prepared"));
+            assertEquals(0,value(db,"SELECT COUNT(*) FROM customer_hr_case_effect"));
+            assertEquals(262,value(db,"SELECT COUNT(*) FROM customer_profile WHERE owner_user_id=123"));
+            assertEquals(67,value(db,"SELECT COUNT(*) FROM customer_listing_inquiry WHERE owner_user_id=123"));
+        }
+        assertEquals(329,preparedCount);assertEquals(329,value(db,"SELECT COUNT(*) FROM customer_hr_partial_prepare_item"));
+        assertEquals(8,value(db,"SELECT COUNT(*) FROM customer_hr_partial_prepare_page"));
+        assertEquals("PAGES_SEALED",db.queryForObject("SELECT status FROM customer_hr_partial_prepare_scope",String.class));
+        assertEquals(firstPartial,perform.apply(partialPages.get(0)));
+        var finalCut=reader.captureSnapshot(partialTarget,java.util.UUID.randomUUID(),snapshot,()->{});
+        assertEquals(partialCapture.source().stableDigest(),finalCut.source().stableDigest());
+        var finalCapture=archive.store(partialTarget,finalCut,()->{});assertNotEquals(partialCaptureId,finalCapture);
+        var finalAttempt=java.util.UUID.randomUUID();
+        java.util.function.Function<HrHandoffBatchPlan.Page,HrHandoffFinalPageJournal.Result> finalize=p->{
+            var q=HrHandoffFinalPreparePageRpc.Request.sign(partialTarget,partialRequest,partialCommand,partialApproval,
+                    partialAttempt,finalAttempt,HrHandoffCompletionEvidence.Domain.CUSTOMER,p,firstPartial.partialRef(),clock.instant(),mp.id(),marketing.getPrivate());
+            var permit=HrHandoffFinalPreparePageRpc.Reply.sign(q,partialCaptureId,finalCapture,finalCut.source().stableDigest(),43,
+                    clock.instant().getEpochSecond()+8,clock.instant(),authPin.id(),auth.getPrivate());
+            var beforeFinal=partialWorker.observeFinalPage(q,permit);
+            var lookup=HrHandoffDomainFinalPageRpc.Command.sign(HrHandoffDomainFinalPageRpc.Mode.OBSERVE,q,permit,clock.instant(),mp.id(),marketing.getPrivate());
+            var viewed=partialWorker.finalPort().observe(lookup);viewed.verify(lookup,customerPin,clock.instant());
+            if(beforeFinal==null)assertEquals(HrHandoffDomainFinalPageRpc.State.NOT_ACCEPTED,viewed.state());
+            var execution=HrHandoffDomainFinalPageRpc.Command.sign(HrHandoffDomainFinalPageRpc.Mode.FINALIZE,q,permit,clock.instant(),mp.id(),marketing.getPrivate());
+            var got=partialWorker.finalPort().finalizePage(execution);got.verify(execution,customerPin,clock.instant());
+            var result=partialWorker.observeFinalPage(q,permit);assertNotNull(result);assertEquals(result.proof(),got.finalPageProof());
+            assertEquals(result.preparedReceipt(),got.preparedReceipt());
+            if(beforeFinal!=null)assertEquals(beforeFinal,result);return result;
+        };
+        assertThrows(AuthzException.class,()->finalize.apply(partialPages.get(1)));
+        assertEquals(0,value(db,"SELECT COUNT(*) FROM hr_final_prepare_page"));
+        var firstFinal=finalize.apply(partialPages.get(0));assertEquals(firstFinal,finalize.apply(partialPages.get(0)));
+        assertNull(firstFinal.preparedReceipt());
+        HrHandoffFinalPageJournal.Result completed=null;
+        for(int i=1;i<partialPages.size();i++){
+            completed=finalize.apply(partialPages.get(i));assertEquals(i+1==partialPages.size(),completed.preparedReceipt()!=null);
+            assertEquals(262,value(db,"SELECT COUNT(*) FROM customer_profile WHERE owner_user_id=123"));
+            assertEquals(67,value(db,"SELECT COUNT(*) FROM customer_listing_inquiry WHERE owner_user_id=123"));
+        }
+        assertNotNull(completed);assertEquals(completed,finalize.apply(partialPages.get(partialPages.size()-1)));
+        assertEquals(8,value(db,"SELECT COUNT(*) FROM hr_final_prepare_page"));
+        assertEquals(329,value(db,"SELECT item_count FROM hr_final_prepare_scope"));
+        assertEquals(0,value(db,"SELECT COUNT(*) FROM customer_hr_case_effect"));
+        assertEquals(0,value(db,"SELECT COUNT(*) FROM customer_hr_case_prepared"));
+        System.out.println("HR_CUSTOMER_FINAL_CURRENT_RECHECK_329_REAL_EIGHT_PAGES_AGGREGATE_NO_EFFECT_OK");
+        if(committedPages){
+            reader.completedResponsibility(partialFence);
+            var preparedMap=new java.util.EnumMap<HrHandoffCompletionEvidence.Domain,String>(HrHandoffCompletionEvidence.Domain.class);
+            for(var d:HrHandoffCompletionEvidence.Domain.values())preparedMap.put(d,d==HrHandoffCompletionEvidence.Domain.CUSTOMER?
+                    completed.preparedReceipt():HrHandoffCompletionEvidence.digest("controlled-completed-domain-prepare:"+d));
+            var prior=HrHandoffCompletionEvidence.digest(partialApproval+"\n"+String.join("\n",java.util.Arrays.stream(HrHandoffCompletionEvidence.Domain.values()).map(preparedMap::get).toList()));
+            var activation=committedSeal(auth,authPin,partialTarget,HrHandoffCompletionEvidence.Action.ACTIVATE,
+                    HrHandoffAuthorityRpc.activationKey(partialTarget,partialRequest),107,43,prior,clock);
+            var effectWorker=new CustomerHrCommittedPages(db,50,mp,authPin,customerPin,customer.getPrivate(),clock,partialCentral,partialWorker);
+            var initialProfiles=db.queryForList("SELECT * FROM customer_profile_original_store ORDER BY profile_id");
+            var initialInquiries=db.queryForList("SELECT * FROM customer_inquiry_day_store_origin ORDER BY inquiry_id");
+            java.util.function.BiFunction<HrHandoffCommittedPageRpc.Mode,HrHandoffBatchPlan.Page,HrHandoffCommittedPageRpc.View> commit=(mode,p)->{
+                var q=HrHandoffCommittedPageRpc.Command.sign(mode,partialTarget,partialCommand,partialApproval,partialAccepted,partialReviewed,activation,preparedMap,
+                        HrHandoffCompletionEvidence.Domain.CUSTOMER,partialCapture.source().stableDigest(),firstPartial.partialRef(),finalAttempt,p,
+                        clock.instant(),mp.id(),marketing.getPrivate());
+                var response=mode==HrHandoffCommittedPageRpc.Mode.OBSERVE?effectWorker.port().observe(q):effectWorker.port().apply(q);
+                response.verify(q,customerPin,clock.instant());return response;
+            };
+            assertThrows(AuthzException.class,()->commit.apply(HrHandoffCommittedPageRpc.Mode.APPLY,partialPages.get(0)));
+            assertEquals(0,value(db,"SELECT COUNT(*) FROM customer_hr_committed_resource"));
+            canCommit.set(true);
+            assertThrows(AuthzException.class,()->commit.apply(HrHandoffCommittedPageRpc.Mode.APPLY,partialPages.get(1)));
+            assertEquals(0,value(db,"SELECT COUNT(*) FROM hr_committed_scope"));
+            assertEquals(HrHandoffCommittedPageRpc.State.NOT_ACCEPTED,commit.apply(HrHandoffCommittedPageRpc.Mode.OBSERVE,partialPages.get(0)).state());
+            var firstEffect=commit.apply(HrHandoffCommittedPageRpc.Mode.APPLY,partialPages.get(0));
+            var firstRead=commit.apply(HrHandoffCommittedPageRpc.Mode.OBSERVE,partialPages.get(0));
+            assertEquals(firstEffect.localEffect(),firstRead.localEffect());assertNull(firstEffect.effectReceipt());
+            assertEquals(64,value(db,"SELECT COUNT(*) FROM customer_hr_committed_resource"));
+            assertEquals(64,value(db,"SELECT COUNT(*) FROM customer_profile WHERE owner_user_id=125"));
+            assertEquals(0,value(db,"SELECT COUNT(*) FROM customer_hr_case_effect"));
+            var firstId=archive.page(partialTarget,partialCaptureId,partialCapture.source().stableDigest(),partialPages.get(0).family(),0,()->{}).members().get(0).row().id();
+            assertFalse(partialFence.visibleProfile(firstId,125L,43L));
+            assertThrows(AuthzException.class,()->partialFence.profile(firstId,125L,43L));
+            assertEquals(firstEffect.localEffect(),commit.apply(HrHandoffCommittedPageRpc.Mode.APPLY,partialPages.get(0)).localEffect());
+            HrHandoffCommittedPageRpc.View lastEffect=null;
+            for(int i=1;i<partialPages.size();i++){
+                lastEffect=commit.apply(HrHandoffCommittedPageRpc.Mode.APPLY,partialPages.get(i));
+                assertEquals(i+1==partialPages.size(),lastEffect.effectReceipt()!=null);
+                assertEquals(i+1==partialPages.size()?1:0,value(db,"SELECT COUNT(*) FROM customer_hr_case_effect"));
+                assertFalse(partialFence.visibleProfile(firstId,125L,43L));
+            }
+            assertNotNull(lastEffect);String complete=lastEffect.effectReceipt();assertNotNull(complete);
+            assertEquals(329,value(db,"SELECT COUNT(*) FROM customer_hr_committed_resource"));
+            assertEquals(262,value(db,"SELECT COUNT(*) FROM customer_profile WHERE owner_user_id=125"));
+            assertEquals(67,value(db,"SELECT COUNT(*) FROM customer_listing_inquiry WHERE owner_user_id=125"));
+            assertEquals(initialProfiles,db.queryForList("SELECT * FROM customer_profile_original_store ORDER BY profile_id"));
+            assertEquals(initialInquiries,db.queryForList("SELECT * FROM customer_inquiry_day_store_origin ORDER BY inquiry_id"));
+            assertEquals(complete,commit.apply(HrHandoffCommittedPageRpc.Mode.OBSERVE,partialPages.get(partialPages.size()-1)).effectReceipt());
+            visibleEffect.set(complete); // 明示受控中央四域已完成，不称真实外部四域。
+            assertTrue(partialFence.visibleProfile(firstId,125L,43L));
+            assertTrue(partialFence.sameCompletedHolder("PROFILE",firstId,new CustomerHrCompletedLineage.Party(123,41),new CustomerHrCompletedLineage.Party(125,43)));
+            pageTx.executeWithoutResult(st->partialFence.requireProfileWrite(firstId,125L,43L));
+            pageTx.executeWithoutResult(st->partialAdmission.start(recipientLaterCase));
+            pageTx.executeWithoutResult(st->partialAdmission.allowProject(123,123,50,881));
+            assertEquals("RELEASED",db.queryForObject("SELECT status FROM customer_hr_partial_prepare_scope",String.class));
+            assertEquals(firstEffect.localEffect(),commit.apply(HrHandoffCommittedPageRpc.Mode.OBSERVE,partialPages.get(0)).localEffect());
+            assertEquals(329,value(db,"SELECT COUNT(*) FROM customer_hr_committed_resource"));
+            System.out.println("HR_CUSTOMER_REAL_329_COMMITTED_PAGE_CAS_ORIGINAL_SCOPE_SOURCE_VISIBILITY_FINAL_RECEIPT_NO_REPLAY_OK");
+            return;
+        }
+
+        canRelease.set(true);
+        pageTx.executeWithoutResult(st->partialAdmission.allowProject(123,123,50,881));
+        assertEquals("RELEASED",db.queryForObject("SELECT status FROM customer_hr_partial_prepare_scope",String.class));
+        // 原案命令已真实释放的受控证明，逐页清活动占位，历史逐项及页回执仍不可改。
+        for(var page:partialPages){
+            var capturedPage=archive.page(partialTarget,partialCaptureId,partialCapture.source().stableDigest(),page.family(),page.from(),()->{});
+            var resources=capturedPage.members().stream().map(HrHandoffCustomerOriginReader.SnapshotMember::row).toList();
+            pageTx.executeWithoutResult(st->{
+                for(var k:CustomerHrResponsibilityCas.Kind.values()){
+                    var ids=resources.stream().filter(i->i.kind()==k).map(CustomerHrResponsibilityCas.LocalItem::id).sorted().toList();
+                    if(!ids.isEmpty())partialWorker.allowResources(k.name(),ids);
+                }
+            });
+        }
+        assertEquals(0,value(db,"SELECT COUNT(*) FROM customer_hr_partial_prepare_item WHERE active_slot=1"));
+        assertEquals(329,value(db,"SELECT COUNT(*) FROM customer_hr_partial_prepare_item"));
+        assertThrows(AuthzException.class,()->perform.apply(partialPages.get(0)));
+        System.out.println("HR_CUSTOMER_ACTUAL_329_BOUNDED_PARTIAL_PAGES_ORIGINAL_RESERVATION_SCOPE_RELEASE_HISTORY_NO_OLD_PARENT_OR_EFFECT_OK");
+        var writer=new CustomerHrResponsibilityCas(db,50,mp,authPin,reader.nativeOwnerCasAuthority(),clock,center);
+        var provider=CustomerHrDomainConfiguration.provider(50,mp,authPin,customerPin,customer.getPrivate(),reader,writer,clock);
+        String prior="f".repeat(64);
+        var review=casSeal(auth,target,HrHandoffCompletionEvidence.Action.INDEPENDENT_REVIEW,prior,clock.instant().getEpochSecond());
+        String decision=HrHandoffCompletionEvidence.digest(review.action().name()+"\n"+target.binding()+"\n"+review.actor()+"\n"+review.request()+"\n"+prior);
+        var prepare=HrHandoffCustomerDomainRpc.Write.sign(HrHandoffCompletionEvidence.Effect.PREPARED_NO_EFFECT,target,decision,source.stableDigest(),null,review,
+                java.util.UUID.randomUUID(),clock.instant(),mp.id(),marketing.getPrivate());
+        long prepareStarted=System.nanoTime();var prepared=provider.apply(prepare);long prepareMs=(System.nanoTime()-prepareStarted)/1_000_000;
+        prepared.verify(HrHandoffCompletionEvidence.Domain.CUSTOMER,prepare.effect(),target,decision,source.stableDigest(),prepare.nonce(),customerPin,clock.instant());
+        var reservations=db.queryForList("SELECT resource_kind,resource_id,case_ref,version_no FROM customer_hr_case_reservation ORDER BY resource_kind,resource_id");
+        assertEquals(329,reservations.size());assertEquals(1,value(db,"SELECT COUNT(*) FROM customer_hr_case_prepared"));
+        assertEquals(0,value(db,"SELECT COUNT(*) FROM customer_hr_case_effect"));
+        assertEquals(262,value(db,"SELECT COUNT(*) FROM customer_profile WHERE owner_user_id=123"));
+        assertEquals(67,value(db,"SELECT COUNT(*) FROM customer_listing_inquiry WHERE owner_user_id=123"));
+        assertEquals(prepared.receiptId(),provider.apply(prepare).receiptId());
+        assertEquals(reservations,db.queryForList("SELECT resource_kind,resource_id,case_ref,version_no FROM customer_hr_case_reservation ORDER BY resource_kind,resource_id"));
+        System.out.println("HR_CUSTOMER_CAPACITY_PREPARE_329_ORIGINAL_LOCKED_RESERVATIONS_EXACT_RECEIPT_ZERO_EFFECT_OK elapsed_ms="+prepareMs);
+        // 末页真实单项原证不一致时不得产出少一项的部分正向凭证（仅当前H2合成完整性测试）。
+        long last=expectedProfiles.stream().mapToLong(Long::longValue).max().orElseThrow();
+        assertEquals(1,db.update("UPDATE customer_hr_creation_coverage SET source_secondary_digest=? WHERE item_kind='PROFILE' AND resource_id=?","0".repeat(64),last));
+        var invalid=reader.readAssetVersions(HrHandoffCustomerOriginRpc.AssetChallenge.issue(scope,java.util.UUID.randomUUID(),clock.instant(),mp.id(),marketing.getPrivate()));
+        assertEquals(HrHandoffCustomerOriginRpc.AssetStatus.UNKNOWN,invalid.status());
+        assertTrue(invalid.profiles().isEmpty()&&invalid.inquiries().isEmpty());
+        assertThrows(com.bkanent.common.authz.AuthzException.class,
+                ()->reader.captureSnapshot(target,java.util.UUID.randomUUID(),snapshot,()->{}));
+        int affected=0;
+        var frozenProfiles=snapshotSource.members().stream().filter(m->m.family()==HrHandoffCompletionEvidence.Family.CUSTOMER_PROFILES).toList();
+        while(frozenProfiles.get(affected).row().id()!=last)affected++;
+        var changedPage=archive.page(target,archived,source.stableDigest(),HrHandoffCompletionEvidence.Family.CUSTOMER_PROFILES,
+                affected/com.bkanent.common.authz.HrHandoffJdbcPages.PAGE_SIZE*com.bkanent.common.authz.HrHandoffJdbcPages.PAGE_SIZE,()->{});
+        assertThrows(com.bkanent.common.authz.AuthzException.class,()->pageTx.executeWithoutResult(st->reader.validateSnapshotPage(target,changedPage)));
+
+        System.out.println("HR_CUSTOMER_CAPACITY_SAME_329_ORDERED_LIFECYCLE_SIGNED_SOURCE_EXACT_AND_LAST_PAGE_UNKNOWN_OK elapsed_ms="+elapsed);
+    }
+
     private static void fixtureDdl(JdbcTemplate db,String ddl) {
         var sql=ddl.replace(" CHARACTER SET ascii COLLATE ascii_bin", "").replaceAll("(?m) ENGINE=InnoDB[^;]*", "")
                 .replaceAll("UNIQUE KEY [A-Za-z0-9_]+\\(","UNIQUE (").replaceAll(",\\s*KEY [A-Za-z0-9_]+\\([^)]*\\)","");
@@ -550,6 +972,13 @@ class CustomerInquiryDayStoreHttpTest {
         var u=new HrHandoffCompletionEvidence.UserSeal(action,t.binding(),java.util.UUID.randomUUID(),107,broker,"c".repeat(64),prior,ts,ts+8,"auth",null);
         return new HrHandoffCompletionEvidence.UserSeal(action,t.binding(),u.request(),107,broker,u.originalRequestDigest(),prior,ts,ts+8,"auth",
                 casSign("bkanent:hr-handoff:completion:v1:auth:"+HrHandoffCompletionEvidence.purposeToken(action),u.bytes(),k));
+    }
+    private static HrHandoffCompletionEvidence.UserSeal committedSeal(java.security.KeyPair key,HrHandoffCompletionEvidence.Pin pin,
+                HrHandoffCompletionEvidence.Target t,HrHandoffCompletionEvidence.Action action,java.util.UUID request,long actor,long broker,String prior,java.time.Clock clock){
+        long now=clock.instant().getEpochSecond();
+        var u=new HrHandoffCompletionEvidence.UserSeal(action,t.binding(),request,actor,broker,"c".repeat(64),prior,now,now+8,pin.id(),null);
+        return new HrHandoffCompletionEvidence.UserSeal(action,t.binding(),request,actor,broker,u.originalRequestDigest(),prior,now,now+8,pin.id(),
+                casSign("bkanent:hr-handoff:completion:v1:auth:"+HrHandoffCompletionEvidence.purposeToken(action),u.bytes(),key));
     }
     private static String casSign(String purpose,byte[] bytes,java.security.KeyPair k) {
         return ServiceIdentityCrypto.encodeSignature(ServiceIdentityCrypto.sign(purpose,AuthzContract.ALGORITHM,bytes,k.getPrivate()));

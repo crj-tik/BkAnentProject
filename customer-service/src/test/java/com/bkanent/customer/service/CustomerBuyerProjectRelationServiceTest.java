@@ -101,6 +101,55 @@ class CustomerBuyerProjectRelationServiceTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM customer_buyer_project_current",Integer.class)).isOne();
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM customer_buyer_project_relationship",Integer.class)).isEqualTo(2);
     }
+    @Test void hrReadPagesKeepTheSame67OriginalRelationAndAssignedFacts() {
+        String person="00000000-0000-4000-8000-000000000001",attestation="00000000-0000-4000-8000-000000000010";
+        for(int i=2;i<67;i++){
+            long relation=100+i,listing=500+i;String project=String.format("%064x",10000+i),guard=String.format("%064x",20000+i),proof="e".repeat(64);
+            jdbc.update("INSERT INTO customer_listing_inquiry VALUES(?,1,?,21,41,0)",relation,listing);
+            jdbc.update("INSERT INTO customer_buyer_project_relationship VALUES(?,?,?,?,1,1,?,21,41,51,61,?,'2',?,10)",
+                    relation,person,project,guard,attestation,listing,proof);
+            jdbc.update("INSERT INTO customer_buyer_project_inquiry VALUES(?,?,?,?,1,1,?,21,41,51,61,?,'2',?,10,'FIRST_CONFIRMED')",
+                    relation,person,project,guard,attestation,listing,proof);
+        }
+        try(var own=scope(99,0,51,List.of(transfer,all))){
+            var view=service.get(166);
+            assertThat(service.transfer(166,command(view,"hr-page-original",22)).relationVersion()).isEqualTo("2");
+        }
+        var ids=java.util.stream.LongStream.rangeClosed(100,166).boxed().toList();
+        tx.setReadOnly(true);tx.setIsolationLevel(org.springframework.transaction.TransactionDefinition.ISOLATION_SERIALIZABLE);
+        var before=jdbc.queryForList("SELECT * FROM customer_buyer_project_relationship ORDER BY first_inquiry_id");
+        tx.executeWithoutResult(state->{
+            var old=ids.stream().map(id->CustomerBuyerProjectRelationService.resolveForCompany(jdbc,null,id,false,51)).toList();
+            var actual=new ArrayList<CustomerBuyerProjectRelationService.Current>();var verified=new HashMap<String,Boolean>();
+            long started=System.nanoTime();
+            for(int off=0;off<ids.size();off+=64)actual.addAll(CustomerBuyerProjectRelationService.resolveHrReadPage(
+                    jdbc,null,ids.subList(off,Math.min(off+64,ids.size())),51,verified));
+            assertThat(actual).isEqualTo(old);
+            assertThat(actual.get(actual.size()-1).actor()).isEqualTo(22);
+            assertThat(actual.get(actual.size()-1).original().firstActor()).isEqualTo(21);
+            assertThat(actual.get(actual.size()-1).original().store()).isEqualTo(61);
+            System.out.println("HR_CUSTOMER_PROJECT_READ_67_EXACT_OLD_AND_PAGE_RESULTS_OK elapsed_ms="+((System.nanoTime()-started)/1_000_000));
+        });
+        assertThat(jdbc.queryForList("SELECT * FROM customer_buyer_project_relationship ORDER BY first_inquiry_id")).isEqualTo(before);
+        tx.setReadOnly(false);
+        tx.executeWithoutResult(state->{
+            var old=ids.stream().map(id->CustomerBuyerProjectRelationService.resolveForCompany(jdbc,null,id,true,51)).toList();
+            var actual=new ArrayList<CustomerBuyerProjectRelationService.Current>();var verified=new HashMap<String,Boolean>();
+            long started=System.nanoTime();
+            for(int off=0;off<ids.size();off+=64)actual.addAll(CustomerBuyerProjectRelationService.resolveHrLockedPage(
+                    jdbc,null,ids.subList(off,Math.min(off+64,ids.size())),51,verified));
+            assertThat(actual).isEqualTo(old);
+            System.out.println("HR_CUSTOMER_PROJECT_LOCK_67_SAME_ORIGINAL_ORDER_CURRENT_FACTS_OK elapsed_ms="+((System.nanoTime()-started)/1_000_000));
+        });
+        tx.setReadOnly(true);
+        // 当前独立H2合成页中真实原来源公司证据冲突，逐项原读取与批读取都不能返回部分正常。
+        jdbc.update("INSERT INTO customer_profile_original_store VALUES(1,52)");
+        tx.executeWithoutResult(state->{
+            assertThatThrownBy(()->CustomerBuyerProjectRelationService.resolveForCompany(jdbc,null,166,false,51)).isInstanceOf(AuthzException.class);
+            assertThatThrownBy(()->CustomerBuyerProjectRelationService.resolveHrReadPage(jdbc,null,ids.subList(64,67),51,new HashMap<>()))
+                    .isInstanceOf(AuthzException.class);
+        });
+    }
     @Test void projectOnlyTransferAndOldHandlerCannotWriteOrReadTheCurrentRelation(){
         var before=jdbc.queryForList("SELECT * FROM customer_buyer_project_relationship ORDER BY first_inquiry_id");
         var profiles=jdbc.queryForList("SELECT * FROM customer_profile ORDER BY id");

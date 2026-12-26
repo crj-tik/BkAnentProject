@@ -18,13 +18,13 @@ base=f'http://127.0.0.1:{port}'
 library='/marketing/draft-images/library/imports'
 nonempty=(w/'hr-full-nonempty').is_file()
 
-def raw(method,path,token=None,payload=None,mime=None):
+def raw(method,path,token=None,payload=None,mime=None,timeout=16):
     headers={}
     if token:headers['Authorization']='Bearer '+token
     if mime:headers['Content-Type']=mime
     req=request.Request(base+path,payload,headers,method=method)
     try:
-        with opener.open(req,timeout=16) as res:return res.status,res.read()
+        with opener.open(req,timeout=timeout) as res:return res.status,res.read()
     except error.HTTPError as exc:return exc.code,exc.read()
 
 def call(method,path,token=None,body=None,expect=200,raw_body=None,mime=None):
