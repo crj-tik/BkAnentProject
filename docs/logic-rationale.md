@@ -4985,3 +4985,11 @@
 **根因**　相同版本与内容散列不能证明向量仍属于原模型，也不能发现正文、过滤属性被改动或已删除记录复活。总数相同仍可能发生缺失和多余相抵。逐键核对、前后总数及账本水位须同时通过。为避免将自行修复后的状态误当启动证据，核验期间不运行回放或索引工作线程。部署侧仍需保证停写和独占。
 
 **位置与关联**　`ListingModelSwitch`、`ListingRestartAudit`、`JdbcRagIndexRepository`、`RagIndexWorker`、`ListingProjection` 和两路存储实现，见[重启流程](rag-self-hosted-models.md)。关联 LR-32、LR-575、KI-433、KI-434。
+
+## LR-577 自部署中断补偿与正常重启分开核验
+
+**结论**　同条件的独占实例只能显式进入 `recover`，始终不就绪。签名核验后按最新事件授权，锁内复核账本和物理记录，仅补到期且未确认的后端。保留已确认的向量摘要、已用次数与下次重试时间。处理完毕后执行全量只读复核，再停机按 `resume` 独立验证。
+
+**根因**　外部写入与账本提交不能组成同一事务。中断时可能已有实际记录但缺少回执，也可能只有一路成功。普通重放会重置两路水位与重试预算，直接放开续跑又会让待确认记录参与检索。向量版本匹配无法证明其数值来自本次绑定，缺少已确认摘要必须重新生成并强一致读回。单条完成无法排除其他键丢失、额外投影或迟到写入。
+
+**位置与关联**　`ListingRecovery`、`ListingRestartAudit`、`ManagedRagSpaceRegistry`、`RagIndexService`、`RagIndexWorker` 与 `ListingRecoveryTest`，见[中断恢复与补偿重放](rag-self-hosted-models.md#6中断恢复与补偿重放)。关联 LR-32、LR-36、LR-576、KI-435。

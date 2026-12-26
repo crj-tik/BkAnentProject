@@ -1,6 +1,7 @@
 package com.bkanent.rag.config;
 
 import com.bkanent.common.rag.*;
+import com.bkanent.rag.index.ListingRecovery;
 import com.bkanent.rag.storage.RagSpaceDefinition;
 import com.bkanent.rag.storage.RagSpaceRegistry;
 import java.time.Clock;
@@ -21,6 +22,7 @@ public final class ManagedRagSpaceRegistry implements RagSpaceRegistry {
     private final Map<String, RagSpaceDefinition> spaces;
     private final Supplier<List<RagCapabilityProbe>> probes;
     private final Clock clock;
+    private final ListingRecovery recovery;
     private final Map<String, Evidence> evidence = new ConcurrentHashMap<>();
     private final Map<String, Operation> active = new ConcurrentHashMap<>();
     private final ThreadPoolExecutor executor;
@@ -31,6 +33,16 @@ public final class ManagedRagSpaceRegistry implements RagSpaceRegistry {
     }
 
     ManagedRagSpaceRegistry(RagProperties properties, Supplier<List<RagCapabilityProbe>> probes, Clock clock, int concurrency) {
+        this(properties, probes, clock, concurrency, null);
+    }
+
+    ManagedRagSpaceRegistry(RagProperties properties, Supplier<List<RagCapabilityProbe>> probes, Clock clock, ListingRecovery recovery) {
+        this(properties, probes, clock, 4, recovery);
+    }
+
+    private ManagedRagSpaceRegistry(RagProperties properties, Supplier<List<RagCapabilityProbe>> probes,
+            Clock clock, int concurrency, ListingRecovery recovery) {
+        this.recovery = recovery;
         if (concurrency < 1 || concurrency > 64) invalid();
         this.probes = probes;
         this.clock = clock;
@@ -65,13 +77,14 @@ public final class ManagedRagSpaceRegistry implements RagSpaceRegistry {
     }
 
     @Override public RagSpaceDefinition requireReady(String spaceId, Set<RagStage> requiredStages, RagFailurePolicy failurePolicy) {
+        if (recovery != null) recovery.requireWrite();
         RagSpaceDefinition space = require(spaceId);
         if (requiredStages == null || requiredStages.isEmpty() || !REQUIRED.containsAll(requiredStages)
                 || failurePolicy == null) {
             throw new RagException(RagErrorCode.SPACE_NOT_READY);
         }
         Evidence state = evidence.get(spaceId);
-        if (stale(state)) {
+        if (stale(state) && recovery == null) {
             renew(space);
             state = evidence.get(spaceId);
         }
@@ -134,6 +147,11 @@ public final class ManagedRagSpaceRegistry implements RagSpaceRegistry {
 
     /** Administrative call only. Queue wait and lazy backend construction consume the same deadline. */
     public RagSpaceInspection inspect(String requestId, String spaceId) {
+        if (recovery != null) return recovery.inspect(() -> inspectCapabilities(requestId, spaceId));
+        return inspectCapabilities(requestId, spaceId);
+    }
+
+    private RagSpaceInspection inspectCapabilities(String requestId, String spaceId) {
         RagSpaceDefinition space = require(spaceId);
         long deadline = RagHttpDeadline.capture(Duration.ofMillis(space.limits().overallTimeoutMillis()));
         Operation operation = begin(spaceId);
@@ -163,6 +181,7 @@ public final class ManagedRagSpaceRegistry implements RagSpaceRegistry {
     }
 
     public RagSpaceInspection provision(RagProvisionRequest request) {
+        if (recovery != null) throw new RagException(RagErrorCode.FORBIDDEN, "listingRecovery");
         RagSpaceDefinition space = require(request.spaceId());
         if (!space.schemaVersion().equals(request.schemaVersion()) || space.vectorSchema().dimension() != request.dimension()) {
             throw new RagException(RagErrorCode.INVALID_ARGUMENT, "schema");
@@ -288,6 +307,8 @@ public final class ManagedRagSpaceRegistry implements RagSpaceRegistry {
     /** Passive diagnostics, safe for actuator: no network probes or schema mutation. */
     public List<RagSpaceInspection> snapshot() {
         return spaces.values().stream().sorted(Comparator.comparing(RagSpaceDefinition::spaceId)).map(space -> {
+            if (recovery != null) return result("diagnostic", space, false,
+                    List.of(new RagStageFailure(RagStage.SPACE, RagErrorCode.SPACE_NOT_READY)));
             Evidence state = evidence.get(space.spaceId());
             boolean fresh = state != null && clock.instant().isBefore(state.expiresAt());
             List<RagStageFailure> failures = fresh ? state.failures() : STAGES.stream()

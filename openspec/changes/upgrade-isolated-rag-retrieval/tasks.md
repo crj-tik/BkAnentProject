@@ -46,6 +46,7 @@ flowchart TD
     SWITCH -.-> TRIAL["T26 本地分档演练<br/>监测、停止和回切，未实际放量"]
     T06 -.-> MODEL["自部署双模型本地联调<br/>清单、两轮合成探针、隔离切换与回退"]
     MODEL -.-> RESTART["自部署带数据重启<br/>账本绑定、双路逐条核验和写入接续"]
+    RESTART -.-> RECOVERY["自部署中断恢复<br/>签名核验、逐事件补偿与停机复核"]
     T06 --> DEV["T05-DEV 未通过<br/>最近一次 12 题前五不一致"]
     DEV --> T07[T07 中文规范化] & T08[T08 查询理解] & T09[T09 账本批读]
     DEV --> T10[T10 预算与取消] & T11[T11 策略开关] & T12[T12 证据覆盖]
@@ -71,7 +72,7 @@ flowchart TD
     classDef pending fill:#f1f5f9,stroke:#94a3b8,color:#334155
     class T01,T02,T04,T03,T06 passed
     class DEV blocked
-    class FLOW,FIXED,UNDERSTAND,PLAN,EVIDENCE,FIRST,GAP,LEGACY,MATRIX,LOAD,AUDIT,CLOSED,SWITCH,TRIAL,MODEL,RESTART local
+    class FLOW,FIXED,UNDERSTAND,PLAN,EVIDENCE,FIRST,GAP,LEGACY,MATRIX,LOAD,AUDIT,CLOSED,SWITCH,TRIAL,MODEL,RESTART,RECOVERY local
     class LIVE,T07,T08,T09,T10,T11,T12,T13,T14,T15,T16,T17,T18,T19,T20,T21,T22,T23,T24,T25,T26,CI,Merge,Main,Done pending
 ~~~
 
@@ -90,6 +91,8 @@ flowchart TD
 - [x] 1.5 T06（依赖 T03）逐组核对配额、引用、逻辑状态和可答性，独立复算标注，拒绝组间泄漏。按 D6 手算三项漏一项为 2/3。交付分组摘要与数据准入记录。任一项失败只允许返回 T03 纠正数据。
 
 ## 2. 先执行旧版基线
+
+**2026-12-26 自部署中断恢复**　承接带数据重启。独占恢复实例经签名核验后逐事件补偿，仅处理未确认且到期的一路，保留重试次数。中断、单路滞后和待重试可在本地替身上复演。全量复核后仍须停机按原门槛重启。见[恢复与停止条件](../../../docs/rag-self-hosted-models.md#6中断恢复与补偿重放)。真实故障演练和 T05 两道门仍待验。
 
 **2026-12-25 自部署带数据重启**　承接双模型本地联调。已用 H2、ES 响应和 Milvus SDK 替身验证首次写入、关闭上下文、复用账本、重复提交、新版本写入及再次重启。重启时核对实际投影、向量和删除状态，拒绝未绑定的旧数据。见[操作与停止条件](../../../docs/rag-self-hosted-models.md)。真实部署、物理水位及 T05 两道门仍待验。
 

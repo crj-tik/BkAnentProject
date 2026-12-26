@@ -39,11 +39,12 @@ public class RagRuntimeConfiguration {
     @Bean Clock ragClock() { return Clock.systemUTC(); }
 
     @Bean ListingModelSwitch listingModelSwitch(Environment environment, RagProperties properties, DataSource dataSource,
+            ObjectProvider<ElasticsearchProjectionStore> keyword, ObjectProvider<SpringAiMilvusDocumentStore> vector, Clock clock,
             ObjectProvider<RagEndpointPolicy> policy, @Qualifier("ragProtectedRestClientBuilder") ObjectProvider<RestClient.Builder> clients) {
-        return ListingModelSwitch.select(environment, properties, dataSource, policy, clients);
+        return ListingModelSwitch.select(environment, properties, dataSource, policy, clients, keyword, vector, clock);
     }
     @Bean ManagedRagSpaceRegistry ragSpaceRegistry(ListingModelSwitch selection, ObjectProvider<RagCapabilityProbe> probes, Clock clock) {
-        return new ManagedRagSpaceRegistry(selection.spaces(), () -> probes.orderedStream().toList(), clock);
+        return new ManagedRagSpaceRegistry(selection.spaces(), () -> probes.orderedStream().toList(), clock, selection.recovery());
     }
     @Bean RagAccessControl ragAccessControl(ManagedRagSpaceRegistry registry, RagSecurityProperties security, Clock clock) {
         return new RagAccessControl(registry, security, () -> auth, clock);
@@ -55,9 +56,11 @@ public class RagRuntimeConfiguration {
             var space = selection.spaces().spaces().get("listing.knowledge");
             new ListingRestartAudit(dataSource, space, selection.binding()).verify(keyword.getObject(), vector.getObject());
         }
-        return new JdbcRagIndexRepository(dataSource, selection.binding());
+        return new JdbcRagIndexRepository(dataSource, selection.binding(), selection.recovery());
     }
-    @Bean RagIndexService ragIndexService(JdbcRagIndexRepository repository, Clock clock) { return new RagIndexService(repository, clock); }
+    @Bean RagIndexService ragIndexService(JdbcRagIndexRepository repository, Clock clock, ObjectProvider<RagIndexWorker> worker) {
+        return new RagIndexService(repository, clock, worker::getObject);
+    }
     @Bean RagIndexWorker ragIndexWorker(JdbcRagIndexRepository repository, List<IndexSink> sinks) { return new RagIndexWorker(repository, sinks); }
 
     @Bean RerankEndpoint ragRerankEndpoint(@Value("${rag.rerank.endpoint:}") String endpoint,
@@ -139,7 +142,7 @@ public class RagRuntimeConfiguration {
 
     @Bean RagCapabilityProbe keywordCapability(ElasticsearchProjectionStore store, ListingModelSwitch selection) {
         return new RagCapabilityProbe() {
-            private volatile boolean checkEmpty = selection.models() != null && !selection.resume();
+            private volatile boolean checkEmpty = selection.fresh();
             public RagStage stage() { return RagStage.KEYWORD; }
             public void inspect(RagSpaceDefinition space) {
                 try (var ignored = RagHttpDeadline.open(Duration.ofMillis(Math.min(5000, space.limits().recallTimeoutMillis())))) {
@@ -155,7 +158,7 @@ public class RagRuntimeConfiguration {
     }
     @Bean RagCapabilityProbe vectorCapability(SpringAiMilvusDocumentStore store, ListingModelSwitch selection) {
         return new RagCapabilityProbe() {
-            private volatile boolean checkEmpty = selection.models() != null && !selection.resume();
+            private volatile boolean checkEmpty = selection.fresh();
             public RagStage stage() { return RagStage.VECTOR; }
             public void inspect(RagSpaceDefinition space) {
                 store.verifySchema(space);

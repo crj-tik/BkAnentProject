@@ -55,7 +55,7 @@ public record ListingModelPlan(String mode, String ledgerMode, Service embedding
 
     public void validate(RagEndpointPolicy policy) {
         if (!"self-hosted".equals(mode) || embedding == null || rerank == null
-                || (ledgerMode != null && !"fresh".equals(ledgerMode) && !"resume".equals(ledgerMode))
+                || (ledgerMode != null && !java.util.Set.of("fresh", "resume", "recover").contains(ledgerMode))
                 || dimension < 1 || dimension > 65536 || !"UNIT_L2".equals(normalization)
                 || !"COSINE".equals(metric) || !"BOUNDED_0_1".equals(scoreScale)) throw invalid();
         embedding.validate(policy, "/v1/embeddings");

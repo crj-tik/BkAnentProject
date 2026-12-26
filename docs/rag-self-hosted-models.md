@@ -1,13 +1,13 @@
 # 房源自部署双模型接入与切换验证
 
-2026-12-25 已用本地替身验证双模型切换、带数据重启和重启后的写入接续，真实模型待部署。默认实例仍使用原配置和 33 个空间。新模式只供独立的 `listing.knowledge` 实例联调，启动时同时选择 Embedding 与重排服务。不会在线改地址、发布 Nacos、自动建库建索引或替其他空间切换模型。
+2026-12-26 已用本地替身验证双模型切换、带数据重启、异常中断恢复和单路补偿，真实模型待部署。默认实例仍使用原配置和 33 个空间。新模式只供独立的 `listing.knowledge` 实例联调，启动时同时选择 Embedding 与重排服务。不会在线改地址、发布 Nacos、自动建库建索引或替其他空间切换模型。
 
 ## 1　先用本地替身复核
 
 从仓库根目录用 Java 17 执行。依赖缓存齐全时可加 `-o`。用例读取受管配置模板，通过内存 HTTP 响应、H2 和 Milvus SDK 替身完成两轮、切换、异常和回退。无需密钥或真实服务。
 
 ```powershell
-mvn -gs .mvn-settings.xml -s .mvn-settings.xml -pl rag-service -am "-Dsurefire.failIfNoSpecifiedTests=false" "-Dtest=SelfHostedModelsTest,ListingModelSwitchTest,ListingRestartTest,ListingProjectionTest" test
+mvn -gs .mvn-settings.xml -s .mvn-settings.xml -pl rag-service -am "-Dsurefire.failIfNoSpecifiedTests=false" "-Dtest=SelfHostedModelsTest,ListingModelSwitchTest,ListingRestartTest,ListingRecoveryTest,ListingProjectionTest" test
 mvn -gs .mvn-settings.xml -s .mvn-settings.xml -pl rag-service -am package
 $jar = 'rag-service/target/rag-service-1.0.0-SNAPSHOT.jar'
 ```
@@ -62,6 +62,7 @@ java -jar $jar --listing-model-check=probe $manifest $pair
 | --- | --- | --- |
 | `fresh` 或未配置 | 首次装载、新部署条件 | 两张控制表为空，首次核验的 ES 索引和 Milvus 集合均为空 |
 | `resume` | 原进程已退出，同一独占环境的已绑定账本 | 非空、全部已应用、模型及物理条件一致，逐条重读双路投影，重启后重新核验模型 |
+| `recover` | 同一环境异常中断，存在待处理事件 | 只读检查非空账本，核验后仅供管理重放，始终不接流 |
 
 首次写入文档时，`rag_document_state.listing_binding_sha256` 随事件事务绑定两项模型版本和地址、两项探针摘要、空间、策略、模式版本及物理结构。写向量时从实际模型返回值计算摘要，用 Milvus 强一致查询读回，逐位相符才把 `listing_vector_sha256` 与向量应用水位一起提交。新版本先清除旧向量摘要，删除完成后必须没有向量。迁移只增加可空列，旧数据不会自动取得绑定。
 
@@ -70,9 +71,23 @@ java -jar $jar --listing-model-check=probe $manifest $pair
 3. **检查重启记录**。在仓库可供业务与后台任务使用前，程序只读扫描最新事件、内容与载荷散列、删除标记、错误和双路水位。按主键每页 32 条，检查两路结构和实际总数，逐条核对正文、全部元数据及向量摘要。删除键必须两路都不存在。核对前后比较账本水位和物理总数，整体限时 2 分钟。成功输出 `listing-resume`，包含绑定摘要、当前水位摘要、有效文档数、删除数与事件数。此阶段不调用模型。
 4. **恢复前再核验**。旧就绪状态不继承。按第 4 节执行获准的签名核验，重新实测固定探针，任一阶段失败都不能用单路降级绕过。确认独占、就绪与水位后再恢复增量。在独立演练中核对同一事件重复提交不新增版本、新版本重新登记向量摘要、再次重启能接续。
 
-遇到 `listingBinding`、`listingWatermark`、`listingEvents`、`listingProjection`、`listingChanged` 或两路数量错误时，保留日志和原始现场。检查部署绑定、事件状态、物理索引可见性和并发写入。程序不会在复核时补标、删数据或自动修复。若原实例异常退出导致写入未完成，先按原管理流程单独核实恢复条件，无法证明一致时回到原可用实例并另建全新候选。
+遇到 `listingBinding`、`listingWatermark`、`listingEvents`、`listingProjection`、`listingChanged` 或两路数量错误时，保留日志和原始现场。检查部署绑定、事件状态、物理索引可见性和并发写入。程序不会在复核时补标、删数据或自动修复。仅在可证明属于同一部署的未完成写入时执行第 6 节。无法证明一致时回到原可用实例并另建全新候选。
 
-## 6　证据与正式门槛
+## 6　中断恢复与补偿重放
+
+**先隔离**　停止原进程和上游投递，等在途写入结束。保留两张控制表、两路物理数据及原部署清单，确认没有其他写入者。独占由部署环境保证。沿用相同的模型组合、数值确认及绑定。在候选启动命令追加 `--rag.listing-models.ledger-mode=recover --rag.index.worker.enabled=false`。保留第 4 节的隔离要求，单独确认本次探针、正文调用与索引写入已获授权。启动只检查账本，不调用模型。普通提交、检索、调度、建索引和建集合均不可用。
+
+使用已有的 `RagSpaceAdminRpcService`。调用方须有房源空间的相应权限，每次操作单独签名并带有效用户凭证，管理权由 Auth 核实。隔离环境需提供可达的 Auth 服务，不能以服务身份代替用户。以下请求参数省略签名和凭据。
+
+1. **核验现场**　调用 `inspect(new RagInspectRequest(1, requestId, "listing.knowledge"), …)`。重新探测双模型数值和存储能力，逐页比对有效、删除与滞后记录，核对前后账本及双路总数。仅当记录为 `listing-recovery phase=inspected pending=N`，返回唯一失败项 `LEDGER / SPACE_NOT_READY` 时进入补偿。从本次检查开始算 60 秒，超时或新检查失败均需重新核验。检查本身会消耗模型探针预算。
+2. **锁定目标**　从原投递记录或获准的只读账本核对 `latest_event_id`，用签名 `GET_STATUS` 按文档确认最新事件、版本、删除标志、两路水位、错误、次数和下次重试时间。只处理 `ACCEPTED`、`APPLYING`、`RETRY_PENDING`。不要手工修改状态、次数或时间。
+3. **逐条补偿**　串行调用 `replay(new RagReplayRequest(1, requestId, "listing.knowledge", latestEventId, null), …)`。拒绝按文档重放、旧版本和同版本别名。只补未确认且到期的后端。已落盘的同版 ES 投影核实后无需重写。无已确认向量摘要时须重新调用 Embedding，强一致读回相符才登记。删除只清理可追溯的旧投影，已删除的键不重建。请求中断时先查状态，重进恢复实例须重新核验。
+4. **判断停止条件**　未到期保留退避。失败后按返回的 `nextRetryAt` 等待，重新执行第 1 步。最多重试 5 次，次数耗尽、权限或端点拒绝、参数错误时停止。若发现额外记录、已确认侧缺失、未知版本、向量或绑定不符，同样停止并保留现场。不得用普通重放重置次数。超时任务尚未退出时不接受并发操作。
+5. **独立复核**　单条 `APPLIED` 只确认该事件。待办全部处理后重新签名调用 `inspect`，要求出现全量 `listing-resume` 水位记录和 `listing-recovery phase=verified pending=0`。此时管理响应仍为 `ready=false`，唯一失败项为 `SPACE / SPACE_NOT_READY`。停止恢复实例，按第 5 节独立执行 `resume` 并重新探测能力，全部通过后再恢复增量。
+
+本地 `ListingRecoveryTest` 通过 H2 保留数据并重建 Spring 上下文，以替身模拟模型、鉴权与两路存储。覆盖回执丢失、补偿失败后再次中断、删除、并发互斥及复核失败。实际进程强停、真实网络与持久化行为仍需在获准的独占环境验证。
+
+## 7　证据与正式门槛
 
 `listing-model` 用 `call` 关联请求摘要、HTTP 状态、服务返回的请求号摘要（如有）、响应摘要和按输入位置生成的数值摘要。向量按大端 float32，重排原分按大端 float64。服务收到的 `X-Request-ID` 为本次调用号。`listing-vector` 用 `search` 串联 Spring AI 查询和向量调用，记录开始、返回条数或失败。观察范围到同步客户端，不能由此断定 Milvus 已收到失败请求。独立模型探针不查询 Milvus。诊断记录按[运行日志规范](runtime-logging.md)保留，不保存密钥、原始向量、原文或上游错误正文。
 

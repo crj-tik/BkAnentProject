@@ -18,15 +18,21 @@ public final class RagIndexService {
     private final JdbcRagIndexRepository repository;
     private final IndexPayloadCodec codec = new IndexPayloadCodec();
     private final Clock clock;
+    private final java.util.function.Supplier<RagIndexWorker> worker;
 
     public RagIndexService(JdbcRagIndexRepository repository) { this(repository, Clock.systemUTC()); }
     public RagIndexService(JdbcRagIndexRepository repository, Clock clock) {
+        this(repository, clock, null);
+    }
+    public RagIndexService(JdbcRagIndexRepository repository, Clock clock, java.util.function.Supplier<RagIndexWorker> worker) {
         this.repository = Objects.requireNonNull(repository);
         this.clock = Objects.requireNonNull(clock);
+        this.worker = worker;
     }
 
     /** Returns only after its own JDBC transaction commits. No sinks or other external calls. */
     public RagIndexStatus submit(RagIndexEvent event) {
+        repository.requireNormalMode();
         String payload = codec.encode(event);
         String identity = RagCanonicalHash.eventPayloadHash(event);
         try {
@@ -101,6 +107,27 @@ public final class RagIndexService {
     /** Internal admin operation; authorization is deliberately owned by RPC, never by caller text. */
     public RagIndexStatus replay(RagReplayRequest request) {
         selector(request.contractVersion(), request.spaceId(), request.eventId(), request.documentId());
+        var recovery = repository.recovery();
+        if (recovery != null) {
+            var alerts = new ArrayList<RagIndexWorker.RetryExhausted>();
+            var result = recovery.replay(request, () -> database(() -> repository.committed(() -> {
+                var event = selected(request.spaceId(), request.eventId(), null);
+                var d = repository.lock(event.spaceId(), event.documentId(), false, clock.instant());
+                // 只能补偿签名中指定的最新事件，不能把对旧事件或同版别名的授权转给新事件。
+                if (d == null || !request.eventId().equals(d.eventId) || !request.eventId().equals(event.eventId())
+                        || d.revision != event.revision() || !event.payloadHash().equals(d.payloadHash)
+                        || event.state() == RagIndexState.CONFLICT || event.state() == RagIndexState.STALE) {
+                    throw new RagException(RagErrorCode.INDEX_CONFLICT, "listingRecoveryEvent");
+                }
+                if (d.state != RagIndexState.APPLIED) {
+                    var document = recovery.checkLocked(d);
+                    worker.get().compensate(d, document, alerts);
+                }
+                return status(request.requestId(), event, d);
+            })));
+            if (!alerts.isEmpty()) worker.get().notifyExhausted(alerts);
+            return result;
+        }
         return database(() -> repository.committed(() -> {
             JdbcRagIndexRepository.EventRow event = selected(request.spaceId(), request.eventId(), request.documentId());
             LedgerDocument d = repository.lock(event.spaceId(), event.documentId(), false, clock.instant());

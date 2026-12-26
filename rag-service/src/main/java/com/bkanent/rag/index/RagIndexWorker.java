@@ -53,6 +53,7 @@ public final class RagIndexWorker implements AutoCloseable {
 
     /** Scheduling belongs to application wiring; bounded batches avoid an in-memory unbounded queue. */
     public int runBatch(int limit) {
+        repository.requireNormalMode();
         capacity(limit);
         try {
             List<JdbcRagIndexRepository.DocumentKey> batch = repository.pending(clock.instant(), limit);
@@ -62,6 +63,7 @@ public final class RagIndexWorker implements AutoCloseable {
     }
 
     public int reconcileBatch(int limit) {
+        repository.requireNormalMode();
         capacity(limit);
         try {
             List<JdbcRagIndexRepository.DocumentKey> batch = repository.reconciliation(clock.instant(), limit);
@@ -74,6 +76,7 @@ public final class RagIndexWorker implements AutoCloseable {
     public void reconcile(String spaceId, String documentId) { process(spaceId, documentId, true); }
 
     private void process(String space, String id, boolean reconcile) {
+        repository.requireNormalMode();
         IndexPayloadCodec.identifier(space, 128, "spaceId");
         IndexPayloadCodec.identifier(id, 512, "documentId");
         try {
@@ -107,11 +110,39 @@ public final class RagIndexWorker implements AutoCloseable {
                 repository.markRevision(d);
                 return List.copyOf(notifications);
             });
-            // Alerts occur after commit; an alert failure cannot roll back persisted failure facts.
-            for (RetryExhausted notification : exhausted) {
-                try { alert.accept(notification); } catch (RuntimeException ignored) { /* durable RETRY_PENDING remains */ }
-            }
+            notifyExhausted(exhausted);
         } catch (DataAccessException | TransactionException unavailable) { throw RagIndexService.ledgerUnavailable(); }
+    }
+
+    /** 已在当前事务锁定最新事件。仅补偿未确认且已到重试时间的后端，不重置水位和次数。 */
+    void compensate(LedgerDocument d, IndexDocument document, List<RetryExhausted> alerts) {
+        Objects.requireNonNull(repository.recovery());
+        Instant now = clock.instant();
+        boolean keyword = d.keywordRevision != d.revision && (d.keywordRetry == null || !d.keywordRetry.isAfter(now));
+        boolean vector = d.vectorRevision != d.revision && (d.vectorRetry == null || !d.vectorRetry.isAfter(now));
+        if (!keyword && !vector && (d.keywordRevision != d.revision || d.vectorRevision != d.revision)) return;
+        if (keyword) applyBackend(d, document, IndexSink.Backend.KEYWORD, false, now, alerts);
+        if (vector && (!keyword || d.keywordError == null)) {
+            applyBackend(d, document, IndexSink.Backend.VECTOR, false, now, alerts);
+        }
+        d.state = d.keywordRevision == d.revision && d.vectorRevision == d.revision
+                && d.keywordError == null && d.vectorError == null ? RagIndexState.APPLIED : RagIndexState.RETRY_PENDING;
+        d.reconcileAt = now.plus(RECONCILE_INTERVAL);
+        repository.save(d, clock.instant());
+        repository.markRevision(d);
+    }
+
+    void notifyExhausted(List<RetryExhausted> exhausted) {
+        // 事务提交后才通知，告警失败不回滚已记录的失败事实。
+        for (RetryExhausted notification : exhausted) {
+            try { alert.accept(notification); } catch (RuntimeException ignored) { }
+        }
+    }
+
+    static boolean permanent(RagErrorCode error) {
+        return error == RagErrorCode.ENDPOINT_POLICY_DENIED || error == RagErrorCode.FORBIDDEN
+                || error == RagErrorCode.AUTHENTICATION_EXPIRED || error == RagErrorCode.INVALID_ARGUMENT
+                || error == RagErrorCode.AUTHENTICATION_FAILED;
     }
 
     private void applyBackend(LedgerDocument d, IndexDocument document, IndexSink.Backend backend,
@@ -130,8 +161,10 @@ public final class RagIndexWorker implements AutoCloseable {
         try {
             boolean bound = repository.boundListing() && !keyword && document.operation() == RagIndexOperation.UPSERT;
             String expected = d.vectorDigest;
-            var ack = bounded(() -> {
+            var recovery = repository.recovery();
+            java.util.concurrent.Callable<Acknowledgement> attempt = () -> {
                 Optional<IndexSink.StoredRevision> stored = sink.inspect(space, id);
+                if (recovery != null) recovery.checkObserved(document.eventId(), backend, stored);
                 String digest = expected;
                 if (!matches(document, stored) || (bound && !sameVector(stored, digest))) {
                     if (document.operation() == RagIndexOperation.DELETE) { sink.delete(document); }
@@ -145,12 +178,14 @@ public final class RagIndexWorker implements AutoCloseable {
                     stored = sink.inspect(space, id);
                 }
                 return new Acknowledgement(matches(document, stored) && (!bound || sameVector(stored, digest)), digest);
-            });
+            };
+            var ack = bounded(recovery == null ? attempt : recovery.write(attempt));
             success = ack.success();
             // 只有按时完成的任务可更新事务内状态，迟到的工作线程不能修改账本。
             if (success && bound) d.vectorDigest = ack.digest();
             if (!success) { error = RagErrorCode.INDEX_CONFLICT; }
         } catch (RagException failure) {
+            if (repository.recovery() != null && failure.code() == RagErrorCode.SPACE_NOT_READY) throw failure;
             error = failure.code();
         } catch (RuntimeException failure) {
             // Never persist exception messages: transport exceptions may contain credentials/URLs.
@@ -164,8 +199,7 @@ public final class RagIndexWorker implements AutoCloseable {
             // An inspect failure also invalidates earlier applied facts during reconciliation.
             applied = 0;
             attempts++;
-            boolean permanent = error == RagErrorCode.ENDPOINT_POLICY_DENIED || error == RagErrorCode.FORBIDDEN
-                    || error == RagErrorCode.INVALID_ARGUMENT || error == RagErrorCode.AUTHENTICATION_FAILED;
+            boolean permanent = permanent(error);
             if (attempts <= MAX_RETRIES && !permanent) {
                 long seconds = 1L << (attempts - 1);
                 long millis = Math.max(0, Math.min(250, jitter.applyAsLong(seconds)));

@@ -15,7 +15,7 @@ import javax.sql.DataSource;
 import org.slf4j.LoggerFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
 
-/** 独占实例启动前的只读核对。按主键分页，跨后端查询不长期占用数据库连接或行锁。 */
+/** 独占实例的只读核对。全量扫描按主键分页，授权重放时单独锁定目标文档。 */
 public final class ListingRestartAudit {
     private static final int PAGE_SIZE = 32;
     private static final String PAGE = """
@@ -29,11 +29,13 @@ public final class ListingRestartAudit {
             SELECT 1 FROM rag_index_event e LEFT JOIN rag_document_state d
               ON d.space_id=e.space_id AND d.document_id=e.document_id
             WHERE d.document_id IS NULL OR e.revision<1 OR e.revision>d.latest_revision
-               OR e.state NOT IN ('APPLIED','STALE','CONFLICT')
+               OR e.state NOT IN ('APPLIED','STALE','CONFLICT','ACCEPTED','APPLYING','RETRY_PENDING')
                OR (e.state='STALE' AND e.revision>=d.latest_revision)
-               OR (e.state='APPLIED' AND (e.revision<>d.latest_revision OR e.content_hash<>d.latest_hash
+               OR (e.state NOT IN ('STALE','CONFLICT') AND (e.revision<>d.latest_revision OR e.content_hash<>d.latest_hash
                    OR e.payload_hash<>d.latest_payload_hash OR e.schema_version<>d.schema_version
-                   OR e.operation<>CASE WHEN d.tombstone THEN 'DELETE' ELSE 'UPSERT' END OR e.error_code IS NOT NULL))
+                   OR e.operation<>CASE WHEN d.tombstone THEN 'DELETE' ELSE 'UPSERT' END
+                   OR (e.state<>d.state AND NOT (d.state='APPLYING' AND e.state IN ('ACCEPTED','RETRY_PENDING')))
+                   OR (e.state='APPLIED' AND e.error_code IS NOT NULL)))
             LIMIT 1
             """;
     private final JdbcTemplate jdbc;
@@ -80,42 +82,59 @@ public final class ListingRestartAudit {
     }
 
     private Watermark scan(Consumer<Map<String, ListingProjection>> verifyPage) {
+        return scan(false, rows -> {
+            var page = new LinkedHashMap<String, ListingProjection>();
+            rows.forEach((id, row) -> page.put(id, row.projection()));
+            verifyPage.accept(Collections.unmodifiableMap(page));
+        });
+    }
+
+    private Watermark scan(boolean recovering, Consumer<Map<String, Fact>> verifyPage) {
         RagHttpDeadline.checkDispatch();
         long events = jdbc.queryForObject("SELECT COUNT(*) FROM rag_index_event", Long.class);
         if (events == 0 || !jdbc.queryForList(INVALID_EVENTS).isEmpty()) throw blocked("listingEvents");
         var digest = sha256();
         long live = 0;
         long deleted = 0;
+        long pending = 0;
         String last = null;
         while (true) {
             RagHttpDeadline.checkDispatch();
             // 沿 (space_id, document_id) 主键续页，另以全表总数拒绝混入的其他空间。
             String sql = PAGE + (last == null ? "" : " AND d.document_id>?") + " ORDER BY d.document_id LIMIT ?";
-            var rows = jdbc.query(sql, (rs, n) -> projection(rs),
+            var rows = jdbc.query(sql, (rs, n) -> projection(rs, recovering),
                     last == null ? new Object[]{space.spaceId(), PAGE_SIZE} : new Object[]{space.spaceId(), last, PAGE_SIZE});
             if (rows.isEmpty()) break;
-            var page = new LinkedHashMap<String, ListingProjection>();
-            for (var row : rows) {
+            var page = new LinkedHashMap<String, Fact>();
+            for (var fact : rows) {
+                var row = fact.projection();
                 last = row.document().documentId();
-                if (page.put(last, row) != null) throw blocked("listingDocuments");
+                if (page.put(last, fact) != null) throw blocked("listingDocuments");
+                if (fact.pending()) pending++;
                 if (row.deleted()) deleted++; else live++;
                 digest.update(row.document().canonicalPayload().getBytes(StandardCharsets.UTF_8));
                 digest.update((byte) 0);
-                if (!row.deleted()) digest.update(row.vectorDigest().getBytes(StandardCharsets.US_ASCII));
+                if (row.vectorDigest() != null) digest.update(row.vectorDigest().getBytes(StandardCharsets.US_ASCII));
+                if (recovering) digest.update(fact.control().getBytes(StandardCharsets.UTF_8));
             }
             verifyPage.accept(Collections.unmodifiableMap(page));
         }
         if (live + deleted == 0 || live + deleted != jdbc.queryForObject("SELECT COUNT(*) FROM rag_document_state", Long.class)) {
             throw blocked("listingDocuments");
         }
-        return new Watermark(live, deleted, events, HexFormat.of().formatHex(digest.digest()));
+        return new Watermark(live, deleted, events, pending, HexFormat.of().formatHex(digest.digest()));
     }
 
-    private ListingProjection projection(ResultSet rs) throws SQLException {
+    private Fact projection(ResultSet rs, boolean recovering) throws SQLException {
         if (!binding.equals(rs.getString("listing_binding_sha256")) || !space.spaceId().equals(rs.getString("space_id"))
                 || !space.schemaVersion().equals(rs.getString("schema_version"))) throw blocked("listingBinding");
         long version = rs.getLong("latest_revision");
-        if (version <= 0 || !"APPLIED".equals(rs.getString("state")) || !"APPLIED".equals(rs.getString("event_state"))
+        boolean pending = !"APPLIED".equals(rs.getString("state"));
+        boolean keyword = version == rs.getLong("keyword_applied_revision");
+        boolean vectorApplied = version == rs.getLong("vector_applied_revision");
+        if (recovering && pending) {
+            validatePending(rs, version, keyword, vectorApplied);
+        } else if (version <= 0 || pending || !"APPLIED".equals(rs.getString("event_state"))
                 || version != rs.getLong("keyword_applied_revision") || version != rs.getLong("vector_applied_revision")
                 || rs.getString("keyword_error") != null || rs.getString("vector_error") != null || rs.getString("error_code") != null
                 || rs.getTimestamp("keyword_next_retry_at") != null || rs.getTimestamp("vector_next_retry_at") != null) {
@@ -135,13 +154,157 @@ public final class ListingRestartAudit {
                 || !event.operation().name().equals(rs.getString("operation")) || deleted != rs.getBoolean("tombstone")
                 || !event.contentHash().equals(rs.getString("latest_hash")) || !event.contentHash().equals(rs.getString("content_hash"))
                 || !identity.equals(rs.getString("latest_payload_hash")) || !identity.equals(rs.getString("payload_hash"))
-                || (deleted ? vector != null : vector == null || !vector.matches("[0-9a-f]{64}"))) {
+                || (deleted ? vector != null : vector == null ? vectorApplied : !vector.matches("[0-9a-f]{64}"))) {
             throw blocked("listingEvent");
         }
-        return new ListingProjection(new IndexDocument(event, payload), vector);
+        var projection = new ListingProjection(new IndexDocument(event, payload), vector);
+        String control = pending ? String.join("|", rs.getString("state"), rs.getString("event_state"),
+                rs.getString("keyword_applied_revision"), rs.getString("vector_applied_revision"),
+                rs.getString("keyword_error"), rs.getString("vector_error"), rs.getString("keyword_attempts"),
+                rs.getString("vector_attempts"), rs.getString("keyword_next_retry_at"), rs.getString("vector_next_retry_at")) : "";
+        return new Fact(projection, keyword, vectorApplied, pending, control);
     }
 
-    private record Watermark(long live, long deleted, long events, String digest) { }
+    private record Fact(ListingProjection projection, boolean keyword, boolean vector, boolean pending, String control) { }
+    private record Watermark(long live, long deleted, long events, long pending, String digest) { }
+
+    // 只有恢复实例允许以下中间状态。普通重启仍只接受两路全部应用的账本。
+    private static void validatePending(ResultSet rs, long version, boolean keyword, boolean vector) throws SQLException {
+        String state = rs.getString("state");
+        String eventState = rs.getString("event_state");
+        if (version <= 0 || !Set.of("ACCEPTED", "APPLYING", "RETRY_PENDING").contains(state)
+                || !(state.equals(eventState) || ("APPLYING".equals(state)
+                && ("ACCEPTED".equals(eventState) || "RETRY_PENDING".equals(eventState))))) throw blocked("listingState");
+        String firstError = null;
+        for (String side : List.of("keyword", "vector")) {
+            long applied = rs.getLong(side + "_applied_revision");
+            int attempts = rs.getInt(side + "_attempts");
+            String error = rs.getString(side + "_error");
+            var retry = rs.getTimestamp(side + "_next_retry_at");
+            if (applied < 0 || applied > version || attempts < 0 || attempts > RagIndexWorker.MAX_RETRIES + 1) {
+                throw blocked("listingWatermark");
+            }
+            if (error == null) {
+                if (retry != null || (applied != version && attempts != 0)) throw blocked("listingRetry");
+            } else {
+                if (firstError == null) firstError = error;
+                if (applied != 0 || attempts == 0 || (retry != null) != (attempts <= RagIndexWorker.MAX_RETRIES)
+                        || "ACCEPTED".equals(state)) throw blocked("listingRetry");
+                RagErrorCode.valueOf(error);
+            }
+        }
+        if (!Objects.equals(firstError, rs.getString("error_code"))
+                || ("RETRY_PENDING".equals(state) && (keyword && vector || firstError == null))) {
+            throw blocked("listingRetry");
+        }
+    }
+
+    void verifyRecoveryLedger() {
+        try {
+            long deadline = RagHttpDeadline.capture(Duration.ofMinutes(2));
+            try (var ignored = RagHttpDeadline.until(deadline, () -> RagHttpDeadline.remainingNanos(deadline))) {
+                scan(true, page -> { });
+                RagHttpDeadline.remainingNanos(deadline);
+            }
+        } catch (RagException failure) { throw failure; }
+        catch (RuntimeException invalid) { throw blocked("listingAudit"); }
+    }
+
+    /** 只保留待补偿事件的核验摘要与物理版本，不缓存正文。 */
+    record Ticket(String fingerprint, Optional<IndexSink.StoredRevision> keyword,
+                  Optional<IndexSink.StoredRevision> vector) { }
+
+    // 无待办时复用正式重启的全部只读检查。
+    Map<String, Ticket> recoveryPlan(ElasticsearchProjectionStore keyword, SpringAiMilvusDocumentStore vector) {
+        var before = scan(true, page -> { });
+        if (before.pending() == 0) {
+            verify(keyword, vector);
+            return Map.of();
+        }
+        var pending = new HashMap<String, Ticket>();
+        long[] counts = new long[2];
+        long keywordCount = keyword.listingCount(space);
+        long vectorCount = vector.listingCount(space);
+        var checked = scan(true, page -> {
+            var keywords = new LinkedHashMap<String, ListingProjection>();
+            var vectors = new LinkedHashMap<String, ListingProjection>();
+            page.forEach((id, fact) -> {
+                var item = fact.projection();
+                Optional<IndexSink.StoredRevision> text = fact.keyword() ? Optional.empty() : lag(keyword, item);
+                Optional<IndexSink.StoredRevision> embedding = fact.vector() ? Optional.empty() : lag(vector, item);
+                if (fact.pending()) pending.put(item.document().eventId(), new Ticket(fingerprint(fact), text, embedding));
+                if (fact.keyword()) keywords.put(id, item);
+                if (fact.vector()) vectors.put(id, item);
+                if (fact.keyword() ? !item.deleted() : text.isPresent()) counts[0]++;
+                if (fact.vector() ? !item.deleted() : embedding.isPresent()) counts[1]++;
+            });
+            if (!keywords.isEmpty()) keyword.verifyListingPage(space, keywords);
+            if (!vectors.isEmpty()) vector.verifyListingPage(space, vectors);
+        });
+        if (!before.equals(checked) || !before.equals(scan(true, page -> { }))
+                || keywordCount != counts[0] || vectorCount != counts[1]
+                || keyword.listingCount(space) != keywordCount || vector.listingCount(space) != vectorCount) {
+            throw blocked("listingChanged");
+        }
+        return Map.copyOf(pending);
+    }
+
+    private Optional<IndexSink.StoredRevision> lag(IndexSink sink, ListingProjection item) {
+        var document = item.document();
+        var stored = sink.inspect(space.spaceId(), document.documentId());
+        if (stored.isEmpty()) return stored;
+        var old = stored.get();
+        // 禁止以旧事件覆盖较新投影，较早的记录必须能追溯到同一文档的历史上架事件。
+        if (old.tombstone() || old.revision() > document.revision() || old.revision() < 1
+                || (old.revision() == document.revision() && (item.deleted() || !document.contentHash().equals(old.contentHash())))) {
+            throw blocked("listingForeignRevision");
+        }
+        if (old.revision() < document.revision()) {
+            var history = jdbc.queryForList("SELECT canonical_payload FROM rag_index_event WHERE space_id=? "
+                            + "AND document_id=? AND revision=? AND content_hash=? AND operation='UPSERT' AND state='STALE' LIMIT 1",
+                    String.class, space.spaceId(), document.documentId(), old.revision(), old.contentHash());
+            if (history.isEmpty()) throw blocked("listingForeignRevision");
+            var previous = codec.decode(history.get(0));
+            if (!space.spaceId().equals(previous.spaceId()) || !document.documentId().equals(previous.documentId())
+                    || previous.operation() != RagIndexOperation.UPSERT || previous.revision() != old.revision()
+                    || !previous.contentHash().equals(old.contentHash()) || !space.schemaVersion().equals(previous.schemaVersion())) {
+                throw blocked("listingForeignRevision");
+            }
+            document = new IndexDocument(previous, history.get(0));
+        }
+        // 未确认的向量仅用于校验物理记录归属，不能因此补登记同版向量摘要。
+        String digest = old.revision() == item.document().revision() && item.vectorDigest() != null
+                ? item.vectorDigest() : old.vectorDigest();
+        verifyOne(sink, new ListingProjection(document, digest));
+        return stored;
+    }
+
+    private void verifyOne(IndexSink sink, ListingProjection projection) {
+        var page = Map.of(projection.document().documentId(), projection);
+        if (sink instanceof ElasticsearchProjectionStore keyword) keyword.verifyListingPage(space, page);
+        else if (sink instanceof SpringAiMilvusDocumentStore vector) vector.verifyListingPage(space, page);
+        else throw blocked("listingBackend");
+    }
+
+    IndexDocument recheckLocked(LedgerDocument locked, Ticket expected, ElasticsearchProjectionStore keyword,
+            SpringAiMilvusDocumentStore vector) {
+        var fact = jdbc.queryForObject(PAGE + " AND d.document_id=?", (rs, n) -> projection(rs, true),
+                space.spaceId(), locked.documentId);
+        if (fact == null || !fact.pending() || !fingerprint(fact).equals(expected.fingerprint())) throw blocked("listingChanged");
+        // 核验与授权重放之间发生的单路变化也必须停下，不能将健康侧缺失误记为双路完成。
+        var item = fact.projection();
+        if (fact.keyword()) verifyOne(keyword, item);
+        else if (!expected.keyword().equals(lag(keyword, item))) throw blocked("listingChanged");
+        if (fact.vector()) verifyOne(vector, item);
+        else if (!expected.vector().equals(lag(vector, item))) throw blocked("listingChanged");
+        return item.document();
+    }
+
+    private static String fingerprint(Fact fact) {
+        var item = fact.projection();
+        return HexFormat.of().formatHex(sha256().digest((item.document().canonicalPayload() + "\n"
+                + item.vectorDigest() + "\n" + fact.control()).getBytes(StandardCharsets.UTF_8)));
+    }
 
     private static MessageDigest sha256() {
         try { return MessageDigest.getInstance("SHA-256"); }

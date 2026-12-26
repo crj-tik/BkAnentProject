@@ -33,13 +33,19 @@ public final class JdbcRagIndexRepository {
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transaction;
     private final String listingBinding;
+    private final ListingRecovery recovery;
 
     public JdbcRagIndexRepository(DataSource dataSource) {
         this(dataSource, null);
     }
 
     public JdbcRagIndexRepository(DataSource dataSource, String listingBinding) {
+        this(dataSource, listingBinding, null);
+    }
+
+    public JdbcRagIndexRepository(DataSource dataSource, String listingBinding, ListingRecovery recovery) {
         this.listingBinding = listingBinding;
+        this.recovery = recovery;
         this.jdbc = new JdbcTemplate(dataSource);
         this.jdbc.setQueryTimeout(5);
         this.transaction = new TransactionTemplate(new DataSourceTransactionManager(dataSource));
@@ -187,6 +193,11 @@ public final class JdbcRagIndexRepository {
     }
 
     boolean boundListing() { return listingBinding != null; }
+    ListingRecovery recovery() { return recovery; }
+
+    void requireNormalMode() {
+        if (recovery != null) throw new RagException(RagErrorCode.SPACE_NOT_READY, "listingRecovery");
+    }
 
     void markRevision(LedgerDocument d) {
         jdbc.update("UPDATE rag_index_event SET state=?,error_code=? WHERE space_id=? AND document_id=? "

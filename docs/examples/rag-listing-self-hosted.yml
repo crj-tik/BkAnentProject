@@ -19,7 +19,7 @@ rag:
       '[rerank.internal]': [10.20.0.12/32]
   listing-models:
     mode: self-hosted
-    # 首次装载使用 fresh。仅同一实例停止写入并保留双路水位后，显式改为 resume。
+    # 首次装载使用 fresh。同条件停机后用 resume。中断待补偿时独占使用 recover，保持调度关闭。
     ledger-mode: fresh
     dimension: 1024
     normalization: UNIT_L2
