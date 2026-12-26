@@ -29,19 +29,23 @@ public final class CustomerMatchingWorkflowHandler implements A2aTerminalAction 
     private final CustomerManagementService management;
     private final ObjectMapper json;
     private final ObjectProvider<CompletedMatchingFacts> facts;
+    private final CandidateProvider candidates;
     private final WorkflowContractRegistry contracts=new WorkflowContractRegistry();
 
     /**
      * 后续真源处理只可通过本业务端口返回真实已确认需求、房源版本与匹配记录。
      * 2.1 不注册任何替代生产实现，不随机生成记录号、不将现有旧列表转为成功。
      */
+    public interface CandidateProvider {
+        CustomerMatchingCandidateService.Prepared prepare(long customerId,long roleVersion,JsonNode confirmedCriteria);
+    }
     public interface CompletedMatchingFacts {
-        JsonNode complete(long customerId,long roleVersion,JsonNode confirmedCriteria);
+        JsonNode complete(long customerId,long roleVersion,JsonNode confirmedCriteria,CustomerMatchingCandidateService.Prepared prepared);
     }
 
     public CustomerMatchingWorkflowHandler(CustomerManagementService management,ObjectMapper json,
-                                           ObjectProvider<CompletedMatchingFacts> facts) {
-        this.management=management;this.json=json;this.facts=facts;
+                                           ObjectProvider<CompletedMatchingFacts> facts,CandidateProvider candidates) {
+        this.management=management;this.json=json;this.facts=facts;this.candidates=java.util.Objects.requireNonNull(candidates);
     }
 
     @Override public JsonNode handle(RequestContext context) {
@@ -84,6 +88,13 @@ public final class CustomerMatchingWorkflowHandler implements A2aTerminalAction 
                 // 原档仅由本轮明确选择采用；历史预算无单位标记，不能将旧前端万元标签套用全部档案。
                 if(selected!=null)applyArchive(customerId,profile,selected,criteria);
             }catch(IllegalArgumentException invalid){throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);}
+            JsonNode unresolvedRegions=null;
+            if(criteria.has("regionRefs")){
+                for(var ref:criteria.path("regionRefs"))if(!MatchingHardCriteria.preciseRegion(ref.textValue())){
+                    // 无权威名称映射时保留本轮原引用，不能把自由区域名当真源编码。
+                    unresolvedRegions=criteria.remove("regionRefs");break;
+                }
+            }
             var missing=MatchingHardCriteria.missing(criteria);
             if(!missing.isEmpty()){
                 result.put("status","WAITING_HUMAN");
@@ -94,21 +105,29 @@ public final class CustomerMatchingWorkflowHandler implements A2aTerminalAction 
                 payload.putArray("allowedDecisions").add("CONFIRM");
                 var view=payload.putObject("view").put("customerId",Long.toString(customerId));
                 if(!criteria.isEmpty())view.set("confirmedCriteria",criteria);
+                if(unresolvedRegions!=null)view.set("unresolvedRegionRefs",unresolvedRegions);
                 if(missing.contains("regionRefs")&&payloadRequest.has("regionMentions"))
                     view.set("regionMentions",payloadRequest.path("regionMentions").deepCopy());
                 var fields=view.putArray("requiredConfirmation");missing.forEach(fields::add);
             }else{
+                // 实际来源读取与版本复查已经发生；后续软排序/正式记录未接通不得伪造成功。
+                var prepared=candidates.prepare(customerId,roleVersion,criteria.deepCopy());
+                if(prepared==null)throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+                var afterRead=management.workflowMatchProfile(customerId);
+                if(roleVersion!=afterRead.roleVersion()||selected!=null&&!profile.equals(afterRead))
+                    throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
                 var source=facts.getIfAvailable();
                 if(source==null){
-                    failure(result,"MATCHING_FACTS_NOT_READY","正式匹配事实、版本及业务记录尚未接通","NONE");
+                    failure(result,"MATCHING_RECORD_NOT_READY","实际候选已核对，正式匹配结果生成与记录尚未接通","NONE");
                 }else{
-                    var actual=source.complete(customerId,roleVersion,criteria.deepCopy());
+                    var actual=source.complete(customerId,roleVersion,criteria.deepCopy(),prepared);
                     if(actual==null)throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
                     // 当次采用的实际档案不得在出结果时变更；原角色及原租约仍须有效。
                     var current=management.workflowMatchProfile(customerId);
                     if(roleVersion!=current.roleVersion()||selected!=null&&!profile.equals(current))
                         throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
                     MatchingHardCriteria.requireCompletedMatches(criteria,actual);
+                    prepared.requireCompleted(json,actual);
                     result.put("status","SUCCEEDED").set("payload",actual);
                     contracts.validateResponse(AGENT,ACTION,VERSION,request,result);
                 }

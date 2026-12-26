@@ -30,7 +30,7 @@ public final class RagCanonicalHash {
             RagListingSearchRequest.class, RagListingReadRequest.class, RagAuthorizedListingReadRequest.class,
             RagAuthorizedListingBusinessSearchRequest.class, RagAuthorizedListingBusinessBatchReadRequest.class,
             RagContextAuthorizedMarketingCandidatesRequest.class, RagContextAuthorizedMarketingCandidateCheckRequest.class,
-            RagContextAuthorizedListingBusinessBatchReadRequest.class,
+            RagContextAuthorizedListingBusinessBatchReadRequest.class, RagContextAuthorizedBuyerMatchReadRequest.class,
             RagAuthorizedListingBusinessCheckRequest.class,
             RagContextAuthorizedListingReadRequest.class, RagAuthorizedListingAssetWriteRequest.class,
             RagContextAuthorizedListingAssetWriteRequest.class,
@@ -71,6 +71,17 @@ public final class RagCanonicalHash {
         var rows=reply.owned().stream().map(x->Arrays.asList(x.listingId(),x.version(),x.title(),x.status())).toList();
         return hash(encode("listing.owner-contact.proof.v1",List.of(original,reply.requestId(),reply.listingId(),reply.version(),
                 reply.sourceId(),reply.companyId(),reply.currentActor(),reply.currentBroker(),reply.own(),reply.canCorrect(),rows),false));
+    }
+
+    /** 本次实际源回应绑定原请求及每个当前/不可用状态，旧缓存不能成为本次复查回执。 */
+    public static String buyerMatchReplyHash(String requestHash,com.bkanent.common.listing.ListingBuyerMatchRead.Reply reply){
+        var items=reply.items().stream().map(item->{
+            var snapshot=item.snapshot();
+            return Arrays.asList(item.listingRef().sourceSystem(),item.listingRef().sourceId(),item.status().name(),
+                    snapshot==null?null:snapshot.revision(),snapshot==null?null:snapshot.contentHash(),
+                    snapshot==null?null:snapshot.observedAt().toString());
+        }).toList();
+        return hash(encode("rag.buyer-match-source-reply.v1",Arrays.asList(requestHash,reply.requestId(),items,reply.nextCursor()),false));
     }
 
     /** Search omission and explicit effective defaults share a hash; all explicit illegal values reject. */
@@ -190,6 +201,14 @@ public final class RagCanonicalHash {
             return hash(encode("rag.authorized-listing-business-batch-read.v1", Arrays.asList(
                     authorizedRead.contractVersion(), authorizedRead.requestId(), authorizedRead.request(),
                     authorizedRead.authorizationEvidenceHash()), false));
+        }
+        if(request instanceof RagContextAuthorizedBuyerMatchReadRequest read){
+            var q=read.query();
+            var refs=q.refs().stream().map(x->List.of(x.listingRef().sourceSystem(),x.listingRef().sourceId(),x.revision(),x.contentHash())).toList();
+            return hash(encode("rag.context-authorized-buyer-match-read.v1",Arrays.asList(read.contractVersion(),read.requestId(),
+                    read.customerId(),read.matchOperation(),q.districtCode(),q.budgetUpperYuan(),q.cursor(),q.bedrooms(),q.livingRooms(),refs,
+                    com.bkanent.common.authz.AuthzCanonicalHash.signedContextHash(read.authorizationContext()),
+                    com.bkanent.common.authz.AuthzCanonicalHash.signedFreshnessHash(read.freshness())),false));
         }
         if (request instanceof RagContextAuthorizedMarketingCandidatesRequest candidates) {
             return hash(encode("rag.context-authorized-marketing-candidates.v1", Arrays.asList(

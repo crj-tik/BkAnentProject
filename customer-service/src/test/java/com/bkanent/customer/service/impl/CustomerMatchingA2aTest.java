@@ -61,7 +61,20 @@ class CustomerMatchingA2aTest {
         var listings=mock(ListingReadClient.class);
         var management=new CustomerManagementServiceImpl(domain,null,null,null,new CustomerConverter(),listings,null);
         var container=new DefaultListableBeanFactory();
-        var handler=new CustomerMatchingWorkflowHandler(management,json,container.getBeanProvider(CustomerMatchingWorkflowHandler.CompletedMatchingFacts.class));
+        // 真实 Customer 原 SDK、候选编排与签名读客户端；跨域传输在此测试中明确受控，不冒充真实 Listing 网络。
+        var mode=new java.util.concurrent.atomic.AtomicReference<String>("CANDIDATES");
+        var last=new java.util.concurrent.atomic.AtomicReference<com.bkanent.common.listing.ListingBuyerMatchRead.Reply>();
+        var bridge=mock(com.bkanent.common.rpc.ListingBusinessSourceRpcService.class);
+        var reads=new java.util.concurrent.atomic.AtomicInteger();
+        when(bridge.buyerMatchRead(any(),any())).thenAnswer(call->{
+            com.bkanent.common.rag.RagContextAuthorizedBuyerMatchReadRequest r=call.getArgument(0);
+            com.bkanent.common.rag.RagAuthEnvelope a=call.getArgument(1);reads.incrementAndGet();
+            return controlledSource(r,a,mode.get(),last);
+        });
+        var client=new ListingBuyerMatchClient("customer-read-current",READ_SECRET);
+        org.springframework.test.util.ReflectionTestUtils.setField(client,"source",bridge);
+        var provider=new CustomerMatchingCandidateService(client,json);
+        var handler=new CustomerMatchingWorkflowHandler(management,json,container.getBeanProvider(CustomerMatchingWorkflowHandler.CompletedMatchingFacts.class),provider);
         var keys=KeyPairGenerator.getInstance("Ed25519");
         var authority=keys.generateKeyPair();var agent=keys.generateKeyPair();
         // 真实 Spring 配置条件、starter 路由、common guard BPP 与 SDK 任务执行器均从现行装配取得。
@@ -118,44 +131,57 @@ class CustomerMatchingA2aTest {
             var archiveFull=request("1",false);
             ((ObjectNode)archiveFull.path("payload")).putObject("useArchive").put("region",true).put("exactLayout",true).put("budgetUnit","WAN_YUAN");
             var notReady=send(official,authority,agent,archiveFull,"customer.match.own");
-            assertEquals("MATCHING_FACTS_NOT_READY",notReady.at("/payload/code").textValue());
+            assertEquals("MATCHING_RECORD_NOT_READY",notReady.at("/payload/code").textValue());
             var absent=send(official,authority,agent,request("1",true),"customer.match.own");
-            assertEquals("MATCHING_FACTS_NOT_READY",absent.at("/payload/code").textValue());
+            assertEquals("MATCHING_RECORD_NOT_READY",absent.at("/payload/code").textValue());
             assertEquals("PERMISSION_DENIED",send(official,authority,agent,request("2",false),"customer.match.own").at("/payload/code").textValue());
             assertEquals("PERMISSION_DENIED",send(official,authority,agent,request("3",false),"customer.match.all").at("/payload/code").textValue());
             assertEquals("PERMISSION_DENIED",send(official,authority,agent,request("4",false),"customer.match.all").at("/payload/code").textValue());
             assertEquals("PERMISSION_DENIED",send(official,authority,agent,request("1",false),"customer.read.all").at("/payload/code").textValue());
             assertEquals("WAITING_HUMAN",send(official,authority,agent,request("2",false),"customer.match.all").path("status").textValue());
+            int before=reads.get();
+            var noRead=send(official,authority,agent,request("1",true),"customer.match.own",false);
+            assertEquals("PERMISSION_DENIED",noRead.at("/payload/code").textValue());assertEquals(before,reads.get());
+            var unresolved=request("1",true);
+            ((ObjectNode)unresolved.at("/payload/criteria")).putArray("regionRefs").add("天河区");
+            var waitRegion=send(official,authority,agent,unresolved,"customer.match.own");
+            assertEquals("WAITING_HUMAN",waitRegion.path("status").textValue());
+            assertEquals("天河区",waitRegion.at("/payload/view/unresolvedRegionRefs/0").textValue());
+            assertEquals(List.of("regionRefs"),json.convertValue(waitRegion.at("/payload/view/requiredConfirmation"),List.class));assertEquals(before,reads.get());
+            mode.set("OLD_REPLY");
+            var cached=send(official,authority,agent,request("1",true),"customer.match.own");
+            assertEquals("FAILED",cached.path("status").textValue());assertFalse(cached.path("payload").has("matches"));
+            mode.set("UNAVAILABLE");
+            var offline=send(official,authority,agent,request("1",true),"customer.match.own");
+            assertEquals("FAILED",offline.path("status").textValue());assertFalse(offline.path("payload").has("matches"));
+            mode.set("EMPTY");
             var count=new java.util.concurrent.atomic.AtomicInteger();
-            container.registerSingleton("controlledCompletedFacts",(CustomerMatchingWorkflowHandler.CompletedMatchingFacts)(id,revision,criteria)->{
+            container.registerSingleton("controlledCompletedFacts",(CustomerMatchingWorkflowHandler.CompletedMatchingFacts)(id,revision,criteria,prepared)->{
                 assertEquals(1L,id);assertEquals(3L,revision);int call=count.incrementAndGet();
                 ObjectNode result=json.createObjectNode().put("customerId",Long.toString(id)).put("demandHash",HASH)
                         .put("observedAt",Instant.now().toString()).put("outcome",call==1?"NO_MATCH":"MATCHED")
                         .put("matchRecordId","controlled-fixture-record-"+call);
                 var matches=result.putArray("matches");
-                if(call==1)result.put("reason","受控成功零候选");
+                if(call==1){assertTrue(prepared.candidates().isEmpty());result.put("reason","受控成功零候选");}
                 else{
-                    var item=matches.addObject().put("listingVersion","controlled-version").put("observedAt",Instant.now().toString())
-                            .put("listingStatus","ON_SALE").put("matchReason","受控匹配理由")
-                            .put("regionRef","synthetic-region").put("matchTier","EXACT_PREFERENCES");
-                    item.putObject("listingRef").put("sourceSystem","legacy-local").put("sourceId","91");
-                    item.putObject("summary").put("title","合成房源").putNull("address").putNull("layout")
-                            .putNull("areaSquareMetres").put("askingPriceYuan","900000");
-                    item.putArray("preferenceDifferences");
-                    // 第三次故意缺原业务记录，真实入口必须拒而不是成功。
+                    assertEquals(1,prepared.candidates().size(),"下架/陈旧两条不得交付");
+                    var candidate=prepared.candidates().get(0);
+                    var item=candidate.item(json);matches.add(item);item.put("matchTier","EXACT_PREFERENCES");item.putArray("preferenceDifferences");
+                    assertEquals("91",item.at("/listingRef/sourceId").textValue());
+                    assertEquals("listing-v5",item.path("listingVersion").textValue());
+                    assertTrue(item.path("matchReason").textValue().contains("不超过预算上限"));
+                    // 保留原严格结果及硬条件的反例。
                     if(call==3)result.remove("matchRecordId");
                     if(call==4)((ObjectNode)item.path("summary")).put("askingPriceYuan","1000001");
-                    if(call==5)item.put("regionRef","different-region");
+                    if(call==5)item.put("regionRef","440105");
                     if(call==6)item.putObject("layoutFacts").put("bedrooms",2).put("livingRooms",2);
-                    if(call==7){item.put("regionRef","440106");item.putObject("layoutFacts").put("bedrooms",3).put("livingRooms",2);
-                        ((ObjectNode)item.path("summary")).put("askingPriceYuan","3000000");}
-
                 }
                 result.set("effectiveCriteria",criteria);return result;
             });
             var completed=send(official,authority,agent,request("1",true),"customer.match.own");
             assertEquals("SUCCEEDED",completed.path("status").textValue());
             assertEquals("NO_MATCH",completed.at("/payload/outcome").textValue());
+            mode.set("CANDIDATES");
             var matched=send(official,authority,agent,request("1",true),"customer.match.own");
             assertEquals("SUCCEEDED",matched.path("status").textValue());
             assertEquals("MATCHED",matched.at("/payload/outcome").textValue());
@@ -178,11 +204,62 @@ class CustomerMatchingA2aTest {
             assertEquals("3000000",actualArchive.at("/payload/effectiveCriteria/budgetUpperYuan").textValue());
             assertTrue(actualArchive.at("/payload/effectiveCriteria/provenanceRefs/0").textValue().startsWith("archive:1:3:"));
             assertEquals(7,count.get());
-            assertEquals(18,jdbc.queryForObject("SELECT COUNT(*) FROM a2a_task_owner",Integer.class));
+            assertEquals(22,jdbc.queryForObject("SELECT COUNT(*) FROM a2a_task_owner",Integer.class));
             verifyNoInteractions(listings);
             assertEquals(4,jdbc.queryForObject("SELECT COUNT(*) FROM customer_profile_role",Integer.class));
-            System.out.println("CUSTOMER22_REAL_SIGNED_SDK_PARTIAL_WAIT_ARCHIVE_EXPLICIT_UNIT_HARD_CONDITIONS_AND_OLD_ROLE_SCOPE_OK");
+            System.out.println("CUSTOMER23_REAL_SIGNED_SDK_ORIGINAL_SOURCE_PAGE_RECHECK_PROOF_NO_OLD_CACHE_AND_ROLE_SCOPE_OK");
         });
+    }
+
+    private static final String READ_SECRET="synthetic-customer-match-read-secret-012345678901";
+    private com.bkanent.common.listing.ListingBuyerMatchRead.Reply controlledSource(
+            com.bkanent.common.rag.RagContextAuthorizedBuyerMatchReadRequest r,com.bkanent.common.rag.RagAuthEnvelope a,
+            String mode,java.util.concurrent.atomic.AtomicReference<com.bkanent.common.listing.ListingBuyerMatchRead.Reply> last){
+        var key=new com.bkanent.common.rag.RagSigningKey("customer-read-current","customer-service",null,Set.of(com.bkanent.common.rag.RagOperation.READ),READ_SECRET.getBytes(StandardCharsets.UTF_8));
+        com.bkanent.common.rag.RagRequestSigner.verify(a,com.bkanent.common.rag.RagCanonicalHash.requestHash(r),"listing-master-service",
+                com.bkanent.common.rag.RagOperation.READ,r.requestId(),null,key,Instant.now());
+        assertEquals(1L,r.customerId());assertEquals("customer.match.own",r.matchOperation());
+        assertTrue(r.authorizationContext().allowedOperations().contains("listing.read"));
+        if("OLD_REPLY".equals(mode))return last.get();
+        var q=r.query();
+        var items=new java.util.ArrayList<com.bkanent.common.listing.ListingSnapshotBatchReadItem>();
+        String next=null;
+        if(!"EMPTY".equals(mode)){
+            if(q.check()){
+                for(var expected:q.refs()){
+                    String id=expected.listingRef().sourceId();
+                    if("UNAVAILABLE".equals(mode)){items.add(new com.bkanent.common.listing.ListingSnapshotBatchReadItem(expected.listingRef(),com.bkanent.common.listing.ListingSourceStatus.UNAVAILABLE,null));continue;}
+                    if(!"91".equals(id)){
+                        items.add(new com.bkanent.common.listing.ListingSnapshotBatchReadItem(expected.listingRef(),
+                                "92".equals(id)?com.bkanent.common.listing.ListingSourceStatus.NOT_ACCESSIBLE:com.bkanent.common.listing.ListingSourceStatus.STALE,null));continue;
+                    }
+                    var actual=controlledSnapshot(id,q);
+                    assertEquals(expected.revision(),actual.revision());assertEquals(expected.contentHash(),actual.contentHash());
+                    items.add(new com.bkanent.common.listing.ListingSnapshotBatchReadItem(actual.listingRef(),com.bkanent.common.listing.ListingSourceStatus.CURRENT,actual));
+                }
+            }else{
+                List<String> ids=q.cursor()==null?List.of("91"):List.of("92","93");
+                if(q.cursor()==null)next="controlled-next";
+                for(String id:ids){
+                    var actual=controlledSnapshot(id,q);
+                    items.add(new com.bkanent.common.listing.ListingSnapshotBatchReadItem(actual.listingRef(),com.bkanent.common.listing.ListingSourceStatus.CURRENT,actual));
+                }
+            }
+        }
+        var reply=new com.bkanent.common.listing.ListingBuyerMatchRead.Reply(r.requestId(),items,next);
+        long now=Instant.now().getEpochSecond();
+        var proof=com.bkanent.common.rag.RagRequestSigner.sign(new com.bkanent.common.rag.RagAuthEnvelope(1,"customer-read-current","customer-service",
+                "listing-master-service",com.bkanent.common.rag.RagOperation.READ,r.requestId(),com.bkanent.common.rag.RagCanonicalHash.buyerMatchReplyHash(a.requestHash(),reply),
+                com.bkanent.common.rag.RagActorMode.USER,a.actorId(),now,a.expiresAtEpochSecond(),null,null),READ_SECRET.getBytes(StandardCharsets.UTF_8));
+        var signed=new com.bkanent.common.listing.ListingBuyerMatchRead.Reply(r.requestId(),items,next,proof);last.set(signed);return signed;
+    }
+    private com.bkanent.common.listing.ListingSourceSnapshot controlledSnapshot(String id,com.bkanent.common.listing.ListingBuyerMatchRead.Query query){
+        var ref=new com.bkanent.common.listing.ListingRef("legacy-local",id);
+        String price="3000000".equals(query.budgetUpperYuan())?"3000000":"900000";
+        var facts=new com.bkanent.common.listing.ListingSnapshotFacts("合成房源","100",new com.bkanent.common.listing.ListingMoney(price,"CNY",com.bkanent.common.listing.ListingMoney.Unit.YUAN),
+                Map.of("districtCode",query.districtCode(),"layout","三房两厅","status","ON_SALE","address","合成地址"),List.of());
+        return com.bkanent.common.listing.ListingSnapshotFactory.create(ref,"listing-v5",Instant.now(),
+                com.bkanent.common.listing.ListingDataMode.UNKNOWN,"legacy-local",facts);
     }
 
     private ObjectNode request(String id,boolean criteria){
@@ -191,18 +268,21 @@ class CustomerMatchingA2aTest {
                 .put("workflowId",RUN).put("sourceAgent","supervisor").put("targetAgent","customer-agent")
                 .put("action",ACTION).put("contractVersion","1.0").put("sentAt",Instant.now().toString()).put("idempotencyKey",key);
         ObjectNode payload=request.putObject("payload").put("customerId",id);
-        if(criteria)payload.putObject("criteria").put("budgetUpperYuan","1000000").putArray("regionRefs").add("synthetic-region");
+        if(criteria)payload.putObject("criteria").put("budgetUpperYuan","1000000").putArray("regionRefs").add("440106");
         return request;
     }
+    private JsonNode send(JsonRpcA2aRequestHandler official,KeyPair authority,KeyPair agent,ObjectNode request,String operation)throws Exception{
+        return send(official,authority,agent,request,operation,true);
+    }
     private JsonNode send(JsonRpcA2aRequestHandler official,KeyPair authority,KeyPair agent,
-                          ObjectNode request,String operation)throws Exception{
+                          ObjectNode request,String operation,boolean listingRead)throws Exception{
         var taskId=UUID.randomUUID().toString();var rpc=UUID.randomUUID().toString();
         var message=new Message(Message.Role.USER,List.of(new DataPart(json.convertValue(request,new com.fasterxml.jackson.core.type.TypeReference<Map<String,Object>>(){}))),
                 request.path("messageId").textValue(),SESSION,taskId,List.of(),Map.of());
         String wire=Utils.OBJECT_MAPPER.writeValueAsString(new SendMessageRequest(rpc,
                 new MessageSendParams(message,new MessageSendConfiguration(List.of("application/json"),0,null,true),Map.of())));
         long now=Instant.now().getEpochSecond();String nonce=nonce(),freshNonce=nonce();
-        var context=AuthzSignature.sign(new AuthorizationContext("123",1,0,HASH,List.of(operation),"agent-service","fixture-original",
+        var context=AuthzSignature.sign(new AuthorizationContext("123",1,0,HASH,listingRead?List.of(operation,"listing.read"):List.of(operation),"agent-service","fixture-original",
                 RUN,SESSION,HASH,HASH,nonce,now,now+120,now+120,Map.of("BROKER",41L,AuthzContract.COMPANY_IDENTITY,50L),
                 "Ed25519","fixture-auth",null),authority.getPrivate());
         var freshness=AuthzSignature.sign(new AuthzFreshness("123",1,0,AuthorizationStatus.ACTIVE,HASH,now,now+20,nonce,

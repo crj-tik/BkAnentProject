@@ -16,6 +16,12 @@ import com.bkanent.common.rag.RagContextAuthorizedMarketingCandidateCheckRequest
 
 /** User-authorized internal transport for the stable Listing source API. */
 public interface ListingBusinessSourceRpcService {
+    /** 仅真实 Customer 原买方匹配、独立 Listing 读取权限下的在售源，未升级旧制品明确不可用。 */
+    default com.bkanent.common.listing.ListingBuyerMatchRead.Reply buyerMatchRead(
+            com.bkanent.common.rag.RagContextAuthorizedBuyerMatchReadRequest request,RagAuthEnvelope authentication){
+        throw new com.bkanent.common.rag.RagException(com.bkanent.common.rag.RagErrorCode.DEPENDENCY_UNAVAILABLE);
+    }
+
     ListingBusinessResponse<ListingSourceSnapshot> search(
             RagAuthorizedListingBusinessSearchRequest request, RagAuthEnvelope authentication, AuthzResponse authorization);
     ListingBusinessResponse<ListingSnapshotBatchReadItem> batchRead(

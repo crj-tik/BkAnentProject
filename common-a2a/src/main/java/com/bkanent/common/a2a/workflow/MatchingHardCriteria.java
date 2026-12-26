@@ -125,7 +125,15 @@ public final class MatchingHardCriteria {
     }
     public static void requireWait(JsonNode request,JsonNode view){
         var actual=view.path("confirmedCriteria");
-        requirePreservedInput(request,actual);
+        if(view.has("unresolvedRegionRefs")){
+            var supplied=normalizePartial(new ObjectMapper(),request.get("criteria")).path("regionRefs");
+            if(!supplied.equals(view.path("unresolvedRegionRefs"))||actual.has("regionRefs"))throw invalid();
+            boolean unknown=false;for(var ref:supplied)if(!preciseRegion(ref.textValue()))unknown=true;
+            if(!unknown)throw invalid();
+            var changed=(ObjectNode)request.deepCopy();
+            ((ObjectNode)changed.path("criteria")).remove("regionRefs");
+            requirePreservedInput(changed,actual);
+        }else requirePreservedInput(request,actual);
         var needed=missing(actual);var fields=new ArrayList<String>();
         for(var f:view.path("requiredConfirmation"))fields.add(f.textValue());
         if(!needed.equals(fields)||needed.isEmpty())throw invalid();

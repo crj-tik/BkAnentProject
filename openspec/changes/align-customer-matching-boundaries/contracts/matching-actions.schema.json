@@ -41,6 +41,7 @@
         "customerId": { "$ref": "#/$defs/Id" },
         "confirmedCriteria": { "$ref": "#/$defs/PartialCriteria" },
         "regionMentions": { "$ref": "#/$defs/RegionMentions" },
+        "unresolvedRegionRefs": { "$ref": "#/$defs/PartialCriteria/properties/regionRefs" },
         "requiredConfirmation": {
           "type": "array",
           "minItems": 1,

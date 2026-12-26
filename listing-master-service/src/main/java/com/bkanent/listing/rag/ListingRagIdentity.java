@@ -599,6 +599,38 @@ public class ListingRagIdentity {
         }
     }
 
+    /** 仅原已验 Customer 读命令的当前候选回应，使用同一已配置服务身份绑定原命令与事实摘要。 */
+    public com.bkanent.common.listing.ListingBuyerMatchRead.Reply signBuyerMatchReply(
+            com.bkanent.common.listing.ListingBuyerMatchRead.Reply reply,RagAuthEnvelope original){
+        var caller=properties.getTrustedCallers().get(original.keyId());
+        long now=Instant.now().getEpochSecond();
+        if(caller==null||!"customer-service".equals(caller.getCallerService())
+                ||!"customer-service".equals(original.callerService())||original.operation()!=RagOperation.READ
+                ||!reply.requestId().equals(original.requestId())||original.expiresAtEpochSecond()<=now)
+            throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
+        var proof=RagRequestSigner.sign(new RagAuthEnvelope(1,original.keyId(),"customer-service",SERVICE,RagOperation.READ,
+                reply.requestId(),RagCanonicalHash.buyerMatchReplyHash(original.requestHash(),reply),
+                RagActorMode.USER,original.actorId(),now,original.expiresAtEpochSecond(),null,null),bytes(caller.getSecret()));
+        return new com.bkanent.common.listing.ListingBuyerMatchRead.Reply(reply.requestId(),reply.items(),reply.nextCursor(),proof);
+    }
+
+    /** Customer 原匹配只可读取现行买方在售范围；复用当前 Auth 签名与既有服务身份，不借 Marketing 通用权。 */
+    public AuthRagPrincipal verifyBuyerMatchReadContext(
+            com.bkanent.common.rag.RagContextAuthorizedBuyerMatchReadRequest request,RagAuthEnvelope envelope,
+            java.util.Map<String,java.security.PublicKey> authorityKeys){
+        if(request==null||envelope==null||!"customer-service".equals(envelope.callerService()))
+            throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
+        var context=request.authorizationContext();
+        // 两个业务操作独立核对，管理员或 customer.read.all 不能代替任一项。
+        var verified=verifyAuthorizedOperationContext(request,request.requestId(),context,request.freshness(),
+                envelope,authorityKeys,"listing.read","listing.read.all");
+        if(!context.allowedOperations().contains(request.matchOperation()))
+            throw new RagException(RagErrorCode.FORBIDDEN);
+        if(context.companyId()==null||context.companyId()<=0)
+            throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
+        return verified;
+    }
+
     /** Validates an A2A/MCP signed execution context for a narrower Listing operation. */
     public AuthRagPrincipal verifyAuthorizedOperationContext(
             com.bkanent.common.rag.RagContextAuthorizedListingReadRequest request,

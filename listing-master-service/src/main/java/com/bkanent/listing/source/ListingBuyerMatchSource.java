@@ -1,0 +1,118 @@
+package com.bkanent.listing.source;
+
+import com.bkanent.common.a2a.workflow.MatchingHardCriteria;
+import com.bkanent.common.listing.*;
+import com.bkanent.common.rag.AuthRagPrincipal;
+import com.bkanent.common.rag.RagContextAuthorizedBuyerMatchReadRequest;
+import com.bkanent.common.rag.RagErrorCode;
+import com.bkanent.common.rag.RagException;
+import com.bkanent.listing.converter.ListingConverter;
+import com.bkanent.listing.entity.ListingEntity;
+import com.bkanent.listing.model.ListingBuyerSearchQuery;
+import com.bkanent.listing.rag.ListingRagIdentity;
+import com.bkanent.listing.service.ListingDomainService;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.math.BigDecimal;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.function.Supplier;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+
+/** 复用实际买方在售查找/详情入口及原版本，不读公开网页、RAG、旧列表缓存或营销归属。 */
+@Service
+public final class ListingBuyerMatchSource {
+    private final ListingDomainService domain;
+    private final JdbcTemplate jdbc;
+    private final ListingSourceProperties properties;
+    private final ObjectMapper json;
+    public ListingBuyerMatchSource(ListingDomainService domain,JdbcTemplate jdbc,ListingSourceProperties properties,ObjectMapper json){
+        this.domain=domain;this.jdbc=jdbc;this.properties=properties;this.json=json;
+    }
+    public ListingBuyerMatchRead.Reply read(RagContextAuthorizedBuyerMatchReadRequest request,Supplier<AuthRagPrincipal> scope){
+        if(request==null||scope==null)throw new RagException(RagErrorCode.INVALID_ARGUMENT);
+        try{
+            var principal=scope.get();
+            if(!"legacy-local".equals(properties.getProvider()))throw unavailable();
+            var query=request.query();
+            var criteria=json.createObjectNode().put("budgetUpperYuan",query.budgetUpperYuan());
+            criteria.putArray("regionRefs").add(query.districtCode());
+            if(query.bedrooms()!=null||query.livingRooms()!=null){
+                criteria.set("exactLayout",new MatchingHardCriteria.Layout(query.bedrooms(),query.livingRooms()).toJson(json));
+            }
+            long company=request.authorizationContext().companyId();
+            List<ListingSnapshotBatchReadItem> items=new ArrayList<>();
+            String next=null;
+            if(query.check()){
+                // 末时逐项读当前 prospect 真源：下架/主签约/删除/越域均不得回旧事实。
+                for(var expected:query.refs()){
+                    var actual=domain.findProspectListing(Long.parseLong(expected.listingRef().sourceId()));
+                    if(!eligible(actual,principal,company,criteria)){
+                        items.add(new ListingSnapshotBatchReadItem(expected.listingRef(),ListingSourceStatus.NOT_ACCESSIBLE,null));continue;
+                    }
+                    var snapshot=snapshot(actual);
+                    if(!expected.listingRef().equals(snapshot.listingRef()))throw unavailable();
+                    if(!expected.revision().equals(snapshot.revision())||!expected.contentHash().equals(snapshot.contentHash())){
+                        items.add(new ListingSnapshotBatchReadItem(expected.listingRef(),ListingSourceStatus.STALE,null));continue;
+                    }
+                    items.add(new ListingSnapshotBatchReadItem(snapshot.listingRef(),ListingSourceStatus.CURRENT,snapshot));
+                }
+            }else{
+                // 用原精确区码/元挂牌价 SQL 筛选和现有有界游标，不假设一页就是完整结果。
+                var page=domain.searchProspectListings(new ListingBuyerSearchQuery(query.districtCode(),null,null,null,null,
+                        null,new BigDecimal(query.budgetUpperYuan()),query.cursor(),ListingBuyerMatchRead.MAX_PAGE));
+                if(page==null||page.rows()==null||page.rows().size()>ListingBuyerMatchRead.MAX_PAGE)throw unavailable();
+                Set<Long> seen=new HashSet<>();
+                for(var row:page.rows()){
+                    if(row==null||row.getId()==null||row.getId()<=0||!seen.add(row.getId()))throw unavailable();
+                    if(!eligible(row,principal,company,criteria))continue;
+                    var snapshot=snapshot(row);
+                    items.add(new ListingSnapshotBatchReadItem(snapshot.listingRef(),ListingSourceStatus.CURRENT,snapshot));
+                }
+                next=page.nextCursor();
+            }
+            var current=scope.get();
+            if(!principal.userId().equals(current.userId())||principal.permissionRevision()!=current.permissionRevision()
+                    ||principal.credentialEpoch()!=current.credentialEpoch())throw new RagException(RagErrorCode.FORBIDDEN);
+            return new ListingBuyerMatchRead.Reply(request.requestId(),items,next);
+        }catch(RagException rejected){throw rejected;}
+        catch(RuntimeException failure){throw unavailable();}
+    }
+    private boolean eligible(ListingEntity row,AuthRagPrincipal principal,long company,com.fasterxml.jackson.databind.JsonNode criteria){
+        if(row==null||!ListingRagIdentity.canRead(principal,row))return false;
+        if(!sameCompany(row,company))return false;
+        // 原真实挂牌元值优先、存量明确旧万元按既有 Listing 转换，不从文字/价格分数猜。
+        return MatchingHardCriteria.accepts(criteria,row.getDistrictCode(),ListingConverter.askingPriceYuan(row),
+                MatchingHardCriteria.parseLayout(row.getLayout()));
+    }
+    private boolean sameCompany(ListingEntity row,long company){
+        var origins=jdbc.query("""
+                SELECT company_id FROM listing_registration_store_origin WHERE listing_id=?
+                UNION SELECT company_id FROM listing_registration_day_store_origin WHERE listing_id=?
+                """,(rs,n)->rs.getObject(1,Long.class),row.getId(),row.getId());
+        Set<Long> checked=new HashSet<>(origins);
+        if(row.getSellerFirstCompany()!=null)checked.add(row.getSellerFirstCompany());
+        // 旧资料没有可信公司事实/相互冲突时不猜；既有公开买方入口行为不变。
+        return checked.size()==1&&checked.contains(company);
+    }
+    private ListingSourceSnapshot snapshot(ListingEntity row){
+        if(row.getVersion()==null||row.getVersion()<0)throw unavailable();
+        var ref=new ListingRef("legacy-local",Long.toString(row.getId()));
+        Map<String,String> attrs=new HashMap<>();
+        put(attrs,"districtCode",row.getDistrictCode());put(attrs,"address",row.getAddress());put(attrs,"layout",row.getLayout());
+        attrs.put("status",row.getStatus());
+        if(!attrs.containsKey("districtCode"))throw unavailable();
+        BigDecimal price=ListingConverter.askingPriceYuan(row);
+        var facts=new ListingSnapshotFacts(row.getTitle(),ListingSnapshotFactory.decimal(row.getArea()),
+                new ListingMoney(ListingSnapshotFactory.decimal(price),"CNY",ListingMoney.Unit.YUAN),attrs,List.of());
+        return ListingSnapshotFactory.create(ref,"listing-v"+row.getVersion(),Instant.now(),
+                ListingDataMode.UNKNOWN,properties.getDatasetId(),facts);
+    }
+    private static void put(Map<String,String> attrs,String key,String value){if(value!=null&&!value.isBlank())attrs.put(key,value.strip());}
+    private static RagException unavailable(){return new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);}
+}

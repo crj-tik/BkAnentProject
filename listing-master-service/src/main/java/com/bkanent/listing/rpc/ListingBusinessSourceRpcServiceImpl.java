@@ -43,6 +43,19 @@ public class ListingBusinessSourceRpcServiceImpl implements ListingBusinessSourc
                         com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
     }
 
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private com.bkanent.listing.source.ListingBuyerMatchSource buyerMatchSource;
+
+    @Override
+    public com.bkanent.common.listing.ListingBuyerMatchRead.Reply buyerMatchRead(
+            com.bkanent.common.rag.RagContextAuthorizedBuyerMatchReadRequest request,RagAuthEnvelope authentication){
+        if(!authorizationProperties.isEnabled())throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
+        if(buyerMatchSource==null)throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+        var reply=buyerMatchSource.read(request,()->identity.verifyBuyerMatchReadContext(request,authentication,
+                authorizationProperties.decodedAuthorityPublicKeys()));
+        return identity.signBuyerMatchReply(reply,authentication);
+    }
+
     @Override
     public ListingBusinessResponse<ListingSourceSnapshot> search(
             RagAuthorizedListingBusinessSearchRequest request, RagAuthEnvelope authentication,

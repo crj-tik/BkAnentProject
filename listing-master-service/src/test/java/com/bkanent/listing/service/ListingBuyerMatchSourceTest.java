@@ -1,0 +1,140 @@
+package com.bkanent.listing.service;
+
+import com.bkanent.common.authz.*;
+import com.bkanent.common.listing.*;
+import com.bkanent.common.rag.*;
+import com.bkanent.common.security.ServiceIdentityCrypto;
+import com.bkanent.listing.config.ListingAuthorizationProperties;
+import com.bkanent.listing.config.ListingRagProperties;
+import com.bkanent.listing.rag.ListingRagIdentity;
+import com.bkanent.listing.rpc.ListingBusinessSourceRpcServiceImpl;
+import com.bkanent.listing.source.*;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.time.Instant;
+import java.util.*;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.support.StaticListableBeanFactory;
+import org.springframework.test.util.ReflectionTestUtils;
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.mock;
+
+/** 实际 H2/MyBatis prospect 查询+签名 RPC 入口；旧缓存或原不可用不能被当作本次候选。 */
+class ListingBuyerMatchSourceTest {
+    private static final String KEY="customer-read-current",SECRET="synthetic-customer-read-probe-012345678901",AUTH="auth-test";
+    private static final String DISTRICT="440106";
+    private final ObjectMapper json=new ObjectMapper();
+    record Execution(AuthorizationContext context,AuthzFreshness freshness){}
+    private Execution execution(KeyPair key,List<String> operations,long company,AuthorizationStatus status){
+        long now=Instant.now().getEpochSecond();
+        String nonce=Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]),hash="a".repeat(64);
+        var context=AuthzSignature.sign(new AuthorizationContext("42",10,1,hash,operations,"agent-service","parent-req",
+                "run-23","session-23","b".repeat(64),"c".repeat(64),nonce,now,now+60,now+120,
+                Map.of("BROKER",41L,AuthzContract.COMPANY_IDENTITY,company),"Ed25519",AUTH,null),key.getPrivate());
+        var fresh=AuthzSignature.sign(new AuthzFreshness("42",10,1,status,hash,now,now+30,nonce,"Ed25519",AUTH,null),key.getPrivate());
+        return new Execution(context,fresh);
+    }
+    private RagContextAuthorizedBuyerMatchReadRequest request(Execution e,ListingBuyerMatchRead.Query q){
+        return new RagContextAuthorizedBuyerMatchReadRequest(1,UUID.randomUUID().toString(),33L,"customer.match.own",q,e.context(),e.freshness());
+    }
+    private RagAuthEnvelope sign(RagContextAuthorizedBuyerMatchReadRequest r){
+        long now=Instant.now().getEpochSecond();
+        return RagRequestSigner.sign(new RagAuthEnvelope(1,KEY,"listing-master-service","customer-service",RagOperation.READ,
+                r.requestId(),RagCanonicalHash.requestHash(r),RagActorMode.USER,r.authorizationContext().actorId(),now,
+                Math.min(now+15,r.freshness().notAfterEpochSecond()),null,null),SECRET.getBytes(StandardCharsets.UTF_8));
+    }
+    private ListingBusinessSourceRpcServiceImpl rpc(ListingMybatisH2Fixture f,KeyPair key){
+        var props=new ListingRagProperties();var trusted=new ListingRagProperties.TrustedCaller();
+        trusted.setCallerService("customer-service");trusted.setSecret(SECRET);props.setTrustedCallers(Map.of(KEY,trusted));
+        var identity=new ListingRagIdentity(props,new StaticListableBeanFactory().getBeanProvider(com.bkanent.common.rpc.RagPrincipalRpcService.class));
+        var auth=new ListingAuthorizationProperties();auth.setEnabled(true);auth.setAuthorityPublicKeys(Map.of(AUTH,ServiceIdentityCrypto.encodePublicKey(key.getPublic())));
+        var rpc=new ListingBusinessSourceRpcServiceImpl(identity,auth,mock(ListingBusinessSourceService.class),mock(ListingMarketingCandidateService.class),json);
+        ReflectionTestUtils.setField(rpc,"buyerMatchSource",new ListingBuyerMatchSource(f.newDomainService(),f.jdbc,new ListingSourceProperties(),json));
+        return rpc;
+    }
+    private void row(ListingMybatisH2Fixture f,long id,String status,String district,String layout,BigDecimal yuan,BigDecimal wan,Long company,int deleted){
+        f.insertListing(id,9L,status,"2026-11-05 10:00:00",BigDecimal.valueOf(100),yuan,wan,district,"合成项目",layout,deleted);
+        if(company!=null)f.jdbc.update("UPDATE listing_info SET seller_first_company=? WHERE id=?",company,id);
+    }
+    private ListingBuyerMatchRead.Query query(List<ListingBuyerMatchRead.Expected> refs,String cursor){
+        return new ListingBuyerMatchRead.Query(DISTRICT,"3000000",cursor,3,2,refs);
+    }
+    private ListingBuyerMatchRead.Reply read(ListingMybatisH2Fixture f,ListingBusinessSourceRpcServiceImpl rpc,Execution e,ListingBuyerMatchRead.Query q){
+        f.clearMapperSessionCache();
+        var r=request(e,q);var reply=rpc.buyerMatchRead(r,sign(r));
+        assertEquals(r.requestId(),reply.requestId());assertNotNull(reply.proof());
+        assertDoesNotThrow(()->RagRequestSigner.verify(reply.proof(),RagCanonicalHash.buyerMatchReplyHash(RagCanonicalHash.requestHash(r),reply),
+                "customer-service",RagOperation.READ,r.requestId(),null,new RagSigningKey(KEY,"listing-master-service",null,Set.of(RagOperation.READ),SECRET.getBytes(StandardCharsets.UTF_8)),Instant.now()));
+        return reply;
+    }
+    @Test void signedProspectReadAndCurrentRecheckExcludeAllUnavailableAndStaleFacts() throws Exception{
+        try(var f=new ListingMybatisH2Fixture()){
+            f.jdbc.execute("CREATE TABLE listing_registration_store_origin(listing_id BIGINT PRIMARY KEY,company_id BIGINT NOT NULL)");
+            f.jdbc.execute("CREATE TABLE listing_registration_day_store_origin(listing_id BIGINT PRIMARY KEY,company_id BIGINT NOT NULL)");
+            var cap=new BigDecimal("3000000");var lo=new BigDecimal("2500000");var key=KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+            for(long id:new long[]{1,2,3,4,13,14,16})row(f,id,"ON_SALE",DISTRICT,"三房两厅",lo,BigDecimal.valueOf(250),50L,0);
+            row(f,5,"ON_SALE",DISTRICT,"三房两厅",new BigDecimal("3100000"),BigDecimal.valueOf(310),50L,0);
+            row(f,6,"ON_SALE","440105","三房两厅",lo,BigDecimal.valueOf(250),50L,0);
+            row(f,7,"ON_SALE",DISTRICT,"两房两厅",lo,BigDecimal.valueOf(250),50L,0);
+            row(f,8,"ON_SALE",DISTRICT,"三房",lo,BigDecimal.valueOf(250),50L,0);
+            row(f,9,"ON_SALE",DISTRICT,"3室2厅",null,BigDecimal.valueOf(300),null,0);
+            f.jdbc.update("INSERT INTO listing_registration_store_origin VALUES(9,50)");
+            row(f,10,"ON_SALE",DISTRICT,"三房两厅",lo,BigDecimal.valueOf(250),51L,0);
+            row(f,11,"ON_SALE",DISTRICT,"三房两厅",lo,BigDecimal.valueOf(250),null,0);
+            row(f,12,"ON_SALE",DISTRICT,"三房两厅",lo,BigDecimal.valueOf(250),50L,0);
+            f.jdbc.update("INSERT INTO listing_registration_day_store_origin VALUES(12,51)");
+            var rpc=rpc(f,key);var good=execution(key,List.of("customer.match.own","listing.read"),50,AuthorizationStatus.ACTIVE);
+            var first=read(f,rpc,good,query(List.of(),null));
+            var ids=first.items().stream().map(x->Long.parseLong(x.listingRef().sourceId())).collect(java.util.stream.Collectors.toSet());
+            assertEquals(Set.of(1L,2L,3L,4L,9L,13L,14L,16L),ids);
+            var old=first.items().stream().filter(x->x.listingRef().sourceId().equals("9")).findFirst().orElseThrow().snapshot();
+            assertEquals(cap,new BigDecimal(old.facts().totalPrice().amount()));assertEquals("listing-v0",old.revision());
+            assertEquals(DISTRICT,old.facts().attributes().get("districtCode"));
+            for(var item:first.items()){
+                assertEquals(ListingSourceStatus.CURRENT,item.status());
+                assertNotNull(item.snapshot().observedAt());assertEquals(64,item.snapshot().contentHash().length());
+                assertFalse(item.snapshot().facts().attributes().containsKey("ownerName"));
+            }
+            f.jdbc.update("UPDATE listing_info SET status='OFFLINE' WHERE id=2");
+            f.jdbc.update("UPDATE listing_info SET status='SOLD' WHERE id=3");
+            f.jdbc.update("UPDATE listing_info SET deleted=1 WHERE id=4");
+            f.jdbc.update("UPDATE listing_info SET asking_price_yuan=2400000 WHERE id=13"); // 即便原版本未改变，实际内容摘要变化
+            f.jdbc.update("UPDATE listing_info SET version=1 WHERE id=14");
+            seedApproved(f,16);
+            var refs=first.items().stream().map(x->new ListingBuyerMatchRead.Expected(x.listingRef(),x.snapshot().revision(),x.snapshot().contentHash())).toList();
+            var check=read(f,rpc,good,query(refs,null));
+            var statuses=new HashMap<String,ListingSourceStatus>();for(var item:check.items())statuses.put(item.listingRef().sourceId(),item.status());
+            assertEquals(ListingSourceStatus.CURRENT,statuses.get("1"));assertEquals(ListingSourceStatus.CURRENT,statuses.get("9"));
+            for(String id:List.of("2","3","4","16"))assertEquals(ListingSourceStatus.NOT_ACCESSIBLE,statuses.get(id));
+            for(String id:List.of("13","14"))assertEquals(ListingSourceStatus.STALE,statuses.get(id));
+            assertTrue(check.items().stream().filter(x->x.status()!=ListingSourceStatus.CURRENT).allMatch(x->x.snapshot()==null));
+            assertThrows(RagException.class,()->read(f,rpc,execution(key,List.of("customer.match.own"),50,AuthorizationStatus.ACTIVE),query(refs,null)));
+            assertThrows(RagException.class,()->read(f,rpc,execution(key,List.of("listing.read.all","customer.read.all"),50,AuthorizationStatus.ACTIVE),query(refs,null)));
+            assertThrows(RagException.class,()->read(f,rpc,execution(key,List.of("customer.match.own","listing.read"),50,AuthorizationStatus.DISABLED),query(refs,null)));
+            var otherCompany=read(f,rpc,execution(key,List.of("customer.match.own","listing.read.all"),51,AuthorizationStatus.ACTIVE),query(refs,null));
+            assertTrue(otherCompany.items().stream().allMatch(x->x.status()==ListingSourceStatus.NOT_ACCESSIBLE));
+            var newer=request(good,query(refs,null));
+            assertThrows(RagException.class,()->RagRequestSigner.verify(check.proof(),RagCanonicalHash.buyerMatchReplyHash(RagCanonicalHash.requestHash(newer),check),
+                    "customer-service",RagOperation.READ,newer.requestId(),null,new RagSigningKey(KEY,"listing-master-service",null,Set.of(RagOperation.READ),SECRET.getBytes(StandardCharsets.UTF_8)),Instant.now()));
+            assertEquals(1,f.jdbc.queryForObject("SELECT COUNT(*) FROM listing_signing_primary_hold",Integer.class));
+            System.out.println("CUSTOMER23_REAL_LISTING_MYBATIS_PROSPECT_SIGNED_RECHECK_OFFLINE_SOLD_DELETED_APPROVED_STALE_REVOKED_OK");
+        }
+    }
+    private void seedApproved(ListingMybatisH2Fixture f,long id){
+        String d=UUID.randomUUID().toString(),s=UUID.randomUUID().toString(),h=UUID.randomUUID().toString();
+        f.jdbc.update("""
+                INSERT INTO listing_signing_draft(draft_id,listing_id,listing_version,buyer_profile_id,seller_profile_id,
+                  actor_user_id,broker_id,request_id,created_ms) VALUES (?,?,0,9,901,42,41,?,1)
+                """,d,id,"draft"+id);
+        f.jdbc.update("""
+                INSERT INTO listing_signing_registration(signing_id,draft_id,initial_hold_id,actor_user_id,request_id,
+                  request_hash,signed_at_ms,declared_price_yuan,declared_evidence,buyer_attestation_id,buyer_identity_revision,
+                  seller_attestation_id,seller_identity_revision,registered_ms,status,registration_revision)
+                VALUES (?,?,?,42,?,?,1,100,'synthetic',?,1,?,1,1,'APPROVED',2)
+                """,s,d,h,"registration"+id,new byte[32],d,d);
+        f.jdbc.update("INSERT INTO listing_signing_primary_hold(listing_id,hold_id,signing_id,held_ms) VALUES (?,?,?,1)",id,h,s);
+    }
+}
