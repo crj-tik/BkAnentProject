@@ -2,6 +2,7 @@ package com.bkanent.customer.a2a;
 
 import com.bkanent.common.a2a.A2aCredentialContext;
 import com.bkanent.common.a2a.workflow.MatchingHardCriteria;
+import com.bkanent.common.a2a.workflow.MatchingSoftPreferences;
 import com.bkanent.common.listing.*;
 import com.bkanent.common.rag.RagErrorCode;
 import com.bkanent.common.rag.RagException;
@@ -11,12 +12,12 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.HashSet;
-import java.util.LinkedHashMap;
+
 import java.util.List;
 import java.util.Set;
 import org.springframework.stereotype.Component;
 
-/** 同一匹配动作只读准备实际候选，尚不排序、不写业务匹配记录。 */
+/** 同一匹配动作只读准备实际候选与软偏好排序，不写业务匹配记录。 */
 @Component
 public final class CustomerMatchingCandidateService implements CustomerMatchingWorkflowHandler.CandidateProvider {
     // 当前签名窗口内的资源保护；触及技术上限明确失败，不截断为成功/零候选。
@@ -72,7 +73,7 @@ public final class CustomerMatchingCandidateService implements CustomerMatchingW
             }
         }
         lease.verify();
-        return new Prepared(List.copyOf(ready));
+        return rank(ready,criteria);
     }
     private record RegionBatch(String region,List<ListingSourceSnapshot> rows){}
     private static void requireHard(ListingSourceSnapshot snapshot,String region,JsonNode criteria){
@@ -107,20 +108,41 @@ public final class CustomerMatchingCandidateService implements CustomerMatchingW
         if(wanted.has("livingRooms"))reason+="；"+wanted.path("livingRooms").intValue()+" 厅符合明确要求";
         return new Candidate(snap,reason);
     }
-    public record Prepared(List<Candidate> candidates) {
-        public Prepared {candidates=List.copyOf(candidates);}
+    /** 仅已通过硬条件及末时真实复查的候选参与；无真实评分源不生成数值。 */
+    public static Prepared rank(List<Candidate> ready,JsonNode criteria){
+        var keys=new ArrayList<MatchingSoftPreferences.RankKey<RankedCandidate>>();
+        var seen=new HashSet<ListingRef>();
+        for(var candidate:ready){
+            var snap=candidate.snapshot();
+            requireHard(snap,snap.facts().attributes().get("districtCode"),criteria);
+            if(!seen.add(snap.listingRef()))throw unavailable();
+            var evaluation=MatchingSoftPreferences.evaluate(criteria,snap.facts().attributes().get("layout"),snap.facts().areaSquareMetres());
+            var ranked=new RankedCandidate(candidate,evaluation,null);
+            keys.add(new MatchingSoftPreferences.RankKey<>(ranked,evaluation,null,snap.listingRef().sourceSystem(),snap.listingRef().sourceId()));
+        }
+        // 先遍历全部有权已复查候选，再按原结果合同取最多十套；绝不在搜索技术层先截断。
+        var ordered=MatchingSoftPreferences.ordered(keys).stream().limit(10).map(MatchingSoftPreferences.RankKey::value).toList();
+        return new Prepared(List.copyOf(ready),ordered);
+    }
+    public record RankedCandidate(Candidate candidate,MatchingSoftPreferences.Evaluation evaluation,Integer score){
+        public ObjectNode item(ObjectMapper json){
+            var result=candidate.item(json);
+            result.put("matchTier",evaluation.tier());
+            result.put("matchReason",candidate.hardReason()+evaluation.reasonSuffix());
+            result.set("preferenceDifferences",evaluation.jsonDifferences(json));
+            if(score!=null)result.put("matchScore",score);
+            return result;
+        }
+    }
+    /** 后续真实持久结果只准交付本次确定的同版排序及实际差异，不得自行替换或重排。 */
+    public record Prepared(List<Candidate> candidates,List<RankedCandidate> ranked) {
+        public Prepared {candidates=List.copyOf(candidates);ranked=List.copyOf(ranked);}
         public void requireCompleted(ObjectMapper json,JsonNode actual){
-            var byId=new LinkedHashMap<ListingRef,Candidate>();
-            for(var c:candidates)if(byId.put(c.snapshot().listingRef(),c)!=null)throw unavailable();
-            if("NO_MATCH".equals(actual.path("outcome").textValue())&&!candidates.isEmpty())throw unavailable();
-            Set<ListingRef> used=new HashSet<>();
-            for(var item:actual.path("matches")){
-                var ref=new ListingRef(item.at("/listingRef/sourceSystem").textValue(),item.at("/listingRef/sourceId").textValue());
-                var candidate=byId.get(ref);if(candidate==null||!used.add(ref))throw unavailable();
-                var base=candidate.item(json);
-                for(String field:List.of("listingRef","listingVersion","observedAt","listingStatus","regionRef","summary","layoutFacts","matchReason"))
-                    if(!base.path(field).equals(item.path(field)))throw unavailable();
-            }
+            var matches=actual.path("matches");
+            if(!matches.isArray()||matches.size()!=ranked.size()
+                    ||ranked.isEmpty()&&!"NO_MATCH".equals(actual.path("outcome").textValue())
+                    ||!ranked.isEmpty()&&!"MATCHED".equals(actual.path("outcome").textValue()))throw unavailable();
+            for(int i=0;i<ranked.size();i++)if(!ranked.get(i).item(json).equals(matches.get(i)))throw unavailable();
         }
     }
     private static RagException unavailable(){return new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);}

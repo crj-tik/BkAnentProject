@@ -190,6 +190,7 @@ public final class WorkflowContractRegistry {
                         var effective=result.at("/payload/effectiveCriteria");
                         MatchingHardCriteria.requirePreservedInput(expected,effective);
                         MatchingHardCriteria.requireCompletedMatches(effective,result.path("payload"));
+                        MatchingSoftPreferences.requireResult(effective,result.path("payload"));
                     }else if("WAITING_HUMAN".equals(result.path("status").textValue())){
                         var wait=result.path("payload");
                         match(expected,"customerId",wait.path("subject"),"resourceId");

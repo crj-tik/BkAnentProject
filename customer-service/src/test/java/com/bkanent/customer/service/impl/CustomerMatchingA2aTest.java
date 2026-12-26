@@ -163,18 +163,32 @@ class CustomerMatchingA2aTest {
                         .put("matchRecordId","controlled-fixture-record-"+call);
                 var matches=result.putArray("matches");
                 if(call==1){assertTrue(prepared.candidates().isEmpty());result.put("reason","受控成功零候选");}
-                else{
+                else if(call<=7){
                     assertEquals(1,prepared.candidates().size(),"下架/陈旧两条不得交付");
-                    var candidate=prepared.candidates().get(0);
-                    var item=candidate.item(json);matches.add(item);item.put("matchTier","EXACT_PREFERENCES");item.putArray("preferenceDifferences");
+                    var item=prepared.ranked().get(0).item(json);matches.add(item);
                     assertEquals("91",item.at("/listingRef/sourceId").textValue());
                     assertEquals("listing-v5",item.path("listingVersion").textValue());
                     assertTrue(item.path("matchReason").textValue().contains("不超过预算上限"));
-                    // 保留原严格结果及硬条件的反例。
+                    assertFalse(item.has("matchScore"));
                     if(call==3)result.remove("matchRecordId");
                     if(call==4)((ObjectNode)item.path("summary")).put("askingPriceYuan","1000001");
                     if(call==5)item.put("regionRef","440105");
                     if(call==6)item.putObject("layoutFacts").put("bedrooms",2).put("livingRooms",2);
+                }else{
+                    assertEquals(3,prepared.candidates().size());
+                    prepared.ranked().forEach(r->matches.add(r.item(json)));
+                    assertEquals("91",matches.get(0).at("/listingRef/sourceId").textValue());
+                    assertEquals("EXACT_PREFERENCES",matches.get(0).path("matchTier").textValue());
+                    assertEquals("RELAXED_PREFERENCES",matches.get(1).path("matchTier").textValue());
+                    assertEquals("80",matches.get(1).at("/preferenceDifferences/0/actual").textValue());
+                    assertTrue(matches.get(2).at("/preferenceDifferences/0/actual").isNull());
+                    if(call==9){
+                        // 受控错误完成者为放宽候选塞高分、完全候选塞低分并倒置，原动作必须拒绝。
+                        ((ObjectNode)matches.get(0)).put("matchScore",50);
+                        ((ObjectNode)matches.get(1)).put("matchScore",99);
+                        var exact=matches.remove(0);matches.insert(1,exact);
+                    }
+                    if(call==10){var lie=(ObjectNode)matches.get(2);lie.put("matchTier","EXACT_PREFERENCES");lie.putArray("preferenceDifferences");}
                 }
                 result.set("effectiveCriteria",criteria);return result;
             });
@@ -203,11 +217,29 @@ class CustomerMatchingA2aTest {
             assertEquals("SUCCEEDED",actualArchive.path("status").textValue());
             assertEquals("3000000",actualArchive.at("/payload/effectiveCriteria/budgetUpperYuan").textValue());
             assertTrue(actualArchive.at("/payload/effectiveCriteria/provenanceRefs/0").textValue().startsWith("archive:1:3:"));
-            assertEquals(7,count.get());
-            assertEquals(22,jdbc.queryForObject("SELECT COUNT(*) FROM a2a_task_owner",Integer.class));
+            mode.set("RANKING");
+            for(int i=8;i<=10;i++){
+                var rank=request("1",true);
+                var criteria=(ObjectNode)rank.at("/payload/criteria");
+                criteria.put("preferredLayout","三房两厅").putObject("preferredArea").put("minimumSquareMetres","90").put("maximumSquareMetres","110");
+                var answer=send(official,authority,agent,rank,"customer.match.own");
+                if(i==8){
+                    assertEquals("SUCCEEDED",answer.path("status").textValue());
+                    assertEquals("91",answer.at("/payload/matches/0/listingRef/sourceId").textValue());
+                    assertEquals("RELAXED_PREFERENCES",answer.at("/payload/matches/1/matchTier").textValue());
+                    assertEquals("80",answer.at("/payload/matches/1/preferenceDifferences/0/actual").textValue());
+                    assertTrue(answer.at("/payload/matches/2/preferenceDifferences/0/actual").isNull());
+                    assertFalse(answer.at("/payload/matches/0").has("matchScore"));
+                }else{
+                    assertEquals("FAILED",answer.path("status").textValue());
+                    assertFalse(answer.path("payload").has("matches"));
+                }
+            }
+            assertEquals(10,count.get());
+            assertEquals(25,jdbc.queryForObject("SELECT COUNT(*) FROM a2a_task_owner",Integer.class));
             verifyNoInteractions(listings);
             assertEquals(4,jdbc.queryForObject("SELECT COUNT(*) FROM customer_profile_role",Integer.class));
-            System.out.println("CUSTOMER23_REAL_SIGNED_SDK_ORIGINAL_SOURCE_PAGE_RECHECK_PROOF_NO_OLD_CACHE_AND_ROLE_SCOPE_OK");
+            System.out.println("CUSTOMER24_REAL_SDK_ACTUAL_CANDIDATE_RANK_EXACT_FIRST_UNKNOWN_DIFFERENCE_AND_FALSE_SCORE_DENIED_OK");
         });
     }
 
@@ -229,7 +261,7 @@ class CustomerMatchingA2aTest {
                 for(var expected:q.refs()){
                     String id=expected.listingRef().sourceId();
                     if("UNAVAILABLE".equals(mode)){items.add(new com.bkanent.common.listing.ListingSnapshotBatchReadItem(expected.listingRef(),com.bkanent.common.listing.ListingSourceStatus.UNAVAILABLE,null));continue;}
-                    if(!"91".equals(id)){
+                    if(!"91".equals(id)&&!("RANKING".equals(mode)&&List.of("94","95").contains(id))){
                         items.add(new com.bkanent.common.listing.ListingSnapshotBatchReadItem(expected.listingRef(),
                                 "92".equals(id)?com.bkanent.common.listing.ListingSourceStatus.NOT_ACCESSIBLE:com.bkanent.common.listing.ListingSourceStatus.STALE,null));continue;
                     }
@@ -238,7 +270,9 @@ class CustomerMatchingA2aTest {
                     items.add(new com.bkanent.common.listing.ListingSnapshotBatchReadItem(actual.listingRef(),com.bkanent.common.listing.ListingSourceStatus.CURRENT,actual));
                 }
             }else{
-                List<String> ids=q.cursor()==null?List.of("91"):List.of("92","93");
+                List<String> ids;
+                if("RANKING".equals(mode))ids=q.cursor()==null?List.of("94","95"):List.of("91","92","93");
+                else ids=q.cursor()==null?List.of("91"):List.of("92","93");
                 if(q.cursor()==null)next="controlled-next";
                 for(String id:ids){
                     var actual=controlledSnapshot(id,q);
@@ -256,7 +290,8 @@ class CustomerMatchingA2aTest {
     private com.bkanent.common.listing.ListingSourceSnapshot controlledSnapshot(String id,com.bkanent.common.listing.ListingBuyerMatchRead.Query query){
         var ref=new com.bkanent.common.listing.ListingRef("legacy-local",id);
         String price="3000000".equals(query.budgetUpperYuan())?"3000000":"900000";
-        var facts=new com.bkanent.common.listing.ListingSnapshotFacts("合成房源","100",new com.bkanent.common.listing.ListingMoney(price,"CNY",com.bkanent.common.listing.ListingMoney.Unit.YUAN),
+        String area="94".equals(id)?"80":"95".equals(id)?null:"100";
+        var facts=new com.bkanent.common.listing.ListingSnapshotFacts("合成房源",area,new com.bkanent.common.listing.ListingMoney(price,"CNY",com.bkanent.common.listing.ListingMoney.Unit.YUAN),
                 Map.of("districtCode",query.districtCode(),"layout","三房两厅","status","ON_SALE","address","合成地址"),List.of());
         return com.bkanent.common.listing.ListingSnapshotFactory.create(ref,"listing-v5",Instant.now(),
                 com.bkanent.common.listing.ListingDataMode.UNKNOWN,"legacy-local",facts);

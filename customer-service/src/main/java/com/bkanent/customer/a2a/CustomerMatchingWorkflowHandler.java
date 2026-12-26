@@ -118,7 +118,7 @@ public final class CustomerMatchingWorkflowHandler implements A2aTerminalAction 
                     throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
                 var source=facts.getIfAvailable();
                 if(source==null){
-                    failure(result,"MATCHING_RECORD_NOT_READY","实际候选已核对，正式匹配结果生成与记录尚未接通","NONE");
+                    failure(result,"MATCHING_RECORD_NOT_READY","实际候选已核对并完成软偏好排序，正式匹配业务记录尚未接通","NONE");
                 }else{
                     var actual=source.complete(customerId,roleVersion,criteria.deepCopy(),prepared);
                     if(actual==null)throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
