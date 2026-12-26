@@ -598,6 +598,7 @@ class MarketingHrBatchProgressTest {
         System.out.println("HR_REAL_CENTRAL_COMMITTED_DOMAIN_EXACT_SCOPE_AFTER_ORIGINAL_EXPIRY_NO_NEW_AUTH_OR_EFFECT_OK");
         var localResults=new HashMap<String,HrHandoffCommittedPageHandler.LocalResult>();var effectWrites=new java.util.concurrent.atomic.AtomicInteger();
         var effectPorts=new EnumMap<Domain,HrHandoffCommittedPageRpc>(Domain.class);
+        var listingAvailable=new java.util.concurrent.atomic.AtomicBoolean(true);
         for(var d0:Domain.values()){
             var domainHandler=new HrHandoffCommittedPageHandler(d0,marketPin,authPin,domains.get(d0),domainKeys.get(d0).getPrivate(),lateClock,lateState,
                     (q,current)->localResults.get(q.page().digest()),(q,current)->{
@@ -608,8 +609,15 @@ class MarketingHrBatchProgressTest {
                 localResults.put(p0.digest(),result);effectWrites.incrementAndGet();return result;
             });
             effectPorts.put(d0,new HrHandoffCommittedPageRpc(){
-                public View observe(Command q){return domainHandler.observe(q);}
-                public View apply(Command q){var v=domainHandler.apply(q);return effectWrites.get()==1?null:v;}
+                public View observe(Command q){
+                    if(d0==Domain.LISTING&&!listingAvailable.get())throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+                    return domainHandler.observe(q);
+                }
+                public View apply(Command q){
+                    // 域不可用时连观察都未获确认，不允许把未知认作空项或重发原操作。
+                    assertTrue(d0!=Domain.LISTING||listingAvailable.get());
+                    var v=domainHandler.apply(q);return effectWrites.get()==1?null:v;
+                }
             });
         }
         int actionCount=jdbc.queryForObject("SELECT COUNT(*) FROM marketing_hr_case_user_action WHERE case_ref=?",Integer.class,thirdTarget.source().caseRef().toString());
@@ -618,10 +626,40 @@ class MarketingHrBatchProgressTest {
         assertEquals(0,jdbc.queryForObject("SELECT COUNT(*) FROM marketing_hr_case_committed_progress",Integer.class));
         var committedCold=new MarketingHrPagedCommittedDriver(new MarketingHrCaseLedger(jdbc,thirdTarget.source().company()),effectPorts,domains,marketPin,authPin,marketKey.getPrivate(),lateClock);
         assertEquals(MarketingHrPagedCommittedDriver.Stage.PAGE_RECORDED,committedCold.advance(thirdTarget).stage());assertEquals(1,effectWrites.get());
-        for(int i=1;i<thirdPageCount;i++){
-            assertEquals(MarketingHrPagedCommittedDriver.Stage.PAGE_RECORDED,committedCold.advance(thirdTarget).stage());
+        // Customer真实中央回执已入账后，下一域暂不可用；原已完成域、原审批及回执不得重做或当作全案办结。
+        int pagesRecorded=1;
+        while(!coldFinalLedger.receipts(thirdTarget,Effect.EFFECTIVE).containsKey(Domain.CUSTOMER)){
+            assertTrue(pagesRecorded<thirdPageCount);
+            assertEquals(Domain.CUSTOMER,committedCold.advance(thirdTarget).active());
+            pagesRecorded++;
+        }
+        var completedCustomer=Map.copyOf(coldFinalLedger.receipts(thirdTarget,Effect.EFFECTIVE));
+        assertEquals(Set.of(Domain.CUSTOMER),completedCustomer.keySet());
+        int beforeUnavailable=effectWrites.get();
+        int beforeJournal=jdbc.queryForObject("SELECT COUNT(*) FROM marketing_hr_case_committed_progress",Integer.class);
+        var beforeActions=jdbc.queryForList("SELECT * FROM marketing_hr_case_user_action WHERE case_ref=? ORDER BY action_name",thirdTarget.source().caseRef().toString());
+        listingAvailable.set(false);
+        assertEquals(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE,assertThrows(AuthzException.class,()->committedCold.advance(thirdTarget)).code());
+        var interruptedLedger=new MarketingHrCaseLedger(jdbc,thirdTarget.source().company());
+        assertEquals(MarketingHrCaseLedger.Phase.APPLYING,interruptedLedger.current(thirdTarget).phase());
+        assertEquals(completedCustomer,interruptedLedger.receipts(thirdTarget,Effect.EFFECTIVE));
+        assertEquals(beforeUnavailable,effectWrites.get());
+        assertEquals(beforeJournal,jdbc.queryForObject("SELECT COUNT(*) FROM marketing_hr_case_committed_progress",Integer.class));
+        assertTrue(beforeActions.equals(jdbc.queryForList("SELECT * FROM marketing_hr_case_user_action WHERE case_ref=? ORDER BY action_name",thirdTarget.source().caseRef().toString())), "原人动作记录所有字段必须不变");
+        assertFalse(interruptedLedger.effectiveFor(thirdTarget,Domain.CUSTOMER,completedCustomer.get(Domain.CUSTOMER)));
+        assertTrue(scanned(interruptedLedger,thirdTarget.source().caseRef(),true));
+        var resumed=new MarketingHrPagedCommittedDriver(interruptedLedger,effectPorts,domains,marketPin,authPin,marketKey.getPrivate(),lateClock);
+        listingAvailable.set(true);
+        assertEquals(Domain.LISTING,resumed.advance(thirdTarget).active());
+        pagesRecorded++;
+        assertEquals(beforeUnavailable+1,effectWrites.get());
+        assertEquals(completedCustomer.get(Domain.CUSTOMER),interruptedLedger.receipts(thirdTarget,Effect.EFFECTIVE).get(Domain.CUSTOMER));
+        for(int i=pagesRecorded;i<thirdPageCount;i++){
+            assertEquals(MarketingHrPagedCommittedDriver.Stage.PAGE_RECORDED,resumed.advance(thirdTarget).stage());
             if(i+1<thirdPageCount)assertEquals(MarketingHrCaseLedger.Phase.APPLYING,coldFinalLedger.current(thirdTarget).phase());
         }
+        assertTrue(beforeActions.equals(jdbc.queryForList("SELECT * FROM marketing_hr_case_user_action WHERE case_ref=? ORDER BY action_name",thirdTarget.source().caseRef().toString())), "原人动作记录所有字段必须不变");
+        System.out.println("HR112_CENTRAL_REAL_RECEIPT_DOMAIN_UNAVAILABLE_COLD_RESUME_ORIGINAL_ONLY_NO_DUPLICATE_OK");
         assertEquals(MarketingHrPagedCommittedDriver.Stage.COMPLETE,committedCold.advance(thirdTarget).stage());
         assertEquals(MarketingHrPagedCommittedDriver.Stage.COMPLETE,committedCold.advance(thirdTarget).stage());
         assertEquals(thirdPageCount,effectWrites.get());

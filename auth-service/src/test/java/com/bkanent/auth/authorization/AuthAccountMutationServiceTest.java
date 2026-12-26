@@ -155,6 +155,45 @@ class AuthAccountMutationServiceTest {
     }
 
     @Test
+    void realAccountDisableDoesNotRequireAnEmployeeHandoffWorkflow() throws Exception {
+        // 独立安全停权沿原账号管理入口，合成管理员经现行角色明确取得原用户管理权限。
+        jdbc.update("INSERT INTO auth_role(role_code,role_name,active,assignable,deleted,role_type) "
+                + "VALUES ('PLATFORM_ADMIN','平台管理员',1,0,0,'MANAGEMENT')");
+        jdbc.update("INSERT INTO auth_role_permission(role_id,permission_code) "
+                + "SELECT id,'auth.users.manage' FROM auth_role WHERE role_code='PLATFORM_ADMIN'");
+        jdbc.update("INSERT INTO auth_user_role(user_id,role_id,active) SELECT 2,id,1 FROM auth_role WHERE role_code='PLATFORM_ADMIN'");
+        jdbc.update("UPDATE auth_authorization_policy SET role_only_mode=1 WHERE policy_id=1");
+        var original=controller.login(new AuthLoginRequest("broker01", "correct-password", null));
+        assertTrue(original.success());
+        assertNotNull(rpc.resolvePrincipal(original.data().accessToken()));
+        long priorEpoch=repository.currentVersion(1).orElseThrow().credentialEpoch();
+        long priorRevision=repository.currentVersion(1).orElseThrow().permissionRevision();
+
+        var admin=controller.login(new AuthLoginRequest("admin01","correct-password",null));
+        assertTrue(admin.success());
+        mvc.perform(put("/auth/users/1").header("Authorization","Bearer "+admin.data().accessToken())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"displayName\":\"Broker Demo\",\"roleCode\":\"BROKER\",\"tenantCode\":\"local-demo\",\"accountStatus\":\"DISABLED\"}"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.accountStatus").value("DISABLED"));
+        var current=repository.currentVersion(1).orElseThrow();
+        assertEquals("DISABLED",current.status());
+        assertEquals(priorEpoch+1,current.credentialEpoch());
+        assertEquals(priorRevision+1,current.permissionRevision());
+        // 原签名解析不是鉴权；实际当前账号 HTTP、RPC 和权限源均拒绝已停权用户。
+        assertNull(rpc.resolvePrincipal(original.data().accessToken()));
+        assertFalse(rpc.hasPermission(1L,"listing.read"));
+        mvc.perform(get("/auth/me").header("Authorization","Bearer "+original.data().accessToken()))
+                .andExpect(status().isUnauthorized());
+        assertFalse(controller.refresh(new AuthRefreshRequest(original.data().refreshToken())).success());
+        assertFalse(controller.login(new AuthLoginRequest("broker01","correct-password",null)).success());
+        assertEquals(java.util.List.of("BROKER"),mutations.roles(1));
+        assertEquals(1,jdbc.queryForObject("SELECT COUNT(*) FROM auth_authorization_outbox",Integer.class));
+        assertEquals(1,jdbc.queryForObject("SELECT COUNT(*) FROM auth_authorization_audit WHERE actor_id=2",Integer.class));
+        // 未接入HR或交接账本仍可独立安全停权；这一事实不是任何业务交接回执。
+        System.out.println("HR112_REAL_AUTH_HTTP_INDEPENDENT_DISABLE_EXISTING_ACTOR_AND_TOKENS_INVALIDATED_OK");
+    }
+
+    @Test
     void selfDisableDeleteAndLastBusinessAdminAreRejectedAtomically() {
         long revision = repository.currentVersion(2).orElseThrow().permissionRevision();
         assertThrows(UserManagementException.class, () -> management.updateUser(tokens.issueAccessToken(account(2)), 2, 2,
