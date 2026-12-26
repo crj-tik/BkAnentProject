@@ -21,6 +21,7 @@ import org.springframework.context.annotation.AnnotationConfigApplicationContext
 import org.springframework.core.io.FileSystemResource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.mock.env.MockEnvironment;
 import org.springframework.web.client.RestClient;
 
 import static com.bkanent.rag.model.SelfHostedModelsTest.*;
@@ -29,7 +30,7 @@ import static org.mockito.Mockito.*;
 
 abstract class ListingLedgerFixture {
     static final String SPACE = "listing.knowledge";
-    static final String SHA = SelfHostedModels.vectorDigest(new float[]{.6f, .8f});
+    static final String SHA = PairedRagModels.vectorDigest(new float[]{.6f, .8f});
     final DataSource db = new DriverManagerDataSource("jdbc:h2:mem:" + UUID.randomUUID() + ";MODE=MySQL;DB_CLOSE_DELAY=-1");
     final JdbcTemplate sql = new JdbcTemplate(db);
     final ElasticsearchProjectionStore keyword = mock(ElasticsearchProjectionStore.class);
@@ -81,6 +82,10 @@ abstract class ListingLedgerFixture {
     ApplicationContextRunner instance(String mode) throws IOException {
         var env = manifest().withProperty("RAG_LISTING_VERIFIED_PAIR", proof)
                 .withProperty("rag.listing-models.ledger-mode", mode);
+        return instance(env);
+    }
+
+    ApplicationContextRunner instance(MockEnvironment env) throws IOException {
         for (String service : List.of("LISTING", "AGENT", "MEMORY")) {
             env.setProperty(service + "_RAG_RPC_SECRET", UUID.randomUUID().toString());
         }

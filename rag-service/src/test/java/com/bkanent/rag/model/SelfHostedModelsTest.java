@@ -34,7 +34,7 @@ class SelfHostedModelsTest {
     final ListingModelPlan plan = plan(env);
     final RestClient.Builder builder = RestClient.builder();
     final MockRestServiceServer http = MockRestServiceServer.bindTo(builder).build();
-    final SelfHostedModels models = new SelfHostedModels(plan, builder, env);
+    final PairedRagModels models = new PairedRagModels(plan, builder, env);
     final Set<String> ids = new HashSet<>();
 
     SelfHostedModelsTest() throws IOException { }
@@ -141,9 +141,9 @@ class SelfHostedModelsTest {
         assertThatThrownBy(() -> models.rerank("q", List.of(), BgeRerankService.SILICONFLOW_PROFILE))
                 .hasMessageContaining("SCORING_PROFILE_MISMATCH");
         env.setProperty("RAG_LISTING_EMBEDDING_API_KEY", env.getProperty("SILICONFLOW_API_KEY"));
-        assertThatThrownBy(() -> new SelfHostedModels(plan, builder, env)).hasMessageContaining("AUTHENTICATION_FAILED");
+        assertThatThrownBy(() -> new PairedRagModels(plan, builder, env)).hasMessageContaining("AUTHENTICATION_FAILED");
         env.setProperty("RAG_LISTING_EMBEDDING_API_KEY", "");
-        assertThatThrownBy(() -> new SelfHostedModels(plan, builder, env)).hasMessageContaining("AUTHENTICATION_FAILED");
+        assertThatThrownBy(() -> new PairedRagModels(plan, builder, env)).hasMessageContaining("AUTHENTICATION_FAILED");
         http.expect(requestTo(EMBED)).andRespond(withStatus(HttpStatus.UNAUTHORIZED).body("sensitive diagnostic"));
         http.expect(requestTo(EMBED)).andRespond(withStatus(HttpStatus.FOUND).location(BgeRerankService.SILICONFLOW_URI));
         assertThatThrownBy(() -> models.embed("sample")).hasMessageContaining("AUTHENTICATION_FAILED")

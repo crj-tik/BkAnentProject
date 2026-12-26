@@ -36,7 +36,7 @@ import static org.springframework.test.web.client.response.MockRestResponseCreat
 class ListingProjectionTest {
     private static final String ID = "listing:one";
     private static final String SPACE = "listing.knowledge";
-    private static final String DIGEST = SelfHostedModels.vectorDigest(new float[]{.6f, .8f});
+    private static final String DIGEST = PairedRagModels.vectorDigest(new float[]{.6f, .8f});
     private final SelfHostedModelsTest fixture = new SelfHostedModelsTest();
     private final ObjectMapper json = new ObjectMapper();
     private final RagSpaceDefinition space;

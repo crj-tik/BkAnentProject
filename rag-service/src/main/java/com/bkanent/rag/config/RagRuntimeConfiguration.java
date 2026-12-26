@@ -53,10 +53,11 @@ public class RagRuntimeConfiguration {
             ObjectProvider<ElasticsearchProjectionStore> keyword, ObjectProvider<SpringAiMilvusDocumentStore> vector) {
         // 在提交、回放、检索和后台对账能获取仓库之前核验，禁止先修复再把结果当作重启证据。
         if (selection.resume()) {
-            var space = selection.spaces().spaces().get("listing.knowledge");
-            new ListingRestartAudit(dataSource, space, selection.binding()).verify(keyword.getObject(), vector.getObject());
+            for (var audit : ListingModelSwitch.audits(dataSource, selection.spaces(), selection.binding()).values()) {
+                audit.verify(keyword.getObject(), vector.getObject());
+            }
         }
-        return new JdbcRagIndexRepository(dataSource, selection.binding(), selection.recovery());
+        return new JdbcRagIndexRepository(dataSource, selection.binding(), selection.recovery(), selection.spaces().spaces().keySet());
     }
     @Bean RagIndexService ragIndexService(JdbcRagIndexRepository repository, Clock clock, ObjectProvider<RagIndexWorker> worker) {
         return new RagIndexService(repository, clock, worker::getObject);
@@ -142,13 +143,15 @@ public class RagRuntimeConfiguration {
 
     @Bean RagCapabilityProbe keywordCapability(ElasticsearchProjectionStore store, ListingModelSwitch selection) {
         return new RagCapabilityProbe() {
-            private volatile boolean checkEmpty = selection.fresh();
+            private final Set<String> checked = java.util.concurrent.ConcurrentHashMap.newKeySet();
             public RagStage stage() { return RagStage.KEYWORD; }
             public void inspect(RagSpaceDefinition space) {
                 try (var ignored = RagHttpDeadline.open(Duration.ofMillis(Math.min(5000, space.limits().recallTimeoutMillis())))) {
                     store.inspectSchema(space);
-                    if (checkEmpty && store.listingCount(space) != 0) throw new RagException(RagErrorCode.SPACE_NOT_READY, "listingKeywordCount");
-                    checkEmpty = false;
+                    if (selection.fresh() && !checked.contains(space.spaceId())) {
+                        if (store.listingCount(space) != 0) throw new RagException(RagErrorCode.SPACE_NOT_READY, "listingKeywordCount");
+                        checked.add(space.spaceId());
+                    }
                 }
             }
             public void provision(RagSpaceDefinition space) {
@@ -158,12 +161,14 @@ public class RagRuntimeConfiguration {
     }
     @Bean RagCapabilityProbe vectorCapability(SpringAiMilvusDocumentStore store, ListingModelSwitch selection) {
         return new RagCapabilityProbe() {
-            private volatile boolean checkEmpty = selection.fresh();
+            private final Set<String> checked = java.util.concurrent.ConcurrentHashMap.newKeySet();
             public RagStage stage() { return RagStage.VECTOR; }
             public void inspect(RagSpaceDefinition space) {
                 store.verifySchema(space);
-                if (checkEmpty && store.listingCount(space) != 0) throw new RagException(RagErrorCode.SPACE_NOT_READY, "listingVectorCount");
-                checkEmpty = false;
+                if (selection.fresh() && !checked.contains(space.spaceId())) {
+                    if (store.listingCount(space) != 0) throw new RagException(RagErrorCode.SPACE_NOT_READY, "listingVectorCount");
+                    checked.add(space.spaceId());
+                }
             }
             public void provision(RagSpaceDefinition space) { store.provision(space.spaceId()); }
         };

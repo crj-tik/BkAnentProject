@@ -77,7 +77,7 @@ public final class ManagedRagSpaceRegistry implements RagSpaceRegistry {
     }
 
     @Override public RagSpaceDefinition requireReady(String spaceId, Set<RagStage> requiredStages, RagFailurePolicy failurePolicy) {
-        if (recovery != null) recovery.requireWrite();
+        if (recovery != null) recovery.requireWrite(spaceId);
         RagSpaceDefinition space = require(spaceId);
         if (requiredStages == null || requiredStages.isEmpty() || !REQUIRED.containsAll(requiredStages)
                 || failurePolicy == null) {
@@ -90,8 +90,9 @@ public final class ManagedRagSpaceRegistry implements RagSpaceRegistry {
         }
         if (stale(state)) throw new RagException(RagErrorCode.SPACE_NOT_READY);
         Evidence evidenceState = state;
-        // 自部署联调每次就绪都要同时证明两路存储及双模型，不以单路降级绕过切换核对。
-        if (space.rerankProfile() != null && "self-hosted".equals(space.rerankProfile().provider())
+        // 双模型联调每次就绪都要同时证明两路存储及双模型，不以单路降级绕过切换核对。
+        if (space.rerankProfile() != null && ("self-hosted".equals(space.rerankProfile().provider())
+                || "qwen".equals(space.rerankProfile().provider()))
                 && !evidenceState.failures().isEmpty()) {
             throw new RagException(evidenceState.failures().get(0).code(), "capability");
         }

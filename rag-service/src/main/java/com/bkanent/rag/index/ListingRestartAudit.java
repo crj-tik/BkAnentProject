@@ -28,22 +28,24 @@ public final class ListingRestartAudit {
     private static final String INVALID_EVENTS = """
             SELECT 1 FROM rag_index_event e LEFT JOIN rag_document_state d
               ON d.space_id=e.space_id AND d.document_id=e.document_id
-            WHERE d.document_id IS NULL OR e.revision<1 OR e.revision>d.latest_revision
+            WHERE e.space_id=? AND (d.document_id IS NULL OR e.revision<1 OR e.revision>d.latest_revision
                OR e.state NOT IN ('APPLIED','STALE','CONFLICT','ACCEPTED','APPLYING','RETRY_PENDING')
                OR (e.state='STALE' AND e.revision>=d.latest_revision)
                OR (e.state NOT IN ('STALE','CONFLICT') AND (e.revision<>d.latest_revision OR e.content_hash<>d.latest_hash
                    OR e.payload_hash<>d.latest_payload_hash OR e.schema_version<>d.schema_version
                    OR e.operation<>CASE WHEN d.tombstone THEN 'DELETE' ELSE 'UPSERT' END
                    OR (e.state<>d.state AND NOT (d.state='APPLYING' AND e.state IN ('ACCEPTED','RETRY_PENDING')))
-                   OR (e.state='APPLIED' AND e.error_code IS NOT NULL)))
+                   OR (e.state='APPLIED' AND e.error_code IS NOT NULL))))
             LIMIT 1
             """;
     private final JdbcTemplate jdbc;
     private final IndexPayloadCodec codec = new IndexPayloadCodec();
     private final RagSpaceDefinition space;
     private final String binding;
+    private final Set<String> registered;
 
-    public ListingRestartAudit(DataSource dataSource, RagSpaceDefinition space, String binding) {
+    public ListingRestartAudit(DataSource dataSource, RagSpaceDefinition space, String binding, Set<String> registered) {
+        this.registered = Set.copyOf(registered);
         this.jdbc = new JdbcTemplate(dataSource);
         jdbc.setQueryTimeout(5);
         this.space = space;
@@ -66,8 +68,8 @@ public final class ListingRestartAudit {
             if (!before.equals(checked) || !before.equals(scan(page -> { }))) throw blocked("listingChanged");
             RagHttpDeadline.remainingNanos(deadline);
             LoggerFactory.getLogger(ListingRestartAudit.class).info(
-                    "listing-resume binding={} watermark={} live={} deleted={} events={}",
-                    binding, before.digest(), before.live(), before.deleted(), before.events());
+                    "listing-resume binding={} watermark={} live={} deleted={} events={} space={}",
+                    binding, before.digest(), before.live(), before.deleted(), before.events(), space.spaceId());
         } catch (RagException failure) {
             throw failure;
         } catch (RuntimeException invalid) {
@@ -91,8 +93,12 @@ public final class ListingRestartAudit {
 
     private Watermark scan(boolean recovering, Consumer<Map<String, Fact>> verifyPage) {
         RagHttpDeadline.checkDispatch();
-        long events = jdbc.queryForObject("SELECT COUNT(*) FROM rag_index_event", Long.class);
-        if (events == 0 || !jdbc.queryForList(INVALID_EVENTS).isEmpty()) throw blocked("listingEvents");
+        // 允许受管空间分别为空，整个账本不得为空或包含清单以外的空间。
+        var populated = jdbc.queryForList("SELECT space_id FROM rag_document_state UNION SELECT space_id FROM rag_index_event",
+                String.class);
+        if (populated.isEmpty() || !registered.containsAll(populated)
+                || !jdbc.queryForList(INVALID_EVENTS, space.spaceId()).isEmpty()) throw blocked("listingEvents");
+        long events = jdbc.queryForObject("SELECT COUNT(*) FROM rag_index_event WHERE space_id=?", Long.class, space.spaceId());
         var digest = sha256();
         long live = 0;
         long deleted = 0;
@@ -100,7 +106,7 @@ public final class ListingRestartAudit {
         String last = null;
         while (true) {
             RagHttpDeadline.checkDispatch();
-            // 沿 (space_id, document_id) 主键续页，另以全表总数拒绝混入的其他空间。
+            // 沿 (space_id, document_id) 主键续页，按空间逐一核对实际数量。
             String sql = PAGE + (last == null ? "" : " AND d.document_id>?") + " ORDER BY d.document_id LIMIT ?";
             var rows = jdbc.query(sql, (rs, n) -> projection(rs, recovering),
                     last == null ? new Object[]{space.spaceId(), PAGE_SIZE} : new Object[]{space.spaceId(), last, PAGE_SIZE});
@@ -119,7 +125,8 @@ public final class ListingRestartAudit {
             }
             verifyPage.accept(Collections.unmodifiableMap(page));
         }
-        if (live + deleted == 0 || live + deleted != jdbc.queryForObject("SELECT COUNT(*) FROM rag_document_state", Long.class)) {
+        if ((events == 0) != (live + deleted == 0) || live + deleted != jdbc.queryForObject(
+                "SELECT COUNT(*) FROM rag_document_state WHERE space_id=?", Long.class, space.spaceId())) {
             throw blocked("listingDocuments");
         }
         return new Watermark(live, deleted, events, pending, HexFormat.of().formatHex(digest.digest()));

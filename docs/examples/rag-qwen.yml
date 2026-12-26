@@ -1,0 +1,6 @@
+# 千问北京区双模型预检。固定官方接口，密钥只通过进程环境提供。
+RAG_MODEL_PROVIDER: qwen
+rag:
+  http:
+    mode: PUBLIC_ONLY
+    allowed-hosts: [cn-beijing.maas.qianwenaiapi.com]

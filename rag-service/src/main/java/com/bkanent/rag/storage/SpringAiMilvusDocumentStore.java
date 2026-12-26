@@ -2,7 +2,8 @@ package com.bkanent.rag.storage;
 
 import com.bkanent.common.rag.*;
 import com.bkanent.rag.index.*;
-import com.bkanent.rag.model.SelfHostedModels;
+import com.bkanent.rag.model.PairedRagModels;
+import com.bkanent.rag.model.ListingModelPlan;
 import com.bkanent.rag.retrieval.RecallHit;
 import com.bkanent.rag.security.http.RagHttpDeadline;
 import com.google.gson.JsonObject;
@@ -48,7 +49,7 @@ public class SpringAiMilvusDocumentStore implements IndexSink {
     @Override public Backend backend() { return Backend.VECTOR; }
 
     @Override public String upsertWithDigest(IndexDocument document) {
-        if (embeddingModel instanceof SelfHostedModels models) return models.captureWrite(() -> upsert(document));
+        if (embeddingModel instanceof PairedRagModels models) return models.captureWrite(() -> upsert(document));
         return IndexSink.super.upsertWithDigest(document);
     }
 
@@ -75,7 +76,7 @@ public class SpringAiMilvusDocumentStore implements IndexSink {
         SearchRequest request = SearchRequest.builder().query(query).topK(limit).similarityThresholdAll()
                 .filterExpression(ProjectionFilters.vector(filters, excluded)).build();
         var store = store(space);
-        var documents = embeddingModel instanceof SelfHostedModels
+        var documents = embeddingModel instanceof PairedRagModels
                 ? observedSearch(store, request, limit) : store.similaritySearch(request);
         return documents.stream()
                 .map(d -> ProjectionCodec.hit(d.getId(), d.getText(), d.getMetadata(), d.getScore(), RagRecallMode.VECTOR, space))
@@ -86,7 +87,7 @@ public class SpringAiMilvusDocumentStore implements IndexSink {
     private static List<Document> observedSearch(MilvusVectorStore store, SearchRequest request, int limit) {
         // 关联同步 Spring AI 查询内的向量调用。此处只能观察客户端整体结果，不能推断 SDK 内部重试。
         String search = UUID.randomUUID().toString();
-        try (var ignored = MDC.putCloseable(SelfHostedModels.SEARCH_ID, search)) {
+        try (var ignored = MDC.putCloseable(PairedRagModels.SEARCH_ID, search)) {
             log.info("listing-vector search={} topK={} status=started", search, limit);
             var results = store.similaritySearch(request);
             log.info("listing-vector search={} status=returned count={}", search, results.size());
@@ -132,7 +133,7 @@ public class SpringAiMilvusDocumentStore implements IndexSink {
                 || metadata == null || metadata.getDataType() != DataType.JSON) {
             throw new RagException(RagErrorCode.SPACE_NOT_READY, "vectorSchema");
         }
-        if (embeddingModel instanceof SelfHostedModels) verifyIndex(schema, deadline);
+        if (embeddingModel instanceof PairedRagModels) verifyIndex(schema, deadline);
     }
 
     private void verifyIndex(RagSpaceDefinition.VectorSchema schema, long deadline) {
@@ -216,7 +217,7 @@ public class SpringAiMilvusDocumentStore implements IndexSink {
             if (!(numbers.get(i) instanceof Float f) || !Float.isFinite(f)) throw ListingProjection.mismatch();
             vector[i] = f;
         }
-        return SelfHostedModels.vectorDigest(vector);
+        return PairedRagModels.vectorDigest(vector);
     }
 
     @Override public Optional<StoredRevision> inspect(String spaceId, String documentId) {
@@ -224,7 +225,7 @@ public class SpringAiMilvusDocumentStore implements IndexSink {
         bind(space);
         var schema = space.vectorSchema();
         // Both field and UUID are internal, validated values; no caller-native expression is accepted.
-        if (embeddingModel instanceof SelfHostedModels) {
+        if (embeddingModel instanceof PairedRagModels) {
             var result = listingQuery(space, QueryParam.newBuilder().withLimit(2L)
                     .withExpr(schema.idField() + " == \"" + ProjectionCodec.physicalId(documentId) + "\"")
                     .withOutFields(List.of(schema.metadataField(), schema.vectorField())));
@@ -257,9 +258,10 @@ public class SpringAiMilvusDocumentStore implements IndexSink {
 
     private SchemaIdentity bind(RagSpaceDefinition space) {
         var v = space.vectorSchema();
-        if (embeddingModel instanceof SelfHostedModels models) {
+        if (embeddingModel instanceof PairedRagModels models) {
             models.requireTarget(space);
-        } else if (v.collection().startsWith("rag_listing_sh_") || v.modelVersion().startsWith("sh-emb-v1-")) {
+        } else if (v.collection().startsWith("rag_listing_sh_") || v.modelVersion().startsWith("sh-emb-v1-")
+                || v.collection().startsWith(ListingModelPlan.QWEN_PREFIX) || ListingModelPlan.QWEN_VECTOR.equals(v.modelVersion())) {
             throw new RagException(RagErrorCode.SPACE_NOT_READY, "embeddingModelVersion");
         }
         for (String name : List.of(v.idField(), v.contentField(), v.metadataField(), v.vectorField(), v.sourceTypeField(), v.sourceIdField())) {

@@ -24,10 +24,10 @@ import org.springframework.web.client.RestClientException;
 
 import static com.bkanent.rag.model.ListingModelPlan.*;
 
-/** 房源自部署双模型共用受管 HTTP 传输。每个请求只向清单中的一个服务发送对应密钥。 */
-public final class SelfHostedModels implements EmbeddingModel {
+/** 双模型共用受管 HTTP 传输。每个请求只向清单中的一个服务发送对应密钥。 */
+public final class PairedRagModels implements EmbeddingModel {
     public static final String SEARCH_ID = "rag.listing.vectorSearchId";
-    private static final Logger LOG = LoggerFactory.getLogger(SelfHostedModels.class);
+    private static final Logger LOG = LoggerFactory.getLogger(PairedRagModels.class);
     private static final ObjectMapper JSON = new ObjectMapper().enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
     private final RestClient client;
@@ -36,11 +36,11 @@ public final class SelfHostedModels implements EmbeddingModel {
     private final String rerankKey;
     private final ThreadLocal<List<String>> writeDigests = new ThreadLocal<>();
 
-    public SelfHostedModels(ListingModelPlan plan, RestClient.Builder builder, Environment environment) {
+    public PairedRagModels(ListingModelPlan plan, RestClient.Builder builder, Environment environment) {
         this.plan = plan;
         this.client = builder.build();
-        embeddingKey = key(environment, "RAG_LISTING_EMBEDDING_API_KEY");
-        rerankKey = key(environment, "RAG_LISTING_RERANK_API_KEY");
+        embeddingKey = key(environment, plan.qwen() ? "RAG_QWEN_API_KEY" : "RAG_LISTING_EMBEDDING_API_KEY");
+        rerankKey = plan.qwen() ? embeddingKey : key(environment, "RAG_LISTING_RERANK_API_KEY");
     }
 
     private static String key(Environment env, String name) {
@@ -70,7 +70,9 @@ public final class SelfHostedModels implements EmbeddingModel {
 
     public void requireTarget(RagSpaceDefinition space) {
         var schema = space.vectorSchema();
-        if (!"listing.knowledge".equals(space.spaceId()) || !plan.target().equals(schema.collection())
+        if ((!plan.qwen() && !"listing.knowledge".equals(space.spaceId()))
+                || !plan.target(space.spaceId()).equals(schema.collection())
+                || !schema.collection().equals(space.elasticsearchIndex())
                 || !vectorVersion().equals(schema.modelVersion()) || dimensions() != schema.dimension()
                 || !plan.metric().equals(schema.metricType())) {
             throw new RagException(RagErrorCode.SPACE_NOT_READY, "embeddingModelVersion");
@@ -82,8 +84,13 @@ public final class SelfHostedModels implements EmbeddingModel {
 
     @Override public EmbeddingResponse call(EmbeddingRequest request) {
         var inputs = request.getInstructions();
-        if (inputs.isEmpty()) throw invalid();
-        var body = Map.of("model", plan.embedding().model(), "input", inputs, "encoding_format", "float");
+        if (inputs.isEmpty() || (plan.qwen() && inputs.size() > 20)) throw invalid();
+        // 千问兼容接口显式锁定维度，不能让服务默认值决定集合的写入形状。
+        var body = new LinkedHashMap<String, Object>();
+        body.put("model", plan.embedding().model());
+        body.put("input", inputs);
+        body.put("encoding_format", "float");
+        if (plan.qwen()) body.put("dimensions", dimensions());
         return post(plan.embedding(), embeddingKey, body, response -> {
             var data = response.path("data");
             if (!data.isArray() || data.size() != inputs.size()) throw vectorError();
@@ -112,9 +119,14 @@ public final class SelfHostedModels implements EmbeddingModel {
 
     public List<RagCandidate> rerank(String query, List<RagCandidate> candidates, RerankProfile profile) {
         if (!plan.profile().equals(profile)) throw new RagException(RagErrorCode.SCORING_PROFILE_MISMATCH);
+        if (plan.qwen() && (candidates.isEmpty() || candidates.size() > 500)) throw invalid();
         var documents = candidates.stream().map(RagCandidate::content).toList();
-        var body = Map.of("model", plan.rerank().model(), "query", query, "documents", documents,
-                "top_n", candidates.size(), "return_documents", false);
+        var body = new LinkedHashMap<String, Object>();
+        body.put("model", plan.rerank().model());
+        body.put("query", query);
+        body.put("documents", documents);
+        body.put("top_n", candidates.size());
+        body.put("return_documents", false);
         return post(plan.rerank(), rerankKey, body, response -> {
             var rows = response.path("results");
             if (!rows.isArray() || rows.size() != candidates.size()) throw new RagException(RagErrorCode.RERANK_PROTOCOL_ERROR);
@@ -173,6 +185,14 @@ public final class SelfHostedModels implements EmbeddingModel {
                         catch (IOException malformed) { throw new RagException(protocolError); }
                         if (response == null || !service.model().equals(response.path("model").textValue())) {
                             throw new RagException(embedding ? RagErrorCode.SPACE_NOT_READY : RagErrorCode.SCORING_PROFILE_MISMATCH);
+                        }
+                        if (plan.qwen()) {
+                            // 千问兼容接口在响应体中返回调用标识，和 HTTP 跟踪头分开登记。
+                            String requestId = response.path("id").textValue();
+                            if (requestId == null || requestId.isBlank() || response.hasNonNull("error")) {
+                                throw new RagException(protocolError);
+                            }
+                            LOG.info("listing-model call={} provider=qwen responseIdSha256={}", id, hash(requestId));
                         }
                         var result = decode.apply(response);
                         LOG.info("listing-model call={} responseSha256={} valuesSha256={}", id, hash(payload), result.digests());

@@ -4993,3 +4993,11 @@
 **根因**　外部写入与账本提交不能组成同一事务。中断时可能已有实际记录但缺少回执，也可能只有一路成功。普通重放会重置两路水位与重试预算，直接放开续跑又会让待确认记录参与检索。向量版本匹配无法证明其数值来自本次绑定，缺少已确认摘要必须重新生成并强一致读回。单条完成无法排除其他键丢失、额外投影或迟到写入。
 
 **位置与关联**　`ListingRecovery`、`ListingRestartAudit`、`ManagedRagSpaceRegistry`、`RagIndexService`、`RagIndexWorker` 与 `ListingRecoveryTest`，见[中断恢复与补偿重放](rag-self-hosted-models.md#6中断恢复与补偿重放)。关联 LR-32、LR-36、LR-576、KI-435。
+
+## LR-578 千问双模型使用两条固定兼容接口，按空间隔离数据并统一切换
+
+**结论**　千问模式由 RAG 进程显式选择，北京区两条兼容接口共用专用密钥与原受管 HTTP 客户端。沿用 1024 维和 COSINE，另登记千问向量与评分版本。原封不动保留空间权限、预算和记忆逐候选许可。按空间生成新物理目标，独占新账本，绑定整个空间清单与双轮探针摘要。恢复时分别核验每个空间。
+
+**根因**　向量接口使用 `compatible-mode`，重排接口使用 `compatible-api` 及复数 `reranks`。修改一个 SDK 全局地址无法同时表达两条协议，且可能干扰其他服务的模型调用。同维度不证明可混用，旧分数阈值和原版验收证据无法转移。托管服务不提供自部署制品摘要，按实际响应模型和数值确认，禁止伪造制品版本或漂移后自动换供应商。
+
+**位置与关联**　`ListingModelPlan`、`PairedRagModels`、`ListingModelSwitch`、`RagRuntimeConfiguration`、`ListingRestartAudit`、`QwenModelsTest` 和 `QwenSpaceSwitchTest`。见[切换与回退](rag-qwen-models.md)。关联 LR-540、LR-541、LR-575～577、KI-425、KI-436。

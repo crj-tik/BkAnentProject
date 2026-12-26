@@ -62,7 +62,8 @@ rag:
   # Managed development targets only; every connection still validates all DNS answers.
   http:
     mode: MANAGED_INTERNAL
-    allowed-hosts: [elasticsearch, host.docker.internal, api.siliconflow.cn]
+    # 千问仅允许官方北京公网域名。RAG_MODEL_PROVIDER=qwen 成组启用并覆盖下方各空间的模型与物理目标。
+    allowed-hosts: [elasticsearch, host.docker.internal, api.siliconflow.cn, cn-beijing.maas.qianwenaiapi.com]
     internal-networks:
       '[host.docker.internal]': [192.168.65.254/32]
       # 172.24.0.0/16 covers the Docker Desktop bridge; 172.18.0.0/16 covers the WSL2 bridge.

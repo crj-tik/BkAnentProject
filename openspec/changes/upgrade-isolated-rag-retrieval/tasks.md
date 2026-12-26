@@ -47,6 +47,7 @@ flowchart TD
     T06 -.-> MODEL["自部署双模型本地联调<br/>清单、两轮合成探针、隔离切换与回退"]
     MODEL -.-> RESTART["自部署带数据重启<br/>账本绑定、双路逐条核验和写入接续"]
     RESTART -.-> RECOVERY["自部署中断恢复<br/>签名核验、逐事件补偿与停机复核"]
+    RECOVERY -.-> QWEN["千问北京区双模型<br/>全空间切换、独立绑定与回退"]
     T06 --> DEV["T05-DEV 未通过<br/>最近一次 12 题前五不一致"]
     DEV --> T07[T07 中文规范化] & T08[T08 查询理解] & T09[T09 账本批读]
     DEV --> T10[T10 预算与取消] & T11[T11 策略开关] & T12[T12 证据覆盖]
@@ -72,7 +73,7 @@ flowchart TD
     classDef pending fill:#f1f5f9,stroke:#94a3b8,color:#334155
     class T01,T02,T04,T03,T06 passed
     class DEV blocked
-    class FLOW,FIXED,UNDERSTAND,PLAN,EVIDENCE,FIRST,GAP,LEGACY,MATRIX,LOAD,AUDIT,CLOSED,SWITCH,TRIAL,MODEL,RESTART,RECOVERY local
+    class FLOW,FIXED,UNDERSTAND,PLAN,EVIDENCE,FIRST,GAP,LEGACY,MATRIX,LOAD,AUDIT,CLOSED,SWITCH,TRIAL,MODEL,RESTART,RECOVERY,QWEN local
     class LIVE,T07,T08,T09,T10,T11,T12,T13,T14,T15,T16,T17,T18,T19,T20,T21,T22,T23,T24,T25,T26,CI,Merge,Main,Done pending
 ~~~
 
@@ -91,6 +92,8 @@ flowchart TD
 - [x] 1.5 T06（依赖 T03）逐组核对配额、引用、逻辑状态和可答性，独立复算标注，拒绝组间泄漏。按 D6 手算三项漏一项为 2/3。交付分组摘要与数据准入记录。任一项失败只允许返回 T03 纠正数据。
 
 ## 2. 先执行旧版基线
+
+**2026-12-26 千问双模型**　承接独立切换与恢复，增加[全空间兼容接口和离线清单](../../../docs/rag-qwen-models.md)。本地替身核对 33 个空间的权限、物理目标、双轮数值、跨空间重放拒绝和原配置回退。未调用真实千问，未授权业务外发，不解锁 T05 或 Memory 评分版本。
 
 **2026-12-26 自部署中断恢复**　承接带数据重启。独占恢复实例经签名核验后逐事件补偿，仅处理未确认且到期的一路，保留重试次数。中断、单路滞后和待重试可在本地替身上复演。全量复核后仍须停机按原门槛重启。见[恢复与停止条件](../../../docs/rag-self-hosted-models.md#6中断恢复与补偿重放)。真实故障演练和 T05 两道门仍待验。
 

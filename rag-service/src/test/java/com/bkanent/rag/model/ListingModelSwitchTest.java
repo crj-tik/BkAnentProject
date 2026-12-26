@@ -152,7 +152,7 @@ class ListingModelSwitchTest {
             verify(sdk).search(any(SearchParam.class));
             when(sdk.search(any(SearchParam.class))).thenThrow(new IllegalStateException("synthetic failure"));
             assertThatThrownBy(() -> store.search(space, "search-error", List.of(), 1)).isInstanceOf(RuntimeException.class);
-            assertThat(org.slf4j.MDC.get(SelfHostedModels.SEARCH_ID)).isNull();
+            assertThat(org.slf4j.MDC.get(PairedRagModels.SEARCH_ID)).isNull();
         });
         http.verify();
         var logs = output.getAll();

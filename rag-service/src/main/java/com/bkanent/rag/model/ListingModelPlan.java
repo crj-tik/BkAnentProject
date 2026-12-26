@@ -12,15 +12,24 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Optional;
 import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.core.env.Environment;
 
-/** 自部署房源实例的不可变部署清单。密钥不参与绑定、打印或计算版本。 */
+/** 自部署房源与千问全空间的双模型清单。密钥不参与绑定、打印或计算版本。 */
 public record ListingModelPlan(String mode, String ledgerMode, Service embedding, Service rerank, int dimension,
         String normalization, String metric, String scoreScale) {
     private static final String SPACE = "listing.knowledge";
+    private static final String QWEN_ORIGIN = "https://cn-beijing.maas.qianwenaiapi.com";
+    private static final Service QWEN_EMBED = new Service(QWEN_ORIGIN + "/compatible-mode/v1/embeddings",
+            "qwen3.7-text-embedding", null, null, null, null);
+    private static final Service QWEN_RANK = new Service(QWEN_ORIGIN + "/compatible-api/v1/reranks",
+            "qwen3.7-text-rerank", null, null, null, null);
+    public static final String QWEN_VECTOR = "qwen3.7-text-embedding-1024-v1";
+    public static final String QWEN_PREFIX = "rag_qwen37_v1_";
     public record Service(String endpoint, String model, String revision, String artifactSha256,
             String precision, String inferenceSha256) {
         private void validate(RagEndpointPolicy policy, String path) {
@@ -42,31 +51,56 @@ public record ListingModelPlan(String mode, String ledgerMode, Service embedding
 
     public static Optional<ListingModelPlan> read(Environment environment) {
         var plan = Binder.get(environment).bind("rag.listing-models", ListingModelPlan.class);
+        String provider = environment.getProperty("RAG_MODEL_PROVIDER", "");
+        boolean listingSecrets = environment.containsProperty("RAG_LISTING_VERIFIED_PAIR")
+                || environment.containsProperty("RAG_LISTING_EMBEDDING_API_KEY")
+                || environment.containsProperty("RAG_LISTING_RERANK_API_KEY");
+        if ("qwen".equals(provider)) {
+            // 固定北京区的两条兼容接口。托管模型不虚构制品摘要或精度，以双轮实测值另行绑定。
+            if (plan.isBound() || listingSecrets || environment.containsProperty(RagModelBudget.CONFIG)) throw invalid();
+            return Optional.of(new ListingModelPlan("qwen", environment.getProperty("RAG_QWEN_LEDGER_MODE", "fresh"),
+                    QWEN_EMBED, QWEN_RANK, 1024, "UNIT_L2", "COSINE", "BOUNDED_0_1"));
+        }
+        if ((!provider.isEmpty() && !"siliconflow".equals(provider))
+                || !environment.getProperty("RAG_QWEN_VERIFIED_PAIR", "").isBlank()
+                || !environment.getProperty("RAG_QWEN_API_KEY", "").isBlank()) throw invalid();
         if (!plan.isBound()) {
-            // 遗留的自部署凭据或切换确认不能被误当作默认云端启动。
-            if (environment.containsProperty("RAG_LISTING_VERIFIED_PAIR")
-                    || environment.containsProperty("RAG_LISTING_EMBEDDING_API_KEY")
-                    || environment.containsProperty("RAG_LISTING_RERANK_API_KEY")) throw invalid();
+            if (listingSecrets) throw invalid();
             return Optional.empty();
         }
-        if (environment.containsProperty(RagModelBudget.CONFIG)) throw invalid();
+        if (!provider.isEmpty() || !"self-hosted".equals(plan.get().mode())
+                || environment.containsProperty(RagModelBudget.CONFIG)) throw invalid();
         return Optional.of(plan.get());
     }
 
+    public boolean qwen() { return "qwen".equals(mode); }
+
+    public String proofKey() { return qwen() ? "RAG_QWEN_VERIFIED_PAIR" : "RAG_LISTING_VERIFIED_PAIR"; }
+
     public void validate(RagEndpointPolicy policy) {
-        if (!"self-hosted".equals(mode) || embedding == null || rerank == null
+        if (embedding == null || rerank == null
                 || (ledgerMode != null && !java.util.Set.of("fresh", "resume", "recover").contains(ledgerMode))
                 || dimension < 1 || dimension > 65536 || !"UNIT_L2".equals(normalization)
                 || !"COSINE".equals(metric) || !"BOUNDED_0_1".equals(scoreScale)) throw invalid();
+        if (qwen()) {
+            if (dimension != 1024 || !QWEN_EMBED.equals(embedding) || !QWEN_RANK.equals(rerank)) throw invalid();
+            policy.validateUrl(embedding.endpoint());
+            policy.validateUrl(rerank.endpoint());
+            return;
+        }
+        if (!"self-hosted".equals(mode)) throw invalid();
         embedding.validate(policy, "/v1/embeddings");
         rerank.validate(policy, "/v1/rerank");
     }
 
     public String vectorVersion() {
+        if (qwen()) return QWEN_VECTOR;
         return "sh-emb-v1-" + hash(embedding.identity() + "\n" + dimension + "\n" + normalization + "\n" + metric);
     }
 
     public RerankProfile profile() {
+        if (qwen()) return new RerankProfile("qwen", rerank.model(), "qwen3.7-text-rerank-relevance-v1",
+                RerankProfile.Scale.BOUNDED_0_1);
         String id = hash(rerank.identity() + "\n" + scoreScale);
         return new RerankProfile("self-hosted", rerank.model(), "sh-rank-v1-" + id, RerankProfile.Scale.BOUNDED_0_1);
     }
@@ -75,7 +109,11 @@ public record ListingModelPlan(String mode, String ledgerMode, Service embedding
         return hash(String.join("\n", vectorVersion(), embedding.endpoint(), profile().scoringVersion(), rerank.endpoint()));
     }
 
-    public String target() {
+    public String target() { return target(SPACE); }
+
+    public String target(String spaceId) {
+        if (qwen()) return QWEN_PREFIX + hash(spaceId);
+        if (!SPACE.equals(spaceId)) throw invalid();
         return "rag_listing_sh_" + vectorVersion().substring("sh-emb-v1-".length());
     }
 
@@ -83,18 +121,32 @@ public record ListingModelPlan(String mode, String ledgerMode, Service embedding
         var s = source.spaces().get(SPACE);
         if (s == null || !SPACE.equals(s.spaceId()) || !"listing-master-service".equals(s.ownerDomain())
                 || s.candidateAuthorizationRequired() || !metric.equals(s.vectorSchema().metricType())) throw invalid();
-        var v = s.vectorSchema();
-        // 只复制房源的权限、版本、字段和预算。禁止沿用任一既有物理目标。
+        var used = new HashSet<String>();
         for (var old : source.spaces().values()) {
-            if (target().equalsIgnoreCase(old.vectorSchema().collection())
-                    || target().equalsIgnoreCase(old.elasticsearchIndex())) throw invalid();
+            used.add(old.vectorSchema().collection().toLowerCase(java.util.Locale.ROOT));
+            used.add(old.elasticsearchIndex().toLowerCase(java.util.Locale.ROOT));
         }
-        var vector = new RagSpaceDefinition.VectorSchema(v.database(), target(), vectorVersion(), dimension,
+        var spaces = new HashMap<String, RagSpaceDefinition>();
+        var selected = qwen() ? source.spaces() : Map.of(SPACE, s);
+        selected.forEach((id, definition) -> {
+            String target = target(id);
+            if (!id.equals(definition.spaceId()) || !metric.equals(definition.vectorSchema().metricType())
+                    || !used.add(target)) throw invalid();
+            spaces.put(id, remap(definition, target));
+        });
+        return new RagProperties(spaces);
+    }
+
+    private RagSpaceDefinition remap(RagSpaceDefinition s, String target) {
+        // 模型切换只改变物理目标和评分协议，私有记忆的领域、智能体及逐候选授权要求必须原样保留。
+        var v = s.vectorSchema();
+        var vector = new RagSpaceDefinition.VectorSchema(v.database(), target, vectorVersion(), dimension,
                 v.idField(), v.contentField(), v.metadataField(), v.vectorField(), v.sourceTypeField(), v.sourceIdField(),
                 metric, v.indexType(), v.indexParameters());
-        return new RagProperties(Map.of(SPACE, new RagSpaceDefinition(SPACE, s.ownerDomain(), s.policyVersion(),
-                s.schemaVersion(), target(), vector, s.fields(), s.returnFields(), s.searchRoles(), s.adminRoles(),
-                s.allowedClients(), s.limits(), profile())));
+        return new RagSpaceDefinition(s.spaceId(), s.ownerDomain(), s.policyVersion(),
+                s.schemaVersion(), target, vector, s.fields(), s.returnFields(), s.searchRoles(), s.adminRoles(),
+                s.allowedClients(), s.limits(), profile(), s.memoryRecordType(), s.memoryDomainId(),
+                s.memoryAgentId(), s.candidateAuthorizationRequired());
     }
 
     static String hash(String value) {

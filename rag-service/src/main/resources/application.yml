@@ -105,7 +105,7 @@ rag:
     protocol: siliconflow
   http:
     mode: ${RAG_HTTP_MODE:PUBLIC_ONLY}
-    allowed-hosts: ${RAG_HTTP_ALLOWED_HOSTS:api.siliconflow.cn}
+    allowed-hosts: ${RAG_HTTP_ALLOWED_HOSTS:api.siliconflow.cn,cn-beijing.maas.qianwenaiapi.com}
     # Deployment-owned host -> CIDR lists; no assumed Docker/Windows runtime network.
     # Dotted YAML map keys must be quoted and bracketed, e.g. '[host.docker.internal]'.
     internal-networks: {}

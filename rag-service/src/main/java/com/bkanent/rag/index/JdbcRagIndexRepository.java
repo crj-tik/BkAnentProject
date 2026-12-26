@@ -11,6 +11,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import javax.sql.DataSource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.PreparedStatementCallback;
@@ -33,6 +34,7 @@ public final class JdbcRagIndexRepository {
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transaction;
     private final String listingBinding;
+    private final Set<String> boundSpaces;
     private final ListingRecovery recovery;
 
     public JdbcRagIndexRepository(DataSource dataSource) {
@@ -44,6 +46,11 @@ public final class JdbcRagIndexRepository {
     }
 
     public JdbcRagIndexRepository(DataSource dataSource, String listingBinding, ListingRecovery recovery) {
+        this(dataSource, listingBinding, recovery, Set.of("listing.knowledge"));
+    }
+
+    public JdbcRagIndexRepository(DataSource dataSource, String listingBinding, ListingRecovery recovery, Set<String> boundSpaces) {
+        this.boundSpaces = Set.copyOf(boundSpaces);
         this.listingBinding = listingBinding;
         this.recovery = recovery;
         this.jdbc = new JdbcTemplate(dataSource);
@@ -60,7 +67,7 @@ public final class JdbcRagIndexRepository {
 
     LedgerDocument lock(String space, String id, boolean create, Instant now) {
         if (listingBinding != null) {
-            if (!"listing.knowledge".equals(space)) throw new RagException(RagErrorCode.SPACE_NOT_READY, "listingBinding");
+            if (!boundSpaces.contains(space)) throw new RagException(RagErrorCode.SPACE_NOT_READY, "listingBinding");
             // 首次占位与业务事件同事务提交。重复提交不能覆盖已有绑定或补认历史空值。
             if (create) {
                 jdbc.update("INSERT INTO rag_document_state (space_id,document_id,updated_at,listing_binding_sha256) "
