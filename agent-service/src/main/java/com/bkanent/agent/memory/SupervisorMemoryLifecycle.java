@@ -298,6 +298,14 @@ public class SupervisorMemoryLifecycle {
                 state.memoryExperienceScoringVersion, List.copyOf(state.memoryExperienceMatches),
                 List.copyOf(state.adoptedExperienceSelections)));
     }
+    /** 固定动作不运行模型；复用实际 Memory 当前会话、历史外发门和当前版本检查。 */
+    public void beforeFixedCustomerMatch(ToolLoopState state) {
+        beforeTools(state,true);
+        var session = session(state);
+        state.adoptedMemoryVersion = session.snapshot().version();
+        state.adoptedMemorySources = MemoryWorkingSession.dependencies(session.snapshot());
+        beforeOutput(state);
+    }
     public void beforeTools(ToolLoopState state, boolean externalCalls) {
         if (!applies(state)) return;
         var session = session(state); flush(state, session); session.check();

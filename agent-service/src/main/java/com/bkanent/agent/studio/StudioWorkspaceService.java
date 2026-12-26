@@ -180,6 +180,8 @@ public class StudioWorkspaceService {
             if (json.number(body.get("expectedContextRevision")) != json.number(work.get("context_revision"))) throw StudioException.conflict("CONTEXT_CONFLICT", "工作条件已变化，请核对后重新执行");
             String message = json.required(body.get("message"), "工作要求", 12000);
             String mode = json.required(body.get("mode"), "执行方式", 16);
+            if (body.containsKey("action") && !"NEW".equals(mode))
+                throw StudioException.invalid("仅新执行可明确选择匹配动作");
             String continuation = null;
             Map<String, Object> context = new LinkedHashMap<>();
             SkillSelection skill = null; Boolean allowMcp = null;
@@ -190,7 +192,10 @@ public class StudioWorkspaceService {
                 if (associations.isEmpty()) throw StudioException.missing();
                 var state = queries.findWorkflow(continuation, owner).orElseThrow(StudioException::missing);
                 if (!"WAITING_USER_INPUT".equals(state.workflowStatus())) throw StudioException.conflict("CONTINUATION_STATE_INVALID", "当前执行不在等待补充状态");
-                var original = orchestration.originalRequest(continuation); context.putAll(original.context()); skill = original.skill(); allowMcp = original.allowMcp();
+                var original = orchestration.originalRequest(continuation);
+                if (com.bkanent.agent.orchestration.CustomerMatchRunProjection.requested(original))
+                    throw StudioException.conflict("MATCHING_CONTINUATION_NOT_READY","本次匹配条件续接尚未接通");
+                context.putAll(original.context()); skill = original.skill(); allowMcp = original.allowMcp();
                 effectiveContextRevision = json.number(context.get("contextRevision"));
             } else if ("NEW".equals(mode)) {
                 var previous = repository.queryForList("SELECT * FROM studio_run WHERE work_id=? ORDER BY created_at_ms DESC,request_id DESC LIMIT 1", id);
@@ -201,7 +206,22 @@ public class StudioWorkspaceService {
                 context.put("workContext", json.read(json.text(work.get("context_json")))); context.put("workId", id); context.put("contextRevision", work.get("context_revision"));
                 // New Studio tasks use the existing approval gate until per-capability write policies are available.
                 context.put("requireApproval", true);
+                // 现有 NEW work 显式选择匹配，原 Work 唯一客户来源才可定位；Customer 再核实际买方。
+                // 不将通用预算/自由区域冒充已确认条件，也不将动作选择冒充批准。
+                if (body.containsKey("action")) {
+                    if (!"customer.listings.match".equals(body.get("action")))
+                        throw StudioException.invalid("不支持的工作动作");
+                    var workContext = json.object(context.get("workContext"));
+                    var customerRefs = json.objects(workContext.get("refs")).stream()
+                            .filter(ref -> "customer".equals(ref.get("type"))).toList();
+                    if (customerRefs.size() != 1)
+                        throw StudioException.invalid("请为本次匹配明确选择唯一客户档案");
+                    context.put("customerId",json.required(customerRefs.get(0).get("id"),"客户档案编号",19));
+                    context.put("customerMatch",Map.of());
+                }
                 List<Map<String, Object>> refs = json.objects(body.get("baseArtifactRefs"));
+                if (context.containsKey("customerMatch") && (!refs.isEmpty() || body.get("skill") != null))
+                    throw StudioException.invalid("本轮固定匹配不采用旧成果或其他技能");
                 if (refs.size() > 20) throw StudioException.invalid("引用成果过多");
                 for (var ref : refs) {
                     String series = json.required(ref.get("seriesId"), "成果引用", 64); long version = json.number(ref.get("version"));
@@ -248,6 +268,7 @@ public class StudioWorkspaceService {
             repository.update("INSERT INTO studio_message(message_id,work_id,request_id,task_id,role,content,created_at_ms) VALUES (?,?,?,?,?,?,?)", json.id(), id, requestId, accepted.taskId(), "user", publicText(message), now);
             repository.touch(id);
             Map<String, Object> run = new LinkedHashMap<>(); run.put("runId", accepted.taskId()); run.put("taskId", accepted.taskId()); run.put("asyncWorkflowId", accepted.asyncWorkflowId()); run.put("sessionId", accepted.sessionId()); run.put("rawStatus", accepted.status()); run.put("contextRevision", effectiveContextRevision); run.put("createdAt", json.instant(now));
+            if (context.containsKey("customerMatch")) run.put("action","customer.listings.match");
             recordReceipt(owner, id, requestId, hash, "RUN", "ACCEPTED", Map.of("run", run)); return run;
         });
     }
@@ -278,7 +299,24 @@ public class StudioWorkspaceService {
         String taskId = json.text(row.get("run_id"));
         var state = queries.findWorkflow(taskId, owner);
         Map<String, Object> run = new LinkedHashMap<>(); run.put("runId", taskId); run.put("taskId", taskId); run.put("asyncWorkflowId", row.get("async_workflow_id")); run.put("sessionId", work.get("session_id")); run.put("contextRevision", row.get("context_revision")); run.put("createdAt", json.instant(json.number(row.get("created_at_ms"))));
+        // 只有原业务请求中明确选择的动作才有这个标记，不从聊天内容或旧成果猜。
+        boolean matching = false;
+        try { matching = "customer.listings.match".equals(json.read(json.text(row.get("input_json"))).get("action")); }
+        catch (RuntimeException ignored) { /* 旧历史格式未确证动作，不赋标记。 */ }
+        if (matching) run.put("action","customer.listings.match");
         if (state.isPresent()) {
+            if (matching && state.get().orchestration().containsKey("customerMatch"))
+                run.put("customerMatch",state.get().orchestration().get("customerMatch"));
+            if (matching) {
+                for (var call : json.objects(state.get().orchestration().get("calls"))) {
+                    if ("customer-match-1".equals(call.get("callId")) && "a2a:customer-agent".equals(call.get("capabilityId"))
+                            && call.get("status") instanceof String callStatus
+                            && Set.of("PENDING","EXECUTING","COMPLETED","REJECTED","OUTCOME_UNKNOWN").contains(callStatus)) {
+                        run.put("customerMatchCall",Map.of("callId","customer-match-1","capabilityId","a2a:customer-agent","status",callStatus));
+                        break;
+                    }
+                }
+            }
             run.put("rawStatus", state.get().workflowStatus()); run.put("errorCode", state.get().orchestration().get("errorCode")); run.put("finalAnswer", publicText(state.get().finalAnswer()));
             if (state.get().orchestration().containsKey("authorizationStop"))
                 run.put("authorizationStop", state.get().orchestration().get("authorizationStop"));

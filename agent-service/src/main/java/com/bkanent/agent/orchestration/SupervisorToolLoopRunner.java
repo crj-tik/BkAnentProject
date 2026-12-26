@@ -110,12 +110,15 @@ public class SupervisorToolLoopRunner {
             if (existing != null) {
                 var state = factory.stateOf(existing.state());
                 if (!state.userId.equals(request.userId())) throw new IllegalStateException("CONTINUATION_OWNER_MISMATCH");
+        // 3.2/4.1 未接通，固定领域等待不能误续到普通模型并宣称匹配成功。
+        if (StringUtils.hasText(request.continueRunId()) && CustomerMatchRunProjection.requested(state.request))
+            throw new IllegalArgumentException("MATCHING_CONTINUATION_NOT_READY");
                 store.assertSameRequest(state.request, normalized);
                 if ("FAILED".equals(state.status) && state.errorCode != null && state.errorCode.startsWith("MEMORY_")
                         && state.memoryResumeNode != null) {
                     validateContinuation(state, request);
                     if (!state.request.userMessage().equals(request.userMessage()) || !java.util.Objects.equals(state.request.matterIntent(), request.matterIntent())) throw new IllegalArgumentException("CONTINUATION_INPUT_CHANGED");
-                    if (!Set.of("PrepareContext", "Model", "LoadSkill", "MemoryRecall", "WaitInput", "ApprovalGate", "Observe", "ExecuteTool", "Complete")
+                    if (!Set.of("PrepareContext", "Model", "LoadSkill", "MemoryRecall", "WaitInput", "ApprovalGate", "Observe", "ExecuteTool", "Complete", "PrepareCustomerMatch")
                             .contains(state.memoryResumeNode)) throw new IllegalStateException("MEMORY_RECOVERY_INVALID");
                     state.leaseToken = token; state.status = "RUNNING"; state.errorCode = null;
                     state.finalAnswer = state.memoryPendingAnswer == null ? "" : state.memoryPendingAnswer;
@@ -191,6 +194,9 @@ public class SupervisorToolLoopRunner {
 
     private void validateContinuation(ToolLoopState state, SupervisorTaskRequest request) {
         if (!state.userId.equals(request.userId())) throw new IllegalStateException("CONTINUATION_OWNER_MISMATCH");
+        // 3.2/4.1 未接通，固定领域等待不能误续到普通模型并宣称匹配成功。
+        if (StringUtils.hasText(request.continueRunId()) && CustomerMatchRunProjection.requested(state.request))
+            throw new IllegalArgumentException("MATCHING_CONTINUATION_NOT_READY");
         if (StringUtils.hasText(request.sessionId()) && !state.sessionId.equals(request.sessionId()))
             throw new IllegalArgumentException("CONTINUATION_SESSION_MISMATCH");
         if (request.allowMcp() != null && request.allowMcp() != state.allowMcp)

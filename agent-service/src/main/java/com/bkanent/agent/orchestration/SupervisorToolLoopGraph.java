@@ -49,6 +49,9 @@ public class SupervisorToolLoopGraph {
     private final ExecutorService workers;
     private final ExecutorService modelWorkers;
     private RemoteTaskReconciler reconciler;
+    private CustomerMatchRunProjection customerMatch;
+    @org.springframework.beans.factory.annotation.Autowired
+    public void setCustomerMatch(CustomerMatchRunProjection value) { customerMatch = value; }
     private PersistArtifactsNode artifacts;
     private com.bkanent.agent.security.AgentRagCredentialLeaseStore ragCredentials;
     private com.bkanent.agent.config.AgentRagConsumerProperties ragPolicy = new com.bkanent.agent.config.AgentRagConsumerProperties();
@@ -116,7 +119,13 @@ public class SupervisorToolLoopGraph {
         graph.addNode("Observe", AsyncNodeAction.node_async(raw -> authenticatedNode(raw, this::observe)));
         graph.addNode("Complete", AsyncNodeAction.node_async(raw -> authenticatedNode(raw, this::complete)));
         graph.addEdge(StateGraph.START, "PrepareContext");
-        graph.addEdge("PrepareContext", "Model");
+        graph.addNode("PrepareCustomerMatch", AsyncNodeAction.node_async(raw -> authenticatedNode(raw, this::prepareCustomerMatch)));
+        graph.addConditionalEdges("PrepareContext", AsyncEdgeAction.edge_async(raw ->
+                CustomerMatchRunProjection.requested(stateOf(raw).request) ? "matching" : "model"),
+                Map.of("matching","PrepareCustomerMatch","model","Model"));
+        graph.addConditionalEdges("PrepareCustomerMatch", AsyncEdgeAction.edge_async(raw ->
+                "RUNNING".equals(stateOf(raw).status) ? "guard" : "complete"),
+                Map.of("guard","GuardCall","complete","Complete"));
         graph.addEdge("Model", "Dispatch");
         graph.addConditionalEdges("Dispatch", AsyncEdgeAction.edge_async(state -> stateOf(state).route),
                 Map.of("skill", "LoadSkill", "input", "WaitInput", "memory", "MemoryRecall", "calls", "GuardCall", "observe", "Observe", "complete", "Complete"));
@@ -135,7 +144,11 @@ public class SupervisorToolLoopGraph {
         graph.addEdge("PauseInput", "Model");
         graph.addConditionalEdges("ExecuteTool", AsyncEdgeAction.edge_async(state -> "RUNNING".equals(stateOf(state).status) ? "observe" : "complete"),
                 Map.of("observe", "Observe", "complete", "Complete"));
-        graph.addEdge("Observe", "Model");
+        graph.addConditionalEdges("Observe", AsyncEdgeAction.edge_async(raw -> {
+            ToolLoopState state=stateOf(raw);
+            if (!CustomerMatchRunProjection.requested(state.request)) return "model";
+            return "WAITING_USER_INPUT".equals(state.status) ? "wait" : "complete";
+        }),Map.of("model","Model","wait","PauseInput","complete","Complete"));
         graph.addEdge("Complete", StateGraph.END);
         return graph.compile(CompileConfig.builder().saverConfig(SaverConfig.builder().register(saver).build())
                 .recursionLimit(Math.max(100, properties.getMaxRounds() * 10 + 20))
@@ -171,6 +184,34 @@ public class SupervisorToolLoopGraph {
         catch (com.bkanent.common.memory.MemoryException exception) { failMemory(state, exception, "PrepareContext"); }
         catch (RuntimeException exception) { fail(state, "CONTEXT_PREPARATION_FAILED", "请求上下文加载失败。"); }
         return updates(state, "PrepareContext");
+    }
+
+    private Map<String,Object> prepareCustomerMatch(OverAllState raw) {
+        ToolLoopState state = stateOf(raw);
+        if (!"RUNNING".equals(state.status)) return updates(state,"PrepareCustomerMatch");
+        if (customerMatch == null || state.request.skill() != null || state.request.matterIntent() != null) {
+            fail(state,"MATCHING_ENTRY_UNAVAILABLE","当前请求不支持此固定匹配入口。");
+            return updates(state,"PrepareCustomerMatch");
+        }
+        try {
+            // 仍须通过原会话 Memory、历史外发、调用和审批围栏，不把明确动作当批准。
+            memory.beforeFixedCustomerMatch(state);
+            var capability = customerMatch.capability(state);
+            state.visibleCapabilityIds = List.of(capability.capabilityId());
+            state.visibleCapabilityVersions = Map.of(capability.capabilityId(),capability.version());
+            state.pendingCalls = new ArrayList<>(List.of(new AssistantMessage.ToolCall(
+                    CustomerMatchRunProjection.CALL,"function",capability.toolName(),customerMatch.arguments(state))));
+            if (state.toolCalls >= state.maxToolCalls)
+                fail(state,"BUDGET_EXHAUSTED","工具调用额度耗尽。");
+            else state.toolCalls++;
+        } catch (com.bkanent.common.memory.MemoryException unavailable) {
+            failMemory(state,unavailable,"PrepareCustomerMatch");
+        } catch (IllegalArgumentException invalid) {
+            fail(state,"INVALID_WORKFLOW_REQUEST","本次匹配请求格式有误。");
+        } catch (RuntimeException unavailable) {
+            fail(state,"DEPENDENCY_UNAVAILABLE","无法准备本次匹配请求。");
+        }
+        return updates(state,"PrepareCustomerMatch");
     }
 
     private Map<String, Object> model(OverAllState raw) {
@@ -507,7 +548,8 @@ public class SupervisorToolLoopGraph {
                 failMemory(state, exception, "Observe"); state.route = "complete"; return updates(state, "ExecuteTool");
             }
             recordResults(state);
-            state.messages.add(StoredModelMessage.tools(List.copyOf(state.results), state.adoptedMemorySources).inMatter(state.memoryMatterId));
+            if (!CustomerMatchRunProjection.requested(state.request))
+                state.messages.add(StoredModelMessage.tools(List.copyOf(state.results), state.adoptedMemorySources).inMatter(state.memoryMatterId));
             state.pendingCalls.clear(); state.results.clear();
             if (unknown) fail(state, "OUTCOME_UNKNOWN", "调用结果需要核对，已停止继续执行。");
             else {
@@ -630,6 +672,26 @@ public class SupervisorToolLoopGraph {
             failMemory(state, exception, "Observe"); state.route = "complete"; return updates(state, "Observe");
         }
         recordResults(state);
+        if (CustomerMatchRunProjection.requested(state.request)) {
+            // 已校验过的业务回执决定原 run 终态；不向模型再询问完成、零候选或失败。
+            var summary = matchingSummary(state);
+            switch (summary.path("outcome").asText()) {
+                case "MATCHED" -> state.finalAnswer = "本次匹配已完成，候选数量已核实。";
+                case "NO_MATCH" -> state.finalAnswer = "本次检索成功，没有满足硬条件的房源。";
+                case "WAITING_HUMAN" -> {
+                    state.missingFields = mapper.convertValue(summary.path("missingFields"),
+                            new com.fasterxml.jackson.core.type.TypeReference<List<String>>() {});
+                    state.question = "请补充本次匹配所缺的预算上限或明确区域。";
+                    state.finalAnswer = state.question; state.status = "WAITING_USER_INPUT";
+                }
+                case "FAILED" -> fail(state,summary.path("code").asText(),"本次匹配未完成，请查看当前处理状态。");
+                default -> fail(state,"DEPENDENCY_UNAVAILABLE","无法核实本次匹配回执。");
+            }
+            state.pendingCalls.clear(); state.results.clear();
+            if ("WAITING_USER_INPUT".equals(state.status))
+                publish(state,"supervisor.waiting_user_input",responseOf(state).governanceMetadata());
+            return updates(state,"Observe");
+        }
         state.messages.add(StoredModelMessage.tools(List.copyOf(state.results), state.adoptedMemorySources).inMatter(state.memoryMatterId));
         state.pendingCalls.clear(); state.results.clear();
         return updates(state, "Observe");
@@ -746,6 +808,10 @@ public class SupervisorToolLoopGraph {
         catch (Exception exception) { throw new IllegalArgumentException("TOOL_ARGUMENTS_INVALID", exception); }
     }
     private Map<String, SupervisorCapability> available(ToolLoopState state) {
+        if (CustomerMatchRunProjection.requested(state.request) && customerMatch != null) {
+            var match = customerMatch.capability(state);
+            return Map.of(match.capabilityId(),match);
+        }
         Map<String, SupervisorCapability> current = new LinkedHashMap<>(catalogSnapshot(state));
         current.values().removeIf(capability -> (com.bkanent.agent.memory.SupervisorMemoryResultView.TOOL_NAME.equals(capability.toolName()) || com.bkanent.agent.memory.SupervisorMemoryReferentResolver.TOOL_NAME.equals(capability.toolName())));
         if (state.skillSnapshot != null) current.keySet().retainAll(state.skillSnapshot.capabilityIds());
@@ -834,6 +900,17 @@ public class SupervisorToolLoopGraph {
         update.put(SHARED_CONTEXT, Map.of("orchestration", responseOf(state).governanceMetadata()));
         return update;
     }
+    private com.fasterxml.jackson.databind.JsonNode matchingSummary(ToolLoopState state) {
+        var matching = store.find(state.runId,CustomerMatchRunProjection.CALL);
+        if (matching != null && matching.result() != null && "COMPLETED".equals(matching.status())
+                && CustomerMatchRunProjection.CAPABILITY.equals(matching.capabilityId())) {
+            try { return mapper.readTree(matching.result()); }
+            catch (com.fasterxml.jackson.core.JsonProcessingException invalid) { /* 无可信结构结果。 */ }
+        }
+        return mapper.createObjectNode().put("outcome","FAILED")
+                .put("code",CustomerMatchRunProjection.safeCode(state.errorCode));
+    }
+
     public SupervisorTaskResponse responseOf(ToolLoopState state) {
         boolean memoryRedacted = "FAILED".equals(state.status) && state.errorCode != null && state.errorCode.startsWith("MEMORY_");
         Map<String, Object> metadata = new LinkedHashMap<>();
@@ -847,6 +924,13 @@ public class SupervisorToolLoopGraph {
             if (invocation.executionMetadata() != null) fact.put("toolContext", store.read(invocation.executionMetadata(), AgentToolSessionSnapshot.class));
             return fact;
         }).toList());
+        if (!memoryRedacted && CustomerMatchRunProjection.requested(state.request)) {
+            var matching = store.find(state.runId,CustomerMatchRunProjection.CALL);
+            if ("FAILED".equals(state.status) || "CANCELED".equals(state.status))
+                metadata.put("customerMatch",Map.of("outcome","FAILED","code",CustomerMatchRunProjection.safeCode(state.errorCode)));
+            else if (matching != null && "COMPLETED".equals(matching.status()))
+                metadata.put("customerMatch",matchingSummary(state));
+        }
         if (state.errorCode != null) metadata.put("errorCode", state.errorCode);
         if (!memoryRedacted && state.skillSnapshot != null) metadata.put("skill", Map.of("name", state.skillSnapshot.definition().name(),
                 "version", state.skillSnapshot.definition().version(), "contentHash", state.skillSnapshot.contentHash(), "source", state.skillSnapshot.source()));
