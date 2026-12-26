@@ -49,15 +49,35 @@ final class CustomerProfileRoleStore {
         Role role = current(profile);
         AuthzRequestScope.requireUserOrLegacyBrokerOwnership(role.owner(), role.broker(), operation, wideOperation);
         if ("customer.match.own".equals(operation) || "customer.match.all".equals(operation))
-            requireBuyerMatchScope(profile, role);
+            requireBuyerMatchScope(profile, role, AuthzRequestScope.actorId(),
+                    AuthzRequestScope.businessIdentity("BROKER"),
+                    AuthzRequestScope.businessIdentity(AuthzContract.COMPANY_IDENTITY),
+                    wideOperation!=null && AuthzRequestScope.hasOperation(wideOperation));
     }
 
-    private void requireBuyerMatchScope(CustomerEntity profile, Role role) {
-        // 匹配只读取真实买方角色；拥有业主角色不能据此读取买方需求。此处不改匹配算法。
+    long requireWorkflowMatch(CustomerEntity profile) {
+        // 仅消费已由官方 A2A 入站核实的本次委托，既非请求自报身份，也不是伪造 HTTP 上下文。
+        var lease=com.bkanent.common.a2a.A2aCredentialContext.required();
+        if(!lease.versioned()||!"agent-service".equals(lease.verifiedCallerService()))
+            throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
+        String operation=lease.requireDelegatedOperation();
+        if(!"customer.match.own".equals(operation)&&!"customer.match.all".equals(operation))
+            throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        var identity=lease.authorizationContext();
+        Role role=current(profile);
+        requireBuyerMatchScope(profile,role,Long.parseLong(identity.actorId()),
+                identity.businessIdentities().get("BROKER"),identity.businessIdentities().get(AuthzContract.COMPANY_IDENTITY),
+                "customer.match.all".equals(operation));
+        lease.verify();
+        return role.version();
+    }
+
+    private void requireBuyerMatchScope(CustomerEntity profile, Role role, long actor, Long broker, Long company, boolean wide) {
+        // HTTP 和结构动作共用实际买方/原负责人/原公司判定；不从读权限、管理员标记推导匹配。
         if (!"CUSTOMER".equals(role.code())) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
-        boolean own = role.owner() != null ? role.owner() == AuthzRequestScope.actorId()
-                : role.broker() != null && Objects.equals(role.broker(), AuthzRequestScope.businessIdentity("BROKER"));
-        Long company = AuthzRequestScope.businessIdentity(AuthzContract.COMPANY_IDENTITY);
+        boolean own = role.owner() != null ? role.owner() == actor
+                : role.broker() != null && Objects.equals(role.broker(), broker);
+        if(!wide&&!own)throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
         // 真实买方起点与原店证据都记录原公司；缺原店不等于缺公司，不从当前经纪人归属猜测。
         // 两份已存在真源不一致时必须拒绝，而不能任选一份。
         var origins = jdbc.query("SELECT company_id FROM customer_profile_creation_origin WHERE profile_id=? "

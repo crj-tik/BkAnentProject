@@ -29,6 +29,8 @@ public final class WorkflowContractRegistry {
                 ? PUBLICATION_CONTRACT_VERSION : VERSION;
     }
     // This route is specified by the supervised workflow, not by arbitrary peer-supplied agent IDs.
+    public static final String CUSTOMER_MATCH_ACTION = "customer.listings.match";
+    private static final Key CUSTOMER_MATCH = new Key("customer-agent", CUSTOMER_MATCH_ACTION, VERSION);
     private static final Key DRAFT = new Key("marketing-agent", "marketing.draft.create", VERSION);
     private static final Key SAVE_DRAFT = new Key("marketing-agent", "marketing.draft.save", VERSION);
     private static final Key SUBMIT_DRAFT = new Key("marketing-agent", "marketing.draft.submit", VERSION);
@@ -73,6 +75,8 @@ public final class WorkflowContractRegistry {
         Map<Key, Action> registered = new HashMap<>();
         register(schemas, WorkflowSchemas.LISTING, "listing", registered);
         register(schemas, WorkflowSchemas.MARKETING, "marketing", registered);
+        // 只登记客户动作；旧动作仍按自己的契约根计算原指纹。
+        register(schemas, WorkflowSchemas.CUSTOMER, "customer", registered);
         // 分开登记，绝不改变现有动作注册位置或 1.0 已封存的指纹。
         String newer = WorkflowSchemas.MARKETING + "#/x-actions-v2/" + PUBLICATION_APPLICATION_ACTION;
         if (!PUBLICATION_CONTRACT_VERSION.equals(schemas.at(newer).path("contractVersion").textValue())) {
@@ -179,6 +183,17 @@ public final class WorkflowContractRegistry {
                     match(expected, "expectedBasisRef", source, "basisRef");
                 }
                 var responseKey = new Key(agentId, action, contractVersion);
+                if(CUSTOMER_MATCH.equals(responseKey) && "REQUEST".equals(sentRequestOrResume.path("kind").textValue())){
+                    var expected=sentRequestOrResume.path("payload");
+                    if("SUCCEEDED".equals(result.path("status").textValue())){
+                        match(expected,"customerId",result.path("payload"),"customerId");
+                    }else if("WAITING_HUMAN".equals(result.path("status").textValue())){
+                        var wait=result.path("payload");
+                        match(expected,"customerId",wait.path("subject"),"resourceId");
+                        match(expected,"customerId",wait.path("view"),"customerId");
+                        expect(wait.path("subject"),"resourceType","customer-profile");
+                    }
+                }
                 if (CASE_ALTERNATIVES.equals(responseKey) && "SUCCEEDED".equals(result.path("status").textValue())
                         && "AVAILABLE".equals(result.at("/payload/status").textValue())) {
                     var requested = sentRequestOrResume.path("payload");

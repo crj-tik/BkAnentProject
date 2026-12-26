@@ -41,6 +41,7 @@ import java.util.regex.Pattern;
 public class SupervisedWorkflowTransport {
     private static final String VERSION = "1.0";
     private static final String LISTING = "listing-agent";
+    private static final String CUSTOMER = "customer-agent";
     private static final String MARKETING = "marketing-agent";
     private static final String WRITE = "marketing.draft.write.own";
     private static final String REVIEW = "marketing.draft.review.own";
@@ -80,6 +81,7 @@ public class SupervisedWorkflowTransport {
     private final AgentAuthorizationProperties authorization;
     private final URI listingUri;
     private final URI marketingUri;
+    private final URI customerUri;
     private final ClientFactory clients;
     private final WorkflowContractRegistry contracts = new WorkflowContractRegistry();
 
@@ -87,17 +89,45 @@ public class SupervisedWorkflowTransport {
     public SupervisedWorkflowTransport(ObjectMapper mapper, AgentAuthorizationProperties authorization,
             A2aBeaconAuthentication beacon,
             @Value("${agent.supervised-workflow.listing-uri:}") String listingUri,
-            @Value("${agent.supervised-workflow.marketing-uri:}") String marketingUri) {
-        this(mapper, authorization, listingUri, marketingUri, officialClients(beacon));
+            @Value("${agent.supervised-workflow.marketing-uri:}") String marketingUri,
+            @Value("${agent.supervised-workflow.customer-uri:}") String customerUri) {
+        this(mapper, authorization, listingUri, marketingUri,customerUri, officialClients(beacon));
+    }
+
+    public SupervisedWorkflowTransport(ObjectMapper mapper, AgentAuthorizationProperties authorization,
+            A2aBeaconAuthentication beacon,String listingUri,String marketingUri) {
+        this(mapper,authorization,beacon,listingUri,marketingUri,"");
     }
 
     SupervisedWorkflowTransport(ObjectMapper mapper, AgentAuthorizationProperties authorization,
             String listingUri, String marketingUri, ClientFactory clients) {
+        this(mapper,authorization,listingUri,marketingUri,"",clients);
+    }
+
+    SupervisedWorkflowTransport(ObjectMapper mapper, AgentAuthorizationProperties authorization,
+            String listingUri, String marketingUri,String customerUri, ClientFactory clients) {
         this.mapper = mapper;
         this.authorization = authorization;
         this.listingUri = pinnedUri(listingUri);
         this.marketingUri = pinnedUri(marketingUri);
+        this.customerUri = pinnedUri(customerUri);
         this.clients = clients;
+    }
+
+    /** 匹配只按此次实际有效匹配权限选原委托，非管理员分类/全读或其他动作。 */
+    public JsonNode exchangeCustomerMatch(String sdkTaskId,String sdkContextId,JsonNode envelope){
+        var entry=AgentAuthorizationScope.current();
+        if(entry==null)throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
+        entry.requireRunAssociation();
+        var session=entry.session();
+        String operation=session.context().allowedOperations().contains("customer.match.all")
+                ?"customer.match.all":"customer.match.own";
+        session.requirePermission(operation);
+        return exchange(CUSTOMER,operation,sdkTaskId,sdkContextId,envelope);
+    }
+
+    public boolean customerMatchingConfigured(){
+        return authorization.isEnabled()&&customerUri!=null&&hostnameVerificationEnabled();
     }
 
     /** Configuration only; this never performs discovery or probes either provider. */
@@ -324,9 +354,9 @@ public class SupervisedWorkflowTransport {
         Route route = publication ? requirePublicationRoute(action, kind, operation, outbound)
                 : requireRoute(targetAgent, action, kind, operation);
         contracts.validateOutbound(targetAgent, action, WorkflowContractRegistry.supervisedVersion(targetAgent, action, outbound), outbound);
-        if (!(publication || isDraftImageAdjustment(action) || isTradeReviewRead(action) || isTradeReviewDecision(action) || TRADE_SALE_CONVERSIONS.equals(action) || SALE_SHOWCASE_CREATE.equals(action) || TRADE_CONVERSION_SUBMIT.equals(action) || TRADE_CONVERSION_IMAGE_SUBMIT.equals(action)
+        if (!(CUSTOMER.equals(targetAgent)?customerMatchingConfigured():(publication || isDraftImageAdjustment(action) || isTradeReviewRead(action) || isTradeReviewDecision(action) || TRADE_SALE_CONVERSIONS.equals(action) || SALE_SHOWCASE_CREATE.equals(action) || TRADE_CONVERSION_SUBMIT.equals(action) || TRADE_CONVERSION_IMAGE_SUBMIT.equals(action)
                 || TRADE_CONVERSION_GROUP_SUBMIT.equals(action)
-                ? marketingConfigured() : configured())) {
+                ? marketingConfigured() : configured()))) {
             throw new TransportException();
         }
 
@@ -428,6 +458,10 @@ public class SupervisedWorkflowTransport {
     }
 
     private Route requireRoute(String target, String action, String kind, String operation) {
+        if(CUSTOMER.equals(target)&&WorkflowContractRegistry.CUSTOMER_MATCH_ACTION.equals(action)&&"REQUEST".equals(kind)
+                &&("customer.match.own".equals(operation)||"customer.match.all".equals(operation))){
+            return new Route(customerUri,"customer-service");
+        }
         if (LISTING.equals(target) && ("listing.snapshot.read".equals(action) || TRADE_LISTING_CHECK.equals(action) || CASE_ALTERNATIVES.equals(action)) && "REQUEST".equals(kind)
                 && "listing.read".equals(operation)) {
             return new Route(listingUri, "listing-master-service");

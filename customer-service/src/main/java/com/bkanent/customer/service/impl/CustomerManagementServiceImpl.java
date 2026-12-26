@@ -271,6 +271,20 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
     }
 
     @Override
+    public long requireWorkflowMatchBuyer(Long customerId) {
+        var lease=com.bkanent.common.a2a.A2aCredentialContext.required();
+        if(!lease.versioned()||!"agent-service".equals(lease.verifiedCallerService()))
+            throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
+        String operation=lease.requireDelegatedOperation();
+        if(!"customer.match.own".equals(operation)&&!"customer.match.all".equals(operation))deny();
+        if(customerId==null||customerId<=0)throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+        CustomerEntity buyer;
+        try { buyer=loadCustomer(customerId); }
+        catch(IllegalArgumentException absent){throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);}
+        return customerDomainService.requireWorkflowMatchRole(buyer);
+    }
+
+    @Override
     public List<CustomerMatchResponse> matchListings(Long customerId) {
         // Resource ownership and the exact match operation are checked before external listing lookup.
         CustomerEntity customer = requireReadableCustomer(customerId, ReadAction.MATCH);

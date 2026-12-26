@@ -28,6 +28,7 @@ final class WorkflowSchemas {
     static final String ENVELOPE = "urn:bkanent:agent:supervised-workflow:1.0";
     static final String LISTING = "urn:bkanent:a2a:listing-actions:1.0";
     static final String MARKETING = "urn:bkanent:a2a:marketing-actions:1.0";
+    static final String CUSTOMER = "urn:bkanent:a2a:customer-matching:1.0";
     private static final String DIALECT = "https://json-schema.org/draft/2020-12/schema";
     private static final ObjectMapper JSON = new ObjectMapper().enable(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY);
     private static final SchemaValidatorsConfig CONFIG = SchemaValidatorsConfig.builder().formatAssertionsEnabled(true).build();
@@ -36,8 +37,12 @@ final class WorkflowSchemas {
     private final JsonSchemaFactory factory;
 
     WorkflowSchemas(JsonNode envelope, JsonNode listing, JsonNode marketing) {
+        this(envelope, listing, marketing, readResource("matching-actions.schema.json"));
+    }
+
+    WorkflowSchemas(JsonNode envelope, JsonNode listing, JsonNode marketing, JsonNode customer) {
         documents = Map.of(ENVELOPE, document(ENVELOPE, envelope), LISTING, document(LISTING, listing),
-                MARKETING, document(MARKETING, marketing));
+                MARKETING, document(MARKETING, marketing), CUSTOMER, document(CUSTOMER, customer));
         Map<String, String> sources = new HashMap<>();
         documents.forEach((id, node) -> {
             checkReferences(id, node, true);

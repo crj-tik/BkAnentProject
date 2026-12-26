@@ -93,6 +93,15 @@
                                 <copy file="${workflow.source}/a2a-workflow.schema.json" todir="${workflow.output}" overwrite="true"/>
                                 <copy file="${workflow.source}/listing-actions.schema.json" todir="${workflow.output}" overwrite="true"/>
                                 <copy file="${workflow.source}/marketing-actions.schema.json" todir="${workflow.output}" overwrite="true"/>
+                                <dirset id="customer.workflow.sources" dir="${project.basedir}/../openspec/changes">
+                                    <include name="align-customer-matching-boundaries/contracts"/>
+                                    <include name="archive/????-??-??-align-customer-matching-boundaries/contracts"/>
+                                </dirset>
+                                <fail message="Expected exactly one active or archived customer matching contract directory">
+                                    <condition><not><resourcecount refid="customer.workflow.sources" count="1"/></not></condition>
+                                </fail>
+                                <pathconvert property="customer.workflow.source" refid="customer.workflow.sources"/>
+                                <copy file="${customer.workflow.source}/matching-actions.schema.json" todir="${workflow.output}" overwrite="true"/>
                             </target>
                         </configuration>
                     </execution>

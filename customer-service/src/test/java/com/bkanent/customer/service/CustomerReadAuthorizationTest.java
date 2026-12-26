@@ -218,6 +218,29 @@ class CustomerReadAuthorizationTest {
         verifyNoInteractions(customers, favorites);
     }
 
+    @Test
+    void existingManagementHttpStillReturnsOriginalMatchFieldsWithoutPretendingFullWorkflowResult() throws Exception {
+        customer(1L,123L,41L);
+        customers.getById(1L).setPreferredLayout("三房");
+        var listing=new com.bkanent.common.model.ListingDTO(91L,"合成房源","天河合成地址","三房",
+                new java.math.BigDecimal("80"),new java.math.BigDecimal("100"),"ON_SALE",null,null,null,null,null);
+        try(var ignored=CustomerAuthzScopeFixture.open(false,List.of("customer.match.own"),BROKER)){
+            var user=new ListingReadClient.UserRead("123",null,AuthzRequestScope.requireCurrent());
+            when(listings.authenticate()).thenReturn(user);
+            when(listings.search("天河",user)).thenReturn(List.of(listing));
+            var mvc=org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(
+                    new com.bkanent.customer.controller.CustomerController(management,null)).build();
+            var response=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/customers/1/matched-listings"))
+                    .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn();
+            var row=new com.fasterxml.jackson.databind.ObjectMapper().readTree(response.getResponse().getContentAsString()).at("/data/0");
+            var names=new java.util.HashSet<String>();row.fieldNames().forEachRemaining(names::add);
+            assertThat(names).containsExactlyInAnyOrder("customerId","listing","matchReason","matchScore");
+            assertThat(row.at("/listing/id").longValue()).isEqualTo(91L);
+            assertThat(row.path("matchScore").intValue()).isEqualTo(70);
+            assertThat(row.path("matchReason").asText()).isNotBlank();
+        }
+    }
+
     private void customer(long id, Long ownerUserId, Long brokerId) {
         var customer = new CustomerEntity();
         customer.setId(id);

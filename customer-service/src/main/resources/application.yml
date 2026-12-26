@@ -7,6 +7,18 @@ bk:
     namespace: ${NACOS_NAMESPACE:}
 
 spring:
+  ai:
+    alibaba:
+      a2a:
+        server:
+          enabled: ${CUSTOMER_MATCH_A2A_ENABLED:false}
+          message-url: /a2a
+          agent-card-url: /.well-known/agent.json
+        nacos:
+          registry:
+            enabled: false
+          discovery:
+            enabled: false
   application:
     name: customer-service
   config:
@@ -48,7 +60,18 @@ dubbo:
   consumer:
     protocol: dubbo
 
+agent:
+  a2a:
+    authorization:
+      enabled: ${CUSTOMER_MATCH_A2A_ENABLED:false}
+      authority-public-keys:
+        auth-service-current: ${AUTH_SERVICE_IDENTITY_PUBLIC_KEY:}
+      trusted-caller-public-keys:
+        agent-service-current: ${AGENT_SERVICE_IDENTITY_PUBLIC_KEY:}
+
 customer:
+  matching:
+    a2a-url: ${CUSTOMER_MATCH_A2A_URL:}
   authorization:
     enabled: ${CUSTOMER_AUTHORIZATION_ENABLED:false}
     authority-public-keys:

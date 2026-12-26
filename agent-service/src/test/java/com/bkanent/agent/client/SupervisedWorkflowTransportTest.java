@@ -58,6 +58,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.when;
 
 class SupervisedWorkflowTransportTest {
@@ -111,6 +112,51 @@ class SupervisedWorkflowTransportTest {
                     .isInstanceOf(IllegalArgumentException.class);
         }
         verifyNoInteractions(factory);
+    }
+
+    @Test
+    void exactCustomerMatchUsesCurrentOwnOrAllWithoutMarketingOrListingAndRejectsWrongFacts() throws Exception {
+        String customer="customer-agent", action="customer.listings.match", uriValue="https://customer.internal.invalid/a2a";
+        var request=envelope("REQUEST",action,"supervisor",customer,"customer-request").put("idempotencyKey","customer-idem");
+        request.putObject("payload").put("customerId","123");
+        var res=envelope("RESULT",action,customer,"supervisor","customer-wait").put("inReplyTo","customer-request")
+                .put("status","WAITING_HUMAN");
+        var payload=res.putObject("payload").put("challengeId","confirm-criteria").put("humanAction","customer.match.confirm-criteria");
+        payload.putObject("subject").put("resourceType","customer-profile").put("resourceId","123").put("revision","1");
+        payload.putArray("allowedDecisions").add("CONFIRM");
+        payload.putObject("view").put("customerId","123").putArray("requiredConfirmation").add("budgetUpperYuan");
+        for(var permission:List.of("customer.match.own","customer.match.all")){
+            var fixture=fixture(List.of(permission),Map.of());
+            var client=mock(A2AClient.class);
+            when(client.sendMessage(anyString(),any(MessageSendParams.class))).thenAnswer(call->
+                    JSON.treeToValue(JSON.createObjectNode().put("id",call.<String>getArgument(0))
+                        .set("result",task(customer,"input-required","business-wait",TASK,CONTEXT,res)),io.a2a.spec.SendMessageResponse.class));
+            var transport=new SupervisedWorkflowTransport(JSON,fixture.config(),"","",uriValue,(uri,identity,timeout)->{
+                assertThat(uri).isEqualTo(URI.create(uriValue));
+                assertThat(identity.get().operation()).isEqualTo(permission);
+                return client;
+            });
+            try(var scope=AgentAuthorizationScope.open(fixture.entry())){
+                assertThat(transport.customerMatchingConfigured()).isTrue();
+                assertThat(transport.configured()).isFalse();
+                assertThat(transport.exchangeCustomerMatch(TASK,CONTEXT,request)).isEqualTo(res);
+                var wrong=res.deepCopy();((ObjectNode)wrong.at("/payload/view")).put("customerId","124");
+                when(client.sendMessage(anyString(),any(MessageSendParams.class))).thenAnswer(call->
+                    JSON.treeToValue(JSON.createObjectNode().put("id",call.<String>getArgument(0))
+                        .set("result",task(customer,"input-required","business-wait",TASK,CONTEXT,wrong)),io.a2a.spec.SendMessageResponse.class));
+                assertThatThrownBy(()->transport.exchangeCustomerMatch(TASK,CONTEXT,request))
+                        .isInstanceOf(SupervisedWorkflowTransport.ProtocolException.class);
+            }
+        }
+        var noMatch=fixture(List.of("customer.read.all"),Map.of());
+        var noMatchSession=noMatch.entry().session();
+        doThrow(new AuthzException(AuthzErrorCode.PERMISSION_DENIED)).when(noMatchSession).requirePermission("customer.match.own");
+        var clientFactory=mock(SupervisedWorkflowTransport.ClientFactory.class);
+        var transport=new SupervisedWorkflowTransport(JSON,noMatch.config(),"","",uriValue,clientFactory);
+        try(var scope=AgentAuthorizationScope.open(noMatch.entry())){
+            assertThatThrownBy(()->transport.exchangeCustomerMatch(TASK,CONTEXT,request)).isInstanceOf(AuthzException.class);
+        }
+        verifyNoInteractions(clientFactory);
     }
 
     @Test

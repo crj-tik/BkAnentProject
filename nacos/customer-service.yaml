@@ -1,4 +1,16 @@
 spring:
+  ai:
+    alibaba:
+      a2a:
+        server:
+          enabled: ${CUSTOMER_MATCH_A2A_ENABLED:false}
+          message-url: /a2a
+          agent-card-url: /.well-known/agent.json
+        nacos:
+          registry:
+            enabled: false
+          discovery:
+            enabled: false
   datasource:
     url: jdbc:mysql://${MYSQL_HOST:10.117.102.54}:${MYSQL_PORT:3306}/${MYSQL_DB_CUSTOMER:bk_customer}?useUnicode=true&characterEncoding=UTF-8&serverTimezone=Asia/Shanghai
     username: ${MYSQL_USER}
@@ -43,7 +55,18 @@ a2a:
     response-key-id: ${AUTH_SERVICE_IDENTITY_KEY_ID:auth-service-current}
     response-public-key: ${AUTH_SERVICE_IDENTITY_PUBLIC_KEY:}
 
+agent:
+  a2a:
+    authorization:
+      enabled: ${CUSTOMER_MATCH_A2A_ENABLED:false}
+      authority-public-keys:
+        auth-service-current: ${AUTH_SERVICE_IDENTITY_PUBLIC_KEY:}
+      trusted-caller-public-keys:
+        agent-service-current: ${AGENT_SERVICE_IDENTITY_PUBLIC_KEY:}
+
 customer:
+  matching:
+    a2a-url: ${CUSTOMER_MATCH_A2A_URL:}
   authorization:
     enabled: ${CUSTOMER_AUTHORIZATION_ENABLED:false}
     authority-public-keys:

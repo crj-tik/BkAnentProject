@@ -20,5 +20,7 @@ public interface CustomerDomainService extends IService<CustomerEntity> {
 
     void requireCurrentProfileRoleRead(CustomerEntity profile, String operation, String wideOperation);
 
+    long requireWorkflowMatchRole(CustomerEntity profile);
+
     void confirmSignedProfileCreation(CustomerEntity profile);
 }

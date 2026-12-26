@@ -48,6 +48,7 @@ public final class OfficialA2aAgentExecutor implements AgentExecutor {
     );
 
     private final ReactAgent agent;
+    private final String terminalAgentName;
     private final long streamTimeoutMs;
     private final A2aOutputPolicy outputPolicy;
     private final A2aInputParser inputParser;
@@ -76,6 +77,7 @@ public final class OfficialA2aAgentExecutor implements AgentExecutor {
         this.terminalAction = terminalAction;
         this.streamTimeoutMs = streamTimeoutMs;
         this.agent = agent;
+        this.terminalAgentName=null;
         this.outputPolicy = outputPolicy;
         this.inputParser = new A2aInputParser(objectMapper);
         this.outputNormalizer = new A2aOutputNormalizer(objectMapper);
@@ -86,6 +88,27 @@ public final class OfficialA2aAgentExecutor implements AgentExecutor {
         tools.stream().map(tool -> tool.getToolDefinition().name()).filter(name -> !"skill".equals(name))
                 .forEach(name -> available.put(com.bkanent.common.agent.CapabilityId.local(name).value(), name));
         this.capabilities = Map.copyOf(available);
+    }
+
+    /**
+     * 仅确定性结构动作：沿用同一个 SDK 任务/回执状态执行器，不创建模型、个人 Memory 或普通对话入口。
+     * 未识别输入必须失败，绝不回退通用模型。
+     */
+    public OfficialA2aAgentExecutor(String agentName,ObjectMapper mapper,A2aTerminalAction terminalAction) {
+        if(agentName==null||!agentName.matches("[a-z][a-z0-9-]{0,63}"))
+            throw new IllegalArgumentException("Invalid terminal agent name");
+        this.terminalAgentName=agentName;
+        this.objectMapper=java.util.Objects.requireNonNull(mapper);
+        this.terminalAction=java.util.Objects.requireNonNull(terminalAction);
+        this.agent=null;
+        this.memoryHook=null;
+        this.outputPolicy=A2aOutputPolicy.structured(agentName);
+        this.streamTimeoutMs=1;
+        this.inputParser=new A2aInputParser(mapper);
+        this.outputNormalizer=new A2aOutputNormalizer(mapper);
+        this.skillRegistry=null;
+        this.skillOwner=agentName;
+        this.capabilities=Map.of();
     }
 
     @Override
@@ -107,6 +130,7 @@ public final class OfficialA2aAgentExecutor implements AgentExecutor {
                     return;
                 }
             }
+            if(terminalAgentName!=null)throw new A2aInputException("INVALID_WORKFLOW_REQUEST","仅支持登记的结构动作");
             A2aInput input = inputParser.parse(context, outputPolicy);
             execution.durableMemoryExport = input.durableMemoryExport();
             execution.memoryInvocation = memoryHook.invocation(context.getTaskId(), context.getContextId(), input.durableMemoryExport());
@@ -148,7 +172,7 @@ public final class OfficialA2aAgentExecutor implements AgentExecutor {
                     memoryException == null ? "SubAgent execution failed" : "Memory authorization or processing failed");
         }
         finally {
-            memoryHook.finish(execution.memoryInvocation);
+            if(memoryHook!=null)memoryHook.finish(execution.memoryInvocation);
             executions.remove(context.getTaskId(), execution);
             A2aCredentialContext.discardTask(context.getTaskId());
         }
@@ -468,7 +492,7 @@ public final class OfficialA2aAgentExecutor implements AgentExecutor {
     }
 
     private String artifactPrefix(String taskId) {
-        String agentName = agent.name() == null ? "subagent" : agent.name();
+        String agentName = terminalAgentName!=null?terminalAgentName:agent.name() == null ? "subagent" : agent.name();
         String safeAgent = agentName.replaceAll("[^A-Za-z0-9._-]", "_");
         String safeTask = (taskId == null ? "unknown" : taskId).replaceAll("[^A-Za-z0-9._-]", "_");
         return safeAgent + ":" + safeTask;

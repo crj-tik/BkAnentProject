@@ -63,6 +63,9 @@ public interface CustomerManagementService {
      */
     List<CustomerMatchResponse> matchListings(Long customerId);
 
+    /** 结构化匹配入口以原源真实角色版本为依据，不使用 Person ID 或旧成功回执扩权。 */
+    long requireWorkflowMatchBuyer(Long customerId);
+
     /**
      * 业务方法：saveEntrust。
      */
