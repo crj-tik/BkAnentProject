@@ -114,6 +114,10 @@ public class SupervisedWorkflowTransport {
         this.clients = clients;
     }
 
+    private CustomerMatchDialogueCriteria matchDialogue;
+    @Autowired(required=false)
+    void bindCustomerMatchDialogue(CustomerMatchDialogueCriteria dialogue){this.matchDialogue=dialogue;}
+
     /** 匹配只按此次实际有效匹配权限选原委托，非管理员分类/全读或其他动作。 */
     public JsonNode exchangeCustomerMatch(String sdkTaskId,String sdkContextId,JsonNode envelope){
         var entry=AgentAuthorizationScope.current();
@@ -123,7 +127,13 @@ public class SupervisedWorkflowTransport {
         String operation=session.context().allowedOperations().contains("customer.match.all")
                 ?"customer.match.all":"customer.match.own";
         session.requirePermission(operation);
-        return exchange(CUSTOMER,operation,sdkTaskId,sdkContextId,envelope);
+        contracts.validateRequest(CUSTOMER,WorkflowContractRegistry.CUSTOMER_MATCH_ACTION,VERSION,envelope);
+        var typed=(com.fasterxml.jackson.databind.node.ObjectNode)envelope.deepCopy();
+        // 普通输入自报来源不等于已核对话原件，只有本地原消息提取器写 dialogue 引用。
+        var criteria=typed.at("/payload/criteria");
+        if(criteria.isObject())((com.fasterxml.jackson.databind.node.ObjectNode)criteria).remove("provenanceRefs");
+        JsonNode actual=matchDialogue==null?typed:matchDialogue.enrich(typed);
+        return exchange(CUSTOMER,operation,sdkTaskId,sdkContextId,actual);
     }
 
     public boolean customerMatchingConfigured(){

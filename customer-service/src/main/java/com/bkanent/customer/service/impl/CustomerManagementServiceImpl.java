@@ -272,6 +272,11 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
 
     @Override
     public long requireWorkflowMatchBuyer(Long customerId) {
+        return workflowMatchProfile(customerId).roleVersion();
+    }
+
+    @Override
+    public WorkflowMatchProfile workflowMatchProfile(Long customerId) {
         var lease=com.bkanent.common.a2a.A2aCredentialContext.required();
         if(!lease.versioned()||!"agent-service".equals(lease.verifiedCallerService()))
             throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
@@ -281,7 +286,9 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
         CustomerEntity buyer;
         try { buyer=loadCustomer(customerId); }
         catch(IllegalArgumentException absent){throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);}
-        return customerDomainService.requireWorkflowMatchRole(buyer);
+        long roleVersion=customerDomainService.requireWorkflowMatchRole(buyer);
+        return new WorkflowMatchProfile(roleVersion,buyer.getPreferredArea(),buyer.getPreferredLayout(),
+                buyer.getBudgetMin(),buyer.getBudgetMax());
     }
 
     @Override

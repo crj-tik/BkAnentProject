@@ -124,7 +124,7 @@ class SupervisedWorkflowTransportTest {
         var payload=res.putObject("payload").put("challengeId","confirm-criteria").put("humanAction","customer.match.confirm-criteria");
         payload.putObject("subject").put("resourceType","customer-profile").put("resourceId","123").put("revision","1");
         payload.putArray("allowedDecisions").add("CONFIRM");
-        payload.putObject("view").put("customerId","123").putArray("requiredConfirmation").add("budgetUpperYuan");
+        payload.putObject("view").put("customerId","123").putArray("requiredConfirmation").add("regionRefs").add("budgetUpperYuan");
         for(var permission:List.of("customer.match.own","customer.match.all")){
             var fixture=fixture(List.of(permission),Map.of());
             var client=mock(A2AClient.class);
@@ -157,6 +157,71 @@ class SupervisedWorkflowTransportTest {
             assertThatThrownBy(()->transport.exchangeCustomerMatch(TASK,CONTEXT,request)).isInstanceOf(AuthzException.class);
         }
         verifyNoInteractions(clientFactory);
+    }
+
+    @Test
+    void matchingExtractsOnlyOriginalBoundBuyerUserMessageAndRetainsExactProvenance() throws Exception {
+        var fixture=fixture(List.of("customer.match.own"),Map.of());
+        when(fixture.entry().requireActor(null)).thenReturn("7");
+        var jdbc=new org.springframework.jdbc.core.JdbcTemplate(new org.springframework.jdbc.datasource.DriverManagerDataSource(
+                "jdbc:h2:mem:"+java.util.UUID.randomUUID()+";MODE=MySQL;DB_CLOSE_DELAY=-1","sa",""));
+        jdbc.execute("CREATE TABLE agent_orchestration_run(run_id VARCHAR(128) PRIMARY KEY,user_id VARCHAR(64),request_json CLOB,lease_until_ms BIGINT)");
+        var original=new com.bkanent.agent.orchestration.OrchestrationStore(jdbc,JSON);
+        String spoken="天河区，总价不超过 300 万，明确三房两厅";
+        original.register(RUN,new com.bkanent.agent.model.distributed.SupervisorTaskRequest(CONTEXT,"7","orig",null,spoken,Map.of("customerId","123"),"studio",false));
+        var extractor=new CustomerMatchDialogueCriteria(original,JSON);
+        var envelope=envelope("REQUEST","customer.listings.match","supervisor","customer-agent","msg-22").put("idempotencyKey","match-22");
+        envelope.putObject("payload").put("customerId","123");
+        try(var scope=AgentAuthorizationScope.open(fixture.entry())){
+            var enriched=extractor.enrich(envelope);
+            assertThat(enriched.at("/payload/criteria/budgetUpperYuan").textValue()).isEqualTo("3000000");
+            assertThat(enriched.at("/payload/criteria/exactLayout/bedrooms").intValue()).isEqualTo(3);
+            assertThat(enriched.at("/payload/regionMentions/0").textValue()).isEqualTo("天河区");
+            assertThat(enriched.at("/payload/criteria/regionRefs").isMissingNode()).isTrue();
+            assertThat(enriched.at("/payload/criteria/provenanceRefs/0").textValue()).isEqualTo("dialogue:"+RUN+":123:"+AuthzCanonicalHash.bodyHash(spoken.getBytes(StandardCharsets.UTF_8)));
+            assertThat(enriched.toString()).doesNotContain(spoken);
+            assertThat(envelope.at("/payload/criteria").isMissingNode()).isTrue();
+            var client=mock(A2AClient.class);
+            when(client.sendMessage(anyString(),any(MessageSendParams.class))).thenAnswer(call->{
+                var actual=JSON.valueToTree(((io.a2a.spec.DataPart)call.getArgument(1,MessageSendParams.class).message().getParts().get(0)).getData());
+                assertThat(actual).isEqualTo(enriched);
+                var reply=envelope("RESULT","customer.listings.match","customer-agent","supervisor","result-22")
+                        .put("inReplyTo","msg-22").put("status","WAITING_HUMAN");
+                var p=reply.putObject("payload").put("challengeId","challenge-22").put("humanAction","customer.match.confirm-criteria");
+                p.putObject("subject").put("resourceType","customer-profile").put("resourceId","123").put("revision","1");
+                p.putArray("allowedDecisions").add("CONFIRM");
+                var view=p.putObject("view").put("customerId","123");
+                view.set("confirmedCriteria",actual.at("/payload/criteria"));view.set("regionMentions",actual.at("/payload/regionMentions"));
+                view.putArray("requiredConfirmation").add("regionRefs");
+                return JSON.treeToValue(JSON.createObjectNode().put("id",call.<String>getArgument(0)).set("result",
+                        task("customer-agent","input-required","business-wait",TASK,CONTEXT,reply)),io.a2a.spec.SendMessageResponse.class);
+            });
+            var transport=new SupervisedWorkflowTransport(JSON,fixture.config(),"","","https://customer.internal.invalid/a2a",(uri,identity,timeout)->client);
+            transport.bindCustomerMatchDialogue(extractor);
+            var wait=transport.exchangeCustomerMatch(TASK,CONTEXT,envelope);
+            assertThat(wait.at("/payload/view/confirmedCriteria/budgetUpperYuan").textValue()).isEqualTo("3000000");
+            assertThat(wait.at("/payload/view/requiredConfirmation/0").textValue()).isEqualTo("regionRefs");
+            var bad=wait.deepCopy();((ObjectNode)bad.at("/payload/view/confirmedCriteria")).put("budgetUpperYuan","3500000");
+            when(client.sendMessage(anyString(),any(MessageSendParams.class))).thenAnswer(call->JSON.treeToValue(
+                    JSON.createObjectNode().put("id",call.<String>getArgument(0)).set("result",task("customer-agent","input-required","business-wait",TASK,CONTEXT,bad)),
+                    io.a2a.spec.SendMessageResponse.class));
+            assertThatThrownBy(()->transport.exchangeCustomerMatch(TASK,CONTEXT,envelope)).isInstanceOf(SupervisedWorkflowTransport.ProtocolException.class);
+            var wrong=envelope.deepCopy();((ObjectNode)wrong.path("payload")).put("customerId","124");
+            assertThatThrownBy(()->extractor.enrich(wrong)).isInstanceOf(AuthzException.class);
+            var explicit=envelope.deepCopy();((ObjectNode)explicit.path("payload")).putObject("criteria").put("budgetUpperYuan","2800000");
+            assertThat(extractor.enrich(explicit).at("/payload/criteria/budgetUpperYuan").textValue()).isEqualTo("2800000");
+        }
+        var precise=CustomerMatchDialogueCriteria.extract("行政区代码440106，预算250-300万，三房两厅");
+        assertThat(precise.region()).isEqualTo("440106");assertThat(precise.budget()).isEqualTo("3000000");
+        assertThat(CustomerMatchDialogueCriteria.extract("预算350-300万").budget()).isNull();
+        assertThat(CustomerMatchDialogueCriteria.extract("预算300万，预算350万").budget()).isNull();
+        assertThat(CustomerMatchDialogueCriteria.extract("预算300").budget()).isNull();
+        assertThat(CustomerMatchDialogueCriteria.extract("总价300万").budget()).isNull();
+        assertThat(CustomerMatchDialogueCriteria.extract("预算300万").budget()).isNull();
+        assertThat(CustomerMatchDialogueCriteria.extract("预算上限300万").budget()).isEqualTo("3000000");
+        assertThat(CustomerMatchDialogueCriteria.extract("预算0-300万").budget()).isEqualTo("3000000");
+        assertThat(CustomerMatchDialogueCriteria.extract("不要三房两厅").layout()).isNull();
+        System.out.println("CUSTOMER22_ORIGINAL_H2_USER_MESSAGE_PRECISE_PROVENANCE_AND_AMBIGUOUS_REGION_WAIT_OK");
     }
 
     @Test

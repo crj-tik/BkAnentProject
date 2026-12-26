@@ -53,6 +53,9 @@ class CustomerMatchingA2aTest {
             long owner=id==2||id==4?124:123;
             var e=new CustomerEntity();e.setId(id);e.setProfileType(id==3?"OWNER":"CUSTOMER");
             e.setOwnerUserId(owner);e.setBrokerId(owner==123?41L:42L);
+            if(id==1){e.setPreferredArea("440106");e.setPreferredLayout("三房两厅");
+                e.setBudgetMin(java.math.BigDecimal.ZERO);e.setBudgetMax(new java.math.BigDecimal("300"));}
+            if(id==2)e.setPreferredArea("自由区域名");
             when(domain.getById(id)).thenReturn(e);
         }
         var listings=mock(ListingReadClient.class);
@@ -94,6 +97,28 @@ class CustomerMatchingA2aTest {
             assertEquals("WAITING_HUMAN",waiting.path("status").textValue());
             assertEquals("3",waiting.at("/payload/subject/revision").textValue());
             assertEquals("1",waiting.at("/payload/view/customerId").textValue());
+            // 即使实际原档有预算，未确认旧单位/采用仍不猜；只补真正缺项。
+            assertEquals(List.of("regionRefs","budgetUpperYuan"),json.convertValue(waiting.at("/payload/view/requiredConfirmation"),List.class));
+            var partial=request("1",false);
+            ((ObjectNode)partial.path("payload")).putObject("criteria").put("budgetUpperYuan","3000000");
+            var part=send(official,authority,agent,partial,"customer.match.own");
+            assertEquals(List.of("regionRefs"),json.convertValue(part.at("/payload/view/requiredConfirmation"),List.class));
+            assertEquals("3000000",part.at("/payload/view/confirmedCriteria/budgetUpperYuan").textValue());
+            var archive=request("1",false);
+            ((ObjectNode)archive.path("payload")).putObject("useArchive").put("region",true).put("exactLayout",true);
+            var archiveWait=send(official,authority,agent,archive,"customer.match.own");
+            assertEquals(List.of("budgetUpperYuan"),json.convertValue(archiveWait.at("/payload/view/requiredConfirmation"),List.class));
+            assertEquals("440106",archiveWait.at("/payload/view/confirmedCriteria/regionRefs/0").textValue());
+            assertEquals(3,archiveWait.at("/payload/view/confirmedCriteria/exactLayout/bedrooms").intValue());
+            assertTrue(archiveWait.at("/payload/view/confirmedCriteria/provenanceRefs/0").textValue().startsWith("archive:1:3:"));
+            var unknown=request("2",false);
+            ((ObjectNode)unknown.path("payload")).putObject("useArchive").put("region",true).put("budgetUnit","YUAN");
+            var unknownWait=send(official,authority,agent,unknown,"customer.match.all");
+            assertEquals(List.of("regionRefs","budgetUpperYuan"),json.convertValue(unknownWait.at("/payload/view/requiredConfirmation"),List.class));
+            var archiveFull=request("1",false);
+            ((ObjectNode)archiveFull.path("payload")).putObject("useArchive").put("region",true).put("exactLayout",true).put("budgetUnit","WAN_YUAN");
+            var notReady=send(official,authority,agent,archiveFull,"customer.match.own");
+            assertEquals("MATCHING_FACTS_NOT_READY",notReady.at("/payload/code").textValue());
             var absent=send(official,authority,agent,request("1",true),"customer.match.own");
             assertEquals("MATCHING_FACTS_NOT_READY",absent.at("/payload/code").textValue());
             assertEquals("PERMISSION_DENIED",send(official,authority,agent,request("2",false),"customer.match.own").at("/payload/code").textValue());
@@ -119,6 +144,12 @@ class CustomerMatchingA2aTest {
                     item.putArray("preferenceDifferences");
                     // 第三次故意缺原业务记录，真实入口必须拒而不是成功。
                     if(call==3)result.remove("matchRecordId");
+                    if(call==4)((ObjectNode)item.path("summary")).put("askingPriceYuan","1000001");
+                    if(call==5)item.put("regionRef","different-region");
+                    if(call==6)item.putObject("layoutFacts").put("bedrooms",2).put("livingRooms",2);
+                    if(call==7){item.put("regionRef","440106");item.putObject("layoutFacts").put("bedrooms",3).put("livingRooms",2);
+                        ((ObjectNode)item.path("summary")).put("askingPriceYuan","3000000");}
+
                 }
                 result.set("effectiveCriteria",criteria);return result;
             });
@@ -133,11 +164,24 @@ class CustomerMatchingA2aTest {
             assertEquals("FAILED",malformed.path("status").textValue());
             assertEquals("DEPENDENCY_UNAVAILABLE",malformed.at("/payload/code").textValue());
             assertFalse(malformed.path("payload").has("matches"));
-            assertEquals(3,count.get());
-            assertEquals(10,jdbc.queryForObject("SELECT COUNT(*) FROM a2a_task_owner",Integer.class));
+            for(int i=4;i<=6;i++){
+                var hard=request("1",true);
+                if(i==6)((ObjectNode)hard.at("/payload/criteria")).putObject("exactLayout").put("bedrooms",3);
+                var rejected=send(official,authority,agent,hard,"customer.match.own");
+                assertEquals("FAILED",rejected.path("status").textValue());
+                assertFalse(rejected.path("payload").has("matches"));
+            }
+            var explicitArchive=request("1",false);
+            ((ObjectNode)explicitArchive.path("payload")).putObject("useArchive").put("region",true).put("exactLayout",true).put("budgetUnit","WAN_YUAN");
+            var actualArchive=send(official,authority,agent,explicitArchive,"customer.match.own");
+            assertEquals("SUCCEEDED",actualArchive.path("status").textValue());
+            assertEquals("3000000",actualArchive.at("/payload/effectiveCriteria/budgetUpperYuan").textValue());
+            assertTrue(actualArchive.at("/payload/effectiveCriteria/provenanceRefs/0").textValue().startsWith("archive:1:3:"));
+            assertEquals(7,count.get());
+            assertEquals(18,jdbc.queryForObject("SELECT COUNT(*) FROM a2a_task_owner",Integer.class));
             verifyNoInteractions(listings);
             assertEquals(4,jdbc.queryForObject("SELECT COUNT(*) FROM customer_profile_role",Integer.class));
-            System.out.println("CUSTOMER21_REAL_SIGNED_SDK_MATCH_REQUEST_WAIT_FAILED_CONTROLLED_COMPLETE_EXACT_ROLE_SCOPE_OK");
+            System.out.println("CUSTOMER22_REAL_SIGNED_SDK_PARTIAL_WAIT_ARCHIVE_EXPLICIT_UNIT_HARD_CONDITIONS_AND_OLD_ROLE_SCOPE_OK");
         });
     }
 

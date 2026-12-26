@@ -187,11 +187,15 @@ public final class WorkflowContractRegistry {
                     var expected=sentRequestOrResume.path("payload");
                     if("SUCCEEDED".equals(result.path("status").textValue())){
                         match(expected,"customerId",result.path("payload"),"customerId");
+                        var effective=result.at("/payload/effectiveCriteria");
+                        MatchingHardCriteria.requirePreservedInput(expected,effective);
+                        MatchingHardCriteria.requireCompletedMatches(effective,result.path("payload"));
                     }else if("WAITING_HUMAN".equals(result.path("status").textValue())){
                         var wait=result.path("payload");
                         match(expected,"customerId",wait.path("subject"),"resourceId");
                         match(expected,"customerId",wait.path("view"),"customerId");
                         expect(wait.path("subject"),"resourceType","customer-profile");
+                        MatchingHardCriteria.requireWait(expected,wait.path("view"));
                     }
                 }
                 if (CASE_ALTERNATIVES.equals(responseKey) && "SUCCEEDED".equals(result.path("status").textValue())

@@ -4,6 +4,7 @@ import com.bkanent.common.a2a.A2aCredentialContext;
 import com.bkanent.common.a2a.A2aInputException;
 import com.bkanent.common.a2a.A2aTerminalAction;
 import com.bkanent.common.a2a.workflow.WorkflowContractRegistry;
+import com.bkanent.common.a2a.workflow.MatchingHardCriteria;
 import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.rag.RagException;
@@ -67,28 +68,47 @@ public final class CustomerMatchingWorkflowHandler implements A2aTerminalAction 
             String operation=lease.requireDelegatedOperation();
             if(!"customer.match.own".equals(operation)&&!"customer.match.all".equals(operation))
                 throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
-            long roleVersion=management.requireWorkflowMatchBuyer(customerId);
-            var criteria=request.path("payload").get("criteria");
-            if(criteria==null){
-                // 2.2 尚未接入可靠原档转换：仅要求本轮确认结构化条件，不声称旧档为空。
+            var profile=management.workflowMatchProfile(customerId);
+            long roleVersion=profile.roleVersion();
+            var payloadRequest=request.path("payload");
+            var selected=payloadRequest.get("useArchive");
+            ObjectNode criteria;
+            try {
+                criteria=MatchingHardCriteria.normalizePartial(json,payloadRequest.get("criteria"));
+                if(!criteria.isEmpty()){
+                    var refs=criteria.withArray("provenanceRefs");
+                    String ref="request:"+request.path("messageId").textValue();
+                    boolean present=false;for(var v:refs)if(ref.equals(v.textValue()))present=true;
+                    if(!present)refs.add(ref);
+                }
+                // 原档仅由本轮明确选择采用；历史预算无单位标记，不能将旧前端万元标签套用全部档案。
+                if(selected!=null)applyArchive(customerId,profile,selected,criteria);
+            }catch(IllegalArgumentException invalid){throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);}
+            var missing=MatchingHardCriteria.missing(criteria);
+            if(!missing.isEmpty()){
                 result.put("status","WAITING_HUMAN");
                 var payload=result.putObject("payload").put("challengeId",UUID.randomUUID().toString())
                         .put("humanAction","customer.match.confirm-criteria");
                 payload.putObject("subject").put("resourceType","customer-profile")
                         .put("resourceId",Long.toString(customerId)).put("revision",Long.toString(roleVersion));
                 payload.putArray("allowedDecisions").add("CONFIRM");
-                payload.putObject("view").put("customerId",Long.toString(customerId))
-                        .putArray("requiredConfirmation").add("regionRefs").add("budgetUpperYuan");
-            } else {
+                var view=payload.putObject("view").put("customerId",Long.toString(customerId));
+                if(!criteria.isEmpty())view.set("confirmedCriteria",criteria);
+                if(missing.contains("regionRefs")&&payloadRequest.has("regionMentions"))
+                    view.set("regionMentions",payloadRequest.path("regionMentions").deepCopy());
+                var fields=view.putArray("requiredConfirmation");missing.forEach(fields::add);
+            }else{
                 var source=facts.getIfAvailable();
                 if(source==null){
                     failure(result,"MATCHING_FACTS_NOT_READY","正式匹配事实、版本及业务记录尚未接通","NONE");
                 }else{
                     var actual=source.complete(customerId,roleVersion,criteria.deepCopy());
                     if(actual==null)throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
-                    // 当前原角色与授权仍有效，业务成功载荷须经共用严格 Schema；无事实不能结束为成功。
-                    if(roleVersion!=management.requireWorkflowMatchBuyer(customerId))
+                    // 当次采用的实际档案不得在出结果时变更；原角色及原租约仍须有效。
+                    var current=management.workflowMatchProfile(customerId);
+                    if(roleVersion!=current.roleVersion()||selected!=null&&!profile.equals(current))
                         throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+                    MatchingHardCriteria.requireCompletedMatches(criteria,actual);
                     result.put("status","SUCCEEDED").set("payload",actual);
                     contracts.validateResponse(AGENT,ACTION,VERSION,request,result);
                 }
@@ -103,6 +123,25 @@ public final class CustomerMatchingWorkflowHandler implements A2aTerminalAction 
         }
         contracts.validateResponse(AGENT,ACTION,VERSION,request,result);
         return result;
+    }
+    private void applyArchive(long id,CustomerManagementService.WorkflowMatchProfile source,JsonNode selected,ObjectNode criteria){
+        var adopted=json.createObjectNode();
+        if(selected.path("region").asBoolean()&&!criteria.has("regionRefs")&&MatchingHardCriteria.preciseRegion(source.region())){
+            String region=MatchingHardCriteria.normalize(source.region());criteria.putArray("regionRefs").add(region);adopted.put("region",region);adopted.put("regionSource",source.region());
+        }
+        if(selected.has("budgetUnit")&&!criteria.has("budgetUpperYuan")&&source.budgetMax()!=null){
+            String value=MatchingHardCriteria.budgetRange(source.budgetMin(),source.budgetMax(),selected.path("budgetUnit").textValue());
+            criteria.put("budgetUpperYuan",value);adopted.put("budgetUpperYuan",value);adopted.put("budgetUnit",selected.path("budgetUnit").textValue());adopted.put("budgetMaxSource",source.budgetMax().toPlainString());
+            if(source.budgetMin()!=null)adopted.put("budgetMinSource",source.budgetMin().toPlainString());else adopted.putNull("budgetMinSource");
+        }
+        if(selected.path("exactLayout").asBoolean()&&!criteria.has("exactLayout")){
+            var layout=MatchingHardCriteria.parseLayout(source.layout());
+            if(layout.present()){var val=layout.toJson(json);criteria.set("exactLayout",val);adopted.set("exactLayout",val);adopted.put("layoutSource",source.layout());}
+        }
+        if(!adopted.isEmpty()){
+            String digest=com.bkanent.common.authz.AuthzCanonicalHash.bodyHash(adopted.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            criteria.withArray("provenanceRefs").add("archive:"+id+":"+source.roleVersion()+":"+digest);
+        }
     }
     private static void failure(ObjectNode result,String code,String message,String recovery){
         result.put("status","FAILED").putObject("payload").put("code",code).put("message",message).put("recovery",recovery);

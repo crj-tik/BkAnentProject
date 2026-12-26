@@ -65,6 +65,11 @@ public interface CustomerManagementService {
 
     /** 结构化匹配入口以原源真实角色版本为依据，不使用 Person ID 或旧成功回执扩权。 */
     long requireWorkflowMatchBuyer(Long customerId);
+    /** 同一原买方授权下供内部匹配使用的最小档案字段，不新增档案读入口。 */
+    record WorkflowMatchProfile(long roleVersion,String region,String layout,
+            java.math.BigDecimal budgetMin,java.math.BigDecimal budgetMax) {}
+    WorkflowMatchProfile workflowMatchProfile(Long customerId);
+
 
     /**
      * 业务方法：saveEntrust。

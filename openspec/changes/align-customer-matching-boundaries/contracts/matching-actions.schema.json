@@ -39,6 +39,8 @@
       "required": ["customerId", "requiredConfirmation"],
       "properties": {
         "customerId": { "$ref": "#/$defs/Id" },
+        "confirmedCriteria": { "$ref": "#/$defs/PartialCriteria" },
+        "regionMentions": { "$ref": "#/$defs/RegionMentions" },
         "requiredConfirmation": {
           "type": "array",
           "minItems": 1,
@@ -47,7 +49,7 @@
           "items": { "enum": ["regionRefs", "budgetUpperYuan"] }
         }
       },
-      "description": "尚无本轮确认的结构化硬条件时明确等待，不声称原档案字段为空、不返回个人资料。"
+      "description": "仅返回本轮已确证部分以及实际缺失的硬条件；原档未采用或语义未知不等于档为空，不返回个人资料。"
     },
     "MatchCriteriaAnswers": {
       "type": "object",
@@ -130,8 +132,10 @@
           "$ref": "#/$defs/Id"
         },
         "criteria": {
-          "$ref": "#/$defs/EffectiveCriteria"
-        }
+          "$ref": "#/$defs/PartialCriteria"
+        },
+        "useArchive": { "$ref": "#/$defs/ArchiveSelection" },
+        "regionMentions": { "$ref": "#/$defs/RegionMentions" }
       },
       "required": [
         "customerId"
@@ -546,6 +550,77 @@
           ]
         }
       ]
+    },
+    "RegionMentions": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 10,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[一-龯]{2,16}区$"
+      },
+      "description": "对话明确地区名称，缺权威映射时仅作待确认提示。"
+    },
+    "PartialCriteria": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "regionRefs": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "maxLength": 256,
+            "pattern": "\\S"
+          }
+        },
+        "budgetUpperYuan": {
+          "$ref": "#/$defs/PositiveDecimal"
+        },
+        "exactLayout": {
+          "$ref": "#/$defs/ExactLayout"
+        },
+        "preferredLayout": {
+          "type": "string",
+          "maxLength": 256,
+          "pattern": "\\S"
+        },
+        "preferredArea": {
+          "$ref": "#/$defs/PreferredArea"
+        },
+        "provenanceRefs": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "maxLength": 256,
+            "pattern": "\\S"
+          }
+        }
+      }
+    },
+    "ArchiveSelection": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "region": {
+          "const": true
+        },
+        "budgetUnit": {
+          "enum": [
+            "YUAN",
+            "WAN_YUAN"
+          ]
+        },
+        "exactLayout": {
+          "const": true
+        }
+      },
+      "minProperties": 1,
+      "description": "仅本轮明确采用原档字段；预算必须确认旧档原数值单位，旧地区语义未知不猜。"
     },
     "EffectiveCriteria": {
       "type": "object",
