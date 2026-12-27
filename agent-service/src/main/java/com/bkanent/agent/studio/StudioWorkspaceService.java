@@ -217,7 +217,8 @@ public class StudioWorkspaceService {
                     if (customerRefs.size() != 1)
                         throw StudioException.invalid("请为本次匹配明确选择唯一客户档案");
                     context.put("customerId",json.required(customerRefs.get(0).get("id"),"客户档案编号",19));
-                    context.put("customerMatch",Map.of());
+                    // 初次匹配以当前明确所选客户、原会话创建真实运行态；续接仍走原未接通门禁。
+                    context.put("customerMatch",Map.of("runtime",Map.of("expectedRevision",0)));
                 }
                 List<Map<String, Object>> refs = json.objects(body.get("baseArtifactRefs"));
                 if (context.containsKey("customerMatch") && (!refs.isEmpty() || body.get("skill") != null))

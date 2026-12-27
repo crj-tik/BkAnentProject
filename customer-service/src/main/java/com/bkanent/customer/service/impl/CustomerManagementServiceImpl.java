@@ -116,6 +116,12 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
         this.profileCreationOrigin = origin;
     }
 
+    private com.bkanent.customer.service.CustomerDemandRevisionStore demandRevisions;
+    @Autowired
+    void bindDemandRevisions(com.bkanent.customer.service.CustomerDemandRevisionStore revisions) {
+        this.demandRevisions=revisions;
+    }
+
     @Override
     @Transactional(rollbackFor = Exception.class)
     public CustomerProfileDTO createProfile(CustomerUpsertRequest request) {
@@ -134,6 +140,7 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
         if(personStore!=null) personStore.initialize(entity.getId(),entity.getProfileType());
         if (profileCreationOrigin != null) profileCreationOrigin.record(entity);
         if (hrCreationCoverage != null) hrCreationCoverage.profile(entity.getId());
+        if (demandRevisions!=null&&"CUSTOMER".equalsIgnoreCase(entity.getProfileType())) demandRevisions.created(entity.getId());
         log.info("新增客户档案成功，customerId={}，姓名={}", entity.getId(), entity.getName());
         return customerConverter.toProfile(entity);
     }
@@ -148,8 +155,11 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
         // 普通单角色档案编辑不得替换实际业务角色；后续追加角色另走正式入口。
         if (!request.profileType().equalsIgnoreCase(entity.getProfileType()))
             throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        boolean buyerDemand=demandRevisions!=null&&"CUSTOMER".equalsIgnoreCase(entity.getProfileType());
+        if(buyerDemand)demandRevisions.beforeEdit(entity);
         applyProfile(entity, request);
         customerDomainService.updateById(entity);
+        if(buyerDemand)demandRevisions.afterEdit(customerId);
         if(personStore!=null) personStore.syncUnsharedBasics(entity.getId(),entity.getProfileType());
         log.info("更新客户档案成功，customerId={}", customerId);
         return customerConverter.toProfile(entity);

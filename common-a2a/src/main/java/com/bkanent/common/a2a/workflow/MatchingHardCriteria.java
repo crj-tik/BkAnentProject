@@ -102,8 +102,13 @@ public final class MatchingHardCriteria {
     /** 原条件不得被返回方静默替换；仅本轮明示采用的原档字段可以补充。 */
     public static void requirePreservedInput(JsonNode request,JsonNode received){
         var mapper=new ObjectMapper();
-        var expected=normalizePartial(mapper,request.get("criteria"));
+        var expected=MatchingDemandRuntime.merge(mapper,request);
         var actual=normalizePartial(mapper,received.isMissingNode()?null:received);
+        MatchingDemandRuntime.requireReturned(request,actual);
+        requirePreservedFields(request,expected,actual);
+    }
+
+    private static void requirePreservedFields(JsonNode request,JsonNode expected,JsonNode actual){
         var archive=request.path("useArchive");
         for(String field:List.of("regionRefs","budgetUpperYuan","exactLayout","preferredLayout","preferredArea")){
             if(expected.has(field)){
@@ -125,15 +130,16 @@ public final class MatchingHardCriteria {
     }
     public static void requireWait(JsonNode request,JsonNode view){
         var actual=view.path("confirmedCriteria");
+        var expected=MatchingDemandRuntime.merge(new ObjectMapper(),request);
+        MatchingDemandRuntime.requireReturned(request,actual);
         if(view.has("unresolvedRegionRefs")){
-            var supplied=normalizePartial(new ObjectMapper(),request.get("criteria")).path("regionRefs");
+            var supplied=expected.path("regionRefs");
             if(!supplied.equals(view.path("unresolvedRegionRefs"))||actual.has("regionRefs"))throw invalid();
             boolean unknown=false;for(var ref:supplied)if(!preciseRegion(ref.textValue()))unknown=true;
             if(!unknown)throw invalid();
-            var changed=(ObjectNode)request.deepCopy();
-            ((ObjectNode)changed.path("criteria")).remove("regionRefs");
-            requirePreservedInput(changed,actual);
-        }else requirePreservedInput(request,actual);
+            expected.remove("regionRefs");
+            requirePreservedFields(request,expected,actual);
+        }else requirePreservedFields(request,expected,actual);
         var needed=missing(actual);var fields=new ArrayList<String>();
         for(var f:view.path("requiredConfirmation"))fields.add(f.textValue());
         if(!needed.equals(fields)||needed.isEmpty())throw invalid();

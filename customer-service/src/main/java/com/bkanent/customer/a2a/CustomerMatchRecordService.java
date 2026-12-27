@@ -29,6 +29,17 @@ public class CustomerMatchRecordService implements CustomerMatchingWorkflowHandl
         this.jdbc=jdbc;this.json=json;this.management=management;this.listing=listing;
     }
 
+    private CustomerDemandRuntimeService runtime;
+    @org.springframework.beans.factory.annotation.Autowired
+    public void bindRuntime(CustomerDemandRuntimeService runtime){this.runtime=runtime;}
+    private void requireRuntime(long id,long version,JsonNode criteria,CustomerMatchingWorkflowHandler.Invocation invocation){
+        for(var ref:criteria.path("provenanceRefs"))if(ref.asText().startsWith("runtime:")){
+            if(runtime==null)throw conflict();
+            runtime.requireOriginal(id,version,criteria,invocation);
+            return;
+        }
+    }
+
     @Override public JsonNode complete(long id,long version,JsonNode criteria,CustomerMatchingCandidateService.Prepared prepared){
         throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
     }
@@ -38,6 +49,7 @@ public class CustomerMatchRecordService implements CustomerMatchingWorkflowHandl
         var row=find(original.actor(),original.run(),original.session());
         if(row==null)return null;
         requireSame(row,original,id,version,criteria);
+        requireRuntime(id,version,criteria,invocation);
         assertWorkflowRole(id,version);
         check(row,false,original.run());
         assertWorkflowRole(id,version);
@@ -48,6 +60,7 @@ public class CustomerMatchRecordService implements CustomerMatchingWorkflowHandl
     public CustomerMatchingWorkflowHandler.Completion completeOriginal(long id,long version,JsonNode criteria,
             CustomerMatchingCandidateService.Prepared prepared,CustomerMatchingWorkflowHandler.Invocation invocation){
         var original=original(invocation);
+        requireRuntime(id,version,criteria,invocation);
         assertWorkflowRole(id,version);
         var existing=find(original.actor(),original.run(),original.session());
         if(existing!=null){

@@ -136,7 +136,24 @@
           "$ref": "#/$defs/PartialCriteria"
         },
         "useArchive": { "$ref": "#/$defs/ArchiveSelection" },
-        "regionMentions": { "$ref": "#/$defs/RegionMentions" }
+        "regionMentions": { "$ref": "#/$defs/RegionMentions" },
+        "runtime": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["expectedRevision"],
+          "properties": {
+            "expectedRevision": { "type": "integer", "minimum": 0 },
+            "previousCriteria": { "$ref": "#/$defs/PartialCriteria" },
+            "clearFields": {
+              "type": "array", "uniqueItems": true, "minItems": 1, "maxItems": 5,
+              "items": { "enum": ["regionRefs", "budgetUpperYuan", "exactLayout", "preferredLayout", "preferredArea"] }
+            },
+            "unresolvedFields": {
+              "type": "array", "uniqueItems": true, "minItems": 1, "maxItems": 2,
+              "items": { "enum": ["regionRefs", "budgetUpperYuan"] }
+            }
+          }
+        }
       },
       "required": [
         "customerId"

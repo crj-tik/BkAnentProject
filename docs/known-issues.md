@@ -2551,6 +2551,8 @@ Auth、Gateway Docker readiness 均为健康；运行容器实际装载的 Auth/
 
 **待处理**：按 LR-202 在明确沟通结束后追加需求版本，保留当前投影兼容读取，并记录最终无变化、重复提交和版本冲突。按 LR-215，匹配前提示较新的获准需求，只用本轮确认的条件，归档后仍不能按登记时间自动挑选或泄露其他经纪人的需求。代码核查结论，未修改运行数据。
 
+**2026-12-27 部分收敛**：已实现 [4.1 正式初始基线和当前原会话运行态](../openspec/changes/align-customer-matching-boundaries/evidence/4.1-runtime-demand-and-formal-baseline.md)，真实当前旧档观察保留原始未知证据，原已有明确档案编辑同事务追加正式版本；同一会话多次结构修正不写客户档案或改正式指针。结束事件、提交回执、最终变更/无变化及重开差异仍待 4.2/4.3，KI-303 继续 OPEN；KI-304 既有 Memory 历史外发门不动。
+
 ## KI-304 [OPEN·P1] 历史会话续接外部业务能力的持久来源交接链尚未接通
 
 **发现日期与依据**：2026-11-26。`SupervisorMemoryLifecycle.beforeTools` 发现已有摘要或来自前序 run 的消息且本次有外部调用时，抛出 `FORBIDDEN`。LR-65 已将此处说明为跨域持久 export/grant 未实现时的调用前保护。

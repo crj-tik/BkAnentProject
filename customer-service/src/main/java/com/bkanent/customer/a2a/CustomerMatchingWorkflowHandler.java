@@ -5,6 +5,7 @@ import com.bkanent.common.a2a.A2aInputException;
 import com.bkanent.common.a2a.A2aTerminalAction;
 import com.bkanent.common.a2a.workflow.WorkflowContractRegistry;
 import com.bkanent.common.a2a.workflow.MatchingHardCriteria;
+import com.bkanent.common.a2a.workflow.MatchingDemandRuntime;
 import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.rag.RagException;
@@ -58,6 +59,10 @@ public final class CustomerMatchingWorkflowHandler implements A2aTerminalAction 
         this.management=management;this.json=json;this.facts=facts;this.candidates=java.util.Objects.requireNonNull(candidates);
     }
 
+    private CustomerDemandRuntimeService runtime;
+    @org.springframework.beans.factory.annotation.Autowired
+    public void bindRuntime(CustomerDemandRuntimeService runtime){this.runtime=runtime;}
+
     @Override public JsonNode handle(RequestContext context) {
         Message message=context.getMessage();
         if(message==null||message.getRole()!=Message.Role.USER||message.getParts().size()!=1
@@ -88,7 +93,7 @@ public final class CustomerMatchingWorkflowHandler implements A2aTerminalAction 
             var selected=payloadRequest.get("useArchive");
             ObjectNode criteria;
             try {
-                criteria=MatchingHardCriteria.normalizePartial(json,payloadRequest.get("criteria"));
+                criteria=MatchingDemandRuntime.merge(json,payloadRequest);
                 if(!criteria.isEmpty()){
                     var refs=criteria.withArray("provenanceRefs");
                     String ref="request:"+request.path("messageId").textValue();
@@ -104,6 +109,11 @@ public final class CustomerMatchingWorkflowHandler implements A2aTerminalAction 
                     // 无权威名称映射时保留本轮原引用，不能把自由区域名当真源编码。
                     unresolvedRegions=criteria.remove("regionRefs");break;
                 }
+            }
+            var invocation=new Invocation(context.getTaskId(),request.path("messageId").textValue(),request.path("idempotencyKey").textValue(),requestFingerprint(payloadRequest));
+            if(payloadRequest.has("runtime")){
+                if(runtime==null)throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+                criteria=runtime.record(customerId,profile,payloadRequest,criteria,invocation);
             }
             var missing=MatchingHardCriteria.missing(criteria);
             if(!missing.isEmpty()){
@@ -122,7 +132,6 @@ public final class CustomerMatchingWorkflowHandler implements A2aTerminalAction 
             }else{
                 // 实际来源读取与版本复查已经发生；后续软排序/正式记录未接通不得伪造成功。
                 var source=facts.getIfAvailable();
-                var invocation=new Invocation(context.getTaskId(),request.path("messageId").textValue(),request.path("idempotencyKey").textValue(),requestFingerprint(payloadRequest));
                 JsonNode actual=source==null?null:source.replay(customerId,roleVersion,criteria.deepCopy(),invocation);
                 if(actual==null){
                     var prepared=candidates.prepare(customerId,roleVersion,criteria.deepCopy());
@@ -130,6 +139,7 @@ public final class CustomerMatchingWorkflowHandler implements A2aTerminalAction 
                     var afterRead=management.workflowMatchProfile(customerId);
                     if(roleVersion!=afterRead.roleVersion()||selected!=null&&!profile.equals(afterRead))
                         throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+                    if(payloadRequest.has("runtime"))runtime.requireOriginal(customerId,roleVersion,criteria,invocation);
                     if(source==null){
                         failure(result,"MATCHING_RECORD_NOT_READY","实际候选已核对并完成软偏好排序，正式匹配业务记录尚未接通","NONE");
                     } else {
@@ -144,6 +154,7 @@ public final class CustomerMatchingWorkflowHandler implements A2aTerminalAction 
                     var current=management.workflowMatchProfile(customerId);
                     if(roleVersion!=current.roleVersion()||selected!=null&&!profile.equals(current))
                         throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+                    if(payloadRequest.has("runtime"))runtime.requireOriginal(customerId,roleVersion,criteria,invocation);
                     MatchingHardCriteria.requireCompletedMatches(criteria,actual);
                     result.put("status","SUCCEEDED").set("payload",actual);
                     contracts.validateResponse(AGENT,ACTION,VERSION,request,result);
