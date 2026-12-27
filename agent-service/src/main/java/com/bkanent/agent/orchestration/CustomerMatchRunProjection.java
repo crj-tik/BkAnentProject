@@ -34,11 +34,32 @@ public final class CustomerMatchRunProjection {
         this.transport = transport; this.store = store; this.json = json;
     }
 
+    private CustomerMatchWaitStore waits;
+    @org.springframework.beans.factory.annotation.Autowired
+    public void bindWaitStore(CustomerMatchWaitStore waits){this.waits=waits;}
+    public void requireInput(SupervisorTaskRequest request){
+        if(waits==null)throw new IllegalArgumentException("MATCHING_CONTINUATION_NOT_READY");
+        waits.requireInput(request);
+    }
+    static String callId(ToolLoopState state){
+        if(state.lastInputId==null)return CALL;
+        if(!state.lastInputId.matches("input-[a-f0-9]{64}"))throw new IllegalArgumentException("MATCHING_WAIT_CONFLICT");
+        return "customer-match-resume-"+state.lastInputId.substring("input-".length());
+    }
+    private CustomerMatchWaitStore.Resume resumed(ToolLoopState state){
+        if(waits==null)throw new IllegalArgumentException("MATCHING_CONTINUATION_NOT_READY");
+        return waits.resume(state);
+    }
+    private String sdkTask(ToolLoopState state){
+        return state.lastInputId==null?fixedId(state.runId,"task"):resumed(state).sdkTask();
+    }
+
     public static boolean requested(SupervisorTaskRequest request) {
         return request != null && request.context() != null && request.context().containsKey("customerMatch");
     }
 
     private ObjectNode request(ToolLoopState state) {
+        if(state.lastInputId!=null)return (ObjectNode)resumed(state).outbound().deepCopy();
         var payload = json.valueToTree(state.request.context().get("customerMatch"));
         var id = json.valueToTree(state.request.context().get("customerId"));
         if (!payload.isObject() || payload.has("customerId") || !id.isTextual())
@@ -62,7 +83,7 @@ public final class CustomerMatchRunProjection {
 
     String arguments(ToolLoopState state) {
         var outbound = request(state);
-        return store.json(json.createObjectNode().put("sdkTaskId",fixedId(state.runId,"task"))
+        return store.json(json.createObjectNode().put("sdkTaskId",sdkTask(state))
                 .put("messageId",outbound.path("messageId").textValue())
                 .put("inputHash",store.hash(store.json(outbound.path("payload")))));
     }
@@ -100,8 +121,20 @@ public final class CustomerMatchRunProjection {
             if (!transport.customerMatchingConfigured()) return failure("DEPENDENCY_UNAVAILABLE");
         } catch (AuthzException denied) { return failure(denied.code().name()); }
         // 原执行器已持有唯一调用 claim，传输未知由既有机制停下，绝不重发。
-        JsonNode result = transport.exchangeCustomerMatch(fixedId(state.runId,"task"),state.sessionId,request(state));
+        var outbound=request(state);
+        String sdkTask=sdkTask(state);
+        JsonNode result=state.lastInputId==null?transport.exchangeCustomerMatch(sdkTask,state.sessionId,outbound)
+                :transport.exchangeCustomerMatchResume(sdkTask,state.sessionId,resumed(state).originalWait(),outbound);
         contracts.validateResponse("customer-agent",ACTION,"1.0",result);
+        // 可信域实际初始运行态反馈中才有原当前ref；旧无运行态WAIT不猜造续接。
+        if(state.lastInputId==null&&"WAITING_HUMAN".equals(result.path("status").asText())){
+            var criteria=result.at("/payload/view/confirmedCriteria");
+            boolean runtime=false;for(var ref:criteria.path("provenanceRefs"))if(ref.asText().startsWith("runtime:"))runtime=true;
+            if(runtime){
+                if(waits==null)return failure("DEPENDENCY_UNAVAILABLE");
+                waits.remember(state,outbound,sdkTask,result);
+            }
+        }
         return summary(result);
     }
 

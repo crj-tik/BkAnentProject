@@ -136,6 +136,19 @@ public class SupervisedWorkflowTransport {
         return exchange(CUSTOMER,operation,sdkTaskId,sdkContextId,actual);
     }
 
+    /** 只接受已从原WAIT账核实的结构化确认，不调用自然语言提取器或普通模型。 */
+    public JsonNode exchangeCustomerMatchResume(String sdkTaskId,String sdkContextId,JsonNode originalWait,JsonNode resume){
+        var entry=AgentAuthorizationScope.current();
+        if(entry==null)throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
+        entry.requireRunAssociation();
+        var session=entry.session();
+        String operation=session.context().allowedOperations().contains("customer.match.all")
+                ?"customer.match.all":"customer.match.own";
+        session.requirePermission(operation);
+        contracts.validateResume(CUSTOMER,WorkflowContractRegistry.CUSTOMER_MATCH_ACTION,VERSION,originalWait,resume);
+        return exchange(CUSTOMER,operation,sdkTaskId,sdkContextId,resume);
+    }
+
     public boolean customerMatchingConfigured(){
         return authorization.isEnabled()&&customerUri!=null&&hostnameVerificationEnabled();
     }
@@ -468,7 +481,7 @@ public class SupervisedWorkflowTransport {
     }
 
     private Route requireRoute(String target, String action, String kind, String operation) {
-        if(CUSTOMER.equals(target)&&WorkflowContractRegistry.CUSTOMER_MATCH_ACTION.equals(action)&&"REQUEST".equals(kind)
+        if(CUSTOMER.equals(target)&&WorkflowContractRegistry.CUSTOMER_MATCH_ACTION.equals(action)&&("REQUEST".equals(kind)||"RESUME_HUMAN".equals(kind))
                 &&("customer.match.own".equals(operation)||"customer.match.all".equals(operation))){
             return new Route(customerUri,"customer-service");
         }

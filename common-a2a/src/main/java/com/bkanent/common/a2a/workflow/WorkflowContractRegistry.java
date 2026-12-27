@@ -199,6 +199,17 @@ public final class WorkflowContractRegistry {
                         MatchingHardCriteria.requireWait(expected,wait.path("view"));
                     }
                 }
+                if(CUSTOMER_MATCH.equals(responseKey) && "RESUME_HUMAN".equals(sentRequestOrResume.path("kind").textValue())
+                        && "SUCCEEDED".equals(result.path("status").textValue())){
+                    var payload=sentRequestOrResume.path("payload");
+                    match(payload.path("subject"),"resourceId",result.path("payload"),"customerId");
+                    var expected=new com.fasterxml.jackson.databind.ObjectMapper().createObjectNode();
+                    expected.set("criteria",payload.at("/answers/criteria"));
+                    var effective=result.at("/payload/effectiveCriteria");
+                    MatchingHardCriteria.requirePreservedInput(expected,effective);
+                    MatchingHardCriteria.requireCompletedMatches(effective,result.path("payload"));
+                    MatchingSoftPreferences.requireResult(effective,result.path("payload"));
+                }
                 if (CASE_ALTERNATIVES.equals(responseKey) && "SUCCEEDED".equals(result.path("status").textValue())
                         && "AVAILABLE".equals(result.at("/payload/status").textValue())) {
                     var requested = sentRequestOrResume.path("payload");

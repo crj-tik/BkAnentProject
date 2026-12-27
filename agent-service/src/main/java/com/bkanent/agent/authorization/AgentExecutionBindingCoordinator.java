@@ -60,6 +60,8 @@ public final class AgentExecutionBindingCoordinator {
                 var input = new java.util.LinkedHashMap<String, Object>();
                 input.put("message", request.userMessage());
                 if (request.matterIntent() != null) input.put("matterIntent", request.matterIntent());
+                if(request.context()!=null&&request.context().containsKey(com.bkanent.agent.orchestration.CustomerMatchWaitStore.INPUT_REF))
+                    input.put(com.bkanent.agent.orchestration.CustomerMatchWaitStore.INPUT_REF,request.context().get(com.bkanent.agent.orchestration.CustomerMatchWaitStore.INPUT_REF));
                 if (previous != null && !previous.argumentsHash().equals(store.hash(store.json(input))))
                     throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
             }

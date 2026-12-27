@@ -93,9 +93,18 @@ class CustomerMatchingA2aTest {
                     .replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin","");
             for(String sql:ddlText.split(";"))if(!sql.isBlank())jdbc.execute(sql);
         }
+        // H2 适配实际新迁移的原run+message键及回执字段；真实MySQL物理升级仍为上线门禁。
+        jdbc.execute("ALTER TABLE customer_demand_runtime_revision DROP CONSTRAINT uk_demand_runtime_run");
+        jdbc.execute("ALTER TABLE customer_demand_runtime_revision ADD CONSTRAINT uk_demand_runtime_run_message UNIQUE(actor_id,session_id,run_id,message_id)");
+        jdbc.execute("CREATE INDEX idx_demand_runtime_run_revision ON customer_demand_runtime_revision(actor_id,session_id,run_id,runtime_revision)");
+        jdbc.execute("ALTER TABLE customer_demand_runtime_revision ADD response_json CLOB");
+        for(String column:List.of("next_resume_message_id","resume_parent_message_id","resume_approval_id","resume_decision_id"))
+            jdbc.execute("ALTER TABLE customer_demand_runtime_revision ADD "+column+" VARCHAR(128)");
+        jdbc.execute("ALTER TABLE customer_demand_runtime_revision ADD CONSTRAINT uk_demand_runtime_approval UNIQUE(actor_id,resume_approval_id)");
+        jdbc.execute("ALTER TABLE customer_demand_runtime_revision ADD CONSTRAINT uk_demand_runtime_decision UNIQUE(actor_id,resume_decision_id)");
         var baseline=new CustomerDemandRevisionStore(jdbc,json);
         var runtime=new CustomerDemandRuntimeService(jdbc,json,management,baseline);
-        var runtimeProxy=transactional(runtime,jdbc,"record","requireOriginal","readCurrent");
+        var runtimeProxy=transactional(runtime,jdbc,"record","requireOriginal","readCurrent","rememberWait","resume","rememberResume");
         var keys=KeyPairGenerator.getInstance("Ed25519");
         var authority=keys.generateKeyPair();var agent=keys.generateKeyPair();
         // 真实 Spring 配置条件、starter 路由、common guard BPP 与 SDK 任务执行器均从现行装配取得。
@@ -479,6 +488,38 @@ class CustomerMatchingA2aTest {
             assertEquals(7L,jdbc.queryForObject("SELECT current_revision FROM customer_demand_runtime WHERE session_id=?",Long.class,runtimeSession));
             assertEquals(7,jdbc.queryForObject("SELECT COUNT(*) FROM customer_demand_runtime_revision WHERE session_id=?",Integer.class,runtimeSession));
             assertEquals(1,jdbc.queryForObject("SELECT COUNT(*) FROM customer_demand_revision WHERE customer_id=1",Integer.class));
+            // 3.2 独立原WAIT：真正同原 logical run/session、不同SDK传输Task，完整共用挑战确认。
+            String resumeSession="first-wait-resume-session",resumeRun="first-wait-resume-run";
+            var waitRequest=runtimeRequest(resumeRun,0,null);
+            waitRequest.withObject("/payload").putObject("criteria").put("budgetUpperYuan","3000000");
+            var originalWait=sendOriginal(official,authority,agent,waitRequest,"customer.match.own",true,resumeSession,"first-wait-sdk-task");
+            assertEquals("WAITING_HUMAN",originalWait.path("status").asText());
+            assertEquals(originalWait,json.readTree(jdbc.queryForObject("SELECT response_json FROM customer_demand_runtime_revision WHERE session_id=?",String.class,resumeSession)));
+            var resumeRequest=resumeRequest(waitRequest,originalWait);
+            var wrongChallenge=resumeRequest.deepCopy().put("messageId","wrong-challenge-"+UUID.randomUUID());
+            wrongChallenge.withObject("/payload").put("challengeId","unrelated-challenge");
+            var rejectedChallenge=sendOriginal(official,authority,agent,wrongChallenge,"customer.match.own",true,resumeSession,"wrong-challenge-sdk-task");
+            assertEquals("CONTEXT_CONFLICT",rejectedChallenge.at("/payload/code").asText());
+            assertEquals(1L,jdbc.queryForObject("SELECT current_revision FROM customer_demand_runtime WHERE session_id=?",Long.class,resumeSession));
+            var resumed=sendOriginal(official,authority,agent,resumeRequest,"customer.match.own",true,resumeSession,"resume-fresh-sdk-task");
+            assertEquals("SUCCEEDED",resumed.path("status").asText());runtimeMatches++;
+            assertEquals(resumeRun,resumed.path("workflowId").asText());
+            assertEquals(resumeRequest.path("messageId").asText(),resumed.path("inReplyTo").asText());
+            assertEquals("3000000",resumed.at("/payload/effectiveCriteria/budgetUpperYuan").asText());
+            assertEquals("440106",resumed.at("/payload/effectiveCriteria/regionRefs/0").asText());
+            assertEquals(2L,jdbc.queryForObject("SELECT current_revision FROM customer_demand_runtime WHERE session_id=?",Long.class,resumeSession));
+            assertEquals(2,jdbc.queryForObject("SELECT COUNT(*) FROM customer_demand_runtime_revision WHERE session_id=? AND run_id=?",Integer.class,resumeSession,resumeRun));
+            assertEquals(1,jdbc.queryForObject("SELECT COUNT(*) FROM customer_match_record WHERE run_id=? AND session_id=?",Integer.class,resumeRun,resumeSession));
+            assertEquals(resumeRequest.path("messageId").asText(),jdbc.queryForObject("SELECT next_resume_message_id FROM customer_demand_runtime_revision WHERE session_id=? AND runtime_revision=1",String.class,resumeSession));
+            assertEquals(originalWait,json.readTree(jdbc.queryForObject("SELECT response_json FROM customer_demand_runtime_revision WHERE session_id=? AND runtime_revision=1",String.class,resumeSession)));
+            var secondDecision=resumeRequest(waitRequest,originalWait);
+            assertEquals("CONTEXT_CONFLICT",sendOriginal(official,authority,agent,secondDecision,"customer.match.own",true,resumeSession,"second-decision-sdk-task").at("/payload/code").asText());
+            assertEquals(2L,jdbc.queryForObject("SELECT current_revision FROM customer_demand_runtime WHERE session_id=?",Long.class,resumeSession));
+            try(var scope=recordReadScope(authority,"123",41L,50L,List.of("customer.match.own","listing.read"))){
+                var current=runtimeProxy.readCurrent(resumeRun,resumeSession);
+                assertEquals("2",current.path("runtimeRevision").asText());assertEquals(resumed.at("/payload/effectiveCriteria"),current.path("criteria"));
+            }
+            System.out.println("CUSTOMER32_REAL_SDK_ORIGINAL_WAIT_SAME_LOGICAL_RUN_NEW_TRANSPORT_ONE_DECISION_HOP_AND_RESULT_OK");
             // 原人工档案编辑仍是原方法真实业务写；同事务附加正式版本，随后旧会话因基线改变拒绝新修订。
             management.bindDemandRevisions(baseline);
             doAnswer(i->{CustomerEntity e=i.getArgument(0);return jdbc.update("UPDATE customer_profile SET budget_max=? WHERE id=?",e.getBudgetMax(),e.getId())==1;}).when(domain).updateById(any(CustomerEntity.class));
@@ -514,10 +555,17 @@ class CustomerMatchingA2aTest {
                         assertEquals(200,response.getStatus());return json.readTree(response.getContentAsByteArray()).path("data");
                     }catch(Exception failure){throw new IllegalStateException(failure);}
                 };
+                java.util.function.BiFunction<String,String,JsonNode> runtimeDetail=(run,sessionId)->{
+                    try(var scope=recordReadScope(authority,"123",41L,50L,List.of("customer.match.own","listing.read"))){
+                        var response=runtimeMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/customers/matching-runtime/"+run)
+                                .param("sessionId",sessionId)).andReturn().getResponse();
+                        assertEquals(200,response.getStatus());return json.readTree(response.getContentAsByteArray()).path("data");
+                    }catch(Exception failure){throw new IllegalStateException(failure);}
+                };
                 Class.forName("com.bkanent.agent.orchestration.SupervisorToolLoopGraphTest")
-                        .getMethod("verifyCustomer43Composition",java.util.function.Function.class,java.util.function.BiFunction.class)
-                        .invoke(null,actualSdk,actualDetail);
-                expectedRows+=2;
+                        .getMethod("verifyCustomer43Composition",java.util.function.Function.class,java.util.function.BiFunction.class,java.util.function.BiFunction.class)
+                        .invoke(null,actualSdk,actualDetail,runtimeDetail);
+                expectedRows+=3;
                 assertEquals(expectedRows,jdbc.queryForObject("SELECT COUNT(*) FROM customer_match_record",Integer.class));
             }
             var freshRoleRequest=runtimeRequest("runtime-fresh-role",0,null);
@@ -541,6 +589,21 @@ class CustomerMatchingA2aTest {
             System.out.println("CUSTOMER43_REAL_SDK_ORIGINAL_REPLAY_AND_CONCURRENT_SINGLE_DURABLE_RESULT_OK");
 
         });
+    }
+
+    private ObjectNode resumeRequest(JsonNode initial,JsonNode wait){
+        String message=UUID.randomUUID().toString();
+        var request=json.createObjectNode().put("schemaVersion","1.0").put("kind","RESUME_HUMAN").put("messageId",message)
+                .put("workflowId",initial.path("workflowId").asText()).put("sourceAgent","supervisor").put("targetAgent","customer-agent")
+                .put("action",ACTION).put("contractVersion","1.0").put("sentAt",Instant.now().toString())
+                .put("inReplyTo",wait.path("messageId").asText());
+        var actual=wait.path("payload");
+        var payload=request.putObject("payload").put("agentTaskId",initial.path("messageId").asText())
+                .put("challengeId",actual.path("challengeId").asText()).put("approvalId",UUID.randomUUID().toString())
+                .put("decisionId",message).put("humanAction",actual.path("humanAction").asText()).put("decision","CONFIRM");
+        payload.set("subject",actual.path("subject").deepCopy());
+        payload.putObject("answers").putObject("criteria").put("budgetUpperYuan","3000000").putArray("regionRefs").add("440106");
+        return request;
     }
 
     private ObjectNode runtimeRequest(String run,long revision,JsonNode previous){

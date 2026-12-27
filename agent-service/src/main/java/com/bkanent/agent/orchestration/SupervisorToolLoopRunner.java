@@ -110,9 +110,9 @@ public class SupervisorToolLoopRunner {
             if (existing != null) {
                 var state = factory.stateOf(existing.state());
                 if (!state.userId.equals(request.userId())) throw new IllegalStateException("CONTINUATION_OWNER_MISMATCH");
-        // 3.2/4.1 未接通，固定领域等待不能误续到普通模型并宣称匹配成功。
+        // 固定匹配只接受实际原WAIT下已认证的结构确认，禁止落回普通模型续接。
         if (StringUtils.hasText(request.continueRunId()) && CustomerMatchRunProjection.requested(state.request))
-            throw new IllegalArgumentException("MATCHING_CONTINUATION_NOT_READY");
+            factory.requireMatchingInput(request);
                 store.assertSameRequest(state.request, normalized);
                 if ("FAILED".equals(state.status) && state.errorCode != null && state.errorCode.startsWith("MEMORY_")
                         && state.memoryResumeNode != null) {
@@ -161,6 +161,8 @@ public class SupervisorToolLoopRunner {
             var previous = store.find(runId, id);
             Map<String,Object> input = new LinkedHashMap<>(); input.put("message",request.userMessage());
             if(request.matterIntent()!=null) input.put("matterIntent",request.matterIntent());
+            if(CustomerMatchRunProjection.requested(state.request))
+                input.put(CustomerMatchWaitStore.INPUT_REF,request.context().get(CustomerMatchWaitStore.INPUT_REF));
             if (previous != null) store.prepare(runId, id, "control:continue_input", store.json(input));
             if (previous != null && "COMPLETED".equals(previous.status()))
                 return store.read(previous.result(), SupervisorTaskResponse.class);
@@ -194,9 +196,9 @@ public class SupervisorToolLoopRunner {
 
     private void validateContinuation(ToolLoopState state, SupervisorTaskRequest request) {
         if (!state.userId.equals(request.userId())) throw new IllegalStateException("CONTINUATION_OWNER_MISMATCH");
-        // 3.2/4.1 未接通，固定领域等待不能误续到普通模型并宣称匹配成功。
+        // 固定匹配只接受实际原WAIT下已认证的结构确认，禁止落回普通模型续接。
         if (StringUtils.hasText(request.continueRunId()) && CustomerMatchRunProjection.requested(state.request))
-            throw new IllegalArgumentException("MATCHING_CONTINUATION_NOT_READY");
+            factory.requireMatchingInput(request);
         if (StringUtils.hasText(request.sessionId()) && !state.sessionId.equals(request.sessionId()))
             throw new IllegalArgumentException("CONTINUATION_SESSION_MISMATCH");
         if (request.allowMcp() != null && request.allowMcp() != state.allowMcp)
@@ -211,9 +213,14 @@ public class SupervisorToolLoopRunner {
         }
         Map<String, Object> supplied = new LinkedHashMap<>(request.context() == null ? Map.of() : request.context());
         supplied.remove("userId");
+        if(CustomerMatchRunProjection.requested(state.request))supplied.remove(CustomerMatchWaitStore.INPUT_REF);
         Map<String, Object> original = new LinkedHashMap<>(state.request.context() == null ? Map.of() : state.request.context());
         original.remove("userId");
-        if (!supplied.isEmpty() && !supplied.equals(original)) throw new IllegalArgumentException("CONTINUATION_POLICY_CHANGED");
+        if(CustomerMatchRunProjection.requested(state.request)){
+            // Studio 原持久 JSON 与图状态可能由不同 Jackson 数字类还原；精确比较原规范 JSON，仍拒绝任意业务条件差异。
+            if(!store.canonical(store.json(supplied)).equals(store.canonical(store.json(original))))
+                throw new IllegalArgumentException("CONTINUATION_POLICY_CHANGED");
+        }else if (!supplied.isEmpty() && !supplied.equals(original)) throw new IllegalArgumentException("CONTINUATION_POLICY_CHANGED");
     }
 
     public SupervisorTaskResponse resume(ApprovalCallbackRequest request) {

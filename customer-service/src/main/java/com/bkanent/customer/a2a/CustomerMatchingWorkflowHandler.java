@@ -68,6 +68,7 @@ public final class CustomerMatchingWorkflowHandler implements A2aTerminalAction 
         if(message==null||message.getRole()!=Message.Role.USER||message.getParts().size()!=1
                 ||!(message.getParts().get(0) instanceof DataPart part))throw invalid();
         JsonNode request=json.valueToTree(part.getData());
+        if("RESUME_HUMAN".equals(request.path("kind").textValue()))return handleResume(context,request);
         long customerId;
         try {
             contracts.validateRequest(AGENT,ACTION,VERSION,request);
@@ -129,36 +130,9 @@ public final class CustomerMatchingWorkflowHandler implements A2aTerminalAction 
                 if(missing.contains("regionRefs")&&payloadRequest.has("regionMentions"))
                     view.set("regionMentions",payloadRequest.path("regionMentions").deepCopy());
                 var fields=view.putArray("requiredConfirmation");missing.forEach(fields::add);
+                if(payloadRequest.has("runtime"))result=(ObjectNode)runtime.rememberWait(customerId,roleVersion,criteria,invocation,result);
             }else{
-                // 实际来源读取与版本复查已经发生；后续软排序/正式记录未接通不得伪造成功。
-                var source=facts.getIfAvailable();
-                JsonNode actual=source==null?null:source.replay(customerId,roleVersion,criteria.deepCopy(),invocation);
-                if(actual==null){
-                    var prepared=candidates.prepare(customerId,roleVersion,criteria.deepCopy());
-                    if(prepared==null)throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
-                    var afterRead=management.workflowMatchProfile(customerId);
-                    if(roleVersion!=afterRead.roleVersion()||selected!=null&&!profile.equals(afterRead))
-                        throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
-                    if(payloadRequest.has("runtime"))runtime.requireOriginal(customerId,roleVersion,criteria,invocation);
-                    if(source==null){
-                        failure(result,"MATCHING_RECORD_NOT_READY","实际候选已核对并完成软偏好排序，正式匹配业务记录尚未接通","NONE");
-                    } else {
-                        var completion=source.completeOriginal(customerId,roleVersion,criteria.deepCopy(),prepared,invocation);
-                        actual=completion.payload();
-                        if(actual==null)throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
-                        // 重放由实际账本校对原记录、逐套当前真源；新记录仍执行原精确候选验证。
-                        if(!completion.replayed())prepared.requireCompleted(json,actual);
-                    }
-                }
-                if(actual!=null){
-                    var current=management.workflowMatchProfile(customerId);
-                    if(roleVersion!=current.roleVersion()||selected!=null&&!profile.equals(current))
-                        throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
-                    if(payloadRequest.has("runtime"))runtime.requireOriginal(customerId,roleVersion,criteria,invocation);
-                    MatchingHardCriteria.requireCompletedMatches(criteria,actual);
-                    result.put("status","SUCCEEDED").set("payload",actual);
-                    contracts.validateResponse(AGENT,ACTION,VERSION,request,result);
-                }
+                completeMatch(customerId,profile,selected,criteria,invocation,result,request,payloadRequest.has("runtime"),false);
             }
             lease.verify();
         } catch(AuthzException failure){
@@ -171,6 +145,87 @@ public final class CustomerMatchingWorkflowHandler implements A2aTerminalAction 
         contracts.validateResponse(AGENT,ACTION,VERSION,request,result);
         return result;
     }
+    private JsonNode handleResume(RequestContext context,JsonNode request){
+        try{contracts.validateOutbound(AGENT,ACTION,VERSION,request);}
+        catch(IllegalArgumentException invalid){throw invalid();}
+        ObjectNode result=json.createObjectNode().put("schemaVersion",VERSION).put("kind","RESULT")
+                .put("messageId",UUID.randomUUID().toString()).put("workflowId",request.path("workflowId").textValue())
+                .put("inReplyTo",request.path("messageId").textValue()).put("sourceAgent",AGENT).put("targetAgent","supervisor")
+                .put("action",ACTION).put("contractVersion",VERSION).put("sentAt",Instant.now().toString());
+        CustomerDemandRuntimeService.Resume admitted=null;
+        var invocation=new Invocation(context.getTaskId(),request.path("messageId").textValue(),request.at("/payload/decisionId").textValue(),requestFingerprint(request.path("payload")));
+        try{
+            var lease=A2aCredentialContext.required();
+            if(!lease.versioned()||!"agent-service".equals(lease.verifiedCallerService())
+                    ||!request.path("workflowId").textValue().equals(lease.authorizationContext().runId())
+                    ||!java.util.Objects.equals(context.getContextId(),lease.authorizationContext().sessionId()))
+                throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+            if(runtime==null)throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+            admitted=runtime.resume(request,invocation);
+            var profile=management.workflowMatchProfile(admitted.customer());
+            if(profile.roleVersion()!=admitted.role())throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+            if(admitted.response()!=null&&!"SUCCEEDED".equals(admitted.response().path("status").asText())){
+                lease.verify();return admitted.response();
+            }
+            completeMatch(admitted.customer(),profile,null,admitted.criteria(),invocation,result,request,true,admitted.replayed());
+            if(admitted.response()!=null&&"SUCCEEDED".equals(result.path("status").asText())){
+                if(!admitted.response().path("payload").equals(result.path("payload")))throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+                lease.verify();return admitted.response();
+            }
+            lease.verify();
+        }catch(AuthzException failure){
+            failure(result,failure.code().name(),"当前匹配权限或来源无法核实","NONE");
+        }catch(RagException failure){
+            failure(result,failure.code().name(),"当前授权或来源无法核实","NONE");
+        }catch(RuntimeException unavailable){
+            failure(result,"DEPENDENCY_UNAVAILABLE","无法取得可验证的本次匹配事实","NONE");
+        }
+        contracts.validateResponse(AGENT,ACTION,VERSION,request,result);
+        // 仅已真实接受的原补问留回执；授权失效时不冒称确认或业务成功。
+        if(admitted!=null&&!admitted.replayed()){
+            try{return runtime.rememberResume(admitted.customer(),admitted.role(),admitted.criteria(),invocation,result);}
+            catch(RuntimeException unavailable){
+                if("SUCCEEDED".equals(result.path("status").asText()))failure(result,"DEPENDENCY_UNAVAILABLE","原业务回执尚无法可靠读回","NONE");
+            }
+        }
+        return result;
+    }
+
+    private void completeMatch(long customerId,CustomerManagementService.WorkflowMatchProfile profile,JsonNode selected,
+            ObjectNode criteria,Invocation invocation,ObjectNode result,JsonNode request,boolean runtimeEnabled,boolean replayOnly){
+        long roleVersion=profile.roleVersion();
+        // 实际来源读取与版本复查已经发生；后续软排序/正式记录未接通不得伪造成功。
+        var source=facts.getIfAvailable();
+        JsonNode actual=source==null?null:source.replay(customerId,roleVersion,criteria.deepCopy(),invocation);
+        if(actual==null){
+            if(replayOnly){failure(result,"OUTCOME_UNKNOWN","原补充已接受，尚无可核实的匹配记录","NONE");return;}
+            var prepared=candidates.prepare(customerId,roleVersion,criteria.deepCopy());
+            if(prepared==null)throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+            var afterRead=management.workflowMatchProfile(customerId);
+            if(roleVersion!=afterRead.roleVersion()||selected!=null&&!profile.equals(afterRead))
+                throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+            if(runtimeEnabled)runtime.requireOriginal(customerId,roleVersion,criteria,invocation);
+            if(source==null){
+                failure(result,"MATCHING_RECORD_NOT_READY","实际候选已核对并完成软偏好排序，正式匹配业务记录尚未接通","NONE");
+            } else {
+                var completion=source.completeOriginal(customerId,roleVersion,criteria.deepCopy(),prepared,invocation);
+                actual=completion.payload();
+                if(actual==null)throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+                // 重放由实际账本校对原记录、逐套当前真源；新记录仍执行原精确候选验证。
+                if(!completion.replayed())prepared.requireCompleted(json,actual);
+            }
+        }
+        if(actual!=null){
+            var current=management.workflowMatchProfile(customerId);
+            if(roleVersion!=current.roleVersion()||selected!=null&&!profile.equals(current))
+                throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+            if(runtimeEnabled)runtime.requireOriginal(customerId,roleVersion,criteria,invocation);
+            MatchingHardCriteria.requireCompletedMatches(criteria,actual);
+            result.put("status","SUCCEEDED").set("payload",actual);
+            contracts.validateResponse(AGENT,ACTION,VERSION,request,result);
+        }
+    }
+
     private void applyArchive(long id,CustomerManagementService.WorkflowMatchProfile source,JsonNode selected,ObjectNode criteria){
         var adopted=json.createObjectNode();
         if(selected.path("region").asBoolean()&&!criteria.has("regionRefs")&&MatchingHardCriteria.preciseRegion(source.region())){

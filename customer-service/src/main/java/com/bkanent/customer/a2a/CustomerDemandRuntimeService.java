@@ -6,6 +6,7 @@ import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzRequestScope;
 import com.bkanent.common.a2a.workflow.MatchingHardCriteria;
+import com.bkanent.common.a2a.workflow.WorkflowContractRegistry;
 import com.bkanent.customer.service.CustomerDemandRevisionStore;
 import com.bkanent.customer.service.CustomerManagementService;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -27,7 +28,9 @@ public class CustomerDemandRuntimeService {
     }
     private record Key(String actor,String session,String run,long company){}
     private record Head(long company,long customer,long baseline,long role,long revision){}
-    private record Revision(long revision,String task,String message,String idem,String hash,ObjectNode criteria){}
+    private record Revision(long revision,String run,String task,String message,String idem,String hash,ObjectNode criteria,
+                            String response,String nextMessage,String parentMessage){}
+    public record Resume(long customer,long role,ObjectNode criteria,boolean replayed,JsonNode response) {}
 
     @Transactional
     public ObjectNode record(long customer,CustomerManagementService.WorkflowMatchProfile profile,JsonNode request,
@@ -46,7 +49,8 @@ public class CustomerDemandRuntimeService {
             head=new Head(key.company(),customer,baseline.version(),profile.roleVersion(),0);
         }
         requireHead(key,head,customer,baseline.version(),profile.roleVersion());
-        var previous=byRun(key);
+        var previous=byMessage(key,invocation.messageId());
+        if(previous==null&&byRun(key)!=null)throw conflict(); // 原REQUEST不冒充同原任务的补问续接。
         if(previous!=null){
             // 重放原键取得同一不可变快照，绝不回退运行态指针。
             requireInvocation(previous,invocation);
@@ -75,6 +79,95 @@ public class CustomerDemandRuntimeService {
         return result;
     }
 
+    /** 只将实际返回给原Supervisor的WAIT回执固定在对应真实运行态修订中。 */
+    @Transactional
+    public JsonNode rememberWait(long customer,long role,ObjectNode criteria,CustomerMatchingWorkflowHandler.Invocation invocation,JsonNode result){
+        requireOriginal(customer,role,criteria,invocation);
+        var key=key();var row=byMessage(key,invocation.messageId());
+        if(row==null||!"WAITING_HUMAN".equals(result.path("status").asText()))throw conflict();
+        if(row.response()!=null)return jsonResponse(row.response());
+        if(jdbc.update("""
+            UPDATE customer_demand_runtime_revision SET response_json=? WHERE actor_id=? AND session_id=?
+            AND runtime_revision=? AND response_json IS NULL
+            """,result.toString(),key.actor(),key.session(),row.revision())!=1)throw conflict();
+        A2aCredentialContext.required().verify();
+        return result;
+    }
+
+    /** 同一逻辑原任务：真实原挑战、当前头、当前业务权属及明确确认共同绑定，原子消费一次。 */
+    @Transactional
+    public Resume resume(JsonNode request,CustomerMatchingWorkflowHandler.Invocation invocation){
+        var key=key();
+        long customer;
+        try{customer=Long.parseLong(request.at("/payload/subject/resourceId").textValue());}
+        catch(Exception invalid){throw conflict();}
+        var profile=management.workflowMatchProfile(customer);
+        var baseline=baseline(customer,profile);
+        var head=head(key);requireHead(key,head,customer,baseline.version(),profile.roleVersion());
+        var existing=byMessage(key,invocation.messageId());
+        if(existing!=null){
+            requireInvocation(existing,invocation);
+            if(existing.parentMessage()==null)throw conflict();
+            var ref=MatchingDemandRuntime.reference(existing.criteria());
+            if(ref.role()!=head.role()||ref.baseline()!=head.baseline())throw conflict();
+            return new Resume(customer,head.role(),existing.criteria(),true,existing.response()==null?null:jsonResponse(existing.response()));
+        }
+        var prior=byRevision(key,head.revision());
+        if(prior==null||!prior.run().equals(key.run())||prior.response()==null||prior.nextMessage()!=null)throw conflict();
+        JsonNode wait=jsonResponse(prior.response());
+        var root=firstByRun(key);
+        if(root==null||!root.message().equals(request.at("/payload/agentTaskId").textValue()))throw conflict();
+        try{new WorkflowContractRegistry().validateResume("customer-agent",WorkflowContractRegistry.CUSTOMER_MATCH_ACTION,"1.0",wait,request);}
+        catch(IllegalArgumentException invalid){throw conflict();}
+        if(!"CONFIRM".equals(request.at("/payload/decision").textValue())
+                ||!"customer.match.confirm-criteria".equals(request.at("/payload/humanAction").textValue())
+                ||!Long.toString(head.role()).equals(request.at("/payload/subject/revision").textValue())
+                ||!prior.criteria().equals(wait.at("/payload/view/confirmedCriteria")))throw conflict();
+        ObjectNode result;
+        try{
+            result=MatchingHardCriteria.normalizePartial(json,request.at("/payload/answers/criteria"));
+            if(result.has("provenanceRefs")||!MatchingHardCriteria.missing(result).isEmpty())throw conflict();
+            for(var region:result.path("regionRefs"))if(!MatchingHardCriteria.preciseRegion(region.textValue()))throw conflict();
+            // 完整明确确认不能悄悄丢掉已存在的选填要求。用户如确认新值，原值仍留在前修订。
+            for(String field:java.util.List.of("exactLayout","preferredLayout","preferredArea"))
+                if(prior.criteria().has(field)&&!result.has(field))throw conflict();
+        }catch(IllegalArgumentException invalid){throw conflict();}
+        var previousRef=MatchingDemandRuntime.reference(prior.criteria());
+        result.putArray("provenanceRefs").add("runtime-parent:"+previousRef.value().substring("runtime:".length()))
+                .add("request:"+invocation.messageId());
+        long revision=Math.addExact(prior.revision(),1);
+        MatchingDemandRuntime.stamp(result,head.baseline(),head.role(),revision);
+        if(jdbc.update("""
+            UPDATE customer_demand_runtime_revision SET next_resume_message_id=? WHERE actor_id=? AND session_id=?
+            AND runtime_revision=? AND next_resume_message_id IS NULL
+            """,invocation.messageId(),key.actor(),key.session(),prior.revision())!=1)throw conflict();
+        if(jdbc.update("""
+            INSERT INTO customer_demand_runtime_revision(actor_id,session_id,runtime_revision,run_id,task_id,message_id,
+            idempotency_key,request_hash,patch_json,criteria_json,observed_at_ms,resume_parent_message_id,resume_approval_id,resume_decision_id)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """,key.actor(),key.session(),revision,key.run(),invocation.taskId(),invocation.messageId(),invocation.idempotencyKey(),
+                invocation.requestFingerprint(),request.path("payload").toString(),result.toString(),System.currentTimeMillis(),
+                prior.message(),request.at("/payload/approvalId").textValue(),request.at("/payload/decisionId").textValue())!=1)throw conflict();
+        if(jdbc.update("UPDATE customer_demand_runtime SET current_revision=? WHERE actor_id=? AND session_id=? AND current_revision=?",
+                revision,key.actor(),key.session(),prior.revision())!=1)throw conflict();
+        A2aCredentialContext.required().verify();
+        return new Resume(customer,head.role(),result,false,null);
+    }
+
+    /** 同一个已接受补问的明确回执；不重复确认/写匹配记录。 */
+    @Transactional
+    public JsonNode rememberResume(long customer,long role,ObjectNode criteria,CustomerMatchingWorkflowHandler.Invocation invocation,JsonNode result){
+        requireOriginal(customer,role,criteria,invocation);
+        var key=key();var row=byMessage(key,invocation.messageId());
+        if(row==null||row.parentMessage()==null)throw conflict();
+        if(row.response()!=null)return jsonResponse(row.response());
+        if(jdbc.update("""
+            UPDATE customer_demand_runtime_revision SET response_json=? WHERE actor_id=? AND session_id=?
+            AND runtime_revision=? AND response_json IS NULL
+            """,result.toString(),key.actor(),key.session(),row.revision())!=1)throw conflict();
+        A2aCredentialContext.required().verify();return result;
+    }
+
     /** 匹配完成前再次核对同一个原运行态、当前正式基线及实际角色；旧回执不改变当前头。 */
     @Transactional
     public void requireOriginal(long customer,long role,JsonNode criteria,CustomerMatchingWorkflowHandler.Invocation invocation){
@@ -88,7 +181,7 @@ public class CustomerDemandRuntimeService {
         var baseline=baseline(customer,profile);
         var head=head(key);
         requireHead(key,head,customer,baseline.version(),role);
-        var row=byRun(key);
+        var row=byMessage(key,invocation.messageId());
         if(row==null||!criteria.equals(row.criteria())||ref.revision()!=row.revision()
                 ||ref.role()!=head.role()||ref.baseline()!=head.baseline())throw conflict();
         requireInvocation(row,invocation);
@@ -163,18 +256,27 @@ public class CustomerDemandRuntimeService {
     private static void requireHead(Key key,Head head,long customer,long baseline,long role){
         if(head==null||head.company()!=key.company()||head.customer()!=customer||head.baseline()!=baseline||head.role()!=role)throw conflict();
     }
-    private Revision byRun(Key k){return revision(k,"run_id",k.run());}
-    private Revision byRevision(Key k,long rev){return revision(k,"runtime_revision",rev);}
-    private Revision revision(Key k,String column,Object value){
-        if(!"run_id".equals(column)&&!"runtime_revision".equals(column))throw conflict();
+    private Revision byRun(Key k){return revision(k,"run_id",k.run(),"DESC");}
+    private Revision firstByRun(Key k){return revision(k,"run_id",k.run(),"ASC");}
+    private Revision byRevision(Key k,long rev){return revision(k,"runtime_revision",rev,"DESC");}
+    private Revision byMessage(Key k,String message){return revision(k,"message_id",message,"DESC");}
+    private Revision revision(Key k,String column,Object value,String order){
+        if(!java.util.Set.of("run_id","runtime_revision","message_id").contains(column)
+                ||!java.util.Set.of("ASC","DESC").contains(order))throw conflict();
+        String scope="message_id".equals(column)?" AND run_id=?":"";
+        Object[] params="message_id".equals(column)?new Object[]{k.actor(),k.session(),value,k.run()}:new Object[]{k.actor(),k.session(),value};
         var rows=jdbc.query("""
-            SELECT runtime_revision,task_id,message_id,idempotency_key,request_hash,criteria_json
+            SELECT runtime_revision,run_id,task_id,message_id,idempotency_key,request_hash,criteria_json,response_json,
+            next_resume_message_id,resume_parent_message_id
             FROM customer_demand_runtime_revision WHERE actor_id=? AND session_id=? AND
-            """+column+"=? FOR UPDATE",(rs,n)->new Revision(rs.getLong(1),rs.getString(2),rs.getString(3),rs.getString(4),rs.getString(5),parse(rs.getString(6))),k.actor(),k.session(),value);
-        if(rows.size()>1)throw conflict();return rows.isEmpty()?null:rows.get(0);
+            """+column+"=?"+scope+" ORDER BY runtime_revision "+order+" LIMIT 1 FOR UPDATE",
+                (rs,n)->new Revision(rs.getLong(1),rs.getString(2),rs.getString(3),rs.getString(4),rs.getString(5),rs.getString(6),
+                    parse(rs.getString(7)),rs.getString(8),rs.getString(9),rs.getString(10)),params);
+        return rows.isEmpty()?null:rows.get(0);
     }
+    private JsonNode jsonResponse(String text){return parse(text);}
     private static void requireInvocation(Revision row,CustomerMatchingWorkflowHandler.Invocation invocation){
-        if(invocation==null||!row.task().equals(invocation.taskId())||!row.message().equals(invocation.messageId())
+        if(invocation==null||!row.run().equals(A2aCredentialContext.required().authorizationContext().runId())||!row.task().equals(invocation.taskId())||!row.message().equals(invocation.messageId())
                 ||!row.idem().equals(invocation.idempotencyKey())||!row.hash().equals(invocation.requestFingerprint()))throw conflict();
     }
     private ObjectNode parse(String value){

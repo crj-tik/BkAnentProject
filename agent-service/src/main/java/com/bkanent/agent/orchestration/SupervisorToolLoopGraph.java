@@ -141,7 +141,10 @@ public class SupervisorToolLoopGraph {
         graph.addConditionalEdges("WaitInput", AsyncEdgeAction.edge_async(state -> "complete".equals(stateOf(state).route) ? "complete"
                         : "WAITING_USER_INPUT".equals(stateOf(state).status) ? "wait" : "observe"),
                 Map.of("wait", "PauseInput", "observe", "Observe", "complete", "Complete"));
-        graph.addEdge("PauseInput", "Model");
+        // 原固定匹配补问回到固定能力和现有审批门；普通模型续接保持原路。
+        graph.addConditionalEdges("PauseInput",AsyncEdgeAction.edge_async(raw ->
+                CustomerMatchRunProjection.requested(stateOf(raw).request)?"matching":"model"),
+                Map.of("matching","PrepareCustomerMatch","model","Model"));
         graph.addConditionalEdges("ExecuteTool", AsyncEdgeAction.edge_async(state -> "RUNNING".equals(stateOf(state).status) ? "observe" : "complete"),
                 Map.of("observe", "Observe", "complete", "Complete"));
         graph.addConditionalEdges("Observe", AsyncEdgeAction.edge_async(raw -> {
@@ -186,6 +189,11 @@ public class SupervisorToolLoopGraph {
         return updates(state, "PrepareContext");
     }
 
+    void requireMatchingInput(com.bkanent.agent.model.distributed.SupervisorTaskRequest request){
+        if(customerMatch==null)throw new IllegalArgumentException("MATCHING_CONTINUATION_NOT_READY");
+        customerMatch.requireInput(request);
+    }
+
     private Map<String,Object> prepareCustomerMatch(OverAllState raw) {
         ToolLoopState state = stateOf(raw);
         if (!"RUNNING".equals(state.status)) return updates(state,"PrepareCustomerMatch");
@@ -200,7 +208,7 @@ public class SupervisorToolLoopGraph {
             state.visibleCapabilityIds = List.of(capability.capabilityId());
             state.visibleCapabilityVersions = Map.of(capability.capabilityId(),capability.version());
             state.pendingCalls = new ArrayList<>(List.of(new AssistantMessage.ToolCall(
-                    CustomerMatchRunProjection.CALL,"function",capability.toolName(),customerMatch.arguments(state))));
+                    CustomerMatchRunProjection.callId(state),"function",capability.toolName(),customerMatch.arguments(state))));
             if (state.toolCalls >= state.maxToolCalls)
                 fail(state,"BUDGET_EXHAUSTED","工具调用额度耗尽。");
             else state.toolCalls++;
@@ -901,7 +909,7 @@ public class SupervisorToolLoopGraph {
         return update;
     }
     private com.fasterxml.jackson.databind.JsonNode matchingSummary(ToolLoopState state) {
-        var matching = store.find(state.runId,CustomerMatchRunProjection.CALL);
+        var matching = store.find(state.runId,CustomerMatchRunProjection.callId(state));
         if (matching != null && matching.result() != null && "COMPLETED".equals(matching.status())
                 && CustomerMatchRunProjection.CAPABILITY.equals(matching.capabilityId())) {
             try { return mapper.readTree(matching.result()); }
@@ -925,7 +933,10 @@ public class SupervisorToolLoopGraph {
             return fact;
         }).toList());
         if (!memoryRedacted && CustomerMatchRunProjection.requested(state.request)) {
-            var matching = store.find(state.runId,CustomerMatchRunProjection.CALL);
+            metadata.put("customerMatchCallId",CustomerMatchRunProjection.callId(state));
+            var matching = store.find(state.runId,CustomerMatchRunProjection.callId(state));
+            if(matching!=null&&CustomerMatchRunProjection.CAPABILITY.equals(matching.capabilityId()))
+                metadata.put("customerMatchCall",Map.of("callId",matching.callId(),"capabilityId",matching.capabilityId(),"status",matching.status()));
             if ("FAILED".equals(state.status) || "CANCELED".equals(state.status))
                 metadata.put("customerMatch",Map.of("outcome","FAILED","code",CustomerMatchRunProjection.safeCode(state.errorCode)));
             else if (matching != null && "COMPLETED".equals(matching.status()))
