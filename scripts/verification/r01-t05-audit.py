@@ -301,7 +301,11 @@ def audit(root, mode):
     schema = settings.get("modelEvidence")
     models = dict(schema=schema, embedding={}, rerank={}) if schema is not None else None
     if schema == CALL_EVIDENCE:
-        calls, models["window"] = call_log(root.parent, settings["budget"], settings.get("execution") == QWEN_EXECUTION)
+        qwen = settings.get("execution") == QWEN_EXECUTION
+        calls, models["window"] = call_log(root.parent, settings["budget"], qwen)
+        if qwen:
+            models["numericDrift"] = {k: v["changedOutputs"] for k, v in models["window"].items()
+                                      if v["changedOutputs"]}
         models["milvus"] = {}
     condition = sha256(config.read_bytes()).hexdigest() + "-" + mode
     loaded = read(root / "loaded.json")
@@ -396,6 +400,9 @@ def audit(root, mode):
 
 
 def exit_code(report):
+    # 千问窗口另有同请求数值漂移即停的约束，原版候选计分仍单独报告。
+    if (report.get("modelEvidence") or {}).get("numericDrift"):
+        return 2
     # 即使有序 ID 和原分未变，正文或留存证据变化也必须阻止放行。
     return 2 if any(report["repeatDifferences"][stage]["questions"] for stage in STAGES) else 0
 

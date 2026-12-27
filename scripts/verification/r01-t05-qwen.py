@@ -49,18 +49,21 @@ def sources():
                                     'body.size() != 4 || !body.path("dimensions").isInt()'
                                     ' || body.get("dimensions").intValue() != 1024')
     log = replace(files["RagDevCallLog"], '"x-siliconcloud-trace-id"', '"x-request-id"')
+    files["RagDevOutputGuard"] = (ROOT / t05["EVAL"] / "RagDevOutputGuard.java").read_text(encoding="utf-8")
+    log = replace(log, 'String rpc, long started)', 'String rpc, long started, String requestHash)')
+    log = replace(log, 'new Call(id, purpose, rpc, System.nanoTime())',
+                  'new Call(id, purpose, rpc, System.nanoTime(), digest(bytes))')
     log = replace(log, '"requestSha256", digest(bytes)',
-                                     '"clientRequestId", request.getHeaders().getFirst("X-Request-ID"), '
-                                     '"requestSha256", digest(bytes)')
-    log = replace(log, 'private int outputs;', 'private final Map<String, String> probes = new HashMap<>();\n'
+                  '"clientRequestId", request.getHeaders().getFirst("X-Request-ID"), '
+                  '"requestSha256", call.requestHash()')
+    log = replace(log, 'private int outputs;', 'private final RagDevOutputGuard guard = new RagDevOutputGuard();\n'
                   '    private int outputs;')
     log = replace(log, 'outputs++;', '''outputs++;
-        if (call.purpose().endsWith("_PROBE")) {
-            String previous = probes.putIfAbsent(call.purpose(), hash);
-            if (previous != null && !previous.equals(hash)) {
-                broken = true;
-                throw new IllegalStateException("能力探针输出漂移");
-            }
+        try {
+            guard.check(call.id(), call.purpose(), call.requestHash(), hash);
+        } catch (RuntimeException drift) {
+            broken = true;
+            throw drift;
         }''')
     files["RagDevCallLog"] = replace(log, 'event(call, "OUTPUT", Map.of(',
                                      'var reply = R01T05Qwen.consume();\n'

@@ -216,6 +216,14 @@ class T05AuditTest(unittest.TestCase):
                 patch.object(Path, "open", return_value=io.StringIO(lines)):
             return audit["call_log"](Path("."), 1300, qwen_mode)
 
+    def test_qwen_numeric_drift_stops_even_when_every_candidate_matches(self):
+        report = dict(repeatDifferences={s: dict(questions=0) for s in audit["STAGES"]},
+                      modelEvidence=dict(numericDrift={}))
+        self.assertEqual(0, audit["exit_code"](report))
+        for purpose in ("EMBED_QUERY", "RERANK_QUERY", "EMBED_PROBE", "RERANK_PROBE", "EMBED_DOCUMENT"):
+            report["modelEvidence"]["numericDrift"] = {purpose: 1}
+            self.assertEqual(2, audit["exit_code"](report))
+
     def test_qwen_checks_target_and_request_response_link_without_accepting_old_calls(self):
         self.assertEqual(qwen["TARGET"], audit["QWEN_TARGET"])
         self.assertEqual(qwen["EXECUTION"], audit["QWEN_EXECUTION"])
