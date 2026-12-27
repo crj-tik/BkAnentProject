@@ -68,14 +68,18 @@
 | POST `/customers/{id}/inquiries` | `{listingId, inquiryChannel, inquiryContent, requestId}` | `CustomerInquiryResponse` | 登记咨询；需 `customer.inquiry.write.own/.all` |
 | GET `/customers/{id}/inquiries` | 路径 id | `CustomerInquiryResponse[]` | 咨询列表；需 `customer.inquiry.read.own/.all` |
 | PUT `/customers/inquiries/{inquiryId}/status` | `{status}` | `CustomerInquiryResponse` | 状态变更 OPEN→FOLLOWING/CLOSED、FOLLOWING→CLOSED；CLOSED 终态 |
-| POST `/customers/{id}/follow-records` | 既有字段 + 可选 `inquiryId` | `FollowRecord` | 跟进可关联同一客户的咨询；跨客户拒绝；历史空关联保持兼容 |
+| POST `/customers/{id}/follow-records` | 既有字段 + 可选 `inquiryId` | `FollowRecord` | `customer.follow.write.own/.all`、实际经纪映射；跟进可关联同一客户的咨询；跨客户拒绝，历史空关联保持兼容。 |
+| GET `/customers/{id}/follow-records` | 路径 id | `FollowRecord[]` | `customer.follow.read.own/.all` 与现行实际范围；非匹配或新咨询权限。 |
+| POST `/customers/inquiries/{inquiryId}/comparison-reports` | `{reportId}` | `CustomerInquiryComparisonView` | 原咨询写权限及实际报告可访问核验，仅关联引用。 |
 
 `CustomerInquiryResponse`：`id, customerId, listingId, brokerId, inquiryChannel, inquiryContent, status, validationState, checkedListingVersion, checkedAt`。
 
 - **创建流程**：先验客户权限与类型 → 经签名 RPC 向 Listing 验证房源当前在售且可读（返回房源版本）→ 同事务落咨询 + 幂等回执。房源不存在/非在售/不可读 → 拒绝不落库；Listing 不可用 → 失败关闭。
 - **验证状态** `validationState`：`CONFIRMED`（创建时验证通过，对外为创建成功）、`NEEDS_RECHECK`（提交后复查发现房源版本变化或不可用，补偿任务重验：同版本→CONFIRMED、版本变化→保持并更新版本、不可访问→REJECTED）、`REJECTED`（房源已不可访问，咨询保留为历史不携带在售事实）。
 - **幂等**：`requestId` 同内容重试返回原咨询；不同内容拒绝。
-- 咨询 ≠ 收藏 ≠ 成交：同一客户对同一房源可有多条独立咨询；浏览/查询房源不产生咨询。
+- 当前 `customer.follow.read.own/write.own`、`customer.match.own` 为既有签名基线操作（分别存在于当前 context，不是从彼此权限推导、也不是角色快照 grant），仍核实际原本人资源；跟进写另外要求真实 BROKER。非基线咨询操作和 `.all` 仍核实际精确角色授权与原业务范围。3.3 只记录该现行边界，不改变纯角色差异。
+- 咨询 ≠ 收藏 ≠ 成交：同一客户对同一房源可有多条独立咨询；浏览/查询房源不产生咨询。 通用跟进 SHOWING/VISIT 不等于正式实看，不隐式改咨询/交易或完成匹配。
+- 当前正式客源匹配与旧管理 `GET /customers/{id}/matched-listings` 分开：旧同步分值/理由列表保留兼容；正式匹配经 `customer.listings.match` 固定受签 SDK/原 Studio 工作、候选及理由或成功零候选实际记录后才完成。当前运行态/匹配原结果各由 `/customers/matching-runtime/{runId}`、`/customers/matching-records/{runId}` 配合原 `sessionId` 在实际当前授权下查询。现行真实权限、目录、阶段完成边界见 [3.3 盘点](../openspec/changes/align-customer-matching-boundaries/evidence/3.3-current-capability-inventory.md)。
 
 ## 6. 跨服务验证链路（内部 RPC）
 
@@ -85,6 +89,8 @@
 | Customer→Listing 咨询房源验证 | `ListingInquiryVerifyRpcService` | 房源存在/未删/ON_SALE/操作人可读（listing.read 公开范围，跨 broker 在售浏览） | NOT_ACCESSIBLE（不区分不存在与无权）；返回当前 status 与行级 version 供复查 |
 
 两条链路均绑定 Auth 签名上下文 + 服务 HMAC 请求签名（`LISTING_CUSTOMER_VERIFY_SIGNING_SECRET` / `CUSTOMER_LISTING_INQUIRY_VERIFY_SECRET`，两侧同值，≥32 字节，未配置失败关闭）。规范哈希编码两侧逐字节一致（LR-177/LR-178，防漂移回归测试保护）。
+
+旧通用 `CustomerRpcService.getCustomerProfile/matchListingsForCustomer` 虽保留历史兼容 Dubbo 声明，两方法实际始终拒绝 `AUTHENTICATION_REQUIRED`；不把接口名当现行能力、不恢复旧调用。上表签名目的专用核验和后续实际预约/正式身份资格 RPC 保持独立原合同。
 
 ## 7. 兼容性保证（不变项）
 

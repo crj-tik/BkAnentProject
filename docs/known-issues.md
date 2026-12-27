@@ -2489,6 +2489,10 @@ Auth、Gateway Docker readiness 均为健康；运行容器实际装载的 Auth/
 
 **2026-12-24 用户确认修订（1.2 当前同步匹配）**：仅当前有效明确 `customer.match.all` 和已证实的同公司资源范围可跨负责人匹配；管理员身份不自动授予、也不是另加门槛。档案全读不授予匹配，匹配不授予档案全读或写入。真实买方原公司通过建档起点或原店证据核验，矛盾或跨负责人无证拒绝。原本人关系无原公司证据保留既有路径而不补猜。已按 [1.2 最终隔离实证](../openspec/changes/align-customer-matching-boundaries/evidence/1.2-synchronous-matching-authorization.md) 验收同步入口；上方管理员条件属于旧规则。尚未验收的持久产物、历史来源、对话入口及其他独立授权不由本项替代，KI 保持 OPEN；匹配硬筛选和结果语义仍按后续任务处理。
 
+**2026-12-27 3.3 现行盘点（非补权限）**：已确认档案/匹配 `.all` 按明确角色授权及可信公司/实际范围，不依赖管理员资格。`CustomerManagementServiceImpl.ReadAction#acrossOwners` 的独立 FOLLOW/ENTRUST/FAVORITE 仍要求其 `.all` 与 `businessAdmin` 同时成立；跟进写入 `requireCustomer`、咨询的现行读写/状态入口使用各自精确 `.own/.all` 及实际关系和围栏，和上述读取门存在不同。按用户纯角色原则记录剩余差异；未查询实际生产角色分配、不默认授予、不以本次3.3盘点擅改独立准入或冒称全域统一。见 [3.3 矩阵](../openspec/changes/align-customer-matching-boundaries/evidence/3.3-current-capability-inventory.md)。
+
+**2026-12-27 基线操作独立差异（3.3 实际盘点）**：现行 `AuthzOperationPolicy` 有26项签名 baseline，Auth 在当前登录/可信调用/ACTIVE/当前权限版本核实后即便快照空角色，也将其加入 context，不写为角色 snapshot grant。Customer `read/create/update.own/follow.read.own/follow.write.own/favorite.read.own/favorite.write.own/match.own` 为其中八项；`.all` 与 `customer.inquiry.*` 不是基线。实际同本人只列匹配 own 的签名请求可读跟进，并非匹配授予跟进，而是各自签名基线；原 owner/业务身份/原实际范围仍为领域门，跟进写另需 BROKER，实际资源不得由基线推出。与已确认纯角色原则的剩余区别单列待核，不在3.3改变策略、角色、真实用户或授权；未查生产分配。见 [3.3 矩阵](../openspec/changes/align-customer-matching-boundaries/evidence/3.3-current-capability-inventory.md)。
+
 ## KI-297 [OPEN·P2] 房客匹配缺少明确的买方输入和空结果语义
 
 **发现日期与依据**：2026-11-26。`CustomerManagementServiceImpl.matchListings` 未检查客户类型为 `CUSTOMER`，区域及户型都为空时直接返回空列表，实际查询无候选也返回空列表。`CustomerMatchResponse` 只有客户、房源、理由及分数，调用方无法区分这两类空结果。登记校验只检查类型、姓名及手机号。
@@ -2497,6 +2501,8 @@ Auth、Gateway Docker readiness 均为健康；运行容器实际装载的 Auth/
 
 **待处理**：依 LR-199 区分适用客户、待补充、真实零候选及来源失败，补充区间与单位约定；硬条件和结果分层由 KI-298 跟踪。
 
+**2026-12-27 现行边界**：现行旧管理 GET 已经核 `CustomerProfileRoleStore.requireBuyerMatchScope` 的真实 BUYER/CUSTOMER角色、来源与原范围；老同步分值列表仍兼容空列表语义。正式 `customer.listings.match` 已有明确硬条件、真实WAITING/NO_MATCH/MATCHED/FAILED及持久记录结果（2.1–3.2 已分层验证）。旧管理列表不得被当作新版完整完成凭证；本项保留旧兼容差异及未执行真实部署门，见 [3.3 矩阵](../openspec/changes/align-customer-matching-boundaries/evidence/3.3-current-capability-inventory.md)。
+
 ## KI-298 [OPEN·P1] 匹配评分可抵消预算、区域与明确户型硬条件
 
 **发现日期与依据**：2026-11-26。`CustomerManagementServiceImpl.matchListings` 按区域 40、户型 30、预算 30 加分，达到 50 即入选。同区域同户型但超预算可得 70，区域预算符合但指定户型不符也可得 70。检索为文本模糊匹配，跨区域候选若户型与预算合适可得 60。面积和完整偏好优先分层当前未参与排序。
@@ -2504,6 +2510,8 @@ Auth、Gateway Docker readiness 均为健康；运行容器实际装载的 Auth/
 **影响**：返回的候选可能不满足用户明确的预算、区域或几房几厅要求，完整符合软偏好的房源也缺少必定优先的保障。结论基于源码与评分计算，未执行运行态匹配。
 
 **待处理**：按 LR-199 先做必要硬筛选，再按完整符合与放宽分组排序；逐套保留实际条件与偏离说明。
+
+**2026-12-27 现行边界**：2.2–2.4 正式 typed 匹配已经真实分层验收硬条件筛选、当前房源事实复查和软偏好严格分组，3.1/3.2 原工作完成点按正式结果实际交付。旧 `CustomerManagementServiceImpl.matchListings` 的评分同步 GET 为兼容入口，不能据其分数代替正式结果；原旧字段未改，未执行目标实网，见 [3.3 矩阵](../openspec/changes/align-customer-matching-boundaries/evidence/3.3-current-capability-inventory.md)。
 
 ## KI-299 [FIXED·P2] 经纪人账号缺少手机号字段和唯一约束
 
@@ -2590,6 +2598,8 @@ Auth、Gateway Docker readiness 均为健康；运行容器实际装载的 Auth/
 **分段实施（2026-12-09）**：独立实际带看行程和逐套表、登记和详情端点已接客户域。首段只接受本人已核验的咨询作为房源引用；实际发生时间和反馈独立，前两表及请求回执同事务，不从预约/跟进/SOLD 补造。未接临时买方、补正、计数、签约、过户或目标环境。
 
 **后续分段（2026-12-09）**：房源域已接双方身份核验、签约主位、受限取消/退回/补正和当前版本读取。买方 HTTP 搜索和详情按数据库获批主位过滤，同时保留通用在售读取。已接受限的新预约后端写入口；已接默认关闭的签约批准，受权合成验证；过户已接本人提交文本、专门有权管理员确认当前版本并写独立办结事实；默认不启用，未接队列、附件、作废或下游营销。RAG 和房源 Agent 普通查询已使用相同资格；已有对话输出、真实预约入口、跨域历史联验与目标环境仍不算完成。
+
+**2026-12-27 3.3 盘点**：当前通用 `POST/GET /customers/{id}/follow-records` 的独立跟进权限、可选同客户咨询引用和说明型 SHOWING/VISIT 保持；结构化实际带看、正式签约、候补及过户各用既有独立事实/入口。候选与理由正式交付结束本次匹配，不产生咨询、跟进、实际带看或成交记录；后续业务生命周期不因此截断。本轮不重新勾选销售/经营专题，见 [3.3 矩阵](../openspec/changes/align-customer-matching-boundaries/evidence/3.3-current-capability-inventory.md)。
 
 ## KI-308 [OPEN·P1] 经营查询与排行缓存缺少本人及可信门店范围
 

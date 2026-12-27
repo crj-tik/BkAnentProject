@@ -50,6 +50,22 @@ class AuthAuthorizationRpcServiceImplTest {
     }
 
     @Test
+    void activeEmptyRoleSnapshotReceivesExistingBaselineOperationsNotNewRoleGrants() throws Exception {
+        Fixture f=new Fixture();
+        when(f.repository.snapshot(eq(7L),any())).thenReturn(Optional.of(new EffectivePermissionService.Snapshot(
+                7,1,1,"ACTIVE",false,1,List.of(),Instant.ofEpochSecond(f.now+25),Map.of())));
+        var response=f.entry();
+        AuthzSignature.verifyResponse(response,"agent-service",f.request.requestId(),
+                AuthzCanonicalHash.resolveRequestHash(TOKEN,f.request),f.request.nonce(),f.authorityKeys(),f.clock.instant());
+        assertThat(response.snapshot().permissions()).isEmpty();
+        assertThat(response.context().businessIdentities()).isEmpty();
+        assertThat(response.context().allowedOperations()).containsExactlyElementsOf(AuthzOperationPolicy.contextOperations(List.of()));
+        assertThat(response.context().allowedOperations()).contains("customer.follow.read.own","customer.follow.write.own","customer.match.own")
+                .doesNotContain("customer.follow.read.all","customer.follow.write.all","customer.match.all","customer.inquiry.write.own");
+        System.out.println("CUSTOMER33_ACTUAL_AUTH_ACTIVE_EMPTY_ROLE_BASELINE_CONTEXT_NO_RESTRICTED_GRANTS_OK");
+    }
+
+    @Test
     void departmentIsSignedForActualActorAndCannotFollowAnOldRunAcrossTransfers() throws Exception {
         Fixture f = new Fixture();
         var identities = Map.of("STORE", 23L, "DEPARTMENT", 301L);

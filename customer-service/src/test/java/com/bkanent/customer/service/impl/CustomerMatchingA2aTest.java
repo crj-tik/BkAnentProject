@@ -130,6 +130,12 @@ class CustomerMatchingA2aTest {
             assertNull(ctx.getStartupFailure());
             var official=ctx.getBean(JsonRpcA2aRequestHandler.class);
             assertEquals("customer-agent",official.getAgentCard().name());
+            assertEquals(List.of(ACTION),official.getAgentCard().skills().stream().map(io.a2a.spec.AgentSkill::id).toList());
+            var activeCatalog=new com.bkanent.common.a2a.workflow.WorkflowContractRegistry();
+            assertNotNull(activeCatalog.fingerprint("customer-agent",ACTION,"1.0"));
+            // 当前固定能力目录不把管理端咨询、跟进或后续结束落档假注册为可执行动作。
+            for(String notRegistered:List.of("customer.inquiry.create","customer.follow.write","customer.demand.finalize"))
+                assertThrows(IllegalArgumentException.class,()->activeCatalog.fingerprint("customer-agent",notRegistered,"1.0"));
             var router=ctx.getBean(org.springframework.web.servlet.function.RouterFunction.class);
             var inbound=new org.springframework.mock.web.MockHttpServletRequest("POST","/a2a");
             inbound.setContentType("application/json");
