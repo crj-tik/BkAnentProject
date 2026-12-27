@@ -216,6 +216,22 @@ class T05AuditTest(unittest.TestCase):
                 patch.object(Path, "open", return_value=io.StringIO(lines)):
             return audit["call_log"](Path("."), 1300, qwen_mode)
 
+    def test_qwen_raw_numbers_must_be_linked_to_the_same_request_and_observed_float_vector(self):
+        check = audit["vector_check"]
+        first = {}
+        req = dict(purpose="EMBED_QUERY", requestSha256="a"*64)
+        evidence = dict(decimalSha256="b"*64, referenceSha256="c"*64, directFloatSha256="c"*64,
+                        firstCallId=1, changedComponents=0, maxAbsDelta=0)
+        out = dict(callId=1, vectorSha256="c"*64, vectorCheck=evidence)
+        self.assertFalse(check(req, out, first))
+        self.assertFalse(check(req, out | dict(callId=2), first))
+        changed = dict(decimalSha256="e"*64, referenceSha256="f"*64, changedComponents=1, maxAbsDelta=1e-8)
+        self.assertTrue(check(req, dict(callId=3, vectorSha256="f"*64, vectorCheck=evidence | changed), first))
+        for invalid in (dict(referenceSha256="9"*64), dict(decimalSha256="bad"), dict(firstCallId=2),
+                        dict(changedComponents=1), dict(maxAbsDelta=0.1), dict(maxAbsDelta=float("nan"))):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                check(req, out | dict(callId=4, vectorCheck=evidence | invalid), first)
+
     def test_qwen_numeric_drift_stops_even_when_every_candidate_matches(self):
         report = dict(repeatDifferences={s: dict(questions=0) for s in audit["STAGES"]},
                       modelEvidence=dict(numericDrift={}))

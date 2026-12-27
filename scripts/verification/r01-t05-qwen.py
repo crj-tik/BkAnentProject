@@ -49,7 +49,8 @@ def sources():
                                     'body.size() != 4 || !body.path("dimensions").isInt()'
                                     ' || body.get("dimensions").intValue() != 1024')
     log = replace(files["RagDevCallLog"], '"x-siliconcloud-trace-id"', '"x-request-id"')
-    files["RagDevOutputGuard"] = (ROOT / t05["EVAL"] / "RagDevOutputGuard.java").read_text(encoding="utf-8")
+    for helper in ("RagDevOutputGuard", "RagDevEmbeddingEvidence"):
+        files[helper] = (ROOT / t05["EVAL"] / (helper + ".java")).read_text(encoding="utf-8")
     log = replace(log, 'String rpc, long started)', 'String rpc, long started, String requestHash)')
     log = replace(log, 'new Call(id, purpose, rpc, System.nanoTime())',
                   'new Call(id, purpose, rpc, System.nanoTime(), digest(bytes))')
@@ -57,18 +58,28 @@ def sources():
                   '"clientRequestId", request.getHeaders().getFirst("X-Request-ID"), '
                   '"requestSha256", call.requestHash()')
     log = replace(log, 'private int outputs;', 'private final RagDevOutputGuard guard = new RagDevOutputGuard();\n'
+                  '    private final RagDevEmbeddingEvidence evidence = new RagDevEmbeddingEvidence();\n'
                   '    private int outputs;')
     log = replace(log, 'outputs++;', '''outputs++;
         try {
+            if (embedding && !hash.equals(check.referenceSha256())) {
+                throw new IllegalStateException("模型原始响应与实际向量不符");
+            }
             guard.check(call.id(), call.purpose(), call.requestHash(), hash);
         } catch (RuntimeException drift) {
             broken = true;
             throw drift;
         }''')
-    files["RagDevCallLog"] = replace(log, 'event(call, "OUTPUT", Map.of(',
-                                     'var reply = R01T05Qwen.consume();\n'
-                                     '        event(call, "OUTPUT", Map.of("clientRequestId", reply.client(), '
-                                     '"responseIdSha256", reply.provider(), "responseSha256", reply.payload(), ')
+    files["RagDevCallLog"] = replace(log, 'event(call, "OUTPUT", Map.of(', '''var reply = R01T05Qwen.consume();
+        RagDevEmbeddingEvidence.Evidence check;
+        try {
+            check = embedding ? evidence.inspect(call.id(), call.purpose(), call.requestHash(), reply.embeddingBody()) : null;
+        } catch (RuntimeException invalid) {
+            broken = true;
+            throw invalid;
+        }
+        event(call, "OUTPUT", Map.of("clientRequestId", reply.client(), "vectorCheck", embedding ? check : Map.of(),
+                "responseIdSha256", reply.provider(), "responseSha256", reply.payload(), ''')
     runner = replace(files["RagDevBaseline"], '"PREFLIGHT", "VERIFY_LOADED"', '"PREFLIGHT", "VERIFY_LOADED", "CREATE"')
     runner = replace(runner, 'if (window != null) env.setProperty("SILICONFLOW_API_KEY", apiKey);', '')
     runner = replace(runner, 'String apiKey = window == null ? null : input.readLine();',
@@ -84,6 +95,7 @@ def sources():
                     ctx.getBean(SpringAiMilvusDocumentStore.class).provision(SPACE);
                 }
                 stage = "ES_SCHEMA";''')
+    runner = replace(runner, 'sha256-f32be-milvus-v2', 'sha256-f32be-milvus-qwen-v3')
     files["RagDevBaseline"] = replace(runner, "Milvus / SiliconFlow", "Milvus / Qwen " + CLIENT)
     files["R01T05Qwen"] = Path(__file__).with_name("R01T05Qwen.java").read_text(encoding="utf-8")
     for path in ("model/PairedRagModels", "model/ListingModelPlan", "security/http/RagModelBudget"):
@@ -94,7 +106,8 @@ def sources():
                                        "java.time.Duration.ofSeconds(8)));", 2)
     files["PairedRagModels"] = replace(files["PairedRagModels"], "return result.value();",
                                        'com.bkanent.rag.evaluation.R01T05Qwen.link(id, '
-                                       'hash(response.path("id").textValue()), hash(payload)); return result.value();')
+                                       'hash(response.path("id").textValue()), hash(payload), embedding ? payload : null); '
+                                       'return result.value();')
     return files
 
 

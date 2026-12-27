@@ -19,12 +19,12 @@ import org.springframework.web.client.RestClient;
 public final class R01T05Qwen implements BeanPostProcessor {
     private static final ThreadLocal<Reply> REPLY = new ThreadLocal<>();
 
-    record Reply(String client, String provider, String payload) {}
+    record Reply(String client, String provider, String payload, byte[] embeddingBody) {}
 
     // 同步解码和观测使用同一线程。每次消费后清空，禁止后一次响应补齐前一次请求。
-    public static void link(String client, String provider, String payload) {
+    public static void link(String client, String provider, String payload, byte[] embeddingBody) {
         if (REPLY.get() != null) throw new IllegalStateException("上次模型响应未登记");
-        REPLY.set(new Reply(client, provider, payload));
+        REPLY.set(new Reply(client, provider, payload, embeddingBody));
     }
 
     static Reply consume() {

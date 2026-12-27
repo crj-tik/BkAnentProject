@@ -14,6 +14,7 @@ DEV = "56160bc5ce5edfed6eca5cd975408d8c3288302a089dd03b056287f8dba4d277"
 STAGES = ("RECALL", "RERANK", "RETURN")
 MODEL_EVIDENCE = "sha256-f32be-v1"
 CALL_EVIDENCE = "sha256-f32be-milvus-v2"
+QWEN_EVIDENCE = "sha256-f32be-milvus-qwen-v3"
 QWEN_EXECUTION = "505e0954be99c0991f370680b8eb319d3514d8c9152ef704dac934edd5954c87"
 QWEN_TARGET = "rag_qwen37_v1_" + sha256(b"listing.knowledge").hexdigest()
 SCORES = {"KEYWORD": "keyword", "VECTOR": "vector", "RECALL": "fusion",
@@ -90,7 +91,7 @@ def model_evidence(obs, schema):
         # 旧轨迹没有逐题请求与向量摘要，不能从候选或分数推断向量一致。
         require("modelEvidence" not in obs, "UNDECLARED_MODEL_EVIDENCE")
         return None
-    require(schema in (MODEL_EVIDENCE, CALL_EVIDENCE), "UNKNOWN_MODEL_EVIDENCE")
+    require(schema in (MODEL_EVIDENCE, CALL_EVIDENCE, QWEN_EVIDENCE), "UNKNOWN_MODEL_EVIDENCE")
     data = obs.get("modelEvidence")
     ranked = int(bool(obs["input"]))
     expected = dict(embeddingRequests=1, queryVectors=1, rerankRequests=ranked)
@@ -146,7 +147,22 @@ def validate_call(call, line, qwen=False):
                 and valid_hash(result["idsSha256"]) and valid_hash(result["scoresSha256"]), "MILVUS_STATUS")
 
 
-def call_log(directory, budget, qwen=False):
+def vector_check(req, out, first):
+    check = out.get("vectorCheck")
+    require(isinstance(check, dict) and valid_hash(check.get("decimalSha256"))
+            and valid_hash(check.get("directFloatSha256")) and check.get("referenceSha256") == out["vectorSha256"],
+            "QWEN_VECTOR_CHECK")
+    initial = first.setdefault((req["purpose"], req["requestSha256"]), out)
+    changed, delta = check.get("changedComponents"), check.get("maxAbsDelta")
+    require(type(check.get("firstCallId")) is int and check["firstCallId"] == initial["callId"]
+            and type(changed) is int and 0 <= changed <= 1024
+            and type(delta) in (int, float) and math.isfinite(delta) and delta >= 0
+            and (changed > 0) == (out["vectorSha256"] != initial["vectorSha256"])
+            and (changed > 0 or delta == 0), "QWEN_VECTOR_DELTA")
+    return check["decimalSha256"] != initial["vectorCheck"]["decimalSha256"]
+
+
+def call_log(directory, budget, qwen=False, verify_vectors=False):
     attempts = (directory / "models.log").read_text(encoding="utf-8").splitlines()
     require(0 < len(attempts) <= budget <= 1300, "CALL_LIMIT")
     calls, by_rpc = {}, defaultdict(list)
@@ -165,6 +181,7 @@ def call_log(directory, budget, qwen=False):
     # 同用途、相同实际请求字节分组。只打印聚合数量，平台追踪号留在本机。
     counts, groups = Counter(), defaultdict(lambda: defaultdict(list))
     clients, responses = set(), set()
+    first, decimals, rounding = {}, Counter(), Counter()
     for call, line in zip(calls.values(), attempts):
         validate_call(call, line, qwen)
         req, out = call["REQUEST"], call["OUTPUT"]
@@ -174,12 +191,17 @@ def call_log(directory, budget, qwen=False):
             clients.add(req["clientRequestId"])
             responses.add(out["responseIdSha256"])
         purpose = req["purpose"]
+        if verify_vectors and purpose.startswith("EMBED_"):
+            decimals[purpose] += int(vector_check(req, out, first))
+            rounding[purpose] += int(out["vectorCheck"]["directFloatSha256"] != out["vectorSha256"])
         counts[purpose] += 1
         groups[purpose][req["requestSha256"]].append(out.get("vectorSha256") or out["scoresSha256"])
         if req["rpcRequestId"]:
             by_rpc[req["rpcRequestId"]].append(call)
     summary = {key: dict(attempts=counts[key], repeatedInputs=sum(len(v) > 1 for v in rows.values()),
                          changedOutputs=sum(len(set(v)) > 1 for v in rows.values())) for key, rows in groups.items()}
+    for purpose in decimals:
+        summary[purpose].update(decimalDifferences=decimals[purpose], directFloatDifferences=rounding[purpose])
     return by_rpc, summary
 
 
@@ -300,9 +322,10 @@ def audit(root, mode):
     require(settings["base"] == BASE, "SOURCE")
     schema = settings.get("modelEvidence")
     models = dict(schema=schema, embedding={}, rerank={}) if schema is not None else None
-    if schema == CALL_EVIDENCE:
+    if schema in (CALL_EVIDENCE, QWEN_EVIDENCE):
         qwen = settings.get("execution") == QWEN_EXECUTION
-        calls, models["window"] = call_log(root.parent, settings["budget"], qwen)
+        require(schema != QWEN_EVIDENCE or qwen, "QWEN_EXECUTION")
+        calls, models["window"] = call_log(root.parent, settings["budget"], qwen, schema == QWEN_EVIDENCE)
         if qwen:
             models["numericDrift"] = {k: v["changedOutputs"] for k, v in models["window"].items()
                                       if v["changedOutputs"]}
@@ -369,7 +392,7 @@ def audit(root, mode):
             same_input["questions"] += 1
         changes = {s: compare(left[s], right[s], field) for s, field in SCORES.items()}
         compare_models(models, schema, x, y, changes)
-        if schema == CALL_EVIDENCE:
+        if schema in (CALL_EVIDENCE, QWEN_EVIDENCE):
             sdk = [bind_calls(t, calls[t["rpcRequestId"]]) for t in (x, y)]
             compare_milvus(models["milvus"], *sdk)
             times["milvusSdk"].extend(c["MILVUS_RESULT"]["nanos"] / 1e6 for c in sdk)
