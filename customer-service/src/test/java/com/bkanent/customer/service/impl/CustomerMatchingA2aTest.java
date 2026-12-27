@@ -84,11 +84,11 @@ class CustomerMatchingA2aTest {
         var handler=new CustomerMatchingWorkflowHandler(management,json,container.getBeanProvider(CustomerMatchingWorkflowHandler.CompletedMatchingFacts.class),provider);
         jdbc.execute("""
             CREATE TABLE customer_profile(id BIGINT PRIMARY KEY,profile_type VARCHAR(16),deleted INT,owner_user_id BIGINT,broker_id BIGINT,
-            intention VARCHAR(64),preferred_area VARCHAR(128),preferred_layout VARCHAR(64),
+            updated_at TIMESTAMP,intention VARCHAR(64),preferred_area VARCHAR(128),preferred_layout VARCHAR(64),
             budget_min DECIMAL(12,2),budget_max DECIMAL(12,2),preferred_area_min DECIMAL(10,2),preferred_area_max DECIMAL(10,2))
             """);
-        jdbc.update("INSERT INTO customer_profile VALUES(1,'CUSTOMER',0,123,41,'购房','440106','三房两厅',0,300,90,120),(2,'CUSTOMER',0,124,42,NULL,'自由区域名',NULL,NULL,NULL,NULL,NULL)");
-        for(String file:List.of("20261227_customer_demand_revision.sql","20261227_customer_demand_runtime.sql")){
+        jdbc.update("INSERT INTO customer_profile(id,profile_type,deleted,owner_user_id,broker_id,intention,preferred_area,preferred_layout,budget_min,budget_max,preferred_area_min,preferred_area_max) VALUES(1,'CUSTOMER',0,123,41,'购房','440106','三房两厅',0,300,90,120),(2,'CUSTOMER',0,124,42,NULL,'自由区域名',NULL,NULL,NULL,NULL,NULL)");
+        for(String file:List.of("20261227_customer_demand_revision.sql","20261227_customer_demand_runtime.sql","20261227_customer_demand_commit_receipt.sql")){
             var ddlText=Files.readString(Path.of("../sql/migrations/"+file)).replace("USE bk_customer;","")
                     .replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin","");
             for(String sql:ddlText.split(";"))if(!sql.isBlank())jdbc.execute(sql);
@@ -104,7 +104,10 @@ class CustomerMatchingA2aTest {
         jdbc.execute("ALTER TABLE customer_demand_runtime_revision ADD CONSTRAINT uk_demand_runtime_decision UNIQUE(actor_id,resume_decision_id)");
         var baseline=new CustomerDemandRevisionStore(jdbc,json);
         var runtime=new CustomerDemandRuntimeService(jdbc,json,management,baseline);
-        var runtimeProxy=transactional(runtime,jdbc,"record","requireOriginal","readCurrent","rememberWait","resume","rememberResume","resolveCurrentReference");
+        var runtimeProxy=transactional(runtime,jdbc,"record","requireOriginal","readCurrent","closurePreview","rememberWait","resume","rememberResume","resolveCurrentReference");
+        var closure=new com.bkanent.customer.a2a.CustomerDemandClosureService(jdbc,json,management,baseline,runtime);
+        var closureProxy=transactional(closure,jdbc,"finalizeDemand");
+        doAnswer(i->roles.requireWorkflowDemandWrite(i.getArgument(0))).when(domain).requireWorkflowDemandWriteRole(any(CustomerEntity.class));
         var keys=KeyPairGenerator.getInstance("Ed25519");
         var authority=keys.generateKeyPair();var agent=keys.generateKeyPair();
         // 真实 Spring 配置条件、starter 路由、common guard BPP 与 SDK 任务执行器均从现行装配取得。
@@ -118,6 +121,7 @@ class CustomerMatchingA2aTest {
                 .withBean(javax.sql.DataSource.class,jdbc::getDataSource)
                 .withBean(ObjectMapper.class,()->json)
                 .withBean(CustomerDemandRuntimeService.class,()->runtimeProxy)
+                .withBean(com.bkanent.customer.a2a.CustomerDemandClosureService.class,()->closureProxy)
                 .withBean(CustomerMatchingWorkflowHandler.class,()->handler)
                 .withPropertyValues("spring.application.name=customer-service",
                         "spring.ai.alibaba.a2a.server.enabled=true","spring.ai.alibaba.a2a.server.message-url=/a2a",
@@ -130,11 +134,12 @@ class CustomerMatchingA2aTest {
             assertNull(ctx.getStartupFailure());
             var official=ctx.getBean(JsonRpcA2aRequestHandler.class);
             assertEquals("customer-agent",official.getAgentCard().name());
-            assertEquals(List.of(ACTION),official.getAgentCard().skills().stream().map(io.a2a.spec.AgentSkill::id).toList());
+            assertEquals(List.of(ACTION,"customer.demand.finalize"),official.getAgentCard().skills().stream().map(io.a2a.spec.AgentSkill::id).toList());
             var activeCatalog=new com.bkanent.common.a2a.workflow.WorkflowContractRegistry();
             assertNotNull(activeCatalog.fingerprint("customer-agent",ACTION,"1.0"));
             // 当前固定能力目录不把管理端咨询、跟进或后续结束落档假注册为可执行动作。
-            for(String notRegistered:List.of("customer.inquiry.create","customer.follow.write","customer.demand.finalize"))
+            assertNotNull(activeCatalog.fingerprint("customer-agent","customer.demand.finalize","1.0"));
+            for(String notRegistered:List.of("customer.inquiry.create","customer.follow.write"))
                 assertThrows(IllegalArgumentException.class,()->activeCatalog.fingerprint("customer-agent",notRegistered,"1.0"));
             var router=ctx.getBean(org.springframework.web.servlet.function.RouterFunction.class);
             var inbound=new org.springframework.mock.web.MockHttpServletRequest("POST","/a2a");
@@ -570,7 +575,7 @@ class CustomerMatchingA2aTest {
             System.out.println("CUSTOMER32_REAL_SDK_NEW_RUN_SOURCE_FAILURE_NO_FAKE_RECORD_OK");
             // 原人工档案编辑仍是原方法真实业务写；同事务附加正式版本，随后旧会话因基线改变拒绝新修订。
             management.bindDemandRevisions(baseline);
-            doAnswer(i->{CustomerEntity e=i.getArgument(0);return jdbc.update("UPDATE customer_profile SET budget_max=? WHERE id=?",e.getBudgetMax(),e.getId())==1;}).when(domain).updateById(any(CustomerEntity.class));
+            doAnswer(i->{CustomerEntity e=i.getArgument(0);return jdbc.update("UPDATE customer_profile SET budget_min=?,budget_max=?,preferred_layout=?,preferred_area=?,intention=?,preferred_area_min=?,preferred_area_max=? WHERE id=?",e.getBudgetMin(),e.getBudgetMax(),e.getPreferredLayout(),e.getPreferredArea(),e.getIntention(),e.getPreferredAreaMin(),e.getPreferredAreaMax(),e.getId())==1;}).when(domain).updateById(any(CustomerEntity.class));
             var managed=transactional(management,jdbc,"updateProfile");
             try(var scope=recordReadScope(authority,"123",41L,50L,List.of("customer.update.own"))){
                 var edited=new com.bkanent.customer.model.CustomerUpsertRequest("CUSTOMER","合成买方","00000000000",null,null,
@@ -584,14 +589,149 @@ class CustomerMatchingA2aTest {
             var staleRuntime=runtimeRequest("runtime-stale-baseline",7,previousCriteria);
             assertEquals("CONTEXT_CONFLICT",sendOriginal(official,authority,agent,staleRuntime,"customer.match.own",true,runtimeSession,"runtime-task-stale").at("/payload/code").asText());
             System.out.println("CUSTOMER41_REAL_SDK_H2_BOUND_RUNTIME_CORRECTIONS_RESTORE_BASELINE_HISTORY_AND_MANUAL_EDIT_CONFLICT_OK");
+            // 当前同原真实完成运行的正式版本冲突差异；旧运行、其他原作者或没有当前写范围均不能取数据。
+            String conflictRun=jdbc.queryForObject("SELECT run_id FROM customer_demand_runtime_revision WHERE session_id=? AND runtime_revision=7",String.class,runtimeSession);
+            when(domain.getOne(any(com.baomidou.mybatisplus.core.conditions.Wrapper.class))).thenAnswer(i->domain.getById(1L));
+            var closureMvc=org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(
+                    new com.bkanent.customer.controller.CustomerDemandRuntimeController(runtimeProxy)).build();
+            var previewPath="/customers/matching-runtime/"+conflictRun+"/closure-preview";
+            try(var scope=recordReadScope(authority,"123",41L,50L,List.of("customer.match.own","listing.read","customer.update.own"))){
+                var response=closureMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(previewPath)
+                        .param("sessionId",runtimeSession)).andReturn().getResponse();
+                assertEquals(200,response.getStatus());assertEquals("no-store",response.getHeader("Cache-Control"));
+                var view=json.readTree(response.getContentAsByteArray()).path("data");
+                assertEquals(conflictRun,view.path("runId").asText());assertTrue(view.path("conflict").asBoolean());
+                assertEquals("1",view.path("baselineDemandVersion").asText());assertEquals("2",view.path("currentDemandVersion").asText());
+                assertEquals("3",view.path("roleVersion").asText());
+                assertEquals(com.bkanent.common.a2a.workflow.MatchingDemandRuntime.reference(previousCriteria).value(),view.path("runtimeRef").asText());
+                assertTrue(java.util.stream.StreamSupport.stream(view.path("differences").spliterator(),false)
+                        .anyMatch(x->x.path("field").asText().equals("budgetUpperYuan")&&x.path("runtimeConfirmed").asBoolean()&&x.path("currentValue").isNull()));
+                assertThrows(AuthzException.class,()->runtimeProxy.closurePreview("runtime-first",runtimeSession));
+            }
+            try(var scope=recordReadScope(authority,"124",42L,50L,List.of("customer.match.all","listing.read","customer.update.all"))){
+                assertThrows(AuthzException.class,()->runtimeProxy.closurePreview(conflictRun,runtimeSession));
+            }
+            try(var scope=recordReadScope(authority,"123",41L,50L,List.of("customer.match.own","listing.read"))){
+                assertThrows(AuthzException.class,()->runtimeProxy.closurePreview(conflictRun,runtimeSession));
+            }
+            // 合成受控上游给本轮明确当前版本选择；Customer仍独立核实际旧原运行、当前正式版本和真实房源。
+            var oldReference=com.bkanent.common.a2a.workflow.MatchingDemandRuntime.reference(previousCriteria);
+            var rebase=runtimeRequest("runtime-explicit-rebase",7,null);
+            rebase.withObject("/payload/runtime").put("previousRunId",conflictRun).put("previousRuntimeRef",oldReference.value());
+            var newCriteria=rebase.withObject("/payload").putObject("criteria").put("budgetUpperYuan","3300000.01");
+            newCriteria.putArray("regionRefs").add("440106").add("440105");
+            newCriteria.putObject("exactLayout").put("bedrooms",3).put("livingRooms",2);
+            newCriteria.put("preferredLayout","南北通透");
+            newCriteria.putArray("provenanceRefs").add("demand-rebase:fb9e0bc2-1f2b-4f7b-8a8f-777777777777:2");
+            var wrongVersion=rebase.deepCopy().put("workflowId","runtime-explicit-rebase-invalid");
+            wrongVersion.withObject("/payload/criteria").putArray("provenanceRefs").add("demand-rebase:fb9e0bc2-1f2b-4f7b-8a8f-777777777777:3");
+            assertEquals("CONTEXT_CONFLICT",sendOriginal(official,authority,agent,wrongVersion,"customer.match.own",true,runtimeSession,"runtime-sdk-rebase-invalid").at("/payload/code").asText());
+            var rebaseResult=sendOriginal(official,authority,agent,rebase,"customer.match.own",true,runtimeSession,"runtime-sdk-rebase");
+            assertEquals("SUCCEEDED",rebaseResult.path("status").asText(),rebaseResult.toString());
+            var rebased=com.bkanent.common.a2a.workflow.MatchingDemandRuntime.reference(rebaseResult.at("/payload/effectiveCriteria"));
+            assertEquals(2,rebased.baseline());assertEquals(3,rebased.role());assertEquals(8,rebased.revision());
+            assertEquals("3300000.01",rebaseResult.at("/payload/effectiveCriteria/budgetUpperYuan").asText());
+            assertEquals(2,jdbc.queryForObject("SELECT COUNT(*) FROM customer_demand_revision WHERE customer_id=1",Integer.class));
+            assertEquals(previousCriteria,json.readTree(jdbc.queryForObject("SELECT criteria_json FROM customer_demand_runtime_revision WHERE session_id=? AND runtime_revision=7",String.class,runtimeSession)));
+            runtimeMatches++;
+            System.out.println("CUSTOMER42_REAL_CURRENT_CONFLICT_DIFF_SCOPE_AND_EXPLICIT_CURRENT_BASELINE_SDK_OK");
+
             // 独立组合测试仅增加测试运行 classpath，不引入服务间生产 Maven 依赖。
             int expectedRows=3+runtimeMatches;
+            // 中途插入回执失败：正式版本/指针和旧列必须全部回滚，再用原键重试。
+            when(domain.getOne(any(com.baomidou.mybatisplus.core.conditions.Wrapper.class))).thenAnswer(i->domain.getById(1L));
+            String endId=UUID.randomUUID().toString();
+            var end=endRequest("runtime-explicit-rebase",endId,rebased);
+            jdbc.execute("ALTER TABLE customer_demand_commit_receipt ADD CONSTRAINT test_failure CHECK (accepted_message_sequence<>101)");
+            var fail=sendOriginal(official,authority,agent,end,"customer.update.own",false,runtimeSession,"sdk-end-rollback");
+            assertEquals("FAILED",fail.path("status").asText(),fail.toString());
+            assertEquals(2L,jdbc.queryForObject("SELECT demand_version FROM customer_demand_current WHERE customer_id=1",Long.class));
+            assertEquals(0,jdbc.queryForObject("SELECT COUNT(*) FROM customer_demand_commit_receipt",Integer.class));
+            jdbc.execute("ALTER TABLE customer_demand_commit_receipt DROP CONSTRAINT test_failure");
+            var endResult=sendOriginal(official,authority,agent,end,"customer.update.own",false,runtimeSession,"sdk-end-after-repair");
+            assertEquals("UPDATED",endResult.at("/payload/outcome").asText(),endResult.toString());
+            assertEquals(3,endResult.at("/payload/demandVersion").asLong());
+            var actual=baseline.published(1L);assertEquals("3300000.01",actual.snapshot().path("budgetUpperYuan").asText());
+            assertEquals(2,actual.snapshot().path("regionRefs").size());assertEquals(3,actual.snapshot().at("/exactLayout/bedrooms").asInt());
+            assertEquals("南北通透",actual.snapshot().path("preferredLayout").asText());
+            assertNull(jdbc.queryForObject("SELECT budget_max FROM customer_profile WHERE id=1",java.math.BigDecimal.class));
+            assertNull(jdbc.queryForObject("SELECT preferred_area FROM customer_profile WHERE id=1",String.class));
+            // 已核实正式预算以元计，读取旧标签不重复乘一万；多区域和独立硬户型不退化为旧文本。
+            var use=request("1",false);use.withObject("/payload").putObject("useArchive")
+                .put("budgetUnit","WAN_YUAN").put("region",true).put("exactLayout",true);
+            var adopted=sendOriginal(official,authority,agent,use,"customer.match.own",true,"new-session-archive","sdk-archive");
+            assertEquals("SUCCEEDED",adopted.path("status").asText(),adopted.toString());
+            assertEquals("3300000.01",adopted.at("/payload/effectiveCriteria/budgetUpperYuan").asText());
+            assertEquals(2,adopted.at("/payload/effectiveCriteria/regionRefs").size());expectedRows++;
+            var repeat=sendOriginal(official,authority,agent,end,"customer.update.own",false,runtimeSession,"sdk-end-original-again");
+            assertEquals(endResult.path("payload").toString(),repeat.path("payload").toString());
+            var again=runtimeRequest("runtime-close-reopen",8,null);
+            var prev=again.withObject("/payload/runtime");prev.put("previousRunId","runtime-explicit-rebase").put("previousRuntimeRef",rebased.value());
+            again.withObject("/payload").putObject("criteria").putArray("provenanceRefs").add("closure-reopen:"+endId+":3");
+            var againResult=sendOriginal(official,authority,agent,again,"customer.match.own",true,runtimeSession,"sdk-reopen");
+            assertEquals("SUCCEEDED",againResult.path("status").asText(),againResult.toString());
+            expectedRows++;
+            var reopenedRef=com.bkanent.common.a2a.workflow.MatchingDemandRuntime.reference(againResult.at("/payload/effectiveCriteria"));
+            var endAgain=endRequest("runtime-close-reopen",UUID.randomUUID().toString(),reopenedRef);
+            var unchanged=sendOriginal(official,authority,agent,endAgain,"customer.update.own",false,runtimeSession,"sdk-end-unchanged");
+            assertEquals("UNCHANGED",unchanged.at("/payload/outcome").asText(),unchanged.toString());
+            assertEquals(3,unchanged.at("/payload/demandVersion").asLong());
+            assertEquals(2,jdbc.queryForObject("SELECT COUNT(*) FROM customer_demand_commit_receipt",Integer.class));
+            System.out.println("CUSTOMER42_REAL_SIGNED_SDK_H2_FINAL_ATOMIC_ROLLBACK_REPLAY_REOPEN_UNCHANGED_OK");
+            // 由两个现有工作台 HTTP 入口读取同一份正式七字段；不依赖旧表单如何显示金额和户型。
+            var people=mock(com.bkanent.customer.service.CustomerPersonStore.class);
+            var identities=mock(com.bkanent.customer.service.CustomerIdentityAttestationService.class);
+            String personId=UUID.randomUUID().toString();management.bindPersonStore(people);
+            when(people.visibleRoleSource(1L,"CUSTOMER")).thenReturn(Optional.of(
+                    new com.bkanent.customer.service.CustomerPersonStore.ReadSource(personId,"CUSTOMER")));
+            when(domain.searchProfiles(any(),eq(123L),eq(41L))).thenAnswer(i->List.of(domain.getById(1L)));
+            doAnswer(i->{roles.requireRead(i.getArgument(0),i.getArgument(1),i.getArgument(2));return null;})
+                .when(domain).requireCurrentProfileRoleRead(any(CustomerEntity.class),anyString(),nullable(String.class));
+            var archiveMvc=org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(
+                new com.bkanent.customer.controller.CustomerController(managed,null),
+                new com.bkanent.customer.controller.CustomerPersonRoleController(
+                    new com.bkanent.customer.service.CustomerPersonRoleProjectionService(managed,people,identities))).build();
+            try(var scope=recordReadScope(authority,"123",41L,50L,List.of("customer.read"))){
+                var list=archiveMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/customers/persons")
+                        .param("roleCode","CUSTOMER")).andReturn().getResponse();
+                var detail=archiveMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/customers/1")
+                        .param("profileType","CUSTOMER")).andReturn().getResponse();
+                assertEquals(200,list.getStatus());assertEquals(200,detail.getStatus());
+                var listed=json.readTree(list.getContentAsByteArray()).at("/data/0/sources/0/buyer");
+                var detailed=json.readTree(detail.getContentAsByteArray()).at("/data/profile");
+                assertEquals("3",listed.path("demandVersion").textValue());assertEquals("3",detailed.path("demandVersion").textValue());
+                assertEquals(actual.snapshot(),listed.path("formalDemand"));assertEquals(listed.path("formalDemand"),detailed.path("formalDemand"));
+            }
+            try(var scope=recordReadScope(authority,"123",41L,50L,List.of("customer.update.own"))){
+                var correct=new com.bkanent.customer.model.CustomerUpsertRequest("CUSTOMER","合成买方","00000000000",null,null,
+                    "改善",null,"南北通透",java.math.BigDecimal.ZERO,null,new java.math.BigDecimal("90"),new java.math.BigDecimal("120"),41L,null,null,"3");
+                var body=(ObjectNode)json.valueToTree(correct);
+                var noVersion=body.deepCopy();noVersion.remove("expectedDemandVersion");
+                for(var invalid:List.of(noVersion,body.deepCopy().put("expectedDemandVersion","2"),
+                        body.deepCopy().put("preferredArea","440105"),body.deepCopy().put("budgetMax","330"))){
+                    var refused=assertThrows(jakarta.servlet.ServletException.class,()->archiveMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put("/customers/1")
+                        .contentType("application/json").content(invalid.toString())));
+                    assertEquals(AuthzErrorCode.CONTEXT_CONFLICT,assertInstanceOf(AuthzException.class,refused.getCause()).code());
+                    assertEquals(3,baseline.published(1L).version());assertEquals(actual.snapshot(),baseline.published(1L).snapshot());
+                }
+                // 以真实旧入口提交可无损字段，验证其余正式字段仍在；测试外层事务回滚以分离后续场景。
+                new org.springframework.transaction.support.TransactionTemplate(new org.springframework.jdbc.datasource.DataSourceTransactionManager(jdbc.getDataSource()))
+                    .executeWithoutResult(tx->{try{
+                        var ok=archiveMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put("/customers/1")
+                            .contentType("application/json").content(body.toString())).andReturn().getResponse();
+                        assertEquals(200,ok.getStatus());var current=baseline.published(1L);
+                        var expected=actual.snapshot().deepCopy().put("intention","改善");
+                        assertEquals(4,current.version());assertEquals(expected,current.snapshot());
+                    }catch(Exception e){throw new AssertionError(e);}finally{tx.setRollbackOnly();}});
+            }
+            System.out.println("CUSTOMER42_REAL_PROFILE_LIST_DETAIL_STALE_AND_LOSSY_WRITE_DENIED_COMPATIBLE_EDIT_PRESERVED_OK");
             if(Boolean.getBoolean("customer43.composed")){
                 java.util.function.Function<Map<String,Object>,JsonNode> actualSdk=call->{
                     try{
                         String scenario=(String)call.get("scenario");
                         mode.set(switch(scenario){case "zero"->"EMPTY";case "failure"->"UNAVAILABLE";default->"CANDIDATES";});
-                        return sendOriginal(official,authority,agent,(ObjectNode)call.get("request"),"customer.match.own",true,
+                        boolean finalize="finalize".equals(scenario);
+                        return sendOriginal(official,authority,agent,(ObjectNode)call.get("request"),finalize?"customer.update.own":"customer.match.own",!finalize,
                                 (String)call.get("sessionId"),(String)call.get("taskId"));
                     }catch(Exception failure){throw new IllegalStateException(failure);}
                 };
@@ -620,7 +760,32 @@ class CustomerMatchingA2aTest {
             freshRoleRequest.withObject("/payload").putObject("criteria").put("budgetUpperYuan","2000000").putArray("regionRefs").add("440106");
             var freshRole=sendOriginal(official,authority,agent,freshRoleRequest,"customer.match.own",true,"runtime-role-session","runtime-task-role");
             assertEquals("SUCCEEDED",freshRole.path("status").asText());expectedRows++;
-            jdbc.update("UPDATE customer_profile_role SET role_version=4 WHERE profile_id=1");
+            // 交接改版先持有关系行；结束请求虽已按旧关系初核，等锁后必须重核，不能入账。
+            var checked=new java.util.concurrent.CountDownLatch(1);
+            doAnswer(i->{long v=roles.requireWorkflowDemandWrite(i.getArgument(0));checked.countDown();return v;})
+                .when(domain).requireWorkflowDemandWriteRole(any(CustomerEntity.class));
+            int receiptsBefore=jdbc.queryForObject("SELECT COUNT(*) FROM customer_demand_commit_receipt",Integer.class);
+            long versionBefore=baseline.published(1L).version();
+            var freshRef=com.bkanent.common.a2a.workflow.MatchingDemandRuntime.reference(freshRole.at("/payload/effectiveCriteria"));
+            var waitingEnd=endRequest("runtime-fresh-role",UUID.randomUUID().toString(),freshRef);
+            var executor=java.util.concurrent.Executors.newSingleThreadExecutor();
+            try{
+                var tx=new org.springframework.transaction.support.TransactionTemplate(
+                    new org.springframework.jdbc.datasource.DataSourceTransactionManager(jdbc.getDataSource()));
+                var pendingEnd=tx.execute(status->{
+                    jdbc.update("UPDATE customer_profile_role SET role_version=4 WHERE profile_id=1");
+                    var pending=executor.submit(()->sendOriginal(official,authority,agent,waitingEnd,"customer.update.own",false,"runtime-role-session","sdk-handoff-race"));
+                    try{assertTrue(checked.await(5,java.util.concurrent.TimeUnit.SECONDS));}
+                    catch(InterruptedException interrupted){Thread.currentThread().interrupt();throw new AssertionError(interrupted);}
+                    return pending;
+                });
+                assertEquals("CONTEXT_CONFLICT",pendingEnd.get(10,java.util.concurrent.TimeUnit.SECONDS).at("/payload/code").asText());
+            }finally{executor.shutdownNow();}
+            var revokedReplay=sendOriginal(official,authority,agent,end,"customer.update.own",false,runtimeSession,"sdk-replay-role-changed");
+            assertEquals("CONTEXT_CONFLICT",revokedReplay.at("/payload/code").asText());
+            assertEquals(receiptsBefore,jdbc.queryForObject("SELECT COUNT(*) FROM customer_demand_commit_receipt",Integer.class));
+            assertEquals(versionBefore,baseline.published(1L).version());
+            System.out.println("CUSTOMER42_REAL_SIGNED_SDK_H2_HANDOFF_RACE_OLD_SCOPE_AND_RECEIPT_FAIL_CLOSED_OK");
             var invalidRole=runtimeRequest("runtime-revoked-role",1,freshRole.at("/payload/effectiveCriteria"));
             assertEquals("CONTEXT_CONFLICT",sendOriginal(official,authority,agent,invalidRole,"customer.match.own",true,"runtime-role-session","runtime-task-revoked-role").at("/payload/code").asText());
             var invalidReference=runtimeRequest("runtime-revoked-reference",1,null);
@@ -642,6 +807,15 @@ class CustomerMatchingA2aTest {
             System.out.println("CUSTOMER43_REAL_SDK_ORIGINAL_REPLAY_AND_CONCURRENT_SINGLE_DURABLE_RESULT_OK");
 
         });
+    }
+
+    private ObjectNode endRequest(String run,String id,com.bkanent.common.a2a.workflow.MatchingDemandRuntime.Reference ref){
+        var r=request("1",false).put("workflowId",run).put("action","customer.demand.finalize")
+                .put("idempotencyKey",id).put("messageId",id);
+        r.putObject("payload").put("customerId","1").put("closureId",id).put("endEventRef","closure:"+id)
+                .put("sourceRunId",run).put("acceptedMessageSequence",101).put("runtimeRevision",ref.revision())
+                .put("baseDemandVersion",ref.baseline()).put("expectedRoleVersion",ref.role()).put("runtimeRef",ref.value());
+        return r;
     }
 
     private ObjectNode resumeRequest(JsonNode initial,JsonNode wait){
@@ -703,7 +877,7 @@ class CustomerMatchingA2aTest {
         var q=r.query();
         var items=new java.util.ArrayList<com.bkanent.common.listing.ListingSnapshotBatchReadItem>();
         String next=null;
-        if(!"EMPTY".equals(mode)){
+        if(!"EMPTY".equals(mode)&&!"440105".equals(q.districtCode())){
             if(q.check()){
                 for(var expected:q.refs()){
                     String id=expected.listingRef().sourceId();
@@ -798,7 +972,7 @@ class CustomerMatchingA2aTest {
         assertEquals(expected,task.getStatus().state());
         assertEquals(expected.isFinal()?"result":"business-wait",artifact.name());
         assertEquals(Map.of("terminal",expected.isFinal()),artifact.metadata());
-        new WorkflowContractRegistry().validateResponse("customer-agent",ACTION,"1.0",request,result);
+        new WorkflowContractRegistry().validateResponse("customer-agent",request.path("action").asText(),"1.0",request,result);
         return result;
     }
     private String nonce(){return Base64.getUrlEncoder().withoutPadding().encodeToString(new SecureRandom().generateSeed(32));}

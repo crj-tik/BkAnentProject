@@ -16,6 +16,23 @@ public final class MatchingDemandRuntime {
     static final List<String> FIELDS=List.of("regionRefs","budgetUpperYuan","exactLayout","preferredLayout","preferredArea");
     private static final Pattern REF=Pattern.compile("runtime:([1-9][0-9]{0,18}):([1-9][0-9]{0,18}):([1-9][0-9]{0,18}):([a-f0-9]{64})");
     public record Reference(long baseline,long role,long revision,String value){}
+    private static final Pattern REOPEN=Pattern.compile("(closure-reopen|demand-rebase):([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}):([1-9][0-9]{0,18})");
+    public record ReopenReference(String closureId,long formalVersion,String value,boolean completedClosure) {}
+
+    /** 专用明确重开信号仍须由 Customer 对实际已完成结束回执和当前正式版本校验。 */
+    public static ReopenReference reopenReference(JsonNode request){
+        ReopenReference found=null;
+        for(var node:request.at("/criteria/provenanceRefs")){
+            String text=node.textValue();
+            if(text==null||(!text.startsWith("closure-reopen:")&&!text.startsWith("demand-rebase:")))continue;
+            var matcher=REOPEN.matcher(text);
+            if(found!=null||!matcher.matches()||!referenceOnly(request))throw invalid();
+            try{found=new ReopenReference(matcher.group(2),Long.parseLong(matcher.group(3)),text,"closure-reopen".equals(matcher.group(1)));}
+            catch(NumberFormatException invalid){throw invalid();}
+        }
+        return found;
+    }
+
 
     public static Reference reference(JsonNode criteria){
         Reference found=null;
@@ -62,6 +79,7 @@ public final class MatchingDemandRuntime {
     public static ObjectNode merge(ObjectMapper json,JsonNode request){
         if(referenceOnly(request))throw invalid();
         var delta=MatchingHardCriteria.normalizePartial(json,request.get("criteria"));
+        if(reopenReference(request)!=null)throw invalid();
         for(var ref:delta.path("provenanceRefs")){
             String value=ref.textValue();
             if(value==null||value.startsWith("runtime:")||value.startsWith("runtime-parent:"))throw invalid();
@@ -142,7 +160,14 @@ public final class MatchingDemandRuntime {
         if(actual.revision()!=expected+1)throw invalid();
         if(expected>0){
             var prior=referenceOnly(request)?previousReference(request):reference(runtime.path("previousCriteria"));
-            if(prior.baseline()!=actual.baseline()||prior.role()!=actual.role())throw invalid();
+            var reopen=reopenReference(request);
+            // 普通原1.0续轮严格沿用旧正式版本；仅专用原结束引用可声明一个精确新版本。
+            if(prior.role()!=actual.role()||(reopen==null?prior.baseline():reopen.formalVersion())!=actual.baseline())throw invalid();
+            if(reopen!=null){
+                boolean proven=false;
+                for(var ref:criteria.path("provenanceRefs"))if(reopen.value().equals(ref.textValue()))proven=true;
+                if(!proven)throw invalid();
+            }
             if(referenceOnly(request)){
                 boolean linked=false;String required="runtime-parent:"+prior.value().substring("runtime:".length());
                 for(var ref:criteria.path("provenanceRefs"))if(required.equals(ref.textValue()))linked=true;

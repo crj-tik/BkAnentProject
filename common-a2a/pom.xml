@@ -102,6 +102,7 @@
                                 </fail>
                                 <pathconvert property="customer.workflow.source" refid="customer.workflow.sources"/>
                                 <copy file="${customer.workflow.source}/matching-actions.schema.json" todir="${workflow.output}" overwrite="true"/>
+                                <copy file="${customer.workflow.source}/demand-actions.schema.json" todir="${workflow.output}" overwrite="true"/>
                             </target>
                         </configuration>
                     </execution>

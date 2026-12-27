@@ -20,6 +20,12 @@ public class CustomerDemandRuntimeController {
         catch(AuthzException failure){return failed(failure.code().httpStatus(),failure.code().name());}
         catch(RuntimeException unavailable){return failed(503,"DEPENDENCY_UNAVAILABLE");}
     }
+    @GetMapping("/{runId}/closure-preview")
+    public ResponseEntity<ApiResponse<JsonNode>> closurePreview(@PathVariable("runId") String runId,@RequestParam("sessionId") String sessionId){
+        try{return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(runtime.closurePreview(runId,sessionId)));}
+        catch(AuthzException failure){return failed(failure.code().httpStatus(),failure.code().name());}
+        catch(RuntimeException unavailable){return failed(503,"DEPENDENCY_UNAVAILABLE");}
+    }
     private static ResponseEntity<ApiResponse<JsonNode>> failed(int status,String code){
         return ResponseEntity.status(status).cacheControl(CacheControl.noStore()).body(ApiResponse.fail(code,code));
     }

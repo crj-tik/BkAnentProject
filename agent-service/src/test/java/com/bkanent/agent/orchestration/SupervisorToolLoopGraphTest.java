@@ -358,6 +358,8 @@ public class SupervisorToolLoopGraphTest {
             if(!java.nio.file.Files.isRegularFile(waitSql))waitSql=java.nio.file.Path.of("sql/migrations/20261227_agent_customer_match_wait.sql");
             for(String statement:java.nio.file.Files.readString(waitSql).replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin","").split(";"))
                 if(!statement.isBlank()&&!statement.stripLeading().startsWith("USE "))jdbc.execute(statement);
+            for(String statement:java.nio.file.Files.readString(waitSql.resolveSibling("20261227_studio_customer_demand_closure.sql")).split(";"))
+                if(!statement.isBlank()&&!statement.stripLeading().startsWith("USE "))jdbc.execute(statement);
             var waitStore=new CustomerMatchWaitStore(jdbc,mapper,store);matchProjection.bindWaitStore(waitStore);
             var revisionSql=java.nio.file.Path.of("../sql/migrations/20261227_agent_customer_match_revision_input.sql");
             if(!java.nio.file.Files.isRegularFile(revisionSql))revisionSql=java.nio.file.Path.of("sql/migrations/20261227_agent_customer_match_revision_input.sql");
@@ -382,11 +384,18 @@ public class SupervisorToolLoopGraphTest {
             });
             var works=new com.bkanent.agent.studio.StudioWorkspaceService(repository,new com.bkanent.agent.studio.StudioJson(mapper),async,query,store,null);
             works.bindMatchWait(waitStore);works.bindMatchRevisions(revisions);
+            var closure=new com.bkanent.agent.studio.StudioCustomerDemandClosureService(repository,new com.bkanent.agent.studio.StudioJson(mapper),mapper,store,query,
+                    mock(com.bkanent.agent.authorization.AgentExecutionBindingCoordinator.class),transport);
+            var commands=new com.bkanent.agent.studio.StudioCommandService(repository,new com.bkanent.agent.studio.StudioJson(mapper),works,null,null);
+            org.springframework.test.util.ReflectionTestUtils.invokeMethod(works,"bindDemandClosures",closure);
+            org.springframework.test.util.ReflectionTestUtils.invokeMethod(commands,"bindDemandClosures",closure);
+            when(transport.exchangeCustomerDemandFinalize(anyString(),anyString(),any(),eq("customer.update.own"))).thenAnswer(inv->bridge.apply(
+                    Map.of("scenario","finalize","taskId",inv.<String>getArgument(0),"sessionId",inv.<String>getArgument(1),"request",inv.getArgument(2))));
             var artifacts=mock(com.bkanent.agent.studio.StudioArtifactsService.class);
             when(artifacts.list(anyString(),anyString(),isNull(),anyInt())).thenReturn(Map.of("items",List.of()));
             var identity=mock(com.bkanent.agent.studio.StudioIdentity.class);when(identity.owner()).thenReturn("123");
             var mvc=org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(
-                    new com.bkanent.agent.studio.StudioController(identity,works,artifacts,null,null))
+                    new com.bkanent.agent.studio.StudioController(identity,works,artifacts,null,commands))
                     .setControllerAdvice(new com.bkanent.agent.studio.StudioExceptionHandler()).build();
             String path="/agent/studio/v1/works";
             var expected=Map.of("match","MATCHED","zero","NO_MATCH","wait","WAITING_HUMAN","failure","FAILED","denied","FAILED");
@@ -576,6 +585,26 @@ public class SupervisorToolLoopGraphTest {
             verify(transport,times(1)).exchangeCustomerMatchResume(anyString(),anyString(),any(),any());
             verifyNoInteractions(model);
             System.out.println("CUSTOMER32_COMPOSED_REAL_STUDIO_COMPLETED_NEW_RUN_CURRENT_REF_DELTA_APPROVAL_OLD_NEW_RECORDS_OK");
+            var currentRuntime=runtimeDetail.apply(newRun,sessionId);
+            var end=mapper.createObjectNode().put("requestId","composed-end").put("actionId","customer.demand.finalize").put("expectedContextRevision",1);
+            var endInput=end.putObject("input");
+            for(String field:List.of("runId","sessionId","runtimeRef","baselineDemandVersion","runtimeRevision","roleVersion"))
+                endInput.set(field,currentRuntime.path(field).deepCopy());
+            try(var explicitScope=AgentAuthorizationScope.open(entry)){
+                when(context.allowedOperations()).thenReturn(List.of("customer.update.own"));
+                when(entry.requireActor("123")).thenReturn("123");
+                var post=org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path+"/"+work+"/commands");
+                var closed=mvc.perform(post.contentType("application/json").content(end.toString())).andReturn().getResponse();
+                assertThat(closed.getStatus()).isEqualTo(200);
+                var saved=mapper.readTree(closed.getContentAsByteArray()).path("data");
+                assertThat(saved.path("status").asText()).as(saved.toString()).isEqualTo("COMPLETED");
+                assertThat(saved.path("outcome").asText()).isEqualTo("UPDATED");
+                var recover=end.deepCopy();recover.putObject("input").put("recoverOriginal",true);
+                var retry=mvc.perform(post.contentType("application/json").content(recover.toString())).andReturn().getResponse();
+                assertThat(retry.getStatus()).isEqualTo(200);
+                assertThat(mapper.readTree(retry.getContentAsByteArray()).path("data")).isEqualTo(saved);
+            }
+            System.out.println("CUSTOMER42_COMPOSED_REAL_STUDIO_HTTP_ORIGINAL_RUN_EXPLICIT_FINALIZE_CUSTOMER_SDK_H2_AND_RECEIPT_OK");
         }finally{jdbc.execute("SHUTDOWN");}
     }
 

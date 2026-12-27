@@ -151,6 +151,17 @@ public class SupervisedWorkflowTransport {
         return exchange(CUSTOMER,operation,sdkTaskId,sdkContextId,resume);
     }
 
+    /** 原明确结束事件仅可委托当前正式档案写操作，不从匹配权推导写权。 */
+    public JsonNode exchangeCustomerDemandFinalize(String sdkTaskId,String sessionId,JsonNode envelope,String operation){
+        if(!"customer.update.own".equals(operation)&&!"customer.update.all".equals(operation))
+            throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        contracts.validateRequest(CUSTOMER,WorkflowContractRegistry.CUSTOMER_FINALIZE_ACTION,VERSION,envelope);
+        var entry=AgentAuthorizationScope.current();
+        if(entry==null||entry.executionBinding()==null||!List.of(operation).equals(entry.session().context().allowedOperations()))
+            throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        return exchange(CUSTOMER,operation,sdkTaskId,sessionId,envelope,null,true);
+    }
+
     public boolean customerMatchingConfigured(){
         return authorization.isEnabled()&&customerUri!=null&&hostnameVerificationEnabled();
     }
@@ -369,11 +380,18 @@ public class SupervisedWorkflowTransport {
 
     private JsonNode exchange(String targetAgent, String operation, String sdkTaskId, String sdkContextId,
                               JsonNode envelope, Long department) {
+        return exchange(targetAgent,operation,sdkTaskId,sdkContextId,envelope,department,false);
+    }
+
+    private JsonNode exchange(String targetAgent,String operation,String sdkTaskId,String sdkContextId,
+                              JsonNode envelope,Long department,boolean explicitClosure) {
         requireId(sdkTaskId);
         requireId(sdkContextId);
         if (envelope == null || !envelope.isObject()) throw new IllegalArgumentException("Workflow envelope is required");
         JsonNode outbound = envelope.deepCopy();
         String action = outbound.path("action").asText();
+        if(WorkflowContractRegistry.CUSTOMER_FINALIZE_ACTION.equals(action)&&!explicitClosure)
+            throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
         String kind = outbound.path("kind").asText();
         boolean publication = department != null;
         Route route = publication ? requirePublicationRoute(action, kind, operation, outbound)
@@ -483,6 +501,10 @@ public class SupervisedWorkflowTransport {
     }
 
     private Route requireRoute(String target, String action, String kind, String operation) {
+        if(CUSTOMER.equals(target)&&WorkflowContractRegistry.CUSTOMER_FINALIZE_ACTION.equals(action)&&"REQUEST".equals(kind)
+                &&("customer.update.own".equals(operation)||"customer.update.all".equals(operation))){
+            return new Route(customerUri,"customer-service");
+        }
         if(CUSTOMER.equals(target)&&WorkflowContractRegistry.CUSTOMER_MATCH_ACTION.equals(action)&&("REQUEST".equals(kind)||"RESUME_HUMAN".equals(kind))
                 &&("customer.match.own".equals(operation)||"customer.match.all".equals(operation))){
             return new Route(customerUri,"customer-service");

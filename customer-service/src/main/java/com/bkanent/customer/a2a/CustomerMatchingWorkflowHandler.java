@@ -59,6 +59,9 @@ public final class CustomerMatchingWorkflowHandler implements A2aTerminalAction 
         this.management=management;this.json=json;this.facts=facts;this.candidates=java.util.Objects.requireNonNull(candidates);
     }
 
+    private CustomerDemandClosureService closure;
+    @org.springframework.beans.factory.annotation.Autowired
+    public void bindClosure(CustomerDemandClosureService closure){this.closure=closure;}
     private CustomerDemandRuntimeService runtime;
     @org.springframework.beans.factory.annotation.Autowired
     public void bindRuntime(CustomerDemandRuntimeService runtime){this.runtime=runtime;}
@@ -68,6 +71,8 @@ public final class CustomerMatchingWorkflowHandler implements A2aTerminalAction 
         if(message==null||message.getRole()!=Message.Role.USER||message.getParts().size()!=1
                 ||!(message.getParts().get(0) instanceof DataPart part))throw invalid();
         JsonNode request=json.valueToTree(part.getData());
+        if(WorkflowContractRegistry.CUSTOMER_FINALIZE_ACTION.equals(request.path("action").textValue()))
+            return finalizeDemand(context,request);
         if("RESUME_HUMAN".equals(request.path("kind").textValue()))return handleResume(context,request);
         long customerId;
         try {
@@ -97,14 +102,15 @@ public final class CustomerMatchingWorkflowHandler implements A2aTerminalAction 
             ObjectNode criteria;
             try {
                 JsonNode localRequest=payloadRequest;
+                ObjectNode reopenedCriteria=null;
                 if(MatchingDemandRuntime.referenceOnly(payloadRequest)){
                     if(runtime==null)throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
                     if(payloadRequest.has("useArchive")||payloadRequest.has("regionMentions")||payloadRequest.at("/runtime/unresolvedFields").isArray())
                         throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
                     var resolved=runtime.resolveCurrentReference(customerId,profile,payloadRequest,invocation);
-                    localRequest=resolved.localRequest();referenceReplay=resolved.replayed();
+                    localRequest=resolved.localRequest();referenceReplay=resolved.replayed();reopenedCriteria=resolved.reopenedCriteria();
                 }
-                criteria=MatchingDemandRuntime.merge(json,localRequest);
+                criteria=reopenedCriteria==null?MatchingDemandRuntime.merge(json,localRequest):reopenedCriteria;
                 if(!criteria.isEmpty()){
                     var refs=criteria.withArray("provenanceRefs");
                     String ref="request:"+request.path("messageId").textValue();
@@ -154,6 +160,29 @@ public final class CustomerMatchingWorkflowHandler implements A2aTerminalAction 
         contracts.validateResponse(AGENT,ACTION,VERSION,request,result);
         return result;
     }
+    private JsonNode finalizeDemand(RequestContext context,JsonNode request){
+        String action=WorkflowContractRegistry.CUSTOMER_FINALIZE_ACTION;
+        try{contracts.validateRequest(AGENT,action,VERSION,request);}
+        catch(IllegalArgumentException e){throw invalid();}
+        var result=json.createObjectNode().put("schemaVersion",VERSION).put("kind","RESULT")
+                .put("messageId",UUID.randomUUID().toString()).put("workflowId",request.path("workflowId").textValue())
+                .put("inReplyTo",request.path("messageId").textValue()).put("sourceAgent",AGENT).put("targetAgent","supervisor")
+                .put("action",action).put("contractVersion",VERSION).put("sentAt",Instant.now().toString());
+        try{
+            var lease=A2aCredentialContext.required();
+            if(!lease.versioned()||!"agent-service".equals(lease.verifiedCallerService())
+                    ||!request.path("workflowId").asText().equals(lease.authorizationContext().runId())
+                    ||!java.util.Objects.equals(context.getContextId(),lease.authorizationContext().sessionId()))
+                throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+            // 事务方法正常返回后才能对外返回成功；超时或未知错误只能按原结束键恢复。
+            var saved=closure.finalizeDemand(request.path("payload"));
+            result.put("status","SUCCEEDED").set("payload",saved);
+        }catch(AuthzException e){failure(result,e.code().name(),"结束时的当前权限或版本已变化","NONE");}
+        catch(RuntimeException e){failure(result,"DEPENDENCY_UNAVAILABLE","未取得可核实的正式提交回执","SAFE_RETRY");}
+        contracts.validateResponse(AGENT,action,VERSION,request,result);
+        return result;
+    }
+
     private JsonNode handleResume(RequestContext context,JsonNode request){
         try{contracts.validateOutbound(AGENT,ACTION,VERSION,request);}
         catch(IllegalArgumentException invalid){throw invalid();}
@@ -239,15 +268,26 @@ public final class CustomerMatchingWorkflowHandler implements A2aTerminalAction 
 
     private void applyArchive(long id,CustomerManagementService.WorkflowMatchProfile source,JsonNode selected,ObjectNode criteria){
         var adopted=json.createObjectNode();
-        if(selected.path("region").asBoolean()&&!criteria.has("regionRefs")&&MatchingHardCriteria.preciseRegion(source.region())){
+        var snapshot=source.formal();
+        if(snapshot!=null){
+            // 明确选择正式档案时直接采用结构化事实；元金额不可再次按旧单位放大。
+            for(var item:java.util.List.of(new String[]{"region","regionRefs"},new String[]{"budgetUnit","budgetUpperYuan"},new String[]{"exactLayout","exactLayout"})){
+                var value=snapshot.path(item[1]);
+                if((selected.path(item[0]).asBoolean()||"budgetUnit".equals(item[0])&&selected.has(item[0]))
+                        &&!criteria.has(item[1])&&!value.isNull()&&!value.isMissingNode()&&(!value.isArray()||!value.isEmpty())){
+                    criteria.set(item[1],value.deepCopy());adopted.set(item[1],value.deepCopy());
+                }
+            }
+        }
+        if(snapshot==null&&selected.path("region").asBoolean()&&!criteria.has("regionRefs")&&MatchingHardCriteria.preciseRegion(source.region())){
             String region=MatchingHardCriteria.normalize(source.region());criteria.putArray("regionRefs").add(region);adopted.put("region",region);adopted.put("regionSource",source.region());
         }
-        if(selected.has("budgetUnit")&&!criteria.has("budgetUpperYuan")&&source.budgetMax()!=null){
+        if(snapshot==null&&selected.has("budgetUnit")&&!criteria.has("budgetUpperYuan")&&source.budgetMax()!=null){
             String value=MatchingHardCriteria.budgetRange(source.budgetMin(),source.budgetMax(),selected.path("budgetUnit").textValue());
             criteria.put("budgetUpperYuan",value);adopted.put("budgetUpperYuan",value);adopted.put("budgetUnit",selected.path("budgetUnit").textValue());adopted.put("budgetMaxSource",source.budgetMax().toPlainString());
             if(source.budgetMin()!=null)adopted.put("budgetMinSource",source.budgetMin().toPlainString());else adopted.putNull("budgetMinSource");
         }
-        if(selected.path("exactLayout").asBoolean()&&!criteria.has("exactLayout")){
+        if(snapshot==null&&selected.path("exactLayout").asBoolean()&&!criteria.has("exactLayout")){
             var layout=MatchingHardCriteria.parseLayout(source.layout());
             if(layout.present()){var val=layout.toJson(json);criteria.set("exactLayout",val);adopted.set("exactLayout",val);adopted.put("layoutSource",source.layout());}
         }

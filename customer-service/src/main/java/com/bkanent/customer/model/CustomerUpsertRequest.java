@@ -35,6 +35,10 @@ public record CustomerUpsertRequest(
         /** 业务属性：sourceChannel。 */
         String sourceChannel,
         /** 业务属性：remark。 */
-        String remark
+        String remark,
+        String expectedDemandVersion
 ) {
+    public CustomerUpsertRequest(String profileType, String name, String mobile, String wechatNo, String gender, String intention, String preferredArea, String preferredLayout, BigDecimal budgetMin, BigDecimal budgetMax, BigDecimal preferredAreaMin, BigDecimal preferredAreaMax, Long brokerId, String sourceChannel, String remark){
+        this(profileType,name,mobile,wechatNo,gender,intention,preferredArea,preferredLayout,budgetMin,budgetMax,preferredAreaMin,preferredAreaMax,brokerId,sourceChannel,remark,null);
+    }
 }

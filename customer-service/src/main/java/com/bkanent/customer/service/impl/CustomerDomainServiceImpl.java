@@ -46,6 +46,11 @@ public class CustomerDomainServiceImpl extends ServiceImpl<CustomerMapper, Custo
     }
 
     @Override
+    public long requireWorkflowDemandWriteRole(CustomerEntity profile) {
+        return profileRoles.requireWorkflowDemandWrite(profile);
+    }
+
+    @Override
     public void confirmSignedProfileCreation(CustomerEntity profile) {
         profileRoles.confirmSignedCreation(profile);
     }

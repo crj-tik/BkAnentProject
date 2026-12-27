@@ -47,6 +47,36 @@ public class CustomerDemandRevisionStore {
         return current;
     }
 
+    /** 只供当前结束冲突预览读取已从真实当前运行头核定的基线版本，不提供历史搜索。 */
+    public Baseline requireBoundVersionForPreview(long id,long version){
+        requireTransaction();AuthzRequestScope.requireCurrent();
+        var rows=jdbc.query("""
+            SELECT demand_version,snapshot_json,snapshot_hash,compatibility_json,compatibility_hash
+            FROM customer_demand_revision WHERE customer_id=? AND demand_version=? FOR UPDATE
+            """,(rs,n)->{
+                var snapshot=parse(rs.getString(2));var compatibility=parse(rs.getString(4));
+                if(!hash(snapshot).equals(rs.getString(3))||!hash(compatibility).equals(rs.getString(5)))throw conflict();
+                return new Baseline(rs.getLong(1),snapshot,compatibility,rs.getString(3));
+            },id,version);
+        if(rows.size()!=1)throw conflict();
+        return rows.get(0);
+    }
+
+    /** 明确结束不补造初始基线：该基线应已由真实原运行建立。 */
+    public Baseline requireExistingForFinalize(long id){
+        requireTransaction();
+        var lease=A2aCredentialContext.required();
+        if(!lease.versioned()||!"agent-service".equals(lease.verifiedCallerService()))
+            throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
+        String operation=lease.requireDelegatedOperation();
+        if(!"customer.update.own".equals(operation)&&!"customer.update.all".equals(operation))
+            throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        var actual=physical(id);var current=current(id);
+        if(current==null||!current.compatibility().equals(actual))throw conflict();
+        lease.verify();
+        return current;
+    }
+
     /** 原有实际档案创建/编辑是已获准的显式业务写，不是匹配过程的需求修正。 */
     public void created(long id){
         requireTransaction();
@@ -63,16 +93,152 @@ public class CustomerDemandRevisionStore {
         initialize(expected.getId(),"OBSERVED_LEGACY",null);
     }
 
-    public void afterEdit(long id){
+    public void afterEdit(long id,String expectedVersion){
         requireTransaction();
         var next=physical(id);
         var old=current(id);
         if(old==null)throw conflict();
+        if(expectedVersion!=null&&!Long.toString(old.version()).equals(expectedVersion))throw conflict();
         if(old.compatibility().equals(next))return;
+        boolean closed=authoritative(id);
+        if(closed&&expectedVersion==null)throw conflict();
+        // 未改的正式字段保持原值；旧表单不能覆盖多区域、独立硬户型、未投影的精确金额等事实。
+        var snap=old.snapshot().deepCopy();
+        var mapped=formal(next);
+        var prior=old.compatibility();
+        for(var spec:java.util.List.of(new String[]{"regionExpression","regionRefs"},new String[]{"layoutExpression","preferredLayout"},
+                new String[]{"intention","intention"})){
+            if(sameDemand(prior.get(spec[0]),next.get(spec[0])))continue;
+            var original=snap.path(spec[1]);
+            if(closed&&((original.isArray()&&original.size()>1)||(original.isTextual()&&prior.path(spec[0]).isNull())))throw conflict();
+            if(closed&&"regionRefs".equals(spec[1])&&next.path(spec[0]).isTextual()&&mapped.path(spec[1]).isEmpty())throw conflict();
+            snap.set(spec[1],mapped.path(spec[1]).deepCopy());
+        }
+        for(var dir:java.util.List.of("Lower","Upper")){
+            String legacy="budget"+dir+"Raw",key="budget"+dir+"Yuan";
+            if(sameDemand(prior.get(legacy),next.get(legacy)))continue;
+            if(closed&&snap.path(key).isTextual()&&prior.path(legacy).isNull())throw conflict();
+            // 原表单合同以万元录入；未明确按新版本编辑的历史原数值仍不推定单位。
+            String number=next.path(legacy).textValue();
+            snap.put(key,expectedVersion!=null&&number!=null?decimal(new BigDecimal(number).movePointRight(4)):null);
+        }
+        var area=old.snapshot().path("preferredArea").isObject()
+                ?(ObjectNode)old.snapshot().path("preferredArea").deepCopy():json.createObjectNode();
+        for(var pair:java.util.List.of(new String[]{"areaLowerSquareMetres","minimumSquareMetres"},new String[]{"areaUpperSquareMetres","maximumSquareMetres"})){
+            if(sameDemand(prior.get(pair[0]),next.get(pair[0])))continue;
+            if(closed&&area.has(pair[1])&&prior.path(pair[0]).isNull())throw conflict();
+            if(next.path(pair[0]).isNull())area.remove(pair[1]);else area.set(pair[1],next.path(pair[0]));
+        }
+        if(area.isEmpty())snap.putNull("preferredArea");else snap.set("preferredArea",area);
+        for(var amounts:java.util.List.of(new String[]{"/budgetLowerYuan","/budgetUpperYuan"},new String[]{"/preferredArea/minimumSquareMetres","/preferredArea/maximumSquareMetres"})){
+            var lo=snap.at(amounts[0]);var hi=snap.at(amounts[1]);
+            if(lo.isTextual()&&hi.isTextual()&&new BigDecimal(lo.asText()).compareTo(new BigDecimal(hi.asText()))>0)throw conflict();
+        }
         long version=Math.addExact(old.version(),1L);
-        append(id,version,old.version(),"PROFILE_EDIT",Long.toString(AuthzRequestScope.actorId()),next);
+        append(id,version,old.version(),expectedVersion==null?"PROFILE_EDIT":"VERSIONED_PROFILE_EDIT",Long.toString(AuthzRequestScope.actorId()),next,snap);
         if(jdbc.update("UPDATE customer_demand_current SET demand_version=? WHERE customer_id=? AND demand_version=?",
                 version,id,old.version())!=1)throw conflict();
+    }
+
+    public record Committed(boolean updated,long version,java.util.List<String> changedFields) {}
+
+    /** 由明确结束的同一锁事务调用。正式快照、实际兼容列与当前指针不能分开提交。 */
+    public Committed commitFinal(long id,Baseline expected,ObjectNode snapshot,ObjectNode compatibility,long observedAt){
+        requireTransaction();
+        var lease=A2aCredentialContext.required();
+        if(!lease.versioned()||!"agent-service".equals(lease.verifiedCallerService()))throw conflict();
+        String operation=lease.requireDelegatedOperation();
+        if(!"customer.update.own".equals(operation)&&!"customer.update.all".equals(operation))
+            throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        var actual=requireExistingForFinalize(id);
+        if(actual.version()!=expected.version()||!actual.hash().equals(expected.hash()))throw conflict();
+        var changed=new java.util.ArrayList<String>();
+        for(String field:java.util.List.of("regionRefs","budgetLowerYuan","budgetUpperYuan","exactLayout","preferredLayout","preferredArea","intention")){
+            if(!sameDemand(actual.snapshot().get(field),snapshot.get(field)))changed.add(field);
+        }
+        if(changed.isEmpty()){
+            // 最终恢复到同一正式状态，只生成真实结束回执，原档和版本均不动。
+            lease.verify();return new Committed(false,actual.version(),java.util.List.of());
+        }
+        if(jdbc.update("""
+            UPDATE customer_profile SET intention=?,preferred_area=?,preferred_layout=?,budget_min=?,budget_max=?,
+            preferred_area_min=?,preferred_area_max=?,updated_at=CURRENT_TIMESTAMP
+            WHERE id=? AND profile_type='CUSTOMER' AND deleted=0
+            """,compatibility.path("intention").textValue(),compatibility.path("regionExpression").textValue(),
+                compatibility.path("layoutExpression").textValue(),numeric(compatibility,"budgetLowerRaw"),
+                numeric(compatibility,"budgetUpperRaw"),numeric(compatibility,"areaLowerSquareMetres"),
+                numeric(compatibility,"areaUpperSquareMetres"),id)!=1)throw conflict();
+        // 不能让数据库隐式截断/舍入，实际读回必须等于可无损的准备投影。
+        var persisted=physical(id);
+        if(!persisted.equals(compatibility))throw conflict();
+        long version=Math.addExact(actual.version(),1L);
+        if(jdbc.update("""
+            INSERT INTO customer_demand_revision(customer_id,demand_version,previous_version,source_kind,actor_id,
+            snapshot_json,snapshot_hash,compatibility_json,compatibility_hash,observed_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?)
+            """,id,version,actual.version(),"CONVERSATION_FINALIZE",lease.authorizationContext().actorId(),
+            snapshot.toString(),hash(snapshot),persisted.toString(),hash(persisted),observedAt)!=1)throw conflict();
+        if(jdbc.update("UPDATE customer_demand_current SET demand_version=? WHERE customer_id=? AND demand_version=?",
+                version,id,actual.version())!=1)throw conflict();
+        lease.verify();
+        return new Committed(true,version,java.util.List.copyOf(changed));
+    }
+
+    /** 仅改写本次变更对应的旧列；无法精确表达时留空，不以截断、拼接或舍入伪造旧值。 */
+    public static ObjectNode project(Baseline base,ObjectNode snapshot){
+        var out=base.compatibility().deepCopy();
+        var old=base.snapshot();
+        if(!sameDemand(old.get("regionRefs"),snapshot.get("regionRefs"))){
+            var regions=snapshot.path("regionRefs");
+            out.put("regionExpression",regions.size()==1?regions.get(0).textValue():null);
+        }
+        if(!sameDemand(old.get("preferredLayout"),snapshot.get("preferredLayout"))){
+            String soft=snapshot.path("preferredLayout").textValue();
+            out.put("layoutExpression",soft!=null&&soft.codePointCount(0,soft.length())<=64?soft:null);
+        }
+        for(String direction:java.util.List.of("Lower","Upper")){
+            String key="budget"+direction+"Yuan";
+            if(!sameDemand(old.get(key),snapshot.get(key)))
+                out.put("budget"+direction+"Raw",legacyNumber(snapshot.path(key).textValue(),4,12));
+        }
+        if(!sameDemand(old.get("preferredArea"),snapshot.get("preferredArea"))){
+            var area=snapshot.path("preferredArea");
+            out.put("areaLowerSquareMetres",legacyNumber(area.path("minimumSquareMetres").textValue(),0,10));
+            out.put("areaUpperSquareMetres",legacyNumber(area.path("maximumSquareMetres").textValue(),0,10));
+        }
+        if(!sameDemand(old.get("intention"),snapshot.get("intention")))
+            out.put("intention",snapshot.path("intention").textValue());
+        return out;
+    }
+
+    private static String legacyNumber(String value,int shift,int digits){
+        if(value==null)return null;
+        var n=new BigDecimal(value).movePointLeft(shift).stripTrailingZeros();
+        return n.scale()<=2&&n.abs().compareTo(BigDecimal.TEN.pow(digits-2))<0?decimal(n):null;
+    }
+
+    /** 已由调用入口校验原买方权属；同步读取现行版本，不写初始基线、不枚举历史。 */
+    public Baseline published(long id){
+        var rows=jdbc.query("""
+            SELECT r.demand_version,r.snapshot_json,r.snapshot_hash,r.compatibility_json,r.compatibility_hash
+            FROM customer_demand_current c LEFT JOIN customer_demand_revision r ON r.customer_id=c.customer_id
+            AND r.demand_version=c.demand_version WHERE c.customer_id=?
+            """,(rs,n)->{
+                var snapshot=parse(rs.getString(2));var comp=parse(rs.getString(4));
+                if(!hash(snapshot).equals(rs.getString(3))||!hash(comp).equals(rs.getString(5)))throw conflict();
+                return new Baseline(rs.getLong(1),snapshot,comp,rs.getString(3));
+            },id);
+        if(rows.size()>1)throw conflict();
+        return rows.isEmpty()?null:rows.get(0);
+    }
+
+    private static boolean sameDemand(com.fasterxml.jackson.databind.JsonNode one,com.fasterxml.jackson.databind.JsonNode two){
+        if(one==null||two==null)return one==two;
+        // JSON同值不受数据库解析IntNode/LongNode区别影响，其他字段仍逐值严格核实。
+        return one.equals((a,b)->a.isNumber()&&b.isNumber()?a.decimalValue().compareTo(b.decimalValue()):a.equals(b)?0:1,two);
+    }
+
+    private static BigDecimal numeric(ObjectNode value,String field){
+        String text=value.path(field).textValue();return text==null?null:new BigDecimal(text);
     }
 
     private Baseline initialize(long id,String kind,String actor){
@@ -127,7 +293,19 @@ public class CustomerDemandRevisionStore {
     }
 
     private void append(long id,long version,Long previous,String kind,String actor,ObjectNode compatibility){
-        var snapshot=formal(compatibility);
+        append(id,version,previous,kind,actor,compatibility,formal(compatibility));
+    }
+
+    public Baseline publishedForMatching(long id){
+        // 历史观察初版尚未正式确认，不改变首次匹配的来源，避免观察本身改变运行指纹。
+        return authoritative(id)?published(id):null;
+    }
+    private boolean authoritative(long id){
+        // 明确版本的原表单编辑和首次会话完成，任一均以正式结构为唯一读取来源。
+        if(!jdbc.queryForList("SELECT demand_version FROM customer_demand_revision WHERE customer_id=? AND source_kind='VERSIONED_PROFILE_EDIT' LIMIT 1",Long.class,id).isEmpty())return true;
+        return !jdbc.queryForList("SELECT closure_id FROM customer_demand_commit_receipt WHERE customer_id=? LIMIT 1",String.class,id).isEmpty();
+    }
+    private void append(long id,long version,Long previous,String kind,String actor,ObjectNode compatibility,ObjectNode snapshot){
         if(jdbc.update("""
             INSERT INTO customer_demand_revision(customer_id,demand_version,previous_version,source_kind,actor_id,
             snapshot_json,snapshot_hash,compatibility_json,compatibility_hash,observed_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?)

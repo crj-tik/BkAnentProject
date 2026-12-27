@@ -67,9 +67,12 @@ public interface CustomerManagementService {
     long requireWorkflowMatchBuyer(Long customerId);
     /** 同一原买方授权下供内部匹配使用的最小档案字段，不新增档案读入口。 */
     record WorkflowMatchProfile(long roleVersion,String region,String layout,
-            java.math.BigDecimal budgetMin,java.math.BigDecimal budgetMax) {}
+            java.math.BigDecimal budgetMin,java.math.BigDecimal budgetMax,com.fasterxml.jackson.databind.JsonNode formal) {}
     WorkflowMatchProfile workflowMatchProfile(Long customerId);
     long requireMatchRecordRole(Long customerId);
+    /** 当前明确结束落档，复用原档写围栏及实际买方角色真源。 */
+    long requireDemandFinalizeRole(Long customerId);
+    long requireDemandFinalizeHttpRole(Long customerId);
 
 
     /**

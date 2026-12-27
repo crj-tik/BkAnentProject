@@ -1896,6 +1896,8 @@
 
 **设计位置**：[运行态与需求时间链](../openspec/changes/align-customer-matching-boundaries/design.md)。复用 Supervisor 结束事件及 Memory 归档，在 Customer 域保存需求版本与去重回执。需求版本与共享联系资料使用各自的版本。
 
+**现行实现**：正式需求七字段为业务唯一真源，原工作台只作无损兼容投影。原用户明确结束、同事件重试、重开和原角色转交竞态均由 Customer 实际事务复核；旧编辑不能用较弱字段覆盖完整正式事实。见 [4.2 分层实证](../openspec/changes/align-customer-matching-boundaries/evidence/4.2-formal-demand-closure.md)。
+
 **关联**：LR-64、LR-69、LR-76、LR-199、LR-203、KI-303。
 
 ## LR-203 客户业务历程可随负责人转交，个人会话与偏好按原范围读取

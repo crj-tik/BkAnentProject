@@ -73,6 +73,23 @@ final class CustomerProfileRoleStore {
         return role.version();
     }
 
+    long requireWorkflowDemandWrite(CustomerEntity profile) {
+        var lease=com.bkanent.common.a2a.A2aCredentialContext.required();
+        if(!lease.versioned()||!"agent-service".equals(lease.verifiedCallerService()))
+            throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
+        String operation=lease.requireDelegatedOperation();
+        if(!"customer.update.own".equals(operation)&&!"customer.update.all".equals(operation))
+            throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        var identity=lease.authorizationContext();
+        Role role=current(profile);
+        // 同一实际买方源的当前写关系及公司校验，权限不由原匹配或管理员角色名推导。
+        requireBuyerMatchScope(profile,role,Long.parseLong(identity.actorId()),
+                identity.businessIdentities().get("BROKER"),identity.businessIdentities().get(AuthzContract.COMPANY_IDENTITY),
+                "customer.update.all".equals(operation));
+        lease.verify();
+        return role.version();
+    }
+
     private void requireBuyerMatchScope(CustomerEntity profile, Role role, long actor, Long broker, Long company, boolean wide) {
         // HTTP 和结构动作共用实际买方/原负责人/原公司判定；不从读权限、管理员标记推导匹配。
         if (!"CUSTOMER".equals(role.code())) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);

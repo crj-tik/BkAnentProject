@@ -23,9 +23,18 @@ public class CustomerMatchRevisionInputStore {
 
     @Transactional
     public String reserve(String owner,String work,String session,String run,String previous,String customer,long contextRevision,Object input){
+        return reserve(owner,work,session,run,previous,customer,contextRevision,input,false);
+    }
+
+    /** 仅已由原Studio结束事件核实的明确重开，允许不提供新条件而采用当前正式需求。 */
+    @Transactional
+    public String reserve(String owner,String work,String session,String run,String previous,String customer,long contextRevision,Object input,boolean reopen){
         var body=json.valueToTree(input);
         if(!body.isObject()||!previous.equals(body.path("previousRunId").textValue())||run.equals(previous))throw conflict();
-        var keys=body.fieldNames();while(keys.hasNext())if(!Set.of("previousRunId","runtimeRef","criteria","clearFields").contains(keys.next()))throw conflict();
+        var keys=body.fieldNames();while(keys.hasNext()){
+            String field=keys.next();
+            if(!Set.of("previousRunId","runtimeRef","criteria","clearFields").contains(field)&&!(reopen&&"closureRef".equals(field)))throw conflict();
+        }
         var criteria=MatchingHardCriteria.normalizePartial(json,body.get("criteria"));
         if(criteria.has("provenanceRefs"))throw conflict();
         var fields=criteria.fieldNames();while(fields.hasNext())if(!Set.of("regionRefs","budgetUpperYuan","exactLayout","preferredLayout","preferredArea").contains(fields.next()))throw conflict();
@@ -43,7 +52,13 @@ public class CustomerMatchRevisionInputStore {
             }
             runtime.set("clearFields",body.path("clearFields").deepCopy());
         }
-        if(criteria.isEmpty()&&!runtime.has("clearFields"))throw conflict();
+        if(criteria.isEmpty()&&!runtime.has("clearFields")&&!reopen)throw conflict();
+        if(reopen){
+            // 该引用只来自Studio实际已完成结束事件，普通用户criteria仍禁止自行携带来源证明。
+            criteria.putArray("provenanceRefs").add(body.path("closureRef").textValue());
+            payload.set("criteria",criteria);
+            if(MatchingDemandRuntime.reopenReference(payload)==null)throw conflict();
+        }
         var hash=runs.hash(runs.json(Map.of("work",work,"run",run,"owner",owner,"session",session,"customer",customer,
                 "contextRevision",contextRevision,"payload",payload)));
         if(jdbc.update("""

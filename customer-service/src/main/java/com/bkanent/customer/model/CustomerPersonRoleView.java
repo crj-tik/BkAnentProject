@@ -11,7 +11,8 @@ public record CustomerPersonRoleView(String personId,String roleCode,PersonalBas
     public record PersonalBase(String name) {}
     public record Personal(String name,String mobile,String wechatNo,String gender) {}
     public record Buyer(String intention,String preferredArea,String preferredLayout,BigDecimal budgetMin,BigDecimal budgetMax,
-                        BigDecimal preferredAreaMin,BigDecimal preferredAreaMax,Long brokerId,String sourceChannel,String remark) {}
+                        BigDecimal preferredAreaMin,BigDecimal preferredAreaMax,Long brokerId,String sourceChannel,String remark,
+                        String demandVersion,com.fasterxml.jackson.databind.JsonNode formalDemand) {}
     public record Owner(Long brokerId,String sourceChannel,String remark) {}
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public record Source(Long sourceProfileId,Personal personal,Buyer buyer,Owner owner) {}
@@ -21,7 +22,7 @@ public record CustomerPersonRoleView(String personId,String roleCode,PersonalBas
         Personal base=new Personal(p.name(),p.mobile(),p.wechatNo(),p.gender());
         if("CUSTOMER".equals(role)) {
             return new Source(p.id(),base,new Buyer(p.intention(),p.preferredArea(),p.preferredLayout(),p.budgetMin(),p.budgetMax(),
-                    p.preferredAreaMin(),p.preferredAreaMax(),p.brokerId(),p.sourceChannel(),p.remark()),null);
+                    p.preferredAreaMin(),p.preferredAreaMax(),p.brokerId(),p.sourceChannel(),p.remark(),p.demandVersion(),p.formalDemand()),null);
         }
         if("OWNER".equals(role)) return new Source(p.id(),base,null,new Owner(p.brokerId(),p.sourceChannel(),p.remark()));
         throw new IllegalArgumentException("不支持的业务角色");

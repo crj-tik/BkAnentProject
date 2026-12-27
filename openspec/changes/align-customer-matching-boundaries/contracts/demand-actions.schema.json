@@ -1,11 +1,11 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:bkanent:a2a:customer-demand:1.0",
-  "title": "买方需求结束落档（后续）与当前具体楼盘负责人转交载荷",
-  "description": "结束落档为后续统一 A2A 设计；1.10 当前仅实现实际 HTTP 具体项目转交，真实身份、原店、当前权限及原请求均由服务端核实。",
+  "title": "买方需求结束落档与具体楼盘负责人转交载荷",
+  "description": "结束落档使用同一原会话的服务端认证结束事件和真实运行态引用；正式最终需求由Customer本域在锁下解析，不接受其他来源替代。具体项目负责人转交保持实际HTTP合同。",
   "oneOf": [
     {
-      "$ref": "#/$defs/FinalizeRequest"
+      "$ref": "#/$defs/FinalizeReferenceRequest"
     },
     {
       "$ref": "#/$defs/FinalizeResult"
@@ -21,7 +21,7 @@
     "customer.demand.finalize": {
       "contractVersion": "1.0",
       "request": {
-        "$ref": "#/$defs/FinalizeRequest"
+        "$ref": "#/$defs/FinalizeReferenceRequest"
       },
       "result": {
         "$ref": "#/$defs/FinalizeResult"
@@ -404,6 +404,59 @@
       "type": "string",
       "pattern": "^[1-9][0-9]{0,18}$",
       "description": "正 Java Long，最大 9223372036854775807。"
+    },
+    "FinalizeReferenceRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "customerId": {
+          "$ref": "#/$defs/DbId"
+        },
+        "closureId": {
+          "$ref": "#/$defs/Id"
+        },
+        "endEventRef": {
+          "$ref": "#/$defs/Id"
+        },
+        "sourceRunId": {
+          "$ref": "#/$defs/Id"
+        },
+        "acceptedMessageSequence": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9223372036854775807
+        },
+        "baseDemandVersion": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9223372036854775807
+        },
+        "expectedRoleVersion": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9223372036854775807
+        },
+        "runtimeRevision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9223372036854775807
+        },
+        "runtimeRef": {
+          "type": "string",
+          "pattern": "^runtime:[1-9][0-9]{0,18}:[1-9][0-9]{0,18}:[1-9][0-9]{0,18}:[a-f0-9]{64}$"
+        }
+      },
+      "required": [
+        "customerId",
+        "closureId",
+        "endEventRef",
+        "sourceRunId",
+        "acceptedMessageSequence",
+        "baseDemandVersion",
+        "expectedRoleVersion",
+        "runtimeRevision",
+        "runtimeRef"
+      ]
     }
   },
   "x-http-operations": {

@@ -49,7 +49,9 @@ public class CustomerMatchingA2aConfiguration {
                 .capabilities(new AgentCapabilities(false,false,true,List.of()))
                 .defaultInputModes(List.of("application/json")).defaultOutputModes(List.of("application/json"))
                 .skills(List.of(new AgentSkill(CustomerMatchingWorkflowHandler.ACTION,"客户匹配结构动作",
-                        "匹配事实未就绪时返回明确等待或失败",List.of("customer"),List.of(),List.of("application/json"),List.of("application/json"))))
+                        "匹配事实未就绪时返回明确等待或失败",List.of("customer"),List.of(),List.of("application/json"),List.of("application/json")),
+                        new AgentSkill(com.bkanent.common.a2a.workflow.WorkflowContractRegistry.CUSTOMER_FINALIZE_ACTION,
+                            "确认正式购房需求","只提交明确结束的原工作需求",List.of("customer"),List.of(),List.of("application/json"),List.of("application/json"))))
                 .build();
     }
     private static void requireVersioned(A2aAuthorizationProperties authorization){

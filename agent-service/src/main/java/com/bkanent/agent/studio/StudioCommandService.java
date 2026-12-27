@@ -24,6 +24,10 @@ public class StudioCommandService {
         this.repository = repository; this.json = json; this.works = works; this.artifacts = artifacts; this.listings = listings;
     }
 
+    private StudioCustomerDemandClosureService demandClosures;
+    @org.springframework.beans.factory.annotation.Autowired
+    void bindDemandClosures(StudioCustomerDemandClosureService service){this.demandClosures=service;}
+
     public Map<String, Object> receipt(String owner, String workId, String requestId) {
         repository.work(owner, workId, false);
         var receipt = works.receipt(owner, workId, requestId, null);
@@ -36,6 +40,10 @@ public class StudioCommandService {
     public Map<String, Object> execute(String owner, String workId, Map<String, Object> body) {
         String requestId = json.required(body.get("requestId"), "请求编号", 128);
         String action = json.required(body.get("actionId"), "操作编号", 160);
+        if(StudioCustomerDemandClosureService.ACTION.equals(action)){
+            if(demandClosures==null)throw StudioException.unavailable("需求结束入口暂不可用");
+            return demandClosures.execute(owner,workId,body,works);
+        }
         if (action.startsWith("publish-plan:")) {
             throw StudioException.unavailable("旧计划入口不可用，请在 Supervisor 核对并确认冻结的发布计划");
         }

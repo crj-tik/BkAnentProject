@@ -20,6 +20,9 @@ public class StudioWorkspaceService {
     private final OrchestrationStore orchestration;
     private final StudioListingReader listings;
     private RunAdmission runAdmission;
+    private StudioCustomerDemandClosureService demandClosures;
+    @org.springframework.beans.factory.annotation.Autowired
+    void bindDemandClosures(StudioCustomerDemandClosureService service){this.demandClosures=service;}
     public StudioWorkspaceService(StudioRepository repository, StudioJson json, SupervisorAsyncWorkflowService workflows,
                                   SupervisorWorkflowQueryService queries, OrchestrationStore orchestration, StudioListingReader listings) {
         this.repository = repository; this.json = json; this.workflows = workflows; this.queries = queries; this.orchestration = orchestration; this.listings = listings;
@@ -137,6 +140,7 @@ public class StudioWorkspaceService {
             String requestId = json.required(body.get("requestId"), "请求编号", 128); String hash = json.hash(body);
             Map<String, Object> previous = receipt(owner, id, requestId, hash);
             if (previous != null) return basic(repository.work(owner, id, false));
+            if(demandClosures!=null)demandClosures.requireNoPending(owner,id);
             long expected = json.number(body.get("expectedContextRevision"));
             if (expected != json.number(row.get("context_revision"))) throw StudioException.conflict("CONTEXT_CONFLICT", "条件已有新版本，请重新核对后保存");
             var changes = json.object(body.get("changes"));
@@ -185,6 +189,7 @@ public class StudioWorkspaceService {
             var work = repository.work(owner, id, true);
             String requestId = json.required(body.get("requestId"), "请求编号", 128); String hash = json.hash(body);
             var existing = receipt(owner, id, requestId, hash); if (existing != null) return json.object(existing.get("run"));
+            if(demandClosures!=null)demandClosures.requireNoPending(owner,id);
             if (json.number(body.get("expectedContextRevision")) != json.number(work.get("context_revision"))) throw StudioException.conflict("CONTEXT_CONFLICT", "工作条件已变化，请核对后重新执行");
             String message = json.required(body.get("message"), "工作要求", 12000);
             String mode = json.required(body.get("mode"), "执行方式", 16);
@@ -194,8 +199,14 @@ public class StudioWorkspaceService {
                 throw StudioException.invalid("匹配补问只能确认原等待执行");
             if(body.containsKey("matchingRevision")&&(!"NEW".equals(mode)||!"customer.listings.match".equals(body.get("action"))))
                 throw StudioException.invalid("匹配下一轮只能在原已完成工作明确发起");
+            if((body.containsKey("matchingReopen")||body.containsKey("matchingRebase"))&&(!"NEW".equals(mode)||!"customer.listings.match".equals(body.get("action"))
+                    ||body.containsKey("matchingRevision")||body.containsKey("matchingAnswers")
+                    ||(body.containsKey("matchingReopen")&&body.containsKey("matchingRebase"))))
+                throw StudioException.invalid("仅在本单真实结束后明确开启新一轮需求沟通");
             String continuation = null;
             String revisionPrevious=null;
+            Object revisionInput=null;
+            boolean reopened=false;
             Map<String, Object> context = new LinkedHashMap<>();
             SkillSelection skill = null; Boolean allowMcp = null;
             long effectiveContextRevision = json.number(work.get("context_revision"));
@@ -243,15 +254,37 @@ public class StudioWorkspaceService {
                         throw StudioException.invalid("请为本次匹配明确选择唯一客户档案");
                     context.put("customerId",json.required(customerRefs.get(0).get("id"),"客户档案编号",19));
                     // 初次匹配以当前明确所选客户、原会话创建真实运行态；续接仍走原未接通门禁。
-                    if(body.containsKey("matchingRevision")){
+                    if(body.containsKey("matchingRebase")){
+                        if(previous.isEmpty()||matchRevisions==null||demandClosures==null)throw StudioException.conflict("DEMAND_CLOSURE_CONFLICT","原冲突结束不可核实");
+                        var prior=previous.get(0);var priorView=runView(owner,work,prior);
+                        revisionPrevious=json.text(prior.get("run_id"));
+                        if(!Boolean.TRUE.equals(priorView.get("matchingRebaseAvailable")))throw StudioException.conflict("DEMAND_CLOSURE_CONFLICT","原冲突结束已变化");
+                        revisionInput=demandClosures.rebaseInput(owner,id,revisionPrevious,json.object(body.get("matchingRebase")));
+                        reopened=true;context.put("customerMatch",Map.of("referenceOnly",true));
+                    }else if(body.containsKey("matchingReopen")){
+                        if(previous.isEmpty()||matchRevisions==null||demandClosures==null)throw StudioException.conflict("DEMAND_CLOSURE_CONFLICT","原已结束工作不可核实");
+                        var prior=previous.get(0);var priorView=runView(owner,work,prior);
+                        revisionPrevious=json.text(prior.get("run_id"));
+                        if(!Boolean.TRUE.equals(priorView.get("matchingReopenAvailable")))throw StudioException.conflict("DEMAND_CLOSURE_CONFLICT","原已结束工作已变化");
+                        revisionInput=demandClosures.reopenInput(owner,id,revisionPrevious,json.object(body.get("matchingReopen")));
+                        reopened=true;context.put("customerMatch",Map.of("referenceOnly",true));
+                    }else if(body.containsKey("matchingRevision")){
                         if(previous.isEmpty()||matchRevisions==null)throw StudioException.conflict("MATCHING_REVISION_CONFLICT","原已完成匹配不可核实");
                         var prior=previous.get(0);var priorView=runView(owner,work,prior);
                         var input=json.object(body.get("matchingRevision"));
                         revisionPrevious=json.text(prior.get("run_id"));
                         if(!Boolean.TRUE.equals(priorView.get("matchingRevisionAvailable"))||!revisionPrevious.equals(input.get("previousRunId")))
                             throw StudioException.conflict("MATCHING_REVISION_CONFLICT","原当前完成匹配已变化，请重新核对");
+                        revisionInput=input;
                         context.put("customerMatch",Map.of("referenceOnly",true));
-                    }else context.put("customerMatch",Map.of("runtime",Map.of("expectedRevision",0)));
+                    }else {
+                        if(!previous.isEmpty()&&demandClosures!=null){
+                            var closed=demandClosures.safeState(owner,id);
+                            if("COMPLETED".equals(closed.get("state"))&&json.text(previous.get(0).get("run_id")).equals(closed.get("sourceRunId")))
+                                throw StudioException.conflict("DEMAND_CLOSURE_CONFLICT","该轮已结束，请明确开启新一轮需求沟通");
+                        }
+                        context.put("customerMatch",Map.of("runtime",Map.of("expectedRevision",0)));
+                    }
                 }
                 List<Map<String, Object>> refs = json.objects(body.get("baseArtifactRefs"));
                 if (context.containsKey("customerMatch") && (!refs.isEmpty() || body.get("skill") != null))
@@ -293,7 +326,7 @@ public class StudioWorkspaceService {
             if(revisionPrevious!=null){
                 try{
                     var reference=matchRevisions.reserve(owner,id,json.text(work.get("session_id")),executionRequestId,revisionPrevious,
-                            json.text(context.get("customerId")),effectiveContextRevision,body.get("matchingRevision"));
+                            json.text(context.get("customerId")),effectiveContextRevision,revisionInput,reopened);
                     context.put(com.bkanent.agent.orchestration.CustomerMatchRevisionInputStore.INPUT_REF,reference);
                 }catch(IllegalArgumentException invalid){throw StudioException.conflict("MATCHING_REVISION_CONFLICT","原匹配引用或本轮明确条件无效，请重新核对");}
             }
@@ -315,7 +348,7 @@ public class StudioWorkspaceService {
                 // 真实结构确认保存在原WAIT受限账，通用工作历史仅保留其引用和原用户消息。
                 frozenInput.remove("matchingAnswers");frozenInput.put("action","customer.listings.match");
             }
-            if(revisionPrevious!=null)frozenInput.remove("matchingRevision"); // 明确变化只存私有原运行输入账。
+            if(revisionPrevious!=null){frozenInput.remove("matchingRevision");frozenInput.remove("matchingReopen");frozenInput.remove("matchingRebase");} // 明确变化只存私有原运行输入账。
             frozenInput.put("contextSnapshot", request.context()); frozenInput.put("effectiveContextRevision", effectiveContextRevision); frozenInput.put("baseArtifactRefs", context.getOrDefault("artifactRefs", List.of()));
             repository.update("INSERT INTO studio_run(work_id,request_id,owner_id,run_id,async_workflow_id,context_revision,input_json,created_at_ms) VALUES (?,?,?,?,?,?,?,?)", id, requestId, owner, accepted.taskId(), accepted.asyncWorkflowId(), effectiveContextRevision, json.write(frozenInput), now);
             repository.update("INSERT INTO studio_message(message_id,work_id,request_id,task_id,role,content,created_at_ms) VALUES (?,?,?,?,?,?,?)", json.id(), id, requestId, accepted.taskId(), "user", publicText(message), now);
@@ -382,8 +415,21 @@ public class StudioWorkspaceService {
                 run.put("matchingContinuationAvailable",matchWait!=null
                         &&json.number(work.get("context_revision"))==json.number(row.get("context_revision"))
                         &&matchWait.available(taskId,owner,json.text(work.get("session_id"))));
-            if(matching && "COMPLETED".equals(state.get().workflowStatus()))
-                run.put("matchingRevisionAvailable",matchingRevisionAvailable(owner,work,row));
+            if(matching && "COMPLETED".equals(state.get().workflowStatus())){
+                boolean revision=matchingRevisionAvailable(owner,work,row);
+                run.put("matchingRevisionAvailable",revision);
+                if(revision&&demandClosures!=null){
+                    String workId=json.text(work.get("work_id"));
+                    var closure=demandClosures.safeState(owner,workId);
+                    boolean same=json.text(row.get("run_id")).equals(closure.get("sourceRunId"));
+                    boolean available=demandClosures.available(owner,workId,json.text(row.get("run_id")));
+                    if(same)run.put("demandClosure",closure);
+                    run.put("demandClosureAvailable",available);
+                    if(same&&Set.of("PENDING","COMPLETED").contains(closure.get("state")))run.put("matchingRevisionAvailable",false);
+                    run.put("matchingReopenAvailable",same&&"COMPLETED".equals(closure.get("state")));
+                    run.put("matchingRebaseAvailable",same&&demandClosures.rebaseAvailable(owner,workId,json.text(row.get("run_id"))));
+                }
+            }
             if (state.get().orchestration().containsKey("authorizationStop"))
                 run.put("authorizationStop", state.get().orchestration().get("authorizationStop"));
         }

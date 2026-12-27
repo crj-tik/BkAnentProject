@@ -37,6 +37,13 @@ public record CustomerProfileDTO(
         /** 业务属性：sourceChannel。 */
         String sourceChannel,
         /** 业务属性：remark。 */
-        String remark
+        String remark,
+        String demandVersion, com.fasterxml.jackson.databind.JsonNode formalDemand
 ) {
+    public CustomerProfileDTO(Long id, String profileType, String name, String mobile, String wechatNo, String gender, String intention, String preferredArea, String preferredLayout, BigDecimal budgetMin, BigDecimal budgetMax, BigDecimal preferredAreaMin, BigDecimal preferredAreaMax, Long brokerId, String sourceChannel, String remark){
+        this(id,profileType,name,mobile,wechatNo,gender,intention,preferredArea,preferredLayout,budgetMin,budgetMax,preferredAreaMin,preferredAreaMax,brokerId,sourceChannel,remark,null,null);
+    }
+    public CustomerProfileDTO withDemand(String version,com.fasterxml.jackson.databind.JsonNode demand){
+        return new CustomerProfileDTO(id,profileType,name,mobile,wechatNo,gender,intention,preferredArea,preferredLayout,budgetMin,budgetMax,preferredAreaMin,preferredAreaMax,brokerId,sourceChannel,remark,version,demand);
+    }
 }

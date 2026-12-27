@@ -22,6 +22,8 @@ public interface CustomerDomainService extends IService<CustomerEntity> {
 
     long requireWorkflowMatchRole(CustomerEntity profile);
 
+    long requireWorkflowDemandWriteRole(CustomerEntity profile);
+
     long requireRecordMatchRole(CustomerEntity profile,String operation,String wideOperation);
 
     void confirmSignedProfileCreation(CustomerEntity profile);

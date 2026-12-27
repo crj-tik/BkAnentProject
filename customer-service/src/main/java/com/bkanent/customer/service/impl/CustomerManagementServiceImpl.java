@@ -142,7 +142,7 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
         if (hrCreationCoverage != null) hrCreationCoverage.profile(entity.getId());
         if (demandRevisions!=null&&"CUSTOMER".equalsIgnoreCase(entity.getProfileType())) demandRevisions.created(entity.getId());
         log.info("新增客户档案成功，customerId={}，姓名={}", entity.getId(), entity.getName());
-        return customerConverter.toProfile(entity);
+        return profileView(entity);
     }
 
     @Override
@@ -159,10 +159,10 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
         if(buyerDemand)demandRevisions.beforeEdit(entity);
         applyProfile(entity, request);
         customerDomainService.updateById(entity);
-        if(buyerDemand)demandRevisions.afterEdit(customerId);
+        if(buyerDemand)demandRevisions.afterEdit(customerId,request.expectedDemandVersion());
         if(personStore!=null) personStore.syncUnsharedBasics(entity.getId(),entity.getProfileType());
         log.info("更新客户档案成功，customerId={}", customerId);
-        return customerConverter.toProfile(entity);
+        return profileView(entity);
     }
 
     @Override
@@ -178,7 +178,7 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
     public CustomerDetailResponse getCustomerDetail(Long customerId) {
         CustomerEntity entity = requireReadableCustomer(customerId, ReadAction.PROFILE);
         return new CustomerDetailResponse(
-                customerConverter.toProfile(entity),
+                profileView(entity),
                 ReadAction.FOLLOW.permits(entity) ? readFollowRecords(customerId) : List.of(),
                 ReadAction.ENTRUST.permits(entity) ? readEntrusts(customerId) : List.of(),
                 ReadAction.FAVORITE.permits(entity) ? readFavorites(customerId) : List.of()
@@ -193,7 +193,7 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
         CustomerEntity source=requireReadableCustomer(sourceProfileId,ReadAction.PROFILE);
         if(!roleCode.equalsIgnoreCase(source.getProfileType())) deny();
         boolean buyer="CUSTOMER".equals(roleCode);
-        return new CustomerDetailResponse(roleProfile(customerConverter.toProfile(source),roleCode),
+        return new CustomerDetailResponse(roleProfile(profileView(source),roleCode),
                 ReadAction.FOLLOW.permits(source)?readFollowRecords(sourceProfileId):List.of(),
                 !buyer && ReadAction.ENTRUST.permits(source)?readEntrusts(sourceProfileId):List.of(),
                 buyer && ReadAction.FAVORITE.permits(source)?readFavorites(sourceProfileId):List.of());
@@ -205,7 +205,7 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
         requireVisiblePersonRoleSource(sourceProfileId,roleCode);
         CustomerEntity source=requireReadableCustomer(sourceProfileId,ReadAction.PROFILE);
         if(!roleCode.equalsIgnoreCase(source.getProfileType())) deny();
-        return roleProfile(customerConverter.toProfile(source),roleCode);
+        return roleProfile(profileView(source),roleCode);
     }
 
     private void requireVisiblePersonRoleSource(Long sourceProfileId,String roleCode){
@@ -217,6 +217,13 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
     private static void requireRoleCode(String roleCode){
         if(!"CUSTOMER".equals(roleCode) && !"OWNER".equals(roleCode))
             throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+    }
+
+    private CustomerProfileDTO profileView(CustomerEntity entity){
+        var view=customerConverter.toProfile(entity);
+        if(view==null||demandRevisions==null||!"CUSTOMER".equalsIgnoreCase(entity.getProfileType()))return view;
+        var baseline=demandRevisions.published(entity.getId());
+        return baseline==null?view:view.withDemand(Long.toString(baseline.version()),baseline.snapshot().deepCopy());
     }
 
     private static CustomerProfileDTO roleProfile(CustomerProfileDTO profile,String roleCode){
@@ -239,7 +246,7 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
                     ReadAction.PROFILE.requireAccess(c, operation);
                     customerDomainService.requireCurrentProfileRoleRead(c, operation,
                             acrossOwners ? ReadAction.PROFILE.all : null);
-                    return roleProfile(customerConverter.toProfile(c),selectedRole);
+                    return roleProfile(profileView(c),selectedRole);
                 })
                 .toList();
     }
@@ -297,8 +304,9 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
         try { buyer=loadCustomer(customerId); }
         catch(IllegalArgumentException absent){throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);}
         long roleVersion=customerDomainService.requireWorkflowMatchRole(buyer);
+        var formal=demandRevisions==null?null:demandRevisions.publishedForMatching(buyer.getId());
         return new WorkflowMatchProfile(roleVersion,buyer.getPreferredArea(),buyer.getPreferredLayout(),
-                buyer.getBudgetMin(),buyer.getBudgetMax());
+                buyer.getBudgetMin(),buyer.getBudgetMax(),formal==null?null:formal.snapshot());
     }
 
     @Override
@@ -310,6 +318,31 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
         catch(IllegalArgumentException absent){throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);}
         return customerDomainService.requireRecordMatchRole(buyer,operation,
                 ReadAction.MATCH.acrossOwners(operation)?ReadAction.MATCH.all:null);
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public long requireDemandFinalizeRole(Long customerId) {
+        // 原业务档案/HR围栏的锁必须覆盖同一落档事务，不能由匹配读取权替代写权限。
+        if(!org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive())
+            throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        var lease=com.bkanent.common.a2a.A2aCredentialContext.required();
+        if(!lease.versioned()||!"agent-service".equals(lease.verifiedCallerService()))
+            throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
+        String operation=lease.requireDelegatedOperation();
+        if(!"customer.update.own".equals(operation)&&!"customer.update.all".equals(operation))deny();
+        CustomerEntity buyer;
+        try{buyer=loadCustomer(customerId,true);}
+        catch(IllegalArgumentException absent){throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);}
+        return customerDomainService.requireWorkflowDemandWriteRole(buyer);
+    }
+
+    @Override
+    @Transactional(propagation=org.springframework.transaction.annotation.Propagation.MANDATORY)
+    public long requireDemandFinalizeHttpRole(Long customerId) {
+        // 仅当前真实原源同时有档案写及买方匹配读权限才可查看结束冲突；不能因原作者扩大权限。
+        requireCustomer(customerId,"customer.update.own","customer.update.all",true);
+        return requireMatchRecordRole(customerId);
     }
 
     @Override

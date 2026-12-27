@@ -95,6 +95,30 @@ public final class AgentExecutionBindingCoordinator {
                 "sessionId", sessionId, "action", control.name(), "originalExecutionHash", store.executionHash(original)))));
     }
 
+    /** 仅真实原工作明确结束命令绑定当前写操作；不沿用此前匹配票据，不开放一般历史写。 */
+    public void bindCustomerDemandClosure(String actor,String runId,String sessionId,String workId,
+                                          JsonNode payload,String operation){
+        if(!properties.isEnabled())throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
+        if(!"customer.update.own".equals(operation)&&!"customer.update.all".equals(operation))
+            throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        var entry=AgentAuthorizationScope.current();
+        if(entry==null)throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
+        entry.requireActor(actor);entry.session().requirePermission("agent.workflow.read");
+        entry.session().requirePermission(operation);
+        store.assertOwner(runId,actor);
+        var original=store.originalRequest(runId);
+        if(!Objects.equals(actor,original.userId())||!Objects.equals(runId,original.requestId())
+                ||!Objects.equals(sessionId,original.sessionId())||!Objects.equals(workId,original.context().get("workId"))
+                ||!Objects.equals(payload.path("customerId").textValue(),original.context().get("customerId"))
+                ||!runId.equals(payload.path("sourceRunId").textValue())
+                ||!com.bkanent.agent.orchestration.CustomerMatchRunProjection.requested(original))
+            throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        bindTuple(actor,runId,sessionId,store.hash(store.json(Map.of(
+                "kind","customer-demand-closure-v1","actor",actor,"workId",workId,"runId",runId,
+                "sessionId",sessionId,"originalExecutionHash",store.executionHash(original),"payload",payload))),
+                java.util.List.of(operation));
+    }
+
     /** Caller must have checked the actual fixed approval/checkpoint before using this boundary. */
     public void bindApproval(String actor, String runId, String sessionId, Object validatedDecision) {
         if (!properties.isEnabled()) return;

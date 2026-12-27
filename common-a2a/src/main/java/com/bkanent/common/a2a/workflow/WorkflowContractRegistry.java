@@ -30,6 +30,8 @@ public final class WorkflowContractRegistry {
     }
     // This route is specified by the supervised workflow, not by arbitrary peer-supplied agent IDs.
     public static final String CUSTOMER_MATCH_ACTION = "customer.listings.match";
+    public static final String CUSTOMER_FINALIZE_ACTION = "customer.demand.finalize";
+    private static final Key CUSTOMER_FINALIZE = new Key("customer-agent",CUSTOMER_FINALIZE_ACTION,VERSION);
     private static final Key CUSTOMER_MATCH = new Key("customer-agent", CUSTOMER_MATCH_ACTION, VERSION);
     private static final Key DRAFT = new Key("marketing-agent", "marketing.draft.create", VERSION);
     private static final Key SAVE_DRAFT = new Key("marketing-agent", "marketing.draft.save", VERSION);
@@ -77,6 +79,7 @@ public final class WorkflowContractRegistry {
         register(schemas, WorkflowSchemas.MARKETING, "marketing", registered);
         // 只登记客户动作；旧动作仍按自己的契约根计算原指纹。
         register(schemas, WorkflowSchemas.CUSTOMER, "customer", registered);
+        register(schemas, WorkflowSchemas.CUSTOMER_DEMAND, "customer", registered);
         // 分开登记，绝不改变现有动作注册位置或 1.0 已封存的指纹。
         String newer = WorkflowSchemas.MARKETING + "#/x-actions-v2/" + PUBLICATION_APPLICATION_ACTION;
         if (!PUBLICATION_CONTRACT_VERSION.equals(schemas.at(newer).path("contractVersion").textValue())) {
@@ -183,6 +186,22 @@ public final class WorkflowContractRegistry {
                     match(expected, "expectedBasisRef", source, "basisRef");
                 }
                 var responseKey = new Key(agentId, action, contractVersion);
+                if(CUSTOMER_FINALIZE.equals(responseKey)){
+                    if("SUCCEEDED".equals(result.path("status").textValue())){
+                        var expected=sentRequestOrResume.path("payload");var actual=result.path("payload");
+                        match(expected,"customerId",actual,"customerId");
+                        match(expected,"closureId",actual,"closureId");
+                        long base=expected.path("baseDemandVersion").longValue();
+                        long version=actual.path("demandVersion").longValue();
+                        // 结束回执不能更换买方、结束事件或正式版本，也不把未知写成未变化。
+                        if(!actual.path("demandVersion").canConvertToLong()||
+                            ("UPDATED".equals(actual.path("outcome").asText())
+                                ?base==Long.MAX_VALUE||version!=base+1||!actual.path("previousDemandVersion").canConvertToLong()
+                                    ||actual.path("previousDemandVersion").longValue()!=base
+                                :version!=base))throw new IllegalArgumentException("Mismatched customer demand closure version");
+                    }else if(!"FAILED".equals(result.path("status").textValue()))
+                        throw new IllegalArgumentException("Unexpected customer demand closure state");
+                }
                 if(CUSTOMER_MATCH.equals(responseKey) && "REQUEST".equals(sentRequestOrResume.path("kind").textValue())){
                     var expected=sentRequestOrResume.path("payload");
                     if("SUCCEEDED".equals(result.path("status").textValue())){
