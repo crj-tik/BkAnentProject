@@ -18,6 +18,9 @@ SOURCE = "rag-service/src/main/java/com/bkanent/rag"
 TARGET = "rag_qwen37_v1_98e10b8bf48b47c55e569658cb391787e7572a8f1a1a74ac65bea82504bb5ab8"
 EXECUTION = "505e0954be99c0991f370680b8eb319d3514d8c9152ef704dac934edd5954c87"
 PAIR = "d8736e32f1d326c88475c12372008d850482985e26ccfca20acf9fe4b011f0c1"
+BINARY_TARGET = TARGET.replace("rag_qwen37_v1_", "rag_qwen37_b64_2560_v1_")
+BINARY_EXECUTION = "08a5ca189128421c4149356eaa3c23031910b6bbf0bc395970edc184e78cc90e"
+BINARY_PAIR = "3ff056002cdf36a4629a8f1d10550c9bf9f00c855f1bb7f29cfef803622e3cc0"
 ORIGIN = "https://cn-beijing.maas.qianwenaiapi.com"
 MAPPING = {
     "rag_listing_knowledge_sf_bge_m3_v1": TARGET,
@@ -36,7 +39,32 @@ def replace(source, old, new, count=1):
     return source.replace(old, new)
 
 
-def sources():
+def binary_sources(files):
+    # 仅修改显式选中 C 组的测试源。生产清单、原版 A 和历史 1024 维回放均保持原值。
+    for name in ("RagDevBaseline", "RagBaselineStores", "RagDataset", "RagBaselineFlow"):
+        files[name] = files[name].replace(TARGET, BINARY_TARGET).replace(EXECUTION, BINARY_EXECUTION)
+    files["RagDataset"] = replace(files["RagDataset"], '"dimension", 1024',
+                                  '"dimension", 2560, "encoding", "base64"')
+    files["RagDevBaseline"] = replace(files["RagDevBaseline"], "sha256-f32be-milvus-qwen-v3",
+                                      "sha256-f32be-milvus-qwen-b64-v4")
+    files["RagDevModels"] = replace(files["RagDevModels"], "1024", "2560", 2)
+    files["RagDevModels"] = replace(files["RagDevModels"], '"float".equals', '"base64".equals')
+    milvus = git("show", f"{TOOLS}:{t05['EVAL']}/RagDevMilvus.java").decode()
+    files["RagDevMilvus"] = replace(milvus, "values.size() != 1024", "values.size() != 2560")
+    files["RagDevBinaryEmbedding"] = (ROOT / t05["EVAL"] / "RagDevBinaryEmbedding.java").read_text(encoding="utf-8")
+    files["RagDevCallLog"] = replace(files["RagDevCallLog"], "RagDevEmbeddingEvidence", "RagDevBinaryEmbedding", 3)
+    plan = replace(files["ListingModelPlan"], "qwen3.7-text-embedding-1024-v1",
+                   "qwen3.7-text-embedding-2560-base64-v1")
+    plan = replace(plan, "rag_qwen37_v1_", "rag_qwen37_b64_2560_v1_")
+    files["ListingModelPlan"] = replace(plan, "1024", "2560", 2)
+    client = replace(files["PairedRagModels"], 'body.put("encoding_format", "float")',
+                     'body.put("encoding_format", "base64")')
+    files["PairedRagModels"] = replace(client, 'var values = row.path("embedding");',
+                                       'var values = com.bkanent.rag.evaluation.RagDevBinaryEmbedding'
+                                       '.numbers(row.path("embedding"));')
+
+
+def sources(binary=False, record_calls=True):
     # 固定测试源单独编译。RagDevRun 也需重编，以免兼容检查内联旧评分常量。计分和逐轮停止点不改。
     files = {}
     for name in ("RagDataset", "RagBaselineFlow", "RagBaselineStores", "RagDevBaseline", "RagDevModels",
@@ -104,6 +132,11 @@ def sources():
     files["PairedRagModels"] = replace(files["PairedRagModels"], "RagHttpDeadline.checkDispatch();",
                                        "RagHttpDeadline.remainingNanos(RagHttpDeadline.capture("
                                        "java.time.Duration.ofSeconds(8)));", 2)
+    if binary:
+        binary_sources(files)
+    if not record_calls:
+        # 独立双轮探针只加载与回放相同的模型计划和编解码器，不接入回放线程的日志回调。
+        return {k: files[k] for k in ("ListingModelPlan", "PairedRagModels", "RagDevBinaryEmbedding")}
     files["PairedRagModels"] = replace(files["PairedRagModels"], "return result.value();",
                                        'com.bkanent.rag.evaluation.R01T05Qwen.link(id, '
                                        'hash(response.path("id").textValue()), hash(payload), embedding ? payload : null); '
@@ -111,10 +144,10 @@ def sources():
     return files
 
 
-def compile_adapter(cid, module, cp):
+def compile_adapter(cid, module, cp, binary=False):
     data = io.BytesIO()
     with tarfile.open(fileobj=data, mode="w") as archive:
-        for name, source in sources().items():
+        for name, source in sources(binary).items():
             encoded = source.encode()
             info = tarfile.TarInfo("qwen-src/" + name + ".java")
             info.size = len(encoded)
@@ -152,7 +185,7 @@ def workbench(project):
     return cid
 
 
-def check_stores(cid, mode):
+def check_stores(cid, mode, binary=False):
     password = t05["bench"]["password"]()
     probe = docker("exec", "-i", cid, "java", "-cp", "/home/ubuntu/.m2/repository/com/mysql/mysql-connector-j/8.4.0/*",
                    "scripts/verification/R01ControlProbe.java", data=password)
@@ -162,24 +195,24 @@ def check_stores(cid, mode):
     indices = docker("exec", cid, "curl", "-fsS", "http://elasticsearch:9200/_cat/indices?h=index").decode().split()
     collections = json.loads(docker("exec", cid, "curl", "-fsS", "-H", "Content-Type: application/json",
                                     "-d", "{}", "http://milvus:19530/v2/vectordb/collections/list"))
-    names = [] if mode == "CREATE" else [TARGET]
+    names = [] if mode == "CREATE" else [BINARY_TARGET if binary else TARGET]
     require(indices == names and collections == {"code": 0, "data": names}, "Unexpected physical targets")
     return password
 
 
-def permit(record, project, sha, now):
+def permit(record, project, sha, now, binary=False):
     args = t05["permit"](record, sha, now)
     require(record.get("project") == project and record.get("provider") == "qwen"
-            and record.get("execution") == EXECUTION, "Unexpected Qwen run")
+            and record.get("execution") == (BINARY_EXECUTION if binary else EXECUTION), "Unexpected Qwen run")
     previous = record.get("previousAttempts")
-    require(type(previous) is int and previous >= 4 and previous + record["maxAttempts"] <= 1300,
+    require(type(previous) is int and previous >= (64 if binary else 4) and previous + record["maxAttempts"] <= 1300,
             "Probe budget missing")
-    require(re.fullmatch(PAIR + r"(\.[0-9a-f]{64}){2}", record.get("verifiedPair", "")),
+    require(re.fullmatch((BINARY_PAIR if binary else PAIR) + r"(\.[0-9a-f]{64}){2}", record.get("verifiedPair", "")),
             "Missing double-probe confirmation")
     return args
 
 
-def credentials(proof):
+def credentials(proof, binary=False):
     names = ("RAG_MODEL_PROVIDER", "RAG_QWEN_LEDGER_MODE", "RAG_QWEN_API_KEY", "RAG_QWEN_VERIFIED_PAIR")
     projection = {"services": {"probe": {"image": "scratch", "environment": {
         k: "$" + "{" + k + ":?}" for k in names}}}}
@@ -189,14 +222,18 @@ def credentials(proof):
     require(result.returncode == 0, "Qwen settings missing")
     env = json.loads(result.stdout)["services"]["probe"]["environment"]
     provider, mode, key, confirmed = [env[k] for k in names]
-    require(provider == "qwen" and mode == "fresh" and confirmed == proof
+    # 临时 C 组绑定独立双轮探针回执；禁止改写默认 .env 或把旧配对值交给新集合。
+    valid = (re.fullmatch(BINARY_PAIR + r"(\.[0-9a-f]{64}){2}", proof)
+             and re.fullmatch(PAIR + r"(\.[0-9a-f]{64}){2}", confirmed)) if binary else confirmed == proof
+    require(provider == "qwen" and mode == "fresh" and valid
             and re.fullmatch(r"[!-~]{1,4096}", key), "Qwen configuration changed")
-    return (key + "\n" + confirmed + "\n").encode()
+    return (key + "\n" + proof + "\n").encode()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("project")
+    parser.add_argument("--base64-2560", action="store_true", help="只在独立开发组窗口使用 C 组，需独立确认值")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--approval", type=Path, help="已批准且有双轮确认值的本次真实开发组窗口")
     group.add_argument("--create", type=Path, help="凭建库许可创建空索引、集合，不读取模型密钥")
@@ -208,23 +245,23 @@ def main():
     if path:
         require(not git("status", "--porcelain"), "Expected clean tooling")
         record = json.loads(path.read_text(encoding="utf-8"))
-        permit(record, opts.project, sha, int(time.time()))
+        permit(record, opts.project, sha, int(time.time()), opts.base64_2560)
         require(not opts.create or record.get("createTargets") is True, "Missing create permission")
     cid = workbench(opts.project)
     work = docker("exec", cid, "mktemp", "-d", t05["TARGET"] + "/t05.XXXXXXXX").decode().strip()
     require(re.fullmatch(re.escape(t05["TARGET"]) + r"/t05\.[A-Za-z0-9]{8}", work), "Unexpected build path")
     module, cp = t05["build"](cid, work, TOOLS)
-    cp = compile_adapter(cid, module, cp)
+    cp = compile_adapter(cid, module, cp, opts.base64_2560)
     require(cid == workbench(opts.project), "Workbench changed")
-    secret = check_stores(cid, mode)
+    secret = check_stores(cid, mode, opts.base64_2560)
     args = [mode]
     if path:
         require(git("rev-parse", "HEAD").decode().strip() == sha and not git("status", "--porcelain"),
                 "Tools changed")
-        allowed = permit(record, opts.project, sha, int(time.time()))
+        allowed = permit(record, opts.project, sha, int(time.time()), opts.base64_2560)
         if opts.approval:
             args = allowed
-            secret += credentials(record["verifiedPair"])
+            secret += credentials(record["verifiedPair"], opts.base64_2560)
     print("T05 Qwen", "DEV" if opts.approval else mode, "module=" + module, flush=True)
     result = subprocess.run(["docker", "exec", "-i", "-w", module, cid, "java", "-Xmx384m", "-cp", cp,
                              "com.bkanent.rag.evaluation.RagDevBaseline", *args],

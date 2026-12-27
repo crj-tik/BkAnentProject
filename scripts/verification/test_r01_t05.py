@@ -29,6 +29,20 @@ class T05PermitTest(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(SystemExit):
                 tool["permit"]({k: v for k, v in self.record.items() if k != key}, self.sha, 100)
 
+    def test_2560_condition_is_exclusive_and_charges_the_parameter_experiment(self):
+        record = self.record | dict(project="bk-rag-dev-r01-t05-qwen03", provider="qwen",
+                                    verifiedPair=qwen["BINARY_PAIR"] + ("." + "e"*64)*2,
+                                    execution=qwen["BINARY_EXECUTION"], previousAttempts=64, maxAttempts=1236)
+        self.assertEqual(qwen["BINARY_EXECUTION"], audit["BINARY_EXECUTION"])
+        self.assertEqual(qwen["BINARY_TARGET"], audit["BINARY_TARGET"])
+        self.assertEqual("1236", qwen["permit"](record, record["project"], self.sha, 100, True)[3])
+        with self.assertRaises(SystemExit):
+            qwen["permit"](record, record["project"], self.sha, 100)
+        for change in (dict(previousAttempts=4), dict(maxAttempts=1237), dict(execution=qwen["EXECUTION"]),
+                       dict(verifiedPair=qwen["PAIR"] + ("." + "e"*64)*2)):
+            with self.subTest(change=change), self.assertRaises(SystemExit):
+                qwen["permit"](record | change, record["project"], self.sha, 100, True)
+
     def test_qwen_requires_approved_pair_project_and_remaining_budget(self):
         record = self.record | dict(project="bk-rag-dev-r01-t05-qwen01", provider="qwen",
                                     verifiedPair=qwen["PAIR"] + ("." + "a"*64)*2,
@@ -267,6 +281,29 @@ class T05AuditTest(unittest.TestCase):
             calls[2]["OUTPUT"].update(vectorSha256="b"*64, vectorCheck=calls[1]["OUTPUT"]["vectorCheck"])
             with self.assertRaisesRegex(ValueError, "UNEXPECTED_DRIFT_POSITION"):
                 stop(Path("."), "versioned")
+
+    def test_binary_evidence_refuses_old_collection_dimension_and_nonmatching_raw_bytes(self):
+        call = {e["phase"]: e for e in self.calls()[:5]}
+        req, out, sdk = call["REQUEST"], call["OUTPUT"], call["MILVUS_REQUEST"]
+        req.update(clientRequestId="client", model="qwen3.7-text-embedding")
+        out.update(clientRequestId="client", size=2560, responseSha256="d"*64, responseIdSha256="f"*64,
+                   vectorCheck=dict(rawSha256="e"*64, referenceSha256=out["vectorSha256"],
+                                    firstCallId=1, changedComponents=0, maxAbsDelta=0))
+        sdk.update(collection=audit["BINARY_TARGET"])
+        line = "t EMBED_QUERY 100"
+        audit["validate_call"](call, line, True, True)
+        first = {}
+        self.assertFalse(audit["vector_check"](req, out, first, True))
+        with self.assertRaisesRegex(ValueError, "BINARY_VECTOR_MISMATCH"):
+            audit["vector_check"](req, out | dict(vectorCheck=out["vectorCheck"] | dict(rawSha256="a"*64)), first, True)
+        with self.assertRaisesRegex(ValueError, "CALL_OUTPUT"):
+            audit["validate_call"](call, line, True)
+        sdk.update(collection=audit["QWEN_TARGET"])
+        with self.assertRaisesRegex(ValueError, "MILVUS_SETTINGS"):
+            audit["validate_call"](call, line, True, True)
+        out.update(size=1024)
+        with self.assertRaisesRegex(ValueError, "CALL_OUTPUT"):
+            audit["validate_call"](call, line, True, True)
 
     def test_qwen_numeric_drift_stops_even_when_every_candidate_matches(self):
         report = dict(repeatDifferences={s: dict(questions=0) for s in audit["STAGES"]},

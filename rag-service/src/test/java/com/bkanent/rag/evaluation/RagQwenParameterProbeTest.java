@@ -32,6 +32,28 @@ class RagQwenParameterProbeTest {
     }
 
     @Test
+    void binaryReplayBindsOriginalBytesToTheVectorWithoutRounding() throws Exception {
+        var evidence = new RagDevBinaryEmbedding();
+        var buffer = ByteBuffer.allocate(2560 * 4).order(ByteOrder.LITTLE_ENDIAN);
+        for (int i = 1; i <= 2; i++) {
+            buffer.putFloat(0, i == 1 ? 1f : Math.nextDown(1f)).putFloat(4, -0f);
+            String encoded = Base64.getEncoder().encodeToString(buffer.array());
+            var node = JSON.getNodeFactory().textNode(encoded);
+            var decoded = decode(RagDevBinaryEmbedding.numbers(node), 2560);
+            assertArrayEquals(decode(node, 2560), decoded);
+            byte[] payload = JSON.writeValueAsBytes(java.util.Map.of("data", java.util.List.of(
+                    java.util.Map.of("embedding", encoded))));
+            var check = evidence.inspect(i, "EMBED_QUERY", "hash", payload);
+            assertEquals(RagDataset.digest(buffer.array()), check.rawSha256());
+            assertEquals(fingerprint(decoded), check.referenceSha256());
+            assertEquals(i-1, check.changedComponents());
+            assertEquals(1, check.firstCallId());
+        }
+        assertThrows(IllegalStateException.class, () -> RagDevBinaryEmbedding.numbers(JSON.createArrayNode()));
+        assertThrows(IllegalStateException.class, () -> RagDevBinaryEmbedding.numbers(JSON.getNodeFactory().textNode("AAAA")));
+    }
+
+    @Test
     void base64PreservesFloatBitsAndRejectsInvalidLengthAndNorm() {
         for (int dim : new int[]{1024, 2560}) {
             byte[] raw = ByteBuffer.allocate(dim * 4).order(ByteOrder.LITTLE_ENDIAN)
