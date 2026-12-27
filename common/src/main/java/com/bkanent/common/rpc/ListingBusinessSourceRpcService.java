@@ -22,6 +22,11 @@ public interface ListingBusinessSourceRpcService {
         throw new com.bkanent.common.rag.RagException(com.bkanent.common.rag.RagErrorCode.DEPENDENCY_UNAVAILABLE);
     }
 
+    default com.bkanent.common.listing.ListingBuyerMatchRead.Reply buyerMatchRecordCheck(
+            com.bkanent.common.rag.RagAuthorizedBuyerMatchRecordCheck request,RagAuthEnvelope authentication,AuthzResponse authorization){
+        throw new com.bkanent.common.rag.RagException(com.bkanent.common.rag.RagErrorCode.DEPENDENCY_UNAVAILABLE);
+    }
+
     ListingBusinessResponse<ListingSourceSnapshot> search(
             RagAuthorizedListingBusinessSearchRequest request, RagAuthEnvelope authentication, AuthzResponse authorization);
     ListingBusinessResponse<ListingSnapshotBatchReadItem> batchRead(

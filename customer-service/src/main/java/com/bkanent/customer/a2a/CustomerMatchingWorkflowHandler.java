@@ -39,8 +39,18 @@ public final class CustomerMatchingWorkflowHandler implements A2aTerminalAction 
     public interface CandidateProvider {
         CustomerMatchingCandidateService.Prepared prepare(long customerId,long roleVersion,JsonNode confirmedCriteria);
     }
+    public record Invocation(String taskId,String messageId,String idempotencyKey,String requestFingerprint) {}
+    public static String requestFingerprint(JsonNode payload){
+        return com.bkanent.common.authz.AuthzCanonicalHash.bodyHash(payload.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+    public record Completion(JsonNode payload,boolean replayed) {}
     public interface CompletedMatchingFacts {
         JsonNode complete(long customerId,long roleVersion,JsonNode confirmedCriteria,CustomerMatchingCandidateService.Prepared prepared);
+        default JsonNode replay(long customerId,long roleVersion,JsonNode criteria,Invocation invocation){return null;}
+        default Completion completeOriginal(long customerId,long roleVersion,JsonNode criteria,
+                CustomerMatchingCandidateService.Prepared prepared,Invocation invocation){
+            return new Completion(complete(customerId,roleVersion,criteria,prepared),false);
+        }
     }
 
     public CustomerMatchingWorkflowHandler(CustomerManagementService management,ObjectMapper json,
@@ -111,23 +121,30 @@ public final class CustomerMatchingWorkflowHandler implements A2aTerminalAction 
                 var fields=view.putArray("requiredConfirmation");missing.forEach(fields::add);
             }else{
                 // 实际来源读取与版本复查已经发生；后续软排序/正式记录未接通不得伪造成功。
-                var prepared=candidates.prepare(customerId,roleVersion,criteria.deepCopy());
-                if(prepared==null)throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
-                var afterRead=management.workflowMatchProfile(customerId);
-                if(roleVersion!=afterRead.roleVersion()||selected!=null&&!profile.equals(afterRead))
-                    throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
                 var source=facts.getIfAvailable();
-                if(source==null){
-                    failure(result,"MATCHING_RECORD_NOT_READY","实际候选已核对并完成软偏好排序，正式匹配业务记录尚未接通","NONE");
-                }else{
-                    var actual=source.complete(customerId,roleVersion,criteria.deepCopy(),prepared);
-                    if(actual==null)throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
-                    // 当次采用的实际档案不得在出结果时变更；原角色及原租约仍须有效。
+                var invocation=new Invocation(context.getTaskId(),request.path("messageId").textValue(),request.path("idempotencyKey").textValue(),requestFingerprint(payloadRequest));
+                JsonNode actual=source==null?null:source.replay(customerId,roleVersion,criteria.deepCopy(),invocation);
+                if(actual==null){
+                    var prepared=candidates.prepare(customerId,roleVersion,criteria.deepCopy());
+                    if(prepared==null)throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+                    var afterRead=management.workflowMatchProfile(customerId);
+                    if(roleVersion!=afterRead.roleVersion()||selected!=null&&!profile.equals(afterRead))
+                        throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+                    if(source==null){
+                        failure(result,"MATCHING_RECORD_NOT_READY","实际候选已核对并完成软偏好排序，正式匹配业务记录尚未接通","NONE");
+                    } else {
+                        var completion=source.completeOriginal(customerId,roleVersion,criteria.deepCopy(),prepared,invocation);
+                        actual=completion.payload();
+                        if(actual==null)throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+                        // 重放由实际账本校对原记录、逐套当前真源；新记录仍执行原精确候选验证。
+                        if(!completion.replayed())prepared.requireCompleted(json,actual);
+                    }
+                }
+                if(actual!=null){
                     var current=management.workflowMatchProfile(customerId);
                     if(roleVersion!=current.roleVersion()||selected!=null&&!profile.equals(current))
                         throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
                     MatchingHardCriteria.requireCompletedMatches(criteria,actual);
-                    prepared.requireCompleted(json,actual);
                     result.put("status","SUCCEEDED").set("payload",actual);
                     contracts.validateResponse(AGENT,ACTION,VERSION,request,result);
                 }

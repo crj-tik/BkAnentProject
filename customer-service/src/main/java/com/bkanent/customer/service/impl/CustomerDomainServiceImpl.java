@@ -36,6 +36,11 @@ public class CustomerDomainServiceImpl extends ServiceImpl<CustomerMapper, Custo
     }
 
     @Override
+    public long requireRecordMatchRole(CustomerEntity profile,String operation,String wideOperation){
+        return profileRoles.requireRead(profile,operation,wideOperation);
+    }
+
+    @Override
     public long requireWorkflowMatchRole(CustomerEntity profile) {
         return profileRoles.requireWorkflowMatch(profile);
     }

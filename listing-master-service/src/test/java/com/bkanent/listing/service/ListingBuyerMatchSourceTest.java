@@ -114,6 +114,16 @@ class ListingBuyerMatchSourceTest {
             assertThrows(RagException.class,()->read(f,rpc,execution(key,List.of("customer.match.own"),50,AuthorizationStatus.ACTIVE),query(refs,null)));
             assertThrows(RagException.class,()->read(f,rpc,execution(key,List.of("listing.read.all","customer.read.all"),50,AuthorizationStatus.ACTIVE),query(refs,null)));
             assertThrows(RagException.class,()->read(f,rpc,execution(key,List.of("customer.match.own","listing.read"),50,AuthorizationStatus.DISABLED),query(refs,null)));
+            long now=Instant.now().getEpochSecond();
+            var nonce=Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
+            var noCompanyContext=AuthzSignature.sign(new AuthorizationContext("42",10,1,"a".repeat(64),
+                    List.of("customer.match.own","listing.read.all"),"agent-service","parent-req","run-23","session-23",
+                    "b".repeat(64),"c".repeat(64),nonce,now,now+60,now+120,Map.of("BROKER",41L),"Ed25519",AUTH,null),key.getPrivate());
+            var noCompanyFresh=AuthzSignature.sign(new AuthzFreshness("42",10,1,AuthorizationStatus.ACTIVE,"a".repeat(64),
+                    now,now+30,nonce,"Ed25519",AUTH,null),key.getPrivate());
+            var noCompany=new Execution(noCompanyContext,noCompanyFresh);
+            assertEquals(RagErrorCode.AUTHENTICATION_FAILED,
+                    assertThrows(RagException.class,()->read(f,rpc,noCompany,query(refs,null))).code());
             var otherCompany=read(f,rpc,execution(key,List.of("customer.match.own","listing.read.all"),51,AuthorizationStatus.ACTIVE),query(refs,null));
             assertTrue(otherCompany.items().stream().allMatch(x->x.status()==ListingSourceStatus.NOT_ACCESSIBLE));
             var newer=request(good,query(refs,null));
@@ -121,7 +131,43 @@ class ListingBuyerMatchSourceTest {
                     "customer-service",RagOperation.READ,newer.requestId(),null,new RagSigningKey(KEY,"listing-master-service",null,Set.of(RagOperation.READ),SECRET.getBytes(StandardCharsets.UTF_8)),Instant.now()));
             assertEquals(1,f.jdbc.queryForObject("SELECT COUNT(*) FROM listing_signing_primary_hold",Integer.class));
             System.out.println("CUSTOMER23_REAL_LISTING_MYBATIS_PROSPECT_SIGNED_RECHECK_OFFLINE_SOLD_DELETED_APPROVED_STALE_REVOKED_OK");
+            // 当前真实 HTTP 权限签名 + 原房源精确复查，沿用同一真实 prospect H2 真源。
+            var currentAuth=httpAuthorization(key,List.of("customer.match.own","listing.read.all"),50);
+            var currentCheck=recordRead(rpc,currentAuth,query(refs,null));
+            assertEquals(statuses,currentCheck.items().stream().collect(java.util.stream.Collectors.toMap(
+                    item->item.listingRef().sourceId(),ListingSnapshotBatchReadItem::status)));
+            assertTrue(currentCheck.items().stream().filter(x->x.status()!=ListingSourceStatus.CURRENT).allMatch(x->x.snapshot()==null));
+            assertThrows(RagException.class,()->recordRead(rpc,httpAuthorization(key,List.of("listing.read.all","customer.read.all"),50),query(refs,null)));
+            assertThrows(RagException.class,()->recordRead(rpc,httpAuthorization(key,List.of("customer.match.own"),50),query(refs,null)));
+            var other=recordRead(rpc,httpAuthorization(key,List.of("customer.match.own","listing.read.all"),51),query(refs,null));
+            assertTrue(other.items().stream().allMatch(x->x.status()==ListingSourceStatus.NOT_ACCESSIBLE));
+            assertThrows(RuntimeException.class,()->new RagAuthorizedBuyerMatchRecordCheck(1,"not-a-check",33L,"customer.match.own",
+                    query(List.of(),null),AuthzCanonicalHash.signedResponseHash(currentAuth)));
+            System.out.println("CUSTOMER43_REAL_LISTING_HTTP_SIGNED_ORIGINAL_RECORD_ONLY_CURRENT_RECHECK_OK");
+
         }
+    }
+    private AuthzResponse httpAuthorization(KeyPair key,List<String> operations,long company){
+        long now=Instant.now().getEpochSecond();String nonce=Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
+        var identities=Map.of("BROKER",41L,AuthzContract.COMPANY_IDENTITY,company);
+        var snapshot=AuthzSignature.sign(new AuthorizationSnapshot("42",10,1,false,
+                operations.stream().filter(code->!AuthzOperationPolicy.isBaseline(code)).toList(),null,identities,"Ed25519",AUTH,null),key.getPrivate());
+        String hash=AuthzCanonicalHash.snapshotHash(snapshot);
+        var context=AuthzSignature.sign(new AuthorizationContext("42",10,1,hash,operations,"customer-service","record-http",
+                null,null,"b".repeat(64),"c".repeat(64),nonce,now,now+60,now+120,identities,"Ed25519",AUTH,null),key.getPrivate());
+        var freshness=AuthzSignature.sign(new AuthzFreshness("42",10,1,AuthorizationStatus.ACTIVE,hash,now,now+30,nonce,"Ed25519",AUTH,null),key.getPrivate());
+        return new AuthzResponse(snapshot,context,freshness);
+    }
+    private ListingBuyerMatchRead.Reply recordRead(ListingBusinessSourceRpcServiceImpl rpc,AuthzResponse authorization,ListingBuyerMatchRead.Query query){
+        String id=UUID.randomUUID().toString();long now=Instant.now().getEpochSecond();
+        var request=new RagAuthorizedBuyerMatchRecordCheck(1,id,33L,"customer.match.own",query,AuthzCanonicalHash.signedResponseHash(authorization));
+        String hash=RagCanonicalHash.requestHash(request);
+        var proof=RagRequestSigner.sign(new RagAuthEnvelope(1,KEY,"listing-master-service","customer-service",RagOperation.READ,
+                id,hash,RagActorMode.USER,"42",now,now+15,null,null),SECRET.getBytes(StandardCharsets.UTF_8));
+        var reply=rpc.buyerMatchRecordCheck(request,proof,authorization);
+        RagRequestSigner.verify(reply.proof(),RagCanonicalHash.buyerMatchReplyHash(hash,reply),"customer-service",RagOperation.READ,id,null,
+                new RagSigningKey(KEY,"listing-master-service",null,Set.of(RagOperation.READ),SECRET.getBytes(StandardCharsets.UTF_8)),Instant.now());
+        return reply;
     }
     private void seedApproved(ListingMybatisH2Fixture f,long id){
         String d=UUID.randomUUID().toString(),s=UUID.randomUUID().toString(),h=UUID.randomUUID().toString();

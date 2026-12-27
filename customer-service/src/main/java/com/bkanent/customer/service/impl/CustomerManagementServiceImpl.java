@@ -292,6 +292,17 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
     }
 
     @Override
+    public long requireMatchRecordRole(Long customerId) {
+        AuthzRequestScope.requireCurrent();
+        String operation=ReadAction.MATCH.requireOperation();
+        CustomerEntity buyer;
+        try { buyer=loadCustomer(customerId); }
+        catch(IllegalArgumentException absent){throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);}
+        return customerDomainService.requireRecordMatchRole(buyer,operation,
+                ReadAction.MATCH.acrossOwners(operation)?ReadAction.MATCH.all:null);
+    }
+
+    @Override
     public List<CustomerMatchResponse> matchListings(Long customerId) {
         // Resource ownership and the exact match operation are checked before external listing lookup.
         CustomerEntity customer = requireReadableCustomer(customerId, ReadAction.MATCH);

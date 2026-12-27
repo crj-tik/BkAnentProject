@@ -40,7 +40,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
-class SupervisorToolLoopGraphTest {
+public class SupervisorToolLoopGraphTest {
     private final ObjectMapper mapper = new ObjectMapper().findAndRegisterModules();
     private final SupervisorCapabilityCatalog catalog = mock(SupervisorCapabilityCatalog.class);
     private final SupervisorModelTurn model = mock(SupervisorModelTurn.class);
@@ -285,6 +285,143 @@ class SupervisorToolLoopGraphTest {
         }
         assertThat(captured.getAllValues().stream().filter(e->e.eventType().equals("supervisor.completed")).count()).isEqualTo(2);
         System.out.println("CUSTOMER31_CONTROLLED_ORIGINAL_GRAPH_APPROVAL_CALL_QUERY_EVENT_DISTINCT_FIVE_OUTCOMES_NO_SOURCE_COPY_OK");
+    }
+
+    /** 独立本地组合验收：真实原 Studio/Graph/账本，跨模块只传原 SDK 调用及获准原记录读回。 */
+    public static void verifyCustomer43Composition(
+            java.util.function.Function<Map<String,Object>,com.fasterxml.jackson.databind.JsonNode> bridge,
+            java.util.function.BiFunction<String,String,com.fasterxml.jackson.databind.JsonNode> detail) throws Exception {
+        var fixture=new SupervisorToolLoopGraphTest();
+        fixture.setup();
+        try{fixture.composedCustomer43(bridge,detail);}finally{fixture.cleanup();}
+    }
+
+    private void composedCustomer43(
+            java.util.function.Function<Map<String,Object>,com.fasterxml.jackson.databind.JsonNode> bridge,
+            java.util.function.BiFunction<String,String,com.fasterxml.jackson.databind.JsonNode> detail) throws Exception {
+        var transport=mock(com.bkanent.agent.client.SupervisedWorkflowTransport.class);
+        factory.setCustomerMatch(new CustomerMatchRunProjection(transport,store,mapper));
+        when(transport.customerMatchingConfigured()).thenReturn(true);
+        var entry=mock(AgentAuthorizationScope.Entry.class);
+        var authSession=mock(AuthorizationSession.class);
+        var context=mock(AuthorizationContext.class);
+        when(entry.session()).thenReturn(authSession);when(authSession.context()).thenReturn(context);
+        when(entry.requireActor(null)).thenReturn("123");
+        when(context.allowedOperations()).thenReturn(List.of("customer.match.own","listing.read"));
+        var activeRun=new java.util.concurrent.atomic.AtomicReference<String>();
+        var activeSession=new java.util.concurrent.atomic.AtomicReference<String>();
+        var scenario=new java.util.concurrent.atomic.AtomicReference<String>();
+        when(context.runId()).thenAnswer(ignored->activeRun.get());
+        when(context.sessionId()).thenAnswer(ignored->activeSession.get());
+        var credentials=mock(AgentRagCredentialLeaseStore.class);
+        when(credentials.openLease(anyString(),anyString())).thenAnswer(inv->AgentAuthorizationScope.open(entry));
+        factory.setRagCredentials(credentials);runner.setRagCredentials(credentials);
+        var extraction=new com.bkanent.agent.client.CustomerMatchDialogueCriteria(store,mapper);
+        when(transport.exchangeCustomerMatch(anyString(),anyString(),any())).thenAnswer(inv->{
+            com.fasterxml.jackson.databind.JsonNode raw=inv.getArgument(2);
+            var actual=extraction.enrich(raw);
+            // 这里只替代跨域传输；候选、持久记录及结果从实际 Customer SDK 返回。
+            return bridge.apply(Map.of("scenario",scenario.get(),"taskId",inv.<String>getArgument(0),
+                    "sessionId",inv.<String>getArgument(1),"request",actual));
+        });
+        var checkpoints=mock(com.bkanent.agent.workflow.GraphCheckpointStore.class);
+        when(checkpoints.load(anyString())).thenAnswer(inv->graph.lastStateOf(com.alibaba.cloud.ai.graph.RunnableConfig.builder()
+                .threadId(inv.getArgument(0)).build()).map(raw->OfficialGraphStateAdapters.toWorkflowState(raw.state(),mapper)));
+        var query=new com.bkanent.agent.service.SupervisorWorkflowQueryService(checkpoints,
+                mock(com.bkanent.agent.memory.MemoryStoreClient.class),mock(AgentPermissionService.class),mapper);
+        var ds=new org.springframework.jdbc.datasource.DriverManagerDataSource("jdbc:h2:mem:studio43-"+UUID.randomUUID()
+                +";MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1","sa","");
+        var jdbc=new org.springframework.jdbc.core.JdbcTemplate(ds);
+        try{
+            // 从 Agent 模块或 Customer 模块启动均使用同一原受管 Studio DDL。
+            var sql=java.nio.file.Path.of("../sql/migrations/20261015_studio_workspace.sql");
+            if(!java.nio.file.Files.isRegularFile(sql))sql=java.nio.file.Path.of("sql/migrations/20261015_studio_workspace.sql");
+            for(String statement:java.nio.file.Files.readString(sql).split(";"))
+                if(!statement.isBlank()&&!statement.stripLeading().startsWith("USE "))jdbc.execute(statement);
+            jdbc.execute("CREATE TABLE agent_event_audit(id BIGINT PRIMARY KEY,event_id VARCHAR(64),session_id VARCHAR(64))");
+            var repository=new com.bkanent.agent.studio.StudioRepository(jdbc,new org.springframework.jdbc.datasource.DataSourceTransactionManager(ds));
+            var async=mock(com.bkanent.agent.service.SupervisorAsyncWorkflowService.class);
+            when(async.submitWorkflow(any())).thenAnswer(inv->{
+                SupervisorTaskRequest admitted=inv.getArgument(0);activeRun.set(admitted.requestId());activeSession.set(admitted.sessionId());
+                assertThat(admitted.context()).containsEntry("requireApproval",true).containsKey("customerMatch");
+                var result=runner.execute(admitted);
+                return new com.bkanent.agent.model.distributed.SupervisorAsyncWorkflowCreateResponse(result.sessionId(),result.taskId(),
+                        "controlled-async-"+result.taskId(),result.status(),result.traceId());
+            });
+            var works=new com.bkanent.agent.studio.StudioWorkspaceService(repository,new com.bkanent.agent.studio.StudioJson(mapper),async,query,store,null);
+            var artifacts=mock(com.bkanent.agent.studio.StudioArtifactsService.class);
+            when(artifacts.list(anyString(),anyString(),isNull(),anyInt())).thenReturn(Map.of("items",List.of()));
+            var identity=mock(com.bkanent.agent.studio.StudioIdentity.class);when(identity.owner()).thenReturn("123");
+            var mvc=org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(
+                    new com.bkanent.agent.studio.StudioController(identity,works,artifacts,null,null))
+                    .setControllerAdvice(new com.bkanent.agent.studio.StudioExceptionHandler()).build();
+            String path="/agent/studio/v1/works";
+            var expected=Map.of("match","MATCHED","zero","NO_MATCH","wait","WAITING_HUMAN","failure","FAILED","denied","FAILED");
+            var runOutcomes=new LinkedHashMap<String,String>();
+            for(var item:expected.entrySet()){
+                scenario.set(item.getKey());
+                var create=mapper.createObjectNode().put("requestId","compose-create-"+item.getKey()).put("goal","受控原单匹配");
+                var workContext=create.putObject("context");
+                workContext.putArray("refs").addObject().put("type","customer").put("id","denied".equals(item.getKey())?"2":"1");
+                workContext.putObject("criteria");
+                var created=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path)
+                        .contentType("application/json").content(create.toString()))
+                        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
+                String work=mapper.readTree(created.getContentAsByteArray()).at("/data/workId").asText();
+                var input=mapper.createObjectNode().put("requestId","compose-call-"+item.getKey()).put("mode","NEW")
+                        .put("message","wait".equals(item.getKey())?"需要匹配房源":"行政区编码440106，预算不超过100万")
+                        .put("expectedContextRevision",1).put("action","customer.listings.match");
+                input.putArray("baseArtifactRefs");
+                var accepted=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path+"/"+work+"/runs")
+                        .contentType("application/json").content(input.toString()))
+                        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
+                var initial=mapper.readTree(accepted.getContentAsByteArray()).path("data");
+                assertThat(initial.path("rawStatus").asText()).isEqualTo("WAITING_USER_APPROVAL");
+                String run=initial.path("runId").asText(),sessionId=initial.path("sessionId").asText();
+                var approval=state(run).pendingApproval;
+                assertThat(store.find(run,CustomerMatchRunProjection.CALL).status()).isEqualTo("PENDING");
+                var response=runner.resume(new com.bkanent.common.agent.ApprovalCallbackRequest(approval.approvalId(),run,sessionId,
+                        com.bkanent.common.agent.ApprovalStatus.APPROVED,"123",null,"trace",approval.subjectVersion()));
+                String outcome=item.getValue();runOutcomes.put(run,outcome);
+                String status=switch(outcome){case "MATCHED","NO_MATCH"->"COMPLETED";case "WAITING_HUMAN"->"WAITING_USER_INPUT";default->"FAILED";};
+                assertThat(response.status()).as(item.getKey()).isEqualTo(status);
+                var projected=(com.fasterxml.jackson.databind.JsonNode)mapper.valueToTree(response.governanceMetadata().get("customerMatch"));
+                assertThat(projected.path("outcome").asText()).isEqualTo(outcome);
+                var reread=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(path+"/"+work))
+                        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
+                var active=mapper.readTree(reread.getContentAsByteArray()).at("/data/activeRun");
+                assertThat(active.path("runId").asText()).isEqualTo(run);
+                assertThat(active.path("rawStatus").asText()).isEqualTo(status);
+                assertThat(active.path("customerMatch")).isEqualTo(projected);
+                assertThat(active.at("/customerMatchCall/status").asText()).isEqualTo("COMPLETED");
+                assertThat(query.findWorkflow(run,"123").orElseThrow().workflowStatus()).isEqualTo(status);
+                assertThat(mapper.readTree(store.find(run,CustomerMatchRunProjection.CALL).result())).isEqualTo(projected);
+                if("COMPLETED".equals(status)){
+                    var original=detail.apply(run,sessionId);
+                    assertThat(original.path("outcome").asText()).isEqualTo(outcome);
+                    assertThat(original.path("matchRecordId").asText()).startsWith("match-");
+                    assertThat(original.path("matches").size()).isEqualTo(projected.path("candidateCount").asInt());
+                    assertThat(active.toString()).doesNotContain(original.path("matchRecordId").asText(),"effectiveCriteria");
+                }else{
+                    assertThat(projected.has("candidateCount")).isFalse();
+                    if("denied".equals(item.getKey()))assertThat(projected.path("code").asText()).isEqualTo("PERMISSION_DENIED");
+                    if("failure".equals(item.getKey()))assertThat(projected.path("code").asText()).isEqualTo("DEPENDENCY_UNAVAILABLE");
+                }
+            }
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM studio_run",Integer.class)).isEqualTo(5);
+            verify(transport,times(5)).exchangeCustomerMatch(anyString(),anyString(),any());
+            verifyNoInteractions(model);
+            var captured=org.mockito.ArgumentCaptor.forClass(com.bkanent.common.agent.SessionStreamEvent.class);
+            verify(events,atLeast(1)).publish(captured.capture());
+            for(var item:runOutcomes.entrySet()){
+                String type=switch(item.getValue()){case "MATCHED","NO_MATCH"->"supervisor.completed";case "WAITING_HUMAN"->"supervisor.waiting_user_input";default->"supervisor.failed";};
+                var observed=captured.getAllValues().stream().filter(event->item.getKey().equals(event.taskId())&&type.equals(event.eventType())).toList();
+                assertThat(observed).hasSize(1);
+                assertThat(mapper.valueToTree(observed.get(0).metadata().get("customerMatch")).path("outcome").asText()).isEqualTo(item.getValue());
+            }
+            assertThat(captured.getAllValues().stream().filter(e->"supervisor.completed".equals(e.eventType())).count()).isEqualTo(2);
+            System.out.println("CUSTOMER31_COMPOSED_REAL_STUDIO_GRAPH_CUSTOMER_SDK_H2_RECORD_FIVE_OUTCOMES_CURRENT_DETAIL_OK");
+        }finally{jdbc.execute("SHUTDOWN");}
     }
 
     @Test

@@ -36,16 +36,23 @@ public final class ListingBuyerMatchSource {
     }
     public ListingBuyerMatchRead.Reply read(RagContextAuthorizedBuyerMatchReadRequest request,Supplier<AuthRagPrincipal> scope){
         if(request==null||scope==null)throw new RagException(RagErrorCode.INVALID_ARGUMENT);
+        return read(request.requestId(),request.query(),request.authorizationContext().companyId(),scope);
+    }
+    public ListingBuyerMatchRead.Reply recordCheck(String requestId,ListingBuyerMatchRead.Query query,Long company,Supplier<AuthRagPrincipal> scope){
+        if(query==null||!query.check()||company==null||company<=0)throw new RagException(RagErrorCode.INVALID_ARGUMENT);
+        return read(requestId,query,company,scope);
+    }
+    private ListingBuyerMatchRead.Reply read(String requestId,ListingBuyerMatchRead.Query query,Long company,Supplier<AuthRagPrincipal> scope){
         try{
             var principal=scope.get();
+            // 保留旧 A2A 缺公司事实先走原签名/范围拒绝，不在验证前拆箱。
+            if(company==null||company<=0)throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
             if(!"legacy-local".equals(properties.getProvider()))throw unavailable();
-            var query=request.query();
             var criteria=json.createObjectNode().put("budgetUpperYuan",query.budgetUpperYuan());
             criteria.putArray("regionRefs").add(query.districtCode());
             if(query.bedrooms()!=null||query.livingRooms()!=null){
                 criteria.set("exactLayout",new MatchingHardCriteria.Layout(query.bedrooms(),query.livingRooms()).toJson(json));
             }
-            long company=request.authorizationContext().companyId();
             List<ListingSnapshotBatchReadItem> items=new ArrayList<>();
             String next=null;
             if(query.check()){
@@ -79,7 +86,7 @@ public final class ListingBuyerMatchSource {
             var current=scope.get();
             if(!principal.userId().equals(current.userId())||principal.permissionRevision()!=current.permissionRevision()
                     ||principal.credentialEpoch()!=current.credentialEpoch())throw new RagException(RagErrorCode.FORBIDDEN);
-            return new ListingBuyerMatchRead.Reply(request.requestId(),items,next);
+            return new ListingBuyerMatchRead.Reply(requestId,items,next);
         }catch(RagException rejected){throw rejected;}
         catch(RuntimeException failure){throw unavailable();}
     }

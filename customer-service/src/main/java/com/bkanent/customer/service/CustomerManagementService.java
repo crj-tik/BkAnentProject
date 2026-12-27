@@ -69,6 +69,7 @@ public interface CustomerManagementService {
     record WorkflowMatchProfile(long roleVersion,String region,String layout,
             java.math.BigDecimal budgetMin,java.math.BigDecimal budgetMax) {}
     WorkflowMatchProfile workflowMatchProfile(Long customerId);
+    long requireMatchRecordRole(Long customerId);
 
 
     /**

@@ -45,8 +45,39 @@ public final class ListingBuyerMatchClient {
         try {reply=source.buyerMatchRead(request,envelope);}
         catch(RagException rejected){throw rejected;}catch(RuntimeException failure){throw unavailable();}
         lease.verify();
+        verifyReply(reply,id,hash,context.actorId(),now,expires);
+        lease.verify();return reply;
+    }
+
+    ListingBuyerMatchRead.Reply readRecord(long customerId,ListingBuyerMatchRead.Query query){
+        var authorization=com.bkanent.common.authz.AuthzRequestScope.requireCurrent();
+        var context=authorization.context();
+        String operation=com.bkanent.common.authz.AuthzRequestScope.hasOperation("customer.match.all")?"customer.match.all":"customer.match.own";
+        com.bkanent.common.authz.AuthzRequestScope.requireOperation(operation);
+        com.bkanent.common.authz.AuthzRequestScope.requireOperation(com.bkanent.common.authz.AuthzRequestScope.hasOperation("listing.read.all")?"listing.read.all":"listing.read");
+        if(!query.check()||context.companyId()==null||context.companyId()<=0)throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        if(source==null||secret==null||secret.getBytes(StandardCharsets.UTF_8).length<32)throw unavailable();
+        long now=Instant.now().getEpochSecond(),expires=Math.min(context.expiresAtEpochSecond(),
+                Math.min(context.runHardDeadlineEpochSecond(),authorization.freshness().notAfterEpochSecond()));
+        if(expires<=now)throw new RagException(RagErrorCode.AUTHENTICATION_EXPIRED);
+        String id=UUID.randomUUID().toString();
+        var request=new RagAuthorizedBuyerMatchRecordCheck(1,id,customerId,operation,query,
+                com.bkanent.common.authz.AuthzCanonicalHash.signedResponseHash(authorization));
+        String hash=RagCanonicalHash.requestHash(request);
+        var envelope=RagRequestSigner.sign(new RagAuthEnvelope(1,keyId,"listing-master-service","customer-service",
+                RagOperation.READ,id,hash,RagActorMode.USER,context.actorId(),now,expires,null,null),secret.getBytes(StandardCharsets.UTF_8));
+        ListingBuyerMatchRead.Reply reply;
+        try {reply=source.buyerMatchRecordCheck(request,envelope,authorization);}
+        catch(RagException rejected){throw rejected;}catch(RuntimeException failure){throw unavailable();}
+        com.bkanent.common.authz.AuthzRequestScope.requireCurrent();
+        verifyReply(reply,id,hash,context.actorId(),now,expires);
+        com.bkanent.common.authz.AuthzRequestScope.requireCurrent();
+        return reply;
+    }
+
+    private void verifyReply(ListingBuyerMatchRead.Reply reply,String id,String hash,String actor,long now,long expires){
         if(reply==null||!id.equals(reply.requestId())||reply.proof()==null
-                ||reply.proof().actorMode()!=RagActorMode.USER||!context.actorId().equals(reply.proof().actorId())
+                ||reply.proof().actorMode()!=RagActorMode.USER||!actor.equals(reply.proof().actorId())
                 ||reply.proof().expiresAtEpochSecond()>expires)throw unavailable();
         RagRequestSigner.verify(reply.proof(),RagCanonicalHash.buyerMatchReplyHash(hash,reply),"customer-service",RagOperation.READ,id,null,
                 new RagSigningKey(keyId,"listing-master-service",null,Set.of(RagOperation.READ),secret.getBytes(StandardCharsets.UTF_8)),Instant.now());
@@ -58,7 +89,6 @@ public final class ListingBuyerMatchClient {
                     ||snapshot.observedAt().getEpochSecond()<now||snapshot.observedAt().getEpochSecond()>Instant.now().getEpochSecond()+1)
                 throw unavailable();
         }
-        lease.verify();return reply;
     }
     private static RagException unavailable(){return new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);}
 }

@@ -57,6 +57,29 @@ public class ListingBusinessSourceRpcServiceImpl implements ListingBusinessSourc
     }
 
     @Override
+    public com.bkanent.common.listing.ListingBuyerMatchRead.Reply buyerMatchRecordCheck(
+            com.bkanent.common.rag.RagAuthorizedBuyerMatchRecordCheck request,RagAuthEnvelope authentication,AuthzResponse authorization){
+        if(!authorizationProperties.isEnabled()||request==null||authentication==null||authorization==null
+                ||!"customer-service".equals(authentication.callerService()))throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
+        if(buyerMatchSource==null)throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+        try(var ignored=identity.openAuthorizedBusinessSourceScope(request,request.requestId(),request.authorizationEvidenceHash(),
+                authentication,authorization,authorizationProperties.decodedAuthorityPublicKeys())){
+            var ctx=authorization.context();
+            if(ctx.companyId()==null||ctx.companyId()<=0||authentication.expiresAtEpochSecond()>ctx.expiresAtEpochSecond()
+                    ||authentication.expiresAtEpochSecond()>ctx.runHardDeadlineEpochSecond()
+                    ||authentication.expiresAtEpochSecond()>authorization.freshness().notAfterEpochSecond())
+                throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
+            if(!com.bkanent.common.authz.AuthzRequestScope.hasOperation(request.matchOperation()))
+                throw new RagException(RagErrorCode.FORBIDDEN);
+            var reply=buyerMatchSource.recordCheck(request.requestId(),request.query(),ctx.companyId(),()->{
+                com.bkanent.common.authz.AuthzRequestScope.requireOperation(request.matchOperation());
+                return identity.requireReader(null);
+            });
+            return identity.signBuyerMatchReply(reply,authentication);
+        }
+    }
+
+    @Override
     public ListingBusinessResponse<ListingSourceSnapshot> search(
             RagAuthorizedListingBusinessSearchRequest request, RagAuthEnvelope authentication,
             AuthzResponse authorization) {

@@ -45,7 +45,7 @@ final class CustomerProfileRoleStore {
         current(profile);
     }
 
-    void requireRead(CustomerEntity profile, String operation, String wideOperation) {
+    long requireRead(CustomerEntity profile, String operation, String wideOperation) {
         Role role = current(profile);
         AuthzRequestScope.requireUserOrLegacyBrokerOwnership(role.owner(), role.broker(), operation, wideOperation);
         if ("customer.match.own".equals(operation) || "customer.match.all".equals(operation))
@@ -53,6 +53,7 @@ final class CustomerProfileRoleStore {
                     AuthzRequestScope.businessIdentity("BROKER"),
                     AuthzRequestScope.businessIdentity(AuthzContract.COMPANY_IDENTITY),
                     wideOperation!=null && AuthzRequestScope.hasOperation(wideOperation));
+        return role.version();
     }
 
     long requireWorkflowMatch(CustomerEntity profile) {
