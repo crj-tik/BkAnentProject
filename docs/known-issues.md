@@ -3399,7 +3399,9 @@ Auth、Gateway Docker readiness 均为健康；运行容器实际装载的 Auth/
 - **复现**　2026-12-22 在默认工作台执行 `mvn -o -f rag-service/pom.xml package`，493 项中 `RagVersionedDeploymentConfigurationTest` 报缺少 `/workspace/rag-service/docker-compose.yml`。该单测从 Maven 多模块根目录读取主 Compose，另需 Agent、Listing、Memory 和 RAG 的两层配置。工作台只挂载受限输入，单模块启动的根目录也不同。
 - **复测入口**　在宿主仓库根目录用 `mvn -o -gs .mvn-settings.xml -s .mvn-settings.xml -pl rag-service -am package` 做完整模块回归，保留原断言。工作台继续运行默认契约套件或独立的 T05 评测，不挂载其他业务目录。关联 LR-552、LR-553。
 
-## KI-425 [OPEN·阻塞 T05-DEV] 同条件真实双路回放出现向量和重排顺序差异
+## KI-425 [OPEN·历史配置仍漂移，千问 2560 维通过 T05-DEV] 同条件真实双路回放出现向量和重排顺序差异
+
+- **2026-12-27 千问第三次实测**　[同题三组对照和双授权回放](rag-t05-dev-r01-qwen03.md)用工具 `f0053173`、`42fb63da` 验证。1024 维 Base64 仍有 1/20 次返回不同的原始字节，复现此前的两组向量。排除仅由客户端十进制解析导致。2560 维 Base64 在 20 次对照和四轮实测中均未见漂移，原门槛通过。该条件解除 T05-DEV 阻塞，默认 1024 维和历史硅基流动配置仍未解决，供应商内部原因未确定。关联 LR-581。
 
 - **2026-12-27 千问第二次实测**　[独立数值核验](rag-t05-dev-r01-qwen02.md)复现 `dev-unclear-12` 漂移。旧授权两轮通过，版本化第二轮第 77 题与本批首次相比，千问原始响应的数值摘要不同，941 维的 float32 值变化。两种独立解析都与原客户端一致。第 949 次调用后自动停止，异常向量未进入 Milvus。等待可复现的服务条件，未放宽门槛。关联 LR-580。
 
