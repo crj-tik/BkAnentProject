@@ -12,6 +12,7 @@ import unittest
 
 tool = runpy.run_path(str(Path(__file__).with_name("r01-t05.py")))
 audit = runpy.run_path(str(Path(__file__).with_name("r01-t05-audit.py")))
+qwen = runpy.run_path(str(Path(__file__).with_name("r01-t05-qwen.py")))
 
 
 class T05PermitTest(unittest.TestCase):
@@ -27,6 +28,17 @@ class T05PermitTest(unittest.TestCase):
         for key in self.record:
             with self.subTest(key=key), self.assertRaises(SystemExit):
                 tool["permit"]({k: v for k, v in self.record.items() if k != key}, self.sha, 100)
+
+    def test_qwen_requires_approved_pair_project_and_remaining_budget(self):
+        record = self.record | dict(project="bk-rag-dev-r01-t05-qwen01", provider="qwen",
+                                    verifiedPair=qwen["PAIR"] + ("." + "a"*64)*2,
+                                    execution=qwen["EXECUTION"], previousAttempts=4, maxAttempts=1296)
+        check = lambda row: qwen["permit"](row, record["project"], self.sha, 100)
+        self.assertEqual("1296", check(record)[3])
+        for change in (dict(project="bk-rag-dev-r01"), dict(verifiedPair=qwen["PAIR"]), dict(maxAttempts=1297),
+                       dict(previousAttempts=0), dict(provider="other"), dict(execution="x"), dict(freeQuota=1)):
+            with self.subTest(change=change), self.assertRaises(SystemExit):
+                check(record | change)
 
     def test_no_truthy_strings_traversal_or_revision_and_budget_drift(self):
         for change in (dict(lag="true"), dict(embedding=1), dict(maxAttempts=True), dict(maxAttempts=1301),
@@ -198,11 +210,35 @@ class T05AuditTest(unittest.TestCase):
         add(2, "OUTPUT", size=2, scoresSha256=sha256(struct.pack(">dd", .6, .8)).hexdigest(), nanos=7)
         return events
 
-    def parse_calls(self, events):
+    def parse_calls(self, events, qwen_mode=False):
         lines = "".join(json.dumps(e) + "\n" for e in events)
         with patch.object(Path, "read_text", return_value="t EMBED_QUERY 100\nt RERANK_QUERY 300\n"), \
                 patch.object(Path, "open", return_value=io.StringIO(lines)):
-            return audit["call_log"](Path("."), 1300)
+            return audit["call_log"](Path("."), 1300, qwen_mode)
+
+    def test_qwen_checks_target_and_request_response_link_without_accepting_old_calls(self):
+        self.assertEqual(qwen["TARGET"], audit["QWEN_TARGET"])
+        self.assertEqual(qwen["EXECUTION"], audit["QWEN_EXECUTION"])
+        events = self.calls()
+        with self.assertRaisesRegex(ValueError, "CALL_MODEL"):
+            self.parse_calls(events, True)
+        for row in events:
+            if row["phase"] == "REQUEST":
+                row.update(model=qwen["MAPPING"][row["model"]], clientRequestId=str(row["callId"]))
+            if row["phase"] == "OUTPUT":
+                row.update(clientRequestId=str(row["callId"]), responseSha256="a"*64,
+                           responseIdSha256=str(row["callId"])*64)
+            if row["phase"] == "MILVUS_REQUEST":
+                row.update(collection=qwen["TARGET"])
+        self.parse_calls(events, True)
+        with self.assertRaisesRegex(ValueError, "CALL_MODEL"):
+            self.parse_calls(events)
+        for index, change in ((2, dict(clientRequestId="other")), (3, dict(collection="old")),
+                              (-1, dict(responseSha256="")), (-1, dict(responseIdSha256="1"*64))):
+            modified = deepcopy(events)
+            modified[index].update(change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.parse_calls(modified, True)
 
     def test_call_chain_is_bound_to_original_model_output_and_sdk_parameters(self):
         calls, summary = self.parse_calls(self.calls())

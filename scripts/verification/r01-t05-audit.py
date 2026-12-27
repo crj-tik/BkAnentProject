@@ -14,6 +14,8 @@ DEV = "56160bc5ce5edfed6eca5cd975408d8c3288302a089dd03b056287f8dba4d277"
 STAGES = ("RECALL", "RERANK", "RETURN")
 MODEL_EVIDENCE = "sha256-f32be-v1"
 CALL_EVIDENCE = "sha256-f32be-milvus-v2"
+QWEN_EXECUTION = "505e0954be99c0991f370680b8eb319d3514d8c9152ef704dac934edd5954c87"
+QWEN_TARGET = "rag_qwen37_v1_" + sha256(b"listing.knowledge").hexdigest()
 SCORES = {"KEYWORD": "keyword", "VECTOR": "vector", "RECALL": "fusion",
           "RERANK": "rawRerank", "RETURN": "rawRerank"}
 
@@ -107,12 +109,13 @@ def valid_hash(value):
     return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value)
 
 
-def validate_call(call, line):
+def validate_call(call, line, qwen=False):
     req = call["REQUEST"]
     purpose = req["purpose"]
     embedding = purpose.startswith("EMBED_")
+    pair = ("qwen3.7-text-embedding", "qwen3.7-text-rerank") if qwen else ("BAAI/bge-m3", "BAAI/bge-reranker-v2-m3")
     require(purpose in {"EMBED_PROBE", "EMBED_DOCUMENT", "EMBED_QUERY", "RERANK_QUERY", "RERANK_PROBE"}
-            and req["model"] == ("BAAI/bge-m3" if embedding else "BAAI/bge-reranker-v2-m3"), "CALL_MODEL")
+            and req["model"] == pair[0 if embedding else 1], "CALL_MODEL")
     require(line.split()[1:] == [purpose, str(req["requestBytes"])] and req["requestBytes"] > 0
             and valid_hash(req["requestSha256"]), "CALL_BUDGET")
     phases = ["REQUEST", "HTTP", "OUTPUT"]
@@ -121,6 +124,10 @@ def validate_call(call, line):
     require(list(call) == phases, "INCOMPLETE_CALL")
     require(200 <= call["HTTP"]["httpStatus"] < 300 and call["HTTP"]["nanos"] >= 0, "HTTP_FAILURE")
     out = call["OUTPUT"]
+    if qwen:
+        require(req.get("clientRequestId") and req["clientRequestId"] == out.get("clientRequestId")
+                and valid_hash(out.get("responseIdSha256")) and valid_hash(out.get("responseSha256")),
+                "QWEN_RESPONSE")
     require(valid_hash(out.get("vectorSha256" if embedding else "scoresSha256")) and out["nanos"] >= 0
             and (out["size"] == 1024 if embedding else 1 <= out["size"] <= 200), "CALL_OUTPUT")
     if purpose.endswith("_QUERY"):
@@ -128,7 +135,8 @@ def validate_call(call, line):
     if purpose == "EMBED_QUERY":
         sdk, result = call["MILVUS_REQUEST"], call["MILVUS_RESULT"]
         require(sdk["vectorSha256"] == out["vectorSha256"], "MILVUS_VECTOR")
-        require(sdk["database"] == "default" and sdk["collection"] == "rag_listing_knowledge_sf_bge_m3_v1"
+        collection = QWEN_TARGET if qwen else "rag_listing_knowledge_sf_bge_m3_v1"
+        require(sdk["database"] == "default" and sdk["collection"] == collection
                 and sdk["field"] == "embedding" and sdk["metric"] == "COSINE" and sdk["topK"] == 100
                 and sdk["consistency"] and all(sdk[k] is None or valid_hash(sdk[k])
                                               for k in ("paramsSha256", "filterSha256")), "MILVUS_SETTINGS")
@@ -138,7 +146,7 @@ def validate_call(call, line):
                 and valid_hash(result["idsSha256"]) and valid_hash(result["scoresSha256"]), "MILVUS_STATUS")
 
 
-def call_log(directory, budget):
+def call_log(directory, budget, qwen=False):
     attempts = (directory / "models.log").read_text(encoding="utf-8").splitlines()
     require(0 < len(attempts) <= budget <= 1300, "CALL_LIMIT")
     calls, by_rpc = {}, defaultdict(list)
@@ -156,9 +164,15 @@ def call_log(directory, budget):
     require(len(calls) == len(attempts), "CALL_COUNT")
     # 同用途、相同实际请求字节分组。只打印聚合数量，平台追踪号留在本机。
     counts, groups = Counter(), defaultdict(lambda: defaultdict(list))
+    clients, responses = set(), set()
     for call, line in zip(calls.values(), attempts):
-        validate_call(call, line)
+        validate_call(call, line, qwen)
         req, out = call["REQUEST"], call["OUTPUT"]
+        if qwen:
+            require(req["clientRequestId"] not in clients and out["responseIdSha256"] not in responses,
+                    "QWEN_DUPLICATE_ID")
+            clients.add(req["clientRequestId"])
+            responses.add(out["responseIdSha256"])
         purpose = req["purpose"]
         counts[purpose] += 1
         groups[purpose][req["requestSha256"]].append(out.get("vectorSha256") or out["scoresSha256"])
@@ -287,7 +301,7 @@ def audit(root, mode):
     schema = settings.get("modelEvidence")
     models = dict(schema=schema, embedding={}, rerank={}) if schema is not None else None
     if schema == CALL_EVIDENCE:
-        calls, models["window"] = call_log(root.parent, settings["budget"])
+        calls, models["window"] = call_log(root.parent, settings["budget"], settings.get("execution") == QWEN_EXECUTION)
         models["milvus"] = {}
     condition = sha256(config.read_bytes()).hexdigest() + "-" + mode
     loaded = read(root / "loaded.json")

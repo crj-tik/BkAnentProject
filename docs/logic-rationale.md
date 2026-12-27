@@ -5001,3 +5001,11 @@
 **根因**　向量接口使用 `compatible-mode`，重排接口使用 `compatible-api` 及复数 `reranks`。修改一个 SDK 全局地址无法同时表达两条协议，且可能干扰其他服务的模型调用。同维度不证明可混用，旧分数阈值和原版验收证据无法转移。托管服务不提供自部署制品摘要，按实际响应模型和数值确认，禁止伪造制品版本或漂移后自动换供应商。
 
 **位置与关联**　`ListingModelPlan`、`PairedRagModels`、`ListingModelSwitch`、`RagRuntimeConfiguration`、`ListingRestartAudit`、`QwenModelsTest` 和 `QwenSpaceSwitchTest`。见[切换与回退](rag-qwen-models.md)。关联 LR-540、LR-541、LR-575～577、KI-425、KI-436。
+
+## LR-579 千问的 T05 开发组单独冻结运行映射
+
+**结论**　固定原版 A、开发组清单和回放器版本，只在测试类路径接入千问客户端。两轮逐题核对仍由原计分器执行。用模型请求编号关联响应标识摘要、响应体摘要、向量或原分摘要，并将向量摘要关联到实际 Milvus 查询。探针计入总量。
+
+**根因**　A 的受管客户端和审计工具只识别原供应商。直接切换地址会错用协议、评分版本及旧集合。兼容检查引用的评分常量会被 Java 编译器内联，需用同一份原始测试源重编。跨供应商不能共享两轮结论。
+
+**位置与关联**　`scripts/verification/r01-t05-qwen.py`、`R01T05Qwen.java`、`r01-t05-audit.py`、`test_r01_t05.py`。关联 LR-578、KI-425。
