@@ -58,6 +58,22 @@ public class CustomerDemandRuntimeService {
         if(head==null||!MatchingDemandRuntime.referenceOnly(request))return null;
         var ref=MatchingDemandRuntime.previousReference(request);
         var marker=MatchingDemandRuntime.reopenReference(request);
+        if(marker!=null&&marker.value().startsWith("history-demand:")){
+            // 新版只能由当前同客户真实上一匹配证明，旧版已失效不得自动选择新版本。
+            if(formal.version()!=marker.formalVersion()||formal.version()<=ref.baseline()||head.company()!=key.company()
+                    ||head.customer()!=customer||head.role()!=role||ref.role()!=role)throw conflict();
+            var own=byRun(key);
+            boolean exactHead=head.revision()==ref.revision()&&head.baseline()==ref.baseline();
+            boolean replay=own!=null&&own.revision()==ref.revision()+1&&head.revision()==own.revision()&&head.baseline()==formal.version();
+            if(!exactHead&&!replay)throw conflict();
+            var prior=byRevision(key,ref.revision());String previous=request.at("/runtime/previousRunId").textValue();
+            if(prior==null||previous==null||previous.equals(key.run())||!previous.equals(prior.run())||!MatchingDemandRuntime.reference(prior.criteria()).equals(ref))throw conflict();
+            requirePriorMatchRecord(key,customer,role,prior);
+            var records=jdbc.queryForList("SELECT record_id FROM customer_match_record WHERE actor_id=? AND company_id=? AND session_id=? AND run_id=? AND customer_id=? AND role_version=?",
+                    String.class,key.actor(),key.company(),key.session(),prior.run(),customer,role);
+            if(records.size()!=1||!records.get(0).equals("match-"+marker.closureId()))throw conflict();
+            return new BaselineTransition(ref.baseline(),formal.version(),ref.revision(),prior.run(),marker.closureId());
+        }
         var rows=jdbc.query("""
             SELECT baseline_version,demand_version,runtime_revision,source_run_id,closure_id FROM customer_demand_commit_receipt
             WHERE actor_id=? AND session_id=? AND company_id=? AND customer_id=? AND role_version=? AND runtime_revision=? FOR UPDATE

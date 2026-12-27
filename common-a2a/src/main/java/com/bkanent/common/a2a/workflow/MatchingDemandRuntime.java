@@ -16,7 +16,7 @@ public final class MatchingDemandRuntime {
     static final List<String> FIELDS=List.of("regionRefs","budgetUpperYuan","exactLayout","preferredLayout","preferredArea");
     private static final Pattern REF=Pattern.compile("runtime:([1-9][0-9]{0,18}):([1-9][0-9]{0,18}):([1-9][0-9]{0,18}):([a-f0-9]{64})");
     public record Reference(long baseline,long role,long revision,String value){}
-    private static final Pattern REOPEN=Pattern.compile("(closure-reopen|demand-rebase):([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}):([1-9][0-9]{0,18})");
+    private static final Pattern REOPEN=Pattern.compile("(closure-reopen|demand-rebase|history-demand):([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}):([1-9][0-9]{0,18})");
     public record ReopenReference(String closureId,long formalVersion,String value,boolean completedClosure) {}
 
     /** 专用明确重开信号仍须由 Customer 对实际已完成结束回执和当前正式版本校验。 */
@@ -24,7 +24,7 @@ public final class MatchingDemandRuntime {
         ReopenReference found=null;
         for(var node:request.at("/criteria/provenanceRefs")){
             String text=node.textValue();
-            if(text==null||(!text.startsWith("closure-reopen:")&&!text.startsWith("demand-rebase:")))continue;
+            if(text==null||(!text.startsWith("closure-reopen:")&&!text.startsWith("demand-rebase:")&&!text.startsWith("history-demand:")))continue;
             var matcher=REOPEN.matcher(text);
             if(found!=null||!matcher.matches()||!referenceOnly(request))throw invalid();
             try{found=new ReopenReference(matcher.group(2),Long.parseLong(matcher.group(3)),text,"closure-reopen".equals(matcher.group(1)));}

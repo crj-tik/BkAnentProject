@@ -285,6 +285,7 @@ class CustomerMatchingA2aTest {
             // 下列是同官方入口的真实权威H2持久账，不再用受控成功记录生成器。
             container.destroySingleton("controlledCompletedFacts");
             var records=new CustomerMatchRecordService(jdbc,json,management,client);
+            org.springframework.test.util.ReflectionTestUtils.setField(records,"demands",baseline);
             var txProxy=new org.springframework.transaction.interceptor.TransactionProxyFactoryBean();
             txProxy.setTarget(records);txProxy.setProxyTargetClass(true);
             txProxy.setTransactionManager(new org.springframework.jdbc.datasource.DataSourceTransactionManager(jdbc.getDataSource()));
@@ -750,12 +751,90 @@ class CustomerMatchingA2aTest {
                         assertEquals(200,response.getStatus());return json.readTree(response.getContentAsByteArray()).path("data");
                     }catch(Exception failure){throw new IllegalStateException(failure);}
                 };
+                java.util.function.BiFunction<String,String,JsonNode> historicalDetail=(run,sessionId)->{
+                    try(var scope=recordReadScope(authority,"123",41L,50L,List.of("customer.match.own","listing.read"))){
+                        recordCheckMode.set("STALE");
+                        var resp=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/customers/matching-records/"+run+"/history")
+                            .param("sessionId",sessionId)).andReturn().getResponse();
+                        assertEquals(200,resp.getStatus());return json.readTree(resp.getContentAsByteArray()).path("data");
+                    }catch(Exception failure){throw new IllegalStateException(failure);}
+                };
                 Class.forName("com.bkanent.agent.orchestration.SupervisorToolLoopGraphTest")
-                        .getMethod("verifyCustomer43Composition",java.util.function.Function.class,java.util.function.BiFunction.class,java.util.function.BiFunction.class)
-                        .invoke(null,actualSdk,actualDetail,runtimeDetail);
-                expectedRows+=4;
+                        .getMethod("verifyCustomer43Composition",java.util.function.Function.class,java.util.function.BiFunction.class,java.util.function.BiFunction.class,java.util.function.BiFunction.class)
+                        .invoke(null,actualSdk,actualDetail,runtimeDetail,historicalDetail);
+                expectedRows+=5;
                 assertEquals(expectedRows,jdbc.queryForObject("SELECT COUNT(*) FROM customer_match_record",Integer.class));
             }
+            mode.set("CANDIDATES");
+            String historicalSession="historic-session", historicalRun="historic-match-original";
+            var historical=runtimeRequest(historicalRun,0,null);
+            historical.withObject("/payload").putObject("criteria").put("budgetUpperYuan","3000000").putArray("regionRefs").add("440106");
+            var historicalResult=sendOriginal(official,authority,agent,historical,"customer.match.own",true,historicalSession,"historic-sdk");
+            assertEquals("SUCCEEDED",historicalResult.path("status").asText());expectedRows++;
+            var previousRecord=historicalResult.path("payload");assertEquals("MATCHED",previousRecord.path("outcome").asText());
+            var historicalRef=com.bkanent.common.a2a.workflow.MatchingDemandRuntime.reference(previousRecord.path("effectiveCriteria"));
+            String differentSession="historic-later-formal",differentRun="historic-later-confirmed";
+            var newer=runtimeRequest(differentRun,0,null);
+            newer.withObject("/payload").putObject("criteria").put("budgetUpperYuan","3600000").putArray("regionRefs").add("440106");
+            var newerMatch=sendOriginal(official,authority,agent,newer,"customer.match.own",true,differentSession,"newer-sdk");
+            assertEquals("SUCCEEDED",newerMatch.path("status").asText());expectedRows++;
+            var newerRef=com.bkanent.common.a2a.workflow.MatchingDemandRuntime.reference(newerMatch.at("/payload/effectiveCriteria"));
+            var laterEnd=sendOriginal(official,authority,agent,endRequest(differentRun,UUID.randomUUID().toString(),newerRef),"customer.update.own",false,differentSession,"newer-end");
+            assertEquals("UPDATED",laterEnd.at("/payload/outcome").asText());long currentVersion=laterEnd.at("/payload/demandVersion").asLong();
+            String oldMatchId=previousRecord.path("matchRecordId").asText(),url="/customers/matching-records/"+historicalRun+"/history";
+            try(var scope=recordReadScope(authority,"123",41L,50L,List.of("customer.match.own","listing.read"))){
+                recordCheckMode.set("STALE");
+                var read=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(url).param("sessionId",historicalSession).param("recordId",oldMatchId)).andReturn().getResponse();
+                assertEquals(200,read.getStatus(),read.getContentAsString());assertEquals("no-store",read.getHeader("Cache-Control"));
+                var history=json.readTree(read.getContentAsByteArray()).path("data");
+                assertEquals(previousRecord.toString(),history.path("record").toString());
+                assertEquals("STALE",history.at("/candidateAvailability/0/status").asText());
+                assertEquals(Long.toString(historicalRef.baseline()),history.path("baselineDemandVersion").asText());
+                assertEquals(Long.toString(currentVersion),history.path("currentDemandVersion").asText());
+                assertEquals("3600000",history.at("/currentDemand/budgetUpperYuan").asText());
+                assertTrue(java.util.stream.StreamSupport.stream(history.path("demandDifferences").spliterator(),false)
+                    .anyMatch(d->"budgetUpperYuan".equals(d.path("field").asText())&&"3000000".equals(d.path("previous").asText())&&"3600000".equals(d.path("current").asText())));
+                assertEquals(oldMatchId,history.at("/selection/recordId").asText());
+                assertEquals(historicalRef.value(),history.at("/selection/runtimeRef").asText());
+                recordCheckMode.set("NOT_ACCESSIBLE");
+                var denied=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(url).param("sessionId",historicalSession)).andReturn().getResponse();
+                assertEquals(403,denied.getStatus());assertTrue(json.readTree(denied.getContentAsByteArray()).path("data").isNull());
+                recordCheckMode.set("CURRENT");
+                assertThrows(AuthzException.class,()->records.readHistory(historicalRun,"other-session",oldMatchId));
+                assertThrows(AuthzException.class,()->records.readHistory(historicalRun,historicalSession,"other-record"));
+                var zeroHistory=records.readHistory("original-record-zero",SESSION,null);
+                assertEquals("NO_MATCH",zeroHistory.at("/record/outcome").asText());assertTrue(zeroHistory.at("/record/reason").isTextual());
+            }
+            try(var scope=recordReadScope(authority,"124",42L,50L,List.of("customer.match.all","listing.read"))){
+                assertThrows(AuthzException.class,()->records.readHistory(historicalRun,historicalSession,oldMatchId));
+            }
+            try(var scope=recordReadScope(authority,"123",41L,51L,List.of("customer.match.own","listing.read"))){
+                assertThrows(AuthzException.class,()->records.readHistory(historicalRun,historicalSession,oldMatchId));
+            }
+            try(var scope=recordReadScope(authority,"123",41L,50L,List.of("customer.match.own"))){
+                assertThrows(AuthzException.class,()->records.readHistory(historicalRun,historicalSession,oldMatchId));
+            }
+            assertEquals(currentVersion,baseline.published(1L).version()); // 回看不追加版本。
+            var chose=runtimeRequest("historic-new-selection",historicalRef.revision(),null);
+            chose.withObject("/payload/runtime").put("previousRunId",historicalRun).put("previousRuntimeRef",historicalRef.value());
+            String marker="history-demand:"+oldMatchId.substring(6)+":"+currentVersion;
+            var wrongVersionSelection=chose.deepCopy().put("workflowId","history-stale-selected-version");
+            wrongVersionSelection.withObject("/payload").putObject("criteria").putArray("provenanceRefs").add("history-demand:"+oldMatchId.substring(6)+":"+(currentVersion-1));
+            assertEquals("CONTEXT_CONFLICT",sendOriginal(official,authority,agent,wrongVersionSelection,"customer.match.own",true,historicalSession,"history-stale-choice").at("/payload/code").asText());
+            var wrongRecord=chose.deepCopy().put("workflowId","history-wrong-record");
+            wrongRecord.withObject("/payload").putObject("criteria").putArray("provenanceRefs").add("history-demand:"+UUID.randomUUID()+":"+currentVersion);
+            assertEquals("CONTEXT_CONFLICT",sendOriginal(official,authority,agent,wrongRecord,"customer.match.own",true,historicalSession,"history-wrong-choice").at("/payload/code").asText());
+            chose.withObject("/payload").putObject("criteria").putArray("provenanceRefs").add(marker);
+            mode.set("EMPTY");
+            var selected=sendOriginal(official,authority,agent,chose,"customer.match.own",true,historicalSession,"history-selected");
+            assertEquals("SUCCEEDED",selected.path("status").asText(),selected.toString());expectedRows++;
+            assertEquals("NO_MATCH",selected.at("/payload/outcome").asText());
+            assertEquals("3600000",selected.at("/payload/effectiveCriteria/budgetUpperYuan").asText());
+            assertEquals(currentVersion,com.bkanent.common.a2a.workflow.MatchingDemandRuntime.reference(selected.at("/payload/effectiveCriteria")).baseline());
+            assertEquals(previousRecord.toString(),jdbc.queryForObject("SELECT result_json FROM customer_match_record WHERE record_id=?",String.class,oldMatchId));
+            assertEquals(currentVersion,baseline.published(1L).version());
+            System.out.println("CUSTOMER43_REAL_HISTORIC_SNAPSHOT_CURRENT_DIFF_EXPLICIT_VALID_VERSION_REVOKED_AND_REQUERY_OK");
+            mode.set("CANDIDATES");
             var freshRoleRequest=runtimeRequest("runtime-fresh-role",0,null);
             freshRoleRequest.withObject("/payload").putObject("criteria").put("budgetUpperYuan","2000000").putArray("regionRefs").add("440106");
             var freshRole=sendOriginal(official,authority,agent,freshRoleRequest,"customer.match.own",true,"runtime-role-session","runtime-task-role");

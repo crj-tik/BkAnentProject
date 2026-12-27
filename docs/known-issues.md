@@ -2551,7 +2551,7 @@ Auth、Gateway Docker readiness 均为健康；运行容器实际装载的 Auth/
 
 **待处理**：按房源关联用途和当前资源范围验证业主引用，返回必要结果。关联房源负责经纪人可查看及校正业主姓名和联系方式，买方需求由该角色负责人及授权管理员读取。按用途返回独立资料投影，关联验证不依赖客户全量读取。
 
-## KI-303 [OPEN·P1] 买方需求更新直接覆盖当前偏好，缺少会话结束版本时间链
+## KI-303 [CLOSED·P1] 买方需求更新直接覆盖当前偏好，缺少会话结束版本时间链
 
 **发现日期与依据**：2026-11-26。`CustomerManagementServiceImpl.updateProfile` 调用 `applyProfile` 写预算、区域、户型和面积偏好，然后 `updateById` 保存当前值。现有受管定义中没有对应的业务需求修订表、基线版本和结束提交回执。Memory 个人偏好历程的主体是登录用户，不能替代买方客户的业务需求版本。
 
@@ -2562,6 +2562,8 @@ Auth、Gateway Docker readiness 均为健康；运行容器实际装载的 Auth/
 **2026-12-27 部分收敛**：已实现 [4.1 正式初始基线和当前原会话运行态](../openspec/changes/align-customer-matching-boundaries/evidence/4.1-runtime-demand-and-formal-baseline.md)，真实当前旧档观察保留原始未知证据，原已有明确档案编辑同事务追加正式版本；同一会话多次结构修正不写客户档案或改正式指针。结束事件、提交回执、最终变更/无变化及重开差异仍待 4.2/4.3，KI-303 继续 OPEN；KI-304 既有 Memory 历史外发门不动。
 
 **4.2 实施**：已在[结束落档与旧入口兼容](../openspec/changes/align-customer-matching-boundaries/evidence/4.2-formal-demand-closure.md)中覆盖明确结束、正式版本/指针/回执、无变化、重开、交接时撤销旧范围以及事务失败重试。KI-303 的跨历史最新版本提示与比对仍由 4.3 负责；不以当前结束回执代替历史版本授权。
+
+**4.3 分层收敛**：原已确认正式版本变化、当前权限下旧会话历史、明确使用有效新版或本轮条件，以及下架资料仅作当前有权历史回看的验收通过；见 [4.3 实证](../openspec/changes/align-customer-matching-boundaries/evidence/4.3-authorized-matching-history.md)。本缺陷的原作者匹配及需求版本开发闭合；真实上线门禁和 KI-304、4.4/4.5 后续义务不因此取消。
 
 ## KI-304 [OPEN·P1] 历史会话续接外部业务能力的持久来源交接链尚未接通
 

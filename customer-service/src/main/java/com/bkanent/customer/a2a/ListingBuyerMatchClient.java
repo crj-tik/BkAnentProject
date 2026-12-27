@@ -49,7 +49,8 @@ public final class ListingBuyerMatchClient {
         lease.verify();return reply;
     }
 
-    ListingBuyerMatchRead.Reply readRecord(long customerId,ListingBuyerMatchRead.Query query){
+    ListingBuyerMatchRead.Reply readRecord(long customerId,ListingBuyerMatchRead.Query query){return readRecord(customerId,query,false);}
+    ListingBuyerMatchRead.Reply readRecord(long customerId,ListingBuyerMatchRead.Query query,boolean history){
         var authorization=com.bkanent.common.authz.AuthzRequestScope.requireCurrent();
         var context=authorization.context();
         String operation=com.bkanent.common.authz.AuthzRequestScope.hasOperation("customer.match.all")?"customer.match.all":"customer.match.own";
@@ -62,7 +63,7 @@ public final class ListingBuyerMatchClient {
         if(expires<=now)throw new RagException(RagErrorCode.AUTHENTICATION_EXPIRED);
         String id=UUID.randomUUID().toString();
         var request=new RagAuthorizedBuyerMatchRecordCheck(1,id,customerId,operation,query,
-                com.bkanent.common.authz.AuthzCanonicalHash.signedResponseHash(authorization));
+                com.bkanent.common.authz.AuthzCanonicalHash.signedResponseHash(authorization),history);
         String hash=RagCanonicalHash.requestHash(request);
         var envelope=RagRequestSigner.sign(new RagAuthEnvelope(1,keyId,"listing-master-service","customer-service",
                 RagOperation.READ,id,hash,RagActorMode.USER,context.actorId(),now,expires,null,null),secret.getBytes(StandardCharsets.UTF_8));

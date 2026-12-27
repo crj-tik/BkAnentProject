@@ -205,7 +205,7 @@ public final class RagCanonicalHash {
         if(request instanceof RagAuthorizedBuyerMatchRecordCheck check){
             var q=check.query();
             var refs=q.refs().stream().map(x->List.of(x.listingRef().sourceSystem(),x.listingRef().sourceId(),x.revision(),x.contentHash())).toList();
-            return hash(encode("rag.authorized-buyer-match-record-check.v1",Arrays.asList(check.contractVersion(),check.requestId(),
+            return hash(encode(check.history()?"rag.authorized-buyer-match-history-check.v1":"rag.authorized-buyer-match-record-check.v1",Arrays.asList(check.contractVersion(),check.requestId(),
                     check.customerId(),check.matchOperation(),q.districtCode(),q.budgetUpperYuan(),q.cursor(),q.bedrooms(),q.livingRooms(),refs,
                     check.authorizationEvidenceHash()),false));
         }

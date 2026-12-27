@@ -52,7 +52,11 @@ class ListingBuyerMatchSourceTest {
         var identity=new ListingRagIdentity(props,new StaticListableBeanFactory().getBeanProvider(com.bkanent.common.rpc.RagPrincipalRpcService.class));
         var auth=new ListingAuthorizationProperties();auth.setEnabled(true);auth.setAuthorityPublicKeys(Map.of(AUTH,ServiceIdentityCrypto.encodePublicKey(key.getPublic())));
         var rpc=new ListingBusinessSourceRpcServiceImpl(identity,auth,mock(ListingBusinessSourceService.class),mock(ListingMarketingCandidateService.class),json);
-        ReflectionTestUtils.setField(rpc,"buyerMatchSource",new ListingBuyerMatchSource(f.newDomainService(),f.jdbc,new ListingSourceProperties(),json));
+        var buyerSource=new ListingBuyerMatchSource(f.newDomainService(),f.jdbc,new ListingSourceProperties(),json);
+        var management=new com.bkanent.listing.service.impl.ListingManagementServiceImpl(f.newDomainService(),new com.bkanent.listing.converter.ListingConverter(),
+                null,null,null,identity,null,null,null,null,null,null,null,null);
+        ReflectionTestUtils.setField(buyerSource,"management",management);
+        ReflectionTestUtils.setField(rpc,"buyerMatchSource",buyerSource);
         return rpc;
     }
     private void row(ListingMybatisH2Fixture f,long id,String status,String district,String layout,BigDecimal yuan,BigDecimal wan,Long company,int deleted){
@@ -144,6 +148,19 @@ class ListingBuyerMatchSourceTest {
             assertThrows(RuntimeException.class,()->new RagAuthorizedBuyerMatchRecordCheck(1,"not-a-check",33L,"customer.match.own",
                     query(List.of(),null),AuthzCanonicalHash.signedResponseHash(currentAuth)));
             System.out.println("CUSTOMER43_REAL_LISTING_HTTP_SIGNED_ORIGINAL_RECORD_ONLY_CURRENT_RECHECK_OK");
+            f.jdbc.update("UPDATE listing_info SET owner_user_id=42,broker_id=41 WHERE id=2");
+            f.clearMapperSessionCache();
+            var history=recordRead(rpc,currentAuth,query(refs,null),true);
+            var historical=history.items().stream().collect(java.util.stream.Collectors.toMap(
+                    item->item.listingRef().sourceId(),ListingSnapshotBatchReadItem::status));
+            assertEquals(ListingSourceStatus.STALE,historical.get("2"));
+            assertEquals(ListingSourceStatus.NOT_ACCESSIBLE,historical.get("3"));
+            assertEquals(ListingSourceStatus.NOT_ACCESSIBLE,historical.get("4"));
+            assertEquals(ListingSourceStatus.STALE,historical.get("13"));
+            assertTrue(history.items().stream().filter(i->i.status()!=ListingSourceStatus.CURRENT).allMatch(i->i.snapshot()==null));
+            var historyOther=recordRead(rpc,httpAuthorization(key,List.of("customer.match.own","listing.read.all"),51),query(refs,null),true);
+            assertTrue(historyOther.items().stream().allMatch(i->i.status()==ListingSourceStatus.NOT_ACCESSIBLE));
+            System.out.println("CUSTOMER43_REAL_LISTING_HISTORY_CURRENT_MANAGEMENT_PERMISSION_SEPARATE_FROM_AVAILABILITY_OK");
 
         }
     }
@@ -159,8 +176,11 @@ class ListingBuyerMatchSourceTest {
         return new AuthzResponse(snapshot,context,freshness);
     }
     private ListingBuyerMatchRead.Reply recordRead(ListingBusinessSourceRpcServiceImpl rpc,AuthzResponse authorization,ListingBuyerMatchRead.Query query){
+        return recordRead(rpc,authorization,query,false);
+    }
+    private ListingBuyerMatchRead.Reply recordRead(ListingBusinessSourceRpcServiceImpl rpc,AuthzResponse authorization,ListingBuyerMatchRead.Query query,boolean history){
         String id=UUID.randomUUID().toString();long now=Instant.now().getEpochSecond();
-        var request=new RagAuthorizedBuyerMatchRecordCheck(1,id,33L,"customer.match.own",query,AuthzCanonicalHash.signedResponseHash(authorization));
+        var request=new RagAuthorizedBuyerMatchRecordCheck(1,id,33L,"customer.match.own",query,AuthzCanonicalHash.signedResponseHash(authorization),history);
         String hash=RagCanonicalHash.requestHash(request);
         var proof=RagRequestSigner.sign(new RagAuthEnvelope(1,KEY,"listing-master-service","customer-service",RagOperation.READ,
                 id,hash,RagActorMode.USER,"42",now,now+15,null,null),SECRET.getBytes(StandardCharsets.UTF_8));

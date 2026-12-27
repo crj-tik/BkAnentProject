@@ -618,10 +618,17 @@ public class ListingManagementServiceImpl implements ListingManagementService {
 
     @Override
     public ListingDetailResponse getManagedListingDetail(Long listingId) {
+        return toDetail(managedListingForRead(listingId));
+    }
+
+    @Override
+    public void requireManagedListingRead(Long listingId){managedListingForRead(listingId);}
+
+    private ListingEntity managedListingForRead(Long listingId){
         AuthzRequestScope.requireCurrent();
         ListingEntity entity = requireOwnedListingForRead(listingId);
         requireUnpublishedManagementAccess(entity);
-        return toDetail(entity);
+        return entity;
     }
 
     private ListingEntity requireOwnedListingForRead(Long listingId) {

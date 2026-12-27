@@ -31,6 +31,8 @@ public class CustomerMatchRecordService implements CustomerMatchingWorkflowHandl
 
     private CustomerDemandRuntimeService runtime;
     @org.springframework.beans.factory.annotation.Autowired
+    private com.bkanent.customer.service.CustomerDemandRevisionStore demands;
+    @org.springframework.beans.factory.annotation.Autowired
     public void bindRuntime(CustomerDemandRuntimeService runtime){this.runtime=runtime;}
     private void requireRuntime(long id,long version,JsonNode criteria,CustomerMatchingWorkflowHandler.Invocation invocation){
         for(var ref:criteria.path("provenanceRefs"))if(ref.asText().startsWith("runtime:")){
@@ -121,6 +123,46 @@ public class CustomerMatchRecordService implements CustomerMatchingWorkflowHandl
         return row.result();
     }
 
+    /** 原作者当前受权的固定历史来源；不代替转交授权或其他历史范围。 */
+    @Transactional(readOnly=true,isolation=org.springframework.transaction.annotation.Isolation.READ_COMMITTED)
+    public JsonNode readHistory(String run,String session,String recordId){
+        requireId(run);requireId(session);
+        var ctx=AuthzRequestScope.requireCurrent().context();
+        AuthzRequestScope.requireOperation(AuthzRequestScope.hasOperation("customer.match.all")?"customer.match.all":"customer.match.own");
+        AuthzRequestScope.requireOperation(AuthzRequestScope.hasOperation("listing.read.all")?"listing.read.all":"listing.read");
+        var row=find(ctx.actorId(),run,session);
+        if(row==null||ctx.companyId()==null||row.company()!=ctx.companyId()||recordId!=null&&!recordId.equals(row.id()))throw denied();
+        if(management.requireMatchRecordRole(row.customer())!=row.roleVersion())throw conflict();
+        if(demands==null)throw conflict();
+        var availability=check(row,true,run,true);
+        var current=demands.published(row.customer());
+        var out=json.createObjectNode();out.set("record",row.result().deepCopy());
+        out.put("observedAt",row.result().path("observedAt").textValue()).putNull("baselineDemandVersion").putNull("currentDemandVersion").putNull("currentDemand");
+        out.set("candidateAvailability",availability);
+        var criteria=row.result().path("effectiveCriteria");
+        com.bkanent.common.a2a.workflow.MatchingDemandRuntime.Reference ref=null;
+        for(var r:criteria.path("provenanceRefs"))if(r.asText().startsWith("runtime:"))ref=com.bkanent.common.a2a.workflow.MatchingDemandRuntime.reference(criteria);
+        if(ref!=null)out.put("baselineDemandVersion",Long.toString(ref.baseline()));
+        var diff=out.putArray("demandDifferences");
+        if(current!=null){
+            out.put("currentDemandVersion",Long.toString(current.version())).set("currentDemand",current.snapshot().deepCopy());
+            for(String field:java.util.List.of("regionRefs","budgetUpperYuan","exactLayout","preferredLayout","preferredArea")){
+                var before=criteria.get(field);if(before==null)before=json.getNodeFactory().nullNode();
+                var now=current.snapshot().path(field);
+                if(before.equals((a,b)->a.isNumber()&&b.isNumber()?a.decimalValue().compareTo(b.decimalValue()):a.equals(b)?0:1,now))continue;
+                var item=diff.addObject().put("field",field);item.set("previous",before.deepCopy());item.set("current",now.deepCopy());
+            }
+            if(ref!=null&&current.version()>ref.baseline()){
+                var head=jdbc.queryForList("SELECT current_revision FROM customer_demand_runtime WHERE actor_id=? AND session_id=? AND company_id=? AND customer_id=? AND role_version=?",
+                    Long.class,ctx.actorId(),session,row.company(),row.customer(),row.roleVersion());
+                if(head.size()==1&&head.get(0)==ref.revision())
+                    out.putObject("selection").put("previousRunId",run).put("runtimeRef",ref.value()).put("recordId",row.id()).put("currentDemandVersion",Long.toString(current.version()));
+            }
+        }
+        if(management.requireMatchRecordRole(row.customer())!=row.roleVersion())throw conflict();
+        AuthzRequestScope.requireCurrent();return out;
+    }
+
     private record Original(String actor,long company,String run,String session,String task,String message,String key,String requestFingerprint){}
     private Original original(CustomerMatchingWorkflowHandler.Invocation invocation){
         var lease=A2aCredentialContext.required();
@@ -155,7 +197,9 @@ public class CustomerMatchRecordService implements CustomerMatchingWorkflowHandl
         if(management.workflowMatchProfile(id).roleVersion()!=version)throw conflict();
         A2aCredentialContext.required().verify();
     }
-    private void check(Row row,boolean http,String run){
+    private void check(Row row,boolean http,String run){check(row,http,run,false);}
+    private com.fasterxml.jackson.databind.node.ArrayNode check(Row row,boolean http,String run,boolean history){
+        var availability=json.createArrayNode();
         var result=row.result();
         var criteria=result.path("effectiveCriteria");
         if(!row.id().equals(result.path("matchRecordId").textValue())||!Long.toString(row.customer()).equals(result.path("customerId").textValue())
@@ -178,11 +222,14 @@ public class CustomerMatchRecordService implements CustomerMatchingWorkflowHandl
                     ||!java.util.Objects.equals(region,item.path("regionRef").textValue()))throw conflict();
             var query=new ListingBuyerMatchRead.Query(region,criteria.path("budgetUpperYuan").textValue(),null,bedrooms,living,List.of(expected));
             // 当前授权与原在售/价格/版本/内容均复验，任一失败整个结果不返回，而非过滤成伪零。
-            var reply=http?listing.readRecord(row.customer(),query):listing.read(row.customer(),query);
+            var reply=http?listing.readRecord(row.customer(),query,history):listing.read(row.customer(),query);
             if(reply.nextCursor()!=null||reply.items().size()!=1||!expected.listingRef().equals(reply.items().get(0).listingRef()))throw conflict();
             var current=reply.items().get(0);
             if(current.status()==ListingSourceStatus.NOT_ACCESSIBLE)throw denied();
             if(current.status()==ListingSourceStatus.UNAVAILABLE)throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+            if(history&&current.status()==ListingSourceStatus.STALE){
+                var entry=availability.addObject().put("status","STALE");entry.set("listingRef",item.path("listingRef").deepCopy());continue;
+            }
             if(current.status()!=ListingSourceStatus.CURRENT||current.snapshot()==null
                     ||!expected.revision().equals(current.snapshot().revision())
                     ||!expected.contentHash().equals(current.snapshot().contentHash()))throw conflict();
@@ -191,7 +238,9 @@ public class CustomerMatchRecordService implements CustomerMatchingWorkflowHandl
             // 保留原观测时间，其他业务事实、理由和偏好分层必须精确相等。
             fresh.set("observedAt",item.path("observedAt"));
             if(!fresh.equals(item))throw conflict();
+            if(history)availability.addObject().put("status","CURRENT").set("listingRef",item.path("listingRef").deepCopy());
         }
+        return availability;
     }
     private String requestHash(Original original,JsonNode criteria){
         // 原请求及实际采用条件双摘要；即使规整后条件相同，也不能覆盖同键不同原输入。

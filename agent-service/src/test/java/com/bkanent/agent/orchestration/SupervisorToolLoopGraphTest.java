@@ -291,16 +291,18 @@ public class SupervisorToolLoopGraphTest {
     public static void verifyCustomer43Composition(
             java.util.function.Function<Map<String,Object>,com.fasterxml.jackson.databind.JsonNode> bridge,
             java.util.function.BiFunction<String,String,com.fasterxml.jackson.databind.JsonNode> detail,
-            java.util.function.BiFunction<String,String,com.fasterxml.jackson.databind.JsonNode> runtimeDetail) throws Exception {
+            java.util.function.BiFunction<String,String,com.fasterxml.jackson.databind.JsonNode> runtimeDetail,
+            java.util.function.BiFunction<String,String,com.fasterxml.jackson.databind.JsonNode> historyDetail) throws Exception {
         var fixture=new SupervisorToolLoopGraphTest();
         fixture.setup();
-        try{fixture.composedCustomer43(bridge,detail,runtimeDetail);}finally{fixture.cleanup();}
+        try{fixture.composedCustomer43(bridge,detail,runtimeDetail,historyDetail);}finally{fixture.cleanup();}
     }
 
     private void composedCustomer43(
             java.util.function.Function<Map<String,Object>,com.fasterxml.jackson.databind.JsonNode> bridge,
             java.util.function.BiFunction<String,String,com.fasterxml.jackson.databind.JsonNode> detail,
-            java.util.function.BiFunction<String,String,com.fasterxml.jackson.databind.JsonNode> runtimeDetail) throws Exception {
+            java.util.function.BiFunction<String,String,com.fasterxml.jackson.databind.JsonNode> runtimeDetail,
+            java.util.function.BiFunction<String,String,com.fasterxml.jackson.databind.JsonNode> historyDetail) throws Exception {
         var transport=mock(com.bkanent.agent.client.SupervisedWorkflowTransport.class);
         var matchProjection=new CustomerMatchRunProjection(transport,store,mapper);
         factory.setCustomerMatch(matchProjection);
@@ -443,7 +445,8 @@ public class SupervisorToolLoopGraphTest {
                     assertThat(original.path("outcome").asText()).isEqualTo(outcome);
                     assertThat(original.path("matchRecordId").asText()).startsWith("match-");
                     assertThat(original.path("matches").size()).isEqualTo(projected.path("candidateCount").asInt());
-                    assertThat(active.toString()).doesNotContain(original.path("matchRecordId").asText(),"effectiveCriteria");
+                    assertThat(active.at("/customerMatch/recordId").asText()).isEqualTo(original.path("matchRecordId").asText());
+                    assertThat(active.toString()).doesNotContain("effectiveCriteria");
                 }else{
                     assertThat(projected.has("candidateCount")).isFalse();
                     if("denied".equals(item.getKey()))assertThat(projected.path("code").asText()).isEqualTo("PERMISSION_DENIED");
@@ -605,6 +608,43 @@ public class SupervisorToolLoopGraphTest {
                 assertThat(mapper.readTree(retry.getContentAsByteArray()).path("data")).isEqualTo(saved);
             }
             System.out.println("CUSTOMER42_COMPOSED_REAL_STUDIO_HTTP_ORIGINAL_RUN_EXPLICIT_FINALIZE_CUSTOMER_SDK_H2_AND_RECEIPT_OK");
+            when(context.allowedOperations()).thenReturn(List.of("customer.match.own","listing.read"));
+            var historyRuns=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(path+"/"+work+"/runs"))
+                    .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
+            var historyRows=mapper.readTree(historyRuns.getContentAsByteArray()).at("/data/items");
+            assertThat(java.util.stream.StreamSupport.stream(historyRows.spliterator(),false)
+                    .filter(h->h.path("runId").asText().equals(run)).anyMatch(h->h.at("/customerMatch/recordId").asText().equals(record.path("matchRecordId").asText()))).isTrue();
+            var oldMessages=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(path+"/"+work+"/messages"))
+                    .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
+            assertThat(oldMessages.getContentAsString()).contains("明确确认本轮预算上限");
+            var previousHistory=historyDetail.apply(run,sessionId);
+            assertThat(previousHistory.at("/record/effectiveCriteria/budgetUpperYuan").asText()).isEqualTo("3000000");
+            assertThat(previousHistory.at("/currentDemand/budgetUpperYuan").asText()).isEqualTo("3500000");
+            var currentHistory=historyDetail.apply(newRun,sessionId);assertThat(currentHistory.path("selection").isObject()).isTrue();
+            verify(transport,times(7)).exchangeCustomerMatch(anyString(),anyString(),any());
+            var select=mapper.createObjectNode().put("requestId","compose-explicit-history-version").put("mode","NEW")
+                    .put("message","明确采用已确认的新档案需求，重新匹配").put("expectedContextRevision",1).put("action","customer.listings.match");
+            select.putArray("baseArtifactRefs");select.set("matchingHistory",currentHistory.path("selection").deepCopy());
+            scenario.set("zero");
+            var acceptedHistory=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path+"/"+work+"/runs")
+                    .contentType("application/json").content(select.toString())).andReturn().getResponse();
+            assertThat(acceptedHistory.getStatus()).as(acceptedHistory.getContentAsString()).isEqualTo(200);
+            var selectedRun=mapper.readTree(acceptedHistory.getContentAsByteArray()).at("/data/runId").asText();
+            assertThat(jdbc.queryForObject("SELECT input_json FROM studio_run WHERE work_id=? AND request_id='compose-explicit-history-version'",String.class,work))
+                    .doesNotContain("matchingHistory","runtimeRef","recordId","currentDemandVersion");
+            var actualSelected=deferredContinuation.get();assertThat(actualSelected.requestId()).isEqualTo(selectedRun);
+            try(var actualMemory=new SupervisorMemoryIntegrationTest.CurrentReferenceMemory(store,mapper,model,credentials,state(newRun))){
+                factory.setMemory(actualMemory.lifecycle);
+                assertThat(runner.execute(actualSelected).status()).isEqualTo("WAITING_USER_APPROVAL");
+                var approvalSelected=state(selectedRun).pendingApproval;
+                assertThat(runner.resume(new com.bkanent.common.agent.ApprovalCallbackRequest(approvalSelected.approvalId(),selectedRun,sessionId,
+                    com.bkanent.common.agent.ApprovalStatus.APPROVED,"123",null,"trace",approvalSelected.subjectVersion())).status()).isEqualTo("COMPLETED");
+            }finally{factory.setMemory(memory);}
+            var selectedRecord=detail.apply(selectedRun,sessionId);
+            assertThat(selectedRecord.path("outcome").asText()).isEqualTo("NO_MATCH");
+            assertThat(selectedRecord.at("/effectiveCriteria/budgetUpperYuan").asText()).isEqualTo("3500000");
+            assertThat(historyDetail.apply(run,sessionId).at("/record/matchRecordId").asText()).isEqualTo(record.path("matchRecordId").asText());
+            System.out.println("CUSTOMER43_COMPOSED_REAL_STUDIO_HISTORY_ORIGINAL_MESSAGES_STABLE_RECORD_AND_EXPLICIT_CURRENT_VERSION_OK");
         }finally{jdbc.execute("SHUTDOWN");}
     }
 

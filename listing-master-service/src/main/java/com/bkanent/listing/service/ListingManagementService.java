@@ -48,6 +48,8 @@ public interface ListingManagementService {
      * 读取房源管理详情，按负责人或全量读取权限校验，包含非在售房源。
      */
     ListingDetailResponse getManagedListingDetail(Long listingId);
+    /** 历史匹配只复用管理详情范围判定，不读取证件或私有附件。 */
+    void requireManagedListingRead(Long listingId);
 
     /**
      * 查询房源详情列表。

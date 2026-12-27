@@ -175,8 +175,14 @@ public final class CustomerMatchRunProjection {
     private ObjectNode summary(JsonNode result) {
         var payload = result.path("payload");
         return switch (result.path("status").textValue()) {
-            case "SUCCEEDED" -> json.createObjectNode().put("outcome",payload.path("outcome").textValue())
-                    .put("candidateCount",payload.path("matches").size());
+            case "SUCCEEDED" -> {
+                var summary=json.createObjectNode().put("outcome",payload.path("outcome").textValue())
+                        .put("candidateCount",payload.path("matches").size());
+                String record=payload.path("matchRecordId").asText();
+                // 通用历史只加实际固定业务引用，不保存私有匹配内容；旧不明格式不赋引用。
+                if(record.matches("match-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}"))summary.put("recordId",record);
+                yield summary;
+            }
             case "WAITING_HUMAN" -> {
                 var view = json.createObjectNode().put("outcome","WAITING_HUMAN");
                 view.set("missingFields",payload.at("/view/requiredConfirmation").deepCopy());

@@ -31,18 +31,24 @@ public final class ListingBuyerMatchSource {
     private final JdbcTemplate jdbc;
     private final ListingSourceProperties properties;
     private final ObjectMapper json;
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.bkanent.listing.service.ListingManagementService management;
     public ListingBuyerMatchSource(ListingDomainService domain,JdbcTemplate jdbc,ListingSourceProperties properties,ObjectMapper json){
         this.domain=domain;this.jdbc=jdbc;this.properties=properties;this.json=json;
     }
     public ListingBuyerMatchRead.Reply read(RagContextAuthorizedBuyerMatchReadRequest request,Supplier<AuthRagPrincipal> scope){
         if(request==null||scope==null)throw new RagException(RagErrorCode.INVALID_ARGUMENT);
-        return read(request.requestId(),request.query(),request.authorizationContext().companyId(),scope);
+        return read(request.requestId(),request.query(),request.authorizationContext().companyId(),scope,false);
     }
     public ListingBuyerMatchRead.Reply recordCheck(String requestId,ListingBuyerMatchRead.Query query,Long company,Supplier<AuthRagPrincipal> scope){
         if(query==null||!query.check()||company==null||company<=0)throw new RagException(RagErrorCode.INVALID_ARGUMENT);
-        return read(requestId,query,company,scope);
+        return recordCheck(requestId,query,company,scope,false);
     }
-    private ListingBuyerMatchRead.Reply read(String requestId,ListingBuyerMatchRead.Query query,Long company,Supplier<AuthRagPrincipal> scope){
+    public ListingBuyerMatchRead.Reply recordCheck(String requestId,ListingBuyerMatchRead.Query query,Long company,Supplier<AuthRagPrincipal> scope,boolean history){
+        if(query==null||!query.check()||company==null||company<=0)throw new RagException(RagErrorCode.INVALID_ARGUMENT);
+        return read(requestId,query,company,scope,history);
+    }
+    private ListingBuyerMatchRead.Reply read(String requestId,ListingBuyerMatchRead.Query query,Long company,Supplier<AuthRagPrincipal> scope,boolean history){
         try{
             var principal=scope.get();
             // 保留旧 A2A 缺公司事实先走原签名/范围拒绝，不在验证前拆箱。
@@ -60,7 +66,11 @@ public final class ListingBuyerMatchSource {
                 for(var expected:query.refs()){
                     var actual=domain.findProspectListing(Long.parseLong(expected.listingRef().sourceId()));
                     if(!eligible(actual,principal,company,criteria)){
-                        items.add(new ListingSnapshotBatchReadItem(expected.listingRef(),ListingSourceStatus.NOT_ACCESSIBLE,null));continue;
+                        // 回看只校验已有历史源的当前查看权，不能让下架事实重新进入当前候选。
+                        if(history&&historyVisible(expected,actual,principal,company))
+                            items.add(new ListingSnapshotBatchReadItem(expected.listingRef(),ListingSourceStatus.STALE,null));
+                        else items.add(new ListingSnapshotBatchReadItem(expected.listingRef(),ListingSourceStatus.NOT_ACCESSIBLE,null));
+                        continue;
                     }
                     var snapshot=snapshot(actual);
                     if(!expected.listingRef().equals(snapshot.listingRef()))throw unavailable();
@@ -89,6 +99,18 @@ public final class ListingBuyerMatchSource {
             return new ListingBuyerMatchRead.Reply(requestId,items,next);
         }catch(RagException rejected){throw rejected;}
         catch(RuntimeException failure){throw unavailable();}
+    }
+    private boolean historyVisible(ListingBuyerMatchRead.Expected expected,ListingEntity prospect,AuthRagPrincipal principal,long company){
+        if(prospect!=null)return ListingRagIdentity.canRead(principal,prospect)&&sameCompany(prospect,company);
+        var row=domain.getById(Long.parseLong(expected.listingRef().sourceId()));
+        if(row==null||!Integer.valueOf(0).equals(row.getDeleted())||!sameCompany(row,company))return false;
+        if(management==null)throw unavailable();
+        // 复用现有管理详情范围判定，不读取证件或扩大非在售范围。
+        try{management.requireManagedListingRead(row.getId());return true;}
+        catch(com.bkanent.common.authz.AuthzException denied){
+            if(denied.code()==com.bkanent.common.authz.AuthzErrorCode.PERMISSION_DENIED)return false;
+            throw denied;
+        }
     }
     private boolean eligible(ListingEntity row,AuthRagPrincipal principal,long company,com.fasterxml.jackson.databind.JsonNode criteria){
         if(row==null||!ListingRagIdentity.canRead(principal,row))return false;

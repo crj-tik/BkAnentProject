@@ -74,7 +74,7 @@ public class ListingBusinessSourceRpcServiceImpl implements ListingBusinessSourc
             var reply=buyerMatchSource.recordCheck(request.requestId(),request.query(),ctx.companyId(),()->{
                 com.bkanent.common.authz.AuthzRequestScope.requireOperation(request.matchOperation());
                 return identity.requireReader(null);
-            });
+            },request.history());
             return identity.signBuyerMatchReply(reply,authentication);
         }
     }

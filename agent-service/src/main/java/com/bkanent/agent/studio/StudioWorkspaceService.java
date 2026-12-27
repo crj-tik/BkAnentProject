@@ -199,6 +199,9 @@ public class StudioWorkspaceService {
                 throw StudioException.invalid("匹配补问只能确认原等待执行");
             if(body.containsKey("matchingRevision")&&(!"NEW".equals(mode)||!"customer.listings.match".equals(body.get("action"))))
                 throw StudioException.invalid("匹配下一轮只能在原已完成工作明确发起");
+            if(body.containsKey("matchingHistory")&&(!"NEW".equals(mode)||!"customer.listings.match".equals(body.get("action"))
+                    ||body.containsKey("matchingRevision")||body.containsKey("matchingAnswers")||body.containsKey("matchingRebase")||body.containsKey("matchingReopen")))
+                throw StudioException.invalid("只能选择一种明确需求来源");
             if((body.containsKey("matchingReopen")||body.containsKey("matchingRebase"))&&(!"NEW".equals(mode)||!"customer.listings.match".equals(body.get("action"))
                     ||body.containsKey("matchingRevision")||body.containsKey("matchingAnswers")
                     ||(body.containsKey("matchingReopen")&&body.containsKey("matchingRebase"))))
@@ -254,7 +257,22 @@ public class StudioWorkspaceService {
                         throw StudioException.invalid("请为本次匹配明确选择唯一客户档案");
                     context.put("customerId",json.required(customerRefs.get(0).get("id"),"客户档案编号",19));
                     // 初次匹配以当前明确所选客户、原会话创建真实运行态；续接仍走原未接通门禁。
-                    if(body.containsKey("matchingRebase")){
+                    if(body.containsKey("matchingHistory")){
+                        if(previous.isEmpty()||matchRevisions==null)throw StudioException.conflict("MATCHING_REVISION_CONFLICT","原历史匹配不可核实");
+                        var prior=previous.get(0);revisionPrevious=json.text(prior.get("run_id"));
+                        var priorView=runView(owner,work,prior);var input=json.object(body.get("matchingHistory"));
+                        if(!"COMPLETED".equals(priorView.get("rawStatus"))||!matchingRevisionAvailable(owner,work,prior)
+                                ||!revisionPrevious.equals(input.get("previousRunId"))
+                                ||!Set.of("previousRunId","runtimeRef","recordId","currentDemandVersion","criteria","clearFields").containsAll(input.keySet()))
+                            throw StudioException.conflict("MATCHING_REVISION_CONFLICT","原历史匹配已变化");
+                        String record=json.text(input.get("recordId")),version=json.text(input.get("currentDemandVersion"));
+                        if(!record.matches("match-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}")
+                                ||!version.matches("[1-9][0-9]{0,18}")
+                                ||!record.equals(json.read(json.write(priorView.get("customerMatch"))).getOrDefault("recordId",record)))throw StudioException.invalid("原业务版本引用无效");
+                        var selection=new LinkedHashMap<String,Object>(input);selection.remove("recordId");selection.remove("currentDemandVersion");
+                        selection.put("closureRef","history-demand:"+record.substring(6)+":"+version);
+                        revisionInput=selection;reopened=true;context.put("customerMatch",Map.of("referenceOnly",true));
+                    }else if(body.containsKey("matchingRebase")){
                         if(previous.isEmpty()||matchRevisions==null||demandClosures==null)throw StudioException.conflict("DEMAND_CLOSURE_CONFLICT","原冲突结束不可核实");
                         var prior=previous.get(0);var priorView=runView(owner,work,prior);
                         revisionPrevious=json.text(prior.get("run_id"));
@@ -348,7 +366,7 @@ public class StudioWorkspaceService {
                 // 真实结构确认保存在原WAIT受限账，通用工作历史仅保留其引用和原用户消息。
                 frozenInput.remove("matchingAnswers");frozenInput.put("action","customer.listings.match");
             }
-            if(revisionPrevious!=null){frozenInput.remove("matchingRevision");frozenInput.remove("matchingReopen");frozenInput.remove("matchingRebase");} // 明确变化只存私有原运行输入账。
+            if(revisionPrevious!=null){frozenInput.remove("matchingRevision");frozenInput.remove("matchingReopen");frozenInput.remove("matchingRebase");frozenInput.remove("matchingHistory");} // 明确变化只存私有原运行输入账。
             frozenInput.put("contextSnapshot", request.context()); frozenInput.put("effectiveContextRevision", effectiveContextRevision); frozenInput.put("baseArtifactRefs", context.getOrDefault("artifactRefs", List.of()));
             repository.update("INSERT INTO studio_run(work_id,request_id,owner_id,run_id,async_workflow_id,context_revision,input_json,created_at_ms) VALUES (?,?,?,?,?,?,?,?)", id, requestId, owner, accepted.taskId(), accepted.asyncWorkflowId(), effectiveContextRevision, json.write(frozenInput), now);
             repository.update("INSERT INTO studio_message(message_id,work_id,request_id,task_id,role,content,created_at_ms) VALUES (?,?,?,?,?,?,?)", json.id(), id, requestId, accepted.taskId(), "user", publicText(message), now);

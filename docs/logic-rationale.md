@@ -2042,6 +2042,8 @@
 
 **设计位置**：[匹配及需求时间链](../openspec/changes/align-customer-matching-boundaries/design.md)、[业主访谈及经营复盘](../openspec/changes/align-sales-followup-and-business-review/design.md)。分别绑定本轮确认及需求引用、原成交及最新获准结局；旧资料保留，授权撤回、来源脱敏及知识域审核继续适用。
 
+**现行匹配实现**：原会话从已核固定记录恢复历史，并按当前授权区分历史仍可阅与现行房源可匹配；只接受本轮明确选择且仍有效的正式版本，新的候选重新查。见 [4.3 分层验收](../openspec/changes/align-customer-matching-boundaries/evidence/4.3-authorized-matching-history.md)。
+
 **关联**：LR-199、LR-202、LR-207、LR-208、LR-214、KI-303、KI-309、KI-312。
 
 ## LR-216 全量获准访谈交经营 Agent，脱密经验与逐字稿分权
