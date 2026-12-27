@@ -110,7 +110,7 @@ def valid_hash(value):
     return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value)
 
 
-def validate_call(call, line, qwen=False):
+def validate_exchange(call, line, qwen):
     req = call["REQUEST"]
     purpose = req["purpose"]
     embedding = purpose.startswith("EMBED_")
@@ -119,10 +119,6 @@ def validate_call(call, line, qwen=False):
             and req["model"] == pair[0 if embedding else 1], "CALL_MODEL")
     require(line.split()[1:] == [purpose, str(req["requestBytes"])] and req["requestBytes"] > 0
             and valid_hash(req["requestSha256"]), "CALL_BUDGET")
-    phases = ["REQUEST", "HTTP", "OUTPUT"]
-    if purpose == "EMBED_QUERY":
-        phases += ["MILVUS_REQUEST", "MILVUS_RESULT"]
-    require(list(call) == phases, "INCOMPLETE_CALL")
     require(200 <= call["HTTP"]["httpStatus"] < 300 and call["HTTP"]["nanos"] >= 0, "HTTP_FAILURE")
     out = call["OUTPUT"]
     if qwen:
@@ -133,7 +129,17 @@ def validate_call(call, line, qwen=False):
             and (out["size"] == 1024 if embedding else 1 <= out["size"] <= 200), "CALL_OUTPUT")
     if purpose.endswith("_QUERY"):
         require(req["rpcRequestId"], "UNBOUND_CALL")
-    if purpose == "EMBED_QUERY":
+
+
+def validate_call(call, line, qwen=False):
+    query = call["REQUEST"]["purpose"] == "EMBED_QUERY"
+    phases = ["REQUEST", "HTTP", "OUTPUT"]
+    if query:
+        phases += ["MILVUS_REQUEST", "MILVUS_RESULT"]
+    require(list(call) == phases, "INCOMPLETE_CALL")
+    validate_exchange(call, line, qwen)
+    if query:
+        out = call["OUTPUT"]
         sdk, result = call["MILVUS_REQUEST"], call["MILVUS_RESULT"]
         require(sdk["vectorSha256"] == out["vectorSha256"], "MILVUS_VECTOR")
         collection = QWEN_TARGET if qwen else "rag_listing_knowledge_sf_bge_m3_v1"
@@ -162,10 +168,10 @@ def vector_check(req, out, first):
     return check["decimalSha256"] != initial["vectorCheck"]["decimalSha256"]
 
 
-def call_log(directory, budget, qwen=False, verify_vectors=False):
+def read_calls(directory, budget):
     attempts = (directory / "models.log").read_text(encoding="utf-8").splitlines()
     require(0 < len(attempts) <= budget <= 1300, "CALL_LIMIT")
-    calls, by_rpc = {}, defaultdict(list)
+    calls = {}
     with (directory / "models.log.jsonl").open(encoding="utf-8") as stream:
         for line in stream:
             event = json.loads(line)
@@ -178,6 +184,12 @@ def call_log(directory, budget, qwen=False, verify_vectors=False):
             calls[key][phase] = event
             require(event["rpcRequestId"] == calls[key]["REQUEST"]["rpcRequestId"], "CALL_RPC")
     require(len(calls) == len(attempts), "CALL_COUNT")
+    return attempts, calls
+
+
+def call_log(directory, budget, qwen=False, verify_vectors=False):
+    attempts, calls = read_calls(directory, budget)
+    by_rpc = defaultdict(list)
     # 同用途、相同实际请求字节分组。只打印聚合数量，平台追踪号留在本机。
     counts, groups = Counter(), defaultdict(lambda: defaultdict(list))
     clients, responses = set(), set()
@@ -203,6 +215,48 @@ def call_log(directory, budget, qwen=False, verify_vectors=False):
     for purpose in decimals:
         summary[purpose].update(decimalDifferences=decimals[purpose], directFloatDifferences=rounding[purpose])
     return by_rpc, summary
+
+
+def stopped_embedding(root, mode):
+    # 仅解释同请求向量变化导致的最后一次阻断。完整执行仍按原路径要求每次向量查询有 SDK 证据。
+    settings = read(root / "conditions.json")
+    require(settings["base"] == BASE and settings["modelEvidence"] == QWEN_EVIDENCE
+            and settings["execution"] == QWEN_EXECUTION, "QWEN_EXECUTION")
+    attempts, calls = read_calls(root.parent, settings["budget"])
+    last = len(calls)
+    first, outputs, clients, responses = {}, {}, set(), set()
+    for i, call in calls.items():
+        req = call["REQUEST"]
+        if i == last:
+            require(req["purpose"] == "EMBED_QUERY" and list(call) == ["REQUEST", "HTTP", "OUTPUT"],
+                    "EXPECTED_PRE_MILVUS_STOP")
+            validate_exchange(call, attempts[i-1], True)
+        else:
+            validate_call(call, attempts[i-1], True)
+        out = call["OUTPUT"]
+        require(req["clientRequestId"] not in clients and out["responseIdSha256"] not in responses,
+                "QWEN_DUPLICATE_ID")
+        clients.add(req["clientRequestId"])
+        responses.add(out["responseIdSha256"])
+        if req["purpose"].startswith("EMBED_"):
+            decimal_changed = vector_check(req, out, first)
+        value = out.get("vectorSha256") or out["scoresSha256"]
+        initial = outputs.setdefault((req["purpose"], req["requestSha256"]), value)
+        require((value != initial) == (i == last), "UNEXPECTED_DRIFT_POSITION")
+
+    folders = [root / f"{mode}-{i}" for i in (1, 2)]
+    progress = [f / "progress.jsonl" for f in folders if (f / "progress.jsonl").is_file()]
+    require(progress, "MISSING_PROGRESS")
+    rows = progress[-1].read_text(encoding="utf-8").splitlines()
+    require(rows, "MISSING_PROGRESS")
+    end = json.loads(rows[-1])
+    require(end["error"] == "ENDPOINT_POLICY_DENIED" and end["rpcRequestId"] == req["rpcRequestId"]
+            and not end["ranks"], "STOP_RPC")
+    check = out["vectorCheck"]
+    return dict(status="STOPPED", mode=mode, round=len(progress), question=len(rows), requestId=end["requestId"],
+                firstCall=check["firstCallId"], stoppedCall=last, decimalChanged=decimal_changed,
+                changedComponents=check["changedComponents"], maxAbsDelta=check["maxAbsDelta"],
+                sentToMilvus=False)
 
 
 def bind_calls(trace, calls):
@@ -434,7 +488,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reports", type=Path)
     parser.add_argument("mode", choices=["legacy", "versioned"])
+    parser.add_argument("--stopped-embedding", action="store_true", help="只核验查询向量漂移中止，固定拒绝放行")
     options = parser.parse_args()
+    if options.stopped_embedding:
+        print(json.dumps(stopped_embedding(options.reports, options.mode), indent=2))
+        raise SystemExit(2)
     report = audit(options.reports, options.mode)
     print(json.dumps(report, indent=2))
     raise SystemExit(exit_code(report))

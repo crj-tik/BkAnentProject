@@ -232,6 +232,42 @@ class T05AuditTest(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 check(req, out | dict(callId=4, vectorCheck=evidence | invalid), first)
 
+    def test_stopped_embedding_must_be_the_first_change_and_last_record_before_milvus(self):
+        settings = dict(base=audit["BASE"], execution=audit["QWEN_EXECUTION"],
+                        modelEvidence=audit["QWEN_EVIDENCE"], budget=2)
+        calls = {}
+        for index in (1, 2):
+            call = {e["phase"]: e for e in self.calls()[:5 if index == 1 else 3]}
+            for event in call.values():
+                event.update(callId=index, rpcRequestId=str(index))
+            call["REQUEST"].update(clientRequestId=str(index), model="qwen3.7-text-embedding")
+            digest = ("b" if index == 1 else "c") * 64
+            call["OUTPUT"].update(clientRequestId=str(index), responseSha256="e"*64,
+                responseIdSha256=str(index)*64, vectorSha256=digest, vectorCheck=dict(
+                    referenceSha256=digest, directFloatSha256=digest, decimalSha256=digest,
+                    firstCallId=1, changedComponents=index-1, maxAbsDelta=(index-1)*1e-9))
+            if index == 1:
+                call["MILVUS_REQUEST"].update(collection=audit["QWEN_TARGET"])
+            calls[index] = call
+        stop = audit["stopped_embedding"]
+        last = dict(requestId="dev", error="ENDPOINT_POLICY_DENIED", rpcRequestId="2", ranks=[])
+        with patch.dict(stop.__globals__, read=lambda _: settings,
+                        read_calls=lambda *_: (["t EMBED_QUERY 100"]*2, calls)), \
+                patch.object(Path, "is_file", return_value=True), \
+                patch.object(Path, "read_text", return_value=json.dumps(last)):
+            result = stop(Path("."), "versioned")
+            self.assertEqual(("STOPPED", 1, 2, True), (result["status"], result["firstCall"],
+                                                       result["stoppedCall"], result["decimalChanged"]))
+            with self.assertRaisesRegex(ValueError, "INCOMPLETE_CALL"):
+                audit["validate_call"](calls[2], "t EMBED_QUERY 100", True)
+            calls[2]["MILVUS_REQUEST"] = calls[1]["MILVUS_REQUEST"]
+            with self.assertRaisesRegex(ValueError, "EXPECTED_PRE_MILVUS_STOP"):
+                stop(Path("."), "versioned")
+            del calls[2]["MILVUS_REQUEST"]
+            calls[2]["OUTPUT"].update(vectorSha256="b"*64, vectorCheck=calls[1]["OUTPUT"]["vectorCheck"])
+            with self.assertRaisesRegex(ValueError, "UNEXPECTED_DRIFT_POSITION"):
+                stop(Path("."), "versioned")
+
     def test_qwen_numeric_drift_stops_even_when_every_candidate_matches(self):
         report = dict(repeatDifferences={s: dict(questions=0) for s in audit["STAGES"]},
                       modelEvidence=dict(numericDrift={}))

@@ -5018,4 +5018,6 @@
 
 **根因**　不同响应的调用标识天然不同，整包摘要无法归因。只有客户端向量摘要时，也无法区分服务返回值变化和本地解析变化。保留原始请求、原客户端精度和既有数值停止规则，禁止取整、归一化、缓存替代实调及补跑选优。
 
+**中止复核**　完整审计仍要求每次查询都有 Milvus 调用。独立的 `--stopped-embedding` 仅解释异常向量在派发前被拦下的现场，检查同请求首次漂移恰好发生在最后一次调用、没有下游查询、停止的 RPC 与题目匹配。成功解释也以 2 退出，不能作为准入。
+
 **位置与关联**　`RagDevEmbeddingEvidence`、`RagDevEmbeddingEvidenceTest`、`scripts/verification/R01T05Qwen.java`、`r01-t05-qwen.py` 和 `r01-t05-audit.py`。关联 LR-579、KI-425、KI-437。
