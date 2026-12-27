@@ -20,6 +20,7 @@
 
 - Auth 登记所有当前需要 A2A/Auth 信标调用的服务公钥；只有 `agent-service` 可执行 `ISSUE_BEACON`，其他已登记调用方仅可执行 `RESOLVE_BEACON`，与 Auth 服务端的签发约束一致。
 - Memory 按服务分别登记精确 caller、domain 和 agent。Knowledge 仅获 `service-delivery` 和 `knowledge: [knowledge-agent]`；Business Review 仅使用其独立 domain 和 agent，均不因此获得经验发布或共享 grant。
+- 客户匹配历史续接只允许 Customer 在本次受权 A2A 上读取精确历史 grant；Memory 以自身独立密钥签来源当前性核验，Customer 仅验证这一操作。memory-service 由同一初始化脚本生成独立身份，私钥只挂载到 Memory 容器。其公钥仅作客户域来源核验，不授予人员权限或通用 Memory 读写。
 - 新增服务时只生成一对身份；仅把它的公钥登记到实际 verifier，并在同一变更中审查最小授权。不要为 A2A 与 Memory 各生成一把共享密钥。
 
 ## Memory 请求签名

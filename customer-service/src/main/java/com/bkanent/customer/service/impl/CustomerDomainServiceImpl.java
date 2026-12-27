@@ -44,6 +44,10 @@ public class CustomerDomainServiceImpl extends ServiceImpl<CustomerMapper, Custo
     public long requireWorkflowMatchRole(CustomerEntity profile) {
         return profileRoles.requireWorkflowMatch(profile);
     }
+    @Override
+    public long requireMemoryMatchRole(CustomerEntity profile,com.bkanent.common.authz.AuthorizationContext context){
+        return profileRoles.requireMemoryMatch(profile,context);
+    }
 
     @Override
     public long requireWorkflowDemandWriteRole(CustomerEntity profile) {

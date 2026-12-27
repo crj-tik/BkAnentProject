@@ -70,6 +70,7 @@ public interface CustomerManagementService {
             java.math.BigDecimal budgetMin,java.math.BigDecimal budgetMax,com.fasterxml.jackson.databind.JsonNode formal) {}
     WorkflowMatchProfile workflowMatchProfile(Long customerId);
     long requireMatchRecordRole(Long customerId);
+    long requireMemoryMatchRole(Long customerId,com.bkanent.common.authz.AuthorizationContext context);
     /** 当前明确结束落档，复用原档写围栏及实际买方角色真源。 */
     long requireDemandFinalizeRole(Long customerId);
     long requireDemandFinalizeHttpRole(Long customerId);

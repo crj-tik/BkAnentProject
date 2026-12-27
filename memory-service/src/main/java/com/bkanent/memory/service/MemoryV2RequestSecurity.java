@@ -212,6 +212,12 @@ public class MemoryV2RequestSecurity {
         }
 
         MemoryContextKey context = request.contextKey();
+        // 客户域本轮只允许精确持久历史读取，不能因服务注册取得通用个人Memory写入或搜索能力。
+        if("customer-service".equals(envelope.caller())&&(!MemoryV2Contract.OPERATION_GET_GRANT.equals(expectedOperation)
+                ||!(request instanceof com.bkanent.common.memory.MemoryGrantRequest grant)
+                ||!com.bkanent.common.memory.CustomerHistoryExport.PURPOSE.equals(grant.purpose())
+                ||!"customer".equals(context.domainId())||!"customer-agent".equals(context.agentId())))
+            throw new MemoryException(MemoryErrorCode.FORBIDDEN);
         if (!caller.allows(context.domainId(), context.agentId())) {
             throw new MemoryException(MemoryErrorCode.FORBIDDEN);
         }

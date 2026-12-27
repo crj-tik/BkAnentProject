@@ -59,6 +59,8 @@ public final class CustomerMatchingWorkflowHandler implements A2aTerminalAction 
         this.management=management;this.json=json;this.facts=facts;this.candidates=java.util.Objects.requireNonNull(candidates);
     }
 
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private CustomerHistoryGrantConsumer historyGrants;
     private CustomerDemandClosureService closure;
     @org.springframework.beans.factory.annotation.Autowired
     public void bindClosure(CustomerDemandClosureService closure){this.closure=closure;}
@@ -96,6 +98,11 @@ public final class CustomerMatchingWorkflowHandler implements A2aTerminalAction 
             var profile=management.workflowMatchProfile(customerId);
             long roleVersion=profile.roleVersion();
             var payloadRequest=request.path("payload");
+            var history=com.bkanent.common.a2a.workflow.CustomerHistoryRequest.from(payloadRequest,lease.authorizationContext(),lease.freshness());
+            if(history!=null){
+                if(historyGrants==null)throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+                historyGrants.verify(payloadRequest,context.getTaskId());
+            }
             var selected=payloadRequest.get("useArchive");
             var invocation=new Invocation(context.getTaskId(),request.path("messageId").textValue(),request.path("idempotencyKey").textValue(),requestFingerprint(payloadRequest));
             boolean referenceReplay=false;
@@ -199,6 +206,7 @@ public final class CustomerMatchingWorkflowHandler implements A2aTerminalAction 
                     ||!java.util.Objects.equals(context.getContextId(),lease.authorizationContext().sessionId()))
                 throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
             if(runtime==null)throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+            if(historyGrants!=null)historyGrants.verifyOriginal();
             admitted=runtime.resume(request,invocation);
             var profile=management.workflowMatchProfile(admitted.customer());
             if(profile.roleVersion()!=admitted.role())throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
@@ -232,6 +240,7 @@ public final class CustomerMatchingWorkflowHandler implements A2aTerminalAction 
     private void completeMatch(long customerId,CustomerManagementService.WorkflowMatchProfile profile,JsonNode selected,
             ObjectNode criteria,Invocation invocation,ObjectNode result,JsonNode request,boolean runtimeEnabled,boolean replayOnly){
         long roleVersion=profile.roleVersion();
+        if(runtimeEnabled&&historyGrants!=null)historyGrants.verifyOriginal();
         // 实际来源读取与版本复查已经发生；后续软排序/正式记录未接通不得伪造成功。
         var source=facts.getIfAvailable();
         JsonNode actual=source==null?null:source.replay(customerId,roleVersion,criteria.deepCopy(),invocation);
@@ -246,6 +255,7 @@ public final class CustomerMatchingWorkflowHandler implements A2aTerminalAction 
             if(source==null){
                 failure(result,"MATCHING_RECORD_NOT_READY","实际候选已核对并完成软偏好排序，正式匹配业务记录尚未接通","NONE");
             } else {
+                if(runtimeEnabled&&historyGrants!=null)historyGrants.verifyOriginal();
                 var completion=source.completeOriginal(customerId,roleVersion,criteria.deepCopy(),prepared,invocation);
                 actual=completion.payload();
                 if(actual==null)throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
@@ -254,6 +264,7 @@ public final class CustomerMatchingWorkflowHandler implements A2aTerminalAction 
             }
         }
         if(actual!=null){
+            if(runtimeEnabled&&historyGrants!=null)historyGrants.verifyOriginal();
             var current=management.workflowMatchProfile(customerId);
             if(roleVersion!=current.roleVersion()||selected!=null&&!profile.equals(current))
                 throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);

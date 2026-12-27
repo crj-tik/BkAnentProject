@@ -73,6 +73,15 @@ final class CustomerProfileRoleStore {
         return role.version();
     }
 
+    long requireMemoryMatch(CustomerEntity profile,com.bkanent.common.authz.AuthorizationContext context){
+        // 调用者已核 Auth 签名和新运行，仅按原客户当前角色、公司和独立匹配权限判定。
+        var role=current(profile);
+        boolean wide=context.allowedOperations().contains("customer.match.all");
+        if(!wide&&!context.allowedOperations().contains("customer.match.own"))throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        requireBuyerMatchScope(profile,role,Long.parseLong(context.actorId()),context.businessIdentities().get("BROKER"),context.companyId(),wide);
+        return role.version();
+    }
+
     long requireWorkflowDemandWrite(CustomerEntity profile) {
         var lease=com.bkanent.common.a2a.A2aCredentialContext.required();
         if(!lease.versioned()||!"agent-service".equals(lease.verifiedCallerService()))

@@ -3,6 +3,8 @@ memory:
     sharing:
       enabled: ${MEMORY_V2_SHARING_ENABLED:false}
       max-export-utf8-bytes: ${MEMORY_V2_SHARING_MAX_EXPORT_UTF8_BYTES:24576}
+    customer-history-key-id: ${MEMORY_HISTORY_KEY_ID:memory-service-current}
+    customer-history-private-key-file: ${SERVICE_IDENTITY_PRIVATE_KEY_FILE:/run/secrets/service-identity.pem}
     current-user-permission: ${MEMORY_V2_USER_PERMISSION:agent.chat.use}
     authorization-context-enabled: ${MEMORY_V2_AUTHORIZATION_CONTEXT_ENABLED:false}
     authz-authority-public-keys:
@@ -23,6 +25,11 @@ memory:
         service-delivery: true
         allowed-agents-by-domain:
           supervisor: [supervisor-agent]
+      customer-service:
+        public-keys:
+          customer-service-current: ${CUSTOMER_SERVICE_IDENTITY_PUBLIC_KEY:}
+        allowed-agents-by-domain:
+          customer: [customer-agent]
       marketing-content-service:
         public-keys:
           marketing-content-service-current: ${MARKETING_CONTENT_SERVICE_IDENTITY_PUBLIC_KEY:}

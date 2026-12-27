@@ -131,7 +131,15 @@ public class SupervisedWorkflowTransport {
         var typed=(com.fasterxml.jackson.databind.node.ObjectNode)envelope.deepCopy();
         // 普通输入自报来源不等于已核对话原件，只有本地原消息提取器写 dialogue 引用。
         var criteria=typed.at("/payload/criteria");
-        if(criteria.isObject())((com.fasterxml.jackson.databind.node.ObjectNode)criteria).remove("provenanceRefs");
+        if(criteria.isObject()){
+            var source=(com.fasterxml.jackson.databind.node.ObjectNode)criteria;
+            if(com.bkanent.common.a2a.workflow.MatchingDemandRuntime.referenceOnly(typed.path("payload"))){
+                // 只保留服务器私有原运行已经核实的专用引用，普通自报来源仍清除。
+                var marker=com.bkanent.common.a2a.workflow.MatchingDemandRuntime.reopenReference(typed.path("payload"));
+                source.remove("provenanceRefs");
+                if(marker!=null)source.putArray("provenanceRefs").add(marker.value());
+            }else source.remove("provenanceRefs");
+        }
         // 新一轮明确增量/业务引用由原 Studio 私有输入核实；不追加任何其他文本或前版条件。
         JsonNode actual=com.bkanent.common.a2a.workflow.MatchingDemandRuntime.referenceOnly(typed.path("payload"))
                 ? typed : matchDialogue==null?typed:matchDialogue.enrich(typed);

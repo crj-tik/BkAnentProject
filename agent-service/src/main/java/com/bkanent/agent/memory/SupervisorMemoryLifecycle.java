@@ -298,6 +298,27 @@ public class SupervisorMemoryLifecycle {
                 state.memoryExperienceScoringVersion, List.copyOf(state.memoryExperienceMatches),
                 List.copyOf(state.adoptedExperienceSelections)));
     }
+    @org.apache.dubbo.config.annotation.DubboReference(check=false,parameters={"serialization=fastjson2ctor"})
+    private com.bkanent.common.memory.CustomerHistorySources customerHistory;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private com.bkanent.agent.config.AgentAuthorizationProperties historyAuthorization;
+
+    /** 只在原固定动作的独立审批之后，使用真实当前源与原Memory持久许可，不外发任何旧文本。 */
+    public void publishCustomerHistory(ToolLoopState state,com.fasterxml.jackson.databind.JsonNode payload,String sdkTask){
+        var entry=com.bkanent.agent.authorization.AgentAuthorizationScope.current();
+        if(entry==null)throw new MemoryException(MemoryErrorCode.FORBIDDEN);
+        var context=entry.session().context();
+        var query=com.bkanent.common.a2a.workflow.CustomerHistoryRequest.from(payload,context,entry.session().freshness());
+        if(query==null)return;
+        if(!applies(state)||customerHistory==null||historyAuthorization==null)throw new MemoryException(MemoryErrorCode.FORBIDDEN);
+        checkToolSources(state);
+        var proof=com.bkanent.common.memory.CustomerHistorySources.sign("agent-service",
+                com.bkanent.common.memory.CustomerHistorySources.digest(query),historyAuthorization.getKeyId(),historyAuthorization.signingKey());
+        var refs=customerHistory.resolve(query,proof);
+        com.bkanent.memory.runtime.CustomerHistoryGrantPublisher.publish(client(state),query,sdkTask,refs);
+        checkToolSources(state);
+    }
+
     /** 固定动作不运行模型；复用实际 Memory 当前会话、历史外发门和当前版本检查。 */
     public void beforeFixedCustomerMatch(ToolLoopState state) {beforeFixedCustomerMatch(state,null);}
     public void beforeFixedCustomerMatch(ToolLoopState state,com.bkanent.agent.orchestration.CustomerMatchRunProjection.CurrentReferenceEvidence reference) {

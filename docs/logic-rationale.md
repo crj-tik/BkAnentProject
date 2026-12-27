@@ -662,7 +662,7 @@
 
 **代码位置**：`SupervisorToolLoopGraph` 的 PrepareContext/Model/ApprovalGate/WaitInput/ExecuteTool/Observe/Complete；`SupervisorToolLoopRunner` 的当前输出核验和 memory phase 恢复；`SupervisorMemoryLifecycle`。每 delta/progress 无新增 Memory RPC。
 
-**关联**：LR-22/23/60/61/63/64、KI-133/134；integrate-domain-agent-memory 3.5/5.4/5.10/6.4/10.6。外部 A2A 的 durable export/grant 链仍未实现；当前有历史摘要或前序 run 时，外域能力在调用前失败关闭。
+**关联**：LR-22/23/60/61/63/64、KI-133/134；integrate-domain-agent-memory 3.5/5.4/5.10/6.4/10.6。一般外部 A2A 在有历史摘要或前序 run 时，仍须按当前来源外发保护失败关闭。客户匹配 4.4 已仅接通原独立审批的固定业务来源：实际不可变前次匹配记录与已确认正式需求版本形成当次 run/Customer Agent/context/用途及原期限的持久 grant/export，当前签名与源版本复核通过后只转交四个业务引用；其余历史外发限制、个人偏好和跨负责人范围不变。
 
 ## LR-66 大结果引用只缩小模型视图，补忆必须先核准精确来源再读 checkpoint
 

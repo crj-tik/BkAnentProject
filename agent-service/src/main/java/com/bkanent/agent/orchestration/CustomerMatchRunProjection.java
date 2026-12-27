@@ -34,6 +34,8 @@ public final class CustomerMatchRunProjection {
         this.transport = transport; this.store = store; this.json = json;
     }
 
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private com.bkanent.agent.memory.SupervisorMemoryLifecycle historyMemory;
     private CustomerMatchRevisionInputStore revisions;
     @org.springframework.beans.factory.annotation.Autowired
     public void bindRevisionStore(CustomerMatchRevisionInputStore store){this.revisions=store;}
@@ -157,6 +159,12 @@ public final class CustomerMatchRunProjection {
         if(revisionRequested(state))currentReferenceEvidence(state,true);
         var outbound=request(state);
         String sdkTask=sdkTask(state);
+        var marker=com.bkanent.common.a2a.workflow.MatchingDemandRuntime.reopenReference(outbound.path("payload"));
+        if(marker!=null&&marker.value().startsWith("history-demand:")){
+            if(historyMemory==null)return failure("DEPENDENCY_UNAVAILABLE");
+            try{historyMemory.publishCustomerHistory(state,outbound.path("payload"),sdkTask);}
+            catch(com.bkanent.common.memory.MemoryException unavailable){return failure(unavailable.code().name());}
+        }
         JsonNode result=state.lastInputId==null?transport.exchangeCustomerMatch(sdkTask,state.sessionId,outbound)
                 :transport.exchangeCustomerMatchResume(sdkTask,state.sessionId,resumed(state).originalWait(),outbound);
         contracts.validateResponse("customer-agent",ACTION,"1.0",result);

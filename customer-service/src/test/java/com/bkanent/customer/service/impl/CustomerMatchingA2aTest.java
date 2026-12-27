@@ -33,6 +33,60 @@ class CustomerMatchingA2aTest {
     private static final String HASH="a".repeat(64);
     private static final String RUN="matching-run",SESSION="matching-session";
     private static final String ACTION=CustomerMatchingWorkflowHandler.ACTION;
+    private com.bkanent.common.memory.MemoryV2RpcService historyMemoryRpc;
+    private com.bkanent.customer.rpc.CustomerHistorySourceService historySources;
+    private KeyPair historyAuthority,historyAgent,historyReceiver;
+    private final Map<String,Long> historyDeadlines=new java.util.HashMap<>();
+    private record GrantActors(com.bkanent.memory.runtime.MemoryRpcClient source,com.bkanent.memory.runtime.MemoryRpcClient target){}
+    private final Map<String,GrantActors> grantActors=new java.util.HashMap<>();
+    private long historyDeadline(String run){return historyDeadlines.computeIfAbsent(run,key->Instant.now().getEpochSecond()+240);}
+    private String keyFile(KeyPair pair)throws Exception{
+        Path file=Files.createTempFile("synthetic-memory-key-",".pem");
+        Files.writeString(file,"-----BEGIN PRIVATE KEY-----\n"+Base64.getEncoder().encodeToString(pair.getPrivate().getEncoded())+"\n-----END PRIVATE KEY-----\n");
+        file.toFile().deleteOnExit();return file.toString();
+    }
+    private com.bkanent.common.memory.CustomerHistoryExport.Plan publishHistory(ObjectNode envelope,String session,String task){
+        try{
+            String run=envelope.path("workflowId").textValue();long now=Instant.now().getEpochSecond(),deadline=historyDeadline(run);
+            var nonce=nonce();
+            var ctx=AuthzSignature.sign(new AuthorizationContext("123",1,0,HASH,List.of("customer.match.own","listing.read","agent.chat.use"),
+                    "agent-service","history-approval",run,session,HASH,HASH,nonce,now,Math.min(now+90,deadline),deadline,
+                    Map.of("BROKER",41L,AuthzContract.COMPANY_IDENTITY,50L),"Ed25519","fixture-auth",null),historyAuthority.getPrivate());
+            var fresh=AuthzSignature.sign(new AuthzFreshness("123",1,0,AuthorizationStatus.ACTIVE,HASH,now,now+20,nonce,"Ed25519","fixture-auth",null),historyAuthority.getPrivate());
+            var query=com.bkanent.common.a2a.workflow.CustomerHistoryRequest.from(envelope.path("payload"),ctx,fresh);
+            var proof=com.bkanent.common.memory.CustomerHistorySources.sign("agent-service",
+                    com.bkanent.common.memory.CustomerHistorySources.digest(query),"fixture-agent",historyAgent.getPrivate());
+            var refs=historySources.resolve(query,proof);
+            var client=new com.bkanent.memory.runtime.MemoryRpcClient(historyMemoryRpc,"agent-service","fixture-agent",historyAgent.getPrivate(),
+                    ()->new com.bkanent.memory.runtime.MemoryRpcClient.Actor(new com.bkanent.common.rpc.AuthenticatedPrincipal(123L),fresh.notAfterEpochSecond(),ctx,fresh));
+            var plan=com.bkanent.memory.runtime.CustomerHistoryGrantPublisher.publish(client,query,task,refs);
+            // 专有用途不能借一般消息来源建立许可，避免目标端误收旧正文。
+            var g=plan.grant();
+            var unrelated=new com.bkanent.common.memory.MemorySourceRef(com.bkanent.common.memory.MemorySourceRef.Kind.MESSAGE,
+                    g.sourceContext(),"unrelated-message","unrelated-event",1L,new com.bkanent.common.memory.MemoryRevision(1,HASH,"synthetic-message.v1"));
+            var counterfeit=new com.bkanent.common.memory.MemoryShareGrant(new com.bkanent.common.memory.MemoryGrantRef("synthetic-non-domain",1),
+                    g.sourceContext(),g.scope(),g.matterId(),g.purpose(),g.recipients(),g.projections(),List.of(unrelated),g.validFrom(),g.validUntil(),g.state());
+            assertEquals(com.bkanent.common.memory.MemoryErrorCode.FORBIDDEN,assertThrows(com.bkanent.common.memory.MemoryException.class,
+                    ()->client.createShareGrant(g.sourceContext(),counterfeit)).code());
+            // 真实原键重复发布仅取得同一提交回执。
+            assertEquals(plan.ref(),com.bkanent.memory.runtime.CustomerHistoryGrantPublisher.publish(client,query,task,refs).ref());
+            var receiver=new com.bkanent.memory.runtime.MemoryRpcClient(historyMemoryRpc,"customer-service","fixture-customer",historyReceiver.getPrivate(),
+                    ()->new com.bkanent.memory.runtime.MemoryRpcClient.Actor(new com.bkanent.common.rpc.AuthenticatedPrincipal(123L),fresh.notAfterEpochSecond(),ctx,fresh));
+            assertThrows(com.bkanent.common.memory.MemoryException.class,()->receiver.getGrant(
+                    new com.bkanent.common.memory.MemoryContextKey("123","customer","customer-agent","unrelated-session"),
+                    plan.ref(),plan.grant().scope(),plan.grant().matterId(),plan.grant().purpose()));
+            com.bkanent.common.memory.CustomerHistoryExport.requireGrant(plan,receiver.getGrant(plan.recipient(),plan.ref(),
+                    plan.grant().scope(),plan.grant().matterId(),plan.grant().purpose()));
+            var preferenceDenied=assertThrows(com.bkanent.common.memory.MemoryException.class,()->receiver.preferenceHistory(
+                    plan.recipient(),"synthetic-private-preference",null,1,Instant.now(),plan.grant().matterId()));
+            assertEquals(com.bkanent.common.memory.MemoryErrorCode.FORBIDDEN,preferenceDenied.code());
+            grantActors.put(plan.exportId(),new GrantActors(client,receiver));
+            assertEquals(Set.of("facts"),plan.payload().properties().keySet());
+            assertEquals(Set.of("customerId","recordId","runtimeRef","demandVersion"),plan.payload().properties().get("facts").properties().keySet());
+            System.out.println("CUSTOMER44_REAL_MEMORY_DURABLE_SOURCE_GRANT_REPLAY_AND_WRONG_TARGET_DENIED_OK");
+            return plan;
+        }catch(RuntimeException invalid){throw invalid;}
+    }
 
     @Test void realSignedSdkUsesOriginalBuyerAndMapsWaitFailureAndStrictControlledSuccess() throws Exception {
         var jdbc=new JdbcTemplate(new DriverManagerDataSource("jdbc:h2:mem:"+UUID.randomUUID()+";MODE=MySQL;DB_CLOSE_DELAY=-1","sa",""));
@@ -52,6 +106,7 @@ class CustomerMatchingA2aTest {
         var domain=mock(CustomerDomainService.class);
         var roles=new CustomerProfileRoleStore(jdbc);
         doAnswer(i->roles.requireWorkflowMatch(i.getArgument(0))).when(domain).requireWorkflowMatchRole(any(CustomerEntity.class));
+        doAnswer(i->roles.requireMemoryMatch(i.getArgument(0),i.getArgument(1))).when(domain).requireMemoryMatchRole(any(CustomerEntity.class),any(AuthorizationContext.class));
         doAnswer(i->roles.requireRead(i.getArgument(0),i.getArgument(1),i.getArgument(2))).when(domain)
                 .requireRecordMatchRole(any(CustomerEntity.class),anyString(),nullable(String.class));
         for(long id=1;id<=4;id++){
@@ -110,6 +165,21 @@ class CustomerMatchingA2aTest {
         doAnswer(i->roles.requireWorkflowDemandWrite(i.getArgument(0))).when(domain).requireWorkflowDemandWriteRole(any(CustomerEntity.class));
         var keys=KeyPairGenerator.getInstance("Ed25519");
         var authority=keys.generateKeyPair();var agent=keys.generateKeyPair();
+        if(Boolean.getBoolean("customer44.composed")){
+            historyAuthority=authority;historyAgent=agent;historyReceiver=keys.generateKeyPair();var memoryKey=keys.generateKeyPair();
+            var props=new A2aAuthorizationProperties();props.setEnabled(true);
+            props.setAuthorityPublicKeys(Map.of("fixture-auth",ServiceIdentityCrypto.encodePublicKey(authority.getPublic())));
+            props.setTrustedCallerPublicKeys(Map.of("fixture-agent",ServiceIdentityCrypto.encodePublicKey(agent.getPublic())));
+            historySources=new com.bkanent.customer.rpc.CustomerHistorySourceService(jdbc,json,props,management,baseline,
+                ServiceIdentityCrypto.encodePublicKey(memoryKey.getPublic()),"fixture-memory");
+            var memoryFixture=Class.forName("com.bkanent.memory.service.CustomerHistoryMemoryFixture");
+            var actualMemory=memoryFixture.getConstructor(com.bkanent.common.memory.CustomerHistorySources.class,KeyPair.class,KeyPair.class,KeyPair.class,String.class)
+                    .newInstance(historySources,authority,agent,historyReceiver,keyFile(memoryKey));
+            historyMemoryRpc=(com.bkanent.common.memory.MemoryV2RpcService)memoryFixture.getMethod("rpc").invoke(actualMemory);
+            var consumer=new CustomerHistoryGrantConsumer(jdbc,json,historySources,"fixture-customer",keyFile(historyReceiver));
+            org.springframework.test.util.ReflectionTestUtils.setField(consumer,"memory",historyMemoryRpc);
+            org.springframework.test.util.ReflectionTestUtils.setField(handler,"historyGrants",consumer);
+        }
         // 真实 Spring 配置条件、starter 路由、common guard BPP 与 SDK 任务执行器均从现行装配取得。
         // 不创建任何 graph.Agent 或模型替身来满足 starter 条件。
         var runner=new org.springframework.boot.test.context.runner.ApplicationContextRunner()
@@ -730,6 +800,10 @@ class CustomerMatchingA2aTest {
                 java.util.function.Function<Map<String,Object>,JsonNode> actualSdk=call->{
                     try{
                         String scenario=(String)call.get("scenario");
+                        if("history-publish".equals(scenario)){
+                            publishHistory((ObjectNode)call.get("request"),(String)call.get("sessionId"),(String)call.get("taskId"));
+                            return json.createObjectNode().put("status","SUCCEEDED");
+                        }
                         mode.set(switch(scenario){case "zero"->"EMPTY";case "failure"->"UNAVAILABLE";default->"CANDIDATES";});
                         boolean finalize="finalize".equals(scenario);
                         return sendOriginal(official,authority,agent,(ObjectNode)call.get("request"),finalize?"customer.update.own":"customer.match.own",!finalize,
@@ -820,17 +894,48 @@ class CustomerMatchingA2aTest {
             String marker="history-demand:"+oldMatchId.substring(6)+":"+currentVersion;
             var wrongVersionSelection=chose.deepCopy().put("workflowId","history-stale-selected-version");
             wrongVersionSelection.withObject("/payload").putObject("criteria").putArray("provenanceRefs").add("history-demand:"+oldMatchId.substring(6)+":"+(currentVersion-1));
-            assertEquals("CONTEXT_CONFLICT",sendOriginal(official,authority,agent,wrongVersionSelection,"customer.match.own",true,historicalSession,"history-stale-choice").at("/payload/code").asText());
+            assertEquals("FAILED",sendOriginal(official,authority,agent,wrongVersionSelection,"customer.match.own",true,historicalSession,"history-stale-choice").path("status").asText());
             var wrongRecord=chose.deepCopy().put("workflowId","history-wrong-record");
             wrongRecord.withObject("/payload").putObject("criteria").putArray("provenanceRefs").add("history-demand:"+UUID.randomUUID()+":"+currentVersion);
-            assertEquals("CONTEXT_CONFLICT",sendOriginal(official,authority,agent,wrongRecord,"customer.match.own",true,historicalSession,"history-wrong-choice").at("/payload/code").asText());
+            assertEquals("FAILED",sendOriginal(official,authority,agent,wrongRecord,"customer.match.own",true,historicalSession,"history-wrong-choice").path("status").asText());
             chose.withObject("/payload").putObject("criteria").putArray("provenanceRefs").add(marker);
             mode.set("EMPTY");
+            var granted=Boolean.getBoolean("customer44.composed")?publishHistory(chose,historicalSession,"history-selected"):null;
             var selected=sendOriginal(official,authority,agent,chose,"customer.match.own",true,historicalSession,"history-selected");
-            assertEquals("SUCCEEDED",selected.path("status").asText(),selected.toString());expectedRows++;
-            assertEquals("NO_MATCH",selected.at("/payload/outcome").asText());
-            assertEquals("3600000",selected.at("/payload/effectiveCriteria/budgetUpperYuan").asText());
-            assertEquals(currentVersion,com.bkanent.common.a2a.workflow.MatchingDemandRuntime.reference(selected.at("/payload/effectiveCriteria")).baseline());
+            if(Boolean.getBoolean("customer44.composed")){
+                assertEquals("SUCCEEDED",selected.path("status").asText(),selected.toString());expectedRows++;
+                assertEquals("NO_MATCH",selected.at("/payload/outcome").asText());
+                assertEquals("3600000",selected.at("/payload/effectiveCriteria/budgetUpperYuan").asText());
+                assertEquals(currentVersion,com.bkanent.common.a2a.workflow.MatchingDemandRuntime.reference(selected.at("/payload/effectiveCriteria")).baseline());
+                var actors=grantActors.get(granted.exportId());var grant=granted.grant();
+                // 已存在的导出也必须在读取时复核真源角色；模拟合成交接版本变化，原事务资料不改。
+                jdbc.update("UPDATE customer_profile_role SET role_version=4 WHERE profile_id=1");
+                try{assertThrows(com.bkanent.common.memory.MemoryException.class,()->actors.target().getGrant(granted.recipient(),
+                    granted.ref(),grant.scope(),grant.matterId(),grant.purpose()));}
+                finally{jdbc.update("UPDATE customer_profile_role SET role_version=3 WHERE profile_id=1");}
+                System.out.println("CUSTOMER44_REAL_MEMORY_SOURCE_ROLE_CHANGED_AND_PRIVATE_PREFERENCE_FORBIDDEN_OK");
+                // 同一实际来源短时许可到期后，当前有效签名也不能读取；原持久许可撤回后同键不能恢复。
+                String expId="expiry-"+UUID.randomUUID();var until=Instant.now().plusSeconds(3).truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+                var expiring=new com.bkanent.common.memory.MemoryShareGrant(new com.bkanent.common.memory.MemoryGrantRef(expId,1),
+                    grant.sourceContext(),grant.scope(),grant.matterId(),grant.purpose(),grant.recipients(),grant.projections(),grant.sources(),
+                    until.minusSeconds(5),until,com.bkanent.common.memory.MemoryShareGrant.State.ACTIVE);
+                actors.source().createShareGrant(expiring.sourceContext(),expiring);
+                var pending=actors.source().submitSharedExport(expiring.sourceContext(),expId,expId,granted.association(),
+                    expiring.grant(),expiring.purpose(),null,granted.payload(),granted.dependencies());
+                var exp=actors.source().commitSharedExport(expiring.sourceContext(),pending);
+                assertNotNull(exp.committedRef());
+                try{Thread.sleep(Math.max(1,java.time.Duration.between(Instant.now(),until).toMillis()+100));}
+                catch(InterruptedException interrupted){Thread.currentThread().interrupt();throw new AssertionError(interrupted);}
+                assertThrows(com.bkanent.common.memory.MemoryException.class,()->actors.target().getGrant(granted.recipient(),
+                    exp.committedRef(),grant.scope(),grant.matterId(),grant.purpose()));
+                actors.source().revokeGrant(grant.sourceContext(),grant.grant());
+                assertThrows(com.bkanent.common.memory.MemoryException.class,()->actors.target().getGrant(granted.recipient(),
+                    granted.ref(),grant.scope(),grant.matterId(),grant.purpose()));
+                assertThrows(com.bkanent.common.memory.MemoryException.class,()->actors.source().createShareGrant(grant.sourceContext(),grant));
+                var rejected=sendOriginal(official,authority,agent,chose,"customer.match.own",true,historicalSession,"history-after-revoke");
+                assertEquals("FAILED",rejected.path("status").asText());
+                System.out.println("CUSTOMER44_REAL_MEMORY_EXPIRED_REVOKED_NO_REGRANT_AND_SDK_NO_NEW_EFFECT_OK");
+            }else assertEquals("AUTHORIZATION_UNAVAILABLE",selected.at("/payload/code").asText());
             assertEquals(previousRecord.toString(),jdbc.queryForObject("SELECT result_json FROM customer_match_record WHERE record_id=?",String.class,oldMatchId));
             assertEquals(currentVersion,baseline.published(1L).version());
             System.out.println("CUSTOMER43_REAL_HISTORIC_SNAPSHOT_CURRENT_DIFF_EXPLICIT_VALID_VERSION_REVOKED_AND_REQUERY_OK");
@@ -1022,8 +1127,12 @@ class CustomerMatchingA2aTest {
         String wire=Utils.OBJECT_MAPPER.writeValueAsString(new SendMessageRequest(rpc,
                 new MessageSendParams(message,new MessageSendConfiguration(List.of("application/json"),0,null,true),Map.of())));
         long now=Instant.now().getEpochSecond();String nonce=nonce(),freshNonce=nonce();
-        var context=AuthzSignature.sign(new AuthorizationContext("123",1,0,HASH,listingRead?List.of(operation,"listing.read"):List.of(operation),"agent-service","fixture-original",
-                runId,sessionId,HASH,HASH,nonce,now,now+120,now+120,Map.of("BROKER",41L,AuthzContract.COMPANY_IDENTITY,50L),
+        var marker=com.bkanent.common.a2a.workflow.MatchingDemandRuntime.reopenReference(request.path("payload"));
+        boolean history=marker!=null&&marker.value().startsWith("history-demand:");
+        var operations=history?List.of(operation,"listing.read","agent.chat.use"):listingRead?List.of(operation,"listing.read"):List.of(operation);
+        long deadline=history?historyDeadline(runId):now+120;
+        var context=AuthzSignature.sign(new AuthorizationContext("123",1,0,HASH,operations,"agent-service","fixture-original",
+                runId,sessionId,HASH,HASH,nonce,now,Math.min(now+120,deadline),deadline,Map.of("BROKER",41L,AuthzContract.COMPANY_IDENTITY,50L),
                 "Ed25519","fixture-auth",null),authority.getPrivate());
         var freshness=AuthzSignature.sign(new AuthzFreshness("123",1,0,AuthorizationStatus.ACTIVE,HASH,now,now+20,nonce,
                 "Ed25519","fixture-auth",null),authority.getPrivate());

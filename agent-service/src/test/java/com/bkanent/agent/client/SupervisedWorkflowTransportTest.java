@@ -115,6 +115,30 @@ class SupervisedWorkflowTransportTest {
     }
 
     @Test
+    void actualFixedTransportPreservesOnlyServerHistoricalReference() throws Exception {
+        var fixture=fixture(List.of("customer.match.own","listing.read"),Map.of());
+        var request=envelope("REQUEST","customer.listings.match","supervisor","customer-agent","history-message").put("idempotencyKey","history-idem");
+        var payload=request.putObject("payload").put("customerId","123");
+        payload.putObject("runtime").put("expectedRevision",1).put("previousRunId","old-run").put("previousRuntimeRef","runtime:1:1:1:"+"a".repeat(64));
+        String marker="history-demand:fb9e0bc2-1f2b-4f7b-8a8f-777777777777:2";
+        payload.putObject("criteria").putArray("provenanceRefs").add(marker);
+        var wire=mock(A2AClient.class);
+        when(wire.sendMessage(anyString(),any(MessageSendParams.class))).thenAnswer(call->{
+            var actual=JSON.valueToTree(((io.a2a.spec.DataPart)call.getArgument(1,MessageSendParams.class).message().getParts().get(0)).getData());
+            assertThat(actual.at("/payload/criteria/provenanceRefs/0").textValue()).isEqualTo(marker);
+            assertThat(actual.at("/payload/runtime/previousRuntimeRef").textValue()).isEqualTo("runtime:1:1:1:"+"a".repeat(64));
+            assertThat(actual.at("/payload/runtime/previousCriteria").isMissingNode()).isTrue();
+            throw new io.a2a.spec.A2AServerException("synthetic transport boundary");
+        });
+        var transport=new SupervisedWorkflowTransport(JSON,fixture.config(),"","","https://customer.internal.invalid/a2a",(uri,identity,timeout)->wire);
+        try(var scope=AgentAuthorizationScope.open(fixture.entry())){
+            assertThatThrownBy(()->transport.exchangeCustomerMatch(TASK,CONTEXT,request)).isInstanceOf(SupervisedWorkflowTransport.TransportException.class);
+        }
+        org.mockito.Mockito.verify(wire).sendMessage(anyString(),any(MessageSendParams.class));
+        System.out.println("CUSTOMER44_ACTUAL_SUPERVISED_TRANSPORT_HISTORICAL_REF_NOT_STRIPPED_NO_PREVIOUS_CRITERIA_OK");
+    }
+
+    @Test
     void exactCustomerMatchUsesCurrentOwnOrAllWithoutMarketingOrListingAndRejectsWrongFacts() throws Exception {
         String customer="customer-agent", action="customer.listings.match", uriValue="https://customer.internal.invalid/a2a";
         var request=envelope("REQUEST",action,"supervisor",customer,"customer-request").put("idempotencyKey","customer-idem");

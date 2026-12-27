@@ -2573,6 +2573,8 @@ Auth、Gateway Docker readiness 均为健康；运行容器实际装载的 Auth/
 
 **待处理**：保留当前来源保护语义，完成精确来源、目标参与者、用途和版本绑定的导出与授权链，接通受权客户业务记录。验收旧会话恢复后实际发起领域委托，以及来源撤回、错目标、过期和重复调用的处理。
 
+**4.4 客户匹配分层收敛**：已完成[原匹配/正式需求的真实持久业务来源交接](../openspec/changes/align-customer-matching-boundaries/evidence/4.4-authorized-history-domain-export.md)，原入口独立批准后，通过现行 Memory 签名与持久 grant/export、Customer 真实业务源以及官方 SDK/H2 组合实测错目标、过期、撤回、原键、角色变版和个人偏好保护。客户匹配的本项开发闭环；本记录仍保留通用外部历史保护与其他领域无已验持久来源链的待处理事实，不代表开放任意历史外发、4.5 转交或通过真实部署门禁。
+
 ## KI-305 [OPEN·P1] 对比历史读取被价格或在售状态变化阻断
 
 **发现日期与依据**：2026-11-27 源码复核。`ListingComparisonService.getOwned`、`loadPdf` 调用 `verifyCurrent`，`STALE` 返回版本冲突。`LegacyLocalListingSourceAdapter` 在来源读取中要求在售，下架记录成为 `NOT_ACCESSIBLE`，历史查看因此被拒绝。

@@ -310,6 +310,13 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
     }
 
     @Override
+    public long requireMemoryMatchRole(Long customerId,com.bkanent.common.authz.AuthorizationContext context){
+        CustomerEntity buyer;
+        try{buyer=loadCustomer(customerId);}catch(IllegalArgumentException absent){throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);}
+        return customerDomainService.requireMemoryMatchRole(buyer,context);
+    }
+
+    @Override
     public long requireMatchRecordRole(Long customerId) {
         AuthzRequestScope.requireCurrent();
         String operation=ReadAction.MATCH.requireOperation();

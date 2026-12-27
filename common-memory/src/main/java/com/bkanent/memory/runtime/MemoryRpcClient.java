@@ -103,6 +103,13 @@ public final class MemoryRpcClient {
                         staged.version().revision(), staged.version().contentHash()), rpc::commitSharedExport);
     }
 
+    public MemoryShareGrantManagementResponse revokeGrant(MemoryContextKey context,MemoryGrantRef grant){
+        return invoke(MemoryV2Contract.OPERATION_SHARE_GRANT_MANAGE,e->new MemoryShareGrantManagementRequest(e,context,
+                MemoryShareGrantManagementRequest.Action.REVOKE,grant.grantId(),grant.revision(),null),rpc::manageShareGrant);
+    }
+    public MemoryGrantResponse getGrant(MemoryContextKey context,MemoryExportRef ref,MemoryScope scope,String matter,String purpose){
+        return invoke(MemoryV2Contract.OPERATION_GET_GRANT,e->new MemoryGrantRequest(e,context,ref,scope,matter,purpose),rpc::getGrant);
+    }
     public MemoryWriterResponse writer(MemoryContextKey context, MemoryWriterRequest.Action action, String runId, long fence) {
         String requestId = action == MemoryWriterRequest.Action.ACQUIRE
                 ? stableRequestId(List.of("writer-acquire-v1", context, runId)) : UUID.randomUUID().toString();

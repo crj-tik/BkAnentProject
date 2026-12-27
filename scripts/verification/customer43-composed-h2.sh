@@ -16,7 +16,8 @@ import os,sys,xml.etree.ElementTree as ET
 from pathlib import Path
 reports=[
  Path("customer-service/target/surefire-reports/TEST-com.bkanent.customer.service.impl.CustomerMatchingA2aTest.xml"),
- Path("agent-service/target/surefire-reports/TEST-com.bkanent.agent.orchestration.SupervisorToolLoopGraphTest.xml")]
+ Path("agent-service/target/surefire-reports/TEST-com.bkanent.agent.orchestration.SupervisorToolLoopGraphTest.xml"),
+ Path("memory-service/target/surefire-reports/TEST-com.bkanent.memory.service.MemorySharingWriteServiceTest.xml")]
 paths=[]
 for report in reports:
     root=ET.parse(report).getroot()
@@ -48,4 +49,4 @@ class Customer43ComposedLauncher {
 }
 JAVA
 cd "$ROOT/customer-service"
-"$JAVA_HOME/bin/java" -javaagent:"$BYTE_BUDDY" -Dcustomer43.composed=true --class-path "$CP" "$TEMP/Customer43ComposedLauncher.java"
+"$JAVA_HOME/bin/java" -javaagent:"$BYTE_BUDDY" -Dcustomer43.composed=true -Dcustomer44.composed=true "-Dmaven.multiModuleProjectDirectory=$ROOT" --class-path "$CP" "$TEMP/Customer43ComposedLauncher.java"

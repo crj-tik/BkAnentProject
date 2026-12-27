@@ -47,9 +47,13 @@ public class MemorySharingAccessService {
     private MemoryGrantResponse readAuthorized(MemoryGrantRequest request, MemoryRequestProof proof, long owner) {
         Authorized authorized = transaction.execute(status -> {
             Authorized metadata = lockedMetadata(owner, request);
+            // 在读取正文前拒绝借专有用途命名的一般来源。
+            if(CustomerHistoryExport.PURPOSE.equals(request.purpose())&&!CustomerHistoryExport.scoped(metadata.grant().sources()))
+                throw new MemoryException(MemoryErrorCode.FORBIDDEN);
             MemorySharedExport export = store.readPayload(request.sharedRef());
             policy.requirePayload(request, metadata.header(), metadata.grant(), export);
-            sources.requireCurrent(export.sourceContext(), export.dependencies());
+            if(CustomerHistoryExport.scoped(metadata.grant().sources()))CustomerHistoryExport.requireBound(metadata.grant(),proof==null?null:proof.authorizationContext());
+            verifySources(export,proof);
             return new Authorized(metadata.header(), metadata.grant(), export);
         });
         if (authorized == null) throw new MemoryException(MemoryErrorCode.MEMORY_UNAVAILABLE);
@@ -64,11 +68,17 @@ public class MemorySharingAccessService {
             if (!current.header().equals(authorized.header()) || !current.grant().equals(authorized.grant())) {
                 throw new MemoryException(MemoryErrorCode.VERSION_CONFLICT);
             }
-            sources.requireCurrent(authorized.export().sourceContext(), authorized.export().dependencies());
+            if(CustomerHistoryExport.scoped(current.grant().sources()))CustomerHistoryExport.requireBound(current.grant(),proof==null?null:proof.authorizationContext());
+            verifySources(authorized.export(),proof);
             return new MemoryGrantResponse(current.grant(), List.of(authorized.export()));
         });
     }
 
+    private void verifySources(MemorySharedExport export,MemoryRequestProof proof){
+        if(CustomerHistoryExport.scoped(export.dependencies().stream().map(MemorySourceDependency::source).toList()))
+            sources.requireCurrent(export.sourceContext(),export.dependencies(),proof);
+        else sources.requireCurrent(export.sourceContext(),export.dependencies());
+    }
     private Authorized lockedMetadata(long owner, MemoryGrantRequest request) {
         var preview = store.findHeader(request.sharedRef(), false)
                 .orElseThrow(() -> new MemoryException(MemoryErrorCode.NOT_FOUND));

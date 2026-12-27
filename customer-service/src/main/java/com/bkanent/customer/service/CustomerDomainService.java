@@ -21,6 +21,7 @@ public interface CustomerDomainService extends IService<CustomerEntity> {
     void requireCurrentProfileRoleRead(CustomerEntity profile, String operation, String wideOperation);
 
     long requireWorkflowMatchRole(CustomerEntity profile);
+    long requireMemoryMatchRole(CustomerEntity profile,com.bkanent.common.authz.AuthorizationContext context);
 
     long requireWorkflowDemandWriteRole(CustomerEntity profile);
 

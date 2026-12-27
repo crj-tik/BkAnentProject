@@ -783,6 +783,13 @@ services:
   memory-service:
     <<: *app-service
     profiles: [full, platform-preview]
+    volumes:
+      - type: bind
+        source: ./.secrets/service-identities/memory-service/private-key.pem
+        target: /run/secrets/service-identity.pem
+        read_only: true
+        bind:
+          create_host_path: false
     environment:
       <<: *app-environment
       SERVICE_ARTIFACT: memory-service-1.0.0-SNAPSHOT.jar

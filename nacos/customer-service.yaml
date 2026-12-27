@@ -65,6 +65,11 @@ agent:
         agent-service-current: ${AGENT_SERVICE_IDENTITY_PUBLIC_KEY:}
 
 customer:
+  history:
+    memory-public-key: ${MEMORY_SERVICE_IDENTITY_PUBLIC_KEY:}
+    memory-key-id: ${MEMORY_HISTORY_KEY_ID:memory-service-current}
+    key-id: customer-service-current
+    private-key-file: ${SERVICE_IDENTITY_PRIVATE_KEY_FILE:/run/secrets/service-identity.pem}
   matching:
     a2a-url: ${CUSTOMER_MATCH_A2A_URL:}
   authorization:

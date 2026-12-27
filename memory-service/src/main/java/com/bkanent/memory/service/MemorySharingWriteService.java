@@ -61,7 +61,7 @@ public class MemorySharingWriteService {
         requireEnabled();
         try {
             return transaction(() -> request.action() == MemoryShareGrantManagementRequest.Action.CREATE
-                    ? createGrant(request) : revokeGrant(request));
+                    ? createGrant(request,proof) : revokeGrant(request));
         } catch (MemoryException exception) {
             throw exception;
         } catch (TransactionException | DataAccessException exception) {
@@ -78,7 +78,7 @@ public class MemorySharingWriteService {
         int bytes = rendered.getBytes(StandardCharsets.UTF_8).length;
         if (bytes > properties.getMaxExportUtf8Bytes()) throw new MemoryException(MemoryErrorCode.CONTEXT_BUDGET_EXCEEDED);
         try {
-            return transaction(() -> stageExport(request));
+            return transaction(() -> stageExport(request,proof));
         } catch (MemoryException exception) {
             throw exception;
         } catch (TransactionException | DataAccessException exception) {
@@ -91,7 +91,7 @@ public class MemorySharingWriteService {
         policy.requireSelf(owner, request.contextKey());
         requireEnabled();
         try {
-            return transaction(() -> commitExportLocked(request));
+            return transaction(() -> commitExportLocked(request,proof));
         } catch (MemoryException exception) {
             throw exception;
         } catch (TransactionException | DataAccessException exception) {
@@ -111,16 +111,21 @@ public class MemorySharingWriteService {
         }
     }
 
-    private MemoryShareGrantManagementResponse createGrant(MemoryShareGrantManagementRequest request) {
+    private MemoryShareGrantManagementResponse createGrant(MemoryShareGrantManagementRequest request,MemoryRequestProof proof) {
         MemoryShareGrant grant = request.grant();
         require(grant.sourceContext().equals(request.contextKey()), MemoryErrorCode.FORBIDDEN);
+        // 此用途只承认两类真实客户历史来源，不允许一般历史借同名用途外发。
+        if(CustomerHistoryExport.PURPOSE.equals(grant.purpose())&&!CustomerHistoryExport.scoped(grant.sources()))
+            throw new MemoryException(MemoryErrorCode.FORBIDDEN);
+        if(CustomerHistoryExport.scoped(grant.sources()))CustomerHistoryExport.requireBound(grant,proof==null?null:proof.authorizationContext());
+        var dependencies=grant.sources().stream().map(source->new MemorySourceDependency(source,null)).toList();
+        if(CustomerHistoryExport.scoped(grant.sources()))sources.requireCurrent(request.contextKey(),dependencies,proof);
         var current = sharing.findCurrentGrantForUpdate(grant.grant().grantId());
         if (current.isPresent()) {
             require(current.get().equals(grant), MemoryErrorCode.VERSION_CONFLICT);
             return new MemoryShareGrantManagementResponse(current.get(), false);
         }
-        sources.requireCurrent(request.contextKey(), grant.sources().stream()
-                .map(source -> new MemorySourceDependency(source, null)).toList());
+        if(!CustomerHistoryExport.scoped(grant.sources()))sources.requireCurrent(request.contextKey(),dependencies);
         String payload = archive.encode(grant);
         jdbc.update("INSERT INTO memory_share_grant(grant_id,grant_revision,owner_id,source_domain_id,source_agent_id,source_conversation_id,"
                         + "scope_kind,shared_scope_id,matter_id,purpose,state,valid_from,valid_until,grant_payload) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -157,12 +162,14 @@ public class MemorySharingWriteService {
         return new MemoryShareGrantManagementResponse(revoked, true);
     }
 
-    private MemorySharedExportStatusResponse stageExport(MemorySharedExportSubmitRequest request) {
+    private MemorySharedExportStatusResponse stageExport(MemorySharedExportSubmitRequest request,MemoryRequestProof proof) {
         MemoryShareGrant grant = sharing.findCurrentGrantForUpdate(request.grant().grantId())
                 .orElseThrow(() -> new MemoryException(MemoryErrorCode.FORBIDDEN));
         requireExportGrant(request.contextKey(), grant, request.grant(), request.purpose(),
                 request.association().matterId(), request.dependencies());
-        sources.requireCurrent(request.contextKey(), request.dependencies());
+        if(CustomerHistoryExport.scoped(grant.sources()))CustomerHistoryExport.requireBound(grant,proof==null?null:proof.authorizationContext());
+        CustomerHistoryExport.requireBoundPayload(grant,request.payload(),request.brief(),request.association(),request.dependencies());
+        verifySources(request.contextKey(),request.dependencies(),proof);
         long newRevision = request.expectedRevision() + 1;
         String contentHash = MemoryCanonicalHash.sharedExportHash(request.sourceExportId(), request.contextKey(),
                 request.association(), request.sourceInvocationId(), newRevision,
@@ -209,7 +216,7 @@ public class MemorySharingWriteService {
                 MemorySharedExport.State.PENDING, null, MemoryIndexState.NOT_REQUESTED);
     }
 
-    private MemorySharedExportStatusResponse commitExportLocked(MemorySharedExportCommitRequest request) {
+    private MemorySharedExportStatusResponse commitExportLocked(MemorySharedExportCommitRequest request,MemoryRequestProof proof) {
         MemoryExportRef ref = new MemoryExportRef(request.sourceExportId(), request.contextKey(),
                 new MemoryRevision(request.contentRevision(), request.contentHash(), MemorySharedExportSubmitRequest.SCHEMA_VERSION));
         var preview = sharing.findHeader(ref, false).orElseThrow(() -> new MemoryException(MemoryErrorCode.NOT_FOUND));
@@ -222,6 +229,10 @@ public class MemorySharingWriteService {
         String state = (String) row.get("state");
         if ("COMMITTED".equals(state)) {
             require(request.contentHash().equals(row.get("content_hash")), MemoryErrorCode.VERSION_CONFLICT);
+            if(CustomerHistoryExport.scoped(grant.sources())){
+                CustomerHistoryExport.requireBound(grant,proof==null?null:proof.authorizationContext());
+                sources.requireCurrent(request.contextKey(),grant.sources().stream().map(r->new MemorySourceDependency(r,null)).toList(),proof);
+            }
             return statusRow(request.contextKey(), request.sourceExportId(), request.contentRevision(), true);
         }
         require("PENDING".equals(state) && request.contentHash().equals(row.get("content_hash")), MemoryErrorCode.VERSION_CONFLICT);
@@ -230,7 +241,9 @@ public class MemorySharingWriteService {
                 && staged.version().contentHash().equals(request.contentHash()), MemoryErrorCode.MEMORY_UNAVAILABLE);
         requireExportGrant(request.contextKey(), grant, staged.grant(), staged.purpose(),
                 staged.association().matterId(), staged.dependencies());
-        sources.requireCurrent(request.contextKey(), staged.dependencies());
+        if(CustomerHistoryExport.scoped(grant.sources()))CustomerHistoryExport.requireBound(grant,proof==null?null:proof.authorizationContext());
+        CustomerHistoryExport.requireBoundPayload(grant,staged.payload(),staged.brief(),staged.association(),staged.dependencies());
+        verifySources(request.contextKey(),staged.dependencies(),proof);
         MemoryExportRef committedRef = new MemoryExportRef(staged.sourceExportId(), staged.sourceContext(), staged.version());
         boolean project = properties.isEnabled() && ragProjection.enabled()
                 && grant.projections().contains(MemoryShareGrant.Projection.COLLABORATION);
@@ -258,6 +271,11 @@ public class MemorySharingWriteService {
         return statusRow(request.contextKey(), request.sourceExportId(), request.contentRevision(), true);
     }
 
+    private void verifySources(MemoryContextKey ctx,List<MemorySourceDependency> dependencies,MemoryRequestProof proof){
+        if(CustomerHistoryExport.scoped(dependencies.stream().map(MemorySourceDependency::source).toList()))
+            sources.requireCurrent(ctx,dependencies,proof);
+        else sources.requireCurrent(ctx,dependencies);
+    }
     private void withdrawGrantExports(String grantId) {
         List<Map<String, Object>> rows = jdbc.queryForList("SELECT e.export_id,e.content_revision,e.owner_id,e.payload_json,e.state "
                         + "FROM memory_shared_export e "

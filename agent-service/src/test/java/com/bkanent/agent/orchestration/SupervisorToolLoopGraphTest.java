@@ -305,6 +305,17 @@ public class SupervisorToolLoopGraphTest {
             java.util.function.BiFunction<String,String,com.fasterxml.jackson.databind.JsonNode> historyDetail) throws Exception {
         var transport=mock(com.bkanent.agent.client.SupervisedWorkflowTransport.class);
         var matchProjection=new CustomerMatchRunProjection(transport,store,mapper);
+        if(Boolean.getBoolean("customer44.composed")){
+            var historicalMemory=mock(com.bkanent.agent.memory.SupervisorMemoryLifecycle.class);
+            doAnswer(call->{
+                ToolLoopState current=call.getArgument(0);
+                var request=mapper.createObjectNode().put("workflowId",current.runId);
+                request.set("payload",call.getArgument(1));
+                bridge.apply(Map.of("scenario","history-publish","sessionId",current.sessionId,"taskId",call.getArgument(2),"request",request));
+                return null;
+            }).when(historicalMemory).publishCustomerHistory(any(),any(),anyString());
+            org.springframework.test.util.ReflectionTestUtils.setField(matchProjection,"historyMemory",historicalMemory);
+        }
         factory.setCustomerMatch(matchProjection);
         when(transport.customerMatchingConfigured()).thenReturn(true);
         var entry=mock(AgentAuthorizationScope.Entry.class);

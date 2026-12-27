@@ -18,6 +18,8 @@ public class MemorySourceAuthorizer {
     private final MemorySharingStore sharing;
     private final MemoryAccessPolicy policy;
     private final MemoryV2SecurityProperties callers;
+    @org.springframework.beans.factory.annotation.Autowired
+    private CustomerMemorySourceVerifier customerHistory;
 
     public MemorySourceAuthorizer(MemoryArchiveStore store, MemorySharingStore sharing, MemoryAccessPolicy policy) {
         this(store, sharing, policy, null);
@@ -32,27 +34,31 @@ public class MemorySourceAuthorizer {
         this.callers = callers;
     }
 
-    void requireCurrent(MemoryContextKey recipient, List<MemorySourceDependency> dependencies) {
+    void requireCurrent(MemoryContextKey recipient, List<MemorySourceDependency> dependencies) {requireCurrent(recipient,dependencies,null);}
+    void requireCurrent(MemoryContextKey recipient,List<MemorySourceDependency> dependencies,MemoryRequestProof proof){
         int[] budget = {500};
         var verified = new HashSet<String>();
-        for (var dependency : dependencies) check(recipient, dependency, new HashSet<>(), 0, budget, false, verified);
+        for (var dependency : dependencies) check(recipient, dependency, new HashSet<>(), 0, budget, false, verified,proof);
     }
 
     void requireCurrentMetadata(MemoryContextKey recipient, List<MemorySourceDependency> dependencies) {
         int[] budget = {500};
         var verified = new HashSet<String>();
-        for (var dependency : dependencies) check(recipient, dependency, new HashSet<>(), 0, budget, true, verified);
+        for (var dependency : dependencies) check(recipient, dependency, new HashSet<>(), 0, budget, true, verified,null);
     }
 
     private void check(MemoryContextKey recipient, MemorySourceDependency dependency, Set<String> visiting,
-                       int depth, int[] budget, boolean metadata, Set<String> verified) {
+                       int depth, int[] budget, boolean metadata, Set<String> verified,MemoryRequestProof proof) {
         var source = dependency.source();
         String identity = MemoryCanonicalHash.contentHash(List.of(recipient, dependency));
         if (verified.contains(identity)) return;
         require(depth < 8 && --budget[0] >= 0, MemoryErrorCode.FORBIDDEN);
         require(visiting.add(identity), MemoryErrorCode.FORBIDDEN);
         try {
-            if (source.kind() == MemorySourceRef.Kind.MESSAGE) {
+            if(CustomerHistoryExport.customerSource(source)){
+                require(dependency.grant()==null&&recipient.equals(source.contextKey())&&customerHistory!=null&&proof!=null,MemoryErrorCode.FORBIDDEN);
+                customerHistory.require(source,proof);
+            } else if (source.kind() == MemorySourceRef.Kind.MESSAGE) {
                 require(dependency.grant() == null && recipient.equals(source.contextKey()) && source.sourceEventId() != null, MemoryErrorCode.FORBIDDEN);
                 String columns = metadata ? "sequence_no,content_hash,content_revision,schema_version,source_event_id,state" : "*";
                 var row = store.one("SELECT " + columns + " FROM memory_message WHERE context_id=? AND message_id=? FOR UPDATE",
@@ -70,15 +76,15 @@ public class MemorySourceAuthorizer {
                     var nestedSources = store.jdbc.query("SELECT dependency_json FROM memory_source_dependency WHERE target_context_id=? "
                                     + "AND target_kind='MESSAGE' AND target_id=? AND target_revision=? LIMIT 501",
                             (rs, n) -> store.decode(rs.getString(1), MemorySourceDependency.class), key(recipient), source.sourceId(), source.version().revision());
-                    for (var nested : nestedSources) check(recipient, nested, visiting, depth + 1, budget, true, verified);
+                    for (var nested : nestedSources) check(recipient, nested, visiting, depth + 1, budget, true, verified,proof);
                 } else {
                     MemoryMessage message = store.decode((String) row.get("payload_json"), MemoryMessage.class);
                     require(source.equals(message.source()) && MemoryCanonicalHash.messageHash(message).equals(row.get("content_hash")),
                             MemoryErrorCode.MEMORY_UNAVAILABLE);
                     for (var response : message.toolResponses()) {
-                        for (var nested : response.dependencies()) check(recipient, nested, visiting, depth + 1, budget, false, verified);
+                        for (var nested : response.dependencies()) check(recipient, nested, visiting, depth + 1, budget, false, verified,proof);
                     }
-                    for (var nested : message.dependencies()) check(recipient, nested, visiting, depth + 1, budget, false, verified);
+                    for (var nested : message.dependencies()) check(recipient, nested, visiting, depth + 1, budget, false, verified,proof);
                 }
             } else if (source.kind() == MemorySourceRef.Kind.SHARED_EXPORT) {
                 require(dependency.grant() != null && recipient.ownerId().equals(source.contextKey().ownerId()), MemoryErrorCode.FORBIDDEN);
@@ -93,7 +99,7 @@ public class MemorySourceAuthorizer {
                 policy.requireShared(Long.parseLong(recipient.ownerId()), request, header, grant, Instant.now());
                 var export = sharing.readPayload(ref);
                 policy.requirePayload(request, header, grant, export);
-                for (var nested : export.dependencies()) check(source.contextKey(), nested, visiting, depth + 1, budget, metadata, verified);
+                for (var nested : export.dependencies()) check(source.contextKey(), nested, visiting, depth + 1, budget, metadata, verified,proof);
             } else if (source.kind() == MemorySourceRef.Kind.OUTCOME || source.kind() == MemorySourceRef.Kind.DOMAIN_RECORD) {
                 require(dependency.grant() == null && source.sourceEventId() != null, MemoryErrorCode.FORBIDDEN);
                 var row = store.one("SELECT owner_id,domain_id,agent_id,source_caller,source_kind,source_id,source_event_id,"
