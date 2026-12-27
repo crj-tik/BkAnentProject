@@ -34,7 +34,33 @@ public final class MatchingDemandRuntime {
         return found;
     }
 
+    /** 新一轮只携实际前一运行的业务引用。引用本身不是权限或完整来源证明。 */
+    public static boolean referenceOnly(JsonNode request){
+        var runtime=request.path("runtime");
+        return runtime.has("previousRunId")||runtime.has("previousRuntimeRef");
+    }
+    public static Reference previousReference(JsonNode request){
+        var runtime=request.path("runtime");
+        if(!referenceOnly(request)||runtime.has("previousCriteria")||!runtime.path("previousRunId").isTextual()
+                ||!runtime.path("previousRuntimeRef").isTextual())throw invalid();
+        String value=runtime.path("previousRuntimeRef").textValue();var matcher=REF.matcher(value);
+        if(!matcher.matches())throw invalid();
+        try{
+            var ref=new Reference(Long.parseLong(matcher.group(1)),Long.parseLong(matcher.group(2)),Long.parseLong(matcher.group(3)),value);
+            if(ref.revision()!=expected(runtime))throw invalid();return ref;
+        }catch(NumberFormatException bad){throw invalid();}
+    }
+    /** 仅 Customer 实际读取的原完整快照可供本地合并；未核实引用不能当作空条件。 */
+    public static ObjectNode resolveReference(ObjectMapper json,JsonNode request,JsonNode actualPrior){
+        var ref=previousReference(request);
+        if(!reference(actualPrior).equals(ref))throw invalid();
+        var resolved=(ObjectNode)request.deepCopy();
+        var runtime=(ObjectNode)resolved.path("runtime");runtime.remove(List.of("previousRunId","previousRuntimeRef"));
+        runtime.set("previousCriteria",actualPrior.deepCopy());
+        return resolved;
+    }
     public static ObjectNode merge(ObjectMapper json,JsonNode request){
+        if(referenceOnly(request))throw invalid();
         var delta=MatchingHardCriteria.normalizePartial(json,request.get("criteria"));
         for(var ref:delta.path("provenanceRefs")){
             String value=ref.textValue();
@@ -115,8 +141,13 @@ public final class MatchingDemandRuntime {
         long expected=expected(runtime);
         if(actual.revision()!=expected+1)throw invalid();
         if(expected>0){
-            var prior=reference(runtime.path("previousCriteria"));
+            var prior=referenceOnly(request)?previousReference(request):reference(runtime.path("previousCriteria"));
             if(prior.baseline()!=actual.baseline()||prior.role()!=actual.role())throw invalid();
+            if(referenceOnly(request)){
+                boolean linked=false;String required="runtime-parent:"+prior.value().substring("runtime:".length());
+                for(var ref:criteria.path("provenanceRefs"))if(required.equals(ref.textValue()))linked=true;
+                if(!linked)throw invalid();
+            }
         }
     }
 

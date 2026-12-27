@@ -102,10 +102,30 @@ public final class MatchingHardCriteria {
     /** 原条件不得被返回方静默替换；仅本轮明示采用的原档字段可以补充。 */
     public static void requirePreservedInput(JsonNode request,JsonNode received){
         var mapper=new ObjectMapper();
-        var expected=MatchingDemandRuntime.merge(mapper,request);
         var actual=normalizePartial(mapper,received.isMissingNode()?null:received);
         MatchingDemandRuntime.requireReturned(request,actual);
-        requirePreservedFields(request,expected,actual);
+        if(MatchingDemandRuntime.referenceOnly(request))requireReferenceDelta(request,actual);
+        else requirePreservedFields(request,MatchingDemandRuntime.merge(mapper,request),actual);
+    }
+
+    /** 跨域回执仍必须保持本轮明确改动和实际原引用；未传的前版内容由 Customer 本域精确核实。 */
+    private static void requireReferenceDelta(JsonNode request,JsonNode actual){
+        var delta=normalizePartial(new ObjectMapper(),request.get("criteria"));
+        if(request.has("useArchive")||request.has("regionMentions")||request.path("runtime").has("unresolvedFields"))throw invalid();
+        for(String field:List.of("regionRefs","budgetUpperYuan","exactLayout","preferredLayout","preferredArea")){
+            if(delta.has(field)){
+                var wanted=delta.path(field);var found=actual.path(field);
+                if(wanted.isObject()){
+                    if(!found.isObject())throw invalid();
+                    var fields=wanted.fields();while(fields.hasNext()){var item=fields.next();if(!item.getValue().equals(found.path(item.getKey())))throw invalid();}
+                }else if(!wanted.equals(found))throw invalid();
+            }
+        }
+        for(var clear:request.path("runtime").path("clearFields"))if(actual.has(clear.textValue())||delta.has(clear.textValue()))throw invalid();
+        for(var ref:delta.path("provenanceRefs")){
+            boolean found=false;for(var candidate:actual.path("provenanceRefs"))if(ref.equals(candidate))found=true;
+            if(!found)throw invalid();
+        }
     }
 
     private static void requirePreservedFields(JsonNode request,JsonNode expected,JsonNode actual){
@@ -130,8 +150,15 @@ public final class MatchingHardCriteria {
     }
     public static void requireWait(JsonNode request,JsonNode view){
         var actual=view.path("confirmedCriteria");
-        var expected=MatchingDemandRuntime.merge(new ObjectMapper(),request);
         MatchingDemandRuntime.requireReturned(request,actual);
+        if(MatchingDemandRuntime.referenceOnly(request)){
+            if(view.has("unresolvedRegionRefs")||view.has("regionMentions"))throw invalid();
+            requireReferenceDelta(request,actual);
+            var needed=missing(actual);var fields=new ArrayList<String>();
+            for(var field:view.path("requiredConfirmation"))fields.add(field.textValue());
+            if(!needed.equals(fields)||needed.isEmpty())throw invalid();return;
+        }
+        var expected=MatchingDemandRuntime.merge(new ObjectMapper(),request);
         if(view.has("unresolvedRegionRefs")){
             var supplied=expected.path("regionRefs");
             if(!supplied.equals(view.path("unresolvedRegionRefs"))||actual.has("regionRefs"))throw invalid();

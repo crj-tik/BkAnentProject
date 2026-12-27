@@ -322,7 +322,12 @@ public class SupervisorToolLoopGraphTest {
         var extraction=new com.bkanent.agent.client.CustomerMatchDialogueCriteria(store,mapper);
         when(transport.exchangeCustomerMatch(anyString(),anyString(),any())).thenAnswer(inv->{
             com.fasterxml.jackson.databind.JsonNode raw=inv.getArgument(2);
-            var actual=extraction.enrich(raw);
+            var actual=com.bkanent.common.a2a.workflow.MatchingDemandRuntime.referenceOnly(raw.path("payload"))?raw:extraction.enrich(raw);
+            if(com.bkanent.common.a2a.workflow.MatchingDemandRuntime.referenceOnly(raw.path("payload"))){
+                assertThat(raw.at("/payload/runtime").has("previousCriteria")).isFalse();
+                assertThat(raw.at("/payload/criteria").has("regionRefs")).isFalse(); // 前版区域只能由Customer本域继承。
+                assertThat(raw.toString()).doesNotContain("预算上限300万","3000000","summary","previousCriteria");
+            }
             // 这里只替代跨域传输；候选、持久记录及结果从实际 Customer SDK 返回。
             return bridge.apply(Map.of("scenario",scenario.get(),"taskId",inv.<String>getArgument(0),
                     "sessionId",inv.<String>getArgument(1),"request",actual));
@@ -354,15 +359,20 @@ public class SupervisorToolLoopGraphTest {
             for(String statement:java.nio.file.Files.readString(waitSql).replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin","").split(";"))
                 if(!statement.isBlank()&&!statement.stripLeading().startsWith("USE "))jdbc.execute(statement);
             var waitStore=new CustomerMatchWaitStore(jdbc,mapper,store);matchProjection.bindWaitStore(waitStore);
+            var revisionSql=java.nio.file.Path.of("../sql/migrations/20261227_agent_customer_match_revision_input.sql");
+            if(!java.nio.file.Files.isRegularFile(revisionSql))revisionSql=java.nio.file.Path.of("sql/migrations/20261227_agent_customer_match_revision_input.sql");
+            for(String statement:java.nio.file.Files.readString(revisionSql).replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin","").split(";"))
+                if(!statement.isBlank()&&!statement.stripLeading().startsWith("USE "))jdbc.execute(statement);
+            var revisions=new CustomerMatchRevisionInputStore(jdbc,mapper,store);matchProjection.bindRevisionStore(revisions);
             var repository=new com.bkanent.agent.studio.StudioRepository(jdbc,new org.springframework.jdbc.datasource.DataSourceTransactionManager(ds));
             var async=mock(com.bkanent.agent.service.SupervisorAsyncWorkflowService.class);
             var deferredContinuation=new java.util.concurrent.atomic.AtomicReference<SupervisorTaskRequest>();
             when(async.submitWorkflow(any())).thenAnswer(inv->{
                 SupervisorTaskRequest admitted=inv.getArgument(0);activeRun.set(admitted.continueRunId()==null?admitted.requestId():admitted.continueRunId());activeSession.set(admitted.sessionId());
-                if(admitted.continueRunId()!=null){
+                if(admitted.continueRunId()!=null||admitted.context().containsKey(CustomerMatchRevisionInputStore.INPUT_REF)){
                     // 原Studio事务提交真实确认后，才由受控异步适配启动原执行。
                     deferredContinuation.set(admitted);
-                    return new com.bkanent.agent.model.distributed.SupervisorAsyncWorkflowCreateResponse(admitted.sessionId(),admitted.continueRunId(),
+                    return new com.bkanent.agent.model.distributed.SupervisorAsyncWorkflowCreateResponse(admitted.sessionId(),admitted.continueRunId()==null?admitted.requestId():admitted.continueRunId(),
                             "controlled-continuation-"+admitted.requestId(),"ACCEPTED",admitted.traceId());
                 }
                 assertThat(admitted.context()).containsEntry("requireApproval",true).containsKey("customerMatch");
@@ -371,7 +381,7 @@ public class SupervisorToolLoopGraphTest {
                         "controlled-async-"+result.taskId(),result.status(),result.traceId());
             });
             var works=new com.bkanent.agent.studio.StudioWorkspaceService(repository,new com.bkanent.agent.studio.StudioJson(mapper),async,query,store,null);
-            works.bindMatchWait(waitStore);
+            works.bindMatchWait(waitStore);works.bindMatchRevisions(revisions);
             var artifacts=mock(com.bkanent.agent.studio.StudioArtifactsService.class);
             when(artifacts.list(anyString(),anyString(),isNull(),anyInt())).thenReturn(Map.of("items",List.of()));
             var identity=mock(com.bkanent.agent.studio.StudioIdentity.class);when(identity.owner()).thenReturn("123");
@@ -525,6 +535,47 @@ public class SupervisorToolLoopGraphTest {
             verify(events,atLeast(1)).publish(waitEvents.capture());
             assertThat(waitEvents.getAllValues().stream().filter(e->run.equals(e.taskId())&&"supervisor.completed".equals(e.eventType())).count()).isEqualTo(1);
             System.out.println("CUSTOMER32_COMPOSED_REAL_STUDIO_ORIGINAL_WAIT_RESUME_FRESH_APPROVAL_SAME_RUN_ONE_RECORD_OK");
+            // 同一个已完成 Work 的真实下轮，前轮当前读取获得可信引用，本轮只发送明确修改字段。
+            assertThat(active.path("matchingRevisionAvailable").asBoolean()).isTrue();
+            var oldHead=runtimeDetail.apply(run,sessionId);assertThat(oldHead.path("runtimeRevision").asText()).isEqualTo("2");
+            var next=mapper.createObjectNode().put("requestId","compose-current-revision").put("mode","NEW")
+                    .put("message","预算改为350万，明确确认本轮预算上限").put("expectedContextRevision",1).put("action","customer.listings.match");
+            next.putArray("baseArtifactRefs");next.putObject("matchingRevision").put("previousRunId",run).put("runtimeRef",oldHead.path("runtimeRef").asText())
+                    .putObject("criteria").put("budgetUpperYuan","3500000");
+            var incorrect=next.deepCopy().put("requestId","compose-wrong-previous");incorrect.withObject("/matchingRevision").put("previousRunId","unrelated-run");
+            mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path+"/"+work+"/runs").contentType("application/json").content(incorrect.toString()))
+                    .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isConflict());
+            scenario.set("new-revision");
+            var acceptedNext=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path+"/"+work+"/runs")
+                    .contentType("application/json").content(next.toString())).andReturn().getResponse();
+            assertThat(acceptedNext.getStatus()).as("本轮确认响应：%s",mapper.readTree(acceptedNext.getContentAsByteArray()).path("code").asText()).isEqualTo(200);
+            var nextView=mapper.readTree(acceptedNext.getContentAsByteArray()).path("data");
+            String newRun=nextView.path("runId").asText();assertThat(newRun).isNotEqualTo(run);assertThat(nextView.path("sessionId").asText()).isEqualTo(sessionId);
+            var newAdmitted=deferredContinuation.get();assertThat(newAdmitted.requestId()).isEqualTo(newRun);
+            assertThat(jdbc.queryForObject("SELECT input_json FROM studio_run WHERE work_id=? AND request_id='compose-current-revision'",String.class,work))
+                    .doesNotContain("matchingRevision\"","budgetUpperYuan","previousRuntimeRef","previousCriteria");
+            try(var actualMemory=new SupervisorMemoryIntegrationTest.CurrentReferenceMemory(store,mapper,model,credentials,state(run))){
+                factory.setMemory(actualMemory.lifecycle);
+                assertThat(runner.execute(newAdmitted).status()).isEqualTo("WAITING_USER_APPROVAL");
+                var newApproval=state(newRun).pendingApproval;assertThat(newApproval.approvalId()).isNotEqualTo(second.approvalId());
+                assertThat(actualMemory.remote.snapshot.messages()).anyMatch(message->run.equals(message.association().runId()));
+                int beforeApproval=actualMemory.remote.count("checkBoundary");assertThat(beforeApproval).isPositive();
+                assertThat(runner.resume(new com.bkanent.common.agent.ApprovalCallbackRequest(newApproval.approvalId(),newRun,sessionId,
+                        com.bkanent.common.agent.ApprovalStatus.APPROVED,"123",null,"trace",newApproval.subjectVersion())).status()).isEqualTo("COMPLETED");
+                assertThat(actualMemory.remote.count("checkBoundary")).isGreaterThan(beforeApproval);
+                System.out.println("CUSTOMER32_REAL_MEMORY_CURRENT_REF_WITH_PRIOR_HISTORY_CURRENT_SOURCE_CHECKS_OK");
+            }finally{factory.setMemory(memory);}
+            var newRecord=detail.apply(newRun,sessionId);assertThat(newRecord.at("/effectiveCriteria/budgetUpperYuan").asText()).isEqualTo("3500000");
+            assertThat(record.at("/effectiveCriteria/budgetUpperYuan").asText()).isEqualTo("3000000");
+            assertThat(newRecord.path("matchRecordId")).isNotEqualTo(record.path("matchRecordId"));
+            assertThat(newRecord.path("demandHash")).isNotEqualTo(record.path("demandHash"));
+            assertThat(runtimeDetail.apply(newRun,sessionId).path("runtimeRevision").asText()).isEqualTo("3");
+            mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path+"/"+work+"/runs")
+                    .contentType("application/json").content(next.toString())).andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk());
+            verify(transport,times(7)).exchangeCustomerMatch(anyString(),anyString(),any());
+            verify(transport,times(1)).exchangeCustomerMatchResume(anyString(),anyString(),any(),any());
+            verifyNoInteractions(model);
+            System.out.println("CUSTOMER32_COMPOSED_REAL_STUDIO_COMPLETED_NEW_RUN_CURRENT_REF_DELTA_APPROVAL_OLD_NEW_RECORDS_OK");
         }finally{jdbc.execute("SHUTDOWN");}
     }
 

@@ -144,6 +144,8 @@
           "properties": {
             "expectedRevision": { "type": "integer", "minimum": 0 },
             "previousCriteria": { "$ref": "#/$defs/PartialCriteria" },
+            "previousRunId": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$" },
+            "previousRuntimeRef": { "type": "string", "pattern": "^runtime:[1-9][0-9]{0,18}:[1-9][0-9]{0,18}:[1-9][0-9]{0,18}:[a-f0-9]{64}$" },
             "clearFields": {
               "type": "array", "uniqueItems": true, "minItems": 1, "maxItems": 5,
               "items": { "enum": ["regionRefs", "budgetUpperYuan", "exactLayout", "preferredLayout", "preferredArea"] }

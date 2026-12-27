@@ -92,9 +92,19 @@ public final class CustomerMatchingWorkflowHandler implements A2aTerminalAction 
             long roleVersion=profile.roleVersion();
             var payloadRequest=request.path("payload");
             var selected=payloadRequest.get("useArchive");
+            var invocation=new Invocation(context.getTaskId(),request.path("messageId").textValue(),request.path("idempotencyKey").textValue(),requestFingerprint(payloadRequest));
+            boolean referenceReplay=false;
             ObjectNode criteria;
             try {
-                criteria=MatchingDemandRuntime.merge(json,payloadRequest);
+                JsonNode localRequest=payloadRequest;
+                if(MatchingDemandRuntime.referenceOnly(payloadRequest)){
+                    if(runtime==null)throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+                    if(payloadRequest.has("useArchive")||payloadRequest.has("regionMentions")||payloadRequest.at("/runtime/unresolvedFields").isArray())
+                        throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+                    var resolved=runtime.resolveCurrentReference(customerId,profile,payloadRequest,invocation);
+                    localRequest=resolved.localRequest();referenceReplay=resolved.replayed();
+                }
+                criteria=MatchingDemandRuntime.merge(json,localRequest);
                 if(!criteria.isEmpty()){
                     var refs=criteria.withArray("provenanceRefs");
                     String ref="request:"+request.path("messageId").textValue();
@@ -111,7 +121,6 @@ public final class CustomerMatchingWorkflowHandler implements A2aTerminalAction 
                     unresolvedRegions=criteria.remove("regionRefs");break;
                 }
             }
-            var invocation=new Invocation(context.getTaskId(),request.path("messageId").textValue(),request.path("idempotencyKey").textValue(),requestFingerprint(payloadRequest));
             if(payloadRequest.has("runtime")){
                 if(runtime==null)throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
                 criteria=runtime.record(customerId,profile,payloadRequest,criteria,invocation);
@@ -132,7 +141,7 @@ public final class CustomerMatchingWorkflowHandler implements A2aTerminalAction 
                 var fields=view.putArray("requiredConfirmation");missing.forEach(fields::add);
                 if(payloadRequest.has("runtime"))result=(ObjectNode)runtime.rememberWait(customerId,roleVersion,criteria,invocation,result);
             }else{
-                completeMatch(customerId,profile,selected,criteria,invocation,result,request,payloadRequest.has("runtime"),false);
+                completeMatch(customerId,profile,selected,criteria,invocation,result,request,payloadRequest.has("runtime"),referenceReplay);
             }
             lease.verify();
         } catch(AuthzException failure){
@@ -220,6 +229,8 @@ public final class CustomerMatchingWorkflowHandler implements A2aTerminalAction 
             if(roleVersion!=current.roleVersion()||selected!=null&&!profile.equals(current))
                 throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
             if(runtimeEnabled)runtime.requireOriginal(customerId,roleVersion,criteria,invocation);
+            if(MatchingDemandRuntime.referenceOnly(request.path("payload"))&&!criteria.equals(actual.path("effectiveCriteria")))
+                throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
             MatchingHardCriteria.requireCompletedMatches(criteria,actual);
             result.put("status","SUCCEEDED").set("payload",actual);
             contracts.validateResponse(AGENT,ACTION,VERSION,request,result);

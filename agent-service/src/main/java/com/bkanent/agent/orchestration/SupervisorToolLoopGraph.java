@@ -203,7 +203,8 @@ public class SupervisorToolLoopGraph {
         }
         try {
             // 仍须通过原会话 Memory、历史外发、调用和审批围栏，不把明确动作当批准。
-            memory.beforeFixedCustomerMatch(state);
+            var currentReference=customerMatch.currentReferenceEvidence(state,false);
+            if(currentReference==null)memory.beforeFixedCustomerMatch(state);else memory.beforeFixedCustomerMatch(state,currentReference);
             var capability = customerMatch.capability(state);
             state.visibleCapabilityIds = List.of(capability.capabilityId());
             state.visibleCapabilityVersions = Map.of(capability.capabilityId(),capability.version());
@@ -424,12 +425,14 @@ public class SupervisorToolLoopGraph {
         }
         try {
             memory.applies(state);
-            memory.beforeTools(state, state.pendingCalls.stream()
+            var reference=customerMatch==null?null:customerMatch.currentReferenceEvidence(state,true);
+            if(reference!=null)memory.beforeCurrentCustomerReference(state,reference);
+            else memory.beforeTools(state, state.pendingCalls.stream()
                     .map(call -> byName(current, call.name())).filter(Objects::nonNull)
                     .anyMatch(capability -> !capability.capabilityId().startsWith("local:")));
         } catch (com.bkanent.common.memory.MemoryException exception) {
             failMemory(state, exception, "GuardCall"); state.route = "complete"; return updates(state, "GuardCall");
-        }
+        } catch(IllegalArgumentException invalid){fail(state,"INVALID_WORKFLOW_REQUEST","本轮匹配引用无法核实。");state.route="complete";return updates(state,"GuardCall");}
         for (var call : state.pendingCalls) {
             try { store.prepare(state.runId, call.id(), byName(current, call.name()).capabilityId(), call.arguments()); }
             catch (Exception exception) { rejectBatch(state, error(exception)); state.route = "observe"; return updates(state, "GuardCall"); }
@@ -487,9 +490,12 @@ public class SupervisorToolLoopGraph {
         var current = currentOrFail(state);
         if (current == null) return updates(state, "ExecuteTool");
         try {
-            memory.beforeTools(state, state.pendingCalls.stream().map(call -> byName(current, call.name()))
+            var reference=customerMatch==null?null:customerMatch.currentReferenceEvidence(state,true);
+            if(reference!=null)memory.beforeCurrentCustomerReference(state,reference);
+            else memory.beforeTools(state, state.pendingCalls.stream().map(call -> byName(current, call.name()))
                     .filter(Objects::nonNull).anyMatch(capability -> !capability.capabilityId().startsWith("local:")));
         } catch (com.bkanent.common.memory.MemoryException exception) { failMemory(state, exception, "ExecuteTool"); return updates(state, "ExecuteTool"); }
+        catch(IllegalArgumentException invalid){stopUnsentBatch(state,invalid);return updates(state,"ExecuteTool");}
         try {
             for (var call : state.pendingCalls) validateCall(state, call, current);
             if (state.pendingApproval != null) {

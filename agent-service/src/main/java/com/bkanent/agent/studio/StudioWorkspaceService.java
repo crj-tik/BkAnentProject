@@ -176,6 +176,10 @@ public class StudioWorkspaceService {
     @org.springframework.beans.factory.annotation.Autowired
     public void bindMatchWait(com.bkanent.agent.orchestration.CustomerMatchWaitStore wait){this.matchWait=wait;}
 
+    private com.bkanent.agent.orchestration.CustomerMatchRevisionInputStore matchRevisions;
+    @org.springframework.beans.factory.annotation.Autowired
+    public void bindMatchRevisions(com.bkanent.agent.orchestration.CustomerMatchRevisionInputStore value){this.matchRevisions=value;}
+
     public Map<String, Object> submit(String owner, String id, Map<String, Object> body) {
         return repository.transaction(() -> {
             var work = repository.work(owner, id, true);
@@ -188,7 +192,10 @@ public class StudioWorkspaceService {
                 throw StudioException.invalid("仅新执行可明确选择匹配动作");
             if(body.containsKey("matchingAnswers")&&!"CONTINUE".equals(mode))
                 throw StudioException.invalid("匹配补问只能确认原等待执行");
+            if(body.containsKey("matchingRevision")&&(!"NEW".equals(mode)||!"customer.listings.match".equals(body.get("action"))))
+                throw StudioException.invalid("匹配下一轮只能在原已完成工作明确发起");
             String continuation = null;
+            String revisionPrevious=null;
             Map<String, Object> context = new LinkedHashMap<>();
             SkillSelection skill = null; Boolean allowMcp = null;
             long effectiveContextRevision = json.number(work.get("context_revision"));
@@ -236,7 +243,15 @@ public class StudioWorkspaceService {
                         throw StudioException.invalid("请为本次匹配明确选择唯一客户档案");
                     context.put("customerId",json.required(customerRefs.get(0).get("id"),"客户档案编号",19));
                     // 初次匹配以当前明确所选客户、原会话创建真实运行态；续接仍走原未接通门禁。
-                    context.put("customerMatch",Map.of("runtime",Map.of("expectedRevision",0)));
+                    if(body.containsKey("matchingRevision")){
+                        if(previous.isEmpty()||matchRevisions==null)throw StudioException.conflict("MATCHING_REVISION_CONFLICT","原已完成匹配不可核实");
+                        var prior=previous.get(0);var priorView=runView(owner,work,prior);
+                        var input=json.object(body.get("matchingRevision"));
+                        revisionPrevious=json.text(prior.get("run_id"));
+                        if(!Boolean.TRUE.equals(priorView.get("matchingRevisionAvailable"))||!revisionPrevious.equals(input.get("previousRunId")))
+                            throw StudioException.conflict("MATCHING_REVISION_CONFLICT","原当前完成匹配已变化，请重新核对");
+                        context.put("customerMatch",Map.of("referenceOnly",true));
+                    }else context.put("customerMatch",Map.of("runtime",Map.of("expectedRevision",0)));
                 }
                 List<Map<String, Object>> refs = json.objects(body.get("baseArtifactRefs"));
                 if (context.containsKey("customerMatch") && (!refs.isEmpty() || body.get("skill") != null))
@@ -275,6 +290,13 @@ public class StudioWorkspaceService {
             } else throw StudioException.invalid("不支持的执行方式");
             context.put("userId", owner);
             String executionRequestId = UUID.nameUUIDFromBytes((owner + ":" + id + ":" + requestId).getBytes(StandardCharsets.UTF_8)).toString();
+            if(revisionPrevious!=null){
+                try{
+                    var reference=matchRevisions.reserve(owner,id,json.text(work.get("session_id")),executionRequestId,revisionPrevious,
+                            json.text(context.get("customerId")),effectiveContextRevision,body.get("matchingRevision"));
+                    context.put(com.bkanent.agent.orchestration.CustomerMatchRevisionInputStore.INPUT_REF,reference);
+                }catch(IllegalArgumentException invalid){throw StudioException.conflict("MATCHING_REVISION_CONFLICT","原匹配引用或本轮明确条件无效，请重新核对");}
+            }
             if(continuation!=null&&context.containsKey("customerMatch")){
                 try{
                     String input=matchWait.reserve(owner,continuation,json.text(work.get("session_id")),executionRequestId,message,body.get("matchingAnswers"));
@@ -293,6 +315,7 @@ public class StudioWorkspaceService {
                 // 真实结构确认保存在原WAIT受限账，通用工作历史仅保留其引用和原用户消息。
                 frozenInput.remove("matchingAnswers");frozenInput.put("action","customer.listings.match");
             }
+            if(revisionPrevious!=null)frozenInput.remove("matchingRevision"); // 明确变化只存私有原运行输入账。
             frozenInput.put("contextSnapshot", request.context()); frozenInput.put("effectiveContextRevision", effectiveContextRevision); frozenInput.put("baseArtifactRefs", context.getOrDefault("artifactRefs", List.of()));
             repository.update("INSERT INTO studio_run(work_id,request_id,owner_id,run_id,async_workflow_id,context_revision,input_json,created_at_ms) VALUES (?,?,?,?,?,?,?,?)", id, requestId, owner, accepted.taskId(), accepted.asyncWorkflowId(), effectiveContextRevision, json.write(frozenInput), now);
             repository.update("INSERT INTO studio_message(message_id,work_id,request_id,task_id,role,content,created_at_ms) VALUES (?,?,?,?,?,?,?)", json.id(), id, requestId, accepted.taskId(), "user", publicText(message), now);
@@ -359,12 +382,31 @@ public class StudioWorkspaceService {
                 run.put("matchingContinuationAvailable",matchWait!=null
                         &&json.number(work.get("context_revision"))==json.number(row.get("context_revision"))
                         &&matchWait.available(taskId,owner,json.text(work.get("session_id"))));
+            if(matching && "COMPLETED".equals(state.get().workflowStatus()))
+                run.put("matchingRevisionAvailable",matchingRevisionAvailable(owner,work,row));
             if (state.get().orchestration().containsKey("authorizationStop"))
                 run.put("authorizationStop", state.get().orchestration().get("authorizationStop"));
         }
         else { var status = workflows.queryStatus(json.text(row.get("async_workflow_id")), owner); run.put("rawStatus", status == null ? "UNKNOWN" : status.status()); }
         return run;
     }
+    private boolean matchingRevisionAvailable(String owner,Map<String,Object> work,Map<String,Object> row){
+        if(matchRevisions==null||json.number(work.get("context_revision"))!=json.number(row.get("context_revision")))return false;
+        String run=json.text(row.get("run_id")),id=json.text(work.get("work_id"));
+        try{
+            var latest=repository.queryForList("SELECT run_id FROM studio_run WHERE work_id=? AND owner_id=? ORDER BY created_at_ms DESC,request_id DESC LIMIT 1",id,owner);
+            if(latest.size()!=1||!run.equals(json.text(latest.get(0).get("run_id"))))return false;
+            var original=orchestration.originalRequest(run);
+            if(!owner.equals(original.userId())||!id.equals(original.context().get("workId"))||!json.text(work.get("session_id")).equals(original.sessionId())
+                    ||json.number(original.context().get("contextRevision"))!=json.number(work.get("context_revision")))return false;
+            var refs=json.objects(json.read(json.text(work.get("context_json"))).get("refs")).stream().filter(ref->"customer".equals(ref.get("type"))).toList();
+            if(refs.size()!=1||!json.text(refs.get(0).get("id")).equals(original.context().get("customerId")))return false;
+            // 这里只表示原工作当前完成且关联运行态；Customer 当前 GET 与本轮真实执行仍单独核权限和真源。
+            return original.context().containsKey(com.bkanent.agent.orchestration.CustomerMatchRevisionInputStore.INPUT_REF)
+                    ||json.object(original.context().get("customerMatch")).containsKey("runtime");
+        }catch(RuntimeException unavailable){return false;}
+    }
+
     Map<String, Object> receipt(String owner, String id, String requestId, String expectedHash) {
         var command = repository.command(owner, id, requestId); if (command == null) return null;
         if (expectedHash != null && !expectedHash.equals(command.get("request_hash"))) throw StudioException.conflict("COMMAND_CONFLICT", "同一请求编号不能用于不同操作内容");

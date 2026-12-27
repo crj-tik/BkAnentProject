@@ -104,7 +104,7 @@ class CustomerMatchingA2aTest {
         jdbc.execute("ALTER TABLE customer_demand_runtime_revision ADD CONSTRAINT uk_demand_runtime_decision UNIQUE(actor_id,resume_decision_id)");
         var baseline=new CustomerDemandRevisionStore(jdbc,json);
         var runtime=new CustomerDemandRuntimeService(jdbc,json,management,baseline);
-        var runtimeProxy=transactional(runtime,jdbc,"record","requireOriginal","readCurrent","rememberWait","resume","rememberResume");
+        var runtimeProxy=transactional(runtime,jdbc,"record","requireOriginal","readCurrent","rememberWait","resume","rememberResume","resolveCurrentReference");
         var keys=KeyPairGenerator.getInstance("Ed25519");
         var authority=keys.generateKeyPair();var agent=keys.generateKeyPair();
         // 真实 Spring 配置条件、starter 路由、common guard BPP 与 SDK 任务执行器均从现行装配取得。
@@ -520,6 +520,48 @@ class CustomerMatchingA2aTest {
                 assertEquals("2",current.path("runtimeRevision").asText());assertEquals(resumed.at("/payload/effectiveCriteria"),current.path("criteria"));
             }
             System.out.println("CUSTOMER32_REAL_SDK_ORIGINAL_WAIT_SAME_LOGICAL_RUN_NEW_TRANSPORT_ONE_DECISION_HOP_AND_RESULT_OK");
+            // 3.2 已完成后同会话新逻辑运行，仅当前增量+原实际业务引用，旧条件本域合并。
+            var originalRecord=jdbc.queryForObject("SELECT result_json FROM customer_match_record WHERE run_id=? AND session_id=?",String.class,resumeRun,resumeSession);
+            var originalCriteria=resumed.at("/payload/effectiveCriteria");
+            var ref=com.bkanent.common.a2a.workflow.MatchingDemandRuntime.reference(originalCriteria);
+            var noCurrentListingRead=runtimeRequest("same-session-current-read-withdrawn",2,null);
+            noCurrentListingRead.withObject("/payload/runtime").put("previousRunId",resumeRun).put("previousRuntimeRef",ref.value());
+            noCurrentListingRead.withObject("/payload").putObject("criteria").put("budgetUpperYuan","3500000");
+            assertEquals("PERMISSION_DENIED",sendOriginal(official,authority,agent,noCurrentListingRead,"customer.match.own",false,resumeSession,"same-session-current-read-withdrawn-sdk").at("/payload/code").asText());
+            assertEquals(2L,jdbc.queryForObject("SELECT current_revision FROM customer_demand_runtime WHERE session_id=?",Long.class,resumeSession));
+            assertEquals(1,jdbc.queryForObject("SELECT COUNT(*) FROM customer_match_record WHERE session_id=?",Integer.class,resumeSession));
+            var revised=runtimeRequest("same-session-revised",2,null);
+            revised.withObject("/payload/runtime").put("previousRunId",resumeRun).put("previousRuntimeRef",ref.value());
+            revised.withObject("/payload").putObject("criteria").put("budgetUpperYuan","3500000");
+            assertFalse(revised.at("/payload/runtime").has("previousCriteria"));
+            new com.bkanent.common.a2a.workflow.WorkflowContractRegistry().validateRequest("customer-agent",ACTION,"1.0",revised);
+            var changed=sendOriginal(official,authority,agent,revised,"customer.match.own",true,resumeSession,"same-session-revised-sdk");
+            assertEquals("SUCCEEDED",changed.path("status").asText());runtimeMatches++;
+            assertEquals("3500000",changed.at("/payload/effectiveCriteria/budgetUpperYuan").asText());
+            assertEquals("440106",changed.at("/payload/effectiveCriteria/regionRefs/0").asText());
+            assertNotEquals(resumed.at("/payload/matchRecordId"),changed.at("/payload/matchRecordId"));
+            assertNotEquals(resumed.at("/payload/demandHash"),changed.at("/payload/demandHash"));
+            assertEquals(originalRecord,jdbc.queryForObject("SELECT result_json FROM customer_match_record WHERE run_id=? AND session_id=?",String.class,resumeRun,resumeSession));
+            assertEquals(3L,jdbc.queryForObject("SELECT current_revision FROM customer_demand_runtime WHERE session_id=?",Long.class,resumeSession));
+            assertEquals(1,jdbc.queryForObject("SELECT COUNT(*) FROM customer_demand_revision WHERE customer_id=1",Integer.class));
+            // 当前头变化后，同原已用前版不能产生另一业务记录。
+            var staleReference=runtimeRequest("same-session-stale-reference",2,null);
+            staleReference.withObject("/payload/runtime").put("previousRunId",resumeRun).put("previousRuntimeRef",ref.value());
+            staleReference.withObject("/payload").putObject("criteria").put("budgetUpperYuan","3400000");
+            assertEquals("CONTEXT_CONFLICT",sendOriginal(official,authority,agent,staleReference,"customer.match.own",true,resumeSession,"same-session-stale-sdk").at("/payload/code").asText());
+            assertEquals(2,jdbc.queryForObject("SELECT COUNT(*) FROM customer_match_record WHERE session_id=?",Integer.class,resumeSession));
+            System.out.println("CUSTOMER32_REAL_SDK_NEW_RUN_CURRENT_REFERENCE_DELTA_AND_OLD_RECORD_IMMUTABLE_OK");
+            var failedRef=com.bkanent.common.a2a.workflow.MatchingDemandRuntime.reference(changed.at("/payload/effectiveCriteria"));
+            var failedNext=runtimeRequest("same-session-source-failure",3,null);
+            failedNext.withObject("/payload/runtime").put("previousRunId","same-session-revised").put("previousRuntimeRef",failedRef.value());
+            failedNext.withObject("/payload").putObject("criteria").put("budgetUpperYuan","3600000");
+            mode.set("UNAVAILABLE");
+            var failedResult=sendOriginal(official,authority,agent,failedNext,"customer.match.own",true,resumeSession,"same-session-source-failure-sdk");
+            assertEquals("FAILED",failedResult.path("status").asText());
+            assertEquals(2,jdbc.queryForObject("SELECT COUNT(*) FROM customer_match_record WHERE session_id=?",Integer.class,resumeSession));
+            assertEquals(originalRecord,jdbc.queryForObject("SELECT result_json FROM customer_match_record WHERE run_id=? AND session_id=?",String.class,resumeRun,resumeSession));
+            mode.set("CANDIDATES");
+            System.out.println("CUSTOMER32_REAL_SDK_NEW_RUN_SOURCE_FAILURE_NO_FAKE_RECORD_OK");
             // 原人工档案编辑仍是原方法真实业务写；同事务附加正式版本，随后旧会话因基线改变拒绝新修订。
             management.bindDemandRevisions(baseline);
             doAnswer(i->{CustomerEntity e=i.getArgument(0);return jdbc.update("UPDATE customer_profile SET budget_max=? WHERE id=?",e.getBudgetMax(),e.getId())==1;}).when(domain).updateById(any(CustomerEntity.class));
@@ -565,7 +607,7 @@ class CustomerMatchingA2aTest {
                 Class.forName("com.bkanent.agent.orchestration.SupervisorToolLoopGraphTest")
                         .getMethod("verifyCustomer43Composition",java.util.function.Function.class,java.util.function.BiFunction.class,java.util.function.BiFunction.class)
                         .invoke(null,actualSdk,actualDetail,runtimeDetail);
-                expectedRows+=3;
+                expectedRows+=4;
                 assertEquals(expectedRows,jdbc.queryForObject("SELECT COUNT(*) FROM customer_match_record",Integer.class));
             }
             var freshRoleRequest=runtimeRequest("runtime-fresh-role",0,null);
@@ -575,6 +617,11 @@ class CustomerMatchingA2aTest {
             jdbc.update("UPDATE customer_profile_role SET role_version=4 WHERE profile_id=1");
             var invalidRole=runtimeRequest("runtime-revoked-role",1,freshRole.at("/payload/effectiveCriteria"));
             assertEquals("CONTEXT_CONFLICT",sendOriginal(official,authority,agent,invalidRole,"customer.match.own",true,"runtime-role-session","runtime-task-revoked-role").at("/payload/code").asText());
+            var invalidReference=runtimeRequest("runtime-revoked-reference",1,null);
+            invalidReference.withObject("/payload/runtime").put("previousRunId","runtime-fresh-role")
+                    .put("previousRuntimeRef",com.bkanent.common.a2a.workflow.MatchingDemandRuntime.reference(freshRole.at("/payload/effectiveCriteria")).value());
+            invalidReference.withObject("/payload").putObject("criteria").put("budgetUpperYuan","3500000");
+            assertEquals("CONTEXT_CONFLICT",sendOriginal(official,authority,agent,invalidReference,"customer.match.own",true,"runtime-role-session","runtime-task-revoked-reference").at("/payload/code").asText());
             assertEquals(1L,jdbc.queryForObject("SELECT current_revision FROM customer_demand_runtime WHERE session_id='runtime-role-session'",Long.class));
             try(var scope=recordReadScope(authority,"123",41L,50L,List.of("customer.match.own","listing.read"))){
                 assertThrows(AuthzException.class,()->runtimeProxy.readCurrent("runtime-fresh-role","runtime-role-session"));
@@ -732,6 +779,7 @@ class CustomerMatchingA2aTest {
         var response=assertInstanceOf(SendMessageResponse.class,answer);
         var task=assertInstanceOf(Task.class,response.getResult());
         assertEquals(taskId,task.getId());assertEquals(sessionId,task.getContextId());
+        assertNotNull(task.getArtifacts(),"真实SDK终态："+task.getStatus().state());
         assertEquals(1,task.getArtifacts().size());
         Artifact artifact=task.getArtifacts().get(0);
         var result=json.valueToTree(assertInstanceOf(DataPart.class,artifact.parts().get(0)).getData());

@@ -32,6 +32,44 @@ public class CustomerDemandRuntimeService {
                             String response,String nextMessage,String parentMessage){}
     public record Resume(long customer,long role,ObjectNode criteria,boolean replayed,JsonNode response) {}
 
+    public record ReferencedRequest(ObjectNode localRequest,boolean replayed){}
+
+    /** 新一轮由 Customer 同一权威账锁读旧实际业务引用；不从 Supervisor 接收旧条件或旧对话。 */
+    @Transactional
+    public ReferencedRequest resolveCurrentReference(long customer,CustomerManagementService.WorkflowMatchProfile profile,
+            JsonNode request,CustomerMatchingWorkflowHandler.Invocation invocation){
+        var key=key();var baseline=baseline(customer,profile);var head=head(key);
+        requireHead(key,head,customer,baseline.version(),profile.roleVersion());
+        var existing=byMessage(key,invocation.messageId());
+        if(existing!=null)requireInvocation(existing,invocation);
+        else if(head.revision()!=MatchingDemandRuntime.expected(request.path("runtime"))||byRun(key)!=null)throw conflict();
+        var prior=verifiedCompletedPrior(key,head,request);
+        A2aCredentialContext.required().verify();
+        return new ReferencedRequest(MatchingDemandRuntime.resolveReference(json,request,prior.criteria()),existing!=null);
+    }
+    private Revision verifiedCompletedPrior(Key key,Head head,JsonNode request){
+        // 与原当前运行态读门一致：当前实际房源读取权限也必须存在，撤权不先读取旧记录或推进工作集。
+        var lease=A2aCredentialContext.required();
+        lease.requireOperation(lease.authorizationContext().allowedOperations().contains("listing.read.all")?"listing.read.all":"listing.read");
+        if(MatchingHardCriteria.normalizePartial(json,request.get("criteria")).isEmpty()
+                &&!request.at("/runtime/clearFields").isArray())throw conflict();
+        var ref=MatchingDemandRuntime.previousReference(request);
+        String run=request.at("/runtime/previousRunId").textValue();
+        if(!validId(run)||key.run().equals(run)||ref.baseline()!=head.baseline()||ref.role()!=head.role())throw conflict();
+        var prior=byRevision(key,ref.revision());
+        if(prior==null||!run.equals(prior.run())||!MatchingDemandRuntime.reference(prior.criteria()).equals(ref))throw conflict();
+        // 仅真实已完成记录所指运行态是该轮新业务的前版，不把等待、失败或未知状态当作完成。
+        var results=jdbc.queryForList("""
+                SELECT result_json FROM customer_match_record WHERE actor_id=? AND session_id=? AND run_id=?
+                AND company_id=? AND customer_id=? AND role_version=? AND task_id=? AND message_id=? AND idempotency_key=? FOR UPDATE
+                """,String.class,key.actor(),key.session(),run,key.company(),head.customer(),head.role(),prior.task(),prior.message(),prior.idem());
+        if(results.size()!=1)throw conflict();
+        var result=parse(results.get(0));
+        if(!java.util.Set.of("MATCHED","NO_MATCH").contains(result.path("outcome").asText())
+                ||!prior.criteria().equals(result.path("effectiveCriteria")))throw conflict();
+        return prior;
+    }
+
     @Transactional
     public ObjectNode record(long customer,CustomerManagementService.WorkflowMatchProfile profile,JsonNode request,
             ObjectNode criteria,CustomerMatchingWorkflowHandler.Invocation invocation){
@@ -62,8 +100,11 @@ public class CustomerDemandRuntimeService {
         }
         if(expected!=head.revision())throw conflict();
         if(expected>0){
-            var prior=byRevision(key,expected);
-            if(prior==null||!prior.criteria().equals(request.at("/runtime/previousCriteria")))throw conflict();
+            if(MatchingDemandRuntime.referenceOnly(request))verifiedCompletedPrior(key,head,request);
+            else {
+                var prior=byRevision(key,expected);
+                if(prior==null||!prior.criteria().equals(request.at("/runtime/previousCriteria")))throw conflict();
+            }
         }
         var result=criteria.deepCopy();
         long revision=Math.addExact(expected,1);

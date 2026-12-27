@@ -599,6 +599,28 @@ class SupervisorMemoryIntegrationTest {
         return file;
     }
 
+    /** 复用已经真实完成的合成原Graph历史投影和真实签名 Memory 客户端。
+     * 此组合只把 Memory 远端和本地归档 journal 当作明确受控夹具，当前工作集/来源及外发判定是真实生命周期。 */
+    static final class CurrentReferenceMemory implements AutoCloseable {
+        final Remote remote=new Remote();
+        final SupervisorMemoryLifecycle lifecycle;
+        CurrentReferenceMemory(OrchestrationStore store,ObjectMapper mapper,SupervisorModelTurn model,
+                AgentRagCredentialLeaseStore identities,ToolLoopState prior) throws Exception {
+            var context=new MemoryContextKey(prior.userId,"supervisor","supervisor-agent",prior.sessionId);
+            var original=prior.messages.stream().filter(message->"user".equals(message.role())).findFirst().orElseThrow();
+            var priorMessage=new SupervisorMemoryProjection(mapper).project(context,prior.runId,"fixture-prior-real-user",1,original);
+            remote.snapshot=new MemoryWorkingSetResponse(context,new MemoryConversationVersion(1,1,"fixture-v2"),List.of(priorMessage),List.of(),List.of());
+            var properties=new SupervisorMemoryProperties();properties.setKeyId("agent-service-current");
+            properties.setPrivateKeyFile(privateKeyFile(remote.identityPair).toString());properties.setSoftTokens(10000);properties.setHardTokens(20000);
+            var reference=mock(ReferenceConfig.class);when(reference.get()).thenReturn(remote.rpc);
+            var journal=mock(SupervisorMemoryJournal.class);when(journal.pending(any())).thenReturn(List.of());
+            when(identities.verifiedIdentity(prior.userId)).thenReturn(new AgentRagCredentialLeaseStore.ActorIdentity(
+                    new AuthenticatedPrincipal(Long.parseLong(prior.userId)),Instant.now().getEpochSecond()+120));
+            lifecycle=new SupervisorMemoryLifecycle(properties,journal,store,new MemoryWorkingSetCache(8,8*1024*1024,60000,Clock.systemUTC()),reference,identities,mapper,model);
+        }
+        public void close(){lifecycle.close();}
+    }
+
     static int occurrences(String text, String needle) { return (text.length() - text.replace(needle, "").length()) / needle.length(); }
     static int indexContaining(List<String> values, String needle) {
         for (int i = 0; i < values.size(); i++) if (values.get(i).contains(needle)) return i;

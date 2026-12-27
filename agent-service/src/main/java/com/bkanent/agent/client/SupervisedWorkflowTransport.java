@@ -132,7 +132,9 @@ public class SupervisedWorkflowTransport {
         // 普通输入自报来源不等于已核对话原件，只有本地原消息提取器写 dialogue 引用。
         var criteria=typed.at("/payload/criteria");
         if(criteria.isObject())((com.fasterxml.jackson.databind.node.ObjectNode)criteria).remove("provenanceRefs");
-        JsonNode actual=matchDialogue==null?typed:matchDialogue.enrich(typed);
+        // 新一轮明确增量/业务引用由原 Studio 私有输入核实；不追加任何其他文本或前版条件。
+        JsonNode actual=com.bkanent.common.a2a.workflow.MatchingDemandRuntime.referenceOnly(typed.path("payload"))
+                ? typed : matchDialogue==null?typed:matchDialogue.enrich(typed);
         return exchange(CUSTOMER,operation,sdkTaskId,sdkContextId,actual);
     }
 

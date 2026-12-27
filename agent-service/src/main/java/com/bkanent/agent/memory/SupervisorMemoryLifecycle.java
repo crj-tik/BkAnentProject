@@ -299,8 +299,9 @@ public class SupervisorMemoryLifecycle {
                 List.copyOf(state.adoptedExperienceSelections)));
     }
     /** 固定动作不运行模型；复用实际 Memory 当前会话、历史外发门和当前版本检查。 */
-    public void beforeFixedCustomerMatch(ToolLoopState state) {
-        beforeTools(state,true);
+    public void beforeFixedCustomerMatch(ToolLoopState state) {beforeFixedCustomerMatch(state,null);}
+    public void beforeFixedCustomerMatch(ToolLoopState state,com.bkanent.agent.orchestration.CustomerMatchRunProjection.CurrentReferenceEvidence reference) {
+        if(reference==null)beforeTools(state,true);else beforeCurrentCustomerReference(state,reference);
         var session = session(state);
         state.adoptedMemoryVersion = session.snapshot().version();
         state.adoptedMemorySources = MemoryWorkingSession.dependencies(session.snapshot());
@@ -308,16 +309,27 @@ public class SupervisorMemoryLifecycle {
     }
     public void beforeTools(ToolLoopState state, boolean externalCalls) {
         if (!applies(state)) return;
+        var session=checkToolSources(state);
+        boolean historical = !session.snapshot().summaries().isEmpty() || session.snapshot().messages().stream()
+                .anyMatch(message -> !state.runId.equals(message.association().runId()));
+        // Current A2A collaboration remains direct. Durable history needs a recipient grant before crossing domains.
+        if (externalCalls && historical) throw new MemoryException(MemoryErrorCode.FORBIDDEN);
+    }
+    /** 已验证的新原Work固定调用只含本轮增量及业务引用；不外发Memory历史。
+     * 原会话的当前来源、版本、撤权仍通过同一个检查，普通工具和真正历史外发门保持不变。 */
+    public void beforeCurrentCustomerReference(ToolLoopState state,com.bkanent.agent.orchestration.CustomerMatchRunProjection.CurrentReferenceEvidence reference){
+        if(reference==null||!reference.matches(state))throw new MemoryException(MemoryErrorCode.FORBIDDEN);
+        if(!applies(state))throw new MemoryException(MemoryErrorCode.FORBIDDEN);
+        checkToolSources(state);
+    }
+    private MemoryWorkingSession checkToolSources(ToolLoopState state){
         var session = session(state); flush(state, session); session.check();
         if ((!state.adoptedPreferenceSelections.isEmpty() || !state.adoptedExperienceSelections.isEmpty())
                 && !client(state).check(session.snapshot(), MemoryWorkingSession.dependencies(session.snapshot()),
                 state.adoptedPreferenceSelections, state.adoptedExperienceSelections).unchanged()) {
             throw new MemoryException(MemoryErrorCode.VERSION_CONFLICT);
         }
-        boolean historical = !session.snapshot().summaries().isEmpty() || session.snapshot().messages().stream()
-                .anyMatch(message -> !state.runId.equals(message.association().runId()));
-        // Current A2A collaboration remains direct. Durable history needs a recipient grant before crossing domains.
-        if (externalCalls && historical) throw new MemoryException(MemoryErrorCode.FORBIDDEN);
+        return session;
     }
     public void beforeOutput(ToolLoopState state) {
         if (applies(state)) {

@@ -34,6 +34,37 @@ public final class CustomerMatchRunProjection {
         this.transport = transport; this.store = store; this.json = json;
     }
 
+    private CustomerMatchRevisionInputStore revisions;
+    @org.springframework.beans.factory.annotation.Autowired
+    public void bindRevisionStore(CustomerMatchRevisionInputStore store){this.revisions=store;}
+
+    /** 只有实际私有同原Work本轮输入而非普通上下文自报，才能产生当前业务引用的证据。 */
+    public static final class CurrentReferenceEvidence {
+        private final String run,actor,session,ref;
+        private CurrentReferenceEvidence(ToolLoopState state){run=state.runId;actor=state.userId;session=state.sessionId;
+            ref=(String)state.request.context().get(CustomerMatchRevisionInputStore.INPUT_REF);}
+        public boolean matches(ToolLoopState state){return run.equals(state.runId)&&actor.equals(state.userId)&&session.equals(state.sessionId)
+                &&ref.equals(state.request.context().get(CustomerMatchRevisionInputStore.INPUT_REF));}
+    }
+    private boolean revisionRequested(ToolLoopState state){
+        return requested(state.request)&&state.request.context().containsKey(CustomerMatchRevisionInputStore.INPUT_REF);
+    }
+    public CurrentReferenceEvidence currentReferenceEvidence(ToolLoopState state,boolean pending){
+        if(!revisionRequested(state))return null;
+        if(revisions==null)throw new IllegalArgumentException("MATCHING_REVISION_CONFLICT");
+        // 双方真正约定的新引用仅解析本轮私有增量；任何旧条件、其他工具、历史原文不属于此次外发。
+        revisions.current(state.request);
+        var outbound=request(state);
+        if(state.lastInputId==null){
+            if(!com.bkanent.common.a2a.workflow.MatchingDemandRuntime.referenceOnly(outbound.path("payload")))throw new IllegalArgumentException("MATCHING_REVISION_CONFLICT");
+            contracts.validateRequest("customer-agent",ACTION,"1.0",outbound);
+        }else contracts.validateResume("customer-agent",ACTION,"1.0",resumed(state).originalWait(),outbound);
+        if(pending&&(state.pendingCalls.size()!=1||!TOOL.equals(state.pendingCalls.get(0).name())
+                ||!callId(state).equals(state.pendingCalls.get(0).id())||!arguments(state).equals(state.pendingCalls.get(0).arguments())))
+            throw new IllegalArgumentException("MATCHING_REVISION_CONFLICT");
+        return new CurrentReferenceEvidence(state);
+    }
+
     private CustomerMatchWaitStore waits;
     @org.springframework.beans.factory.annotation.Autowired
     public void bindWaitStore(CustomerMatchWaitStore waits){this.waits=waits;}
@@ -60,9 +91,11 @@ public final class CustomerMatchRunProjection {
 
     private ObjectNode request(ToolLoopState state) {
         if(state.lastInputId!=null)return (ObjectNode)resumed(state).outbound().deepCopy();
-        var payload = json.valueToTree(state.request.context().get("customerMatch"));
+        var payload = revisionRequested(state)
+                ? (revisions==null?null:revisions.current(state.request))
+                : json.valueToTree(state.request.context().get("customerMatch"));
         var id = json.valueToTree(state.request.context().get("customerId"));
-        if (!payload.isObject() || payload.has("customerId") || !id.isTextual())
+        if (payload==null||!payload.isObject() || payload.has("customerId") || !id.isTextual())
             throw new IllegalArgumentException("INVALID_WORKFLOW_REQUEST");
         var body = (ObjectNode) payload;
         body.set("customerId", id);
@@ -121,6 +154,7 @@ public final class CustomerMatchRunProjection {
             if (!transport.customerMatchingConfigured()) return failure("DEPENDENCY_UNAVAILABLE");
         } catch (AuthzException denied) { return failure(denied.code().name()); }
         // 原执行器已持有唯一调用 claim，传输未知由既有机制停下，绝不重发。
+        if(revisionRequested(state))currentReferenceEvidence(state,true);
         var outbound=request(state);
         String sdkTask=sdkTask(state);
         JsonNode result=state.lastInputId==null?transport.exchangeCustomerMatch(sdkTask,state.sessionId,outbound)
