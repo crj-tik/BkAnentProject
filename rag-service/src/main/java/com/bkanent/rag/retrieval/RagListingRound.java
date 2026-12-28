@@ -1,6 +1,9 @@
 package com.bkanent.rag.retrieval;
 
 import com.bkanent.common.rag.RagCandidate;
+import com.bkanent.common.rag.RagErrorCode;
+import com.bkanent.common.rag.RagException;
+import com.bkanent.common.rag.RagRecallMode;
 import com.bkanent.common.rag.RagStage;
 import com.bkanent.common.rag.RagStageStats;
 import com.bkanent.rag.retrieval.RagHitVisibility.Routes;
@@ -43,6 +46,24 @@ final class RagListingRound {
 
     RagListingRound(RagListingPlan plan) { this.plan = plan; }
 
+    static List<RecallHit> capture(List<RecallHit> hits, RagRecallMode route) {
+        // 适配器返回时固定名次流。融合按路投票，缺原分或路别错配不能靠所在列表补造来源。
+        if (hits == null) throw new RagException(RagErrorCode.INDEX_CONFLICT);
+        var source = List.of(route);
+        for (var hit : hits) {
+            var candidate = hit == null ? null : hit.candidate();
+            if (candidate == null || !candidate.sources().equals(source)) {
+                throw new RagException(RagErrorCode.INDEX_CONFLICT);
+            }
+            boolean keywordOnly = candidate.keywordScore() != null && candidate.vectorScore() == null;
+            boolean vectorOnly = candidate.vectorScore() != null && candidate.keywordScore() == null;
+            if (route == RagRecallMode.KEYWORD ? !keywordOnly : !vectorOnly) {
+                throw new RagException(RagErrorCode.INDEX_CONFLICT);
+            }
+        }
+        return List.copyOf(hits);
+    }
+
     void add(RagListingDispatcher.Recall pair) {
         raw.add(new Routes(pair.keywords().value(), pair.vectors().value()));
         keywordMillis += pair.keywords().millis();
@@ -52,7 +73,6 @@ final class RagListingRound {
     List<Routes> raw() { return List.copyOf(raw); }
 
     Pool review(List<Routes> checked, int supplementStream) {
-        if (!plan.expanded()) return new Pool(checked.get(0), List.of(), null);
         if (LOG.isDebugEnabled()) {
             for (int i = 0; i < checked.size(); i++) {
                 boolean extra = i == plan.branches().size();
@@ -64,6 +84,7 @@ final class RagListingRound {
                         checked.get(i).keywords().size(), checked.get(i).vectors().size());
             }
         }
+        if (!plan.expanded()) return new Pool(checked.get(0), List.of(), null);
         var streams = new ArrayList<>(checked);
         if (supplementStream >= 0) {
             // 补检延续对应的名次流，不另开一票，也不抢其他因素的轮转位置。

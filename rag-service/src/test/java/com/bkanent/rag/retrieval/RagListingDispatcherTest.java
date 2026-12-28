@@ -5,6 +5,8 @@ import com.bkanent.rag.storage.RagSpaceDefinition.Limits;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.util.List;
@@ -18,7 +20,13 @@ import static org.junit.jupiter.api.Assertions.*;
 
 @Timeout(10)
 class RagListingDispatcherTest {
-    private final ThreadPoolExecutor workers = new ThreadPoolExecutor(3, 3, 0, SECONDS, new ArrayBlockingQueue<>(2));
+    private final CountDownLatch firstCompleted = new CountDownLatch(1);
+    private final ThreadPoolExecutor workers = new ThreadPoolExecutor(3, 3, 0, SECONDS, new ArrayBlockingQueue<>(2)) {
+        @Override protected void afterExecute(Runnable task, Throwable failure) {
+            // 等首个任务已把结果写入完成队列再放行另一侧，避免用睡眠推测到达顺序。
+            firstCompleted.countDown();
+        }
+    };
     private final RagListingDispatcher dispatcher = new RagListingDispatcher(workers);
     private final AtomicLong now = new AtomicLong(System.nanoTime());
     private final long started = now.get();
@@ -36,23 +44,26 @@ class RagListingDispatcherTest {
         assertTrue(workers.awaitTermination(3, SECONDS));
     }
 
-    @Test
-    void outOfOrderRoutesRetryOnlyFailedAdapterAndKeepOriginalIdentity() {
+    @ParameterizedTest
+    @EnumSource(RagRecallMode.class)
+    void outOfOrderRoutesRetryOnlyFailedAdapterAndKeepOriginalIdentity(RagRecallMode first) {
         var budget = budget();
-        var vectorReady = new CountDownLatch(1);
+        budget.reserveBranch(2, 2);
         var attempts = new AtomicInteger();
         var result = dispatcher.recall(budget, () -> {
-            assertTrue(vectorReady.await(2, SECONDS));
+            if (first == RagRecallMode.VECTOR) assertTrue(firstCompleted.await(2, SECONDS));
             return keyword;
         }, () -> {
+            if (first == RagRecallMode.KEYWORD) assertTrue(firstCompleted.await(2, SECONDS));
             if (attempts.incrementAndGet() == 1) throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
-            vectorReady.countDown();
             return vector;
         });
+        budget.acceptRecall(result.keywords().value().size(), result.vectors().value().size(), 12);
         assertEquals(keyword, result.keywords().value());
         assertEquals(vector, result.vectors().value());
         assertEquals(1, budget.stats().keywordAttempts());
         assertEquals(2, budget.stats().vectorAttempts());
+        assertEquals(List.of(new RagListingBudget.BranchAttempts(0, false, 2, 2, 1, 2)), budget.stats().byBranch());
         assertEquals(RagErrorCode.DEPENDENCY_UNAVAILABLE, assertThrows(RagException.class,
                 () -> dispatcher.one(budget, RagStage.LEDGER, budget.overall(), () -> {
                     budget.beforeRead();

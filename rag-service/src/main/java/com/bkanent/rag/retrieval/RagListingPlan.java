@@ -1,10 +1,12 @@
 package com.bkanent.rag.retrieval;
 
+import com.bkanent.common.rag.RagFailurePolicy;
 import com.bkanent.common.rag.RagSearchRequest;
 
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 
 /** 首轮计划只持有查询和配额，所有分支共用入口验证后的不可变过滤列表。 */
@@ -30,10 +32,22 @@ record RagListingPlan(RagListingQuery.Intent intent, List<Branch> branches,
 
     RagListingPlan { branches = List.copyOf(branches); }
 
+    static boolean supports(RagSearchRequest normalized) {
+        return "listing.knowledge".equals(normalized.spaceId())
+                && normalized.failurePolicy() == RagFailurePolicy.STRICT
+                && normalized.recall().hybrid() && normalized.semanticRerank();
+    }
+
     static RagListingPlan create(RagSearchRequest request, Mode mode, long remainingNanos, int concurrency) {
-        int k = request.recall().keywordCandidates(), v = request.recall().vectorCandidates();
+        request = request.normalized();
+        int k = Objects.requireNonNullElse(request.recall().keywordCandidates(), 0);
+        int v = Objects.requireNonNullElse(request.recall().vectorCandidates(), 0);
         var original = new Branch(request.query(), k, v);
-        if (mode != Mode.FIRST && mode != Mode.GAP) return single(original, null, Decision.FIXED);
+        // 未启用的路保留零额度。只有明确选择固定计划才能进入固定调度。
+        if (!supports(request) || (mode != Mode.FIXED && mode != Mode.FIRST && mode != Mode.GAP)) {
+            return single(original, null, Decision.ORIGINAL);
+        }
+        if (mode == Mode.FIXED) return single(original, null, Decision.FIXED);
         var intent = RagListingQuery.parse(original.text());
         var required = intent.required();
         int n = required.size();
@@ -48,10 +62,9 @@ record RagListingPlan(RagListingQuery.Intent intent, List<Branch> branches,
         if (dk == 0 || dv == 0) return single(original, intent, Decision.CAPACITY);
         // 不允许预留挤占约定返回容量。补检必须同时派发两路，不能留下孤立的单路额度。
         int spare = k + v - request.candidateLimit();
-        if (mode == Mode.GAP && (spare < 2 || k < 10 || v < 10)) spare = 0;
-        int rk = n == 3 ? Math.min(k / 10, spare) : 0;
-        if (mode == Mode.GAP && rk > 0 && rk == spare) rk--;
-        int rv = n == 3 ? Math.min(v / 10, spare - rk) : 0;
+        boolean reserve = n == 3 && spare >= 2 && k >= 10 && v >= 10;
+        int rk = reserve ? Math.min(k / 10, spare - 1) : 0;
+        int rv = reserve ? Math.min(v / 10, spare - rk) : 0;
         var branches = new ArrayList<Branch>();
         branches.add(new Branch(original.text(), k - n * dk - rk, v - n * dv - rv));
         var seen = new HashSet<String>();

@@ -5039,3 +5039,11 @@
 **根因**　只保留原句和相同的策略标识仍可能改变账本调用次数与时限。对照须重放两路输入及模型原分，逐题复算版本、权限、完整融合池、重排与返回。T05-DEV 两种授权的 RPC 耗时扣除较慢召回路、账本、融合和重排后的 P95 分别为 4.096、3.813 毫秒，故开发预留 5 毫秒。该差值含测量误差与测试开销，不能作为真实网络上界。正式上限待 T05-LIVE 核验。
 
 **位置与关联**　`RagListingTerms`、`RagListingQuery`、`RagRetrievalService.original`、`RagListingBudget`、`RagDevDefaultPathIT`。关联 LR-559～561、KI-438、[开发验收记录](rag-t07-t12-dev.md)。
+
+## LR-583 首轮配额一致，重排前后按完整候选核对
+
+**结论**　同一请求在 `factors-v1` 与 `gap-v1` 下形成相同首轮计划。三因素预留只在两路均可用且不挤占返回容量时成对保留。调度按分支和路别记录实际尝试，适配器返回时固定命中顺序。账本许可必须逐个对应原始命中，重排输出必须与已复核的融合池一一对应，只有语义分与顺序可以按既定评分规则改变。
+
+**根因**　单路预留无法派发一次双路补检，且会使两种策略在补检前就看到不同候选。只看最终前五会漏掉尾部被删除、替换或重复的文档。分别核对已复核池、重排输入和公开返回的覆盖，才能区分融合容量与重排截断造成的丢失。覆盖不参与评分。
+
+**位置与关联**　`RagListingPlan`、`RagListingBudget`、`RagListingRound`、`RagHitVisibility`、`RerankValidator.verifyRanking`、`RagRetrievalService.listing`。关联 LR-582、KI-439、[T14～T16 验收记录](rag-t14-t16-dev.md)。

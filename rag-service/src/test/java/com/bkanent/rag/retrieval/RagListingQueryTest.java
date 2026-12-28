@@ -125,6 +125,62 @@ class RagListingQueryTest {
     }
 
     @Test
+    void firstAndGapShareTheSameBoundedInitialPlanEvenAtRoundingBoundaries() {
+        var sizes = List.of(1, 4, 5, 6, 7, 9, 10, 11, 53, 100, 101, 199, 499, 500);
+        for (var text : List.of(THREE, "交通和学区")) {
+            int goals = text.equals(THREE) ? 3 : 2;
+            for (int k : sizes) for (int v : sizes) {
+                int capacity = Math.min(200, k + v);
+                for (int limit : List.of(1, Math.max(1, capacity - 2), capacity - 1, capacity)) {
+                    var request = new RagSearchRequest(1, "test", "listing.knowledge", text, List.of(),
+                            new RagRecallOptions(true, null, k, v), null, true, Math.min(500, k + v), limit, null);
+                    var p = RagListingPlan.create(request, Mode.FIRST, 10_000_000, 3);
+                    assertEquals(p, RagListingPlan.create(request, Mode.GAP, 10_000_000, 3));
+                    assertEquals(Math.min(k, v) >= (goals == 3 ? 7 : 5), p.expanded());
+                    assertEquals(p.expanded() ? goals + 1 : 1, p.branches().size());
+                    assertEquals(text, p.branches().get(0).text());
+                    assertTrue(p.branches().stream().allMatch(b -> b.keywords() > 0 && b.vectors() > 0));
+                    int initialK = p.branches().stream().mapToInt(RagListingPlan.Branch::keywords).sum();
+                    int initialV = p.branches().stream().mapToInt(RagListingPlan.Branch::vectors).sum();
+                    assertEquals(k, initialK + p.keywordReserve());
+                    assertEquals(v, initialV + p.vectorReserve());
+                    assertTrue(initialK + initialV >= limit);
+                    boolean paired = goals == 3 && Math.min(k, v) >= 10 && k + v - limit >= 2;
+                    assertEquals(paired, p.keywordReserve() > 0);
+                    assertEquals(paired, p.vectorReserve() > 0);
+                    assertTrue(p.keywordReserve() <= k / 10 && p.vectorReserve() <= v / 10);
+                }
+            }
+        }
+    }
+
+    @Test
+    void unsupportedRequestsCannotAcquireAFixedOrExpandedPlan() {
+        var hybrid = new RagRecallOptions(true, null, 100, 100);
+        for (var request : List.of(
+                RagSearchRequest.defaults("test", "memory.private", THREE),
+                new RagSearchRequest(1, "test", "listing.knowledge", THREE, null, hybrid, null, true, 100, 5,
+                        RagFailurePolicy.ALLOW_DEGRADED),
+                new RagSearchRequest(1, "test", "listing.knowledge", THREE, null, hybrid, null, false, null, 5, null),
+                new RagSearchRequest(1, "test", "listing.knowledge", THREE, null,
+                        new RagRecallOptions(false, RagRecallMode.VECTOR, null, 100), null, true, 100, 5, null),
+                new RagSearchRequest(1, "test", "listing.knowledge", THREE, null,
+                        new RagRecallOptions(false, RagRecallMode.KEYWORD, 100, null), null, true, 100, 5, null))) {
+            for (var mode : Mode.values()) {
+                var plan = RagListingPlan.create(request, mode, 10_000_000, 3);
+                var recall = request.normalized().recall();
+                assertEquals(Decision.ORIGINAL, plan.decision());
+                assertNull(plan.intent());
+                assertEquals(List.of(new RagListingPlan.Branch(THREE, recall.keywordCandidates() == null ? 0 : 100,
+                        recall.vectorCandidates() == null ? 0 : 100)), plan.branches());
+            }
+        }
+        for (var mode : List.of(Mode.LEGACY, Mode.INVALID)) {
+            assertEquals(Decision.ORIGINAL, RagListingPlan.create(query(THREE, 100, 100, 5), mode, 10_000_000, 3).decision());
+        }
+    }
+
+    @Test
     void insufficientResourcesKeepOneOriginalBranch() {
         assertEquals(Decision.CAPACITY, plan(THREE, 6, 100, 5).decision());
         var q = query(THREE, 100, 100, 5);

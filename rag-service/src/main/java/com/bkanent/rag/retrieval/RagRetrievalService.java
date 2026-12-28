@@ -3,6 +3,7 @@ package com.bkanent.rag.retrieval;
 import com.bkanent.common.rag.*;
 import com.bkanent.rag.index.RagIndexService;
 import com.bkanent.rag.rerank.BgeRerankService;
+import com.bkanent.rag.rerank.RerankValidator;
 import com.bkanent.rag.security.RagAccessControl.SearchAccess;
 import com.bkanent.rag.security.http.RagHttpDeadline;
 import com.bkanent.rag.storage.*;
@@ -249,14 +250,18 @@ public class RagRetrievalService {
                 long deadline = budget.prepareRerank(pool.size(), rerankBytes(request.query(), pool));
                 var result = dispatcher.one(budget, RagStage.RERANK, deadline,
                         () -> rerank.apply(request.query(), pool, space.rerankProfile()));
-                ranked = result.value();
+                ranked = RerankValidator.verifyRanking(pool, result.value(), space.rerankProfile());
                 stats.add(new RagStageStats(RagStage.RERANK, ranked.size(), result.millis()));
             }
             var output = ranked.stream().limit(request.candidateLimit())
                     .map(c -> ProjectionCodec.publicCandidate(c, space)).toList();
             if (recalled.evidence() != null) {
                 var returned = RagListingEvidence.assess(plan.intent(), output);
-                LOG.debug("listingEvidence recalled={} returned={}", recalled.evidence().coverage(), returned.coverage());
+                if (LOG.isDebugEnabled()) {
+                    var rerankPool = RagListingEvidence.assess(plan.intent(), pool);
+                    LOG.debug("listingEvidence recalled={} rerankPool={} returned={}",
+                            recalled.evidence().coverage(), rerankPool.coverage(), returned.coverage());
+                }
             }
             budget.remaining(budget.overall());
             String strategy = !plan.expanded() ? RrfFusion.VERSION
@@ -307,8 +312,10 @@ public class RagRetrievalService {
     private RagListingDispatcher.Recall recallBranch(RagSpaceDefinition space, List<RagFilter> filters,
             RagListingPlan.Branch branch, RagListingBudget budget, Set<String> excluded) {
         var pair = dispatcher.recall(budget,
-                () -> keyword.search(space, branch.text(), filters, branch.keywords(), remaining(budget.recall()), excluded),
-                () -> vector.search(space, branch.text(), filters, branch.vectors(), remaining(budget.recall()), excluded));
+                () -> RagListingRound.capture(keyword.search(space, branch.text(), filters, branch.keywords(),
+                        remaining(budget.recall()), excluded), RagRecallMode.KEYWORD),
+                () -> RagListingRound.capture(vector.search(space, branch.text(), filters, branch.vectors(),
+                        remaining(budget.recall()), excluded), RagRecallMode.VECTOR));
         var k = pair.keywords().value();
         var v = pair.vectors().value();
         budget.acceptRecall(k.size(), v.size(), bytesHits(k) + bytesHits(v));

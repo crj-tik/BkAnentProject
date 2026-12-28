@@ -2,6 +2,7 @@ package com.bkanent.rag.retrieval;
 
 import com.bkanent.common.rag.*;
 import com.bkanent.rag.rerank.RerankProfile;
+import com.bkanent.rag.rerank.RerankValidator;
 import com.bkanent.rag.storage.*;
 import java.util.*;
 
@@ -24,6 +25,13 @@ public final class RetrievalTestFixtures {
         return new RecallHit(new RagCandidate(id, "listing", id, "text " + id, 1, "schema-1", List.of(mode),
                 mode == RagRecallMode.KEYWORD ? score : null, mode == RagRecallMode.VECTOR ? score : null,
                 null, null, null, null, null, Map.of("contentHash", RagValue.string("hash"), "ownerId", RagValue.string("a"))), "hash");
+    }
+    static List<RagCandidate> ranked(List<RagCandidate> pool, RerankProfile profile, int... order) {
+        var scores = new ArrayList<RerankValidator.RankedIndex>();
+        for (int i = 0; i < pool.size(); i++) {
+            scores.add(new RerankValidator.RankedIndex(order.length == 0 ? i : order[i], 1.0 / (i + 1)));
+        }
+        return new RerankValidator().apply(pool, scores, profile);
     }
     public static RagSpaceRegistry registry() {
         return new RagSpaceRegistry() {

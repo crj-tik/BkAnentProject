@@ -16,6 +16,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static com.bkanent.rag.retrieval.RagListingGap.Reason;
 import static com.bkanent.rag.retrieval.RagListingQueryTest.query;
+import static com.bkanent.rag.retrieval.RetrievalTestFixtures.ranked;
 import static com.bkanent.rag.retrieval.RetrievalTestFixtures.registry;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
@@ -142,7 +143,7 @@ class RagListingGapTest {
                     assertEquals(1, pool.size());
                     assertEquals("current", pool.get(0).documentId());
                     assertEquals(2, pool.get(0).projectionVersion());
-                    return pool;
+                    return ranked(pool, profile);
                 }, new RagHitVisibility(ledger, "batch-v1"), null, 3, "gap-v1");
         try {
             var response = service.searchAuthorized(q, access());
@@ -198,7 +199,7 @@ class RagListingGapTest {
                     ranks.incrementAndGet();
                     assertEquals(SAME, text);
                     assertEquals(List.of("a", "b"), pool.stream().map(RagCandidate::documentId).toList());
-                    return pool;
+                    return ranked(pool, profile);
                 }, new RagHitVisibility(ledger, "batch-v1"), null, 3, "gap-v1");
         try {
             if (outcome.equals("success")) {

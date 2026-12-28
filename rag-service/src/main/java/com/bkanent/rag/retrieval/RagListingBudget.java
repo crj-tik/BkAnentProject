@@ -5,7 +5,9 @@ import com.bkanent.common.rag.RagException;
 import com.bkanent.common.rag.RagStage;
 import com.bkanent.rag.storage.RagSpaceDefinition.Limits;
 
+import java.util.ArrayList;
 import java.util.EnumMap;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
 
@@ -15,13 +17,15 @@ final class RagListingBudget {
     private static final long RETURN_RESERVE = TimeUnit.MILLISECONDS.toNanos(5);
     static final int MAX_ATTEMPTS = 2;
     static final int MAX_BRANCHES = 4;
+    record BranchAttempts(int branch, boolean supplement, int keywordLimit, int vectorLimit,
+                          int keywordAttempts, int vectorAttempts) { }
     record Stats(int keywordLimit, int vectorLimit, int reservedKeywords, int reservedVectors,
                  int keywordAttempts, int vectorAttempts,
                  int keywordHits, int vectorHits, int ledgerReads, int rerankAttempts, int rerankCount,
                  long recallBytes, long rerankBytes, long queuedNanos, long remainingNanos, int cancelled, int rejected,
                  int branches, int rerankLimit, long recallByteLimit, long rerankByteLimit,
                  long recallWindowNanos, long rerankWindowNanos, long totalWindowNanos, long returnReserveNanos,
-                 int firstBranchLimit, int retryLimit) { }
+                 int firstBranchLimit, int retryLimit, List<BranchAttempts> byBranch) { }
 
     private final LongSupplier clock;
     private final Limits limits;
@@ -34,6 +38,7 @@ final class RagListingBudget {
     private final int rerank;
     private final EnumMap<RagStage, Integer> attempts = new EnumMap<>(RagStage.class);
     private final EnumMap<RagStage, Integer> branchAttempts = new EnumMap<>(RagStage.class);
+    private final List<BranchAttempts> completed = new ArrayList<>();
     private int branches;
     private int reservedKeywords;
     private int reservedVectors;
@@ -181,7 +186,13 @@ final class RagListingBudget {
         keywordHits += keywordCount;
         vectorHits += vectorCount;
         recallBytes += bytes;
+        if (pending) completed.add(currentBranch());
         pending = false;
+    }
+
+    private BranchAttempts currentBranch() {
+        return new BranchAttempts(branches - 1, supplement, branchKeywords, branchVectors,
+                branchAttempts.getOrDefault(RagStage.KEYWORD, 0), branchAttempts.getOrDefault(RagStage.VECTOR, 0));
     }
 
     synchronized void beforeRead() {
@@ -206,12 +217,15 @@ final class RagListingBudget {
     synchronized void rejected() { rejected++; }
 
     synchronized Stats stats() {
+        // 失败或取消也保留当批已进入适配器的尝试数，不把预扣额度当成实际调用。
+        var byBranch = new ArrayList<>(completed);
+        if (pending) byBranch.add(currentBranch());
         return new Stats(keywords, vectors, reservedKeywords, reservedVectors, attempts.getOrDefault(RagStage.KEYWORD, 0),
                 attempts.getOrDefault(RagStage.VECTOR, 0), keywordHits, vectorHits, ledgerReads,
                 attempts.getOrDefault(RagStage.RERANK, 0), rerankCount, recallBytes, rerankBytes, queuedNanos,
                 Math.max(0, overall - clock.getAsLong()), cancelled, rejected, branches, rerank,
                 limits.maxRecallUtf8Bytes(), limits.maxRerankUtf8Bytes(), Math.max(0, recall() - started),
                 TimeUnit.MILLISECONDS.toNanos(limits.rerankTimeoutMillis()), Math.max(0, overall - started),
-                expanded ? RETURN_RESERVE : 0, MAX_BRANCHES, MAX_ATTEMPTS - 1);
+                expanded ? RETURN_RESERVE : 0, MAX_BRANCHES, MAX_ATTEMPTS - 1, List.copyOf(byBranch));
     }
 }

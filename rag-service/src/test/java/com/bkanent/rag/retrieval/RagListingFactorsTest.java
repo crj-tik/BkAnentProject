@@ -89,7 +89,7 @@ class RagListingFactorsTest {
             assertEquals(0.4, pool.get(1).vectorScore());
             assertEquals(0.7, pool.get(3).keywordScore());
             assertEquals(0.7, pool.get(3).vectorScore());
-            return List.of(pool.get(4), pool.get(2), pool.get(0), pool.get(1), pool.get(3));
+            return ranked(pool, profile, 4, 2, 0, 1, 3);
         });
         try {
             var response = service.searchAuthorized(request, access());

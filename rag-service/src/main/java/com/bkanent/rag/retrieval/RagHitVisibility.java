@@ -1,14 +1,15 @@
 package com.bkanent.rag.retrieval;
 
 import com.bkanent.common.rag.RagCandidate;
-import com.bkanent.common.rag.RagFailurePolicy;
-import com.bkanent.common.rag.RagSearchMode;
+import com.bkanent.common.rag.RagErrorCode;
+import com.bkanent.common.rag.RagException;
 import com.bkanent.common.rag.RagSearchRequest;
 import com.bkanent.rag.index.RagIndexService;
 import com.bkanent.rag.storage.RagSpaceDefinition;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.function.BiPredicate;
 import java.util.stream.Stream;
 
@@ -34,10 +35,8 @@ final class RagHitVisibility {
     }
 
     boolean useBatch(RagSpaceDefinition space, RagSearchRequest request) {
-        return batch != null && "listing.knowledge".equals(space.spaceId())
-                && space.spaceId().equals(request.spaceId()) && !space.candidateAuthorizationRequired()
-                && request.failurePolicy() == RagFailurePolicy.STRICT
-                && request.requestedMode() == RagSearchMode.HYBRID_RERANK;
+        return batch != null && space.spaceId().equals(request.spaceId())
+                && !space.candidateAuthorizationRequired() && RagListingPlan.supports(request);
     }
 
     Routes check(RagSpaceDefinition space, RagSearchRequest request,
@@ -68,6 +67,9 @@ final class RagHitVisibility {
                 .map(RecallHit::candidate).toList();
         var allowed = beforeRead == null ? batch.visibleBatch(space.spaceId(), candidates)
                 : batch.visibleBatch(space.spaceId(), candidates, beforeRead);
+        if (allowed == null || allowed.size() != candidates.size() || allowed.stream().anyMatch(Objects::isNull)) {
+            throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE, "ledgerBatch");
+        }
         // 只在账本内部合并读取键。按原下标还原分支，防止同 ID 的旧版借用新版许可。
         int offset = 0;
         var result = new ArrayList<Routes>();

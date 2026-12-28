@@ -4,6 +4,7 @@ import com.bkanent.common.rag.*;
 import com.bkanent.rag.storage.RagSpaceDefinition.Limits;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -97,8 +98,13 @@ class RagListingBudgetTest {
         assertThrows(RagException.class, () -> budget.acceptRecall(2, 1, 50));
         budget.acceptRecall(1, 1, 240);
         budget.reserveBranch(1, 1);
+        var queued = budget.stats().byBranch();
         budget.begin(RagStage.KEYWORD, budget.recall(), now.get());
         assertThrows(RagException.class, () -> budget.acceptRecall(1, 1, 61));
+        assertEquals(List.of(new RagListingBudget.BranchAttempts(0, false, 1, 1, 2, 0),
+                new RagListingBudget.BranchAttempts(1, false, 1, 1, 1, 0)), budget.stats().byBranch());
+        assertEquals(0, queued.get(1).keywordAttempts());
+        assertThrows(UnsupportedOperationException.class, queued::clear);
         budget.acceptRecall(0, 0, 0);
         assertEquals(3, budget.stats().keywordAttempts());
         assertEquals(2, budget.stats().reservedKeywords());
@@ -130,6 +136,7 @@ class RagListingBudgetTest {
         assertThrows(RagException.class, () -> request.begin(RagStage.LEDGER, request.overall(), now.get()));
         assertEquals(RagListingBudget.Admission.CAPACITY, request.reserveSupplement(2, 1));
         assertEquals(RagListingBudget.Admission.RESERVED, request.reserveSupplement(1, 1));
+        assertEquals(new RagListingBudget.BranchAttempts(3, true, 1, 1, 0, 0), request.stats().byBranch().get(3));
         assertEquals(45 * MS, request.recall());
         assertThrows(RagException.class, () -> request.reserveBranch(1, 1));
         assertThrows(RagException.class, () -> request.acceptRecall(1, 1, 4));
