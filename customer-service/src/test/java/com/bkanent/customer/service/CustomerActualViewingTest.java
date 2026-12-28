@@ -49,6 +49,7 @@ class CustomerActualViewingTest {
     private JdbcTemplate jdbc;
     private KeyPair keys;
     private MockMvc mvc;
+    private final ViewingFeedbackTestClock feedbackClock = new ViewingFeedbackTestClock();
     private volatile ListingActualViewingRpcService listingSource;
     private static final String KEY = "customer-read-current";
     private static final String SECRET = "only-for-the-customer-viewing-rpc-test";
@@ -81,6 +82,7 @@ class CustomerActualViewingTest {
             new ResourceDatabasePopulator(new FileSystemResource(migration)).execute(database);
         }
         viewingTimeBasisFixture(database);
+        ViewingFeedbackFieldsFixture.install(database);
         jdbc.update("INSERT INTO customer_profile VALUES (9,'CUSTOMER',21,41,0),(10,'CUSTOMER',21,41,0)");
         jdbc.update("""
                 INSERT INTO customer_listing_inquiry VALUES
@@ -110,7 +112,7 @@ class CustomerActualViewingTest {
         var manager = new JdbcTransactionManager(database);
         var proxy = new ProxyFactory(new CustomerActualViewingService(jdbc, client, manager, org.mockito.Mockito.mock(ViewingRegistrationMonthPolicy.class)));
         proxy.addAdvice(new TransactionInterceptor(manager, new AnnotationTransactionAttributeSource()));
-        var feedback = new ProxyFactory(new CustomerActualViewingFeedbackService(jdbc));
+        var feedback = new ProxyFactory(new CustomerActualViewingFeedbackService(jdbc,feedbackClock));
         feedback.addAdvice(new TransactionInterceptor(manager, new AnnotationTransactionAttributeSource()));
         keys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var filter = new AuthzIngressFilter("/customers", SERVICE, AuthzContract.MAX_BODY_BYTES,
@@ -147,6 +149,25 @@ class CustomerActualViewingTest {
         mvc.perform(signed("GET", PATH + "/" + id, "", 21, 41, WRITE)).andExpect(status().isForbidden());
         assertThat(count("trip")).isEqualTo(2);
         assertThat(count("item")).isEqualTo(3);
+    }
+
+    @Test
+    void registrationRatingIsOptionalIntegerAndBoundToExactReceipt() throws Exception {
+        String original = payload("rating-registration","111,112");
+        String rated = original.replaceFirst("\"inquiryId\":111","\"rating\":5,\"inquiryId\":111");
+        var first = data(mvc.perform(signed("POST", PATH, rated, 21, 41, WRITE))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.items[0].rating").value(5))
+                .andExpect(jsonPath("$.data.items[1].rating").doesNotExist()).andReturn());
+        assertThat(data(mvc.perform(signed("POST", PATH, rated, 21, 41, WRITE))
+                .andExpect(status().isOk()).andReturn())).isEqualTo(first);
+        mvc.perform(signed("POST", PATH, rated.replace("\"rating\":5","\"rating\":1"), 21, 41, WRITE))
+                .andExpect(status().isConflict());
+        for (String bad : List.of("0","6","1.5","\"4\"","true")) {
+            mvc.perform(signed("POST", PATH, rated.replace("rating-registration","rating-invalid")
+                    .replace("\"rating\":5","\"rating\":"+bad), 21, 41, WRITE)).andExpect(status().isBadRequest());
+        }
+        assertThat(count("trip")).isOne();
+        assertThat(count("item")).isEqualTo(2);
     }
 
     @Test
@@ -410,16 +431,17 @@ class CustomerActualViewingTest {
                 .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
                 .andExpect(jsonPath("$.data.version").value(1))
                 .andExpect(jsonPath("$.data.confirmedByUserId").value(21))
-                .andExpect(jsonPath("$.data.values.liked").value("likes the light"))
+                .andExpect(jsonPath("$.data.values.concerns").value("likes the light"))
                 .andExpect(jsonPath("$.data.values.nextStep").doesNotExist())
-                .andExpect(jsonPath("$.data.values.intention").doesNotExist()).andReturn());
+                .andExpect(jsonPath("$.data.values.intention").value("considering")).andReturn());
         assertThat(first.path("occurredAt")).isEqualTo(initial.at("/items/0/occurredAt"));
-        var second = data(mvc.perform(signed("POST", item, feedback("second", 1, "  "), 21, 41, CONFIRM))
+        var second = data(mvc.perform(signed("POST", item, feedback("second", 1, "  ").replace("\"concerns\":\"  \"","\"rating\":4"), 21, 41, CONFIRM))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.data.version").value(2))
-                .andExpect(jsonPath("$.data.values.liked").doesNotExist()).andReturn());
+                .andExpect(jsonPath("$.data.values.concerns").value("likes the light"))
+                .andExpect(jsonPath("$.data.values.rating").value(4)).andReturn());
         assertThat(first.path("revisionId").asText()).isNotEqualTo(second.path("revisionId").asText());
-        assertThat(data(mvc.perform(signed("GET", item, "", 21, 41, READ))
-                .andExpect(status().isOk()).andReturn())).isEqualTo(second);
+        assertThat(withoutEditability(data(mvc.perform(signed("GET", item, "", 21, 41, READ))
+                .andExpect(status().isOk()).andReturn()))).isEqualTo(withoutEditability(second));
         assertThat(data(mvc.perform(signed("POST", item, command, 21, 41, CONFIRM))
                 .andExpect(status().isOk()).andReturn())).isEqualTo(first);
         assertThat(data(mvc.perform(signed("POST", PATH, registered, 21, 41, WRITE))
@@ -442,7 +464,7 @@ class CustomerActualViewingTest {
         String item = feedbackPath(id, 77);
         String history = item + "/history";
         for (int i = 0; i < 2; i++) {
-            mvc.perform(signed("POST", item, feedback("history-" + i, i, "revision " + i), 21, 41, CONFIRM))
+            mvc.perform(signed("POST", item, i==0?feedback("history-0",0,"revision 0"):feedback("history-1",1,"changed intention").replace("concerns","intention"), 21, 41, CONFIRM))
                     .andExpect(status().isOk());
         }
         var first = data(mvc.perform(signed("GET", history + "?limit=1", "", 21, 41, READ))
@@ -451,12 +473,12 @@ class CustomerActualViewingTest {
                 .andExpect(jsonPath("$.data.items[0].confirmedByUserId").value(21)).andReturn());
         assertThat(first.path("recordedAt")).isEqualTo(trip.path("recordedAt"));
         assertThat(first.path("recordedByUserId").asLong()).isEqualTo(21);
-        mvc.perform(signed("POST", item, feedback("newer", 2, "later revision"), 21, 41, CONFIRM))
+        mvc.perform(signed("POST", item, feedback("newer",2,"later revision").replace("\"concerns\":\"later revision\"","\"rating\":3"), 21, 41, CONFIRM))
                 .andExpect(status().isOk());
         String before = first.path("nextBefore").asText();
         var second = data(mvc.perform(signed("GET", history + "?limit=1&before=" + before, "", 21, 41, READ))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.data.items[0].version").value(1))
-                .andExpect(jsonPath("$.data.items[0].values.liked").value("revision 0")).andReturn());
+                .andExpect(jsonPath("$.data.items[0].values.concerns").value("revision 0")).andReturn());
         mvc.perform(signed("GET", history + "?limit=1&before=" + second.path("nextBefore").asText(), "", 21, 41, READ))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.data.items[0].version").value(0))
                 .andExpect(jsonPath("$.data.items[0].values.intention").value("considering"))
@@ -469,6 +491,96 @@ class CustomerActualViewingTest {
         mvc.perform(signed("GET", history + "?before=" + before, "", 21, 41, READ)).andExpect(status().isForbidden());
         mvc.perform(signed("GET", history, "", 22, 41, READ)).andExpect(status().isForbidden());
         assertThat(count("feedback")).isEqualTo(3);
+    }
+
+    @Test
+    void threeIndependentFeedbackOpportunitiesAndBeijingMonthSealUseExactReceipt() throws Exception {
+        // 原登记星级已给出，但每个字段仍有一次真正修改的机会。
+        String registered=payload("three-fields","111,112").replaceFirst("\"inquiryId\":111","\"rating\":3,\"inquiryId\":111");
+        String trip=id(mvc.perform(signed("POST",PATH,registered,21,41,WRITE)).andExpect(status().isOk()).andReturn());
+        String item=feedbackPath(trip,77);
+        var scope=List.of(READ,CONFIRM);
+        mvc.perform(CustomerSignedHttpFixture.signed(keys,"GET",item,"",21,41,scope))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.editability.ratingAvailable").value(true))
+                .andExpect(jsonPath("$.data.editability.intentionAvailable").value(true))
+                .andExpect(jsonPath("$.data.editability.concernsAvailable").value(true))
+                .andExpect(jsonPath("$.data.editability.likedAvailable").value(false));
+        String first=feedback("rating-once",0,"four").replace("\"concerns\":\"four\"","\"rating\":4");
+        var receipt=data(mvc.perform(signed("POST",item,first,21,41,CONFIRM)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.values.rating").value(4))
+                .andExpect(jsonPath("$.data.values.intention").value("considering")).andReturn());
+        mvc.perform(signed("POST",item,first.replace("rating-once","two-fields").replace("\"expectedVersion\":0","\"expectedVersion\":1")
+                .replace("\"rating\":4","\"rating\":5,\"concerns\":\"合成顾虑\""),21,41,CONFIRM))
+                .andExpect(status().isConflict());
+        mvc.perform(signed("POST",item,feedback("null-does-not-clear",1," "),21,41,CONFIRM))
+                .andExpect(status().isConflict());
+        assertThat(count("feedback")).isOne();
+        mvc.perform(CustomerSignedHttpFixture.signed(keys,"GET",item,"",21,41,scope)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.editability.ratingAvailable").value(false))
+                .andExpect(jsonPath("$.data.editability.concernsAvailable").value(true));
+        mvc.perform(signed("POST",item,feedback("new-intention",1,"confirmed intent").replace("concerns","intention"),21,41,CONFIRM))
+                .andExpect(status().isOk());
+        mvc.perform(signed("POST",item,feedback("new-concern",2,"合成顾虑"),21,41,CONFIRM))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.values.rating").value(4))
+                .andExpect(jsonPath("$.data.values.intention").value("confirmed intent"));
+        mvc.perform(CustomerSignedHttpFixture.signed(keys,"GET",item,"",21,41,scope)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.editability.canConfirm").value(false));
+        // 同一行程另一套、不同真实复看仍分别具机会。
+        String other=feedbackPath(trip,88);
+        mvc.perform(CustomerSignedHttpFixture.signed(keys,"GET",other,"",21,41,scope)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.editability.concernsAvailable").value(true));
+        // 北京月底前可补、月界一过即封，只读原收据仍可重放。
+        feedbackClock.set(Instant.parse("2026-12-31T15:59:59.999Z"));
+        String otherRequest=feedback("last-minute",0,"合成另房说明");
+        var prior=data(mvc.perform(signed("POST",other,otherRequest,21,41,CONFIRM)).andExpect(status().isOk()).andReturn());
+        feedbackClock.moveAfterNextRead(Instant.parse("2026-12-31T16:00:00Z"));
+        mvc.perform(signed("POST",other,feedback("cross-at-save",1,"跨午夜的确认").replace("concerns","intention"),21,41,CONFIRM))
+                .andExpect(status().isConflict());
+        mvc.perform(CustomerSignedHttpFixture.signed(keys,"GET",other,"",21,41,scope)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.editability.sealed").value(true))
+                .andExpect(jsonPath("$.data.editability.ratingAvailable").value(false));
+        mvc.perform(signed("POST",other,feedback("after-seal",1,"changed").replace("concerns","intention"),21,41,CONFIRM))
+                .andExpect(status().isConflict());
+        assertThat(data(mvc.perform(signed("POST",other,otherRequest,21,41,CONFIRM)).andExpect(status().isOk()).andReturn())).isEqualTo(prior);
+        assertThat(data(mvc.perform(signed("POST",item,first,21,41,CONFIRM)).andExpect(status().isOk()).andReturn())).isEqualTo(receipt);
+        assertThat(count("trip")).isOne();assertThat(count("item")).isEqualTo(2);assertThat(count("feedback")).isEqualTo(4);
+        assertThat(jdbc.queryForObject("SELECT rating FROM customer_actual_viewing_item WHERE trip_id=? AND listing_id=77",Integer.class,trip)).isEqualTo(3);
+    }
+
+    @Test
+    void previousFullSnapshotConsumesChangedFieldAndLegacyTextStaysReadOnly() throws Exception {
+        String registered=payload("legacy-original","111");
+        String trip=id(mvc.perform(signed("POST",PATH,registered,21,41,WRITE)).andExpect(status().isOk()).andReturn());
+        String item=feedbackPath(trip,77);
+        // 合成旧版本完整快照，保留原始 liked、nextStep 与旧键，不在迁移中猜评价或重写历史。
+        jdbc.update("UPDATE customer_actual_viewing_item SET liked='旧喜欢',next_step='旧下一步' WHERE trip_id=?",trip);
+        String oldRevision=java.util.UUID.randomUUID().toString();
+        jdbc.update("""
+                INSERT INTO customer_actual_viewing_feedback(revision_id,trip_id,listing_id,feedback_version,
+                  confirmed_by_user_id,broker_id,confirmed_ms,request_id,intention,liked,concerns,next_step)
+                VALUES (?,?,77,1,21,41,1000,'legacy-receipt','旧版意向','旧喜欢','旧顾虑','旧下一步')
+                """,oldRevision,trip);
+        String legacy="{\"requestId\":\"legacy-receipt\",\"expectedVersion\":0,\"confirmed\":true,\"intention\":\"旧版意向\",\"liked\":\"旧喜欢\",\"concerns\":\"旧顾虑\",\"nextStep\":\"旧下一步\"}";
+        mvc.perform(signed("POST",item,legacy,21,41,CONFIRM)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.revisionId").value(oldRevision));
+        mvc.perform(signed("POST",item,legacy.replace("legacy-receipt","new-legacy").replace("\"expectedVersion\":0","\"expectedVersion\":1"),21,41,CONFIRM))
+                .andExpect(status().isBadRequest());
+        mvc.perform(signed("POST",PATH,registered.replace("legacy-original","fresh-legacy").replace("\"inquiryId\":111","\"inquiryId\":111,\"nextStep\":\"非法旧写\""),21,41,WRITE))
+                .andExpect(status().isBadRequest());
+        var scope=List.of(READ,CONFIRM);
+        mvc.perform(CustomerSignedHttpFixture.signed(keys,"GET",item,"",21,41,scope)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.editability.ratingAvailable").value(true))
+                .andExpect(jsonPath("$.data.editability.intentionAvailable").value(false))
+                .andExpect(jsonPath("$.data.editability.concernsAvailable").value(false));
+        mvc.perform(signed("POST",item,feedback("second-intention",1,"try").replace("concerns","intention"),21,41,CONFIRM))
+                .andExpect(status().isConflict());
+        var rated=feedback("legacy-new-rating",1,"rate").replace("\"concerns\":\"rate\"","\"rating\":5");
+        mvc.perform(signed("POST",item,rated,21,41,CONFIRM)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.values.rating").value(5))
+                .andExpect(jsonPath("$.data.values.liked").value("旧喜欢"))
+                .andExpect(jsonPath("$.data.values.nextStep").value("旧下一步"))
+                .andExpect(jsonPath("$.data.values.intention").value("旧版意向"));
+        assertThat(count("feedback")).isEqualTo(2);assertThat(count("trip")).isOne();
     }
 
     @Test
@@ -518,22 +630,28 @@ class CustomerActualViewingTest {
             var b = attempts.get(1).get(10, TimeUnit.SECONDS);
             assertThat(List.of(a.getResponse().getStatus(), b.getResponse().getStatus())).containsExactlyInAnyOrder(200, 409);
             var winner = a.getResponse().getStatus() == 200 ? a : b;
-            assertThat(data(mvc.perform(signed("GET", item, "", 21, 41, READ))
-                    .andExpect(status().isOk()).andReturn())).isEqualTo(data(winner));
+            assertThat(withoutEditability(data(mvc.perform(signed("GET", item, "", 21, 41, READ))
+                    .andExpect(status().isOk()).andReturn()))).isEqualTo(withoutEditability(data(winner)));
             assertThat(count("feedback")).isOne();
         } finally {
             pool.shutdownNow();
         }
     }
 
+    private static com.fasterxml.jackson.databind.JsonNode withoutEditability(com.fasterxml.jackson.databind.JsonNode current) {
+        var copy=(com.fasterxml.jackson.databind.node.ObjectNode)current.deepCopy();
+        copy.remove("editability");
+        return copy;
+    }
+
     private static String feedbackPath(String tripId, long listingId) {
         return PATH + "/" + tripId + "/items/" + listingId + "/feedback/v1";
     }
 
-    private static String feedback(String request, long version, String liked) {
+    private static String feedback(String request, long version, String concerns) {
         return """
-                {"requestId":"%s","expectedVersion":%d,"confirmed":true,"liked":"%s"}
-                """.formatted(request, version, liked);
+                {"requestId":"%s","expectedVersion":%d,"confirmed":true,"concerns":"%s"}
+                """.formatted(request, version, concerns);
     }
 
     private static ListingActualViewingRpcService.Result result(ListingActualViewingCheckRequest request, long id) {
@@ -545,6 +663,7 @@ class CustomerActualViewingTest {
     @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named = "actualViewingDubboRehearsal", matches = "true")
     void signedCustomerWritesTravelAcrossNativeDubboAndObserveSigningAndTransfer(
             @org.junit.jupiter.api.io.TempDir Path work) throws Exception {
+        feedbackClock.set(Instant.now());
         jdbc.update("UPDATE customer_listing_inquiry SET listing_id=11 WHERE id=111");
         jdbc.update("UPDATE customer_listing_inquiry SET listing_id=12 WHERE id=112");
         try (var authority = ActualViewingDubboRehearsal.start(work, keys, SECRET)) {
@@ -598,8 +717,8 @@ class CustomerActualViewingTest {
                     21, 41, CONFIRM)).andExpect(status().isOk())
                     .andExpect(jsonPath("$.data.version").value(1)).andReturn());
             assertThat(corrected.path("occurredAt")).isEqualTo(data(saved).at("/items/0/occurredAt"));
-            assertThat(data(mvc.perform(signed("GET", item, "", 21, 41, READ))
-                    .andExpect(status().isOk()).andReturn())).isEqualTo(corrected);
+            assertThat(withoutEditability(data(mvc.perform(signed("GET", item, "", 21, 41, READ))
+                    .andExpect(status().isOk()).andReturn()))).isEqualTo(withoutEditability(corrected));
             assertThat(count("feedback")).isOne();
             mvc.perform(signed("POST", PATH, timed("not-written-on-outage", earlier, "111"), 21, 41, WRITE))
                     .andExpect(status().isServiceUnavailable());

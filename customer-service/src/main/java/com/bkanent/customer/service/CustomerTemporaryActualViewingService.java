@@ -109,6 +109,8 @@ public class CustomerTemporaryActualViewingService {
         requireOwned(buyer, owner, true);
         var previous = findRequest(owner, command.requestId(), false);
         if (previous != null) return replay(previous, buyer, owner, hash);
+        // 旧文字只能从原记录读取；原请求重放在此之前返回。
+        if (command.items().stream().anyMatch(item -> item.liked()!=null || item.nextStep()!=null)) throw invalid();
         String trip = UUID.randomUUID().toString();
         long recorded = System.currentTimeMillis();
         // 现归属锁内复用同一登记时刻，整笔核验完成才允许创建临客实看。
@@ -127,11 +129,11 @@ public class CustomerTemporaryActualViewingService {
                     owner.actor(),buyer,item.listingId(),item.occurredAt().toEpochMilli());
             jdbc.update("""
                     INSERT INTO customer_temporary_actual_viewing_item(trip_id,ordinal_no,listing_id,verified_listing_version,
-                        occurred_ms,time_basis,intention,liked,concerns,next_step,business_count_eligible,anomaly_reason)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                        occurred_ms,time_basis,intention,liked,concerns,next_step,business_count_eligible,anomaly_reason,rating)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
                     """, trip, i + 1, item.listingId(), item.expectedListingVersion(), item.occurredAt().toEpochMilli(),
                     evidence.get(i).name(), item.intention(), item.liked(), item.concerns(), item.nextStep(),
-                    evidence.get(i) != Disposition.AFTER_SIGNING_APPROVAL_DAY_ANOMALY, item.anomalyReason());
+                    evidence.get(i) != Disposition.AFTER_SIGNING_APPROVAL_DAY_ANOMALY, item.anomalyReason(), item.rating());
             if(isolatedAnomalies!=null && evidence.get(i)==Disposition.AFTER_SIGNING_APPROVAL_DAY_ANOMALY)
                 isolatedAnomalies.freezeTemporary(trip,buyer,owner.actor(),owner.broker(),item.listingId(),
                         item.expectedListingVersion(),item.occurredAt().toEpochMilli(),recorded,hash);
@@ -187,10 +189,10 @@ public class CustomerTemporaryActualViewingService {
 
     private Trip load(TripRow row) {
         var items = jdbc.query("""
-                SELECT listing_id,verified_listing_version,occurred_ms,time_basis,intention,liked,concerns,next_step,business_count_eligible,anomaly_reason
+                SELECT listing_id,verified_listing_version,occurred_ms,time_basis,intention,liked,concerns,next_step,business_count_eligible,anomaly_reason,rating
                 FROM customer_temporary_actual_viewing_item WHERE trip_id=? ORDER BY ordinal_no
                 """, (r, n) -> new Viewed(r.getLong(1), r.getLong(2), Instant.ofEpochMilli(r.getLong(3)),
-                r.getString(4), r.getString(5), r.getString(6), r.getString(7), r.getString(8), r.getObject(9, Boolean.class), r.getString(10)), row.tripId());
+                r.getString(4), r.getString(5), r.getString(6), r.getString(7), r.getString(8), r.getObject(9, Boolean.class), r.getString(10), r.getObject(11,Integer.class)), row.tripId());
         if (items.isEmpty()) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
         return new Trip(row.tripId(), row.buyerRef(), row.actor(), Instant.ofEpochMilli(row.ms()), List.copyOf(items));
     }
@@ -207,7 +209,7 @@ public class CustomerTemporaryActualViewingService {
         for (Entry item : input.items()) {
             if (item == null || !validSource(item.listingId(), item.expectedListingVersion(), item.occurredAt(), now)
                     || !seen.add(item.listingId())
-                    || tooLong(item.intention(), 240) || tooLong(item.liked(), 1000)
+                    || !CustomerActualViewingService.validRating(item.rating()) || tooLong(item.intention(), 240) || tooLong(item.liked(), 1000)
                     || tooLong(item.concerns(), 1000) || tooLong(item.nextStep(), 1000)
                     || item.anomalyReason() != null && (item.anomalyReason().isBlank() || tooLong(item.anomalyReason(), 1000))) throw invalid();
         }
@@ -239,6 +241,11 @@ public class CustomerTemporaryActualViewingService {
                 field(digest, "anomaly-reason:v1");
                 for (var item : items) field(digest, item.anomalyReason());
             }
+            // 星级和旧反馈文字独立，含星级的请求才追加摘要字段。
+            if (items.stream().anyMatch(item -> item.rating() != null)) {
+                field(digest, "rating:v1");
+                for (var item : items) field(digest, item.rating() == null ? null : item.rating().toString());
+            }
             return digest.digest();
         } catch (NoSuchAlgorithmException failure) {
             throw new IllegalStateException(failure);
@@ -259,16 +266,16 @@ public class CustomerTemporaryActualViewingService {
     public record PrecheckRequest(long listingId, Long expectedListingVersion, Instant occurredAt) {}
     public record Command(String requestId, List<Entry> items) {}
     public record Entry(long listingId, Long expectedListingVersion, Instant occurredAt, String intention,
-                        String liked, String concerns, String nextStep, String anomalyReason) {
+                        String liked, String concerns, String nextStep, String anomalyReason, @com.fasterxml.jackson.databind.annotation.JsonDeserialize(using = ViewingFeedbackRating.class) Integer rating) {
         public Entry(long listingId, Long expectedListingVersion, Instant occurredAt, String intention,
                      String liked, String concerns, String nextStep) {
-            this(listingId, expectedListingVersion, occurredAt, intention, liked, concerns, nextStep, null);
+            this(listingId, expectedListingVersion, occurredAt, intention, liked, concerns, nextStep, null, null);
         }
     }
     public record Trip(String tripId, String temporaryBuyerRef, long recordedByUserId, Instant recordedAt, List<Viewed> items) {}
     public record Viewed(long listingId, long verifiedListingVersion, Instant occurredAt, String timeBasis,
                          String intention, String liked, String concerns, String nextStep,
-                         Boolean businessCountEligible, String anomalyReason) {}
+                         Boolean businessCountEligible, String anomalyReason, Integer rating) {}
     private record Owner(long actor, long broker) {}
     private record TripRow(String tripId, String buyerRef, long actor, long broker, long ms, byte[] hash) {}
 }

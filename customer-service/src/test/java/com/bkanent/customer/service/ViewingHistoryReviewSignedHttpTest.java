@@ -88,6 +88,7 @@ class ViewingHistoryReviewSignedHttpTest {
                 if(!Files.isRegularFile(feedbackDdl))feedbackDdl=Path.of("..").resolve(feedbackDdl);
                 new ResourceDatabasePopulator(new FileSystemResource(feedbackDdl)).execute(db);
             }
+            ViewingFeedbackFieldsFixture.install(db);
             jdbc.execute("CREATE TABLE customer_temporary_buyer_owner(buyer_ref VARCHAR(36),owner_user_id BIGINT,broker_id BIGINT,verified_ms BIGINT)");
             jdbc.update("INSERT INTO customer_profile VALUES(9,'CUSTOMER',21,41,0,1),(10,'CUSTOMER',21,41,0,1)");
             jdbc.update("INSERT INTO customer_profile_original_store VALUES (9,'CUSTOMER',50,21,41,?,1,?)",when-5000,"a".repeat(64));
@@ -267,7 +268,13 @@ class ViewingHistoryReviewSignedHttpTest {
                     .andExpect(status().isConflict());
             assertEquals(json.readTree(preservedReturn).path("data"),json.readTree(mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",fFeedback,feedbackDraft,21,broker,formalFeedback))
                     .andExpect(status().isOk()).andReturn().getResponse().getContentAsString()).path("data"));
-            mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",tFeedback,feedbackDraft.replace("kept-formal","after-move-temp").replace("\"expectedVersion\":0","\"expectedVersion\":1"),21,broker,tempFeedback))
+            // 即使是尚未使用的星级，历史纠正待审/封存期间也不可另补。
+            mvc.perform(CustomerSignedHttpFixture.signed(gateway,"GET",tFeedback,"",21,broker,
+                            List.of(CustomerActualViewingService.READ,CustomerTemporaryBuyerService.READ,CustomerActualViewingFeedbackService.CONFIRM_TEMPORARY)))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.data.editability.sealed").value(true))
+                    .andExpect(jsonPath("$.data.editability.ratingAvailable").value(false));
+            mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",tFeedback,
+                    "{\"requestId\":\"after-move-temp\",\"expectedVersion\":1,\"confirmed\":true,\"rating\":3}",21,broker,tempFeedback))
                     .andExpect(status().isConflict());
             mvc.perform(CustomerSignedHttpFixture.signed(gateway,"GET",currentMonth,"",21,broker,summary)).andExpect(status().isOk())
                     .andExpect(jsonPath("$.data.eligibleListings").value(0));

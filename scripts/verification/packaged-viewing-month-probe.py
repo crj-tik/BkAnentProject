@@ -223,7 +223,7 @@ for tag, occurred, eligible in (("same",cutoff-1,True),("next",cutoff,False)):
     assert check["businessMonth"] == expected_month and check["businessCountEligible"] is eligible
     recorded_month = datetime.fromisoformat(original["recordedAt"].replace("Z","+00:00")).astimezone(china).strftime("%Y-%m")
     assert (recorded_month == expected_month) is (not eligible or summary_probe)
-    fb = {"requestId":"viewing-month-feedback-"+tag,"expectedVersion":0,"confirmed":True,"liked":"隔离后补反馈"}
+    fb = {"requestId":"viewing-month-feedback-"+tag,"expectedVersion":0,"confirmed":True,"concerns":"隔离后补反馈"}
     feedback = post(fpath,fb,owner)
     assert feedback["viewingContext"] == check and feedback["version"] == 1
     feedback_month = datetime.fromisoformat(feedback["confirmedAt"].replace("Z","+00:00")).astimezone(china).strftime("%Y-%m")

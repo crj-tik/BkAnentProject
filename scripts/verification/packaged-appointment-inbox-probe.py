@@ -136,7 +136,7 @@ if phase == "create":
         before = call(feedback_path,token=S)
         month_before = own_month()
         feedback = call(feedback_path,{"requestId":"real-viewing-feedback-confirm","expectedVersion":0,
-                        "confirmed":True,"liked":"隔离确认反馈"},S)
+                        "confirmed":True,"concerns":"隔离确认反馈"},S)
         assert feedback["version"] == 1 and feedback["viewingContext"] == before["viewingContext"]
         assert own_month() == month_before
         case = {"kept":path+"/viewing-appointments/"+kept["appointmentId"],
@@ -152,7 +152,9 @@ else:
         assert call(case["kept"],token=S)["status"] == "SCHEDULED"
         assert call(case["cancelled"],token=S)["status"] == "CANCELLED"
         assert call(case["tripRead"],token=S) == case["trip"]
-        assert call(case["feedbackRead"],token=S) == case["feedback"]
+        current_feedback = call(case["feedbackRead"],token=S)
+        assert current_feedback.pop("editability", None) is not None
+        assert current_feedback == {k:v for k,v in case["feedback"].items() if k!="editability"}
         assert own_month() == case["month"]
         print("VIEWING_ONE_APPROVAL_NATIVE_COLD_STATION_CUSTOMER_MONTH_OK",flush=True)
 

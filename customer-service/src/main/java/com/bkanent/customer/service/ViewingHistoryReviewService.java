@@ -229,9 +229,13 @@ public class ViewingHistoryReviewService {
 
     void requireNewOrdinaryFeedback(String kind,UUID trip,Instant occurred) {
         // 调用者已持同一买方和原实看行锁。北京月末后普通事实封存，既有精确反馈回执仍由调用方读回。
-        if(!ViewingHistoryReviewProof.month(occurred.toEpochMilli()).equals(ViewingHistoryReviewProof.month(System.currentTimeMillis()))
-                || !jdbc.queryForList("SELECT 1 FROM customer_viewing_history_month_correction WHERE original_kind=? AND original_trip_id=?",
-                    Integer.class,kind,trip.toString()).isEmpty()) throw conflict();
+        if(!ordinaryFeedbackEditable(kind,trip,occurred)) throw conflict();
+    }
+
+    boolean ordinaryFeedbackEditable(String kind,UUID trip,Instant occurred) {
+        return ViewingHistoryReviewProof.month(occurred.toEpochMilli()).equals(ViewingHistoryReviewProof.month(System.currentTimeMillis()))
+                && jdbc.queryForList("SELECT 1 FROM customer_viewing_history_month_correction WHERE original_kind=? AND original_trip_id=?",
+                    Integer.class,kind,trip.toString()).isEmpty();
     }
 
     private static boolean eligibleReceipt(ListingActualViewingRpcService.Result r,long listing,long occurred,Long exactVersion) {

@@ -118,6 +118,8 @@ public class CustomerActualViewingService {
         var previous = findRequest(actor, request.requestId(), false);
         if (previous != null) return replay(previous, hash);
         requireFormalBuyer(profile);
+        // 旧文字只能从原记录读取；原请求重放在此之前返回。
+        if (request.items().stream().anyMatch(item -> item.liked()!=null || item.nextStep()!=null)) throw invalid();
 
         var tripId = UUID.randomUUID().toString();
         long recorded = System.currentTimeMillis();
@@ -143,9 +145,9 @@ public class CustomerActualViewingService {
                     actor,buyerId,source.listingId(),item.occurredAt().toEpochMilli());
             jdbc.update("""
                     INSERT INTO customer_actual_viewing_item(trip_id,ordinal_no,listing_id,source_inquiry_id,checked_listing_version,
-                      occurred_ms,intention,liked,concerns,next_step,time_basis,anomaly_reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                      occurred_ms,intention,liked,concerns,next_step,time_basis,anomaly_reason,rating) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
                     """, tripId, i + 1, source.listingId(), item.inquiryId(), source.version(),
-                    item.occurredAt().toEpochMilli(), item.intention(), item.liked(), item.concerns(), item.nextStep(), classifications.get(i).name(), item.anomalyReason());
+                    item.occurredAt().toEpochMilli(), item.intention(), item.liked(), item.concerns(), item.nextStep(), classifications.get(i).name(), item.anomalyReason(), item.rating());
             if (registration != null) {
                 jdbc.update("""
                         INSERT INTO customer_formal_viewing_registration_origin
@@ -262,7 +264,7 @@ public class CustomerActualViewingService {
         var byTrip = new HashMap<String, List<Viewed>>();
         var placeholders = String.join(",", java.util.Collections.nCopies(trips.length, "?"));
         jdbc.query("""
-                SELECT listing_id,source_inquiry_id,checked_listing_version,occurred_ms,intention,liked,concerns,next_step,trip_id,time_basis,anomaly_reason
+                SELECT listing_id,source_inquiry_id,checked_listing_version,occurred_ms,intention,liked,concerns,next_step,trip_id,time_basis,anomaly_reason,rating
                 FROM customer_actual_viewing_item WHERE trip_id IN (%s) ORDER BY trip_id,ordinal_no
                 """.formatted(placeholders), item -> {
             byTrip.computeIfAbsent(item.getString(9), ignore -> new ArrayList<>()).add(viewed(item));
@@ -310,7 +312,7 @@ public class CustomerActualViewingService {
 
     private Trip load(TripRow row) {
         var items = jdbc.query("""
-                SELECT listing_id,source_inquiry_id,checked_listing_version,occurred_ms,intention,liked,concerns,next_step,trip_id,time_basis,anomaly_reason
+                SELECT listing_id,source_inquiry_id,checked_listing_version,occurred_ms,intention,liked,concerns,next_step,trip_id,time_basis,anomaly_reason,rating
                 FROM customer_actual_viewing_item WHERE trip_id=? ORDER BY ordinal_no
                 """, (item, n) -> viewed(item), row.id());
         return trip(row, items);
@@ -318,7 +320,7 @@ public class CustomerActualViewingService {
 
     private static Viewed viewed(java.sql.ResultSet item) throws java.sql.SQLException {
         return new Viewed(item.getLong(1), item.getLong(2), item.getString(3), Instant.ofEpochMilli(item.getLong(4)),
-                item.getString(5), item.getString(6), item.getString(7), item.getString(8), item.getString(10), businessCountEligible(item.getString(10)), item.getString(11));
+                item.getString(5), item.getString(6), item.getString(7), item.getString(8), item.getString(10), businessCountEligible(item.getString(10)), item.getString(11), item.getObject(12,Integer.class));
     }
 
     static Boolean businessCountEligible(String timeBasis) {
@@ -336,7 +338,7 @@ public class CustomerActualViewingService {
         var now = Instant.now();
         for (var item : req.items()) {
             if (item == null || item.inquiryId() <= 0 || !validTime(item.occurredAt(), now)
-                    || tooLong(item.intention(), 240) || tooLong(item.liked(), 1000)
+                    || !validRating(item.rating()) || tooLong(item.intention(), 240) || tooLong(item.liked(), 1000)
                     || tooLong(item.concerns(), 1000) || tooLong(item.nextStep(), 1000)
                     || item.anomalyReason() != null && (item.anomalyReason().isBlank() || tooLong(item.anomalyReason(), 1000))) throw invalid();
         }
@@ -345,6 +347,8 @@ public class CustomerActualViewingService {
     private static boolean validTime(Instant at, Instant now) {
         return at != null && at.isAfter(Instant.EPOCH) && !at.isAfter(now) && at.getNano() % 1_000_000 == 0;
     }
+
+    static boolean validRating(Integer rating) { return rating == null || rating >= 1 && rating <= 5; }
 
     private static boolean tooLong(String text, int max) { return text != null && text.length() > max; }
 
@@ -365,6 +369,11 @@ public class CustomerActualViewingService {
             if (entries.stream().anyMatch(item -> item.anomalyReason() != null)) {
                 field(sha, "anomaly-reason:v1");
                 for (var item : entries) field(sha, item.anomalyReason());
+            }
+            // 非空星级参与新版请求摘要，无星级时旧历史的幂等摘要保持不变。
+            if (entries.stream().anyMatch(item -> item.rating() != null)) {
+                field(sha, "rating:v1");
+                for (var item : entries) field(sha, item.rating() == null ? null : item.rating().toString());
             }
             return sha.digest();
         } catch (NoSuchAlgorithmException e) {
@@ -389,14 +398,14 @@ public class CustomerActualViewingService {
     public enum ReasonStatus { REASON_REQUIRED, REASON_NOT_REQUIRED, UNDETERMINED }
 
     public record Entry(long inquiryId, Instant occurredAt, String intention, String liked, String concerns,
-                        String nextStep, String anomalyReason) {
+                        String nextStep, String anomalyReason, @com.fasterxml.jackson.databind.annotation.JsonDeserialize(using = ViewingFeedbackRating.class) Integer rating) {
         public Entry(long inquiryId, Instant occurredAt, String intention, String liked, String concerns, String nextStep) {
-            this(inquiryId, occurredAt, intention, liked, concerns, nextStep, null);
+            this(inquiryId, occurredAt, intention, liked, concerns, nextStep, null, null);
         }
     }
     public record Viewed(long listingId, long sourceInquiryId, String checkedListingVersion, Instant occurredAt,
                          String intention, String liked, String concerns, String nextStep,
-                         String timeBasis, Boolean businessCountEligible, String anomalyReason) {}
+                         String timeBasis, Boolean businessCountEligible, String anomalyReason, Integer rating) {}
     public record Trip(String tripId, long buyerId, long recordedByUserId, Instant recordedAt, List<Viewed> items) {}
     public record History(List<Trip> items, String nextAfter) {}
     private record Cursor(long recorded, String id) {}

@@ -60,6 +60,7 @@ class CustomerTemporaryActualViewingTest {
     private JdbcTemplate jdbc;
     private KeyPair keys;
     private MockMvc mvc;
+    private final ViewingFeedbackTestClock feedbackClock = new ViewingFeedbackTestClock();
     private volatile ListingDirectActualViewingRpcService source;
 
     static void temporaryViewingTimeBasisFixture(javax.sql.DataSource dataSource) throws java.io.IOException {
@@ -88,6 +89,7 @@ class CustomerTemporaryActualViewingTest {
             new ResourceDatabasePopulator(new FileSystemResource(path)).execute(database);
         }
         temporaryViewingTimeBasisFixture(database);
+        ViewingFeedbackFieldsFixture.install(database);
         for (var ref : List.of(OWN, OTHER, SECOND)) {
             byte[] lookup = new byte[32];
             lookup[0] = (byte) ref.charAt(ref.length() - 1);
@@ -116,7 +118,7 @@ class CustomerTemporaryActualViewingTest {
         var manager = new JdbcTransactionManager(database);
         var proxy = new ProxyFactory(new CustomerTemporaryActualViewingService(jdbc, client, manager, org.mockito.Mockito.mock(ViewingRegistrationMonthPolicy.class)));
         proxy.addAdvice(new TransactionInterceptor(manager, new AnnotationTransactionAttributeSource()));
-        var feedback = new ProxyFactory(new CustomerActualViewingFeedbackService(jdbc));
+        var feedback = new ProxyFactory(new CustomerActualViewingFeedbackService(jdbc,feedbackClock));
         feedback.addAdvice(new TransactionInterceptor(manager, new AnnotationTransactionAttributeSource()));
         var filter = new AuthzIngressFilter("/customers", "customer-service", AuthzContract.MAX_BODY_BYTES,
                 Map.of("f", ServiceIdentityCrypto.encodePublicKey(keys.getPublic())));
@@ -247,6 +249,28 @@ class CustomerTemporaryActualViewingTest {
     }
 
     @Test
+    void temporaryRatingIsOptionalIntegerAndBoundToExactReceipt() throws Exception {
+        var withRating = new java.util.HashMap<>(item(11,5,EARLIER));
+        withRating.put("rating",1);
+        String form = command("rating-registration",withRating,item(12,6,EARLIER));
+        var first = data(mvc.perform(signed("POST",path(OWN),form,21,41,WRITES))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.items[0].rating").value(1))
+                .andExpect(jsonPath("$.data.items[1].rating").doesNotExist()).andReturn());
+        assertThat(data(mvc.perform(signed("POST",path(OWN),form,21,41,WRITES))
+                .andExpect(status().isOk()).andReturn())).isEqualTo(first);
+        withRating.put("rating",5);
+        mvc.perform(signed("POST",path(OWN),command("rating-registration",withRating,item(12,6,EARLIER)),
+                21,41,WRITES)).andExpect(status().isConflict());
+        for (Object bad : List.of(0,6,2.5,"4",true)) {
+            withRating.put("rating",bad);
+            mvc.perform(signed("POST",path(OWN),command("rating-invalid",withRating),21,41,WRITES))
+                    .andExpect(status().isBadRequest());
+        }
+        assertThat(count("trip")).isOne();
+        assertThat(count("item")).isEqualTo(2);
+    }
+
+    @Test
     void confirmedFeedbackKeepsOriginalAndRestrictedArchiveDoesNotGiveNewOwnerAccess() throws Exception {
         var registered = data(mvc.perform(signed("POST", path(OWN),
                 command("feedback-trip", item(11, 5, EARLIER), item(12, 6, EARLIER)), 21, 41, WRITES))
@@ -273,15 +297,16 @@ class CustomerTemporaryActualViewingTest {
                 .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
                 .andExpect(jsonPath("$.data.buyerRef").value(OWN))
                 .andExpect(jsonPath("$.data.confirmedByUserId").value(21))
-                .andExpect(jsonPath("$.data.values.liked").value("morning light"))
-                .andExpect(jsonPath("$.data.values.concerns").doesNotExist()).andReturn());
-        var second = data(mvc.perform(signed("POST", item, feedback("second", 1, ""), 21, 41, FEEDBACK))
-                .andExpect(status().isOk()).andExpect(jsonPath("$.data.values.liked").doesNotExist()).andReturn());
+                .andExpect(jsonPath("$.data.values.concerns").value("morning light"))
+                .andExpect(jsonPath("$.data.values.intention").value("considering")).andReturn());
+        var second = data(mvc.perform(signed("POST", item, feedback("second", 1, "intent advanced").replace("concerns","intention"), 21, 41, FEEDBACK))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.values.concerns").value("morning light"))
+                .andExpect(jsonPath("$.data.values.intention").value("intent advanced")).andReturn());
         assertThat(first.path("occurredAt")).isEqualTo(registered.at("/items/0/occurredAt"));
         assertThat(data(mvc.perform(signed("POST", item, command, 21, 41, FEEDBACK))
                 .andExpect(status().isOk()).andReturn())).isEqualTo(first);
-        assertThat(data(mvc.perform(signed("GET", item, "", 21, 41, READS))
-                .andExpect(status().isOk()).andReturn())).isEqualTo(second);
+        assertThat(withoutEditability(data(mvc.perform(signed("GET", item, "", 21, 41, READS))
+                .andExpect(status().isOk()).andReturn()))).isEqualTo(withoutEditability(second));
         assertThat(data(mvc.perform(signed("GET", path(OWN) + "/" + trip, "", 21, 41, READS))
                 .andExpect(status().isOk()).andReturn())).isEqualTo(registered);
         mvc.perform(signed("POST", feedbackPath(OWN, trip, 12), command, 21, 41, FEEDBACK))
@@ -300,6 +325,42 @@ class CustomerTemporaryActualViewingTest {
                 .andExpect(jsonPath("$.data.items[0].values.intention").value("considering"))
                 .andExpect(jsonPath("$.data.nextBefore").doesNotExist());
         assertThat(count("feedback")).isEqualTo(2);
+    }
+
+    @Test
+    void temporaryThreeFieldsRespectSealAndRejectNewLegacyWrites() throws Exception {
+        var initial=new java.util.HashMap<>(item(11,5,EARLIER));initial.put("rating",2);
+        String form=command("temp-three",initial,item(12,5,EARLIER));
+        var registered=data(mvc.perform(signed("POST",path(OWN),form,21,41,WRITES)).andExpect(status().isOk()).andReturn());
+        String trip=registered.path("tripId").asText(), endpoint=feedbackPath(OWN,trip,11);
+        var grants=List.of(CustomerActualViewingService.READ,TEMP,CONFIRM);
+        mvc.perform(signed("GET",endpoint,"",21,41,grants)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.editability.canConfirm").value(true))
+                .andExpect(jsonPath("$.data.editability.ratingAvailable").value(true));
+        String first=json.writeValueAsString(Map.of("requestId","temp-rating","expectedVersion",0,"confirmed",true,"rating",5));
+        mvc.perform(signed("POST",endpoint,first,21,41,FEEDBACK)).andExpect(status().isOk());
+        var second=feedback("temp-concern",1,"保留顾虑");
+        var saved=data(mvc.perform(signed("POST",endpoint,second,21,41,FEEDBACK)).andExpect(status().isOk()).andReturn());
+        var mixed=json.writeValueAsString(Map.of("requestId","temp-mixed","expectedVersion",2,"confirmed",true,"rating",1,"intention","合成意向"));
+        mvc.perform(signed("POST",endpoint,mixed,21,41,FEEDBACK)).andExpect(status().isConflict());
+        mvc.perform(signed("POST",endpoint,feedback("temp-last",2,"合成意向").replace("concerns","intention"),21,41,FEEDBACK))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.values.rating").value(5))
+                .andExpect(jsonPath("$.data.values.concerns").value("保留顾虑"));
+        mvc.perform(signed("GET",endpoint,"",21,41,grants)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.editability.canConfirm").value(false));
+        var legacy=new java.util.HashMap<>(initial);legacy.put("liked","旧字段不可新写");
+        mvc.perform(signed("POST",path(OWN),command("temp-old",legacy),21,41,WRITES)).andExpect(status().isBadRequest());
+        mvc.perform(signed("POST",endpoint,feedback("temp-old",3,"旧字段不可新写").replace("concerns","liked"),21,41,FEEDBACK))
+                .andExpect(status().isBadRequest());
+        feedbackClock.set(Instant.parse("2026-12-31T16:00:00Z"));
+        String sibling=feedbackPath(OWN,trip,12);
+        mvc.perform(signed("GET",sibling,"",21,41,grants)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.editability.sealed").value(true));
+        mvc.perform(signed("POST",sibling,feedback("temp-sealed",0,"禁止修改"),21,41,FEEDBACK))
+                .andExpect(status().isConflict());
+        assertThat(data(mvc.perform(signed("POST",endpoint,second,21,41,FEEDBACK)).andExpect(status().isOk()).andReturn())).isEqualTo(saved);
+        assertThat(count("trip")).isOne();assertThat(count("item")).isEqualTo(2);assertThat(count("feedback")).isEqualTo(3);
+        assertThat(jdbc.queryForObject("SELECT rating FROM customer_temporary_actual_viewing_item WHERE trip_id=? AND listing_id=11",Integer.class,trip)).isEqualTo(2);
     }
 
     @Test
@@ -326,13 +387,19 @@ class CustomerTemporaryActualViewingTest {
         }
     }
 
+    private static com.fasterxml.jackson.databind.JsonNode withoutEditability(com.fasterxml.jackson.databind.JsonNode current) {
+        var copy=(com.fasterxml.jackson.databind.node.ObjectNode)current.deepCopy();
+        copy.remove("editability");
+        return copy;
+    }
+
     private static String feedbackPath(String buyer, String trip, long listing) {
         return path(buyer) + "/" + trip + "/items/" + listing + "/feedback/v1";
     }
 
-    private String feedback(String request, long version, String liked) throws Exception {
+    private String feedback(String request, long version, String concerns) throws Exception {
         return json.writeValueAsString(Map.of("requestId", request, "expectedVersion", version,
-                "confirmed", true, "liked", liked));
+                "confirmed", true, "concerns", concerns));
     }
 
     @Test
@@ -393,6 +460,7 @@ class CustomerTemporaryActualViewingTest {
     @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named = "actualViewingDubboRehearsal", matches = "true")
     void temporaryBuyerUsesNativeListingSourceWithoutFormalProfileOrInquiry(
             @org.junit.jupiter.api.io.TempDir Path work) throws Exception {
+        feedbackClock.set(Instant.now());
         jdbc.update("UPDATE customer_temporary_buyer_owner SET owner_user_id=123 WHERE buyer_ref=?", OWN);
         try (var authority = ActualViewingDubboRehearsal.startDirect(work, keys, SECRET)) {
             source = authority.rpc();
@@ -424,8 +492,8 @@ class CustomerTemporaryActualViewingTest {
                     123, 41, FEEDBACK)).andExpect(status().isOk())
                     .andExpect(jsonPath("$.data.version").value(1)).andReturn());
             assertThat(feedback.path("occurredAt")).isEqualTo(data(recorded).at("/items/0/occurredAt"));
-            assertThat(data(mvc.perform(signed("GET", item, "", 123, 41, READS))
-                    .andExpect(status().isOk()).andReturn())).isEqualTo(feedback);
+            assertThat(withoutEditability(data(mvc.perform(signed("GET", item, "", 123, 41, READS))
+                    .andExpect(status().isOk()).andReturn()))).isEqualTo(withoutEditability(feedback));
             mvc.perform(signed("GET", item + "/history", "", 123, 41, READS))
                     .andExpect(status().isOk()).andExpect(jsonPath("$.data.items[0].version").value(1))
                     .andExpect(jsonPath("$.data.items[1].version").value(0));

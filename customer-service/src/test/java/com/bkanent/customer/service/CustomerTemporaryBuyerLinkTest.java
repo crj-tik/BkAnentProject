@@ -94,14 +94,21 @@ class CustomerTemporaryBuyerLinkTest {
             if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
             new ResourceDatabasePopulator(new FileSystemResource(migration)).execute(db);
         }
+        for (String table : List.of("actual_viewing_feedback","temporary_actual_viewing_feedback")) {
+            Path migration=Path.of("sql/migrations/20261210_customer_"+table+".sql");
+            if(!Files.isRegularFile(migration)) migration=Path.of("..").resolve(migration);
+            new ResourceDatabasePopulator(new FileSystemResource(migration)).execute(db);
+        }
         CustomerActualViewingTest.viewingTimeBasisFixture(db);
         CustomerTemporaryActualViewingTest.temporaryViewingTimeBasisFixture(db);
+        ViewingFeedbackFieldsFixture.install(db);
         // Real MySQL applies the version trigger; H2 exercises the consumers with the resulting revision values.
         jdbc.execute("""
                 CREATE TABLE customer_identity_attestation_history(attestation_id CHAR(36) PRIMARY KEY,profile_id BIGINT,
                     profile_fingerprint BINARY(32),verified_by_user_id BIGINT,verified_at_ms BIGINT,superseded_at_ms BIGINT)
                 """);
         var tx = new JdbcTransactionManager(db);
+        var feedback = proxy(new CustomerActualViewingFeedbackService(jdbc,new ViewingFeedbackTestClock()),tx,CustomerActualViewingFeedbackService.class);
         byte[] random = new byte[32];
         new SecureRandom().nextBytes(random);
         String key = Base64.getEncoder().encodeToString(random);
@@ -122,6 +129,8 @@ class CustomerTemporaryBuyerLinkTest {
                         new CustomerTemporaryBuyerController(temp), new CustomerIdentityAttestationController(official),
                         new CustomerActualViewingTimelineController(timeline),
                         new com.bkanent.customer.controller.CustomerOwnViewingMonthController(new CustomerOwnViewingMonthService(jdbc)),
+                        new com.bkanent.customer.controller.CustomerActualViewingFeedbackController(feedback),
+                        new com.bkanent.customer.controller.CustomerTemporaryActualViewingFeedbackController(feedback),
                         new com.bkanent.customer.controller.CustomerArchivedAppointmentController(timeline, listingClient),
                         new com.bkanent.customer.controller.CustomerArchivedTimelineController(
                                 new CustomerArchivedTimelineService(timeline, listingClient)),
@@ -242,6 +251,21 @@ class CustomerTemporaryBuyerLinkTest {
                 """, TRIP, midnight, TRIP, midnight);
         var monthly = new CustomerOwnViewingMonthService(jdbc);
         var expected = new CustomerOwnViewingMonthService.Summary("2026-12", asOf, 2, 3, 1, 2);
+        assertThat(monthly.summarize(asOf,21,41)).isEqualTo(expected);
+        // 真实反馈写入、幂等回放不参与行程或逐套计数；无登记复制。
+        String first="/customers/9/actual-viewings/"+TRIP+"/items/12/feedback/v1";
+        String second="/customers/temporary-buyers/"+own+"/actual-viewings/"+TRIP+"/items/11/feedback/v1";
+        String feedbackBody="{\"requestId\":\"count-independent\",\"expectedVersion\":0,\"confirmed\":true,\"rating\":3}";
+        for (var endpoint:List.of(first,second)) {
+            var permissions=endpoint.equals(first)?List.of(CustomerActualViewingFeedbackService.CONFIRM):
+                    List.of(CustomerActualViewingFeedbackService.CONFIRM_TEMPORARY,CustomerTemporaryBuyerService.READ);
+            String body=feedbackBody.replace("count-independent",endpoint.equals(first)?"count-formal":"count-temp");
+            var result=mvc.perform(CustomerSignedHttpFixture.signed(keys,"POST",endpoint,body,21,41,permissions))
+                    .andExpect(status().isOk()).andReturn();
+            assertThat(json.readTree(mvc.perform(CustomerSignedHttpFixture.signed(keys,"POST",endpoint,body,21,41,permissions))
+                    .andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray()).path("data"))
+                    .isEqualTo(json.readTree(result.getResponse().getContentAsByteArray()).path("data"));
+        }
         assertThat(monthly.summarize(asOf,21,41)).isEqualTo(expected);
         link(own, form("own-summary-link",NAME,PHONE,DOCUMENT,true,true),21,41,GRANTS).andExpect(status().isOk());
         assertThat(monthly.summarize(asOf,21,41)).isEqualTo(expected);
