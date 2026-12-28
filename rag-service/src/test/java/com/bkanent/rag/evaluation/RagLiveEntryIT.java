@@ -37,6 +37,11 @@ class RagLiveEntryIT {
         assertEquals("T05-LIVE", inventory.required("gate").asText());
         assertEquals(RagLiveBusiness.BASE, git(original, "rev-parse", "HEAD"));
         assertEquals("", git(original, "status", "--porcelain"));
+        checkJars(temporary, original, inventory, false);
+    }
+
+    static void checkJars(Path temporary, Path original, com.fasterxml.jackson.databind.JsonNode inventory,
+                          boolean candidate) throws Exception {
         var urls = new ArrayList<URL>();
         for (String app : APPS) {
             var jar = original.resolve(app + "/target/" + app + "-1.0.0-SNAPSHOT.jar");
@@ -48,16 +53,27 @@ class RagLiveEntryIT {
             try (var archive = new JarFile(jar.toFile())) {
                 var entry = archive.getManifest().getMainAttributes().getValue("Start-Class");
                 assertNotNull(archive.getEntry("BOOT-INF/classes/" + entry.replace('.', '/') + ".class"));
+                // 契约只从已验摘要的实际制品读取，多服务内嵌的同名公共包必须相同。
+                for (var module : List.of("common", "common-memory")) {
+                    var lib = archive.getJarEntry("BOOT-INF/lib/" + module + "-1.0.0-SNAPSHOT.jar");
+                    if (lib == null && module.equals("common-memory")) continue;
+                    assertNotNull(lib);
+                    var copy = temporary.resolve(module + ".jar");
+                    try (var in = archive.getInputStream(lib)) {
+                        if (Files.exists(copy)) assertEquals(digest(copy), digest(in.readAllBytes()));
+                        else Files.copy(in, copy);
+                    }
+                }
             }
             urls.add(new URL("jar:" + jar.toUri() + "!/BOOT-INF/classes/"));
         }
         for (var module : List.of("common", "common-memory")) {
-            urls.add(original.resolve(module + "/target/classes").toUri().toURL());
+            urls.add(temporary.resolve(module + ".jar").toUri().toURL());
         }
         var root = temporary.resolve("data");
         RagDataset.main(new String[]{root.toString(), "dev"});
         new RagDatasetAudit().audit(root, "dev");
-        try (var frozen = new URLClassLoader(urls.toArray(URL[]::new), getClass().getClassLoader()) {
+        try (var frozen = new URLClassLoader(urls.toArray(URL[]::new), RagLiveEntryIT.class.getClassLoader()) {
             @Override protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
                 // 原版公共契约及业务类型均禁止回落到当前分支。
                 if (!name.startsWith("com.bkanent.")) return super.loadClass(name, resolve);
@@ -109,8 +125,10 @@ class RagLiveEntryIT {
                 assertEquals(expected, JSON.valueToTree(actual));
             }
             var result = JSON.createObjectNode();
-            result.put("gate", "T05-LIVE").put("sourceSha", RagLiveBusiness.BASE)
-                    .put("scope", "OFFLINE_ENTRY").put("queries", queries.length)
+            if (candidate) result.put("gate", "T05-LIVE-CANDIDATE").put("parent", RagLiveBusiness.BASE)
+                    .put("sourceDigest", inventory.required("sourceDigest").textValue());
+            else result.put("gate", "T05-LIVE").put("sourceSha", RagLiveBusiness.BASE);
+            result.put("scope", "OFFLINE_ENTRY").put("queries", queries.length)
                     .put("representable", queries.length - unsupported.size()).put("filterOrderChanged", reordered)
                     .put("status", unsupported.isEmpty() ? "MAPPING_ONLY" : "BLOCKED")
                     .put("dispatched", 0).put("authorized", false);
@@ -121,7 +139,8 @@ class RagLiveEntryIT {
                     .put("liveMemoryCallbacks", 0);
             result.set("jars", inventory.required("jars"));
             result.put("devManifest", digest(root.resolve("dev/manifest.json")));
-            var file = Path.of(System.getProperty("rag.live.result"));
+            assertEquals(10, reordered);
+            var file = Path.of(System.getProperty(candidate ? "rag.live.candidateResult" : "rag.live.result"));
             Files.write(file, JSON.writerWithDefaultPrettyPrinter().writeValueAsBytes(result),
                     java.nio.file.StandardOpenOption.CREATE_NEW);
             System.out.printf("T05-LIVE OFFLINE_ENTRY total=%d unsupported=%d reordered=%d dispatched=0%n",

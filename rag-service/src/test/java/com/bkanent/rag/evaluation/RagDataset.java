@@ -29,9 +29,14 @@ public final class RagDataset {
 
     record Home(long id, String name, String status, String layout, int area, BigDecimal priceWan,
                 String traffic, String school, String finish, String description) {
+        String address() { return name + "路" + (id % 100 + 1) + "号"; }
+        String title() { return name + "·" + (id % 10 + 1) + "栋"; }
+        String floorLevel() { return "中层"; }
+        String verificationStatus() { return "VERIFIED"; }
+
         RagDocument projection() {
-            String address = name + "路" + (id % 100 + 1) + "号";
-            String title = name + "·" + (id % 10 + 1) + "栋";
+            String address = address();
+            String title = title();
             Map<String, RagValue> fields = new TreeMap<>();
             fields.put("listingId", RagValue.string(Long.toString(id)));
             fields.put("title", RagValue.string(title));
@@ -43,13 +48,13 @@ public final class RagDataset {
             fields.put("status", RagValue.string(status));
             fields.put("active", RagValue.bool(status.equals("ON_SALE")));
             fields.put("verified", RagValue.bool(true));
-            fields.put("verificationStatus", RagValue.string("VERIFIED"));
+            fields.put("verificationStatus", RagValue.string(verificationStatus()));
             fields.put("ownerDomain", RagValue.string("listing-master-service"));
             fields.put("policyVersion", RagValue.string("listing-v2"));
             String content = "房源标题: " + title + "；地址: " + address + "；户型: " + layout
                     + "；面积: " + area + "；总价: " + priceWan + "；状态: " + status
-                    + "；楼层: 中层；装修: " + finish + "；学区: " + school + "；交通: " + traffic
-                    + "；核验状态: VERIFIED" + (description == null ? "" : "\n房源描述：" + description);
+                    + "；楼层: " + floorLevel() + "；装修: " + finish + "；学区: " + school + "；交通: " + traffic
+                    + "；核验状态: " + verificationStatus() + (description == null ? "" : "\n房源描述：" + description);
             return new RagDocument("LISTING", Long.toString(id), content, fields);
         }
     }
@@ -140,16 +145,29 @@ public final class RagDataset {
                 traffic, school, finish, description);
     }
 
-    private void corpus(int i) {
+    // 只导出开发组源字段。修订来自合成历史，不取自候选、模型或投影正文。
+    static void devSource(SourceConsumer consumer) {
+        var dataset = new RagDataset(0);
+        for (int i = 0; i < 20; i++) dataset.corpus(i, consumer);
+    }
+
+    interface SourceConsumer { void accept(long id, int revision, Home home); }
+
+    private static Revision revision(SourceConsumer source, long id, int number, Home home) {
+        if (source != null) source.accept(id, number, home);
+        return Revision.of(id, number, home);
+    }
+
+    private void corpus(int i, SourceConsumer source) {
         for (int slot = 0; slot < 5; slot++) {
             listings.add(new Listing(key(i, slot), slot == 4 ? "RESTRICTED" : "VISIBLE", 1, 1,
-                    List.of(Revision.of(id(i, slot), 1, home(i, slot, false)))));
+                    List.of(revision(source, id(i, slot), 1, home(i, slot, false)))));
         }
         String state = List.of("WITHDRAWN", "DELETED", "STALE", "LAG").get(i / 5);
         Home current = i < 10 ? null : home(i, 5, false);
         // 旧修订的两路均停留在 1，单路滞后仅向量停留在 1，账本目标均为 2。
         listings.add(new Listing(key(i, 5), state, state.equals("STALE") ? 1 : 2, i >= 10 ? 1 : 2,
-                List.of(Revision.of(id(i, 5), 1, home(i, 5, true)), Revision.of(id(i, 5), 2, current))));
+                List.of(revision(source, id(i, 5), 1, home(i, 5, true)), revision(source, id(i, 5), 2, current))));
     }
 
     private String wording(String dev, String first, String reserve) {
@@ -364,7 +382,7 @@ public final class RagDataset {
         Files.createDirectory(dir);
         RagDataset dataset = new RagDataset(GROUPS.indexOf(group));
         for (int i = 0; i < 20; i++) {
-            dataset.corpus(i);
+            dataset.corpus(i, null);
             dataset.questions(i);
         }
         write(dir.resolve("listings.json"), dataset.listings);

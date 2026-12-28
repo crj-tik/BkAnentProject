@@ -17,7 +17,7 @@
 | 写入和检索向量 | `qwen3.7-text-embedding` | `https://cn-beijing.maas.qianwenaiapi.com/compatible-mode/v1/embeddings` |
 | 候选重排 | `qwen3.7-text-rerank` | `https://cn-beijing.maas.qianwenaiapi.com/compatible-api/v1/reranks` |
 
-[千问文本向量接口](https://platform.qianwenai.com/docs/api-reference/text-embedding/openai-embedding)的请求显式指定 1024 维和浮点格式，单批最多 20 条。沿用单位向量及 COSINE 校验，禁止截断、补齐或在本地重算归一化。[千问重排接口](https://platform.qianwenai.com/docs/api-reference/rerank/openai-rerank)使用复数路径 `reranks`，请求所有已授权候选的分数，关闭正文回显。按原下标核对完整性并保留 0～1 原分。模型、响应标识、下标、维度或原分不合规时拒绝该次结果，不自动换供应商。
+[千问文本向量接口](https://platform.qianwenai.com/docs/api-reference/text-embedding/openai-embedding)的请求显式指定维数和格式，默认 1024 维 float，可选 2560 维 Base64，单批最多 20 条。沿用单位向量及 COSINE 校验，禁止截断、补齐或在本地重算归一化。[千问重排接口](https://platform.qianwenai.com/docs/api-reference/rerank/openai-rerank)使用复数路径 `reranks`，请求所有已授权候选的分数，关闭正文回显。按原下标核对完整性并保留 0～1 原分。模型、响应标识、下标、维度或原分不合规时拒绝该次结果，不自动换供应商。
 
 ## 2　离线核对
 
@@ -30,7 +30,7 @@ $plan = 'docs/examples/rag-qwen.yml'
 java -jar $jar --rag-model-check=plan $plan nacos/rag-service.yaml
 ```
 
-逐行核对 `space`、`collection` 和 `index`。每个空间的新索引、集合名均为 `rag_qwen37_v1_` 加空间标识 UTF-8 字节的 SHA-256 小写十六进制值。最后一行中的目标以房源空间为例。`pair` 为两项模型、版本及地址的组合标识。独立房源自部署仍使用[原命令和清单](rag-self-hosted-models.md)，不能同时启用。
+逐行核对 `space`、`collection` 和 `index`。每个空间的新索引、集合名按配置选择 `rag_qwen37_v1_` 或 `rag_qwen37_b64_2560_v1_`，再加空间标识 UTF-8 字节的 SHA-256 小写十六进制值。最后一行中的目标以房源空间为例。`pair` 为两项模型、版本及地址的组合标识。独立房源自部署仍使用[原命令和清单](rag-self-hosted-models.md)，不能同时启用。
 
 ## 3　获准后才执行双轮探针
 
@@ -46,6 +46,7 @@ java -jar $jar --rag-model-check=probe $plan $pair
 | 环境变量 | 千问实例配置 |
 | --- | --- |
 | `RAG_MODEL_PROVIDER` | `qwen`，同时切换两个模型和所有已注册空间 |
+| `RAG_QWEN_EMBEDDING_PROFILE` | 空或 `float-1024` 沿用旧配置。`base64-2560` 要求独立目标和确认值，按小端 float32 严格解码。参见 [LIVE 候选说明](rag-t05-live-listing.md) |
 | `RAG_QWEN_API_KEY` | 由受控环境注入，禁止复用硅基流动凭据 |
 | `RAG_QWEN_VERIFIED_PAIR` | 上一步返回的完整三段值，单独的 `pair` 无效 |
 | `RAG_QWEN_LEDGER_MODE` | 首次 `fresh`，正常停机后 `resume`，中断修复 `recover` |
@@ -58,7 +59,7 @@ java -jar $jar --rag-model-check=probe $plan $pair
 3. 记忆仍执行原有逐候选许可、过滤和敏感字段控制。向量请求只发送文本，重排只发送查询及已许可候选正文。Memory 独立验收阈值后，显式登记 `MEMORY_RAG_SEMANTIC_SCORING_VERSIONS` 中的 `qwen3.7-text-rerank-relevance-v1`。未验证时保持该版本关闭。聊天、图片和其他供应商调用不受此次切换影响。
 4. `resume` 要求原进程停止、整个账本非空，并逐空间复核实际投影、向量摘要、删除记录和总数。单个空间可无数据，仍需有可核对的物理目标。增删空间、改变绑定或任一处不一致均停止。
 5. `recover` 要求原进程停止、资源独占、Dubbo 注册地址为 `N/A`、Nacos 服务发现及索引调度关闭。沿用[签名核验与补偿步骤](rag-self-hosted-models.md#6中断恢复与补偿重放)，用本节的千问变量，并以目标空间和有权的所属服务发起请求。每次 INSPECT 仅允许该空间重放，检查新空间即作废上一个空间的授权现场。逐空间处理完后停机，再走全量 `resume` 复核。
-6. **回退**　先停千问实例及投递并等在途请求退出。恢复原制品、原配置、原账本、原索引及对应评分版本。清除千问凭据、确认值及模式变量，恢复原供应商选择或显式设 `RAG_MODEL_PROVIDER=siliconflow`。补齐停写期间的增量并独立核对水位后再接流。不得将回退实例指向千问账本。
+6. **回退**　先停千问实例及投递并等在途请求退出。恢复原制品、原配置、原账本、原索引及对应评分版本。清除千问凭据、确认值、向量配置及账本模式变量，恢复原供应商选择或显式设 `RAG_MODEL_PROVIDER=siliconflow`。补齐停写期间的增量并独立核对水位后再接流。不得将回退实例指向千问账本。
 
 ## 5　证据边界
 

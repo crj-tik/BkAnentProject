@@ -261,7 +261,9 @@ public class SpringAiMilvusDocumentStore implements IndexSink {
         if (embeddingModel instanceof PairedRagModels models) {
             models.requireTarget(space);
         } else if (v.collection().startsWith("rag_listing_sh_") || v.modelVersion().startsWith("sh-emb-v1-")
-                || v.collection().startsWith(ListingModelPlan.QWEN_PREFIX) || ListingModelPlan.QWEN_VECTOR.equals(v.modelVersion())) {
+                || v.collection().startsWith(ListingModelPlan.QWEN_PREFIX) || ListingModelPlan.QWEN_VECTOR.equals(v.modelVersion())
+                || v.collection().startsWith(ListingModelPlan.QWEN_BINARY_PREFIX)
+                || ListingModelPlan.QWEN_BINARY_VECTOR.equals(v.modelVersion())) {
             throw new RagException(RagErrorCode.SPACE_NOT_READY, "embeddingModelVersion");
         }
         for (String name : List.of(v.idField(), v.contentField(), v.metadataField(), v.vectorField(), v.sourceTypeField(), v.sourceIdField())) {

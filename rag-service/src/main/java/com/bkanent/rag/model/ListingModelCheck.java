@@ -45,7 +45,7 @@ public final class ListingModelCheck {
             plan.validate(context.getBean(RagEndpointPolicy.class));
             if (plan.qwen()) {
                 System.out.printf("provider=qwen embedding=%s rerank=%s scope=all targetPrefix=%s%n",
-                        plan.embedding().model(), plan.rerank().model(), ListingModelPlan.QWEN_PREFIX);
+                        plan.embedding().model(), plan.rerank().model(), plan.qwenPrefix());
                 if (inventory) printTargets(plan, args[2]);
             }
             System.out.printf("pair=%s vector=%s dimension=%d scoring=%s collection=%s index=%s ledgerMode=%s%n",

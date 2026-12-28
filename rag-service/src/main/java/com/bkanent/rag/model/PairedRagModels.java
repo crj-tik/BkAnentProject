@@ -10,6 +10,7 @@ import com.fasterxml.jackson.databind.*;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.*;
 import java.util.function.Function;
 import org.slf4j.Logger;
@@ -89,7 +90,7 @@ public final class PairedRagModels implements EmbeddingModel {
         var body = new LinkedHashMap<String, Object>();
         body.put("model", plan.embedding().model());
         body.put("input", inputs);
-        body.put("encoding_format", "float");
+        body.put("encoding_format", plan.binaryEmbedding() ? "base64" : "float");
         if (plan.qwen()) body.put("dimensions", dimensions());
         return post(plan.embedding(), embeddingKey, body, response -> {
             var data = response.path("data");
@@ -98,13 +99,15 @@ public final class PairedRagModels implements EmbeddingModel {
             for (var row : data) {
                 int index = index(row, batch.length, RagErrorCode.SPACE_NOT_READY);
                 var values = row.path("embedding");
-                if (batch[index] != null || !values.isArray() || values.size() != dimensions()) throw vectorError();
+                if (batch[index] != null) throw vectorError();
+                ByteBuffer binary = plan.binaryEmbedding() ? decodeBinary(values) : null;
+                if (binary == null && (!values.isArray() || values.size() != dimensions())) throw vectorError();
                 float[] vector = new float[dimensions()];
                 double squared = 0;
                 for (int j = 0; j < vector.length; j++) {
-                    var n = values.get(j);
-                    if (!n.isNumber() || !Float.isFinite(n.floatValue())) throw vectorError();
-                    vector[j] = n.floatValue();
+                    if (binary == null && !values.get(j).isNumber()) throw vectorError();
+                    vector[j] = binary == null ? values.get(j).floatValue() : binary.getFloat();
+                    if (!Float.isFinite(vector[j])) throw vectorError();
                     squared += (double) vector[j] * vector[j];
                 }
                 // 只接受服务实际输出的单位向量，禁止在客户端补齐、截断或再归一化。
@@ -115,6 +118,21 @@ public final class PairedRagModels implements EmbeddingModel {
             if (writeDigests.get() != null) writeDigests.get().addAll(digests);
             return new Result<>(new EmbeddingResponse(List.of(batch)), digests);
         });
+    }
+
+    private ByteBuffer decodeBinary(JsonNode value) {
+        // 原始小端 float32 逐位传给向量库，不允许补齐、截断或重新归一化。
+        int size = dimensions() * Float.BYTES;
+        if (!value.isTextual() || value.textValue().length() != (size + 2) / 3 * 4) throw vectorError();
+        try {
+            byte[] bytes = Base64.getDecoder().decode(value.textValue());
+            if (bytes.length != size || !Base64.getEncoder().encodeToString(bytes).equals(value.textValue())) {
+                throw vectorError();
+            }
+            return ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+        } catch (IllegalArgumentException malformed) {
+            throw vectorError();
+        }
     }
 
     public List<RagCandidate> rerank(String query, List<RagCandidate> candidates, RerankProfile profile) {

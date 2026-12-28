@@ -30,6 +30,8 @@ public record ListingModelPlan(String mode, String ledgerMode, Service embedding
             "qwen3.7-text-rerank", null, null, null, null);
     public static final String QWEN_VECTOR = "qwen3.7-text-embedding-1024-v1";
     public static final String QWEN_PREFIX = "rag_qwen37_v1_";
+    public static final String QWEN_BINARY_VECTOR = "qwen3.7-text-embedding-2560-base64-v1";
+    public static final String QWEN_BINARY_PREFIX = "rag_qwen37_b64_2560_v1_";
     public record Service(String endpoint, String model, String revision, String artifactSha256,
             String precision, String inferenceSha256) {
         private void validate(RagEndpointPolicy policy, String path) {
@@ -52,16 +54,23 @@ public record ListingModelPlan(String mode, String ledgerMode, Service embedding
     public static Optional<ListingModelPlan> read(Environment environment) {
         var plan = Binder.get(environment).bind("rag.listing-models", ListingModelPlan.class);
         String provider = environment.getProperty("RAG_MODEL_PROVIDER", "");
+        String profile = environment.getProperty("RAG_QWEN_EMBEDDING_PROFILE", "");
         boolean listingSecrets = environment.containsProperty("RAG_LISTING_VERIFIED_PAIR")
                 || environment.containsProperty("RAG_LISTING_EMBEDDING_API_KEY")
                 || environment.containsProperty("RAG_LISTING_RERANK_API_KEY");
         if ("qwen".equals(provider)) {
             // 固定北京区的两条兼容接口。托管模型不虚构制品摘要或精度，以双轮实测值另行绑定。
             if (plan.isBound() || listingSecrets || environment.containsProperty(RagModelBudget.CONFIG)) throw invalid();
+            // 两种编码分别绑定维数、向量版本和物理目标，错误配置不能静默回退。
+            int dimension = switch (profile) {
+                case "", "float-1024" -> 1024;
+                case "base64-2560" -> 2560;
+                default -> throw invalid();
+            };
             return Optional.of(new ListingModelPlan("qwen", environment.getProperty("RAG_QWEN_LEDGER_MODE", "fresh"),
-                    QWEN_EMBED, QWEN_RANK, 1024, "UNIT_L2", "COSINE", "BOUNDED_0_1"));
+                    QWEN_EMBED, QWEN_RANK, dimension, "UNIT_L2", "COSINE", "BOUNDED_0_1"));
         }
-        if ((!provider.isEmpty() && !"siliconflow".equals(provider))
+        if (!profile.isEmpty() || (!provider.isEmpty() && !"siliconflow".equals(provider))
                 || !environment.getProperty("RAG_QWEN_VERIFIED_PAIR", "").isBlank()
                 || !environment.getProperty("RAG_QWEN_API_KEY", "").isBlank()) throw invalid();
         if (!plan.isBound()) {
@@ -75,6 +84,10 @@ public record ListingModelPlan(String mode, String ledgerMode, Service embedding
 
     public boolean qwen() { return "qwen".equals(mode); }
 
+    public boolean binaryEmbedding() { return qwen() && dimension == 2560; }
+
+    public String qwenPrefix() { return binaryEmbedding() ? QWEN_BINARY_PREFIX : QWEN_PREFIX; }
+
     public String proofKey() { return qwen() ? "RAG_QWEN_VERIFIED_PAIR" : "RAG_LISTING_VERIFIED_PAIR"; }
 
     public void validate(RagEndpointPolicy policy) {
@@ -83,7 +96,8 @@ public record ListingModelPlan(String mode, String ledgerMode, Service embedding
                 || dimension < 1 || dimension > 65536 || !"UNIT_L2".equals(normalization)
                 || !"COSINE".equals(metric) || !"BOUNDED_0_1".equals(scoreScale)) throw invalid();
         if (qwen()) {
-            if (dimension != 1024 || !QWEN_EMBED.equals(embedding) || !QWEN_RANK.equals(rerank)) throw invalid();
+            if ((dimension != 1024 && !binaryEmbedding()) || !QWEN_EMBED.equals(embedding)
+                    || !QWEN_RANK.equals(rerank)) throw invalid();
             policy.validateUrl(embedding.endpoint());
             policy.validateUrl(rerank.endpoint());
             return;
@@ -94,7 +108,7 @@ public record ListingModelPlan(String mode, String ledgerMode, Service embedding
     }
 
     public String vectorVersion() {
-        if (qwen()) return QWEN_VECTOR;
+        if (qwen()) return binaryEmbedding() ? QWEN_BINARY_VECTOR : QWEN_VECTOR;
         return "sh-emb-v1-" + hash(embedding.identity() + "\n" + dimension + "\n" + normalization + "\n" + metric);
     }
 
@@ -112,7 +126,7 @@ public record ListingModelPlan(String mode, String ledgerMode, Service embedding
     public String target() { return target(SPACE); }
 
     public String target(String spaceId) {
-        if (qwen()) return QWEN_PREFIX + hash(spaceId);
+        if (qwen()) return qwenPrefix() + hash(spaceId);
         if (!SPACE.equals(spaceId)) throw invalid();
         return "rag_listing_sh_" + vectorVersion().substring("sh-emb-v1-".length());
     }

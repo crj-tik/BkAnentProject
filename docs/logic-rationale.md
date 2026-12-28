@@ -5055,3 +5055,11 @@
 **根因**　共享镜像包含多个服务文件，健康状态和镜像名都不能证明 JVM 正在运行指定版本。原 Listing 会重新鉴权、查询当前版本、重组正文、按条件补取并裁剪公开候选。用 Agent 的安全响应反推原始召回或 RPC 返回，会隐藏截断、失效和补取差异。T05-DEV 的测试层千问适配也未包含在冻结的原版 A 中。
 
 **位置与关联**　`t05_live_preflight.py`、`RagLiveEntryIT`、`RagLiveBusiness`、`RagLiveReview`、`RagLiveCompatibility`。关联 LR-553、LR-563、LR-579、KI-413、KI-440 及 [LIVE 记录](rag-t05-live-preflight.md)。
+
+## LR-585 正式回放分别核对源记录、评测负例与物理投影
+
+**结论**　从开发组合成源按原顺序导出字段和修订，独立保存评测清单。以房源编号、投影修订、操作和正文及属性的规范摘要核对 Listing 出站事件。删除核对墓碑和物理缺席，单路滞后区分账本确认值与物理旧修订。只有真实业务入口的原始请求可用于取证，严禁从答案补条件、从命中反推答案或用向量识别房源。
+
+**根因**　20 个 access 样本都是排除题。每题有一个被测对象、两个禁入对象、零个正向评分；题面本身另有精确过滤。原 Agent 缺少该过滤与缺少业务真源是两个独立阻塞。数值相等也不保证投影一致，表列小数位和 OCR 默认值会改变 Listing 组装的正文及属性。静默去尾零、去属性或换摘要将破坏历史对照。
+
+**位置与关联**　`RagDataset.devSource`、`RagLiveSourceIT`、`ListingLiveFixtureIT`、`RagLiveProjectionIT`。关联 LR-584、KI-440、KI-441 及[本地核对记录](rag-t05-live-listing.md)。
