@@ -688,7 +688,7 @@ public class AgentController {
             throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
     }
 
-    private <T> ApiResponse<T> guarded(java.util.function.Supplier<ApiResponse<T>> supplier) {
+    static <T> ApiResponse<T> guarded(java.util.function.Supplier<ApiResponse<T>> supplier) {
         try {
             return supplier.get();
         } catch (com.bkanent.common.rag.RagException exception) {

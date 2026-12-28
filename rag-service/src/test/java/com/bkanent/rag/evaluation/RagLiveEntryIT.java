@@ -99,6 +99,21 @@ class RagLiveEntryIT {
             var bridge = new FrozenBridge(frozen);
             var service = bridge.service(frozen);
             var search = service.getClass().getMethod("query", agent);
+            if (candidate) {
+                checkMapping(frozen, "agent.controller.FilteredListingController", "query",
+                        "/agent/rag/listings/query-filtered");
+                for (String type : List.of("agent.controller.FilteredListingController",
+                        "listing.rpc.RagFilteredListingRpcServiceImpl", "listing.rag.ListingProjectionSource",
+                        "memory.service.PrivatePreferencePolicy")) {
+                    var bean = frozen.loadClass("com.bkanent." + type);
+                    assertSame(frozen, bean.getClassLoader());
+                    var active = org.springframework.core.env.Profiles.of(
+                            bean.getAnnotation(org.springframework.context.annotation.Profile.class).value());
+                    assertFalse(active.matches(Set.of("distributed")::contains));
+                    assertFalse(active.matches(Set.of("local", "t05-live-candidate")::contains));
+                    assertTrue(active.matches(Set.of("distributed", "t05-live-candidate")::contains));
+                }
+            }
             var queries = JSON.readValue(root.resolve("dev/queries.json").toFile(), Query[].class);
             var unsupported = new ArrayList<String>();
             int reordered = 0;
@@ -108,6 +123,8 @@ class RagLiveEntryIT {
                 if (body.isEmpty()) {
                     assertTrue(request.filters().stream().anyMatch(f -> f.field().equals("listingId")));
                     unsupported.add(request.requestId());
+                    // 先保留旧契约的拒绝结果。独立入口只有请求对象，绝不传入答案或事实。
+                    if (candidate) bridge.filtered(frozen, service, request);
                     continue;
                 }
                 // 模拟认证完成后的主体绑定。原 Agent 负责分配本次 RPC 标识、签名并调用领域接口。
@@ -134,6 +151,13 @@ class RagLiveEntryIT {
                     .put("dispatched", 0).put("authorized", false);
             result.set("unsupportedListingId", JSON.valueToTree(unsupported));
             result.put("signedInProcess", bridge.ids.size());
+            if (candidate) {
+                assertEquals(20, bridge.filteredIds.size());
+                assertTrue(Collections.disjoint(bridge.ids, bridge.filteredIds));
+                result.put("legacyStatus", "BLOCKED").put("filteredSignedInProcess", bridge.filteredIds.size())
+                        .put("candidateRepresentable", bridge.ids.size() + bridge.filteredIds.size())
+                        .put("status", "REVIEW_REQUIRED");
+            }
             result.put("legacyMemoryHttp", RagLiveBusiness.MEMORY)
                     .put("privateMemoryRpc", "MemoryV2RpcService.searchPreferences")
                     .put("liveMemoryCallbacks", 0);
@@ -168,6 +192,7 @@ class RagLiveEntryIT {
     /** 只在进程内接收原版 Agent 签名调用。无网络、真实身份或密钥，不模拟业务命中。 */
     private static final class FrozenBridge {
         private final Set<String> ids = new HashSet<>();
+        private final Set<String> filteredIds = new HashSet<>();
         private final AtomicReference<ObjectNode> received = new AtomicReference<>();
         private final String secret = UUID.randomUUID().toString();
         private final String token = UUID.randomUUID().toString();
@@ -190,6 +215,31 @@ class RagLiveEntryIT {
                 return JSON.convertValue(Map.of("contractVersion", 1, "requestId", input.requestId(),
                         "matches", List.of(), "context", ""), method.getReturnType());
             });
+        }
+
+        void filtered(ClassLoader frozen, Object service, RagSearchRequest input) throws Exception {
+            var domain = frozen.loadClass("com.bkanent.common.rpc.RagFilteredListingRpcService");
+            var request = frozen.loadClass("com.bkanent.common.rag.RagSearchRequest");
+            var signer = new RagSigningKey("entry", "agent-service", null, Set.of(RagOperation.SEARCH),
+                    secret.getBytes(StandardCharsets.UTF_8));
+            var rpc = Proxy.newProxyInstance(frozen, new Class<?>[]{domain}, (proxy, method, args) -> {
+                assertEquals("search", method.getName());
+                var actual = JSON.convertValue(args[0], RagSearchRequest.class);
+                var auth = JSON.convertValue(args[1], RagAuthEnvelope.class);
+                RagRequestSigner.verify(auth, RagCanonicalHash.requestHash(actual), "listing-master-service",
+                        RagOperation.SEARCH, actual.requestId(), new RagCredentialContext(token), signer, Instant.now());
+                assertEquals("7", auth.actorId());
+                assertEquals(RagActorMode.USER, auth.actorMode());
+                assertNotEquals(input.requestId(), actual.requestId());
+                assertTrue(filteredIds.add(actual.requestId()));
+                ObjectNode received = JSON.valueToTree(actual);
+                received.put("requestId", input.requestId());
+                assertEquals(JSON.valueToTree(input), received);
+                return JSON.convertValue(Map.of("contractVersion", 1, "requestId", actual.requestId(),
+                        "matches", List.of(), "context", ""), method.getReturnType());
+            });
+            service.getClass().getMethod("queryFiltered", request, String.class, domain)
+                    .invoke(service, JSON.convertValue(input, request), "7", rpc);
         }
 
         Object service(ClassLoader frozen) throws Exception {

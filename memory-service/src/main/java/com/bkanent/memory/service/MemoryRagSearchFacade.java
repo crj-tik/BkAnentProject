@@ -33,6 +33,12 @@ public class MemoryRagSearchFacade {
     private final JdbcTemplate jdbc;
     private final MemoryRagProperties properties;
     private final MemoryRagProjectionService projection;
+    private PrivatePreferencePolicy preferencePolicy = new PrivatePreferencePolicy("STRICT");
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void usePreferencePolicy(PrivatePreferencePolicy policy) {
+        this.preferencePolicy = policy;
+    }
     public MemoryRagSearchFacade(RagRetrievalRpcService retrieval, MemoryRagSecurity security, JdbcTemplate jdbc, MemoryRagProperties properties, MemoryRagProjectionService projection) {
         this(retrieval, security, jdbc, properties, projection, null);
     }
@@ -58,7 +64,7 @@ public class MemoryRagSearchFacade {
             String spaceId = MemoryRagSpaceIds.spaceId(type, context.domainId(), context.agentId());
             RagSearchRequest request = new RagSearchRequest(RagContract.VERSION, UUID.randomUUID().toString(), spaceId,
                     query, List.of(), new RagRecallOptions(true, null, recall, recall), new RagFusionOptions(null, null, null, null),
-                    true, limit, limit, RagFailurePolicy.STRICT).normalized();
+                    true, limit, limit, preferencePolicy.select(spaceId, type, matterId, grantIds, purpose)).normalized();
             var scope = security.memoryScope(request, context, type, matterId, grantIds, purpose);
             var authentication = security.memorySearchAuthentication(request);
             RagSearchResponse response = domainRetrieval.search(request, authentication, scope);

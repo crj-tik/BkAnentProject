@@ -29,6 +29,13 @@ public class ListingRagOutbox {
     private final ListingConverter converter;
     private final ListingKnowledgeDocumentAssembler assembler;
     private final ListingRagProperties properties;
+    private ListingProjectionSource source;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void useSource(ListingProjectionSource source) {
+        this.source = source;
+    }
+
     public ListingRagOutbox(JdbcTemplate jdbc, ListingMapper listings, ObjectMapper json, ListingConverter converter,
                             ListingKnowledgeDocumentAssembler assembler, ListingRagProperties properties) {
         this.jdbc = jdbc; this.listings = listings; this.json = json; this.converter = converter;
@@ -45,10 +52,11 @@ public class ListingRagOutbox {
         return publishLocked(id, current);
     }
     public RagIndexEvent publishLocked(Long id, ListingEntity current) {
+        long revision = jdbc.queryForObject("SELECT revision FROM listing_rag_revision WHERE listing_id=? FOR UPDATE", Long.class, id) + 1;
+        if (source != null) current = source.restore(id, revision, current);
         RagIndexOperation operation = current == null ? RagIndexOperation.DELETE : RagIndexOperation.UPSERT;
         RagDocument document = current == null ? null : document(current);
         String hash = RagCanonicalHash.documentHash(operation, document);
-        long revision = jdbc.queryForObject("SELECT revision FROM listing_rag_revision WHERE listing_id=? FOR UPDATE", Long.class, id) + 1;
         String eventId = UUID.randomUUID().toString();
         Instant now = Instant.now();
         RagIndexEvent event = new RagIndexEvent(1, eventId, eventId, ListingRagIdentity.SPACE,
@@ -62,6 +70,18 @@ public class ListingRagOutbox {
                 revision, current == null, hash, eventId, Timestamp.from(now), id);
         return event;
     }
+    @Transactional(propagation = Propagation.SUPPORTS, readOnly = true)
+    public java.util.Optional<ListingEntity> verifiedSource(Long id, Revision revision, ListingEntity current) {
+        if (source == null) return java.util.Optional.empty();
+        // 已通过状态与修订核验的真源仍须与实际出站摘要相同，拒绝同版本下的字段漂移。
+        var projected = source.restore(id, revision.revision(), current);
+        if (projected == null || revision.tombstone()
+                || !RagCanonicalHash.documentHash(RagIndexOperation.UPSERT, document(projected)).equals(revision.hash())) {
+            throw new RagException(RagErrorCode.INDEX_CONFLICT, "listingProjectionHash");
+        }
+        return java.util.Optional.of(projected);
+    }
+
     private RagDocument document(ListingEntity entity) {
         var dto = converter.toDto(entity);
         Map<String, RagValue> attributes = new LinkedHashMap<>();

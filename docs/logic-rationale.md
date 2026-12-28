@@ -5063,3 +5063,19 @@
 **根因**　20 个 access 样本都是排除题。每题有一个被测对象、两个禁入对象、零个正向评分；题面本身另有精确过滤。原 Agent 缺少该过滤与缺少业务真源是两个独立阻塞。数值相等也不保证投影一致，表列小数位和 OCR 默认值会改变 Listing 组装的正文及属性。静默去尾零、去属性或换摘要将破坏历史对照。
 
 **位置与关联**　`RagDataset.devSource`、`RagLiveSourceIT`、`ListingLiveFixtureIT`、`RagLiveProjectionIT`。关联 LR-584、KI-440、KI-441 及[本地核对记录](rag-t05-live-listing.md)。
+
+## LR-586 合成投影只在存取事实一致后恢复源格式
+
+**结论**　仅独立候选读取固定摘要的合成源，锁定下一修订后按编号、修订与操作逐字段核对读回行。数值相等且 OCR 恰为源缺省对应的表默认值时，才在副本恢复源小数位和字段缺席。回查先走现有权限、在售、版本及过滤防线，再用相同规则核对修订表摘要。未知修订、字段变化、缺失源或摘要不符均拒绝，普通环境不绑定清单。
+
+**根因**　表精度与默认值无法区分同一数值的不同文本表示，也无法证明 OCR 是明确填入还是缺省。全局改格式或直接用源对象发布都会掩盖真实写入差异。清单只证明固定合成历史，不能解释任意业务行。
+
+**位置与关联**　`ListingProjectionSource`、`ListingRagOutbox`、`ListingRagFacade`、`ListingLiveFixtureIT`、`RagLiveProjectionIT`。关联 LR-585、KI-441 及[候选复核](rag-t05-live-fidelity.md)。
+
+## LR-587 候选入口只传原始过滤，私有许可故障策略由部署控制
+
+**结论**　旧入口继续处理可表达的请求。独立候选仅接受题面已有的单个字符串编号等值条件和冻结查询参数，Agent 重发流水号并签名，Listing 验签、授权、补检并收窄回查编号。私有偏好策略仅对指定空间、记录类型和用途生效，默认严格。许可失败、阶段失败或降级响应均不作为正常结果返回。
+
+**根因**　排除对象与题面条件恰好同号，不能由答案构造请求。检索提示也不能替代领域真源。放宽所有记忆查询的失败策略会改变原版行为，无法证明私有许可在两种策略下都能拒绝。两条新增路径均需基线复核，不能变更 A 的通过条件。
+
+**位置与关联**　`FilteredListingController`、`RagListingIdFilter`、`RagFilteredListingRpcServiceImpl`、`PrivatePreferencePolicy`、`RagLiveEntryIT`、`t05_live_plan.py`。关联 LR-584、LR-585、KI-440 及[候选复核](rag-t05-live-fidelity.md)。

@@ -7,6 +7,7 @@ import com.bkanent.agent.security.AgentRagCredentialLeaseStore;
 import com.bkanent.agent.security.AgentRagRequestAuthentication;
 import com.bkanent.common.rag.*;
 import com.bkanent.common.rpc.RagListingDomainRpcService;
+import com.bkanent.common.rpc.RagFilteredListingRpcService;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Service;
 import java.util.UUID;
@@ -48,14 +49,34 @@ public class ListingMilvusService {
         try {
             var response = provider().search(request, authentication.user(request, request.requestId(), "listing-master-service",
                     RagOperation.SEARCH, legacy.userId(), token), token);
-            return new ListingRagResponse(legacy.query(), response.context(), response.matches().stream().map(match -> {
-                var listing = match.listing();
-                return new ListingRagMatch(listing.id(), listing.title(), listing.address(), listing.layout(), listing.area(),
-                        listing.totalPrice(), match.sources().stream().map(Enum::name).toList(), match.keywordScore(),
-                        match.vectorScore(), match.rerankScore(), match.candidate().content());
-            }).toList(), response.retrieval());
+            return result(legacy.query(), response);
         } catch (RagException exception) { throw exception; }
         catch (RuntimeException exception) { throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE); }
+    }
+
+    public ListingRagResponse queryFiltered(RagSearchRequest input, String actor, RagFilteredListingRpcService filtered) {
+        RagListingIdFilter.require(input);
+        // 外部题号不能充当签名流水号，所有检索字段均取自已校验的请求。
+        var request = new RagSearchRequest(1, UUID.randomUUID().toString(), input.spaceId(), input.query(),
+                input.filters(), input.recall(), input.fusion(), input.semanticRerank(), input.rerankCandidates(),
+                input.candidateLimit(), input.failurePolicy());
+        var token = credentials.credentials(actor);
+        try {
+            var response = filtered.search(request, authentication.user(request, request.requestId(),
+                    "listing-master-service", RagOperation.SEARCH, actor, token), token);
+            if (!request.requestId().equals(response.requestId())) throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+            return result(request.query(), response);
+        } catch (RagException exception) { throw exception; }
+        catch (RuntimeException exception) { throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE); }
+    }
+
+    private static ListingRagResponse result(String query, RagListingSearchResponse response) {
+        return new ListingRagResponse(query, response.context(), response.matches().stream().map(match -> {
+            var listing = match.listing();
+            return new ListingRagMatch(listing.id(), listing.title(), listing.address(), listing.layout(), listing.area(),
+                    listing.totalPrice(), match.sources().stream().map(Enum::name).toList(), match.keywordScore(),
+                    match.vectorScore(), match.rerankScore(), match.candidate().content());
+        }).toList(), response.retrieval());
     }
     private void requireListingSpace(String alias) {
         if (!"listing.knowledge".equals(AgentRagCompatibility.space(alias, "listing.knowledge"))) throw new RagException(RagErrorCode.FORBIDDEN);

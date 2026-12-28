@@ -30,11 +30,23 @@ public class ListingRagFacade {
         this.converter = converter; this.assembler = assembler; this.outbox = outbox;
     }
     public RagListingSearchResponse search(RagListingSearchRequest input, RagCredentialContext credentials, String expectedActor) {
+        return search(input, credentials, expectedActor, null, null);
+    }
+
+    public RagListingSearchResponse searchFiltered(RagSearchRequest signed, RagCredentialContext credentials, String expectedActor) {
+        long listingId = RagListingIdFilter.require(signed);
+        var input = new RagListingSearchRequest(1, signed.requestId(), signed.query(), null, null, null, null,
+                null, null, signed.recall().keywordCandidates(), signed.recall().vectorCandidates(), signed.candidateLimit());
+        return search(input, credentials, expectedActor, signed, listingId);
+    }
+
+    private RagListingSearchResponse search(RagListingSearchRequest input, RagCredentialContext credentials,
+                                            String expectedActor, RagSearchRequest signed, Long listingId) {
         AuthRagPrincipal principal = identity.requireReader(credentials);
         if (expectedActor != null && !expectedActor.equals(String.valueOf(principal.userId()))) {
             throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
         }
-        RagSearchRequest request = request(input);
+        RagSearchRequest request = signed == null ? request(input) : signed;
         RagRetrievalRpcService provider = rpc.getIfAvailable();
         if (provider == null) { throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE); }
         List<RagListingMatch> matches = new ArrayList<>();
@@ -62,7 +74,7 @@ public class ListingRagFacade {
             AuthRagPrincipal currentPrincipal = identity.requireReader(credentials);
             if (!principal.userId().equals(currentPrincipal.userId())) { throw new RagException(RagErrorCode.AUTHENTICATION_FAILED); }
             principal = currentPrincipal;
-            matches = latest(List.copyOf(accumulated.values()), principal, input);
+            matches = latest(List.copyOf(accumulated.values()), principal, input, listingId);
             int topK = input.topK() == null ? 10 : input.topK();
             if (matches.size() >= topK || attempt == 1 || response.candidates().size() < request.candidateLimit()) { break; }
             int remaining = totalBudget - usedBudget;
@@ -95,11 +107,14 @@ public class ListingRagFacade {
         return new RagSearchRequest(1, input.requestId(), ListingRagIdentity.SPACE, input.query(), filters,
                 new RagRecallOptions(true, null, keyword, vector), null, true, Math.min(500, keyword + vector), limit, RagFailurePolicy.STRICT).normalized();
     }
-    private List<RagListingMatch> latest(List<RagCandidate> candidates, AuthRagPrincipal principal, RagListingSearchRequest input) {
+    private List<RagListingMatch> latest(List<RagCandidate> candidates, AuthRagPrincipal principal,
+                                         RagListingSearchRequest input, Long listingId) {
         LinkedHashMap<Long, RagCandidate> byId = new LinkedHashMap<>();
         for (RagCandidate candidate : candidates) {
             try {
                 Long id = Long.valueOf(candidate.sourceId());
+                // 指定编号只收窄回查范围。候选仍须通过身份、状态、版本和业务表核验。
+                if (listingId != null && !listingId.toString().equals(candidate.sourceId())) continue;
                 if ("LISTING".equals(candidate.sourceType()) && RagDocumentIds.listing(id).equals(candidate.documentId())) { byId.putIfAbsent(id, candidate); }
             } catch (RuntimeException ignored) { /* reject invalid identity, never trust metadata ID */ }
         }
@@ -119,7 +134,7 @@ public class ListingRagFacade {
             ListingRagOutbox.Revision revision = revisions.get(id);
             if (!ListingRagIdentity.canRead(principal, entity) || revision == null || revision.tombstone()
                     || revision.revision() != candidate.projectionVersion() || !matches(entity, input)) { return; }
-            var dto = converter.toDto(entity);
+            var dto = converter.toDto(outbox.verifiedSource(id, revision, entity).orElse(entity));
             RagCandidate safe = new RagCandidate(candidate.documentId(), "LISTING", String.valueOf(id), assembler.assemble(dto).content(),
                     candidate.projectionVersion(), candidate.schemaVersion(), candidate.sources(), candidate.keywordScore(), candidate.vectorScore(),
                     candidate.fusionScore(), candidate.rawRerankScore(), candidate.relevanceScore(), candidate.scoreKind(), candidate.scoringVersion(), Map.of());

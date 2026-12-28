@@ -72,6 +72,15 @@ class RagLiveSourceIT {
         return targets;
     }
 
+    static List<RagSearchRequest> filteredRequests(Query[] questions) {
+        // 路由仅从原请求判断，绝不访问题号、评分、事实或答案来补写条件。
+        var requests = Arrays.stream(questions).map(Query::request)
+                .filter(q -> RagLiveBusiness.agentBody(q).isEmpty()).toList();
+        assertEquals(20, requests.size());
+        requests.forEach(RagListingIdFilter::require);
+        return requests;
+    }
+
     @Test void exportDevOnly() throws Exception {
         var root = Path.of(System.getProperty("rag.live.fixture"));
         var archive = Path.of(System.getProperty("rag.t05.archive"));
@@ -138,6 +147,7 @@ class RagLiveSourceIT {
         assertEquals(110, routes.stream().filter(r -> r.es() != null).count());
         assertEquals(110, routes.stream().filter(r -> r.milvus() != null).count());
         var questions = JSON.readValue(dev.resolve("queries.json").toFile(), Query[].class);
+        write(Files.createDirectory(root.resolve("entry")).resolve("requests.json"), filteredRequests(questions));
         write(evaluation.resolve("exclude.json"), answers(questions, homes));
         write(evaluation.resolve("expected-routes.json"), routes);
         var input = Files.createDirectory(root.resolve("listing"));

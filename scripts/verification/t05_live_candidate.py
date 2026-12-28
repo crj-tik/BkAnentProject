@@ -13,7 +13,7 @@ ROOT = HERE.parents[1]
 CHECK = runpy.run_path(str(HERE / "t05_live_preflight.py"))
 BASE, APPS = CHECK["BASE"], CHECK["APPS"]
 RAG = "rag-service/src/main/java/com/bkanent/rag/"
-# 只引入模型装配、存储校验、账本与受管通信。检索、融合、排序校验、鉴权和 RPC 使用 A。
+# 检索、融合和旧 RPC 使用 A。业务差异限于下方清单，候选入口和投影来源单独核验。
 ADAPTERS = """RagApplication config/ManagedRagSpaceRegistry config/RagRuntimeConfiguration
 index/IndexSink index/JdbcRagIndexRepository index/LedgerDocument index/ListingRecovery
 index/ListingRestartAudit index/RagIndexService index/RagIndexWorker
@@ -23,6 +23,20 @@ security/http/RagModelBudget security/http/RagModelProbeGate storage/DimensionCh
 storage/ElasticsearchProjectionStore storage/ListingProjection storage/ProjectionFilters
 storage/SpringAiMilvusDocumentStore""".split()
 FILES = [RAG + name + ".java" for name in ADAPTERS] + [
+    "common/src/main/java/com/bkanent/common/rag/RagListingIdFilter.java",
+    "common/src/main/java/com/bkanent/common/rpc/RagFilteredListingRpcService.java",
+    "agent-service/src/main/java/com/bkanent/agent/controller/AgentController.java",
+    "agent-service/src/main/java/com/bkanent/agent/controller/FilteredListingController.java",
+    "agent-service/src/main/java/com/bkanent/agent/milvus/listing/ListingMilvusService.java",
+    "listing-master-service/src/main/java/com/bkanent/listing/rpc/RagFilteredListingRpcServiceImpl.java",
+    "memory-service/src/main/java/com/bkanent/memory/service/PrivatePreferencePolicy.java",
+    "memory-service/src/main/java/com/bkanent/memory/service/MemoryRagSearchFacade.java",
+    "listing-master-service/src/test/java/com/bkanent/listing/rag/RagFilteredListingTest.java",
+    "agent-service/src/test/java/com/bkanent/agent/controller/FilteredListingRagControllerTest.java",
+    "memory-service/src/test/java/com/bkanent/memory/service/PrivatePreferenceRagPolicyTest.java",
+    "listing-master-service/src/main/java/com/bkanent/listing/rag/ListingProjectionSource.java",
+    "listing-master-service/src/main/java/com/bkanent/listing/rag/ListingRagOutbox.java",
+    "listing-master-service/src/main/java/com/bkanent/listing/rag/ListingRagFacade.java",
     "listing-master-service/src/test/java/com/bkanent/listing/rag/ListingLiveFixtureIT.java",
     "rag-service/src/main/resources/application.yml", "docs/examples/rag-qwen-live.yml",
     "docker/mysql/init-manifest.tsv", "scripts/deploy/run-init-manifest.sh",

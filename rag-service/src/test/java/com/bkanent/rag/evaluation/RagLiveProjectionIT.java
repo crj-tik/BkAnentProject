@@ -21,7 +21,7 @@ import static org.junit.jupiter.api.Assertions.*;
 class RagLiveProjectionIT {
     record Key(String documentId, long revision) { }
     record Proof(long id, long revision, String status, String operation, String documentId, String hash,
-                 String eventId, String databaseHash) { }
+                 String eventId, String databaseHash, String unboundHash) { }
 
     @Test void verifySourceProjectionAndClassifyDatabaseDrift() throws Exception {
         Path root = Path.of(System.getProperty("rag.live.fixture"));
@@ -40,6 +40,8 @@ class RagLiveProjectionIT {
             assertNull(homes.put(item.documentId(), item));
         }
         var queries = JSON.readValue(dev.resolve("queries.json").toFile(), Query[].class);
+        assertEquals(digest(JSON.writeValueAsBytes(RagLiveSourceIT.filteredRequests(queries))),
+                digest(root.resolve("entry/requests.json")));
         assertEquals(digest(JSON.writeValueAsBytes(RagLiveSourceIT.answers(queries, homes))),
                 digest(evaluation.resolve("exclude.json")));
         var events = new HashMap<Key, RagIndexEvent>();
@@ -70,18 +72,19 @@ class RagLiveProjectionIT {
                 assertEquals(expected.document(), event.document());
                 assertEquals(expected.contentHash(), event.contentHash());
                 assertEquals(expected.contentHash(), proof.hash());
+                assertEquals(expected.contentHash(), proof.databaseHash());
                 assertEquals(proof.hash(), RagCanonicalHash.documentHash(event.operation(), event.document()));
                 if (event.document() == null) {
                     assertNull(proof.status());
-                    assertEquals(proof.hash(), proof.databaseHash());
+                    assertEquals(proof.hash(), proof.unboundHash());
                 } else {
                     assertEquals(proof.status(), event.document().attributes().get("status").scalar());
-                    if (!proof.hash().equals(proof.databaseHash())) drift++;
+                    if (!proof.hash().equals(proof.unboundHash())) drift++;
                 }
             }
         }
         assertTrue(proofs.isEmpty());
-        // KI-441 仅识别已知差异，不授予替换摘要或重建基线的权限。
+        // 未启用绑定的对照组必须继续复现 KI-441，防止误用源对象替代存取后的行。
         assertEquals(130, drift);
         var config = new YamlPropertySourceLoader().load("rag", new FileSystemResource("../nacos/rag-service.yaml"));
         var space = new Binder(ConfigurationPropertySources.from(config)).bind("rag", RagProperties.class)
@@ -94,7 +97,7 @@ class RagLiveProjectionIT {
         var result = java.nio.file.Files.createDirectory(root.resolve("review"));
         write(result.resolve("expected-state.json"), states);
         write(result.resolve("local-result.json"), Map.of("scope", "OFFLINE_ONLY", "liveReady", false,
-                "sourceMatched", events.size(), "databaseHashMismatch", drift, "actualLiveRoutes", 0,
+                "sourceMatched", events.size(), "databaseHashMismatch", 0, "unboundHashMismatch", drift, "actualLiveRoutes", 0,
                 "sourceSha256", digest(input.resolve("source.json")), "proofsSha256", digest(input.resolve("proofs.json")),
                 "eventsSha256", digest(input.resolve("events.json")), "expectedStateSha256", digest(result.resolve("expected-state.json"))));
     }
