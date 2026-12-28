@@ -42,12 +42,17 @@ final class RagHitVisibility {
 
     Routes check(RagSpaceDefinition space, RagSearchRequest request,
                  List<RecallHit> keywords, List<RecallHit> vectors) {
+        return check(space, request, keywords, vectors, true);
+    }
+
+    Routes check(RagSpaceDefinition space, RagSearchRequest request,
+                 List<RecallHit> keywords, List<RecallHit> vectors, boolean allowBatch) {
         if (ledger != null && space.candidateAuthorizationRequired() && keywords.size() + vectors.size() > 1) {
             var hits = Stream.concat(keywords.stream(), vectors.stream()).map(RecallHit::candidate).toList();
             var allowed = ledger.visibleIndividually(space.spaceId(), hits);
             return new Routes(approved(keywords, allowed, 0), approved(vectors, allowed, keywords.size()));
         }
-        if (!useBatch(space, request)) {
+        if (!allowBatch || !useBatch(space, request)) {
             return new Routes(authorized(space.spaceId(), keywords), authorized(space.spaceId(), vectors));
         }
         return checkedBatch(space, keywords, vectors, null);

@@ -478,6 +478,45 @@ class RagIndexLifecycleTest {
     }
 
     @Test
+    void eachSpaceAndReviewHasIndependentBatchBoundaries() {
+        jdbc.execute("SET QUERY_STATISTICS TRUE");
+        for (int size : List.of(0, 1, 99, 100, 101, 199, 200, 201)) {
+            var hits = new ArrayList<RagCandidate>();
+            for (int i = 0; i < size; i++) {
+                var hit = candidate(upsert("id" + i, "listing:" + i, 1, "current"));
+                hits.add(hit);
+                hits.add(hit);
+            }
+            for (String space : List.of("listing.knowledge", "other.space", "listing.knowledge")) {
+                var before = batchReads();
+                var reads = new AtomicInteger();
+                var results = service.visibleBatch(space, hits, reads::incrementAndGet);
+                assertEquals(size * 2, results.size());
+                assertFalse(results.contains(true));
+                assertEquals((size + 99) / 100, reads.get());
+                assertEquals(reads.get(), batchReads() - before);
+            }
+        }
+    }
+
+    @Test
+    void wrongBatchOrDuplicateRowsCannotSatisfyMissingKeys() {
+        var hit = candidate(upsert("first", "listing:1", 1, "current"));
+        var row = new JdbcRagIndexRepository.VisibilityRow("listing.knowledge", "listing:1", 1,
+                hit.metadata().get("contentHash").scalar(), "v1", false, RagIndexState.APPLIED, 1, 1);
+        var other = new JdbcRagIndexRepository.VisibilityRow("listing.knowledge", "listing:2", 1,
+                row.hash(), "v1", false, RagIndexState.APPLIED, 1, 1);
+        for (var rows : List.of(List.of(row, row), List.of(other))) {
+            var repository = mock(JdbcRagIndexRepository.class);
+            org.mockito.Mockito.when(repository.visibleRows("listing.knowledge", List.of("listing:1")))
+                    .thenReturn(rows);
+            var index = new RagIndexService(repository);
+            assertEquals(RagErrorCode.DEPENDENCY_UNAVAILABLE, assertThrows(RagException.class,
+                    () -> index.visibleBatch("listing.knowledge", List.of(hit))).code());
+        }
+    }
+
+    @Test
     void visibilityAndSubmissionFailClosedWhenLedgerUnavailable() {
         RagIndexEvent e = upsert("e1", "listing:1", 1, "latest");
         service.submit(e); worker.runBatch(10);

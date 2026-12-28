@@ -11,6 +11,12 @@ import java.util.concurrent.*;
 /** 按计划逐批调度双路。调用线程负责协调，工作池内的任务绝不等待同池的其他任务。 */
 final class RagListingDispatcher {
     private static final long MAX_ADMISSION_NANOS = TimeUnit.MILLISECONDS.toNanos(50);
+    record Limits(int perRequest, int sharedSlots, int waiters, long maxAdmissionNanos) { }
+
+    Limits limits() {
+        int workersCount = workers.getMaximumPoolSize();
+        return new Limits(Math.min(workersCount - 1, 2), workersCount - 1, workersCount, MAX_ADMISSION_NANOS);
+    }
     record Timed<T>(T value, long millis) { }
     record Recall(Timed<List<RecallHit>> keywords, Timed<List<RecallHit>> vectors) { }
 

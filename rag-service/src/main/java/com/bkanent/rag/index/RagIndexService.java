@@ -192,7 +192,9 @@ public final class RagIndexService {
                 var batch = keys.subList(start, Math.min(keys.size(), start + size));
                 beforeRead.run();
                 for (var row : repository.visibleRows(spaceId, batch)) {
-                    if (!spaceId.equals(row.spaceId()) || rows.putIfAbsent(row.documentId(), row) != null) {
+                    // 每批只接收本次查询的键，不能让其他批次的错行替缺失行提供可见性。
+                    if (!spaceId.equals(row.spaceId()) || !batch.contains(row.documentId())
+                            || rows.putIfAbsent(row.documentId(), row) != null) {
                         throw ledgerUnavailable();
                     }
                 }

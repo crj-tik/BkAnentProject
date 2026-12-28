@@ -2,6 +2,7 @@ package com.bkanent.rag.retrieval;
 
 import com.bkanent.common.rag.*;
 import com.bkanent.rag.retrieval.RagListingEvidence.State;
+import com.bkanent.rag.index.RagIndexService;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -9,11 +10,60 @@ import java.util.Map;
 
 import static com.bkanent.rag.retrieval.RagListingEvidence.assess;
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 class RagListingEvidenceTest {
     private RagCandidate doc(String title, long revision, String fields) {
         return new RagCandidate(title, "listing", title, "房源标题: " + title + "；" + fields,
                 revision, "v1", List.of(RagRecallMode.KEYWORD), 1d, null, null, null, null, null, null, Map.of());
+    }
+
+    @Test
+    void plansHistoryAndWithdrawnFactsDoNotProveCurrentCoverage() {
+        var intent = RagListingQuery.parse("交通、学区和装修");
+        var proposed = doc("甲", 1, "交通: 规划中的地铁2号线；学区: 往年云小学划片；装修: 预计2027年装修");
+        var withdrawn = doc("乙", 2, "交通: 2号线已停运；学区: 云小学划片已取消；装修: 木地板已拆除");
+        var result = assess(intent, List.of(proposed, withdrawn));
+        assertEquals(0, result.coverage().covered());
+        assertEquals(Map.of(State.UNKNOWN, 3, State.REFUTED, 3), result.coverage().counts());
+    }
+
+    @Test
+    void d6RejectsCompleteStaleDocumentBeforeComputingTheBestCoverage() {
+        var a = hit("甲", 2, "交通: 2号线；装修: 木地板");
+        var b = hit("乙", 2, "学区: 云小学划片");
+        var c = hit("丙", 1, "交通: 2号线；学区: 云小学划片；装修: 木地板");
+        var d = hit("丁", 2, "交通: 2号线；学区: 云小学划片；装修: 木地板");
+        var ledger = mock(RagIndexService.class);
+        var space = RetrievalTestFixtures.space();
+        var intent = RagListingQuery.parse("交通、学区和装修");
+        var first = List.of(a, b, c);
+        when(ledger.visibleBatch(space.spaceId(), first.stream().map(RecallHit::candidate).toList()))
+                .thenReturn(List.of(true, true, false));
+        var visibility = new RagHitVisibility(ledger, "batch-v1");
+        var allowed = visibility.checkedBatch(space, first, List.of(), null).keywords();
+        assertEquals(List.of(a, b), allowed);
+        var partial = assess(intent, allowed.stream().map(RecallHit::candidate).toList());
+        assertEquals(2, partial.coverage().covered());
+        assertFalse(partial.cells().containsKey(new RagListingEvidence.Key("丙", 1, 0)));
+        assertEquals(3, assess(intent, List.of(d.candidate())).coverage().covered());
+    }
+
+    private RecallHit hit(String title, int version, String facts) {
+        var c = doc(title, version, facts);
+        return new RecallHit(new RagCandidate(c.documentId(), c.sourceType(), c.sourceId(), c.content(),
+                c.projectionVersion(), c.schemaVersion(), c.sources(), 1d, null, null, null, null, null, null,
+                Map.of("contentHash", RagValue.string("hash"))), "hash");
+    }
+
+    @Test
+    void truncationLosesOnlyTheRemovedIndependentTarget() {
+        var goals = RagListingQuery.parse("分别查甲的交通、乙的学区");
+        var pool = List.of(doc("甲", 3, "交通: 2号线；学区: 云小学划片"), doc("乙", 1, "学区: 云小学划片"));
+        assertEquals(2, assess(goals, pool).coverage().covered());
+        assertEquals(1, assess(goals, pool.subList(0, 1)).coverage().covered());
+        assertEquals(2, assess(goals, pool.subList(0, 1)).coverage().required());
     }
 
     @Test

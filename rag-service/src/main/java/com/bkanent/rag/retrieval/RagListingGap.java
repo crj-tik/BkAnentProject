@@ -5,7 +5,6 @@ import com.bkanent.rag.retrieval.RagListingEvidence.Assessment;
 import com.bkanent.rag.retrieval.RagListingEvidence.Key;
 import com.bkanent.rag.retrieval.RagListingEvidence.State;
 import com.bkanent.rag.retrieval.RagListingPlan.Branch;
-import com.bkanent.rag.retrieval.RagListingQuery.Goal;
 import com.bkanent.rag.retrieval.RagListingQuery.Kind;
 
 import java.util.List;
@@ -34,7 +33,7 @@ record RagListingGap(Reason reason, int stream, Branch branch) {
                 reason = Reason.NO_FIELD;
                 continue;
             }
-            String expression = alternative(original, goal);
+            String expression = RagListingTerms.expression(original, goal, true);
             if (expression == null || plan.branches().stream().anyMatch(b -> b.text().equals(expression))) {
                 reason = Reason.NO_EXPRESSION;
                 continue;
@@ -66,18 +65,6 @@ record RagListingGap(Reason reason, int stream, Branch branch) {
 
     private static boolean missing(State state) {
         return state == State.UNKNOWN || state == State.DESCRIPTION_ONLY;
-    }
-
-    private static String alternative(String original, Goal goal) {
-        // 只替换无修饰的类别词，不把特定地铁或公交要求放宽为一般出行。
-        String token = RagListingQuery.normalize(original.substring(goal.start(), goal.end()));
-        if (!goal.qualifier().isEmpty() || !goal.aspect().label.equals(token)) return null;
-        String alias = switch (goal.aspect()) {
-            case TRAFFIC -> "出行";
-            case SCHOOL -> "划片学校";
-            case DECORATION -> "装潢";
-        };
-        return (goal.anchor() + " " + alias).strip();
     }
 
     private static RagListingGap search(RagListingPlan plan, Reason reason, int stream, String text) {

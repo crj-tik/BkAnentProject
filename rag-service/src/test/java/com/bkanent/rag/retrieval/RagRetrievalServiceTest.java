@@ -4,6 +4,8 @@ import com.bkanent.common.rag.*;
 import com.bkanent.rag.storage.RagSpaceDefinition;
 import com.bkanent.rag.storage.RagSpaceRegistry;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.CountDownLatch;
@@ -191,7 +193,9 @@ class RagRetrievalServiceTest {
         } finally { service.close(); }
     }
 
-    @Test void memoryCandidatesAreAuthorizedByIdentityBeforeTheirBodiesReachReranking() {
+    @ParameterizedTest
+    @ValueSource(strings = {"legacy", "fixed-v1", "factors-v1", "gap-v1", "unknown"})
+    void memoryCandidatesAreAuthorizedByIdentityBeforeTheirBodiesReachReranking(String dispatch) {
         RagSpaceDefinition memory = memorySpace();
         RagSpaceRegistry memoryRegistry = memoryRegistry(memory);
         RagSearchRequest request = memoryRequest(memory.spaceId());
@@ -210,7 +214,7 @@ class RagRetrievalServiceTest {
                     assertEquals(List.of("allowed"), candidates.stream().map(RagCandidate::documentId).toList());
                     assertEquals("authorized body", candidates.get(0).content());
                     return candidates;
-                }, (space, candidate) -> true, (authorization, authorizedScope) -> {
+                }, new RagHitVisibility((space, candidate) -> true), (authorization, authorizedScope) -> {
                     authorizationCalls.incrementAndGet();
                     assertEquals(request, authorization.search());
                     assertSame(scope, authorizedScope);
@@ -219,7 +223,7 @@ class RagRetrievalServiceTest {
                     assertEquals("a".repeat(64), authorization.candidates().stream()
                             .filter(ref -> ref.documentId().equals("allowed")).findFirst().orElseThrow().contentHash());
                     return Set.of("allowed");
-                }, 2);
+                }, 2, dispatch);
         try {
             var response = service.search(request, memoryFilters(), scope);
             assertEquals(1, authorizationCalls.get());

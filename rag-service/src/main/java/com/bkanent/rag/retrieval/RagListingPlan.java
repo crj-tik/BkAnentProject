@@ -12,14 +12,14 @@ record RagListingPlan(RagListingQuery.Intent intent, List<Branch> branches,
                       int keywordReserve, int vectorReserve, Decision decision) {
     static final String VERSION = "listing-factors-v1";
     enum Mode {
-        LEGACY("legacy"), FIXED("fixed-v1"), FIRST("factors-v1"), GAP("gap-v1");
+        LEGACY("legacy"), FIXED("fixed-v1"), FIRST("factors-v1"), GAP("gap-v1"), INVALID("");
 
         final String config;
         Mode(String config) { this.config = config; }
 
         static Mode select(String value) {
             for (var mode : values()) if (mode.config.equals(value)) return mode;
-            return LEGACY;
+            return INVALID;
         }
     }
     enum Decision { FIXED, ORIGINAL, CAPACITY, TIME, CONCURRENCY, DUPLICATE, EXPANDED }
@@ -58,9 +58,7 @@ record RagListingPlan(RagListingQuery.Intent intent, List<Branch> branches,
         String normalized = RagListingQuery.normalize(original.text());
         seen.add(normalized.strip());
         for (var goal : required) {
-            String token = normalized.substring(goal.start(), goal.end());
-            String label = goal.aspect().label;
-            String expression = (goal.anchor() + " " + token + (token.contains(label) ? "" : " " + label)).strip();
+            String expression = RagListingTerms.expression(original.text(), goal, false);
             if (!seen.add(expression)) return single(original, intent, Decision.DUPLICATE);
             branches.add(new Branch(expression, dk, dv));
         }

@@ -11,14 +11,22 @@ import java.util.function.LongSupplier;
 
 /** 一次房源请求共享的单调时钟、候选额度与适配器调用计数。 */
 final class RagListingBudget {
+    // T05-DEV 两种授权的非阶段耗时 P95 最大 4.096 毫秒。仅作开发预留，LIVE 另行冻结。
+    private static final long RETURN_RESERVE = TimeUnit.MILLISECONDS.toNanos(5);
+    static final int MAX_ATTEMPTS = 2;
+    static final int MAX_BRANCHES = 4;
     record Stats(int keywordLimit, int vectorLimit, int reservedKeywords, int reservedVectors,
                  int keywordAttempts, int vectorAttempts,
                  int keywordHits, int vectorHits, int ledgerReads, int rerankAttempts, int rerankCount,
-                 long recallBytes, long rerankBytes, long queuedNanos, long remainingNanos, int cancelled, int rejected) { }
+                 long recallBytes, long rerankBytes, long queuedNanos, long remainingNanos, int cancelled, int rejected,
+                 int branches, int rerankLimit, long recallByteLimit, long rerankByteLimit,
+                 long recallWindowNanos, long rerankWindowNanos, long totalWindowNanos, long returnReserveNanos,
+                 int firstBranchLimit, int retryLimit) { }
 
     private final LongSupplier clock;
     private final Limits limits;
     private final long authorization;
+    private final long started;
     private final long overall;
     private final long recall;
     private final int keywords;
@@ -33,6 +41,7 @@ final class RagListingBudget {
     private int branchVectors;
     private boolean pending;
     private boolean supplement;
+    private boolean expanded;
     private long supplementDeadline;
     private int keywordHits;
     private int vectorHits;
@@ -50,6 +59,7 @@ final class RagListingBudget {
         this.clock = clock;
         this.limits = limits;
         this.authorization = authorization;
+        this.started = started;
         // 鉴权、就绪检查和排队都占用同一个窗口，逻辑重试不能重置截止点。
         this.overall = Math.min(Math.min(upstream, authorization), end(started, limits.overallTimeoutMillis()));
         this.recall = Math.min(overall, end(started, limits.recallTimeoutMillis()));
@@ -63,7 +73,34 @@ final class RagListingBudget {
     }
 
     long overall() { return overall; }
-    synchronized long recall() { return supplement ? supplementDeadline : recall; }
+    synchronized long recall() {
+        return supplement ? supplementDeadline : expanded ? expansionDeadline() : recall;
+    }
+
+    private long expansionDeadline() {
+        // 初查和补检均须预留重排与返回复验时间。上游时限或授权更短时禁止给分支续期。
+        return Math.min(recall, beforeRerank());
+    }
+
+    private long beforeRerank() {
+        return overall - TimeUnit.MILLISECONDS.toNanos(limits.rerankTimeoutMillis()) - RETURN_RESERVE;
+    }
+
+    synchronized long expansionWindow() {
+        remaining(recall);
+        return Math.max(0, expansionDeadline() - clock.getAsLong());
+    }
+
+    synchronized boolean admitExpansion(int count) {
+        if (branches != 0 || expanded || count < 3 || count > MAX_BRANCHES
+                || expansionWindow() < TimeUnit.MILLISECONDS.toNanos(count)) return false;
+        expanded = true;
+        return true;
+    }
+
+    synchronized long ledgerDeadline() {
+        return expanded ? beforeRerank() : overall;
+    }
 
     synchronized long remaining(long deadline) {
         long now = clock.getAsLong();
@@ -76,12 +113,15 @@ final class RagListingBudget {
     }
 
     synchronized void reserveBranch(int k, int v) {
-        remaining(recall);
+        remaining(recall());
         // 前一批双路均返回才可开下一批，未命中也不退回已派发额度。
-        if (pending || supplement || branches >= 4 || attempts.containsKey(RagStage.LEDGER)
+        if (pending || supplement || branches >= MAX_BRANCHES || attempts.containsKey(RagStage.LEDGER)
                 || k < 1 || v < 1 || k > keywords - reservedKeywords
                 || v > vectors - reservedVectors) {
             throw new RagException(RagErrorCode.INVALID_ARGUMENT, "recallPlan");
+        }
+        if (recallBytes >= limits.maxRecallUtf8Bytes()) {
+            throw new RagException(RagErrorCode.INVALID_ARGUMENT, "recallTextBudget");
         }
         debit(k, v);
     }
@@ -96,8 +136,8 @@ final class RagListingBudget {
             return Admission.CAPACITY;
         }
         if (recallBytes >= limits.maxRecallUtf8Bytes()) return Admission.TEXT;
-        // 不续期。给重排保留完整配置窗口，另留一个毫秒计时单位给返回检查。
-        long latest = Math.min(recall, overall - TimeUnit.MILLISECONDS.toNanos(limits.rerankTimeoutMillis() + 1));
+        // 补检继续使用初查预留的窗口，不能重新取得完整时限。
+        long latest = expansionDeadline();
         if (latest - clock.getAsLong() < TimeUnit.MILLISECONDS.toNanos(1)) return Admission.TIME;
         supplementDeadline = latest;
         supplement = true;
@@ -116,11 +156,11 @@ final class RagListingBudget {
     }
 
     synchronized void begin(RagStage stage, long deadline, long enqueued) {
-        remaining(deadline);
         boolean route = stage == RagStage.KEYWORD || stage == RagStage.VECTOR;
+        remaining(route ? Math.min(recall(), deadline) : deadline);
         int used = (route ? branchAttempts : attempts).getOrDefault(stage, 0);
         // 各分支每路和整次重排分别只允许一次瞬时重试，账本不重试。
-        if (used >= 2 || (stage == RagStage.LEDGER && (pending || used != (supplement ? 1 : 0)))) {
+        if (used >= MAX_ATTEMPTS || (stage == RagStage.LEDGER && (pending || used != (supplement ? 1 : 0)))) {
             throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
         }
         if (used == 0 || stage == RagStage.LEDGER) queuedNanos += Math.max(0, clock.getAsLong() - enqueued);
@@ -145,17 +185,20 @@ final class RagListingBudget {
     }
 
     synchronized void beforeRead() {
-        remaining(overall);
+        remaining(ledgerDeadline());
         ledgerReads++;
     }
 
     synchronized long prepareRerank(int count, long bytes) {
         remaining(overall);
         if (rerankCount != 0 || count < 1 || count > rerank) throw new RagException(RagErrorCode.INVALID_ARGUMENT, "rerankCandidates");
-        if (bytes > limits.maxRerankUtf8Bytes()) throw new RagException(RagErrorCode.INVALID_ARGUMENT, "rerankTextBudget");
+        if (bytes < 0 || bytes > limits.maxRerankUtf8Bytes()) throw new RagException(RagErrorCode.INVALID_ARGUMENT, "rerankTextBudget");
+        long deadline = Math.min(expanded ? overall - RETURN_RESERVE : overall,
+                end(clock.getAsLong(), limits.rerankTimeoutMillis()));
+        remaining(deadline);
         rerankCount = count;
         rerankBytes = bytes;
-        return Math.min(overall, end(clock.getAsLong(), limits.rerankTimeoutMillis()));
+        return deadline;
     }
 
     synchronized void stop() { closed = true; }
@@ -166,6 +209,9 @@ final class RagListingBudget {
         return new Stats(keywords, vectors, reservedKeywords, reservedVectors, attempts.getOrDefault(RagStage.KEYWORD, 0),
                 attempts.getOrDefault(RagStage.VECTOR, 0), keywordHits, vectorHits, ledgerReads,
                 attempts.getOrDefault(RagStage.RERANK, 0), rerankCount, recallBytes, rerankBytes, queuedNanos,
-                Math.max(0, overall - clock.getAsLong()), cancelled, rejected);
+                Math.max(0, overall - clock.getAsLong()), cancelled, rejected, branches, rerank,
+                limits.maxRecallUtf8Bytes(), limits.maxRerankUtf8Bytes(), Math.max(0, recall() - started),
+                TimeUnit.MILLISECONDS.toNanos(limits.rerankTimeoutMillis()), Math.max(0, overall - started),
+                expanded ? RETURN_RESERVE : 0, MAX_BRANCHES, MAX_ATTEMPTS - 1);
     }
 }

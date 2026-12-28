@@ -52,7 +52,7 @@ class RagFixedListingFlowTest {
             // 未知配置不启用试点，仍应对合法请求执行原有两路。
             assertTrue(legacy.searchAuthorized(request, access()).candidates().isEmpty());
             verify(adapter, times(2)).search(any(), eq(request.query()), eq(List.of(mandatory)), eq(2), any());
-            verify(ledger).visibleBatch(request.spaceId(), List.of());
+            verifyNoInteractions(ledger);
             verifyNoInteractions(rank);
         } finally {
             legacy.close();
@@ -114,7 +114,8 @@ class RagFixedListingFlowTest {
             var event = records.list.get(0);
             String line = event.getFormattedMessage();
             for (var expected : List.of("result=DEPENDENCY_UNAVAILABLE", "keywordAttempts=1", "vectorAttempts=1",
-                    "ledgerReads=1", "rerankAttempts=0")) assertTrue(line.contains(expected));
+                    "ledgerReads=1", "rerankAttempts=0", "perRequest=1", "sharedSlots=1", "waiters=2",
+                    "maxAdmissionNanos=50000000", "retryLimit=1")) assertTrue(line.contains(expected));
             for (var secret : List.of(privateId, "private-error-body", request.requestId(), request.query(), "active")) {
                 assertFalse(line.contains(secret));
             }

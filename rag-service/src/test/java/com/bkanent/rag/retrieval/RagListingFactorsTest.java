@@ -48,6 +48,27 @@ class RagListingFactorsTest {
     }
 
     @Test
+    void tooLittleTimeForRerankingSelectsOriginalBeforeAnyBranchIsSent() {
+        var calls = new AtomicInteger();
+        RagRetrievalService.Recall recall = (s, text, filters, n, time) -> {
+            assertEquals(request.query(), text);
+            assertTrue(n == 100 || n == 80);
+            calls.incrementAndGet();
+            return List.of();
+        };
+        var service = service(recall, recall, (text, pool, profile) -> fail("空池不应重排"));
+        try {
+            long now = System.nanoTime();
+            var window = new SearchAccess(List.of(mandatory), now, now + TimeUnit.MILLISECONDS.toNanos(250));
+            assertEquals("rrf-v1", service.searchAuthorized(request, window).strategyVersion());
+            assertEquals(2, calls.get());
+            verifyNoInteractions(ledger);
+        } finally {
+            service.close();
+        }
+    }
+
+    @Test
     void batchBeforeDedupAndOneRerankOnFullPoolPreserveOriginalScopeAndScores() {
         var k = new ArrayList<Integer>();
         var v = new ArrayList<Integer>();

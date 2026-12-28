@@ -27,6 +27,51 @@ class RagListingQueryTest {
     }
 
     @Test
+    void protectedSpansKeepSignedNumbersHomophonesAndLocalNames() {
+        var text = "珠城　≠　诸城，２０２６年，总价＜＝８００．５ 万，面积≥１５０㎡，三房";
+        assertEquals("珠城 ≠ 诸城,2026年,总价<=800.5 万,面积≥150㎡,三房", normalize(text));
+        assertEquals(text, plan(text, 100, 100, 5).branches().get(0).text());
+        for (String name : List.of("珠城", "诸城", "珠江新城", "地铁花园", "学区新城", "轨道交通花园")) {
+            var p = plan(name + "的出行和装潢", 100, 100, 5);
+            assertEquals(List.of(name + "的出行和装潢", name + " 出行 交通", name + " 装潢 装修"),
+                    p.branches().stream().map(RagListingPlan.Branch::text).toList());
+            assertNull(RagListingTerms.expression(p.branches().get(0).text(), p.intent().goals().get(0), true));
+        }
+        assertEquals("listing-zh-v1", RagListingTerms.VERSION);
+    }
+
+    @Test
+    void preferenceHasABoundedScopeAndNeverReplacesAnExplicitRequirement() {
+        var text = "云庭的交通、偏好有学区、必须有装修";
+        var p = plan(text, 100, 100, 5);
+        assertEquals(List.of(text, "云庭 交通", "云庭 装修"),
+                p.branches().stream().map(RagListingPlan.Branch::text).toList());
+        assertEquals(List.of(false, true, false), p.intent().goals().stream().map(Goal::preference).toList());
+        assertEquals(List.of("偏好有学区", "必须有装修"), p.intent().scopes().stream()
+                .map(s -> text.substring(s.start(), s.end())).toList());
+        var mixed = "最好近地铁，不考虑临街，三房";
+        var fallback = plan(mixed, 100, 100, 5);
+        assertEquals(Reason.NEGATED, fallback.intent().reason());
+        assertEquals(List.of(Modifier.PREFERENCE, Modifier.NEGATION),
+                fallback.intent().scopes().stream().map(Scope::modifier).toList());
+        assertEquals(List.of("最好近地铁", "不考虑临街"), fallback.intent().scopes().stream()
+                .map(s -> mixed.substring(s.start(), s.end())).toList());
+        assertEquals(List.of(new RagListingPlan.Branch(mixed, 100, 100)), fallback.branches());
+        assertTrue(fallback.intent().required().isEmpty());
+    }
+
+    @Test
+    void rejectionIsExplicitAndNeverReturnsAnIncompleteSetOfGoals() {
+        assertEquals(Reason.TOO_MANY, parse("交通、学区、装修和采光").reason());
+        assertEquals(Reason.OTHER_DOMAIN, parse("结合我上次偏好、成交价和学校政策给建议").reason());
+        assertEquals(Reason.OTHER_DOMAIN, parse("交通和学区，再参考贷款").reason());
+        for (var text : List.of("上述小区的交通和学区", "分别查甲的学区、同上的交通", "交通和学区、最好有学区")) {
+            assertEquals(Reason.AMBIGUOUS, parse(text).reason());
+            assertTrue(parse(text).goals().isEmpty());
+        }
+    }
+
+    @Test
     void originalSpansAndOneWayAliasesProtectNamesNumbersAndPreferences() {
         assertEquals("天河,800 万内,150 平以上", normalize("天河，８００　万内，１５０ 平以上"));
         assertEquals(Kind.FILTERED, parse("天河、８００ 万内、１５０ 平以上").kind());

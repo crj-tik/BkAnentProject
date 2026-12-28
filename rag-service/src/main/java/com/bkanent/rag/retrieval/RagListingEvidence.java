@@ -59,7 +59,8 @@ final class RagListingEvidence {
     }
 
     private static final Pattern EMPTY = Pattern.compile("暂无|未知|待核|待定|撤回|未提供|不详|待补|没有记录|无资料|无信息");
-    private static final Pattern NEGATIVE = Pattern.compile("没有|无地铁|无公交|无学区|未装修|不属于|不在划片|未划片|不通");
+    private static final Pattern NEGATIVE = Pattern.compile("没有|无地铁|无公交|无学区|未装修|不属于|不在划片|未划片|不通|未开通|已停运|已拆除|已取消|已失效|不再|并非");
+    private static final Pattern UNCONFIRMED = Pattern.compile("规划|拟建|预计|在建|计划|将于|有望|可能|意向|传闻|待确认|曾经|往年|原为|旧记录");
     private static final Pattern CONFLICT = Pattern.compile("冲突|矛盾|另记|又记|不一致");
     private static final Pattern TRAFFIC = Pattern.compile("[0-9]+\\s*(?:公里|米|分钟).{0,30}站|站.{0,20}[0-9]+\\s*(?:公里|米|分钟)|[0-9]+号线");
     private static final Pattern SCHOOL = Pattern.compile("(?:小学|中学|学校).{0,12}(?:划片|学区)|(?:划片|学区).{0,12}(?:小学|中学|学校)");
@@ -96,6 +97,8 @@ final class RagListingEvidence {
             }
             if (!value.contains(goal.qualifier())) return State.UNKNOWN;
             if (NEGATIVE.matcher(value).find()) return State.REFUTED;
+            // 规划、传闻和历史状态不能证明当前事实，即使正文出现线路号或装修年份。
+            if (UNCONFIRMED.matcher(value).find()) return State.UNKNOWN;
             var pattern = switch (aspect) {
                 case TRAFFIC -> TRAFFIC;
                 case SCHOOL -> SCHOOL;

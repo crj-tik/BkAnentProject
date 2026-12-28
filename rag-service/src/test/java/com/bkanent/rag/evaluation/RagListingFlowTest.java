@@ -101,8 +101,8 @@ class RagListingFlowTest {
                         else independent++;
                         assertTrue(planned.reads() <= 1);
                     } else {
-                        assertEquals(dispatched, planned, query.requestId());
-                        assertEquals(dispatched, reviewed, query.requestId());
+                        assertEquals(before, planned, query.requestId());
+                        assertEquals(before, reviewed, query.requestId());
                     }
                     scheduledReads += dispatched.reads();
                     // 对照的是同一组模拟返回下的业务等价性，不设检索分数或相关性门槛。

@@ -100,7 +100,8 @@ public class RagRetrievalService {
                 task -> { Thread thread = new Thread(task, "rag-retrieval"); thread.setDaemon(true); return thread; },
                 new ThreadPoolExecutor.AbortPolicy());
         listingMode = RagListingPlan.Mode.select(listingDispatch);
-        dispatcher = listingMode == RagListingPlan.Mode.LEGACY ? null : new RagListingDispatcher(workers);
+        dispatcher = listingMode == RagListingPlan.Mode.LEGACY || listingMode == RagListingPlan.Mode.INVALID
+                ? null : new RagListingDispatcher(workers);
     }
 
     /** Authentication/scope verification occurs in RPC before this non-public-network execution entry. */
@@ -139,8 +140,27 @@ public class RagRetrievalService {
         long deadline = RagHttpDeadline.capture(Duration.ofMillis(space.limits().overallTimeoutMillis()));
         // 完成公共校验后才能选择房源计划。未带授权时间窗、非试点或配置缺失均走原路径。
         if (dispatcher != null && access != null && visibility.useBatch(space, normalized)) {
-            return listing(normalized, space, List.copyOf(filters), access, deadline);
+            var budget = new RagListingBudget(System::nanoTime, space.limits(), access.startedNanos(), deadline,
+                    access.expiresNanos(), normalized.recall().keywordCandidates(), normalized.recall().vectorCandidates(),
+                    normalized.rerankCandidates());
+            var plan = RagListingPlan.create(normalized, listingMode, budget.expansionWindow(), workers.getMaximumPoolSize());
+            // 解析耗时也要扣除。只允许在派发前退出试点，任何在途失败都不能重跑旧链路。
+            boolean selected = plan.decision() == RagListingPlan.Decision.FIXED
+                    || plan.expanded() && budget.admitExpansion(plan.branches().size());
+            if (plan.intent() != null && LOG.isDebugEnabled()) {
+                LOG.debug("listingDictionary={} listingIntent={} reason={} decision={} branches={} reserveK={} reserveV={}",
+                        RagListingTerms.VERSION, plan.intent().kind(), plan.intent().reason(),
+                        plan.expanded() && !selected ? RagListingPlan.Decision.TIME : plan.decision(),
+                        plan.branches().size(), plan.keywordReserve(), plan.vectorReserve());
+            }
+            if (selected) return listing(normalized, space, List.copyOf(filters), plan, budget);
+            deadline = budget.overall();
         }
+        return original(normalized, space, filters, memoryScope, deadline);
+    }
+
+    private RagSearchResponse original(RagSearchRequest normalized, RagSpaceDefinition space, List<RagFilter> filters,
+                                       MemoryRagAuthorizationScope memoryScope, long deadline) {
         boolean useKeyword = normalized.recall().hybrid() || normalized.recall().singleRecall() == RagRecallMode.KEYWORD;
         boolean useVector = normalized.recall().hybrid() || normalized.recall().singleRecall() == RagRecallMode.VECTOR;
         List<RagStageFailure> failures = new ArrayList<>();
@@ -159,7 +179,9 @@ public class RagRetrievalService {
             List<RecallHit> rawVectors = result(vectorResult, normalized.failurePolicy(), failures, stats);
             var checked = await(submit(RagStage.LEDGER, deadline, () -> {
                 try {
-                    return visibility.check(space, normalized, rawKeywords, rawVectors);
+                    // 仅显式的批读独立模式保留批查。未知调度版本与未入选的请求按原版逐条读取。
+                    return visibility.check(space, normalized, rawKeywords, rawVectors,
+                            listingMode == RagListingPlan.Mode.LEGACY);
                 } catch (RuntimeException failure) {
                     // 账本不可用时整次拒绝，禁止按普通召回故障重试或降级。
                     throw new LedgerFailure();
@@ -212,19 +234,9 @@ public class RagRetrievalService {
     }
 
     private RagSearchResponse listing(RagSearchRequest request, RagSpaceDefinition space, List<RagFilter> filters,
-                                    SearchAccess access, long upstream) {
-        var limits = space.limits();
-        var budget = new RagListingBudget(System::nanoTime, limits, access.startedNanos(), upstream,
-                access.expiresNanos(), request.recall().keywordCandidates(), request.recall().vectorCandidates(),
-                request.rerankCandidates());
+                                    RagListingPlan plan, RagListingBudget budget) {
         RagErrorCode error = null;
         try {
-            var plan = RagListingPlan.create(request, listingMode, budget.remaining(budget.recall()), workers.getMaximumPoolSize());
-            if (plan.intent() != null && LOG.isDebugEnabled()) {
-                LOG.debug("listingIntent={} reason={} decision={} branches={} reserveK={} reserveV={}",
-                        plan.intent().kind(), plan.intent().reason(), plan.decision(), plan.branches().size(),
-                        plan.keywordReserve(), plan.vectorReserve());
-            }
             var stats = new ArrayList<RagStageStats>();
             var recalled = recallListing(space, filters, plan, budget, stats, request.candidateLimit());
             var checked = recalled.routes();
@@ -257,8 +269,8 @@ public class RagRetrievalService {
             throw classified;
         } finally {
             budget.stop();
-            if (LOG.isDebugEnabled()) LOG.debug("listingDispatch={} result={} budget={}",
-                    listingMode.config, error == null ? "OK" : error.name(), budget.stats());
+            if (LOG.isDebugEnabled()) LOG.debug("listingDispatch={} result={} budget={} concurrency={}",
+                    listingMode.config, error == null ? "OK" : error.name(), budget.stats(), dispatcher.limits());
         }
     }
 
@@ -305,7 +317,7 @@ public class RagRetrievalService {
 
     private RagListingRound.Pool reviewListing(RagSpaceDefinition space, RagListingBudget budget,
                                                RagListingRound round, int supplementStream) {
-        var checked = dispatcher.one(budget, RagStage.LEDGER, budget.overall(),
+        var checked = dispatcher.one(budget, RagStage.LEDGER, budget.ledgerDeadline(),
                 () -> visibility.checkedBranches(space, round.raw(), budget::beforeRead)).value();
         return round.review(checked, supplementStream);
     }
