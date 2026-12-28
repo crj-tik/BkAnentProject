@@ -46,6 +46,8 @@ public class CustomerMatchDialogueCriteria {
         if(bound==null)return envelope;
         String boundId=bound instanceof String text?text:bound instanceof Integer||bound instanceof Long?bound.toString():"";
         if(!requested.equals(boundId))throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        // 选择了具体楼盘时只使用本次显式填写条件，不把会话里提及的其他项目混入交接。
+        if(envelope.path("payload").has("projectRelation"))return envelope;
         if(original.userMessage()==null||original.userMessage().isBlank())return envelope;
         var req=(ObjectNode)envelope.deepCopy();var payload=(ObjectNode)req.path("payload");
         // 结构化显式值由 Customer 的当前语义门判定，保留其标准 FAILED 分支。

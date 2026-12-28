@@ -20,6 +20,8 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 /** 独立于匹配任务完成的正式结束提交账；旧结果与业务权限从不从前端自报。 */
 @Service
 public class CustomerDemandClosureService {
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private com.bkanent.customer.service.CustomerProjectMatchScope projects;
     private final JdbcTemplate jdbc;
     private final ObjectMapper json;
     private final CustomerManagementService management;
@@ -62,6 +64,17 @@ public class CustomerDemandClosureService {
         if(revision<=0||sequence<=0||baseVersion<=0||role<=0)throw conflict();
         long roleActual=management.requireDemandFinalizeRole(customer);
         if(role!=roleActual)throw conflict();
+        if(projects!=null){
+            // 有明确绑定时，正式结束沿用同一关系的当前版本，不允许转交后由旧经办补写。
+            var selected=jdbc.query("""
+                SELECT b.relation_id,b.relation_version,b.binding_ref FROM customer_project_match_binding b
+                JOIN customer_match_record r ON r.record_id=b.record_id
+                WHERE r.customer_id=? AND r.company_id=? AND r.actor_id=? AND r.run_id=? AND r.session_id=?
+                """,(rs,n)->new com.bkanent.customer.service.CustomerProjectMatchScope.Selection(rs.getLong(1),rs.getLong(2),rs.getString(3)),
+                customer,ctx.companyId(),ctx.actorId(),run,ctx.sessionId());
+            if(selected.size()>1)throw conflict();
+            if(!selected.isEmpty())projects.workflow(customer,selected.get(0),true);
+        }
         var baseline=baselines.requireExistingForFinalize(customer);
         var currentRoles=jdbc.queryForList("SELECT role_version FROM customer_profile_role WHERE profile_id=? AND role_code='CUSTOMER' FOR UPDATE",Long.class,customer);
         if(currentRoles.size()!=1||currentRoles.get(0)!=role)throw conflict();

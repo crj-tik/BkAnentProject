@@ -39,8 +39,15 @@ public final class CustomerMatchingWorkflowHandler implements A2aTerminalAction 
      */
     public interface CandidateProvider {
         CustomerMatchingCandidateService.Prepared prepare(long customerId,long roleVersion,JsonNode confirmedCriteria);
+        default CustomerMatchingCandidateService.Prepared prepareProject(long id,long version,JsonNode criteria,String key){
+            if(key!=null)throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+            return prepare(id,version,criteria);
+        }
     }
-    public record Invocation(String taskId,String messageId,String idempotencyKey,String requestFingerprint) {}
+    public record Invocation(String taskId,String messageId,String idempotencyKey,String requestFingerprint,
+            com.bkanent.customer.service.CustomerProjectMatchScope.Selection project) {
+        public Invocation(String task,String message,String key,String hash){this(task,message,key,hash,null);}
+    }
     public static String requestFingerprint(JsonNode payload){
         return com.bkanent.common.authz.AuthzCanonicalHash.bodyHash(payload.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
     }
@@ -61,6 +68,8 @@ public final class CustomerMatchingWorkflowHandler implements A2aTerminalAction 
 
     @org.springframework.beans.factory.annotation.Autowired(required=false)
     private CustomerHistoryGrantConsumer historyGrants;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private com.bkanent.customer.service.CustomerProjectMatchScope projects;
     private CustomerDemandClosureService closure;
     @org.springframework.beans.factory.annotation.Autowired
     public void bindClosure(CustomerDemandClosureService closure){this.closure=closure;}
@@ -104,7 +113,12 @@ public final class CustomerMatchingWorkflowHandler implements A2aTerminalAction 
                 historyGrants.verify(payloadRequest,context.getTaskId());
             }
             var selected=payloadRequest.get("useArchive");
-            var invocation=new Invocation(context.getTaskId(),request.path("messageId").textValue(),request.path("idempotencyKey").textValue(),requestFingerprint(payloadRequest));
+            var invocation=new Invocation(context.getTaskId(),request.path("messageId").textValue(),request.path("idempotencyKey").textValue(),requestFingerprint(payloadRequest),
+                    com.bkanent.customer.service.CustomerProjectMatchScope.selection(payloadRequest));
+            if(invocation.project()!=null){
+                if(projects==null)throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+                projects.workflow(customerId,invocation.project(),false);
+            }
             boolean referenceReplay=false;
             ObjectNode criteria;
             try {
@@ -246,7 +260,8 @@ public final class CustomerMatchingWorkflowHandler implements A2aTerminalAction 
         JsonNode actual=source==null?null:source.replay(customerId,roleVersion,criteria.deepCopy(),invocation);
         if(actual==null){
             if(replayOnly){failure(result,"OUTCOME_UNKNOWN","原补充已接受，尚无可核实的匹配记录","NONE");return;}
-            var prepared=candidates.prepare(customerId,roleVersion,criteria.deepCopy());
+            var prepared=invocation.project()==null?candidates.prepare(customerId,roleVersion,criteria.deepCopy()):
+                    candidates.prepareProject(customerId,roleVersion,criteria.deepCopy(),projects.workflow(customerId,invocation.project(),false).projectKey());
             if(prepared==null)throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
             var afterRead=management.workflowMatchProfile(customerId);
             if(roleVersion!=afterRead.roleVersion()||selected!=null&&!profile.equals(afterRead))

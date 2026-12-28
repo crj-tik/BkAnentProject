@@ -1854,11 +1854,11 @@
 
 **需求获取**：Agent 从客户档案及对话提取有依据的区域和预算，缺失或含义不清时经 Supervisor 补问。每次结果关联实际使用的结构化条件和证据。评分不能抵消任一硬条件。
 
-**设计位置**：[客源归属与匹配设计](../openspec/changes/align-customer-matching-boundaries/design.md)。已确认的规则待实施。买方需求按角色负责人读取，业主姓名联系方式按房源关联读取与维护。
+**设计位置**：[客源归属与匹配设计](../openspec/changes/archive/2026-12-28-align-customer-matching-boundaries/design.md)。已确认的规则待实施。买方需求按角色负责人读取，业主姓名联系方式按房源关联读取与维护。
 
 **2026-12-24 补充确认（1.1）**：有有效角色明确配置全部客户查看权限 `customer.read.all` 的用户，包括非管理员，按现行同公司范围查看客户档案列表、搜索及详情；管理员只因角色实际获此码才可跨负责人读。本项已真实隔离验收，匹配、产物与其他独立操作的权限不从本项推导，继续在各自任务验收。
 
-**2026-12-24 补充确认（1.2）**：当前同步匹配按本人真实买方角色/精确操作授权；跨负责人须明确有效 `customer.match.all` 和可证实的同公司业务范围，不额外要求管理员角色，不自动授予。买方原公司从真实建档起点或原店证据核实，冲突拒绝、跨负责人缺事实拒绝。已核实的本人关系无原公司证据时保留既有本人路径，已知原公司仍须核验。档案全读不授予匹配权限，匹配权限不授予档案全读或写入。本项 [1.2 隔离实证](../openspec/changes/align-customer-matching-boundaries/evidence/1.2-synchronous-matching-authorization.md) 已通过；用户明确持久产物及来源授权归 4.3/4.4，对话入口归 2.1，硬条件和结果分层仍待各自验收。
+**2026-12-24 补充确认（1.2）**：当前同步匹配按本人真实买方角色/精确操作授权；跨负责人须明确有效 `customer.match.all` 和可证实的同公司业务范围，不额外要求管理员角色，不自动授予。买方原公司从真实建档起点或原店证据核实，冲突拒绝、跨负责人缺事实拒绝。已核实的本人关系无原公司证据时保留既有本人路径，已知原公司仍须核验。档案全读不授予匹配权限，匹配权限不授予档案全读或写入。本项 [1.2 隔离实证](../openspec/changes/archive/2026-12-28-align-customer-matching-boundaries/evidence/1.2-synchronous-matching-authorization.md) 已通过；用户明确持久产物及来源授权归 4.3/4.4，对话入口归 2.1，硬条件和结果分层仍待各自验收。
 
 **关联**：LR-196、LR-197、LR-200、KI-296、KI-297、KI-298。
 
@@ -1868,11 +1868,11 @@
 
 **根因**：共享联系电话可以对应不同自然人，因此客户联系号码无法单独承担身份标识职责。经纪人账号手机号的约束应落实在经纪人资料与账号入口，客户身份的去重使用受保护的证件标识。
 
-**设计位置**：[客源身份与联系方式](../openspec/changes/align-customer-matching-boundaries/design.md)。同一档案支持买方、业主双角色，各经纪人的房源可以复用业主引用。重复登记不改变已有负责人和读取权限。
+**设计位置**：[客源身份与联系方式](../openspec/changes/archive/2026-12-28-align-customer-matching-boundaries/design.md)。同一档案支持买方、业主双角色，各经纪人的房源可以复用业主引用。重复登记不改变已有负责人和读取权限。
 
-**2026-12-24 用户确认（1.3）**：允许普通档案无证先建，正式证件核验证据唯一；两份无证主档竞争同一证件只允许一份核验证据，失败主档不冒称正式身份、不猜并吞历史。现行临时组合与正式补证关联、原预约/实看历史和窄跨经纪归档已在 [1.3 独占原生验收](../openspec/changes/align-customer-matching-boundaries/evidence/1.3-temporary-buyer-formal-identity.md) 通过；独立正式登记请求及结果 Schema 留 1.5，不改变 1.4 经纪人手机号唯一约束。
+**2026-12-24 用户确认（1.3）**：允许普通档案无证先建，正式证件核验证据唯一；两份无证主档竞争同一证件只允许一份核验证据，失败主档不冒称正式身份、不猜并吞历史。现行临时组合与正式补证关联、原预约/实看历史和窄跨经纪归档已在 [1.3 独占原生验收](../openspec/changes/archive/2026-12-28-align-customer-matching-boundaries/evidence/1.3-temporary-buyer-formal-identity.md) 通过；独立正式登记请求及结果 Schema 留 1.5，不改变 1.4 经纪人手机号唯一约束。
 
-**2026-12-24 用户确认（1.4）**：新经纪身份绑定须手机号，号码按实际 UCID 规范化唯一，旧未知不猜且可依法补登；解除经纪身份释放当前占用但记录原历史，调店或同本人编号变化不释放。普通账户登录仍原用户名；买方、业主联系方式保持可重复，不当作正式身份认证。经纪唯一约束及真实管理入口已由 [1.4 独占隔离验收](../openspec/changes/align-customer-matching-boundaries/evidence/1.4-broker-mobile-uniqueness.md) 完成。多个普通主档实际核实同证后受限归档的新增确认仍归 1.5，保留原事实与当前访问权，不推断未核实历史，不宣称已接通。
+**2026-12-24 用户确认（1.4）**：新经纪身份绑定须手机号，号码按实际 UCID 规范化唯一，旧未知不猜且可依法补登；解除经纪身份释放当前占用但记录原历史，调店或同本人编号变化不释放。普通账户登录仍原用户名；买方、业主联系方式保持可重复，不当作正式身份认证。经纪唯一约束及真实管理入口已由 [1.4 独占隔离验收](../openspec/changes/archive/2026-12-28-align-customer-matching-boundaries/evidence/1.4-broker-mobile-uniqueness.md) 完成。多个普通主档实际核实同证后受限归档的新增确认仍归 1.5，保留原事实与当前访问权，不推断未核实历史，不宣称已接通。
 
 **关联**：LR-199、KI-299、KI-300。
 
@@ -1884,7 +1884,7 @@
 
 **共享资料权限**：关联房源的负责经纪人及授权管理员可查看、校正业主姓名和联系方式，保存变更历史。经纪人只取得自己负责的房源投影，买方需求、偏好及匹配结果另按买方角色负责人和管理员范围验证。
 
-**设计位置**：[多角色与档案引用](../openspec/changes/align-customer-matching-boundaries/design.md)。拟复用 `customer_profile.id`，增加证件私有记录和带买方负责人的角色集合，保留旧类型字段的兼容读取。
+**设计位置**：[多角色与档案引用](../openspec/changes/archive/2026-12-28-align-customer-matching-boundaries/design.md)。拟复用 `customer_profile.id`，增加证件私有记录和带买方负责人的角色集合，保留旧类型字段的兼容读取。
 
 **关联**：LR-199、LR-200、KI-300、KI-301、KI-302。
 
@@ -1894,9 +1894,9 @@
 
 **根因**：一次沟通可以比较多套预算和区域方案，逐轮修改主档会把探索过程变成多次业务变更。追加的完整需求版本及当前指针能保留已落档时间链，并使同一结束事件的重试、重开会话、并发更改有明确版本依据。
 
-**设计位置**：[运行态与需求时间链](../openspec/changes/align-customer-matching-boundaries/design.md)。复用 Supervisor 结束事件及 Memory 归档，在 Customer 域保存需求版本与去重回执。需求版本与共享联系资料使用各自的版本。
+**设计位置**：[运行态与需求时间链](../openspec/changes/archive/2026-12-28-align-customer-matching-boundaries/design.md)。复用 Supervisor 结束事件及 Memory 归档，在 Customer 域保存需求版本与去重回执。需求版本与共享联系资料使用各自的版本。
 
-**现行实现**：正式需求七字段为业务唯一真源，原工作台只作无损兼容投影。原用户明确结束、同事件重试、重开和原角色转交竞态均由 Customer 实际事务复核；旧编辑不能用较弱字段覆盖完整正式事实。见 [4.2 分层实证](../openspec/changes/align-customer-matching-boundaries/evidence/4.2-formal-demand-closure.md)。
+**现行实现**：正式需求七字段为业务唯一真源，原工作台只作无损兼容投影。原用户明确结束、同事件重试、重开和原角色转交竞态均由 Customer 实际事务复核；旧编辑不能用较弱字段覆盖完整正式事实。见 [4.2 分层实证](../openspec/changes/archive/2026-12-28-align-customer-matching-boundaries/evidence/4.2-formal-demand-closure.md)。
 
 **关联**：LR-64、LR-69、LR-76、LR-199、LR-203、KI-303。
 
@@ -1906,7 +1906,7 @@
 
 **根因**：Memory 的个人偏好和私有工作集已有 owner、domain、agent 边界，客户业务负责人变更不能替代这些权限。需求版本和匹配记录以 Customer 真源表达，可按当前买方角色受权引用，并保留来源会话和原操作者。
 
-**设计位置**：[会话历史与业务转交](../openspec/changes/align-customer-matching-boundaries/design.md)。旧会话的跨域工具续接还需实现 LR-65 已记录的持久 export/grant 交接。
+**设计位置**：[会话历史与业务转交](../openspec/changes/archive/2026-12-28-align-customer-matching-boundaries/design.md)。旧会话的跨域工具续接还需实现 LR-65 已记录的持久 export/grant 交接。
 
 **关联**：LR-40、LR-64、LR-65、LR-76、LR-77、LR-96、LR-97、LR-201、LR-202、KI-304。
 
@@ -2028,7 +2028,7 @@
 
 **根因**：看房所需核实不等于签约身份校验；补证把业务记录归到同一自然人，不意味着新联系方式或新需求能覆盖之前的真实记录，也不改变权限。访谈以已成功交易经验为来源，不把预约或待审签约当资格。
 
-**设计位置**：[客源身份与联系方式](../openspec/changes/align-customer-matching-boundaries/design.md)、[带看成交及访谈设计](../openspec/changes/align-sales-followup-and-business-review/design.md)。保留临时记录编号、归档关系、登记时间、来源与权限；访谈绑定正式档案和受权生效成交，不传递身份证原文。
+**设计位置**：[客源身份与联系方式](../openspec/changes/archive/2026-12-28-align-customer-matching-boundaries/design.md)、[带看成交及访谈设计](../openspec/changes/align-sales-followup-and-business-review/design.md)。保留临时记录编号、归档关系、登记时间、来源与权限；访谈绑定正式档案和受权生效成交，不传递身份证原文。
 
 **关联**：LR-200、LR-201、LR-203、LR-205、LR-208、LR-212、LR-213、LR-215、KI-300、KI-307、KI-312。
 
@@ -2040,9 +2040,9 @@
 
 **根因**：归档时间只说明记录顺序，不能决定本轮经纪人选择；提醒也必须守需求读取范围。作废改变成交有效性，不抹去已经发生的办理经验，访谈资格应核验原成交确认及卖方关系，而不是当前统计标记。
 
-**设计位置**：[匹配及需求时间链](../openspec/changes/align-customer-matching-boundaries/design.md)、[业主访谈及经营复盘](../openspec/changes/align-sales-followup-and-business-review/design.md)。分别绑定本轮确认及需求引用、原成交及最新获准结局；旧资料保留，授权撤回、来源脱敏及知识域审核继续适用。
+**设计位置**：[匹配及需求时间链](../openspec/changes/archive/2026-12-28-align-customer-matching-boundaries/design.md)、[业主访谈及经营复盘](../openspec/changes/align-sales-followup-and-business-review/design.md)。分别绑定本轮确认及需求引用、原成交及最新获准结局；旧资料保留，授权撤回、来源脱敏及知识域审核继续适用。
 
-**现行匹配实现**：原会话从已核固定记录恢复历史，并按当前授权区分历史仍可阅与现行房源可匹配；只接受本轮明确选择且仍有效的正式版本，新的候选重新查。见 [4.3 分层验收](../openspec/changes/align-customer-matching-boundaries/evidence/4.3-authorized-matching-history.md)。
+**现行匹配实现**：原会话从已核固定记录恢复历史，并按当前授权区分历史仍可阅与现行房源可匹配；只接受本轮明确选择且仍有效的正式版本，新的候选重新查。见 [4.3 分层验收](../openspec/changes/archive/2026-12-28-align-customer-matching-boundaries/evidence/4.3-authorized-matching-history.md)。
 
 **关联**：LR-199、LR-202、LR-207、LR-208、LR-214、KI-303、KI-309、KI-312。
 
@@ -2162,7 +2162,7 @@
 
 **根因**：业务连续性依赖有人能处理未结事项，不依赖创建人一直在岗；承接工作不等于继承原账号、所有权限或私人会话。以实际操作者留痕，才能既找对当下跟踪人，也保留过去是谁做的。
 
-**设计位置**：[客源及业务交接](../openspec/changes/align-customer-matching-boundaries/design.md)、[营销通知](notification-api-auth-contract.md)。交接按受权业务范围及领域回执核对，保留未完成项；不得仅通知管理员即视为已交接。
+**设计位置**：[客源及业务交接](../openspec/changes/archive/2026-12-28-align-customer-matching-boundaries/design.md)、[营销通知](notification-api-auth-contract.md)。交接按受权业务范围及领域回执核对，保留未完成项；不得仅通知管理员即视为已交接。
 
 **关联**：LR-150、LR-203、LR-218、LR-221、LR-223、LR-224、LR-227、KI-316。
 
@@ -4823,3 +4823,11 @@
 **根因**：切换标志、管理员旧标记和经纪业务编号都不是独立、可持续的资源授权。一个共享角色只有在不改变计划内各原管理员有效范围时才可替代旧标记；旧经纪业务编号发生迁移不应转交旧资源。把房源变成委托创建前置会造成流程死锁，把编号相同当归属则可能错绑。
 
 **代码位置与关联**：`AuthRoleCutoverOffline`、`AuthRoleCutoverProcess`、`AuthorizationRepository.verifyStartupRolePolicy`、`CustomerManagementServiceImpl.saveEntrust`、Listing 的 `checkOwnerEntrust`、受管 3010/3020；LR-145/146/185/195、KI-39/260/274/413。见[实际隔离验收](acceptance/user-organization-role-authorization.md#2026-12-23-任务-45隔离真实联验)；不表示生产或全消费者已迁移。
+
+## LR-555 买方楼盘转交认原业务绑定，不从全档匹配结果猜归属
+
+**结论**：独立转交指定楼盘后，接手人只在本人的当前权限下看原工作明确绑定于这一楼盘的业务记录；匹配查源和复查均以正式房源的结构化地址确认楼盘。结束原运行仍写同一份正式买方需求，项目视图只取这次明确提交、确与新版本一致的字段。不按买方、地区、旧候选或全局版本补写项目历史。
+
+**原因**：同一客户可由不同经纪人分别办理多个楼盘；一个签名匹配记录或整档需求属于该客户，并不证明它属于任何一个独立楼盘。全档正式交接与独立楼盘转交的受权对象不同。业务记录保留原作者、原运行/会话、版本和原案凭据，不复制原会话或个人偏好、不放宽源档写权。
+
+**位置**：`CustomerProjectMatchScope`、`CustomerBuyerProjectRelationService.lockForCurrentBusiness`、`CustomerMatchRecordService`、`ListingBuyerMatchSource` 和受管迁移 3610。关联客户匹配 1.10、1.11、4.2–4.5；真实 MySQL 仍受 KI-414 门禁约束。

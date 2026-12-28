@@ -29,7 +29,127 @@ public class CustomerMatchRecordService implements CustomerMatchingWorkflowHandl
         this.jdbc=jdbc;this.json=json;this.management=management;this.listing=listing;
     }
 
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private com.bkanent.customer.service.CustomerProjectMatchScope projects;
     private CustomerDemandRuntimeService runtime;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private com.bkanent.customer.service.CustomerTransferredHistoryAccess transferredAccess;
+
+    /** 正式全域交接读取同一买方原源的业务事实，不使用原作者身份、旧会话或个人Memory。 */
+    @Transactional(readOnly=true,isolation=org.springframework.transaction.annotation.Isolation.READ_COMMITTED)
+    public ObjectNode readTransferredMatches(long source,String cursor,int limit){
+        if(limit<1||limit>10)throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+        Long before=null;String beforeId=null;
+        if(cursor!=null){
+            if(!cursor.matches("[1-9][0-9]{0,18}:match-[0-9a-f-]{36}"))throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+            try{before=Long.parseLong(cursor.substring(0,cursor.indexOf(':')));beforeId=cursor.substring(cursor.indexOf(':')+1);}
+            catch(NumberFormatException invalid){throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);}
+        }
+        if(transferredAccess==null)throw denied();
+        var action=com.bkanent.customer.service.CustomerTransferredHistoryAccess.Action.MATCHES;
+        var scope=transferredAccess.requireProfile(source,action);
+        if(management.requireMatchRecordRole(source)!=scope.roleVersion())throw conflict();
+        record Located(Row row,String actor,String run,String session,long recorded){}
+        var records=jdbc.query("""
+            SELECT record_id,company_id,task_id,message_id,idempotency_key,customer_id,role_version,request_hash,result_json,refs_json,
+                   actor_id,run_id,session_id,created_at_ms FROM customer_match_record r
+            WHERE customer_id=? AND company_id=? AND NOT EXISTS (SELECT 1 FROM customer_project_match_binding b WHERE b.record_id=r.record_id)
+              AND (? IS NULL OR created_at_ms<? OR (created_at_ms=? AND record_id<?))
+            ORDER BY created_at_ms DESC,record_id DESC LIMIT ?
+            """,(rs,n)->new Located(new Row(rs.getString(1),rs.getLong(2),rs.getString(3),rs.getString(4),rs.getString(5),
+                        rs.getLong(6),rs.getLong(7),rs.getString(8),parse(rs.getString(9)),parse(rs.getString(10))),
+                        rs.getString(11),rs.getString(12),rs.getString(13),rs.getLong(14)),
+                        source,scope.company(),before,before,before,beforeId,limit+1);
+        var out=json.createObjectNode().put("sourceProfileId",Long.toString(source)).put("roleVersion",Long.toString(scope.roleVersion()));
+        var items=out.putArray("items");out.putNull("nextCursor");
+        for(var located:records.stream().limit(limit).toList()){
+            var row=located.row();
+            requireId(located.actor());requireId(located.run());requireId(located.session());
+            if(row.customer()!=source||row.company()!=scope.company()||row.roleVersion()<1||row.roleVersion()>scope.roleVersion()
+                    ||located.recorded()<=0)throw conflict();
+            // 当前新负责人独立读Listing真源，沿用历史可用/过时/无权判定。
+            var availability=check(row,true,located.run(),true);
+            var item=items.addObject().put("recordId",row.id()).put("originalActor",located.actor())
+                    .put("sourceRunId",located.run()).put("sourceSessionId",located.session()).put("roleVersion",Long.toString(row.roleVersion()))
+                    .put("observedAt",row.result().path("observedAt").textValue()).put("outcome",row.result().path("outcome").textValue())
+                    .put("demandHash",row.result().path("demandHash").textValue()).putNull("baselineDemandVersion");
+            var criteria=(ObjectNode)row.result().path("effectiveCriteria").deepCopy();
+            for(var ref:criteria.path("provenanceRefs"))if(ref.asText().startsWith("runtime:"))
+                item.put("baselineDemandVersion",Long.toString(com.bkanent.common.a2a.workflow.MatchingDemandRuntime.reference(criteria).baseline()));
+            // 仅审计引用和正式业务条件；不把原运行内部来源链、消息或完整原回执输入交给新经办。
+            criteria.remove("provenanceRefs");item.set("effectiveCriteria",criteria);
+            item.set("matches",row.result().path("matches").deepCopy());item.set("candidateAvailability",availability);
+            if(row.result().has("reason"))item.put("zeroReason",row.result().path("reason").textValue());
+        }
+        if(records.size()>limit){var last=records.get(limit-1);out.put("nextCursor",last.recorded()+":"+last.row().id());}
+        if(management.requireMatchRecordRole(source)!=scope.roleVersion())throw conflict();
+        transferredAccess.requireUnchanged(scope,action);
+        return out;
+    }
+    /** 只走精确已绑定记录；核权不要求接手人拥有整个原买方档，但始终要求本人是此关系当前经办。 */
+    @Transactional(readOnly=true,isolation=org.springframework.transaction.annotation.Isolation.READ_COMMITTED)
+    public ObjectNode readProjectHistory(long relation,String cursor,int limit){
+        if(projects==null)throw denied();
+        var scope=projects.read(relation);
+        if(limit<1||limit>10)throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+        Long before=null;String pivot=null;
+        if(cursor!=null){
+            if(!cursor.matches("[1-9][0-9]{0,18}:match-[0-9a-f-]{36}"))throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+            try{before=Long.parseLong(cursor.substring(0,cursor.indexOf(':')));pivot=cursor.substring(cursor.indexOf(':')+1);}
+            catch(NumberFormatException bad){throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);}
+        }
+        record Hit(Row row,String run,String actor,long instant,String session){}
+        var hits=jdbc.query("""
+            SELECT r.record_id,r.company_id,r.task_id,r.message_id,r.idempotency_key,r.customer_id,r.role_version,
+                   r.request_hash,r.result_json,r.refs_json,r.run_id,r.actor_id,r.created_at_ms,r.session_id
+              FROM customer_project_match_binding b JOIN customer_match_record r ON r.record_id=b.record_id
+             WHERE b.relation_id=? AND b.project_key=? AND b.relation_version<=?
+               AND r.company_id=? AND r.customer_id=? AND (? IS NULL OR r.created_at_ms<? OR (r.created_at_ms=? AND r.record_id<?))
+             ORDER BY r.created_at_ms DESC,r.record_id DESC LIMIT ?
+            """,(rs,n)->new Hit(new Row(rs.getString(1),rs.getLong(2),rs.getString(3),rs.getString(4),rs.getString(5),
+                   rs.getLong(6),rs.getLong(7),rs.getString(8),parse(rs.getString(9)),parse(rs.getString(10))),
+                   rs.getString(11),rs.getString(12),rs.getLong(13),rs.getString(14)),relation,scope.projectKey(),scope.version(),
+                   scope.company(),scope.source(),before,before,before,pivot,limit+1);
+        var out=json.createObjectNode().put("relationId",Long.toString(relation)).put("relationVersion",Long.toString(scope.version()));
+        var items=out.putArray("items");out.putNull("nextCursor");
+        for(var hit:hits.stream().limit(limit).toList()){
+            var row=hit.row();var raw=row.result();
+            var availability=check(row,true,hit.run(),true,scope.projectKey());
+            var conditions=(ObjectNode)raw.path("effectiveCriteria").deepCopy();
+            conditions.remove("provenanceRefs");
+            var item=items.addObject().put("recordId",row.id()).put("originalActor",hit.actor()).put("observedAt",raw.path("observedAt").textValue())
+                .put("outcome",raw.path("outcome").textValue()).putNull("demandVersion");
+            item.set("matches",raw.path("matches"));item.set("candidateAvailability",availability);item.set("effectiveCriteria",conditions);
+            // 只承接该次明确结束新建的版本。绝不输出全档快照中沿用的其他条件、个人偏好或原会话。
+            var versions=jdbc.query("""
+                SELECT v.demand_version,v.snapshot_json,v.snapshot_hash,k.result_json FROM customer_demand_commit_receipt k
+                JOIN customer_demand_revision v ON v.customer_id=k.customer_id AND v.demand_version=k.demand_version
+                 AND v.previous_version=k.baseline_version AND v.actor_id=k.actor_id AND v.source_kind='CONVERSATION_FINALIZE'
+                WHERE k.actor_id=? AND k.company_id=? AND k.source_run_id=? AND k.session_id=? AND k.customer_id=?
+                """,(rs,n)->{
+                    var snap=parse(rs.getString(2));var receipt=parse(rs.getString(4));long version=rs.getLong(1);
+                    if(!AuthzCanonicalHash.bodyHash(snap.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8)).equals(rs.getString(3))
+                            ||version!=receipt.path("demandVersion").longValue()||!"UPDATED".equals(receipt.path("outcome").asText()))throw conflict();
+                    var filtered=json.createObjectNode();conditions.fields().forEachRemaining(e->{
+                        var stored=snap.path(e.getKey());var wanted=e.getValue();
+                        if(wanted.isObject()){
+                            var subset=filtered.putObject(e.getKey());wanted.fields().forEachRemaining(k->{
+                                if(!k.getValue().equals(stored.path(k.getKey())))throw conflict();
+                                subset.set(k.getKey(),stored.get(k.getKey()));
+                            });
+                        }else{if(!wanted.equals(stored))throw conflict();filtered.set(e.getKey(),stored);}
+                    });
+                    return json.createObjectNode().put("version",Long.toString(version)).set("fields",filtered);
+                },hit.actor(),scope.company(),hit.run(),hit.session(),scope.source());
+            if(versions.size()>1)throw conflict();
+            if(!versions.isEmpty()){
+                var first=(JsonNode)versions.get(0);item.put("demandVersion",first.path("version").textValue()).set("formalDemand",first.path("fields"));
+            }
+        }
+        if(hits.size()>limit){var last=hits.get(limit-1);out.put("nextCursor",last.instant()+":"+last.row().id());}
+        if(!scope.equals(projects.read(relation)))throw conflict();
+        return out;
+    }
     @org.springframework.beans.factory.annotation.Autowired
     private com.bkanent.customer.service.CustomerDemandRevisionStore demands;
     @org.springframework.beans.factory.annotation.Autowired
@@ -50,7 +170,7 @@ public class CustomerMatchRecordService implements CustomerMatchingWorkflowHandl
         var original=original(invocation);
         var row=find(original.actor(),original.run(),original.session());
         if(row==null)return null;
-        requireSame(row,original,id,version,criteria);
+        requireSame(row,original,id,version,criteria);requireProjectReplay(row.id(),invocation.project());
         requireRuntime(id,version,criteria,invocation);
         assertWorkflowRole(id,version);
         check(row,false,original.run());
@@ -64,9 +184,11 @@ public class CustomerMatchRecordService implements CustomerMatchingWorkflowHandl
         var original=original(invocation);
         requireRuntime(id,version,criteria,invocation);
         assertWorkflowRole(id,version);
+        // 与原记录同事务锁定楼盘关系；归属已变更则整次匹配不能成功。
+        var project=invocation.project()==null?null:projects.workflow(id,invocation.project(),true);
         var existing=find(original.actor(),original.run(),original.session());
         if(existing!=null){
-            requireSame(existing,original,id,version,criteria);
+            requireSame(existing,original,id,version,criteria);requireProjectReplay(existing.id(),invocation.project());
             check(existing,false,original.run());assertWorkflowRole(id,version);
             return new CustomerMatchingWorkflowHandler.Completion(existing.result(),true);
         }
@@ -99,10 +221,14 @@ public class CustomerMatchRecordService implements CustomerMatchingWorkflowHandl
             // 仅精确同原键可重放；任务号冲突、不同输入或实际来源变化绝不产生新成功记录。
             var winner=find(original.actor(),original.run(),original.session(),true);
             if(winner==null)throw conflict();
-            requireSame(winner,original,id,version,criteria);
+            requireSame(winner,original,id,version,criteria);requireProjectReplay(winner.id(),invocation.project());
             check(winner,false,original.run());assertWorkflowRole(id,version);
             return new CustomerMatchingWorkflowHandler.Completion(winner.result(),true);
         }
+        if(project!=null&&jdbc.update("""
+            INSERT INTO customer_project_match_binding(record_id,relation_id,relation_version,project_key,binding_ref)
+            VALUES(?,?,?,?,?)
+            """,recordId,project.relation(),project.version(),project.projectKey(),project.binding())!=1)throw conflict();
         assertWorkflowRole(id,version);
         return new CustomerMatchingWorkflowHandler.Completion(result,false);
     }
@@ -188,6 +314,13 @@ public class CustomerMatchRecordService implements CustomerMatchingWorkflowHandl
         if(rows.size()>1)throw conflict();
         return rows.isEmpty()?null:rows.get(0);
     }
+    /** 即使原运行与查询条件相同，也不能把第一次的全档/其他楼盘结果重挂到新关系。 */
+    private void requireProjectReplay(String record,com.bkanent.customer.service.CustomerProjectMatchScope.Selection expected){
+        if(projects==null&&expected==null)return;
+        var actual=jdbc.query("SELECT relation_id,relation_version,binding_ref FROM customer_project_match_binding WHERE record_id=?",
+            (rs,n)->new com.bkanent.customer.service.CustomerProjectMatchScope.Selection(rs.getLong(1),rs.getLong(2),rs.getString(3)),record);
+        if(actual.size()>1||!java.util.Objects.equals(actual.isEmpty()?null:actual.get(0),expected))throw conflict();
+    }
     private void requireSame(Row row,Original original,long id,long version,JsonNode criteria){
         if(row.company()!=original.company()||row.customer()!=id||row.roleVersion()!=version
                 ||!row.task().equals(original.task())||!row.message().equals(original.message())||!row.key().equals(original.key())
@@ -199,6 +332,9 @@ public class CustomerMatchRecordService implements CustomerMatchingWorkflowHandl
     }
     private void check(Row row,boolean http,String run){check(row,http,run,false);}
     private com.fasterxml.jackson.databind.node.ArrayNode check(Row row,boolean http,String run,boolean history){
+        return check(row,http,run,history,null);
+    }
+    private com.fasterxml.jackson.databind.node.ArrayNode check(Row row,boolean http,String run,boolean history,String projectKey){
         var availability=json.createArrayNode();
         var result=row.result();
         var criteria=result.path("effectiveCriteria");
@@ -220,7 +356,7 @@ public class CustomerMatchRecordService implements CustomerMatchingWorkflowHandl
             if(!json.valueToTree(expected.listingRef()).equals(item.path("listingRef"))
                     ||!expected.revision().equals(item.path("listingVersion").textValue())
                     ||!java.util.Objects.equals(region,item.path("regionRef").textValue()))throw conflict();
-            var query=new ListingBuyerMatchRead.Query(region,criteria.path("budgetUpperYuan").textValue(),null,bedrooms,living,List.of(expected));
+            var query=new ListingBuyerMatchRead.Query(region,criteria.path("budgetUpperYuan").textValue(),null,bedrooms,living,List.of(expected),projectKey);
             // 当前授权与原在售/价格/版本/内容均复验，任一失败整个结果不返回，而非过滤成伪零。
             var reply=http?listing.readRecord(row.customer(),query,history):listing.read(row.customer(),query);
             if(reply.nextCursor()!=null||reply.items().size()!=1||!expected.listingRef().equals(reply.items().get(0).listingRef()))throw conflict();

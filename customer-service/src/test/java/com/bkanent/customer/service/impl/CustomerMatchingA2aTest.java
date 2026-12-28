@@ -143,7 +143,7 @@ class CustomerMatchingA2aTest {
             budget_min DECIMAL(12,2),budget_max DECIMAL(12,2),preferred_area_min DECIMAL(10,2),preferred_area_max DECIMAL(10,2))
             """);
         jdbc.update("INSERT INTO customer_profile(id,profile_type,deleted,owner_user_id,broker_id,intention,preferred_area,preferred_layout,budget_min,budget_max,preferred_area_min,preferred_area_max) VALUES(1,'CUSTOMER',0,123,41,'购房','440106','三房两厅',0,300,90,120),(2,'CUSTOMER',0,124,42,NULL,'自由区域名',NULL,NULL,NULL,NULL,NULL)");
-        for(String file:List.of("20261227_customer_demand_revision.sql","20261227_customer_demand_runtime.sql","20261227_customer_demand_commit_receipt.sql")){
+        for(String file:List.of("20261227_customer_demand_revision.sql","20261227_customer_demand_runtime.sql","20261227_customer_demand_commit_receipt.sql","20261228_customer_project_match_binding.sql")){
             var ddlText=Files.readString(Path.of("../sql/migrations/"+file)).replace("USE bk_customer;","")
                     .replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin","");
             for(String sql:ddlText.split(";"))if(!sql.isBlank())jdbc.execute(sql);
@@ -449,7 +449,7 @@ class CustomerMatchingA2aTest {
             // 4.1：同一官方 SDK 原客户及会话，真实 H2 正式初始版本、运行态和原匹配记录。
             // 原档读取由既有受控域接口绑定实际 H2 行，候选来源仍是受控签名 Listing。
             when(domain.getById(1L)).thenAnswer(i->jdbc.queryForObject("SELECT * FROM customer_profile WHERE id=1",(rs,n)->{
-                var e=new CustomerEntity();e.setId(1L);e.setProfileType("CUSTOMER");e.setBrokerId(41L);e.setOwnerUserId(123L);
+                var e=new CustomerEntity();e.setId(1L);e.setProfileType("CUSTOMER");e.setBrokerId(rs.getLong("broker_id"));e.setOwnerUserId(rs.getLong("owner_user_id"));
                 e.setName("合成买方");e.setMobile("00000000000");e.setIntention(rs.getString("intention"));
                 e.setPreferredArea(rs.getString("preferred_area"));e.setPreferredLayout(rs.getString("preferred_layout"));
                 e.setBudgetMin(rs.getBigDecimal("budget_min"));e.setBudgetMax(rs.getBigDecimal("budget_max"));
@@ -989,6 +989,187 @@ class CustomerMatchingA2aTest {
             assertEquals(expectedRows,jdbc.queryForObject("SELECT COUNT(*) FROM customer_match_record",Integer.class));
             System.out.println("CUSTOMER43_REAL_SDK_H2_ORIGINAL_DURABLE_MATCH_AND_ZERO_CURRENT_EXACT_SCOPE_READBACK_OK");
             System.out.println("CUSTOMER43_REAL_SDK_ORIGINAL_REPLAY_AND_CONCURRENT_SINGLE_DURABLE_RESULT_OK");
+
+            // 4.5：沿原SDK实际生成的业务记录做两次正式交接，仅核真实完成链并在新账号下阅读。
+            var transfer=new com.bkanent.customer.service.CustomerTransferredHistoryFixture(jdbc);
+            var relations=transfer.projects();
+            var holder=new DefaultListableBeanFactory();holder.registerSingleton("projectFence",transfer.fence);
+            var projectScope=new com.bkanent.customer.service.CustomerProjectMatchScope(jdbc,holder.getBeanProvider(com.bkanent.customer.service.CustomerHrCaseBusinessFence.class));
+            for(var component:List.of(records,handler,closure))org.springframework.test.util.ReflectionTestUtils.setField(component,"projects",projectScope);
+            var viewScope=List.of("customer.read","customer.match.own","listing.read");
+            var transferOps=List.of("customer.read.all",com.bkanent.common.authz.CustomerBuyerProjectTransferTarget.TRANSFER);
+            String projectSession="original-explicit-project",projectRun="project-match-first";ObjectNode explicit=request("1",true).put("workflowId",projectRun);
+            explicit.withObject("/payload").putObject("runtime").put("expectedRevision",0);
+            String binding;
+            try(var scope=recordReadScope(authority,"123",41,50,viewScope)){binding=relations.get(100).bindingRef();}
+            explicit.withObject("/payload").putObject("projectRelation").put("relationId","100").put("expectedVersion","1").put("bindingRef",binding);
+            JsonNode selectedProject;
+            if(Boolean.getBoolean("customer43.composed")){
+                var captured=new java.util.concurrent.atomic.AtomicReference<JsonNode>();
+                var runAndSession=new String[2];
+                java.util.function.Function<Map<String,Object>,JsonNode> actualProjectSdk=call->{
+                    try{
+                        var req=(ObjectNode)call.get("request");runAndSession[0]=req.path("workflowId").textValue();runAndSession[1]=(String)call.get("sessionId");
+                        assertEquals(explicit.at("/payload/projectRelation"),req.at("/payload/projectRelation"));
+                        assertEquals(explicit.at("/payload/criteria"),req.at("/payload/criteria"));
+                        var result=sendOriginal(official,authority,agent,req,"customer.match.own",true,runAndSession[1],(String)call.get("taskId"));
+                        captured.set(result);return result;
+                    }catch(Exception e){throw new IllegalStateException(e);}
+                };
+                Class.forName("com.bkanent.agent.orchestration.SupervisorToolLoopGraphTest").getMethod(
+                    "verifyCustomer45ProjectComposition",java.util.function.Function.class,String.class).invoke(null,actualProjectSdk,binding);
+                projectRun=runAndSession[0];projectSession=runAndSession[1];selectedProject=java.util.Objects.requireNonNull(captured.get());
+            }else selectedProject=sendOriginal(official,authority,agent,explicit,"customer.match.own",true,projectSession,"project-first-sdk");
+            final String storedProjectRun=projectRun,storedProjectSession=projectSession;
+            assertEquals("SUCCEEDED",selectedProject.path("status").asText(),selectedProject.toString());
+            var projectRef=com.bkanent.common.a2a.workflow.MatchingDemandRuntime.reference(selectedProject.at("/payload/effectiveCriteria"));
+            var projectClose=endRequest(projectRun,UUID.randomUUID().toString(),projectRef);
+            var savedProject=sendOriginal(official,authority,agent,projectClose,"customer.update.own",false,projectSession,"project-close-sdk");
+            assertEquals("UPDATED",savedProject.at("/payload/outcome").asText(),savedProject.toString());
+            // 同一原档另一楼盘的真实零候选仍只属于它；不能按同一区码或买方原档推给本次接手人。
+            String otherBinding;try(var actor=recordReadScope(authority,"123",41,50,viewScope)){otherBinding=relations.get(101).bindingRef();}
+            var otherProject=explicit.deepCopy().put("workflowId","project-other-zero").put("messageId",UUID.randomUUID().toString()).put("idempotencyKey",UUID.randomUUID().toString());
+            otherProject.withObject("/payload/projectRelation").put("relationId","101").put("bindingRef",otherBinding);
+            mode.set("EMPTY");
+            var otherZero=sendOriginal(official,authority,agent,otherProject,"customer.match.own",true,"project-other-session","project-other-sdk");
+            assertEquals("NO_MATCH",otherZero.at("/payload/outcome").asText(),otherZero.toString());mode.set("CANDIDATES");
+            var mixedBinding=otherProject.deepCopy().put("workflowId","project-wrong-binding").put("messageId",UUID.randomUUID().toString())
+                .put("idempotencyKey",UUID.randomUUID().toString());
+            mixedBinding.withObject("/payload/projectRelation").put("bindingRef",binding);
+            assertEquals("FAILED",sendOriginal(official,authority,agent,mixedBinding,"customer.match.own",true,"project-wrong-binding","project-wrong-binding-sdk").path("status").asText());
+            var projectMvc=org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(
+                new com.bkanent.customer.controller.CustomerTransferredBusinessHistoryController(null,records)).build();
+            String projectUrl="/customers/buyer-project-relations/100/business-history";
+            for(long receiver:new long[]{124,125}){
+                if(receiver==124){
+                    try(var delegate=recordReadScope(authority,"199",99,50,transferOps)){
+                        var current=relations.get(100);relations.transfer(100,new com.bkanent.customer.service.CustomerBuyerProjectRelationService.Command(
+                            "independent-to-"+receiver,Long.parseLong(current.relationVersion()),current.bindingRef(),receiver));
+                    }
+                }else{
+                    // B 离店，复用正式 HR 的 PROJECT 责任 CAS，不另造“二次转交”流程。
+                    transfer.handoffReceivedProject();
+                    try(var pending=recordReadScope(authority,"125",43,50,viewScope)){
+                        assertThrows(AuthzException.class,()->records.readProjectHistory(100,null,10));
+                    }
+                    transfer.centrallyComplete();
+                }
+                try(var newOwner=recordReadScope(authority,Long.toString(receiver),receiver-82,50,viewScope)){
+                    var response=projectMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(projectUrl)).andReturn().getResponse();
+                    assertEquals(200,response.getStatus(),response.getContentAsString());var items=json.readTree(response.getContentAsByteArray()).at("/data/items");
+                    assertEquals(1,items.size());var item=items.get(0);
+                    if(receiver==124){
+                        assertEquals("legacy-local",item.at("/matches/0/listingRef/sourceSystem").asText());
+                        assertEquals("legacy-local",item.at("/candidateAvailability/0/listingRef/sourceSystem").asText());
+                        System.out.println("CUSTOMER45_SYNTHETIC_HTTP_ITEM="+item);
+                    }
+                    assertEquals(selectedProject.at("/payload/matchRecordId"),item.get("recordId"));assertEquals("123",item.path("originalActor").asText());
+                    assertEquals(2,item.path("formalDemand").size());assertEquals(item.path("effectiveCriteria"),item.path("formalDemand"));
+                    assertFalse(item.has("sourceSessionId"));assertFalse(item.has("sourceRunId"));
+                    assertFalse(item.has("provenanceRefs"));assertFalse(item.path("formalDemand").has("intention"));
+                    assertThrows(AuthzException.class,()->records.readProjectHistory(101,null,10));
+                    assertThrows(AuthzException.class,()->records.readHistory(storedProjectRun,storedProjectSession,null));
+                }
+                try(var prior=recordReadScope(authority,Long.toString(receiver-1),receiver-83,50,viewScope)){
+                    assertThrows(AuthzException.class,()->records.readProjectHistory(100,null,10));
+                }
+                try(var revoked=recordReadScope(authority,Long.toString(receiver),receiver-82,50,List.of("customer.read"))){
+                    assertThrows(AuthzException.class,()->records.readProjectHistory(100,null,10));
+                }
+            }
+            try(var original=recordReadScope(authority,"123",41,50,viewScope)){
+                var other=records.readProjectHistory(101,null,10).path("items");assertEquals(1,other.size());
+                assertEquals("NO_MATCH",other.get(0).path("outcome").asText());assertTrue(other.get(0).path("demandVersion").isNull());
+                assertFalse(other.get(0).has("formalDemand"));assertEquals(otherZero.at("/payload/matchRecordId"),other.get(0).get("recordId"));
+            }
+            var wrongProject=explicit.deepCopy().put("workflowId","project-revoked");
+            assertEquals("FAILED",sendOriginal(official,authority,agent,wrongProject,"customer.match.own",true,"wrong-project","wrong-project-sdk").path("status").asText());
+            assertEquals(2,jdbc.queryForObject("SELECT count(*) FROM customer_project_match_binding",Integer.class));
+            System.out.println("CUSTOMER45_REAL_SDK_EXPLICIT_RELATION_FORMAL_PROJECTION_A_B_C_NO_OTHER_PROJECT_OR_UNKNOWN_HISTORY_OK");
+            var originalMatchRows=jdbc.queryForList("SELECT * FROM customer_match_record ORDER BY record_id");
+            var originalDemandRows=jdbc.queryForList("SELECT * FROM customer_demand_revision ORDER BY customer_id,demand_version");
+            org.springframework.test.util.ReflectionTestUtils.setField(records,"transferredAccess",transfer.access);
+            var transferredDemands=new com.bkanent.customer.service.CustomerTransferredDemandHistoryService(jdbc,json,baseline,transfer.access);
+            var historyMvc=org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(
+                new com.bkanent.customer.controller.CustomerTransferredBusinessHistoryController(transferredDemands,records)).build();
+            String fullHistory="/customers/1/transferred-business-history/";
+            var demandOp=List.of("customer.read");var matchOp=List.of("customer.match.own","listing.read");
+            var fullOp=List.of("customer.read","customer.match.own","listing.read");
+            // 原档未交接、仅本地已写、无目标业务权限均不能冒称合法空历史。
+            try(var scope=recordReadScope(authority,"123",41,50,fullOp)){
+                assertEquals(403,historyMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(fullHistory+"demands")).andReturn().getResponse().getStatus());
+            }
+            transfer.transfer(123,41,124,42);
+            assertEquals(124L,domain.getById(1L).getOwnerUserId());
+            try(var scope=recordReadScope(authority,"124",42,50,fullOp)){
+                assertEquals(409,historyMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(fullHistory+"demands")).andReturn().getResponse().getStatus());
+            }
+            transfer.centrallyComplete();
+            try(var scope=recordReadScope(authority,"124",42,50,demandOp)){
+                var response=historyMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(fullHistory+"demands").param("limit","1")).andReturn().getResponse();
+                assertEquals(200,response.getStatus(),response.getContentAsString());
+                var page=json.readTree(response.getContentAsString()).path("data");
+                assertEquals("5",page.path("roleVersion").textValue());
+                assertEquals(1,page.path("items").size());assertTrue(page.path("items").get(0).has("formalDemand"));
+                var seen=new java.util.HashSet<String>();
+                while(true){
+                    for(var item:page.path("items")){
+                        assertTrue(seen.add(item.path("demandVersion").textValue()));assertEquals(7,item.path("formalDemand").size());
+                        assertFalse(item.has("compatibility"));assertFalse(item.has("sourceRefs"));
+                        if("CONVERSATION_FINALIZE".equals(item.path("sourceKind").textValue())){
+                            assertEquals("123",item.path("originalActor").textValue());assertTrue(item.path("sourceSessionId").isTextual());
+                        }
+                    }
+                    if(page.path("nextCursor").isNull())break;
+                    page=transferredDemands.read(1,page.path("nextCursor").textValue(),1);
+                }
+                assertEquals(baseline.published(1).version(),seen.size());
+                assertEquals(403,historyMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(fullHistory+"matches")).andReturn().getResponse().getStatus());
+                assertEquals(403,historyMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/customers/2/transferred-business-history/demands")).andReturn().getResponse().getStatus());
+            }
+            recordCheckMode.set("STALE");
+            try(var scope=recordReadScope(authority,"124",42,50,matchOp)){
+                var response=historyMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(fullHistory+"matches").param("limit","1")).andReturn().getResponse();
+                assertEquals(200,response.getStatus(),response.getContentAsString());
+                var page=json.readTree(response.getContentAsString()).path("data");var seen=new java.util.HashSet<String>();boolean staleCandidate=false;
+                while(true){
+                    for(var item:page.path("items")){
+                        assertTrue(seen.add(item.path("recordId").textValue()));
+                        assertEquals("123",item.path("originalActor").textValue());assertTrue(item.path("sourceSessionId").isTextual());
+                        assertFalse(item.path("effectiveCriteria").has("provenanceRefs"));assertFalse(item.has("selection"));
+                        for(var candidate:item.path("candidateAvailability")){assertEquals("STALE",candidate.path("status").textValue());staleCandidate=true;}
+                    }
+                    if(page.path("nextCursor").isNull())break;
+                    page=records.readTransferredMatches(1,page.path("nextCursor").textValue(),1);
+                }
+                assertTrue(staleCandidate);
+                assertEquals(jdbc.queryForObject("SELECT COUNT(*) FROM customer_match_record r WHERE customer_id=1 AND company_id=50 AND NOT EXISTS(SELECT 1 FROM customer_project_match_binding b WHERE b.record_id=r.record_id)",Integer.class),seen.size());
+                assertFalse(seen.contains(selectedProject.at("/payload/matchRecordId").asText()));
+                assertThrows(AuthzException.class,()->records.readHistory("original-record-match",SESSION,null));
+                assertEquals(403,historyMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(fullHistory+"demands")).andReturn().getResponse().getStatus());
+            }
+            try(var scope=recordReadScope(authority,"123",41,50,fullOp)){
+                assertEquals(403,historyMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(fullHistory+"demands")).andReturn().getResponse().getStatus());
+            }
+            try(var scope=recordReadScope(authority,"124",42,51,fullOp)){
+                assertEquals(403,historyMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(fullHistory+"demands")).andReturn().getResponse().getStatus());
+            }
+            transfer.transfer(124,42,125,43);assertEquals(125L,domain.getById(1L).getOwnerUserId());
+            transfer.centrallyComplete();
+            try(var scope=recordReadScope(authority,"125",43,50,fullOp)){
+                var page=transferredDemands.read(1,null,50);
+                assertEquals("6",page.path("roleVersion").textValue());assertTrue(page.path("items").size()>1);
+                assertTrue(records.readTransferredMatches(1,null,10).path("items").size()>0);
+                transfer.withholdLatest();
+                assertThrows(AuthzException.class,()->transferredDemands.read(1,null,50));
+                transfer.centrallyComplete();
+            }
+            try(var scope=recordReadScope(authority,"124",42,50,fullOp)){
+                assertEquals(403,historyMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(fullHistory+"demands")).andReturn().getResponse().getStatus());
+            }
+            assertEquals(originalMatchRows,jdbc.queryForList("SELECT * FROM customer_match_record ORDER BY record_id"));
+            assertEquals(originalDemandRows,jdbc.queryForList("SELECT * FROM customer_demand_revision ORDER BY customer_id,demand_version"));
+            System.out.println("CUSTOMER45_REAL_SDK_ORIGINAL_RECORDS_FORMAL_HR_A_B_C_DEMAND_MATCH_PAGES_REVOKE_PRIVATE_BOUNDARIES_OK");
 
         });
     }

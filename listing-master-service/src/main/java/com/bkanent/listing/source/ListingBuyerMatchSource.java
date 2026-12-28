@@ -65,6 +65,10 @@ public final class ListingBuyerMatchSource {
                 // 末时逐项读当前 prospect 真源：下架/主签约/删除/越域均不得回旧事实。
                 for(var expected:query.refs()){
                     var actual=domain.findProspectListing(Long.parseLong(expected.listingRef().sourceId()));
+                    if(query.projectKey()!=null&&!sameProject(actual!=null?actual:(history?domain.getById(Long.parseLong(expected.listingRef().sourceId())):null),query.projectKey())){
+                        // 已知属于其他项目或项目证据缺失时，不以旧的可见/过时状态回传历史详情。
+                        items.add(new ListingSnapshotBatchReadItem(expected.listingRef(),ListingSourceStatus.NOT_ACCESSIBLE,null));continue;
+                    }
                     if(!eligible(actual,principal,company,criteria)){
                         // 回看只校验已有历史源的当前查看权，不能让下架事实重新进入当前候选。
                         if(history&&historyVisible(expected,actual,principal,company))
@@ -87,7 +91,7 @@ public final class ListingBuyerMatchSource {
                 Set<Long> seen=new HashSet<>();
                 for(var row:page.rows()){
                     if(row==null||row.getId()==null||row.getId()<=0||!seen.add(row.getId()))throw unavailable();
-                    if(!eligible(row,principal,company,criteria))continue;
+                    if(!eligible(row,principal,company,criteria)||!sameProject(row,query.projectKey()))continue;
                     var snapshot=snapshot(row);
                     items.add(new ListingSnapshotBatchReadItem(snapshot.listingRef(),ListingSourceStatus.CURRENT,snapshot));
                 }
@@ -111,6 +115,12 @@ public final class ListingBuyerMatchSource {
             if(denied.code()==com.bkanent.common.authz.AuthzErrorCode.PERMISSION_DENIED)return false;
             throw denied;
         }
+    }
+    /** 正式房源的结构化物理地址是楼盘归属真源，存量无证据的房源不能猜入项目。 */
+    private static boolean sameProject(ListingEntity row,String key){
+        if(key==null)return true;
+        var evidence=com.bkanent.listing.model.ListingPhysicalAddress.project(row);
+        return evidence!=null&&key.equals(evidence.projectKey());
     }
     private boolean eligible(ListingEntity row,AuthRagPrincipal principal,long company,com.fasterxml.jackson.databind.JsonNode criteria){
         if(row==null||!ListingRagIdentity.canRead(principal,row))return false;

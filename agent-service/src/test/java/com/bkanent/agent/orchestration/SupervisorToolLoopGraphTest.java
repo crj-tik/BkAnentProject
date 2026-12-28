@@ -295,14 +295,21 @@ public class SupervisorToolLoopGraphTest {
             java.util.function.BiFunction<String,String,com.fasterxml.jackson.databind.JsonNode> historyDetail) throws Exception {
         var fixture=new SupervisorToolLoopGraphTest();
         fixture.setup();
-        try{fixture.composedCustomer43(bridge,detail,runtimeDetail,historyDetail);}finally{fixture.cleanup();}
+        try{fixture.composedCustomer43(bridge,detail,runtimeDetail,historyDetail,null);}finally{fixture.cleanup();}
+    }
+
+    /** 复用原工作、审批、Graph 及 SDK 桥，验证显式楼盘规则没有改成测试专用接口。 */
+    public static void verifyCustomer45ProjectComposition(
+            java.util.function.Function<Map<String,Object>,com.fasterxml.jackson.databind.JsonNode> bridge,String binding) throws Exception {
+        var fixture=new SupervisorToolLoopGraphTest();fixture.setup();
+        try{fixture.composedCustomer43(bridge,null,null,null,binding);}finally{fixture.cleanup();}
     }
 
     private void composedCustomer43(
             java.util.function.Function<Map<String,Object>,com.fasterxml.jackson.databind.JsonNode> bridge,
             java.util.function.BiFunction<String,String,com.fasterxml.jackson.databind.JsonNode> detail,
             java.util.function.BiFunction<String,String,com.fasterxml.jackson.databind.JsonNode> runtimeDetail,
-            java.util.function.BiFunction<String,String,com.fasterxml.jackson.databind.JsonNode> historyDetail) throws Exception {
+            java.util.function.BiFunction<String,String,com.fasterxml.jackson.databind.JsonNode> historyDetail,String projectBinding) throws Exception {
         var transport=mock(com.bkanent.agent.client.SupervisedWorkflowTransport.class);
         var matchProjection=new CustomerMatchRunProjection(transport,store,mapper);
         if(Boolean.getBoolean("customer44.composed")){
@@ -411,6 +418,38 @@ public class SupervisorToolLoopGraphTest {
                     new com.bkanent.agent.studio.StudioController(identity,works,artifacts,null,commands))
                     .setControllerAdvice(new com.bkanent.agent.studio.StudioExceptionHandler()).build();
             String path="/agent/studio/v1/works";
+            if(projectBinding!=null){
+                scenario.set("exact-project");
+                var create=mapper.createObjectNode().put("requestId","compose-project-create").put("goal","本楼盘正式匹配");
+                var contextInput=create.putObject("context");
+                contextInput.putArray("refs").addObject().put("type","customer").put("id","1");contextInput.putObject("criteria");
+                var made=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path)
+                    .contentType("application/json").content(create.toString())).andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
+                String work=mapper.readTree(made.getContentAsByteArray()).at("/data/workId").asText();
+                var input=mapper.createObjectNode().put("requestId","compose-project-run").put("mode","NEW").put("message","仅核对本次选定楼盘，不使用其他内容")
+                    .put("expectedContextRevision",1).put("action","customer.listings.match");input.putArray("baseArtifactRefs");
+                var pick=input.putObject("matchingProject").put("relationId","100").put("expectedVersion","1").put("bindingRef",projectBinding);
+                pick.putObject("criteria").put("budgetUpperYuan","1000000").putArray("regionRefs").add("440106");
+                var mixed=input.deepCopy();mixed.putObject("matchingHistory");
+                mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path+"/"+work+"/runs")
+                    .contentType("application/json").content(mixed.toString())).andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().is4xxClientError());
+                var admitted=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path+"/"+work+"/runs")
+                    .contentType("application/json").content(input.toString())).andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
+                var first=mapper.readTree(admitted.getContentAsByteArray()).path("data");
+                assertThat(first.path("rawStatus").asText()).isEqualTo("WAITING_USER_APPROVAL");
+                String run=first.path("runId").asText(),session=first.path("sessionId").asText();
+                var approval=state(run).pendingApproval;
+                var result=runner.resume(new com.bkanent.common.agent.ApprovalCallbackRequest(approval.approvalId(),run,session,
+                    com.bkanent.common.agent.ApprovalStatus.APPROVED,"123",null,"trace",approval.subjectVersion()));
+                assertThat(result.status()).isEqualTo("COMPLETED");
+                var reread=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(path+"/"+work))
+                    .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
+                var active=mapper.readTree(reread.getContentAsByteArray()).at("/data/activeRun");
+                assertThat(active.path("runId").asText()).isEqualTo(run);assertThat(active.at("/customerMatch/outcome").asText()).isEqualTo("MATCHED");
+                assertThat(active.toString()).doesNotContain(projectBinding,"1000000","effectiveCriteria");
+                verify(transport,times(1)).exchangeCustomerMatch(anyString(),anyString(),any());verifyNoInteractions(model);
+                System.out.println("CUSTOMER45_REAL_STUDIO_NEW_APPROVAL_GRAPH_PROJECT_SELECTED_CUSTOMER_SDK_H2_BOUND_RECORD_OK");return;
+            }
             var expected=Map.of("match","MATCHED","zero","NO_MATCH","wait","WAITING_HUMAN","failure","FAILED","denied","FAILED");
             var runOutcomes=new LinkedHashMap<String,String>();
             for(var item:expected.entrySet()){

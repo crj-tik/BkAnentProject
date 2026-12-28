@@ -199,6 +199,9 @@ public class StudioWorkspaceService {
                 throw StudioException.invalid("匹配补问只能确认原等待执行");
             if(body.containsKey("matchingRevision")&&(!"NEW".equals(mode)||!"customer.listings.match".equals(body.get("action"))))
                 throw StudioException.invalid("匹配下一轮只能在原已完成工作明确发起");
+            if(body.containsKey("matchingProject")&&(!"NEW".equals(mode)||!"customer.listings.match".equals(body.get("action"))
+                    ||java.util.List.of("matchingHistory","matchingRevision","matchingAnswers","matchingRebase","matchingReopen").stream().anyMatch(body::containsKey)))
+                throw StudioException.invalid("楼盘匹配仅接受本次原工作明确选择的关系和条件");
             if(body.containsKey("matchingHistory")&&(!"NEW".equals(mode)||!"customer.listings.match".equals(body.get("action"))
                     ||body.containsKey("matchingRevision")||body.containsKey("matchingAnswers")||body.containsKey("matchingRebase")||body.containsKey("matchingReopen")))
                 throw StudioException.invalid("只能选择一种明确需求来源");
@@ -301,7 +304,23 @@ public class StudioWorkspaceService {
                             if("COMPLETED".equals(closed.get("state"))&&json.text(previous.get(0).get("run_id")).equals(closed.get("sourceRunId")))
                                 throw StudioException.conflict("DEMAND_CLOSURE_CONFLICT","该轮已结束，请明确开启新一轮需求沟通");
                         }
-                        context.put("customerMatch",Map.of("runtime",Map.of("expectedRevision",0)));
+                        if(body.containsKey("matchingProject")){
+                            var selection=json.object(body.get("matchingProject"));
+                            if(!selection.keySet().equals(Set.of("relationId","expectedVersion","bindingRef","criteria")))throw StudioException.invalid("楼盘关系选择不完整");
+                            var criteria=json.object(selection.get("criteria"));
+                            if(!criteria.keySet().equals(Set.of("regionRefs","budgetUpperYuan"))
+                                    ||!(criteria.get("regionRefs") instanceof List<?> codes)||codes.isEmpty()||codes.size()>20
+                                    ||codes.stream().anyMatch(v->!(v instanceof String code)||!code.matches("[0-9]{6}"))
+                                    ||Set.copyOf(codes).size()!=codes.size()
+                                    ||!(criteria.get("budgetUpperYuan") instanceof String price)||!price.matches("(?:[1-9][0-9]{0,13}(?:[.][0-9]{1,2})?|0[.](?:0[1-9]|[1-9][0-9]?))"))
+                                throw StudioException.invalid("请提供本楼盘明确行政区编码和人民币元预算上限");
+                            var target=new LinkedHashMap<String,Object>(selection);target.remove("criteria");
+                            if(!json.required(target.get("relationId"),"楼盘关系",19).matches("[1-9][0-9]{0,18}")
+                                    ||!json.required(target.get("expectedVersion"),"关系版本",19).matches("[1-9][0-9]{0,18}")
+                                    ||!json.required(target.get("bindingRef"),"关系凭证",64).matches("[a-f0-9]{64}"))
+                                throw StudioException.invalid("楼盘关系或版本格式错误");
+                            context.put("customerMatch",Map.of("projectRelation",target,"criteria",criteria,"runtime",Map.of("expectedRevision",0)));
+                        }else context.put("customerMatch",Map.of("runtime",Map.of("expectedRevision",0)));
                     }
                 }
                 List<Map<String, Object>> refs = json.objects(body.get("baseArtifactRefs"));

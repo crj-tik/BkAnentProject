@@ -116,14 +116,20 @@ public class CustomerBuyerProjectRelationService {
                 ||org.springframework.transaction.support.TransactionSynchronizationManager.isCurrentTransactionReadOnly())
             throw conflict();
         AuthzRequestScope.requireOperation(CustomerBuyerProjectTransferTarget.TARGET_OPERATION);
-        if(caseFence!=null&&caseFence.nativeAdmission()!=null){
-            var preliminary=resolve(relation,false);
-            caseFence.nativeAdmission().allowProject(preliminary.actor(),preliminary.actor(),preliminary.original().company(),preliminary.original().store());
-            caseFence.releaseReservationIfSafe("PROJECT",relation);
-        }
-        var actual=resolve(relation,true);
+        var actual=lockForCurrentBusiness(jdbc,caseFence,relation,company());
         if(!own(actual))throw denied();
         if(actual.version()!=expectedVersion||!actual.binding().equals(expectedBinding))throw conflict();
+    }
+    /** 同一楼盘的业务写入沿用原交接预约、人员冻结与加锁顺序；不同入口只校验各自原有权限。 */
+    static Current lockForCurrentBusiness(JdbcTemplate jdbc,CustomerHrCaseBusinessFence caseFence,long relation,long company){
+        if(!org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()
+                ||org.springframework.transaction.support.TransactionSynchronizationManager.isCurrentTransactionReadOnly())throw conflict();
+        if(caseFence!=null&&caseFence.nativeAdmission()!=null){
+            var preliminary=resolveForCompany(jdbc,caseFence,relation,false,company);
+            caseFence.nativeAdmission().allowProject(preliminary.actor(),preliminary.actor(),company,preliminary.original().store());
+            caseFence.releaseReservationIfSafe("PROJECT",relation);
+        }
+        return resolveForCompany(jdbc,caseFence,relation,true,company);
     }
     private void requireRead(Current c){
         AuthzRequestScope.requireOperation(AuthzRequestScope.hasOperation(CustomerBuyerProjectTransferTarget.READ_ALL)?

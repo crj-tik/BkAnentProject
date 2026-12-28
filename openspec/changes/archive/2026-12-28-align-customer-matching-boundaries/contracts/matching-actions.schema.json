@@ -135,6 +135,10 @@
         "criteria": {
           "$ref": "#/$defs/PartialCriteria"
         },
+        "projectRelation": {
+          "type": "object","additionalProperties": false,"required":["relationId","expectedVersion","bindingRef"],
+          "properties":{"relationId":{"$ref":"#/$defs/Id"},"expectedVersion":{"$ref":"#/$defs/Id"},"bindingRef":{"type":"string","pattern":"^[0-9a-f]{64}$"}}
+        },
         "useArchive": { "$ref": "#/$defs/ArchiveSelection" },
         "regionMentions": { "$ref": "#/$defs/RegionMentions" },
         "runtime": {

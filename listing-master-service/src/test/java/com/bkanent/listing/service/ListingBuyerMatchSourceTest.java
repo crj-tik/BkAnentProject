@@ -91,6 +91,15 @@ class ListingBuyerMatchSourceTest {
             row(f,12,"ON_SALE",DISTRICT,"三房两厅",lo,BigDecimal.valueOf(250),50L,0);
             f.jdbc.update("INSERT INTO listing_registration_day_store_origin VALUES(12,51)");
             var rpc=rpc(f,key);var good=execution(key,List.of("customer.match.own","listing.read"),50,AuthorizationStatus.ACTIVE);
+            var addr=new com.bkanent.listing.model.ListingPhysicalAddress(DISTRICT,"合成甲","一号路","一栋","一单元","101");
+            f.jdbc.update("UPDATE listing_info SET project_name=?,project_address=?,building_no=?,unit_no=?,room_no=?,physical_identity_key=?,physical_address_guard_key=? WHERE id=1",
+                addr.projectName(),addr.projectAddress(),addr.buildingNo(),addr.unitNo(),addr.roomNo(),addr.key(),addr.addressGuardKey());
+            var explicitKey=com.bkanent.common.rpc.ListingProjectEvidence.fromCanonicalAddress(DISTRICT,addr.projectName(),addr.projectAddress()).projectKey();
+            var scoped=read(f,rpc,good,new ListingBuyerMatchRead.Query(DISTRICT,"3000000",null,3,2,List.of(),explicitKey));
+            assertEquals(List.of("1"),scoped.items().stream().map(i->i.listingRef().sourceId()).toList());
+            var foreign=read(f,rpc,good,new ListingBuyerMatchRead.Query(DISTRICT,"3000000",null,3,2,List.of(),"b".repeat(64)));
+            assertTrue(foreign.items().isEmpty());
+            System.out.println("CUSTOMER45_REAL_LISTING_PROJECT_FROM_FIXED_ADDRESS_NO_OTHER_OR_MISSING_KEY_OK");
             var first=read(f,rpc,good,query(List.of(),null));
             var ids=first.items().stream().map(x->Long.parseLong(x.listingRef().sourceId())).collect(java.util.stream.Collectors.toSet());
             assertEquals(Set.of(1L,2L,3L,4L,9L,13L,14L,16L),ids);

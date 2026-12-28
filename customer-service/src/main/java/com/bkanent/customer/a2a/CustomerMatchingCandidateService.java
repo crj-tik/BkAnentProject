@@ -26,6 +26,9 @@ public final class CustomerMatchingCandidateService implements CustomerMatchingW
     private final ObjectMapper json;
     public CustomerMatchingCandidateService(ListingBuyerMatchClient client,ObjectMapper json){this.client=client;this.json=json;}
     @Override public Prepared prepare(long customerId,long roleVersion,JsonNode criteria){
+        return prepareProject(customerId,roleVersion,criteria,null);
+    }
+    @Override public Prepared prepareProject(long customerId,long roleVersion,JsonNode criteria,String projectKey){
         var lease=A2aCredentialContext.required();
         var layout=criteria.path("exactLayout");
         Integer bedrooms=layout.has("bedrooms")?layout.path("bedrooms").intValue():null;
@@ -41,7 +44,7 @@ public final class CustomerMatchingCandidateService implements CustomerMatchingW
             String cursor=null;Set<String> seenCursors=new HashSet<>();
             do {
                 if(++pages>MAX_PAGES)throw unavailable();
-                var reply=client.read(customerId,new ListingBuyerMatchRead.Query(region,budget,cursor,bedrooms,living,List.of()));
+                var reply=client.read(customerId,new ListingBuyerMatchRead.Query(region,budget,cursor,bedrooms,living,List.of(),projectKey));
                 if(reply.items().size()>ListingBuyerMatchRead.MAX_PAGE)throw unavailable();
                 for(var item:reply.items()){
                     if(item.status()!=ListingSourceStatus.CURRENT||!all.add(item.listingRef()))throw unavailable();
@@ -58,7 +61,7 @@ public final class CustomerMatchingCandidateService implements CustomerMatchingW
             for(int i=0;i<batch.rows().size();i+=ListingBuyerMatchRead.MAX_RECHECK){
                 var part=batch.rows().subList(i,Math.min(i+ListingBuyerMatchRead.MAX_RECHECK,batch.rows().size()));
                 var refs=part.stream().map(s->new ListingBuyerMatchRead.Expected(s.listingRef(),s.revision(),s.contentHash())).toList();
-                var reply=client.read(customerId,new ListingBuyerMatchRead.Query(batch.region(),budget,null,bedrooms,living,refs));
+                var reply=client.read(customerId,new ListingBuyerMatchRead.Query(batch.region(),budget,null,bedrooms,living,refs,projectKey));
                 if(reply.nextCursor()!=null||reply.items().size()!=part.size())throw unavailable();
                 for(int j=0;j<part.size();j++){
                     var expected=part.get(j);var item=reply.items().get(j);

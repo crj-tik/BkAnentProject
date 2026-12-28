@@ -2485,13 +2485,13 @@ Auth、Gateway Docker readiness 均为健康；运行容器实际装载的 Auth/
 
 **部分修复（正式 HTTP 读取及匹配）**：`CustomerManagementServiceImpl.ReadAction` 只允许签名平台管理员持该项精确 `.all` 跨负责人读取；普通用户即使持 `.all` 仍限本人，明确 owner 优先，只有存量空 owner 才按签名 `BROKER` 回退。列表条件只能收窄，详情不查询未授权子资料，直接跟进/委托/收藏读取单独鉴权；无权匹配不发房源 RPC。`CustomerReadAuthorizationTest` 与 `CustomerOwnerQueryTest` 覆盖正反例，客源模块 75 项通过。门店型资源授权、历史产物以及多角色买方负责人迁移不在此片，KI 保持 OPEN。
 
-**2026-12-24 用户明确修订（仅客户档案 1.1）**：有效角色明确持有 `customer.read.all` 即可在现行同公司范围跨负责人读取档案列表、搜索、详情，不额外要求管理员角色，不按管理员身份自动授予。该部分已按 [1.1 最终隔离实证](../openspec/changes/align-customer-matching-boundaries/evidence/1.1-single-role-foundation.md) 真实验收；上方原修复是历史规则，不应用为本项当前权限条件。匹配、独立子资料、历史产物及未来范围仍按各自现行约束和后续 1.2 核验，KI 保持 OPEN。
+**2026-12-24 用户明确修订（仅客户档案 1.1）**：有效角色明确持有 `customer.read.all` 即可在现行同公司范围跨负责人读取档案列表、搜索、详情，不额外要求管理员角色，不按管理员身份自动授予。该部分已按 [1.1 最终隔离实证](../openspec/changes/archive/2026-12-28-align-customer-matching-boundaries/evidence/1.1-single-role-foundation.md) 真实验收；上方原修复是历史规则，不应用为本项当前权限条件。匹配、独立子资料、历史产物及未来范围仍按各自现行约束和后续 1.2 核验，KI 保持 OPEN。
 
-**2026-12-24 用户确认修订（1.2 当前同步匹配）**：仅当前有效明确 `customer.match.all` 和已证实的同公司资源范围可跨负责人匹配；管理员身份不自动授予、也不是另加门槛。档案全读不授予匹配，匹配不授予档案全读或写入。真实买方原公司通过建档起点或原店证据核验，矛盾或跨负责人无证拒绝。原本人关系无原公司证据保留既有路径而不补猜。已按 [1.2 最终隔离实证](../openspec/changes/align-customer-matching-boundaries/evidence/1.2-synchronous-matching-authorization.md) 验收同步入口；上方管理员条件属于旧规则。尚未验收的持久产物、历史来源、对话入口及其他独立授权不由本项替代，KI 保持 OPEN；匹配硬筛选和结果语义仍按后续任务处理。
+**2026-12-24 用户确认修订（1.2 当前同步匹配）**：仅当前有效明确 `customer.match.all` 和已证实的同公司资源范围可跨负责人匹配；管理员身份不自动授予、也不是另加门槛。档案全读不授予匹配，匹配不授予档案全读或写入。真实买方原公司通过建档起点或原店证据核验，矛盾或跨负责人无证拒绝。原本人关系无原公司证据保留既有路径而不补猜。已按 [1.2 最终隔离实证](../openspec/changes/archive/2026-12-28-align-customer-matching-boundaries/evidence/1.2-synchronous-matching-authorization.md) 验收同步入口；上方管理员条件属于旧规则。尚未验收的持久产物、历史来源、对话入口及其他独立授权不由本项替代，KI 保持 OPEN；匹配硬筛选和结果语义仍按后续任务处理。
 
-**2026-12-27 3.3 现行盘点（非补权限）**：已确认档案/匹配 `.all` 按明确角色授权及可信公司/实际范围，不依赖管理员资格。`CustomerManagementServiceImpl.ReadAction#acrossOwners` 的独立 FOLLOW/ENTRUST/FAVORITE 仍要求其 `.all` 与 `businessAdmin` 同时成立；跟进写入 `requireCustomer`、咨询的现行读写/状态入口使用各自精确 `.own/.all` 及实际关系和围栏，和上述读取门存在不同。按用户纯角色原则记录剩余差异；未查询实际生产角色分配、不默认授予、不以本次3.3盘点擅改独立准入或冒称全域统一。见 [3.3 矩阵](../openspec/changes/align-customer-matching-boundaries/evidence/3.3-current-capability-inventory.md)。
+**2026-12-27 3.3 现行盘点（非补权限）**：已确认档案/匹配 `.all` 按明确角色授权及可信公司/实际范围，不依赖管理员资格。`CustomerManagementServiceImpl.ReadAction#acrossOwners` 的独立 FOLLOW/ENTRUST/FAVORITE 仍要求其 `.all` 与 `businessAdmin` 同时成立；跟进写入 `requireCustomer`、咨询的现行读写/状态入口使用各自精确 `.own/.all` 及实际关系和围栏，和上述读取门存在不同。按用户纯角色原则记录剩余差异；未查询实际生产角色分配、不默认授予、不以本次3.3盘点擅改独立准入或冒称全域统一。见 [3.3 矩阵](../openspec/changes/archive/2026-12-28-align-customer-matching-boundaries/evidence/3.3-current-capability-inventory.md)。
 
-**2026-12-27 基线操作独立差异（3.3 实际盘点）**：现行 `AuthzOperationPolicy` 有26项签名 baseline，Auth 在当前登录/可信调用/ACTIVE/当前权限版本核实后即便快照空角色，也将其加入 context，不写为角色 snapshot grant。Customer `read/create/update.own/follow.read.own/follow.write.own/favorite.read.own/favorite.write.own/match.own` 为其中八项；`.all` 与 `customer.inquiry.*` 不是基线。实际同本人只列匹配 own 的签名请求可读跟进，并非匹配授予跟进，而是各自签名基线；原 owner/业务身份/原实际范围仍为领域门，跟进写另需 BROKER，实际资源不得由基线推出。与已确认纯角色原则的剩余区别单列待核，不在3.3改变策略、角色、真实用户或授权；未查生产分配。见 [3.3 矩阵](../openspec/changes/align-customer-matching-boundaries/evidence/3.3-current-capability-inventory.md)。
+**2026-12-27 基线操作独立差异（3.3 实际盘点）**：现行 `AuthzOperationPolicy` 有26项签名 baseline，Auth 在当前登录/可信调用/ACTIVE/当前权限版本核实后即便快照空角色，也将其加入 context，不写为角色 snapshot grant。Customer `read/create/update.own/follow.read.own/follow.write.own/favorite.read.own/favorite.write.own/match.own` 为其中八项；`.all` 与 `customer.inquiry.*` 不是基线。实际同本人只列匹配 own 的签名请求可读跟进，并非匹配授予跟进，而是各自签名基线；原 owner/业务身份/原实际范围仍为领域门，跟进写另需 BROKER，实际资源不得由基线推出。与已确认纯角色原则的剩余区别单列待核，不在3.3改变策略、角色、真实用户或授权；未查生产分配。见 [3.3 矩阵](../openspec/changes/archive/2026-12-28-align-customer-matching-boundaries/evidence/3.3-current-capability-inventory.md)。
 
 ## KI-297 [OPEN·P2] 房客匹配缺少明确的买方输入和空结果语义
 
@@ -2501,7 +2501,7 @@ Auth、Gateway Docker readiness 均为健康；运行容器实际装载的 Auth/
 
 **待处理**：依 LR-199 区分适用客户、待补充、真实零候选及来源失败，补充区间与单位约定；硬条件和结果分层由 KI-298 跟踪。
 
-**2026-12-27 现行边界**：现行旧管理 GET 已经核 `CustomerProfileRoleStore.requireBuyerMatchScope` 的真实 BUYER/CUSTOMER角色、来源与原范围；老同步分值列表仍兼容空列表语义。正式 `customer.listings.match` 已有明确硬条件、真实WAITING/NO_MATCH/MATCHED/FAILED及持久记录结果（2.1–3.2 已分层验证）。旧管理列表不得被当作新版完整完成凭证；本项保留旧兼容差异及未执行真实部署门，见 [3.3 矩阵](../openspec/changes/align-customer-matching-boundaries/evidence/3.3-current-capability-inventory.md)。
+**2026-12-27 现行边界**：现行旧管理 GET 已经核 `CustomerProfileRoleStore.requireBuyerMatchScope` 的真实 BUYER/CUSTOMER角色、来源与原范围；老同步分值列表仍兼容空列表语义。正式 `customer.listings.match` 已有明确硬条件、真实WAITING/NO_MATCH/MATCHED/FAILED及持久记录结果（2.1–3.2 已分层验证）。旧管理列表不得被当作新版完整完成凭证；本项保留旧兼容差异及未执行真实部署门，见 [3.3 矩阵](../openspec/changes/archive/2026-12-28-align-customer-matching-boundaries/evidence/3.3-current-capability-inventory.md)。
 
 ## KI-298 [OPEN·P1] 匹配评分可抵消预算、区域与明确户型硬条件
 
@@ -2511,7 +2511,7 @@ Auth、Gateway Docker readiness 均为健康；运行容器实际装载的 Auth/
 
 **待处理**：按 LR-199 先做必要硬筛选，再按完整符合与放宽分组排序；逐套保留实际条件与偏离说明。
 
-**2026-12-27 现行边界**：2.2–2.4 正式 typed 匹配已经真实分层验收硬条件筛选、当前房源事实复查和软偏好严格分组，3.1/3.2 原工作完成点按正式结果实际交付。旧 `CustomerManagementServiceImpl.matchListings` 的评分同步 GET 为兼容入口，不能据其分数代替正式结果；原旧字段未改，未执行目标实网，见 [3.3 矩阵](../openspec/changes/align-customer-matching-boundaries/evidence/3.3-current-capability-inventory.md)。
+**2026-12-27 现行边界**：2.2–2.4 正式 typed 匹配已经真实分层验收硬条件筛选、当前房源事实复查和软偏好严格分组，3.1/3.2 原工作完成点按正式结果实际交付。旧 `CustomerManagementServiceImpl.matchListings` 的评分同步 GET 为兼容入口，不能据其分数代替正式结果；原旧字段未改，未执行目标实网，见 [3.3 矩阵](../openspec/changes/archive/2026-12-28-align-customer-matching-boundaries/evidence/3.3-current-capability-inventory.md)。
 
 ## KI-299 [FIXED·P2] 经纪人账号缺少手机号字段和唯一约束
 
@@ -2519,7 +2519,7 @@ Auth、Gateway Docker readiness 均为健康；运行容器实际装载的 Auth/
 
 **影响**：新确认的经纪人手机号唯一规则尚无可执行的字段及输入契约。
 
-**修复与验收（2026-12-24）**：用户确认新经纪身份绑定须登记规范化手机号，老身份缺号不猜、可明确补登，真实解除经纪身份释放当前号码占用但保留历史，调店或同一 UCID 编号变化不释放。Auth 3120 受管独立资料表/唯一索引及私有变更历史，沿原业务身份具名管理权限、事务、审计和原身份历史，不改普通账号登录或买方/业主电话。原303→304及重复、fresh304真实四服务实际通过，见 [1.4 隔离实证](../openspec/changes/align-customer-matching-boundaries/evidence/1.4-broker-mobile-uniqueness.md)。本项实现及合成隔离验收关闭；实际目标历史补登和正式部署仍未执行，不宣称实际已有经纪人全量号码已补齐。
+**修复与验收（2026-12-24）**：用户确认新经纪身份绑定须登记规范化手机号，老身份缺号不猜、可明确补登，真实解除经纪身份释放当前号码占用但保留历史，调店或同一 UCID 编号变化不释放。Auth 3120 受管独立资料表/唯一索引及私有变更历史，沿原业务身份具名管理权限、事务、审计和原身份历史，不改普通账号登录或买方/业主电话。原303→304及重复、fresh304真实四服务实际通过，见 [1.4 隔离实证](../openspec/changes/archive/2026-12-28-align-customer-matching-boundaries/evidence/1.4-broker-mobile-uniqueness.md)。本项实现及合成隔离验收关闭；实际目标历史补登和正式部署仍未执行，不宣称实际已有经纪人全量号码已补齐。
 
 ## KI-300 [OPEN·P2] 买方客户缺少身份证身份及查重契约
 
@@ -2533,7 +2533,7 @@ Auth、Gateway Docker readiness 均为健康；运行容器实际装载的 Auth/
 
 **分段实施（2026-12-09）**：Customer 能由获权本人记录其已核对证件原件的明确声明，核对档案姓名、格式与校验码；保存唯一带密钥查重值、核实人和档案快照绑定，不存明文或图像。未授予现有角色默认权限，缺密钥或索引密钥变更都关闭写入。该回执不是外部实名认证，尚未支持双角色合并、身份补正或签约消费。
 
-**2026-12-24 用户确认与 1.3 实证**：允许普通档案无证先建，正式证件核验证据唯一；真实同证并发两无证档仅一份核验成功，原成功证据重放相同，原失败档仍待核证，不冒称第二正式身份。临时按组合查重并保持本人引用、共享电话异名、本人和受限同公司跨经纪补证关联、原资料及历史已实际验收 [1.3](../openspec/changes/align-customer-matching-boundaries/evidence/1.3-temporary-buyer-formal-identity.md)。统一正式登记 Schema（1.5）、多角色（1.6）、证件更正和目标部署仍独立保留，KI 保持 OPEN。
+**2026-12-24 用户确认与 1.3 实证**：允许普通档案无证先建，正式证件核验证据唯一；真实同证并发两无证档仅一份核验成功，原成功证据重放相同，原失败档仍待核证，不冒称第二正式身份。临时按组合查重并保持本人引用、共享电话异名、本人和受限同公司跨经纪补证关联、原资料及历史已实际验收 [1.3](../openspec/changes/archive/2026-12-28-align-customer-matching-boundaries/evidence/1.3-temporary-buyer-formal-identity.md)。统一正式登记 Schema（1.5）、多角色（1.6）、证件更正和目标部署仍独立保留，KI 保持 OPEN。
 
 ## KI-301 [OPEN·P1] 单值客户类型无法表达同一人员的买方与业主双角色
 
@@ -2559,11 +2559,11 @@ Auth、Gateway Docker readiness 均为健康；运行容器实际装载的 Auth/
 
 **待处理**：按 LR-202 在明确沟通结束后追加需求版本，保留当前投影兼容读取，并记录最终无变化、重复提交和版本冲突。按 LR-215，匹配前提示较新的获准需求，只用本轮确认的条件，归档后仍不能按登记时间自动挑选或泄露其他经纪人的需求。代码核查结论，未修改运行数据。
 
-**2026-12-27 部分收敛**：已实现 [4.1 正式初始基线和当前原会话运行态](../openspec/changes/align-customer-matching-boundaries/evidence/4.1-runtime-demand-and-formal-baseline.md)，真实当前旧档观察保留原始未知证据，原已有明确档案编辑同事务追加正式版本；同一会话多次结构修正不写客户档案或改正式指针。结束事件、提交回执、最终变更/无变化及重开差异仍待 4.2/4.3，KI-303 继续 OPEN；KI-304 既有 Memory 历史外发门不动。
+**2026-12-27 部分收敛**：已实现 [4.1 正式初始基线和当前原会话运行态](../openspec/changes/archive/2026-12-28-align-customer-matching-boundaries/evidence/4.1-runtime-demand-and-formal-baseline.md)，真实当前旧档观察保留原始未知证据，原已有明确档案编辑同事务追加正式版本；同一会话多次结构修正不写客户档案或改正式指针。结束事件、提交回执、最终变更/无变化及重开差异仍待 4.2/4.3，KI-303 继续 OPEN；KI-304 既有 Memory 历史外发门不动。
 
-**4.2 实施**：已在[结束落档与旧入口兼容](../openspec/changes/align-customer-matching-boundaries/evidence/4.2-formal-demand-closure.md)中覆盖明确结束、正式版本/指针/回执、无变化、重开、交接时撤销旧范围以及事务失败重试。KI-303 的跨历史最新版本提示与比对仍由 4.3 负责；不以当前结束回执代替历史版本授权。
+**4.2 实施**：已在[结束落档与旧入口兼容](../openspec/changes/archive/2026-12-28-align-customer-matching-boundaries/evidence/4.2-formal-demand-closure.md)中覆盖明确结束、正式版本/指针/回执、无变化、重开、交接时撤销旧范围以及事务失败重试。KI-303 的跨历史最新版本提示与比对仍由 4.3 负责；不以当前结束回执代替历史版本授权。
 
-**4.3 分层收敛**：原已确认正式版本变化、当前权限下旧会话历史、明确使用有效新版或本轮条件，以及下架资料仅作当前有权历史回看的验收通过；见 [4.3 实证](../openspec/changes/align-customer-matching-boundaries/evidence/4.3-authorized-matching-history.md)。本缺陷的原作者匹配及需求版本开发闭合；真实上线门禁和 KI-304、4.4/4.5 后续义务不因此取消。
+**4.3 分层收敛**：原已确认正式版本变化、当前权限下旧会话历史、明确使用有效新版或本轮条件，以及下架资料仅作当前有权历史回看的验收通过；见 [4.3 实证](../openspec/changes/archive/2026-12-28-align-customer-matching-boundaries/evidence/4.3-authorized-matching-history.md)。本缺陷的原作者匹配及需求版本开发闭合；真实上线门禁和 KI-304、4.4/4.5 后续义务不因此取消。
 
 ## KI-304 [OPEN·P1] 历史会话续接外部业务能力的持久来源交接链尚未接通
 
@@ -2573,7 +2573,7 @@ Auth、Gateway Docker readiness 均为健康；运行容器实际装载的 Auth/
 
 **待处理**：保留当前来源保护语义，完成精确来源、目标参与者、用途和版本绑定的导出与授权链，接通受权客户业务记录。验收旧会话恢复后实际发起领域委托，以及来源撤回、错目标、过期和重复调用的处理。
 
-**4.4 客户匹配分层收敛**：已完成[原匹配/正式需求的真实持久业务来源交接](../openspec/changes/align-customer-matching-boundaries/evidence/4.4-authorized-history-domain-export.md)，原入口独立批准后，通过现行 Memory 签名与持久 grant/export、Customer 真实业务源以及官方 SDK/H2 组合实测错目标、过期、撤回、原键、角色变版和个人偏好保护。客户匹配的本项开发闭环；本记录仍保留通用外部历史保护与其他领域无已验持久来源链的待处理事实，不代表开放任意历史外发、4.5 转交或通过真实部署门禁。
+**4.4 客户匹配分层收敛**：已完成[原匹配/正式需求的真实持久业务来源交接](../openspec/changes/archive/2026-12-28-align-customer-matching-boundaries/evidence/4.4-authorized-history-domain-export.md)，原入口独立批准后，通过现行 Memory 签名与持久 grant/export、Customer 真实业务源以及官方 SDK/H2 组合实测错目标、过期、撤回、原键、角色变版和个人偏好保护。客户匹配的本项开发闭环；本记录仍保留通用外部历史保护与其他领域无已验持久来源链的待处理事实，不代表开放任意历史外发、4.5 转交或通过真实部署门禁。
 
 ## KI-305 [OPEN·P1] 对比历史读取被价格或在售状态变化阻断
 
@@ -2605,7 +2605,7 @@ Auth、Gateway Docker readiness 均为健康；运行容器实际装载的 Auth/
 
 **后续分段（2026-12-09）**：房源域已接双方身份核验、签约主位、受限取消/退回/补正和当前版本读取。买方 HTTP 搜索和详情按数据库获批主位过滤，同时保留通用在售读取。已接受限的新预约后端写入口；已接默认关闭的签约批准，受权合成验证；过户已接本人提交文本、专门有权管理员确认当前版本并写独立办结事实；默认不启用，未接队列、附件、作废或下游营销。RAG 和房源 Agent 普通查询已使用相同资格；已有对话输出、真实预约入口、跨域历史联验与目标环境仍不算完成。
 
-**2026-12-27 3.3 盘点**：当前通用 `POST/GET /customers/{id}/follow-records` 的独立跟进权限、可选同客户咨询引用和说明型 SHOWING/VISIT 保持；结构化实际带看、正式签约、候补及过户各用既有独立事实/入口。候选与理由正式交付结束本次匹配，不产生咨询、跟进、实际带看或成交记录；后续业务生命周期不因此截断。本轮不重新勾选销售/经营专题，见 [3.3 矩阵](../openspec/changes/align-customer-matching-boundaries/evidence/3.3-current-capability-inventory.md)。
+**2026-12-27 3.3 盘点**：当前通用 `POST/GET /customers/{id}/follow-records` 的独立跟进权限、可选同客户咨询引用和说明型 SHOWING/VISIT 保持；结构化实际带看、正式签约、候补及过户各用既有独立事实/入口。候选与理由正式交付结束本次匹配，不产生咨询、跟进、实际带看或成交记录；后续业务生命周期不因此截断。本轮不重新勾选销售/经营专题，见 [3.3 矩阵](../openspec/changes/archive/2026-12-28-align-customer-matching-boundaries/evidence/3.3-current-capability-inventory.md)。
 
 ## KI-308 [OPEN·P1] 经营查询与排行缓存缺少本人及可信门店范围
 
@@ -2919,7 +2919,7 @@ Auth、Gateway Docker readiness 均为健康；运行容器实际装载的 Auth/
 **后续**：真实入口与目标环境仍待验；归档后可按本人临时引用回查原实际带看；房源可按本人临时引用只读回查预约和取消；客户侧已接补证后的独立预约 RPC 回查；新预约 RPC 已通过两 JVM 原生 Dubbo 联验；合并时间线仍分开标识实看与预约；临时逐套反馈现在支持原经纪人另行明确确认并回查，复用正式域版本规则，不改变历史归属、不随补证开放；证件更正及目标验收仍待接，不能跨经纪人放开读取或重复计数。关联 LR-214/282/295、买方任务 1.3、销售任务 1.2/1.3。
 
 
-**2026-12-24 1.3 实证**：真实隔离四服务走现行预约、取消、实看、本人正式关联和跨经纪专属窄归档，真实双方本人房源及正反来源约束、当前买方角色与原公司事实、原记录/编号/分页和同一登录撤权均通过。见 [1.3 证据](../openspec/changes/align-customer-matching-boundaries/evidence/1.3-temporary-buyer-formal-identity.md)。窄归档不授予对方档案及历史读取，旧公司未知或不符不猜；保留证件更正及真实目标部署门禁，KI 保持 OPEN。并不代替销售 1.2/1.3 的完整独立验收。
+**2026-12-24 1.3 实证**：真实隔离四服务走现行预约、取消、实看、本人正式关联和跨经纪专属窄归档，真实双方本人房源及正反来源约束、当前买方角色与原公司事实、原记录/编号/分页和同一登录撤权均通过。见 [1.3 证据](../openspec/changes/archive/2026-12-28-align-customer-matching-boundaries/evidence/1.3-temporary-buyer-formal-identity.md)。窄归档不授予对方档案及历史读取，旧公司未知或不符不猜；保留证件更正及真实目标部署门禁，KI 保持 OPEN。并不代替销售 1.2/1.3 的完整独立验收。
 
 ## KI-353 [FIXED·P1] 干净 MySQL 探针误用 CI 宿主机 socket
 
@@ -3392,4 +3392,4 @@ Auth、Gateway Docker readiness 均为健康；运行容器实际装载的 Auth/
 ## KI-414 [环境验收边界] Dot 独占原生网络初始化 EPERM，不是内存不足
 
 - **观察（2026-12-26）**：现有隔离回环初始化被执行环境拒绝，实际错误 `Cannot open netlink socket: Operation not permitted`（EPERM）。11:12 监督实测内存 9.7 GiB、可用 8.1 GiB，磁盘余量 5.8 GiB，不能据此归因于资源不足。旧环境曾成功不代表当前具备相同权限。
-- **决定与处理**：用户 11:04 明确取消本轮 1.11 原生 MySQL 隔离测试。不再反复重启或尝试原生部署，不降低原隔离要求，不改用共享/生产数据库；实际合法 H2、现有 HTTP 组件和域原方法分层核验。用户随后明确选择“接受分层验收，保留真实MySQL上线门禁”，1.11 可按该开发验收口径收口；未运行的原生、真实四域整案（含 >64/>256 大案、连续两案、撤权、恢复）及物理迁移仍是上线前必须执行的门禁，不得标作通过。详见 [1.11 分层验收证据](../openspec/changes/align-customer-matching-boundaries/evidence/1.11-formal-handoff-paged-controlled-evidence.md)。
+- **决定与处理**：用户 11:04 明确取消本轮 1.11 原生 MySQL 隔离测试。不再反复重启或尝试原生部署，不降低原隔离要求，不改用共享/生产数据库；实际合法 H2、现有 HTTP 组件和域原方法分层核验。用户随后明确选择“接受分层验收，保留真实MySQL上线门禁”，1.11 可按该开发验收口径收口；未运行的原生、真实四域整案（含 >64/>256 大案、连续两案、撤权、恢复）及物理迁移仍是上线前必须执行的门禁，不得标作通过。详见 [1.11 分层验收证据](../openspec/changes/archive/2026-12-28-align-customer-matching-boundaries/evidence/1.11-formal-handoff-paged-controlled-evidence.md)。

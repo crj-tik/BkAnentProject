@@ -206,14 +206,14 @@ public final class RagCanonicalHash {
             var q=check.query();
             var refs=q.refs().stream().map(x->List.of(x.listingRef().sourceSystem(),x.listingRef().sourceId(),x.revision(),x.contentHash())).toList();
             return hash(encode(check.history()?"rag.authorized-buyer-match-history-check.v1":"rag.authorized-buyer-match-record-check.v1",Arrays.asList(check.contractVersion(),check.requestId(),
-                    check.customerId(),check.matchOperation(),q.districtCode(),q.budgetUpperYuan(),q.cursor(),q.bedrooms(),q.livingRooms(),refs,
+                    check.customerId(),check.matchOperation(),q.districtCode(),q.budgetUpperYuan(),q.cursor(),q.bedrooms(),q.livingRooms(),q.projectKey()==null?refs:List.of("project:v1",q.projectKey(),refs),
                     check.authorizationEvidenceHash()),false));
         }
         if(request instanceof RagContextAuthorizedBuyerMatchReadRequest read){
             var q=read.query();
             var refs=q.refs().stream().map(x->List.of(x.listingRef().sourceSystem(),x.listingRef().sourceId(),x.revision(),x.contentHash())).toList();
             return hash(encode("rag.context-authorized-buyer-match-read.v1",Arrays.asList(read.contractVersion(),read.requestId(),
-                    read.customerId(),read.matchOperation(),q.districtCode(),q.budgetUpperYuan(),q.cursor(),q.bedrooms(),q.livingRooms(),refs,
+                    read.customerId(),read.matchOperation(),q.districtCode(),q.budgetUpperYuan(),q.cursor(),q.bedrooms(),q.livingRooms(),q.projectKey()==null?refs:List.of("project:v1",q.projectKey(),refs),
                     com.bkanent.common.authz.AuthzCanonicalHash.signedContextHash(read.authorizationContext()),
                     com.bkanent.common.authz.AuthzCanonicalHash.signedFreshnessHash(read.freshness())),false));
         }

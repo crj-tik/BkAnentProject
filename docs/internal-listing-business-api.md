@@ -79,7 +79,7 @@
 - **幂等**：`requestId` 同内容重试返回原咨询；不同内容拒绝。
 - 当前 `customer.follow.read.own/write.own`、`customer.match.own` 为既有签名基线操作（分别存在于当前 context，不是从彼此权限推导、也不是角色快照 grant），仍核实际原本人资源；跟进写另外要求真实 BROKER。非基线咨询操作和 `.all` 仍核实际精确角色授权与原业务范围。3.3 只记录该现行边界，不改变纯角色差异。
 - 咨询 ≠ 收藏 ≠ 成交：同一客户对同一房源可有多条独立咨询；浏览/查询房源不产生咨询。 通用跟进 SHOWING/VISIT 不等于正式实看，不隐式改咨询/交易或完成匹配。
-- 当前正式客源匹配与旧管理 `GET /customers/{id}/matched-listings` 分开：旧同步分值/理由列表保留兼容；正式匹配经 `customer.listings.match` 固定受签 SDK/原 Studio 工作、候选及理由或成功零候选实际记录后才完成。当前运行态/匹配原结果各由 `/customers/matching-runtime/{runId}`、`/customers/matching-records/{runId}` 配合原 `sessionId` 在实际当前授权下查询。现行真实权限、目录、阶段完成边界见 [3.3 盘点](../openspec/changes/align-customer-matching-boundaries/evidence/3.3-current-capability-inventory.md)。
+- 当前正式客源匹配与旧管理 `GET /customers/{id}/matched-listings` 分开：旧同步分值/理由列表保留兼容；正式匹配经 `customer.listings.match` 固定受签 SDK/原 Studio 工作、候选及理由或成功零候选实际记录后才完成。当前运行态/匹配原结果各由 `/customers/matching-runtime/{runId}`、`/customers/matching-records/{runId}` 配合原 `sessionId` 在实际当前授权下查询。现行真实权限、目录、阶段完成边界见 [3.3 盘点](../openspec/changes/archive/2026-12-28-align-customer-matching-boundaries/evidence/3.3-current-capability-inventory.md)。
 
 ## 6. 跨服务验证链路（内部 RPC）
 

@@ -10,9 +10,12 @@ public final class ListingBuyerMatchRead {
     public static final int MAX_PAGE=100;
     public static final int MAX_RECHECK=20;
     public record Query(String districtCode,String budgetUpperYuan,String cursor,Integer bedrooms,Integer livingRooms,
-                        List<Expected> refs) implements Serializable {
+                        List<Expected> refs,String projectKey) implements Serializable {
+        public Query(String districtCode,String budgetUpperYuan,String cursor,Integer bedrooms,Integer livingRooms,List<Expected> refs){
+            this(districtCode,budgetUpperYuan,cursor,bedrooms,livingRooms,refs,null);
+        }
         public Query {
-            if(districtCode==null||!districtCode.matches("[0-9]{6}")||budgetUpperYuan==null
+            if(projectKey!=null&&!projectKey.matches("[0-9a-f]{64}")||districtCode==null||!districtCode.matches("[0-9]{6}")||budgetUpperYuan==null
                     ||!budgetUpperYuan.matches("(?:[1-9][0-9]{0,13}(?:\\.[0-9]{1,2})?|0\\.(?:0[1-9]|[1-9][0-9]?))")
                     ||new BigDecimal(budgetUpperYuan).signum()<=0||cursor!=null&&(cursor.length()>512||cursor.isBlank())
                     ||bedrooms!=null&&bedrooms<0||livingRooms!=null&&livingRooms<0)throw invalid();
