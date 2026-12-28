@@ -1070,9 +1070,13 @@ INSERT INTO bk_customer.customer_temporary_actual_viewing_trip VALUES
 INSERT INTO bk_customer.customer_temporary_actual_viewing_item
  (trip_id,ordinal_no,listing_id,verified_listing_version,occurred_ms,time_basis,intention,liked,concerns,next_step) VALUES
     (@trip,1,71,3,100,'BEFORE_SIGNING_APPROVAL','original',NULL,NULL,NULL);
-INSERT INTO bk_customer.customer_temporary_actual_viewing_feedback VALUES
+INSERT INTO bk_customer.customer_temporary_actual_viewing_feedback
+ (revision_id,trip_id,listing_id,feedback_version,confirmed_by_user_id,broker_id,confirmed_ms,request_id,
+  intention,liked,concerns,next_step) VALUES
     (@rev,@trip,71,1,21,41,300,@cmd,NULL,'confirmed',NULL,NULL);
-INSERT INTO bk_customer.customer_temporary_actual_viewing_feedback VALUES
+INSERT INTO bk_customer.customer_temporary_actual_viewing_feedback
+ (revision_id,trip_id,listing_id,feedback_version,confirmed_by_user_id,broker_id,confirmed_ms,request_id,
+  intention,liked,concerns,next_step) VALUES
     (UUID(),@trip,71,2,21,41,400,@cmd,NULL,'duplicate should not modify original',NULL,NULL)
 ON DUPLICATE KEY UPDATE revision_id=revision_id;
 SELECT COUNT(*) FROM bk_customer.customer_temporary_actual_viewing_feedback f
@@ -1101,12 +1105,18 @@ INSERT INTO bk_customer.customer_actual_viewing_trip VALUES
 INSERT INTO bk_customer.customer_actual_viewing_item
  (trip_id,ordinal_no,listing_id,source_inquiry_id,checked_listing_version,occurred_ms,intention,liked,concerns,next_step)
  VALUES (@trip,1,71,111,'3',100,'original',NULL,NULL,NULL);
-INSERT INTO bk_customer.customer_actual_viewing_feedback VALUES
+INSERT INTO bk_customer.customer_actual_viewing_feedback
+ (revision_id,trip_id,listing_id,feedback_version,confirmed_by_user_id,broker_id,confirmed_ms,request_id,
+  intention,liked,concerns,next_step) VALUES
     (@rev,@trip,71,1,21,41,300,@cmd,NULL,'confirmed',NULL,NULL);
-INSERT INTO bk_customer.customer_actual_viewing_feedback VALUES
+INSERT INTO bk_customer.customer_actual_viewing_feedback
+ (revision_id,trip_id,listing_id,feedback_version,confirmed_by_user_id,broker_id,confirmed_ms,request_id,
+  intention,liked,concerns,next_step) VALUES
     (UUID(),@trip,71,2,21,41,400,@cmd,NULL,'duplicate should not modify original',NULL,NULL)
 ON DUPLICATE KEY UPDATE revision_id=revision_id;
-INSERT INTO bk_customer.customer_actual_viewing_feedback VALUES
+INSERT INTO bk_customer.customer_actual_viewing_feedback
+ (revision_id,trip_id,listing_id,feedback_version,confirmed_by_user_id,broker_id,confirmed_ms,request_id,
+  intention,liked,concerns,next_step) VALUES
     (UUID(),@trip,71,2,21,41,400,UUID(),NULL,NULL,NULL,NULL);
 SELECT COUNT(*) FROM bk_customer.customer_actual_viewing_feedback WHERE trip_id=@trip;
 SELECT COUNT(*) FROM bk_customer.customer_actual_viewing_feedback f

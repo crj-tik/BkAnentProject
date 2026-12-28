@@ -260,6 +260,13 @@ def main() -> None:
         if len(re.findall(r"(?m)^SELECT\b", check)) != 1:
             fail(f"schema check must return exactly one scalar result: {check_path}")
 
+    # 这些事实表允许向后兼容的 nullable 扩列；真实 MySQL 夹具须显式列旧字段，不能依赖当前列数。
+    source = (ROOT / "scripts/deploy/check-isolated-mysql-init.sh").read_text(encoding="utf-8")
+    implicit = re.search(r"(?i)\bINSERT\s+(?:IGNORE\s+)?INTO\s+(?:bk_customer\.)?"
+                         r"customer_(?:temporary_)?actual_viewing_(?:item|feedback)\s*VALUES\b", source)
+    if implicit:
+        fail("viewing fixture must use explicit columns after additive migrations: " + implicit.group())
+    print("OK: viewing fixture uses explicit columns for versioned actual facts and feedback")
     print(f"OK: {len(rows)} manifest entries, all targets and canonical SHA-256 values verified")
 
 
