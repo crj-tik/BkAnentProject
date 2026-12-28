@@ -99,13 +99,16 @@ final class ListingHrPendingSigning {
                 digest(found.version()+"\n"+String.join("\n",f)));
     }
     record Admitted(Origin origin,String draft,String closedApplication){ }
-    List<Admitted> bounded(Target t,ListingHrRegisteredProperty properties){return bounded(t,properties,null);}
+    List<Admitted> bounded(Target t,ListingHrRegisteredProperty properties){return bounded(t,properties,null,Set.of());}
     List<Admitted> boundedPage(Target t,ListingHrRegisteredProperty properties,List<String> selected){
         if(selected==null||selected.isEmpty()||selected.size()>HrHandoffJdbcPages.PAGE_SIZE
                 ||!selected.equals(selected.stream().distinct().sorted().toList()))throw conflict();
-        return bounded(t,properties,selected);
+        return bounded(t,properties,selected,Set.of());
     }
-    private List<Admitted> bounded(Target t,ListingHrRegisteredProperty properties,List<String> selected){
+    List<Admitted> boundedExceptConsumed(Target t,ListingHrRegisteredProperty properties,Set<String> consumed){
+        return bounded(t,properties,null,consumed);
+    }
+    private List<Admitted> bounded(Target t,ListingHrRegisteredProperty properties,List<String> selected,Set<String> consumed){
         var args=new ArrayList<Object>(List.of(t.source().outgoing(),t.source().outgoing(),t.source().outgoing()));
         var filter=selected==null?"":" AND r.signing_id IN ("+String.join(",",Collections.nCopies(selected.size(),"?"))+")";
         if(selected!=null)args.addAll(selected);
@@ -150,7 +153,7 @@ final class ListingHrPendingSigning {
         for(var h:previous){
             var c=chain(Long.parseLong(h[0]),UUID.fromString(h[1]),false);
             if(c==null)throw conflict();
-            if(c.head().current()==t.source().outgoing()&&exact.stream().noneMatch(x->x.origin().signing().toString().equals(h[1])))throw conflict();
+            if(!consumed.contains(h[1])&&c.head().current()==t.source().outgoing()&&exact.stream().noneMatch(x->x.origin().signing().toString().equals(h[1])))throw conflict();
             successors.requireComplete(c.head());
         }
         return exact.stream().sorted(Comparator.comparingLong(x->x.origin().listing())).toList();
@@ -238,6 +241,13 @@ final class ListingHrPendingSigning {
         var root=new ListingHrSuccessorHandler.Member(Kind.PENDING_SIGNING,signing.toString(),listing,base.exact(),base.version(),base.target(),
             signing,base.outgoing(),broker.get(0),base.store(),base.receiver(),base.broker(),base.source(),base.prepared(),base.effect());
         return successors.chain(root,lock);
+    }
+    ListingHrSuccessorHandler.Member inherited(long listing,UUID signing,long company){
+        var original=find(listing,signing,false);if(original==null)return null;
+        if(original.company()!=company||original.effect()==null)throw conflict();
+        var c=chain(listing,signing,false);
+        if(c==null||c.pending()!=null)throw conflict();
+        successors.requireComplete(c.head());return c.head();
     }
     private Handler find(long listing,UUID signing,boolean lock){
         var rows=jdbc.query("""

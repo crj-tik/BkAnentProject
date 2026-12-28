@@ -129,6 +129,23 @@ final class ListingHrReturnedSigning {
                    AND e.actor_user_id=? AND o.broker_id=? AND o.company_id=? AND o.current_store_org_id=? AND o.verified_at_epoch>0
                 """,r.ref().toString(),r.version(),r.effect(),actor,broker,receipt.eventId(),receipt.signingId(),actor,broker,r.company(),r.store())!=1)throw conflict();
     }
+    ListingHrSuccessorHandler.Member inherited(long listing,UUID signing,long company){
+        var r=lookup(listing,signing,false);if(r==null)return null;
+        if(company!=r.company()||r.effect()==null)throw conflict();
+        // 已退回的合同只能在接手人真实补正后进入审批办结。同案受控确认绝不能挪给另一份合同。
+        var n=jdbc.queryForObject("""
+            SELECT COUNT(*) FROM listing_hr_returned_signing_continuation k JOIN listing_signing_revision v ON
+              v.event_id=k.event_id AND v.signing_id=k.signing_id AND v.listing_id=? AND v.action='RESUBMIT' AND v.actor_user_id=k.actual_actor
+            JOIN listing_signing_approval a ON a.signing_id=v.signing_id AND a.listing_id=v.listing_id AND a.hold_id=v.hold_id AND v.revision_after<=a.facts_revision
+            JOIN listing_transfer_completion completed ON completed.signing_id=a.signing_id AND completed.listing_id=a.listing_id AND completed.approval_id=a.approval_id
+              AND completed.hold_id=a.hold_id AND completed.signing_revision=a.revision_after
+            WHERE k.signing_id=? AND k.case_ref=? AND k.version_no=? AND k.effect_id=? AND k.actual_actor=? AND k.actual_broker=?
+            """,Long.class,listing,signing.toString(),r.ref().toString(),r.version(),r.effect(),r.recipient(),r.recipientBroker());
+        if(n==null||n<1)throw conflict();
+        var m=new ListingHrSuccessorHandler.Member(ListingHrEffectMembership.Kind.RETURNED_SIGNING,signing.toString(),listing,
+          r.ref(),r.version(),r.target(),signing,r.original(),r.originalBroker(),r.store(),r.recipient(),r.recipientBroker(),r.source(),r.prepared(),r.effect());
+        new ListingHrSuccessorHandler(jdbc,central,keyId,marketing,key,clock).requireComplete(m);return m;
+    }
     private Row lookup(long listing,UUID signing,boolean lock){
         var rows=jdbc.query("""
                 SELECT case_ref,version_no,target_digest,company_id,original_store,original_actor,original_broker,next_actor,next_broker,

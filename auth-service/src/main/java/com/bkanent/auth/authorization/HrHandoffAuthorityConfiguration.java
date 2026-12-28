@@ -187,7 +187,7 @@ class HrHandoffAuthorityConfiguration {
     static void requireRecipientOperations(Target scope,List<FamilyCut> cuts,java.util.function.Predicate<String> allowed,boolean originalListingRead){
         var covered=cuts.stream().filter(f->!f.items().isEmpty())
                 .map(FamilyCut::family).collect(java.util.stream.Collectors.toSet());
-        if (covered.contains(Family.LISTING_APPOINTMENTS_AND_OTHER_WORK)&&!originalListingRead)throw denied();
+
         var required=java.util.EnumSet.noneOf(Family.class);
         required.addAll(covered);
         if(required.remove(Family.MARKETING_CONFIRM)){
@@ -201,13 +201,21 @@ class HrHandoffAuthorityConfiguration {
         var work=cuts.stream()
                 .filter(familyCut->familyCut.family()==Family.LISTING_APPOINTMENTS_AND_OTHER_WORK).findFirst().orElseThrow();
         var waitlistItems=new java.util.HashSet<String>();
+        int commissionSides=0;
         for(var witness:work.storeDraftLinks()){
+            if(witness.equals(HrHandoffStoreDraftJoin.commissionWitness(witness.item()))){
+                waitlistItems.add(witness.item());commissionSides++;
+                requireAll(allowed,"listing.commission.read.own","listing.commission.confirm.own","listing.commission.issue.own");
+                continue;
+            }
             var mode=HrHandoffStoreDraftJoin.signingWaitlistMode(witness);
             if(mode==null)continue;
             waitlistItems.add(witness.item());
             requireAll(allowed,
                     com.bkanent.common.authz.SigningWaitlistQualification.buyerOperations(mode).toArray(String[]::new));
         }
+        // 纯佣金侧不授予房源或预约读取；混合原成员保留原门禁。
+        if(covered.contains(Family.LISTING_APPOINTMENTS_AND_OTHER_WORK)&&commissionSides!=work.items().size()&&!originalListingRead)throw denied();
         // 仍给原预约及其他既有成员所需权限；纯候补不以预约操作作为授权借口。
         if(!waitlistItems.isEmpty()&&work.items().size()==waitlistItems.size())
             required.remove(Family.LISTING_APPOINTMENTS_AND_OTHER_WORK);

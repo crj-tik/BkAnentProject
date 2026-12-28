@@ -38,6 +38,9 @@ public class ListingSigningCollaborationService {
     @org.springframework.beans.factory.annotation.Autowired(required=false)
     void bindWaitlist(ListingSigningWaitlist actual){waitlist=actual;}
     private ListingCollaborationRegistrationDayStoreProvenance registrationDayStore;
+    private ListingCommissionTerms commissionTerms;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindListingCommissionTerms(ListingCommissionTerms value){commissionTerms=value;}
     private ListingHrCollaborationOrigin hrOriginal;
     private ListingHrCollaborationBuyer hrBuyer;
     private ListingHrPendingSigning hrRegisteredPending;
@@ -279,7 +282,7 @@ public class ListingSigningCollaborationService {
             });
             if (previous != null) return previous;
             // 日票只属于卖方这次提交；既有资格与两侧本人确切确认始终独立复核。
-            target = dayTarget(check, facts, draftId, signingId, holdId);
+            target = dayTarget(check, facts, draftId, signingId, holdId,commissionTerms!=null&&commissionTerms.freezeEnabled());
             prepared = source.prepare(target);
         }
         var dayProof = prepared;
@@ -288,6 +291,7 @@ public class ListingSigningCollaborationService {
             lockRegistration(check, true);
             var old = replayOrAssertNew(check.row(), input.requestId(), facts.hash());
             if (old != null) return old;
+            if(commissionTerms!=null)commissionTerms.requireDayProof(dayProof);
             if(waitlist==null)ListingSigningWaitlist.failIfDisabledWithActiveOrders(jdbc,listingId);
             if(!Objects.equals(promoted,waitlistPromotion(check)))throw conflict();
             var row = check.row();
@@ -308,14 +312,27 @@ public class ListingSigningCollaborationService {
                         VALUES (?,?,?)
                         """, id.toString(), signing.id(), INVITATION_VERSION);
                 if(check.hr()!=null)hrBuyer.persistRegistration(check.hr(),check.currentBuyer(),signing.id());
+                boolean commissionFrozen=false;
                 if (dayProof != null) {
                     source.recordInRegistration(dayProof, frozenTarget, row.seller(), row.sellerBroker(),
                             check.grant().receipt().companyId(), input.requestId());
+                    if(commissionTerms!=null && commissionTerms.freezeEnabled()){
+                        var ticket=dayProof.receipt();
+                        long buyerActor=check.hr()==null?row.buyer():check.hr().receiver();
+                        long buyerBroker=check.grant().receipt().buyerBrokerId();
+                        // 买侧必须取实际登记时本人日票；邀请当时的归属不是佣金来源。
+                        if(!ticket.target().hasBuyer()||ticket.target().buyerActor()!=buyerActor
+                                ||ticket.target().buyerBroker()!=buyerBroker||ticket.buyerAttributed()==null)throw conflict();
+                        commissionFrozen=commissionTerms.freeze(listingId,signing.id(),signing.hold(),check.grant().receipt().companyId(),
+                                ticket.day(),buyerActor,buyerBroker,ticket.buyerAttributed(),row.seller(),row.sellerBroker(),
+                                ticket.attributed(),facts.price(),facts.hash(),ticket.signature(),signing.registered());
+                    }
                 }
                 // 写入耗时过长时回滚，不留下内部草稿、登记或主位中的任一部分。
                 requireRegistrationCheck(true);
                 checkPair(check.grant().receipt(), check.actor(), true);
                 if (clock.millis() >= row.expires() || Instant.now().getEpochSecond() >= check.verifiedUntil()) throw expired();
+                if(commissionFrozen)source.requireCurrent(dayProof,frozenTarget);
                 return new FormalReceipt(id, listingId, signing.id(), signing.hold(), 1,
                         Instant.ofEpochMilli(signing.registered()), "PENDING_REVIEW");
             } catch (DuplicateKeyException race) {
@@ -356,7 +373,7 @@ public class ListingSigningCollaborationService {
     }
 
     private static ListingCollaborationRegistrationDayStoreReceipt.Target dayTarget(RegistrationCheck checked,
-            ListingSigningRegistrationService.Facts facts, UUID draft, UUID signing, UUID hold) {
+            ListingSigningRegistrationService.Facts facts, UUID draft, UUID signing, UUID hold, boolean freeze) {
         var row = checked.row();
         String invitation = hash("dual-registration-invitation:v1\n" + row.id() + ":" + row.listing() + ":"
                 + row.listingVersion() + ":" + row.seller() + ":" + row.buyer() + ":" + row.sellerBroker() + ":"
@@ -364,6 +381,9 @@ public class ListingSigningCollaborationService {
         String confirmations = hash("dual-registration-party-confirmations:v1\n" + confirmationDigest(checked.seller())
                 + "\n" + confirmationDigest(checked.buyer())
                 +(checked.hr()==null?"":"\n"+ListingHrCollaborationBuyer.commitment(checked.hr(),checked.currentBuyer())));
+        if(freeze)return new ListingCollaborationRegistrationDayStoreReceipt.Target(row.listing(),row.listingVersion(),row.id(),
+                INVITATION_VERSION,draft,signing,hold,invitation,HexFormat.of().formatHex(facts.hash()),confirmations,
+                checked.hr()==null?row.buyer():checked.hr().receiver(),checked.grant().receipt().buyerBrokerId());
         return new ListingCollaborationRegistrationDayStoreReceipt.Target(row.listing(), row.listingVersion(), row.id(),
                 INVITATION_VERSION, draft, signing, hold, invitation, HexFormat.of().formatHex(facts.hash()), confirmations);
     }

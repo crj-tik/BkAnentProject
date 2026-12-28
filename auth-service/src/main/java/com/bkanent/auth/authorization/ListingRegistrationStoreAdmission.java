@@ -419,9 +419,32 @@ public final class ListingRegistrationStoreAdmission {
                 // 不从归属推定授权，也不能借当下 Auth 的不同门店范围为本次操作放行。
                 Long activeStore = current.businessIdentities().get("STORE");
                 if (activeStore != null && activeStore != result.current().business()) throw denied();
+                WorkStoreDayAttribution.Result buyerResult=null;
+                long deadline=Math.min(result.until(),observed.plusSeconds(5).getEpochSecond());
+                if(target.hasBuyer()) {
+                    // 买方取本次真实经办（Listing 已核双方事实），以相同的原签名登记日核独立身份和作业门店。
+                    // 既非邀请时快照也非现时门店回推；调店当日的首个可信任职为业绩归属。
+                    long buyerActor=target.buyerActor(), buyerBroker=target.buyerBroker();
+                    if(buyerActor==actor || buyerBroker==broker
+                            || !Long.valueOf(result.current().business()).equals(current.businessIdentities().get("STORE"))
+                            || !Long.valueOf(result.current().organization()).equals(current.businessIdentities().get(AuthzContract.ORG_STORE_IDENTITY))
+                            || !repository.hasUniqueCurrentStore(actor,company,result.current().organization(),observed)) throw denied();
+                    var buyer=repository.snapshot(buyerActor,observed).orElseThrow(ListingRegistrationStoreAdmission::denied);
+                    if(!"ACTIVE".equals(buyer.status()) || !company.equals(buyer.businessIdentities().get(AuthzContract.COMPANY_IDENTITY))
+                            || !Long.valueOf(buyerBroker).equals(buyer.businessIdentities().get("BROKER"))
+                            || !buyer.permissions().containsAll(com.bkanent.common.authz.SigningRegistrationQualification.BUYER_OPERATIONS)) throw denied();
+                    buyerResult=new WorkStoreDayAttribution(repository).read(buyerActor,company,
+                            Instant.ofEpochSecond(original.issuedAtEpochSecond()),observed);
+                    if(!result.day().equals(buyerResult.day())
+                            || !Long.valueOf(buyerResult.current().business()).equals(buyer.businessIdentities().get("STORE"))
+                            || !Long.valueOf(buyerResult.current().organization()).equals(buyer.businessIdentities().get(AuthzContract.ORG_STORE_IDENTITY))
+                            || !repository.hasUniqueCurrentStore(buyerActor,company,buyerResult.current().organization(),observed)) throw denied();
+                    deadline=Math.min(deadline,buyerResult.until());
+                    if(buyer.grantDeadline()!=null)deadline=Math.min(deadline,buyer.grantDeadline().getEpochSecond());
+                }
                 return ListingCollaborationRegistrationDayStoreReceipt.issue(target, ingress, original, proof, actor, company, broker,
-                        result.day(), result.attributed(), result.current(), clock.instant(),
-                        Math.min(result.until(), observed.plusSeconds(5).getEpochSecond()), keyId, key);
+                        result.day(), result.attributed(), result.current(),buyerResult==null?null:buyerResult.attributed(),
+                        buyerResult==null?null:buyerResult.current(),clock.instant(),deadline,keyId,key);
             });
         }
     }

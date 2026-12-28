@@ -94,13 +94,16 @@ final class ListingHrReturnedTransfer {
                 HrHandoffCompletionEvidence.digest(hit.commitment()+"\n"+String.join("\n",f)));
     }
     record Admitted(Origin origin,String draft,String closedApplication) {}
-    List<Admitted> bounded(Target t,ListingHrRegisteredProperty property){return bounded(t,property,null);}
+    List<Admitted> bounded(Target t,ListingHrRegisteredProperty property){return bounded(t,property,null,Set.of());}
     List<Admitted> boundedPage(Target t,ListingHrRegisteredProperty property,List<String> selected){
         if(selected==null||selected.isEmpty()||selected.size()>HrHandoffJdbcPages.PAGE_SIZE
                 ||!selected.equals(selected.stream().distinct().sorted().toList()))throw conflict();
-        return bounded(t,property,selected);
+        return bounded(t,property,selected,Set.of());
     }
-    private List<Admitted> bounded(Target t,ListingHrRegisteredProperty property,List<String> selected) {
+    List<Admitted> boundedExceptConsumed(Target t,ListingHrRegisteredProperty property,Set<String> consumed){
+        return bounded(t,property,null,consumed);
+    }
+    private List<Admitted> bounded(Target t,ListingHrRegisteredProperty property,List<String> selected,Set<String> consumed) {
         var args=new java.util.ArrayList<Object>(List.of(t.source().outgoing(),t.source().outgoing(),t.source().outgoing()));
         var exactFilter=selected==null?"":" AND s.signing_id IN ("+String.join(",",java.util.Collections.nCopies(selected.size(),"?"))+")";
         if(selected!=null)args.addAll(selected);
@@ -138,7 +141,7 @@ final class ListingHrReturnedTransfer {
             """,(r,n)->new String[]{r.getString(1),r.getString(2)},t.source().outgoing(),t.source().outgoing());
         for(var h:previous){
             var c=chain(Long.parseLong(h[0]),h[1],false);if(c==null)throw conflict();
-            if(c.head().current()==t.source().outgoing()&&exact.stream().noneMatch(x->x.origin().signing().equals(h[1])))throw conflict();
+            if(!consumed.contains(h[1])&&c.head().current()==t.source().outgoing()&&exact.stream().noneMatch(x->x.origin().signing().equals(h[1])))throw conflict();
             successors.requireComplete(c.head());
         }
         return List.copyOf(exact);
@@ -261,6 +264,13 @@ final class ListingHrReturnedTransfer {
         var root=new ListingHrSuccessorHandler.Member(ListingHrEffectMembership.Kind.RETURNED_TRANSFER,signing,listing,h.caseRef(),h.version(),h.target(),
             UUID.fromString(signing),h.originalActor(),h.originalBroker(),h.store(),h.actor(),h.broker(),h.sourceDigest(),h.preparedId(),h.effect());
         return successors.chain(root,lock);
+    }
+    ListingHrSuccessorHandler.Member inherited(long listing,String signing,long company,String approval,String hold,long revision){
+        var original=base(listing,signing,false);if(original==null)return null;
+        if(original.company()!=company||original.effect()==null||!original.approval().equals(approval)||!original.hold().equals(hold)
+           ||original.registrationRevision()!=revision)throw conflict();
+        var c=chain(listing,signing,false);if(c==null||c.pending()!=null)throw conflict();
+        successors.requireComplete(c.head());return c.head();
     }
     private Handler base(long listing,String signing,boolean lock) {
         var found=jdbc.query("""

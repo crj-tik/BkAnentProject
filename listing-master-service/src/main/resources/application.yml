@@ -49,6 +49,16 @@ dubbo:
     protocol: dubbo
 
 listing:
+  commission:
+    # 仅目标环境的真实单经纪/双经纪登记日店证据齐备时启用冻结。
+    freeze-enabled: ${LISTING_COMMISSION_FREEZE_ENABLED:false}
+    # 目标多实例使用同一个安全注入的 32 字节 Base64 游标密钥；不写仓库。
+    cursor-key: ${LISTING_COMMISSION_CURSOR_KEY:}
+    review:
+      # 独立当前店核验，目标环境具备可信入口、公钥ACL及专用私钥后启用。
+      enabled: ${LISTING_COMMISSION_REVIEW_ENABLED:false}
+      auth-key-id: ${LISTING_COMMISSION_REVIEW_AUTH_KEY_ID:listing-commission-review-current}
+      auth-private-key-file: ${LISTING_COMMISSION_REVIEW_AUTH_PRIVATE_KEY_FILE:}
   customer-verify:
     key-id: ${LISTING_CUSTOMER_VERIFY_KEY_ID:customer-verify-current}
     signing-secret: ${LISTING_CUSTOMER_VERIFY_SIGNING_SECRET:}

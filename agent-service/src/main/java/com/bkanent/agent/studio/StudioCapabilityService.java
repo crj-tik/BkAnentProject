@@ -21,8 +21,16 @@ public class StudioCapabilityService {
         List<Map<String, Object>> result = new ArrayList<>();
         boolean listingDiscovered = domains.contains("listing"), customerDiscovered = domains.contains("customer");
         var listings = capability("listings", "房源与客户匹配", "查找房源、比较差异，围绕真实需求做选择。", "找房与客户", "/tools/listings", listingDiscovered, "客户需求、区域与预算");
-        if (listingDiscovered && (signedPermissions.contains("listing.read") || signedPermissions.contains("listing.read.all")))
-            listings.put("directOperations", List.of("READ"));
+        if (listingDiscovered) {
+            // 佣金本人能力与经理核查分离；发现服务或管理员身份均不产生业务权限。
+            List<String> operations=new ArrayList<>();
+            if(signedPermissions.contains("listing.read")||signedPermissions.contains("listing.read.all"))operations.add("READ");
+            if(signedPermissions.contains("listing.commission.read.own"))operations.add("COMMISSION_READ");
+            if(signedPermissions.containsAll(List.of("listing.commission.read.own","listing.commission.confirm.own")))operations.add("COMMISSION_CONFIRM");
+            if(signedPermissions.containsAll(List.of("listing.commission.read.own","listing.commission.issue.own")))operations.add("COMMISSION_ISSUE");
+            if(signedStore!=null&&signedStore>0&&signedPermissions.contains("listing.commission.issue.review.store"))operations.add("COMMISSION_ISSUE_REVIEW");
+            listings.put("directOperations",List.copyOf(operations));
+        }
         result.add(listings);
         var customers = capability("customers", "客户与跟进", "核对需求、跟进、收藏和业主委托。", "找房与客户", "/tools/customers", customerDiscovered, "客户档案与业务经纪人");
         if (customerDiscovered) {

@@ -28,7 +28,7 @@ final class ListingHrPartialPreparation {
                             case "APPOINTMENT","PENDING_SIGNING","RETURNED_TRANSFER" -> {
                                 if(ids.size()<2)throw missing();resource=ids.get(0)+":"+ids.get(1);
                             }
-                            case "WAITLIST" -> {if(ids.size()<2)throw missing();resource=ids.get(1);}
+                            case "WAITLIST","COMMISSION_SIDE" -> {if(ids.size()<2)throw missing();resource=ids.get(1);}
                             default -> throw missing();
                         }
                         return List.of(new HrHandoffLocalPartialPreparation.Resource(kind,resource));

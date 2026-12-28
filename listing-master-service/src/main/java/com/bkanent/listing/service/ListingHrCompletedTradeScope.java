@@ -26,13 +26,18 @@ final class ListingHrCompletedTradeScope {
     private record Completion(long listing,long version,String id,long transferred,String draft,String submission,
                               long saleVersion,long broker,String content,String sign,String transfer,String status) { }
 
-    List<Closed> closed(Target t,boolean committed){return closed(t,committed,null);}
-    List<Closed> closedPage(Target t,List<Long> selected){
+    List<Closed> closed(Target t,boolean committed){return closed(t,committed,null,Set.of());}
+    List<Closed> closedPage(Target t,List<Long> selected){return closedPageExcludingConsumed(t,selected,Set.of());}
+    List<Closed> closedPageExcludingConsumed(Target t,List<Long> selected,Set<String> excludedCompletions){
         if(selected==null||selected.isEmpty()||selected.size()>HrHandoffJdbcPages.PAGE_SIZE
                 ||selected.stream().anyMatch(id->id==null||id<=0)||!selected.equals(selected.stream().distinct().sorted().toList()))throw unknown();
-        return closed(t,false,selected);
+        return closed(t,false,selected,excludedCompletions);
     }
-    private List<Closed> closed(Target t,boolean committed,List<Long> selected){
+    List<Closed> closedExcludingConsumed(Target t,boolean committed,Set<String> excludedCompletions){
+        return closed(t,committed,null,excludedCompletions);
+    }
+    private record Raw(long listing,Long store,String completion){}
+    private List<Closed> closed(Target t,boolean committed,List<Long> selected,Set<String> excludedCompletions){
         if(t==null||!TransactionSynchronizationManager.isActualTransactionActive()
                 ||(!Integer.valueOf(java.sql.Connection.TRANSACTION_SERIALIZABLE).equals(TransactionSynchronizationManager.getCurrentTransactionIsolationLevel())
                    &&(committed||!com.bkanent.common.authz.HrHandoffReadSnapshot.isActiveReadOnly(jdbc))))
@@ -43,14 +48,16 @@ final class ListingHrCompletedTradeScope {
         if(selected!=null)args.addAll(selected);
         // 用真实完成行枚举，不依赖 SOLD；确认原完成时不会改挂牌状态。只有一笔真实相交证才可从未完成族中剔除历史。
         var raw=com.bkanent.common.authz.HrHandoffJdbcPages.query(jdbc,"""
-            SELECT l.id,o.current_store_org_id FROM listing_info l
+            SELECT l.id,o.current_store_org_id,c.completion_id FROM listing_info l
             JOIN listing_transfer_completion c ON c.listing_id=l.id
             LEFT JOIN listing_registration_day_store_origin o ON o.listing_id=l.id AND o.actor_user_id=l.owner_user_id
               AND o.company_id=? AND o.broker_id=l.broker_id AND o.listing_version=0 AND o.current_membership_id>0
               AND o.current_mapping_version>0 AND o.verified_at_epoch>0 AND CHAR_LENGTH(o.receipt_digest)=64
             WHERE l.owner_user_id=?
-            """+filter+" ORDER BY l.id /* HR_PAGE */",(r,n)->new AbstractMap.SimpleImmutableEntry<>(r.getLong(1),r.getObject(2,Long.class)),args.toArray());
-        if(raw.stream().map(Map.Entry::getKey).distinct().count()!=raw.size())throw unknown();
+            """+filter+" ORDER BY l.id /* HR_PAGE */",(r,n)->new Raw(r.getLong(1),r.getObject(2,Long.class),r.getString(3)),args.toArray());
+        // 仅排除已逐笔核实消耗且无须再办的原成交；同房新交易的唯一检查保持不变。
+        var remaining=raw.stream().filter(x->!excludedCompletions.contains(x.completion())).toList();
+        if(remaining.stream().map(Raw::listing).distinct().count()!=remaining.size())throw unknown();
         var prior=leafReceiptCandidates(t,selected);var out=new ArrayList<Closed>();
         var transferred=new HashSet<Long>();
         for(var old:prior){
@@ -61,10 +68,10 @@ final class ListingHrCompletedTradeScope {
             var admitted=verifyOriginal(t,old.listing(),author,committed,old);
             out.add(admitted);
         }
-        for(var candidate:raw){
-            if(candidate.getValue()==null||candidate.getValue()<=0)throw unknown();
-            if(candidate.getValue()!=store||transferred.contains(candidate.getKey()))continue;
-            out.add(verifyOriginal(t,candidate.getKey(),actor,committed,null));
+        for(var candidate:remaining){
+            if(candidate.store()==null||candidate.store()<=0)throw unknown();
+            if(candidate.store()!=store||transferred.contains(candidate.listing()))continue;
+            out.add(verifyOriginal(t,candidate.listing(),actor,committed,null));
         }
         if(out.stream().map(Closed::listing).distinct().count()!=out.size()
                 ||selected!=null&&!out.stream().map(Closed::listing).sorted().toList().equals(selected))throw unknown();

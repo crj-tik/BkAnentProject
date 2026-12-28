@@ -113,9 +113,23 @@ public final class ListingSingleSigningSubmissionDayStoreProvenance {
         ticket.verify(target, authorization, original.binding(), original.credentialDigest(), prepared.proof, receiptKeys, clock.instant());
     }
 
+    /** 佣金冻结/金额版本实际落库后的最终守门；仅本地重验本事务原签短票，不重新向 Auth 申请。 */
+    public void requireCurrent(Prepared prepared, ListingSingleSigningSubmissionDayStoreReceipt.Target target) {
+        if (prepared == null) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        if (!TransactionSynchronizationManager.isActualTransactionActive()
+                || !TransactionSynchronizationManager.hasResource(Objects.requireNonNull(jdbc.getDataSource()))) {
+            throw new IllegalStateException("最终日店短票必须在原签约事务内验核");
+        }
+        var authorization = AuthzRequestScope.requireCurrent();
+        var original = AuthzRequestScope.requireOriginalIngress();
+        prepared.receipt.verify(target, authorization, original.binding(), original.credentialDigest(),
+                prepared.proof, receiptKeys, clock.instant());
+    }
+
     public static final class Prepared {
         private final ListingSingleSigningSubmissionDayStoreReceipt receipt;
         private final CallerProof proof;
+        ListingSingleSigningSubmissionDayStoreReceipt receipt() { return receipt; }
 
         private Prepared(ListingSingleSigningSubmissionDayStoreReceipt receipt, CallerProof proof) {
             this.receipt = receipt;

@@ -16,6 +16,7 @@ import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -928,7 +929,11 @@ class WorkStoreMembershipHistoryTest {
         var localStart = ListingRegistrationDayStoreReceipt.dayStart(ListingRegistrationDayStoreReceipt.businessDate(actual));
         Assumptions.assumeTrue(actual.isAfter(localStart.plusSeconds(1)));
         orgClockForSignedFixture(localStart);
-        jdbc.update("INSERT INTO auth_user_business_identity(user_id,identity_type,identity_id) VALUES (1,'BROKER',901)");
+        clock.set(localStart.minusSeconds(110));
+        org.addPrimaryMember(admin,103,2);
+        clock.set(localStart.plusSeconds(1));
+        org.movePrimaryMember(admin,103,2,101);
+        jdbc.update("INSERT INTO auth_user_business_identity(user_id,identity_type,identity_id) VALUES (1,'BROKER',901),(2,'BROKER',902)");
         clock.set(actual);
         var permissions = ListingCollaborationRegistrationDayStoreReceipt.REQUIRED_OPERATIONS;
         for (String permission : permissions) {
@@ -936,6 +941,13 @@ class WorkStoreMembershipHistoryTest {
             jdbc.update("INSERT INTO auth_role_permission VALUES(20,?)", permission);
         }
         jdbc.update("INSERT INTO auth_user_role(user_id,role_id,active) VALUES(1,20,1)");
+        for(String permission:SigningRegistrationQualification.BUYER_OPERATIONS) {
+            if(jdbc.queryForObject("SELECT COUNT(*) FROM auth_permission WHERE permission_code=?",Integer.class,permission)==0)
+                jdbc.update("INSERT INTO auth_permission(permission_code,domain,operation,active,version) VALUES (?,'fixture','fixture',1,5)",permission);
+            jdbc.update("INSERT INTO auth_role_permission VALUES(10,?)",permission);
+        }
+        jdbc.update("INSERT INTO auth_user_role(user_id,role_id,active) VALUES(2,10,1)");
+        jdbc.update("UPDATE auth_authorization_policy SET role_only_mode=1");
         var state = repository.snapshot(1, actual).orElseThrow();
         var identities = state.businessIdentities();
         var generator = java.security.KeyPairGenerator.getInstance("Ed25519");
@@ -984,6 +996,44 @@ class WorkStoreMembershipHistoryTest {
                 java.util.Map.of("receipt", receipts.getPublic()), actual));
         assertEquals(AuthzErrorCode.REPLAY_DETECTED, assertThrows(AuthzException.class,
                 () -> source.checkAndIssueCollaborationRegistration(target, binding, digest, ingress, holder, "receipt", receipts.getPrivate())).code());
+        // 双方登记日各自使用日首真实门店，同日两位经纪均调店，不让现店或邀请日代替。
+        assertFalse(target.hasBuyer());assertNull(receipt.buyerAttributed());assertNull(receipt.buyerCurrent());
+        var both=new ListingCollaborationRegistrationDayStoreReceipt.Target(target.listing(),target.version(),target.collaboration(),
+                target.collaborationVersion(),target.draft(),target.signing(),target.hold(),target.invitationDigest(),target.declarationsDigest(),
+                target.partyProofDigest(),2L,902L);
+        var bothProof=collaborationRegistrationServiceProof(both,ingress,binding,operation,listing);
+        var dual=source.checkAndIssueCollaborationRegistration(both,binding,digest,ingress,bothProof,"receipt",receipts.getPrivate());
+        dual.verify(both,ingress,binding,digest,bothProof,Map.of("receipt",receipts.getPublic()),actual);
+        assertEquals(501,dual.attributed().business());assertEquals(502,dual.current().business());
+        assertEquals(503,dual.buyerAttributed().business());assertEquals(501,dual.buyerCurrent().business());
+        assertNotEquals(receipt.requestHash(),dual.requestHash());
+        assertThrows(AuthzException.class,()->receipt.verify(both,ingress,binding,digest,bothProof,Map.of("receipt",receipts.getPublic()),actual));
+        var altered=new ListingCollaborationRegistrationDayStoreReceipt(dual.actor(),dual.company(),dual.broker(),dual.day(),dual.target(),
+                dual.attributed(),dual.current(),dual.requestHash(),dual.proofHash(),dual.keyId(),dual.issuedAt(),dual.expiresAt(),dual.signature(),
+                dual.buyerCurrent(),dual.buyerAttributed());
+        assertThrows(AuthzException.class,()->altered.verify(both,ingress,binding,digest,bothProof,Map.of("receipt",receipts.getPublic()),actual));
+        var changedBuyer=new ListingCollaborationRegistrationDayStoreReceipt.Target(target.listing(),target.version(),target.collaboration(),
+                target.collaborationVersion(),target.draft(),target.signing(),target.hold(),target.invitationDigest(),target.declarationsDigest(),
+                target.partyProofDigest(),2L,999L);
+        assertThrows(AuthzException.class,()->dual.verify(changedBuyer,ingress,binding,digest,bothProof,Map.of("receipt",receipts.getPublic()),actual));
+        var unknownBuyerProof=collaborationRegistrationServiceProof(changedBuyer,ingress,binding,operation,listing);
+        assertThrows(AuthzException.class,()->source.checkAndIssueCollaborationRegistration(changedBuyer,binding,digest,ingress,unknownBuyerProof,"receipt",receipts.getPrivate()));
+        var sameBuyer=new ListingCollaborationRegistrationDayStoreReceipt.Target(target.listing(),target.version(),target.collaboration(),
+                target.collaborationVersion(),target.draft(),target.signing(),target.hold(),target.invitationDigest(),target.declarationsDigest(),
+                target.partyProofDigest(),1L,901L);
+        var sameProof=collaborationRegistrationServiceProof(sameBuyer,ingress,binding,operation,listing);
+        assertThrows(AuthzException.class,()->source.checkAndIssueCollaborationRegistration(sameBuyer,binding,digest,ingress,sameProof,"receipt",receipts.getPrivate()));
+        // 买方角色的实际授权有效期更短时，双侧证明不得持有更久。
+        jdbc.update("UPDATE auth_user_role SET valid_until=? WHERE user_id=2 AND role_id=10",java.sql.Timestamp.from(actual.plusSeconds(2)));
+        var shortProof=collaborationRegistrationServiceProof(both,ingress,binding,operation,listing);
+        var shorter=source.checkAndIssueCollaborationRegistration(both,binding,digest,ingress,shortProof,"receipt",receipts.getPrivate());
+        assertTrue(shorter.expiresAt()<=actual.plusSeconds(2).getEpochSecond());
+        jdbc.update("UPDATE auth_user_role SET valid_until=NULL WHERE user_id=2 AND role_id=10");
+        jdbc.update("UPDATE user_account SET business_admin=1 WHERE id=2");
+        jdbc.update("UPDATE auth_user_role SET active=0 WHERE user_id=2 AND role_id=10");
+        var removedProof=collaborationRegistrationServiceProof(both,ingress,binding,operation,listing);
+        assertThrows(AuthzException.class,()->source.checkAndIssueCollaborationRegistration(both,binding,digest,ingress,removedProof,"receipt",receipts.getPrivate()));
+        System.out.println("SIGNED_DUAL_COLLABORATION_REGISTRATION_DISTINCT_DAY_STORE_ROLE_AND_DEADLINE_OK");
     }
 
     private CallerProof collaborationRegistrationServiceProof(ListingCollaborationRegistrationDayStoreReceipt.Target target, AuthzResponse ingress,
@@ -992,6 +1042,109 @@ class WorkStoreMembershipHistoryTest {
         return AuthzSignature.sign(new CallerProof(ListingRegistrationStoreReceipt.CALLER, "auth-service", op,
                 java.util.UUID.randomUUID().toString(), ListingCollaborationRegistrationDayStoreReceipt.callerHash(target, ingress, binding),
                 nonce(), now, now + 15, AuthzContract.ALGORITHM, "listing", null), listing.getPrivate());
+    }
+
+    @Test void commissionManagerProofUsesExplicitRoleAndCurrentNotOriginalStore() throws Exception {
+        Instant actual=Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        var day=ListingRegistrationDayStoreReceipt.dayStart(ListingRegistrationDayStoreReceipt.businessDate(actual));
+        Assumptions.assumeTrue(actual.isAfter(day.plusSeconds(3)));
+        clock.set(day.minusSeconds(60));
+        org.addPrimaryMember(admin,101,1);
+        org.addPrimaryMember(admin,102,2);
+        clock.set(day.plusSeconds(1));
+        org.movePrimaryMember(admin,101,1,102);
+        jdbc.update("INSERT INTO auth_user_business_identity(user_id,identity_type,identity_id) VALUES(1,'BROKER',901)");
+        String op=ListingCommissionReviewStoreReceipt.OPERATION;
+        jdbc.update("INSERT INTO auth_permission(permission_code,domain,operation,active,version) VALUES (?,'listing','fixture',1,5)",op);
+        jdbc.update("INSERT INTO auth_role_permission VALUES (10,?)",op);
+        jdbc.update("INSERT INTO auth_user_role(user_id,role_id,active) VALUES(2,10,1)");
+        jdbc.update("UPDATE auth_authorization_policy SET role_only_mode=1");
+        clock.set(actual);
+        var manager=repository.snapshot(2,actual).orElseThrow();
+        var generator=java.security.KeyPairGenerator.getInstance("Ed25519");
+        var issuer=generator.generateKeyPair();var listing=generator.generateKeyPair();
+        var tokenProps=new AuthTokenProperties();tokenProps.setSecret("isolated-commission-manager-test-secret");
+        var tokens=new AuthTokenService(tokenProps,new InMemoryTokenRevocationStore());tokens.initialize();
+        var authConfig=new com.bkanent.auth.config.AuthAuthorizationProperties(){
+            @Override public java.security.PrivateKey signingKey(){return issuer.getPrivate();}
+        };
+        authConfig.setResponseKeyId("commission-authority");
+        authConfig.setResponsePublicKey(com.bkanent.common.security.ServiceIdentityCrypto.encodePublicKey(issuer.getPublic()));
+        var trusted=new com.bkanent.auth.config.AuthAuthorizationProperties.TrustedCaller();
+        trusted.setService(ListingCommissionReviewStoreReceipt.CALLER);
+        trusted.setPublicKey(com.bkanent.common.security.ServiceIdentityCrypto.encodePublicKey(listing.getPublic()));
+        trusted.setAudiences(java.util.Set.of(ListingCommissionReviewStoreReceipt.CALLER));
+        trusted.setOperations(java.util.Set.of(ListingCommissionReviewStoreReceipt.RPC.name()));
+        trusted.setPermissionCodes(java.util.Set.of(op));
+        authConfig.setTrustedCallers(Map.of("commission-listing",trusted));
+        var provider=new com.bkanent.auth.rpc.AuthAuthorizationRpcServiceImpl(tokens,repository,authConfig,clock);
+        String commissionId=java.util.UUID.randomUUID().toString(), audience=ListingCommissionReviewStoreReceipt.CALLER;
+        var target=new ListingCommissionReviewStoreReceipt.Target(commissionId,3,"a".repeat(64),1,901,100);
+        String path="/listings/commissions/"+commissionId+"/review-issue/v1";
+        long now=actual.getEpochSecond();
+        String credential=AuthzCanonicalHash.credentialDigest("isolated-commission-review"),body="b".repeat(64);
+        var original=new RequestBinding("gateway",audience,"POST",path,path,List.of(),"commission-command",null,null,body,body,nonce(),now,now+30);
+        var snap=AuthzSignature.sign(new AuthorizationSnapshot("2",manager.permissionRevision(),manager.catalogVersion(),manager.businessAdmin(),
+                manager.permissions(),null,manager.businessIdentities(),AuthzContract.ALGORITHM,"commission-authority",null),issuer.getPrivate());
+        String digest=AuthzCanonicalHash.snapshotHash(snap);
+        var context=AuthzSignature.sign(new AuthorizationContext("2",manager.permissionRevision(),manager.credentialEpoch(),digest,
+                AuthzOperationPolicy.contextOperations(manager.permissions()),audience,original.requestId(),null,null,body,
+                AuthzCanonicalHash.resolveRequestHashFromDigest(credential,original),original.nonce(),now,now+30,now+30,
+                manager.businessIdentities(),AuthzContract.ALGORITHM,"commission-authority",null),issuer.getPrivate());
+        var fresh=AuthzSignature.sign(new AuthzFreshness("2",manager.permissionRevision(),manager.credentialEpoch(),AuthorizationStatus.ACTIVE,
+                digest,now,now+25,original.nonce(),AuthzContract.ALGORITHM,"commission-authority",null),issuer.getPrivate());
+        var ingress=new AuthzResponse(snap,context,fresh);
+        var proof=commissionProof(target,ingress,original,ListingCommissionReviewStoreReceipt.RPC,listing);
+        var receipt=provider.checkListingCommissionReviewStore(target,original,credential,ingress,proof);
+        receipt.verify(target,ingress,original,credential,proof,Map.of("commission-authority",issuer.getPublic()),actual);
+        assertEquals(102,receipt.storeOrg());assertEquals(502,receipt.storeBusiness()); // 原冻结归属101不用于管理
+        assertEquals(2,receipt.manager());assertEquals(100,receipt.company());
+        assertThrows(AuthzException.class,()->provider.checkListingCommissionReviewStore(target,original,credential,ingress,proof));
+        var wrongVersion=new ListingCommissionReviewStoreReceipt.Target(commissionId,4,target.commissionDataHash(),1,901,100);
+        assertThrows(AuthzException.class,()->receipt.verify(wrongVersion,ingress,original,credential,proof,Map.of("commission-authority",issuer.getPublic()),actual));
+        var changedId=new ListingCommissionReviewStoreReceipt.Target(java.util.UUID.randomUUID().toString(),3,target.commissionDataHash(),1,901,100);
+        var changedIdProof=commissionProof(changedId,ingress,original,ListingCommissionReviewStoreReceipt.RPC,listing);
+        assertThrows(AuthzException.class,()->provider.checkListingCommissionReviewStore(changedId,original,credential,ingress,changedIdProof));
+        var wrongBroker=new ListingCommissionReviewStoreReceipt.Target(commissionId,3,target.commissionDataHash(),1,999,100);
+        assertThrows(AuthzException.class,()->provider.checkListingCommissionReviewStore(wrongBroker,original,credential,ingress,
+                commissionProof(wrongBroker,ingress,original,ListingCommissionReviewStoreReceipt.RPC,listing)));
+        var wrongCompany=new ListingCommissionReviewStoreReceipt.Target(commissionId,3,target.commissionDataHash(),1,901,200);
+        assertThrows(AuthzException.class,()->provider.checkListingCommissionReviewStore(wrongCompany,original,credential,ingress,
+                commissionProof(wrongCompany,ingress,original,ListingCommissionReviewStoreReceipt.RPC,listing)));
+        var self=new ListingCommissionReviewStoreReceipt.Target(commissionId,3,target.commissionDataHash(),2,902,100);
+        assertThrows(AuthzException.class,()->provider.checkListingCommissionReviewStore(self,original,credential,ingress,
+                commissionProof(self,ingress,original,ListingCommissionReviewStoreReceipt.RPC,listing)));
+        var borrowed=commissionProof(target,ingress,original,AuthzRpcOperation.CHECK_CUSTOMER_VIEWING_ANOMALY,listing);
+        assertThrows(AuthzException.class,()->provider.checkListingCommissionReviewStore(target,original,credential,ingress,borrowed));
+        trusted.setPermissionCodes(java.util.Set.of("customer.viewing.anomaly.read.exact"));
+        assertThrows(AuthzException.class,()->provider.checkListingCommissionReviewStore(target,original,credential,ingress,
+                commissionProof(target,ingress,original,ListingCommissionReviewStoreReceipt.RPC,listing)));
+        trusted.setPermissionCodes(java.util.Set.of(op));
+        jdbc.update("UPDATE auth_user_role SET valid_until=? WHERE user_id=2 AND role_id=10",Timestamp.from(actual.plusSeconds(2)));
+        var shortReceipt=provider.checkListingCommissionReviewStore(target,original,credential,ingress,
+                commissionProof(target,ingress,original,ListingCommissionReviewStoreReceipt.RPC,listing));
+        assertTrue(shortReceipt.expiresAt()<=now+2);
+        jdbc.update("UPDATE auth_user_role SET valid_until=NULL WHERE user_id=2 AND role_id=10");
+        jdbc.update("UPDATE user_account SET business_admin=1 WHERE id=2");
+        jdbc.update("UPDATE auth_user_role SET active=0 WHERE user_id=2 AND role_id=10");
+        assertThrows(AuthzException.class,()->provider.checkListingCommissionReviewStore(target,original,credential,ingress,
+                commissionProof(target,ingress,original,ListingCommissionReviewStoreReceipt.RPC,listing)));
+        jdbc.update("UPDATE auth_user_role SET active=1 WHERE user_id=2 AND role_id=10");
+        jdbc.update("UPDATE auth_authorization_policy SET role_only_mode=0");
+        clock.set(actual.plusSeconds(1));
+        org.movePrimaryMember(admin,102,1,103);
+        jdbc.update("UPDATE auth_authorization_policy SET role_only_mode=1");
+        assertThrows(AuthzException.class,()->provider.checkListingCommissionReviewStore(target,original,credential,ingress,
+                commissionProof(target,ingress,original,ListingCommissionReviewStoreReceipt.RPC,listing)));
+        System.out.println("SIGNED_COMMISSION_MANAGER_CURRENT_STORE_EXACT_ROLE_REVOKE_AND_DUBBO_POLICY_OK");
+    }
+
+    private CallerProof commissionProof(ListingCommissionReviewStoreReceipt.Target target,AuthzResponse ingress,
+            RequestBinding original,AuthzRpcOperation operation,java.security.KeyPair key) {
+        long now=clock.instant().getEpochSecond();
+        return AuthzSignature.sign(new CallerProof(ListingCommissionReviewStoreReceipt.CALLER,"auth-service",operation,
+                java.util.UUID.randomUUID().toString(),ListingCommissionReviewStoreReceipt.callerHash(target,ingress,original),
+                nonce(),now,now+5,AuthzContract.ALGORITHM,"commission-listing",null),key.getPrivate());
     }
 
     @Test void signedFirstTransferUsesMorningStoreAndRejectsBorrowedCommand() throws Exception {

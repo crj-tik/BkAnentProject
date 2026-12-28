@@ -30,6 +30,11 @@ class StudioCapabilityServiceTest {
         assertThat(capability(onlyProfile,"customers").get("directOperations")).isEqualTo(List.of("READ"));
         assertThat(capability(onlyProfile,"listings").get("directOperations")).isEqualTo(List.of());
         assertThat(capability(service.list(true,null,List.of()),"customers").get("directOperations")).isEqualTo(List.of());
+        assertThat(capability(service.list(true,23L,List.of()),"listings").get("directOperations")).isEqualTo(List.of());
+        assertThat(capability(service.list(false,23L,List.of("listing.commission.issue.review.store")),"listings").get("directOperations")).isEqualTo(List.of("COMMISSION_ISSUE_REVIEW"));
+        assertThat(capability(service.list(false,null,List.of("listing.commission.issue.review.store")),"listings").get("directOperations")).isEqualTo(List.of());
+        assertThat(capability(service.list(false,null,List.of("listing.commission.confirm.own")),"listings").get("directOperations")).isEqualTo(List.of());
+        assertThat(capability(service.list(false,null,List.of("listing.commission.read.own","listing.commission.confirm.own","listing.commission.issue.own")),"listings").get("directOperations")).isEqualTo(List.of("COMMISSION_READ","COMMISSION_CONFIRM","COMMISSION_ISSUE"));
         when(registry.listDescriptors()).thenReturn(List.of());
         var undiscovered=capability(service.list(false,null,List.of("customer.read","customer.entrust.expiring.read")),"customers");
         assertThat(undiscovered.get("availability")).isEqualTo("UNKNOWN");

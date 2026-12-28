@@ -10,6 +10,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 /** 绑定本案实际单项效果与域聚合回执；不证明整域覆盖或授权。 */
 final class ListingHrEffectMembership {
     enum Kind {
+        COMMISSION_SIDE("listing_hr_commission_handler","commission_id"),
         SIGNING_WAITLIST("listing_hr_waitlist_handler","waitlist_id"),
         REGISTERED_PROPERTY("listing_hr_registered_property_handler","property_ref"),
         TRADE_COMPLETION_EVIDENCE("listing_hr_completed_trade_receipt","local_ref"),
@@ -95,36 +96,40 @@ final class ListingHrEffectMembership {
         return jdbc.queryForList("SELECT "+col+" FROM listing_hr_successor_handler WHERE member_id=? AND listing_id=? AND case_ref=? AND version_no=? AND target_digest=? AND member_kind=? FOR UPDATE",
                 String.class,args[0],args[1],args[2],args[3],args[4],m.kind().name()).equals(List.of(m.effect()));
     }
+    private String pagedTable(Kind kind){
+        // 原通用表的类型约束不放宽；新侧使用相同中央页和资源证，只分开物理关联。
+        return kind==Kind.COMMISSION_SIDE?"listing_hr_commission_page_member":"listing_hr_paged_member";
+    }
     void recordPagedPrepared(Target t,HrHandoffCompletionEvidence.Item item,Member prepared){
         writable();if(item==null||!physical(t,prepared,true))throw conflict();
         if(jdbc.update("""
-               INSERT INTO listing_hr_paged_member(case_ref,version_no,item_ref,member_kind,listing_id,member_id,prepared_id)
+               INSERT INTO %s(case_ref,version_no,item_ref,member_kind,listing_id,member_id,prepared_id)
                VALUES(?,?,?,?,?,?,?)
-               """,t.source().caseRef().toString(),t.version(),item.opaqueRef(),prepared.kind().name(),prepared.listing(),prepared.item().toString(),prepared.effect())!=1)
+               """.formatted(pagedTable(prepared.kind())),t.source().caseRef().toString(),t.version(),item.opaqueRef(),prepared.kind().name(),prepared.listing(),prepared.item().toString(),prepared.effect())!=1)
             throw conflict();
     }
     void recordPagedEffect(Target t,HrHandoffCompletionEvidence.Item item,Member effect){
         writable();if(item==null||!physical(t,effect,false))throw conflict();
         if(jdbc.update("""
-               UPDATE listing_hr_paged_member SET effect_id=? WHERE case_ref=? AND version_no=? AND item_ref=? AND member_kind=? AND listing_id=?
+               UPDATE %s SET effect_id=? WHERE case_ref=? AND version_no=? AND item_ref=? AND member_kind=? AND listing_id=?
                   AND member_id=? AND effect_id IS NULL
-               """,effect.effect(),t.source().caseRef().toString(),t.version(),item.opaqueRef(),effect.kind().name(),effect.listing(),effect.item().toString())!=1)
+               """.formatted(pagedTable(effect.kind())),effect.effect(),t.source().caseRef().toString(),t.version(),item.opaqueRef(),effect.kind().name(),effect.listing(),effect.item().toString())!=1)
             throw conflict();
     }
     private String requirePaged(UUID c,long v,String target,Member m,boolean preparing){
         var sql=preparing?"""
-            SELECT h.prepared_receipt FROM listing_hr_paged_member p JOIN hr_final_prepare_scope h
+            SELECT h.prepared_receipt FROM %s p JOIN hr_final_prepare_scope h
                 ON h.case_ref=p.case_ref AND h.version_no=p.version_no
             WHERE p.case_ref=? AND p.version_no=? AND h.target_digest=? AND p.member_kind=? AND p.listing_id=? AND p.member_id=?
                AND p.prepared_id=? AND h.prepared_receipt IS NOT NULL
             """:"""
-            SELECT h.effect_receipt FROM listing_hr_paged_member p JOIN hr_committed_scope h
+            SELECT h.effect_receipt FROM %s p JOIN hr_committed_scope h
                 ON h.case_ref=p.case_ref AND h.version_no=p.version_no
             WHERE p.case_ref=? AND p.version_no=? AND h.target_digest=? AND p.member_kind=? AND p.listing_id=? AND p.member_id=?
                AND p.effect_id=? AND h.effect_receipt IS NOT NULL
             """;
         try{
-            var rows=jdbc.queryForList(sql,String.class,c.toString(),v,target,m.kind().name(),m.listing(),m.item().toString(),m.effect());
+            var rows=jdbc.queryForList(sql.formatted(pagedTable(m.kind())),String.class,c.toString(),v,target,m.kind().name(),m.listing(),m.item().toString(),m.effect());
             if(rows.size()!=1||!hash(rows.get(0)))throw conflict();return rows.get(0);
         }catch(org.springframework.dao.DataAccessException unavailable){throw conflict();}
     }

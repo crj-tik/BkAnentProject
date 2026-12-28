@@ -27,6 +27,9 @@ public class ListingTransferCompletionService {
     public static final String TERMINATE = "listing.transfer.terminate";
     private static final String COMPLETED = "TRANSFER_COMPLETED";
     private final JdbcTemplate jdbc;
+    private ListingCommissionService commission;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindListingCommissionService(ListingCommissionService value){commission=value;}
     private ListingHrReturnedTransfer hrReturned;
     @org.springframework.beans.factory.annotation.Autowired(required=false)
     void bindHrReturnedTransfer(ListingHrReturnedTransfer actual) { hrReturned=actual; }
@@ -173,6 +176,8 @@ public class ListingTransferCompletionService {
             authorizeCompletion();
             authorizeApproved(listing, signing, owner);
             ListingTransferAuthorityHistory.record(jdbc,ListingTransferAuthorityHistory.Action.COMPLETE,receipt.completionId(),listing,id,now);
+            // 实际办结事件同事务生成两侧账；重复旧回执不再生成，后续确认才进入业绩。
+            if(commission!=null)commission.recordCompletion(listing,id,receipt.completionId());
             return receipt;
         }));
     }

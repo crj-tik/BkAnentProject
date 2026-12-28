@@ -39,12 +39,14 @@ final class ListingHrVacantDomain {
     private final ListingHrPendingSigning pending;
     private ListingHrCompletedTradeScope completedTrade;
     private ListingHrWaitlistResponsibility waitlist;
+    private ListingHrCommissionResponsibility commissions;
+    void bindCommissions(ListingHrCommissionResponsibility value){commissions=Objects.requireNonNull(value);}
     void bindWaitlist(ListingHrWaitlistResponsibility candidate){waitlist=Objects.requireNonNull(candidate);}
     void bindCompletedTrade(ListingHrCompletedTradeScope source){completedTrade=Objects.requireNonNull(source);}
     record Appointment(long listing,UUID id,long planned,String version) {
         Item item(Target t){return new Item(ListingHrAppointmentResponsibility.formalItem(t,listing,id),version);}
     }
-    record Cut(List<FamilyCut> families,List<Appointment> appointments,List<ListingHrRegisteredProperty.Property> properties,List<ListingHrReturnedTransfer.Admitted> transfers,List<ListingHrPendingSigning.Admitted> signings,Set<Long> signedHouses,List<ListingHrCompletedTradeScope.Closed> completed,List<ListingHrWaitlistResponsibility.Candidate> waitlist){ }
+    record Cut(List<FamilyCut> families,List<Appointment> appointments,List<ListingHrRegisteredProperty.Property> properties,List<ListingHrReturnedTransfer.Admitted> transfers,List<ListingHrPendingSigning.Admitted> signings,Set<Long> signedHouses,List<ListingHrCompletedTradeScope.Closed> completed,List<ListingHrWaitlistResponsibility.Candidate> waitlist,List<ListingHrCommissionResponsibility.Candidate> commissions){ }
     // 后台物理定位仍以原域真实条目编码为准，不另外设计房源/签约身份。
     static Item returnedTransferItem(Target t,ListingHrReturnedTransfer.Admitted x){
         return new Item(ListingHrScopeAdmission.digest("listing-hr-returned-transfer:v1\n"+HrHandoffCompletionEvidence.caseKey(t.source(),t.originalStore())+"\n"+x.origin().signing()),x.origin().commitment());
@@ -123,10 +125,16 @@ final class ListingHrVacantDomain {
         // 无法确定旧经纪号或旧 owner 的任何原件不能被过滤为零。
         if(exists("SELECT 1 FROM listing_info WHERE owner_user_id IS NULL"))throw missing();
         var candidateOrders=!hasWaitlistStorage()?List.<ListingHrWaitlistResponsibility.Candidate>of():waitlist.bounded(t,sourceRead);
+        var withCommission=commissions!=null&&commissions.installed();
+        var consumed=withCommission?ListingCommissionClosedOrigins.read(jdbc,t,property):List.<ListingCommissionClosedOrigins.Handled>of();
+        var pendingFees=!withCommission?List.<ListingHrCommissionResponsibility.Candidate>of():commissions.bounded(t,sourceRead);
         var originalSingle=waitlist==null||!hasWaitlistStorage()?List.<String>of():waitlist.retainedOrigins(t,SigningWaitlistQualification.Mode.SINGLE);
         var originalDual=waitlist==null||!hasWaitlistStorage()?List.<String>of():waitlist.retainedOrigins(t,SigningWaitlistQualification.Mode.DUAL);
-        var transfers=returned==null?List.<ListingHrReturnedTransfer.Admitted>of():returned.bounded(t,property);
-        var signings=pending==null?List.<ListingHrPendingSigning.Admitted>of():pending.bounded(t,property);
+        var exactClosed=consumed.stream().map(ListingCommissionClosedOrigins.Handled::signing).collect(java.util.stream.Collectors.toSet());
+        var transfers=returned==null?List.<ListingHrReturnedTransfer.Admitted>of():returned.boundedExceptConsumed(t,property,
+            !withCommission?Set.of():commissions.consumedHandlers(actor,exactClosed,"RETURNED_TRANSFER"));
+        var signings=pending==null?List.<ListingHrPendingSigning.Admitted>of():pending.boundedExceptConsumed(t,property,
+            !withCommission?Set.of():commissions.consumedHandlers(actor,exactClosed,"PENDING_SIGNING"));
         var signedHouses=new HashSet<Long>();
         var signedDrafts=new ArrayList<String>();
         // 同挂牌真实主位最多一个；重复/重叠不是两项有效授权。
@@ -138,16 +146,23 @@ final class ListingHrVacantDomain {
             if(!signedHouses.add(item.origin().listing())||signedDrafts.contains(item.draft()))throw missing();
             signedDrafts.add(item.draft());
         }
-        var completed=completedTrade==null?List.<ListingHrCompletedTradeScope.Closed>of():completedTrade.closed(t,committed);
+        var completed=completedTrade==null?List.<ListingHrCompletedTradeScope.Closed>of():completedTrade.closedExcludingConsumed(t,committed,consumed.stream().map(ListingCommissionClosedOrigins.Handled::completion).collect(java.util.stream.Collectors.toSet()));
         for(var item:completed){
             if(!signedHouses.add(item.listing())||signedDrafts.contains(item.draft()))throw missing();
             signedDrafts.add(item.draft());
+        }
+        for(var history:consumed){
+            // 旧成交作废不是新的主位；草稿仍按实际签约唯一核对，同房可有后续独立周期。
+            if((!history.voided()&&!signedHouses.add(history.listing()))||signedDrafts.contains(history.draft()))throw missing();
+            signedDrafts.add(history.draft());
         }
         var properties=property==null?List.<ListingHrRegisteredProperty.Property>of():property.read(t,signedHouses);
         var closed=new ArrayList<String>();for(var h:properties)closed.add(h.closedApplication());
         for(var item:completed)closed.add(item.application());
         for(var item:transfers)closed.add(item.closedApplication());
         for(var item:signings)closed.add(item.closedApplication());
+        for(var history:consumed)if(history.firstApplication()!=null)closed.add(history.firstApplication());
+        var consumedCollab=consumed.stream().map(ListingCommissionClosedOrigins.Handled::collaboration).filter(Objects::nonNull).toList();
         var matchedSellerInvite=signings.stream().filter(x->x.origin().dual()!=null)
             .map(x->x.origin().dual().collaboration().toString()).toList();
         for(var w:TARGETS){
@@ -159,10 +174,11 @@ final class ListingHrVacantDomain {
             List<String> known=switch(w.kind()){
                 case APPLICATION -> closed;
                 case DRAFT -> java.util.stream.Stream.concat(signedDrafts.stream(),originalSingle.stream()).distinct().toList();
-                case TRANSFER -> java.util.stream.Stream.concat(transfers.stream().map(x->x.origin().submission()),
-                        completed.stream().map(ListingHrCompletedTradeScope.Closed::submission)).toList();
-                case COLLAB_BUYER -> originalDual;
-                case COLLAB_SELLER -> matchedSellerInvite; // 只扣掉真实已经登记的本笔原卖方，买方或其它协作照旧待核。
+                case TRANSFER -> java.util.stream.Stream.of(transfers.stream().map(x->x.origin().submission()),
+                        completed.stream().map(ListingHrCompletedTradeScope.Closed::submission),consumed.stream().flatMap(x->x.submissions().stream()))
+                        .flatMap(x->x).toList();
+                case COLLAB_BUYER -> java.util.stream.Stream.concat(originalDual.stream(),consumedCollab.stream()).toList();
+                case COLLAB_SELLER -> java.util.stream.Stream.concat(matchedSellerInvite.stream(),consumedCollab.stream()).toList(); // 只扣掉真实已经登记的本笔原卖方，买方或其它协作照旧待核。
                 default -> List.of();
             };
             var args=new ArrayList<Object>();args.add(actor);
@@ -175,13 +191,23 @@ final class ListingHrVacantDomain {
         }
         for(var p:ACTIVE_PROJECTIONS){
             if((pending!=null&&p.equals("listing_hr_signing_followup"))||(returned!=null&&p.equals("listing_hr_transfer_handler"))||(formal!=null&&p.equals("listing_hr_appointment_handler")))continue; // typed bounded() 已逐笔核前案现经办。
+            if(withCommission&&(p.equals("listing_hr_returned_signing_handler")||p.equals("listing_hr_unsigned_signing_handler"))){
+                boolean draft=p.equals("listing_hr_unsigned_signing_handler");
+                var approved=commissions.consumedHandlers(actor,exactClosed,draft?"UNSIGNED_SIGNING":"RETURNED_SIGNING");
+                var named=consumed.stream().filter(h->approved.contains(h.signing())).map(h->draft?h.draft():h.signing()).distinct().toList();
+                var values=new ArrayList<Object>(List.of(actor));String tail=exceptKnown(draft?"draft_id":"signing_id",named,values);
+                if(exists("SELECT 1 FROM "+p+" WHERE next_actor=?"+tail,values.toArray()))throw missing();
+                continue;
+            }
             if(exists("SELECT 1 FROM "+p+" WHERE next_actor=?",actor))throw missing();
         }
         var appArgs=new ArrayList<Object>();appArgs.add(actor);appArgs.add(t.originalStore());
         var extra=exceptKnown("application_id",closed,appArgs);
         var sideArgs=new ArrayList<Object>();sideArgs.add(actor);sideArgs.add(t.originalStore());
-        var unmatchedSide=exceptKnown("collaboration_id",java.util.stream.Stream.concat(matchedSellerInvite.stream(),originalDual.stream()).distinct().toList(),sideArgs);
-        if(exists("SELECT 1 FROM listing_hr_collaboration_registration_buyer WHERE actual_buyer=?",actor)
+        var unmatchedSide=exceptKnown("collaboration_id",java.util.stream.Stream.of(matchedSellerInvite.stream(),originalDual.stream(),consumedCollab.stream()).flatMap(x->x).distinct().toList(),sideArgs);
+        var actualSides=new ArrayList<Object>();actualSides.add(actor);
+        var committedBuyers=exceptKnown("signing_id",consumed.stream().map(ListingCommissionClosedOrigins.Handled::signing).toList(),actualSides);
+        if(exists("SELECT 1 FROM listing_hr_collaboration_registration_buyer WHERE actual_buyer=?"+committedBuyers,actualSides.toArray())
                 ||exists("SELECT 1 FROM listing_hr_application_origin WHERE actor_user_id=? AND original_store=?"+extra,appArgs.toArray())
                 ||exists("SELECT 1 FROM listing_hr_collaboration_side WHERE actor_user_id=? AND original_store=?"+unmatchedSide,sideArgs.toArray()))throw missing();
         String base=ListingHrScopeAdmission.digest("listing:physical-vacancy:scoped-admission-v1\n"
@@ -189,19 +215,20 @@ final class ListingHrVacantDomain {
         var appointments=formal==null?List.<Appointment>of():formalCut(t,observed);
         // 真实已完成过户只作成交稿来源成员，不产生新 Listing 经办、原登记更名或主位更新。
         var members=java.util.stream.Stream.of(appointments.stream().map(a->a.item(t)),properties.stream().map(ListingHrRegisteredProperty.Property::item),
-                        completed.stream().map(ListingHrCompletedTradeScope.Closed::item),candidateOrders.stream().map(ListingHrWaitlistResponsibility.Candidate::item))
+                        completed.stream().map(ListingHrCompletedTradeScope.Closed::item),candidateOrders.stream().map(ListingHrWaitlistResponsibility.Candidate::item),pendingFees.stream().map(ListingHrCommissionResponsibility.Candidate::item))
                 .flatMap(x->x).sorted(Comparator.comparing(Item::opaqueRef)).toList();
         if(members.stream().map(Item::opaqueRef).distinct().count()!=members.size())throw missing();
         var transferItems=transfers.stream().map(x->returnedTransferItem(t,x)).sorted(Comparator.comparing(Item::opaqueRef)).toList();
         var signingItems=signings.stream().map(x->pendingSigningItem(t,x)).sorted(Comparator.comparing(Item::opaqueRef)).toList();
-        var completedWitnesses=HrHandoffStoreDraftJoin.ordered(java.util.stream.Stream.concat(completed.stream()
+        var completedWitnesses=HrHandoffStoreDraftJoin.ordered(java.util.stream.Stream.of(completed.stream()
                 .map(c->HrHandoffStoreDraftJoin.completedWitness(c.item().opaqueRef())),candidateOrders.stream()
-                .map(c->HrHandoffStoreDraftJoin.signingWaitlistWitness(c.item().opaqueRef(),c.row().mode()))).toList());
+                .map(c->HrHandoffStoreDraftJoin.signingWaitlistWitness(c.item().opaqueRef(),c.row().mode())),pendingFees.stream()
+                .map(c->HrHandoffStoreDraftJoin.commissionWitness(c.item().opaqueRef()))).flatMap(x->x).toList());
         return new Cut(FAMILIES.stream().map(f->f==Family.LISTING_APPOINTMENTS_AND_OTHER_WORK&&!completedWitnesses.isEmpty()
                 ?new FamilyCut(f,HrHandoffStoreDraftJoin.coverage(completedWitnesses),members,completedWitnesses)
                 :new FamilyCut(f,ListingHrScopeAdmission.digest(base+"\n"+f.name()),
                 f==Family.LISTING_APPOINTMENTS_AND_OTHER_WORK?members:f==Family.LISTING_RETURNED_TRANSFER?transferItems:
-                f==Family.LISTING_PENDING_SIGNING?signingItems:List.of())).toList(),appointments,properties,transfers,signings,Set.copyOf(signedHouses),completed,candidateOrders);
+                f==Family.LISTING_PENDING_SIGNING?signingItems:List.of())).toList(),appointments,properties,transfers,signings,Set.copyOf(signedHouses),completed,candidateOrders,pendingFees);
     }
     private String exceptKnown(String field,List<String> known,List<Object> args){
         if(known.isEmpty())return "";
@@ -265,7 +292,7 @@ final class ListingHrVacantDomain {
             if(members.stream().anyMatch(m->m.family()!=page.family()))throw missing();
             var primary=Family.LISTING_APPOINTMENTS_AND_OTHER_WORK;
             if(page.family()==primary){
-                if(members.stream().anyMatch(m->!Set.of("APPOINTMENT","PROPERTY","COMPLETED_TRADE_WITNESS","WAITLIST").contains(m.kind())))throw missing();
+                if(members.stream().anyMatch(m->!Set.of("APPOINTMENT","PROPERTY","COMPLETED_TRADE_WITNESS","WAITLIST","COMMISSION_SIDE").contains(m.kind())))throw missing();
                 var appointments=keys(members,"APPOINTMENT",1);
                 if(!appointments.isEmpty()){
                     if(formal==null)throw missing();
@@ -279,8 +306,15 @@ final class ListingHrVacantDomain {
                 var completed=numericKeys(members,"COMPLETED_TRADE_WITNESS",0);
                 if(!completed.isEmpty()){
                     if(completedTrade==null)throw missing();
-                    for(var c:completedTrade.closedPage(t,completed))actual.add(member(primary,c.item(),HrHandoffStoreDraftJoin.completedWitness(c.item().opaqueRef()),
+                    for(var c:completedTrade.closedPageExcludingConsumed(t,completed,consumedCompletions(t)))actual.add(member(primary,c.item(),HrHandoffStoreDraftJoin.completedWitness(c.item().opaqueRef()),
                             "COMPLETED_TRADE_WITNESS",c.listing(),c.draft(),c.submission(),c.application(),c.predecessor()==null?null:c.predecessor().caseRef()));
+                }
+                var fees=keys(members,"COMMISSION_SIDE",1);
+                if(!fees.isEmpty()){
+                    if(commissions==null)throw missing();
+                    for(var c:commissions.boundedPage(t,fees))actual.add(member(primary,c.item(),
+                       HrHandoffStoreDraftJoin.commissionWitness(c.item().opaqueRef()),"COMMISSION_SIDE",
+                       c.side().listing(),c.side().id(),c.side().t().signingId(),c.side().t().feeSide(),c.predecessor()));
                 }
                 var orders=keys(members,"WAITLIST",1);
                 if(!orders.isEmpty()){
@@ -341,13 +375,18 @@ final class ListingHrVacantDomain {
                         String effect=formal.persistFormalPage(t,listing,row.id(),row.version(),prior,cutoff,aggregate,broker,activation,true,current);
                         result=new ListingHrEffectMembership.Member(k,listing,row.id(),effect);
                     }
+                    case "COMMISSION_SIDE" -> {
+                        var row=exactOne(commissions.boundedPage(t,List.of(ids.get(1))));
+                        if(row.side().listing()!=listing||!m.item().equals(row.item()))throw missing();
+                        result=commissions.step(t,mode,activation,row,broker,aggregate);
+                    }
                     case "WAITLIST" -> {
                         var row=exactOne(waitlist.boundedPage(t,List.of(ids.get(1))));
                         if(row.row().listing()!=listing||!m.item().equals(row.item()))throw missing();
                         result=waitlist.stepPage(t,mode,activation,row,broker,aggregate);
                     }
                     case "COMPLETED_TRADE_WITNESS" -> {
-                        var row=exactOne(completedTrade.closedPage(t,List.of(listing)));
+                        var row=exactOne(completedTrade.closedPageExcludingConsumed(t,List.of(listing),consumedCompletions(t)));
                         if(!m.item().equals(row.item()))throw missing();
                         result=completedTrade.stepPage(t,mode,activation,approval,source,broker,row,aggregate);
                     }
@@ -384,11 +423,24 @@ final class ListingHrVacantDomain {
         var t=q.target();var exact=jdbc.queryForObject("""
              SELECT item_count FROM hr_committed_scope WHERE case_ref=? AND version_no=? AND target_digest=? AND effect_receipt=?
              """,Long.class,t.source().caseRef().toString(),t.version(),t.binding(),effect);
-        var rows=jdbc.queryForObject("SELECT COUNT(*) FROM listing_hr_paged_member WHERE case_ref=? AND version_no=? AND effect_id IS NOT NULL",
-                Long.class,t.source().caseRef().toString(),t.version());
-        if(exact==null||!exact.equals(rows))throw missing();
+        String originals="SELECT item_ref FROM listing_hr_paged_member WHERE case_ref=? AND version_no=? AND effect_id IS NOT NULL";
+        var args=new ArrayList<Object>(List.of(t.source().caseRef().toString(),t.version()));
+        if(commissions!=null&&commissions.installed()){
+            originals+=" UNION ALL SELECT item_ref FROM listing_hr_commission_page_member WHERE case_ref=? AND version_no=? AND effect_id IS NOT NULL";
+            args.addAll(List.of(t.source().caseRef().toString(),t.version()));
+        }
+        // 同一个中央原件只能有一个实际效果；新增类型不能漏计，也不能与旧表重复占位。
+        var counts=jdbc.queryForObject("SELECT COUNT(*),COUNT(DISTINCT item_ref) FROM ("+originals+") members",
+              (r,n)->List.of(r.getLong(1),r.getLong(2)),args.toArray());
+        if(exact==null||counts==null||!counts.equals(List.of(exact,exact)))throw missing();
     }
     void requireTypedComplete(Target t,String effect){scope.requireCompletedEffect(t,effect);}
+    // 分页与整域使用同一个已消费旧成交真源，防止复挂牌后的独立新案因旧房号误阻断。
+    private Set<String> consumedCompletions(Target t){
+        return commissions==null||!commissions.installed()?Set.of():
+            ListingCommissionClosedOrigins.read(jdbc,t,property).stream().map(ListingCommissionClosedOrigins.Handled::completion)
+                .collect(java.util.stream.Collectors.toSet());
+    }
     private static List<String> keys(List<HrHandoffLocalSourceIndex.Member> members,String kind,int offset){
         var out=new TreeSet<String>();
         for(var m:members)if(kind.equals(m.kind())){
@@ -409,7 +461,7 @@ final class ListingHrVacantDomain {
     }
     void bindPartial(HrHandoffLocalPartialPreparation journal){
         scope.bindPartial(journal);if(formal!=null)formal.bindPartial(journal);if(property!=null)property.bindPartial(journal);
-        if(returned!=null)returned.bindPartial(journal);if(pending!=null)pending.bindPartial(journal);if(waitlist!=null)waitlist.bindPartial(journal);
+        if(returned!=null)returned.bindPartial(journal);if(pending!=null)pending.bindPartial(journal);if(waitlist!=null)waitlist.bindPartial(journal);if(commissions!=null)commissions.bindPartial(journal);
     }
     void requireOldScope(Target t){scope.requireOldScope(t);}
     void lockPartialScope(Target t){scope.lockHandoff(t);}
@@ -420,6 +472,7 @@ final class ListingHrVacantDomain {
             case "APPOINTMENT" -> {if(formal==null||ids.length!=2)throw missing();formal.requireOldFormalMutationOpen(id(ids[0]),UUID.fromString(ids[1]));}
             case "PENDING_SIGNING" -> {if(pending==null||ids.length!=2)throw missing();pending.requireMutationOpen(id(ids[0]),UUID.fromString(ids[1]));}
             case "RETURNED_TRANSFER" -> {if(returned==null||ids.length!=2)throw missing();returned.requireIndependentMutationOpen(id(ids[0]),ids[1]);}
+            case "COMMISSION_SIDE" -> {if(commissions==null||ids.length!=1)throw missing();commissions.requireOldMutationOpen(ids[0]);}
             case "WAITLIST" -> {if(waitlist==null||ids.length!=1)throw missing();waitlist.requireOldMutationOpen(ids[0]);}
             case "COMPLETED_TRADE_WITNESS" -> {if(completedTrade==null||ids.length!=1)throw missing();id(ids[0]);}
             // 已完成交易是不可重办的来源见证，实际原件由当前选页和最终完整根验证；不新增交易写权。
@@ -485,6 +538,7 @@ final class ListingHrVacantDomain {
             var local=new ArrayList<ListingHrEffectMembership.Member>();
             if(property!=null&&!cut.properties().isEmpty())
                 local.addAll(property.applyAll(q,cut.properties(),prepare?null:stored.prepared(),cut.signedHouses()));
+            for(var c:cut.commissions())local.add(commissions.step(t,q.effect(),q.activation(),c,broker,prepare?null:stored.prepared()));
             for(var candidate:cut.waitlist())local.add(waitlist.step(q,candidate,broker,prepare?null:stored.prepared()));
             for(var original:cut.completed())local.add(completedTrade.step(q,original,prepare?null:stored.prepared()));
             for(var a:cut.appointments()){

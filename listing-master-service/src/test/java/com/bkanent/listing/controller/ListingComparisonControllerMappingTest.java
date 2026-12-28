@@ -95,6 +95,24 @@ class ListingComparisonControllerMappingTest {
                         && entry.getValue().getBeanType() == ListingSigningRevisionController.class));
             }
 
+            // 新佣金控制器仍在同一真实扫描范围内，七条路径每条只注册一种明确方法。
+            var commissionRoutes=Map.of(
+                    "/listings/commissions/mine/v1","GET",
+                    "/listings/commissions/issues/store/v1","GET",
+                    "/listings/commissions/mine/months/{month}/v1","GET",
+                    "/listings/commissions/{commissionId}/v1","GET",
+                    "/listings/commissions/{commissionId}/confirm/v1","POST",
+                    "/listings/commissions/{commissionId}/issue/v1","POST",
+                    "/listings/commissions/{commissionId}/review-issue/v1","POST");
+            for(var route:commissionRoutes.entrySet()){
+                var actual=mappings.entrySet().stream().filter(e->e.getKey().getPatternValues().contains(route.getKey())).toList();
+                assertEquals(1,actual.size(),route.getKey());
+                assertEquals(ListingCommissionController.class,actual.get(0).getValue().getBeanType());
+                assertEquals(java.util.Set.of(org.springframework.web.bind.annotation.RequestMethod.valueOf(route.getValue())),
+                        actual.get(0).getKey().getMethodsCondition().getMethods());
+            }
+            assertEquals(7,mappings.values().stream().filter(handler->handler.getBeanType()==ListingCommissionController.class).count());
+
             var service = context.getBean(ListingComparisonService.class);
             var report = new ListingComparisonReportResponse("report-1", "domain-parallel-v1",
                     "listing-comparison-v1", Instant.parse("2026-10-27T00:00:00Z"), ListingDataMode.UNKNOWN,
@@ -103,6 +121,12 @@ class ListingComparisonControllerMappingTest {
             when(service.getOwned("report-1")).thenReturn(report);
             when(service.loadPdf("report-1")).thenReturn(new ByteArrayResource("%PDF-1.4".getBytes(StandardCharsets.US_ASCII)));
             MockMvc mvc = MockMvcBuilders.webAppContextSetup(context).build();
+            var commission=context.getBean(com.bkanent.listing.service.ListingCommissionService.class);
+            when(commission.mine(12,null,null)).thenReturn(new com.bkanent.listing.service.ListingCommissionService.Page(List.of(),null));
+            mvc.perform(get("/listings/commissions/mine/v1").param("limit","12"))
+                    .andExpect(status().isOk()).andExpect(header().string("Cache-Control","no-store"))
+                    .andExpect(jsonPath("$.data.items").isArray());
+            verify(commission).mine(12,null,null);
             var history = context.getBean(ListingOwnSigningHistoryService.class);
             when(history.page(11, null, 12)).thenReturn(new ListingOwnSigningHistoryService.Page(List.of(), null));
             mvc.perform(get("/listings/11/signing/registrations").param("limit", "12"))
@@ -148,6 +172,7 @@ class ListingComparisonControllerMappingTest {
             includeFilters = @ComponentScan.Filter(type = FilterType.ANNOTATION, classes = RestController.class))
     static class ControllerConfiguration {
         @Bean ListingComparisonService comparisonService() { return mock(ListingComparisonService.class); }
+        @Bean com.bkanent.listing.service.ListingCommissionService commissionService() { return mock(com.bkanent.listing.service.ListingCommissionService.class); }
         @Bean ListingBusinessSourceService businessSourceService() { return mock(ListingBusinessSourceService.class); }
         @Bean ListingMarketingCandidateService marketingCandidateService() { return mock(ListingMarketingCandidateService.class); }
         @Bean ListingManagementService managementService() { return mock(ListingManagementService.class); }

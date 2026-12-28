@@ -27,6 +27,8 @@ final class ListingHrBackgroundSource {
         // 已完成过户仅是原成交稿来源见证，不是未结订单或可再次写交易。
         for(var c:cut.completed())add(result,links,work,c.item(),"COMPLETED_TRADE_WITNESS",
                 ids(c.listing(),c.draft(),c.submission(),c.application(),c.predecessor()==null?null:c.predecessor().caseRef()));
+        for(var c:cut.commissions())add(result,links,work,c.item(),"COMMISSION_SIDE",
+                ids(c.side().listing(),c.side().id(),c.side().t().signingId(),c.side().t().feeSide(),c.predecessor()));
         for(var c:cut.waitlist())add(result,links,work,c.item(),"WAITLIST",
                 ids(c.row().listing(),c.row().id(),c.row().cycle(),c.row().sequence(),c.predecessor()));
         for(var t:cut.transfers())add(result,links,Family.LISTING_RETURNED_TRANSFER,ListingHrVacantDomain.returnedTransferItem(target,t),

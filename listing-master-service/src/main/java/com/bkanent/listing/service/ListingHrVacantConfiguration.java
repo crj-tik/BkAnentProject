@@ -73,6 +73,12 @@ class ListingHrVacantConfiguration {
         return id->{if(formal!=null)formal.requireParentChange(id);if(property!=null)property.fence(id);};
     }
     @Bean
+    ListingHrCommissionResponsibility hrCommissionResponsibility(JdbcTemplate jdbc,ListingHrScopeAdmission scope,Environment e){
+        HandoffIsolatedAdminSupport.requireLoopback(e);
+        var result=new ListingHrCommissionResponsibility(jdbc,visibility,pin(e,"marketing"),pin(e,"source-listing"),key(e),Clock.systemUTC());
+        result.bindScope(scope);return result;
+    }
+    @Bean
     ListingHrWaitlistResponsibility hrWaitlistResponsibility(JdbcTemplate jdbc,Environment e){
         HandoffIsolatedAdminSupport.requireLoopback(e);
         return new ListingHrWaitlistResponsibility(jdbc,visibility,pin(e,"marketing"),pin(e,"source-listing"),key(e),Clock.systemUTC());
@@ -92,6 +98,8 @@ class ListingHrVacantConfiguration {
                             ||row.getKey().getPatternValues().stream().anyMatch(ListingHrVacantConfiguration::waitlist))),
                 formal.getIfAvailable(),homes,returned.getIfAvailable(),pending.getIfAvailable());
         domain.bindWaitlist(waitlist);
+        var commissions=ctx.getBeanProvider(ListingHrCommissionResponsibility.class).getIfAvailable();
+        if(commissions!=null)domain.bindCommissions(commissions);
         if(e.getProperty("handoff.hr-rehearsal.listing-completed-trade-enabled",Boolean.class,false)){
             if(homes==null)throw new IllegalStateException("原成交凭证必须复用本域原挂牌原店证");
             domain.bindCompletedTrade(new ListingHrCompletedTradeScope(jdbc,homes,visibility,pin(e,"source-listing"),pin(e,"marketing"),key(e),Clock.systemUTC()));

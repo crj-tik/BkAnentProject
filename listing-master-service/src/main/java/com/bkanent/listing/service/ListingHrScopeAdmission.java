@@ -72,6 +72,14 @@ public final class ListingHrScopeAdmission {
         long actor=target.source().outgoing();lockHandoff(target);
         for(var h:holds(actor,target.originalStore()))release(actor,h);
     }
+    void allowCommissionCreation(long expectedCompany,long buyer,long seller){
+        if(expectedCompany!=company)throw denied();
+        locks(buyer,seller);
+        for(long actor:java.util.stream.LongStream.of(buyer,seller).distinct().sorted().toArray()){
+            if(partial!=null)partial.allowScope(actor,null);
+            for(var h:holds(actor,null))release(actor,h);
+        }
+    }
     public void allowCreation(Open open){
         locks(open.actor());
         if(partial!=null)partial.allowScope(open.actor(),open.shop());

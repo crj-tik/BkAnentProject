@@ -179,6 +179,14 @@ final class ListingHrUnsignedSigning {
                 listing,signing);
         if(rows.size()>1)throw conflict();return rows.isEmpty()?null:rows.get(0);
     }
+    ListingHrSuccessorHandler.Member inherited(long listing,String signing,long actor,long broker,long company){
+        var b=registered(listing,signing);
+        if(b==null||b.receiver()!=actor||b.receiverBroker()!=broker||b.company()!=company)throw conflict();
+        var r=lookup(listing,b.draft(),false);if(r==null||r.effect()==null||r.original()!=b.original()||r.originalBroker()!=b.originalBroker())throw conflict();
+        var m=new ListingHrSuccessorHandler.Member(ListingHrEffectMembership.Kind.UNSIGNED_SIGNING,b.draft().toString(),listing,
+          r.ref(),r.version(),r.target(),b.draft(),r.original(),r.originalBroker(),r.store(),r.recipient(),r.recipientBroker(),r.source(),r.prepared(),r.effect());
+        new ListingHrSuccessorHandler(jdbc,central,keyId,marketing,key,clock).requireComplete(m);return m;
+    }
     Access active(long listing,UUID signing,long actor,long broker){
         var b=registered(listing,signing.toString());if(b==null)return null;
         var row=lookup(listing,b.draft(),false);

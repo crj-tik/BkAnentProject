@@ -141,6 +141,9 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
     }
 
     JsonNode registerDualForTradeRehearsal(ListingSigningRegistrationTest fixture) throws Exception {
+        return registerDualForTradeRehearsal(fixture,null);
+    }
+    JsonNode registerDualForTradeRehearsal(ListingSigningRegistrationTest fixture,com.bkanent.listing.service.ListingCommissionTerms terms) throws Exception {
         // 共用房源与交易库；走真实邀请、双边确认和登记接口，不手工补协作关联。
         jdbc = fixture.jdbc;
         tx = fixture.tx;
@@ -151,6 +154,23 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
         apply("20261210_listing_signing_seller_confirmation");
         setupPairAndIdentityProofs();
         enableRegistrationProof();
+        if(terms!=null){
+            apply("20261215_listing_signing_collab_registration_day_store_origin");
+            org.springframework.test.util.ReflectionTestUtils.setField(collaborationForDayStore,"commissionTerms",terms);
+            var keys=java.security.KeyPairGenerator.getInstance("Ed25519");
+            var svc=keys.generateKeyPair();var auth=keys.generateKeyPair();
+            collaborationForDayStore.setCollaborationRegistrationDayStore(new com.bkanent.listing.service.ListingCollaborationRegistrationDayStoreProvenance(jdbc,
+                    (t,b,d,c,pf)->{
+                        var now=Instant.now();
+                        return com.bkanent.common.authz.ListingCollaborationRegistrationDayStoreReceipt.issue(t,c,b,pf,123,101,41,
+                                com.bkanent.common.authz.ListingRegistrationDayStoreReceipt.businessDate(now),
+                                new com.bkanent.common.authz.ListingRegistrationDayStoreReceipt.Store(71,881,1881,9),
+                                new com.bkanent.common.authz.ListingRegistrationDayStoreReceipt.Store(72,882,8,4),
+                                new com.bkanent.common.authz.ListingRegistrationDayStoreReceipt.Store(81,983,1983,6),
+                                new com.bkanent.common.authz.ListingRegistrationDayStoreReceipt.Store(82,984,1984,7),
+                                now,now.plusSeconds(5).getEpochSecond(),"receipt",auth.getPrivate());
+                    },"listing",svc.getPrivate(),Map.of("receipt",auth.getPublic()),java.time.Clock.systemUTC()));
+        }
         var path = readyToRegister(11, "live-trade-dual");
         var result = accepted(http.perform(register(path, 123, 41, 101, "live-trade-dual-register", true, "310.60",
                 REGISTER, "2026-12-01T09:00:00Z")).andExpect(status().isOk()).andReturn());
@@ -590,6 +610,11 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
     @Test
     void ownedDualRegistrationFreezesSellerDayAndRollsBackBothBoundConfirmationsStayUnchanged() throws Exception {
         apply("20261215_listing_signing_collab_registration_day_store_origin");
+        apply("20261228_listing_commission_terms");
+        var timing=new CommissionDayTicketTiming();
+        var terms=new com.bkanent.listing.service.ListingCommissionTerms(timing.commissionJdbc(jdbc));
+        org.springframework.test.util.ReflectionTestUtils.setField(terms,"freezeEnabled",true);
+        org.springframework.test.util.ReflectionTestUtils.setField(collaborationForDayStore,"commissionTerms",terms);
         var path = readyToRegister(11, "day-primary");
         enableRegistrationProof();
         var issuer = new java.util.concurrent.atomic.AtomicInteger();
@@ -610,8 +635,10 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
                                     com.bkanent.common.authz.ListingRegistrationDayStoreReceipt.businessDate(now),
                                     new com.bkanent.common.authz.ListingRegistrationDayStoreReceipt.Store(71, 881, 1881, 9),
                                     new com.bkanent.common.authz.ListingRegistrationDayStoreReceipt.Store(72, 882, 8, 4),
+                                    new com.bkanent.common.authz.ListingRegistrationDayStoreReceipt.Store(81, 983, 1983, 6),
+                                    new com.bkanent.common.authz.ListingRegistrationDayStoreReceipt.Store(82, 984, 1984, 7),
                                     now, now.plusSeconds(5).getEpochSecond(), "receipt", auth.getPrivate());
-                        }, "listing", svc.getPrivate(), Map.of("receipt", auth.getPublic()), java.time.Clock.systemUTC()));
+                        }, "listing", svc.getPrivate(), Map.of("receipt", auth.getPublic()), timing.clock));
         http.perform(register(path, 456, 42, 101, "buyer-cannot-file", true, "310.60", REGISTER)).andExpect(status().isForbidden());
         http.perform(register(path, 123, 41, 101, "no-write", true, "310.60", SigningRegistrationQualification.SELLER_OPERATIONS))
                 .andExpect(status().isForbidden());
@@ -622,12 +649,20 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
         assertEquals(1, value("SELECT COUNT(*) FROM listing_signing_buyer_confirmation WHERE buyer_user_id=456"));
         assertEquals(1, value("SELECT COUNT(*) FROM listing_signing_seller_confirmation WHERE seller_user_id=123"));
         jdbc.execute("ALTER TABLE listing_signing_collab_registration_day_store_origin DROP CONSTRAINT fixture_day_fail");
+        timing.expireAfterNextWrite();
+        http.perform(register(path,123,41,101,"dual-day",true,"310.60",REGISTER)).andExpect(status().isUnauthorized());
+        assertTrue(timing.advanced());assertWriteCounts(0);
+        assertEquals(0,value("SELECT COUNT(*) FROM listing_commission_terms"));
+        assertEquals(0,value("SELECT COUNT(*) FROM listing_signing_collab_registration_day_store_origin"));
+        assertEquals(1,value("SELECT COUNT(*) FROM listing_signing_buyer_confirmation WHERE buyer_user_id=456"));
+        assertEquals(1,value("SELECT COUNT(*) FROM listing_signing_seller_confirmation WHERE seller_user_id=123"));
+        timing.reset();
         var result = accepted(http.perform(register(path, 123, 41, 101, "dual-day", true, "310.60", REGISTER))
                 .andExpect(status().isOk()).andReturn());
         assertEquals(result, accepted(http.perform(register(path, 123, 41, 101, "dual-day", true, "310.60", REGISTER))
                 .andExpect(status().isOk()).andReturn()));
         http.perform(register(path, 123, 41, 101, "dual-day", true, "310.61", REGISTER)).andExpect(status().isConflict());
-        assertEquals(2, issuer.get(), "仅新写尝试取票；原键回读和改体不取新票");
+        assertEquals(3, issuer.get(), "仅新写尝试取票；原键回读和改体不取新票");
         assertWriteCounts(1);
         var stored = jdbc.queryForMap("""
                 SELECT o.attributed_store_business_id,o.current_store_business_id,o.party_proof_digest
@@ -640,8 +675,52 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
                 """, result.path("signingId").asText());
         assertEquals(1881L, stored.get("attributed_store_business_id"));
         assertEquals(8L, stored.get("current_store_business_id"));
+        var frozen=jdbc.queryForMap("SELECT buyer_actor,buyer_broker,buyer_store_business,seller_actor,seller_broker,seller_store_business,base_amount_yuan,buyer_rate_bps,seller_rate_bps FROM listing_commission_terms");
+        assertEquals(456L,frozen.get("buyer_actor"));assertEquals(42L,frozen.get("buyer_broker"));
+        assertEquals(1983L,frozen.get("buyer_store_business"));assertEquals(123L,frozen.get("seller_actor"));
+        assertEquals(41L,frozen.get("seller_broker"));assertEquals(1881L,frozen.get("seller_store_business"));
+        assertEquals(new java.math.BigDecimal("310.60"),frozen.get("base_amount_yuan"));
+        assertEquals(150,frozen.get("buyer_rate_bps"));assertEquals(150,frozen.get("seller_rate_bps"));
+        assertEquals(1,value("SELECT COUNT(*) FROM listing_commission_terms"));
+        System.out.println("SIGNED_DUAL_COMMISSION_TERMS_ACTUAL_BOTH_BROKERS_DAY_STORES_OK");
         assertTrue(((String) stored.get("party_proof_digest")).matches("[a-f0-9]{64}"));
         assertEquals(0, value("SELECT COUNT(*) FROM listing_signing_approval"));
+        // 此笔真实双经纪登记已冻结，退回后双侧再确认的金额版本必须重核同一次既有日票。
+        apply("20261215_listing_signing_collab_resubmission_day_store_origin");
+        apply("20261215_listing_signing_single_submission_day_store_origin");
+        apply("20261215_listing_signing_single_resubmission_day_store_origin");
+        apply("20261210_listing_transfer_termination");
+        var c=new CorrectionCase("/listings/11/signing/registrations/"+result.path("signingId").asText(),
+                result.path("holdId").asText(),path.substring(0,path.lastIndexOf('/')));
+        returnBySpecialist(c);
+        enableCorrectionProof();
+        String correction=newCorrection(c,0,"commission-corrected");
+        enableResubmitProof();
+        org.springframework.test.util.ReflectionTestUtils.setField(correctionsForDayStore,"commissionTerms",terms);
+        correctionsForDayStore.setCollaborationResubmissionDayStore(new com.bkanent.listing.service.ListingCollaborationResubmissionDayStoreProvenance(jdbc,
+                (target,b,d,context,proof)->{
+                    var now=Instant.now();
+                    return com.bkanent.common.authz.ListingCollaborationResubmissionDayStoreReceipt.issue(target,context,b,proof,123,101,41,
+                            com.bkanent.common.authz.ListingRegistrationDayStoreReceipt.businessDate(now),
+                            new com.bkanent.common.authz.ListingRegistrationDayStoreReceipt.Store(71,881,1881,9),
+                            new com.bkanent.common.authz.ListingRegistrationDayStoreReceipt.Store(72,882,8,4),
+                            now,now.plusSeconds(5).getEpochSecond(),"receipt",auth.getPrivate());
+                },"listing",svc.getPrivate(),Map.of("receipt",auth.getPublic()),timing.clock));
+        accepted(http.perform(reconfirm(correction+"/confirmation",456,42,101,2,1,"fee-buy",BUYER_RECONFIRM)).andReturn());
+        accepted(http.perform(reconfirm(correction+"/confirmation",123,41,101,2,1,"fee-sell",SELLER_RECONFIRM)).andReturn());
+        var ops=SigningRegistrationQualification.CORRECTION_SELLER_OPERATIONS;
+        timing.expireAfterNextWrite();
+        http.perform(submit(correction,123,41,2,1,"fee-day",ops)).andExpect(status().isUnauthorized());
+        assertTrue(timing.advanced());assertEquals(1,value("SELECT COUNT(*) FROM listing_commission_terms"));
+        assertEquals(0,value("SELECT COUNT(*) FROM listing_signing_collab_resubmission_day_store_origin"));
+        assertEquals(2,value("SELECT registration_revision FROM listing_signing_registration"));
+        assertEquals(1,value("SELECT COUNT(*) FROM listing_signing_revision"));
+        assertEquals(1,value("SELECT COUNT(*) FROM listing_signing_primary_hold"));
+        timing.reset();
+        http.perform(submit(correction,123,41,2,1,"fee-day",ops)).andExpect(status().isOk());
+        assertEquals(2,value("SELECT COUNT(*) FROM listing_commission_terms"));
+        assertEquals(1,value("SELECT COUNT(*) FROM listing_signing_collab_resubmission_day_store_origin"));
+        System.out.println("COMMISSION_FINAL_DUAL_DAY_TICKET_AFTER_ACTUAL_TERMS_WRITE_ROLLBACK_OK");
     }
 
     @Test

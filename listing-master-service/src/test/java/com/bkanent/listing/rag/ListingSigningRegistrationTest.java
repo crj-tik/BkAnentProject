@@ -499,6 +499,182 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
     }
 
     @Test
+    void commissionTermsUseActualSameBrokerDayStoreAndFinalApprovedCorrectionOnly() throws Exception {
+        installSingleSubmissionStore();
+        new ResourceDatabasePopulator(new FileSystemResource(Path.of("../sql/migrations/20261228_listing_commission_terms.sql"))).execute(jdbc.getDataSource());
+        var timing=new CommissionDayTicketTiming();
+        var terms=new com.bkanent.listing.service.ListingCommissionTerms(timing.commissionJdbc(jdbc));
+        org.springframework.test.util.ReflectionTestUtils.setField(terms,"freezeEnabled",true);
+        org.springframework.test.util.ReflectionTestUtils.setField(registrationForDraftStore,"commissionTerms",terms);
+        var ids=Map.of("BROKER",41L,"COMPANY",101L,"STORE",1882L);
+        String draft=draft("commission-single-terms-draft",9);
+        var path=DRAFT+"/"+draft+"/submit";
+        byte[] body=declaration("commission-single-terms","320.25",Instant.parse("2026-11-15T09:00:00Z")).getBytes(StandardCharsets.UTF_8);
+        signing.perform(signedAs(body,OPS,ids,path,false,"123",HttpMethod.POST)).andExpect(status().isServiceUnavailable());
+        assertEquals(0,count("registration"));
+        assertEquals(0,count("primary_hold"));
+        var keys=java.security.KeyPairGenerator.getInstance("Ed25519");
+        var svc=keys.generateKeyPair();var auth=keys.generateKeyPair();
+        registrationForDraftStore.setSingleSigningSubmissionDayStore(new com.bkanent.listing.service.ListingSingleSigningSubmissionDayStoreProvenance(jdbc,
+            (t,b,d,c,pf)->{
+                var now=Instant.now();
+                return com.bkanent.common.authz.ListingSingleSigningSubmissionDayStoreReceipt.issue(t,c,b,pf,123,101,41,
+                        ListingRegistrationDayStoreReceipt.businessDate(now),
+                        new ListingRegistrationDayStoreReceipt.Store(71,881,1881,9),
+                        new ListingRegistrationDayStoreReceipt.Store(72,882,1882,4),
+                        now,now.plusSeconds(5).getEpochSecond(),"receipt",auth.getPrivate());
+            },"listing",svc.getPrivate(),Map.of("receipt",auth.getPublic()),timing.clock));
+        jdbc.execute("ALTER TABLE listing_commission_terms ADD CONSTRAINT deny_fee CHECK(company_id<>101)");
+        assertThrows(Exception.class,()->signing.perform(signedAs(body,OPS,ids,path,false,"123",HttpMethod.POST)));
+        assertEquals(0,count("registration"));assertEquals(0,count("primary_hold"));
+        jdbc.execute("ALTER TABLE listing_commission_terms DROP CONSTRAINT deny_fee");
+        timing.expireAfterNextWrite();
+        signing.perform(signedAs(body,OPS,ids,path,false,"123",HttpMethod.POST)).andExpect(status().isUnauthorized());
+        assertTrue(timing.advanced());
+        assertEquals(0,count("registration"));assertEquals(0,count("primary_hold"));
+        assertEquals(0,value("SELECT COUNT(*) FROM listing_commission_terms"));
+        assertEquals(0,value("SELECT COUNT(*) FROM listing_signing_single_submission_day_store_origin"));
+        timing.reset();
+        var original=accepted(signing.perform(signedAs(body,OPS,ids,path,false,"123",HttpMethod.POST)).andExpect(status().isOk()).andReturn());
+        assertEquals(original,accepted(signing.perform(signedAs(body,OPS,ids,path,false,"123",HttpMethod.POST)).andExpect(status().isOk()).andReturn()));
+        assertEquals(1,value("SELECT COUNT(*) FROM listing_commission_terms"));
+        var first=jdbc.queryForMap("SELECT buyer_actor,seller_actor,buyer_store_business,seller_store_business,buyer_rate_bps,seller_rate_bps,terms_hash FROM listing_commission_terms");
+        assertEquals(123L,first.get("buyer_actor"));assertEquals(123L,first.get("seller_actor"));
+        assertEquals(1881L,first.get("buyer_store_business"));assertEquals(1881L,first.get("seller_store_business"));
+        assertEquals(150,first.get("buyer_rate_bps"));assertEquals(150,first.get("seller_rate_bps"));
+        // 退回本身不改冻结源；实际重提的新金额版本追加，保留原费率和店。
+        signing.perform(returnRequest(original,"commission-terms-return",1,"核对合同金额","776",RETURN)).andExpect(status().isOk());
+        byte[] correctedDeclaration=json.writeValueAsBytes(Map.of("holdId",original.path("holdId").asText(),"reason","updated declaration",
+                "expectedRegistrationRevision",2,"declaration",json.readTree(declaration("commission-terms-correction","375.01",Instant.parse("2026-11-16T09:00:00Z")))));
+        // 有独立重提日票时，金额实际追加后跨短票截止应整笔回滚，普通无该票补正仍合法。
+        var correctionDDL=java.nio.file.Files.readString(java.nio.file.Path.of("../sql/migrations/20261215_listing_signing_single_resubmission_day_store_origin.sql"));
+        jdbc.execute(correctionDDL.replace(" CHARACTER SET ascii COLLATE ascii_bin","").replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",""));
+        registrationForDraftStore.setSingleSigningResubmissionDayStore(new com.bkanent.listing.service.ListingSingleSigningResubmissionDayStoreProvenance(jdbc,
+                (target,b,d,c,pf)->{
+                    var now=Instant.now();
+                    return com.bkanent.common.authz.ListingSingleSigningResubmissionDayStoreReceipt.issue(target,c,b,pf,123,101,41,
+                            ListingRegistrationDayStoreReceipt.businessDate(now),
+                            new ListingRegistrationDayStoreReceipt.Store(71,881,1881,9),
+                            new ListingRegistrationDayStoreReceipt.Store(72,882,1882,4),now,now.plusSeconds(5).getEpochSecond(),
+                            "receipt",auth.getPrivate());
+                },"listing",svc.getPrivate(),Map.of("receipt",auth.getPublic()),timing.clock));
+        timing.expireAfterNextWrite();
+        signing.perform(signedAs(correctedDeclaration,OPS,ids,decisionPath(original,"resubmit"),false,"123",HttpMethod.POST)).andExpect(status().isUnauthorized());
+        assertTrue(timing.advanced());assertEquals(1,value("SELECT COUNT(*) FROM listing_commission_terms"));
+        assertEquals(0,value("SELECT COUNT(*) FROM listing_signing_single_resubmission_day_store_origin"));
+        assertEquals(2,value("SELECT registration_revision FROM listing_signing_registration"));
+        assertEquals(1,count("revision"));assertEquals(1,count("primary_hold"));
+        timing.reset();
+        registrationForDraftStore.setSingleSigningResubmissionDayStore(null);
+        signing.perform(signedAs(correctedDeclaration,OPS,ids,decisionPath(original,"resubmit"),false,"123",HttpMethod.POST)).andExpect(status().isOk());
+        assertEquals(2,value("SELECT COUNT(*) FROM listing_commission_terms"));
+        assertEquals(first.get("terms_hash"),jdbc.queryForObject("SELECT terms_hash FROM listing_commission_terms WHERE terms_version=1",String.class));
+        var approval=confirmSigning(original,"commission-terms-approve");
+        String signingId=original.path("signingId").asText(),hold=original.path("holdId").asText();
+        String approvalId=approval.path("approvalId").asText();
+        var frozen=terms.forCompletion(11,signingId,approvalId,hold,4).orElseThrow();
+        assertEquals(2,frozen.termsVersion());assertEquals(3,frozen.factsRevision());
+        assertEquals(new java.math.BigDecimal("375.01"),frozen.baseAmountYuan());
+        assertEquals(150,frozen.buyerRateBps());assertEquals(150,frozen.sellerRateBps());
+        assertEquals(1881,frozen.buyerStoreBusiness());assertEquals(1881,frozen.sellerStoreBusiness());
+        assertTrue(terms.forCompletion(11,signingId,approvalId,hold,1).isEmpty());
+        assertTrue(terms.forCompletion(11,signingId,UUID.randomUUID().toString(),hold,4).isEmpty());
+        org.springframework.test.util.ReflectionTestUtils.setField(terms,"freezeEnabled",false);
+        assertEquals(frozen,terms.forCompletion(11,signingId,approvalId,hold,4).orElseThrow());
+        // 真过户办理与审核入口；本案没有交接，当前经办替身仅提供原本已核的同侧身份。
+        new ResourceDatabasePopulator(new FileSystemResource(Path.of("../sql/migrations/20261228_listing_commission_ledger.sql")),
+                new FileSystemResource(Path.of("../sql/migrations/20261225_hr_local_partial_prepare.sql")),
+                new FileSystemResource(Path.of("../sql/migrations/20261228_listing_hr_commission_handler.sql"))).execute(jdbc.getDataSource());
+        var sameHandler=(com.bkanent.listing.service.ListingCommissionAuthority)t->
+                new com.bkanent.listing.service.ListingCommissionAuthority.Handler(t.originalActor(),t.originalBroker());
+        var factory=new org.springframework.beans.factory.support.StaticListableBeanFactory(Map.of("testOriginalHandler",sameHandler));
+        var commission=new com.bkanent.listing.service.ListingCommissionService(jdbc,tx.getTransactionManager(),terms,
+                factory.getBeanProvider(com.bkanent.listing.service.ListingCommissionAuthority.class),
+                factory.getBeanProvider(com.bkanent.listing.service.ListingCommissionManagerAuthority.class));
+        org.springframework.test.util.ReflectionTestUtils.setField(transferCompletionFixture,"commission",commission);
+        var completed=completeTradeRehearsal(original,approval,"2026-11-30T09:00:00Z");
+        assertEquals(1,value("SELECT COUNT(*) FROM listing_commission_generation"));
+        assertEquals(2,value("SELECT COUNT(*) FROM listing_commission_side"));
+        var props=new ListingAuthorizationProperties();
+        props.setEnabled(true);props.setAuthorityPublicKeys(Map.of(KEY_ID,ServiceIdentityCrypto.encodePublicKey(authority.getPublic())));
+        var fees=MockMvcBuilders.standaloneSetup(new com.bkanent.listing.controller.ListingCommissionController(commission))
+                .setControllerAdvice(new AuthzRestExceptionHandler()).addFilters(new ListingAuthorizationIngressFilter(props)).build();
+        var feeOps=List.of("listing.commission.read.own","listing.commission.confirm.own","listing.commission.issue.own");
+        var items=accepted(fees.perform(signedAs(new byte[0],feeOps,ids,"/listings/commissions/mine/v1",false,"123",HttpMethod.GET)).andExpect(status().isOk()).andReturn()).path("items");
+        assertEquals(2,items.size());
+        String monthly="/listings/commissions/mine/months/2026-11/v1";
+        var initialMonth=accepted(fees.perform(signedAs(new byte[0],feeOps,ids,monthly,false,"123",HttpMethod.GET)).andExpect(status().isOk()).andReturn());
+        assertEquals("0.00",initialMonth.path("confirmedAmountYuan").asText());
+        int side=0;
+        for(var item:items){
+            side++;
+            assertEquals("5.63",item.path("amountYuan").asText());
+            assertEquals("375.01",item.path("baseDealAmountYuan").asText());
+            assertEquals(completed.path("completionId").asText(),item.path("completionRef").asText());
+            String cid=item.path("commissionId").asText();
+            String confirmPath="/listings/commissions/"+cid+"/confirm/v1";
+            byte[] decision=json.writeValueAsBytes(Map.of("requestId","commission-real-confirm-"+side,
+                    "expectedVersion",item.path("version").asLong(),"commissionDataHash",item.path("commissionDataHash").asText(),"confirmDecision",true));
+            fees.perform(signedAs(decision,feeOps,ids,confirmPath,false,"324",HttpMethod.POST)).andExpect(status().isForbidden());
+            var confirmed=accepted(fees.perform(signedAs(decision,feeOps,ids,confirmPath,false,"123",HttpMethod.POST)).andExpect(status().isOk()).andReturn());
+            assertEquals(confirmed,accepted(fees.perform(signedAs(decision,feeOps,ids,confirmPath,false,"123",HttpMethod.POST)).andExpect(status().isOk()).andReturn()));
+            assertTrue(jdbc.queryForObject("SELECT decided_ms FROM listing_commission_action WHERE decision_id=?",Long.class,
+                    confirmed.path("decisionId").asText())>=Instant.parse("2026-12-01T00:00:00Z").toEpochMilli());
+            var month=accepted(fees.perform(signedAs(new byte[0],feeOps,ids,monthly,false,"123",HttpMethod.GET)).andExpect(status().isOk()).andReturn());
+            assertEquals(side,month.path("confirmedSideCount").asInt());
+            assertEquals(side==1?"5.63":"11.26",month.path("confirmedAmountYuan").asText());
+        }
+        assertEquals(2,value("SELECT COUNT(*) FROM listing_commission_action"));
+        var otherMonth=accepted(fees.perform(signedAs(new byte[0],feeOps,ids,"/listings/commissions/mine/months/2026-12/v1",false,"123",HttpMethod.GET)).andExpect(status().isOk()).andReturn());
+        assertEquals("0.00",otherMonth.path("confirmedAmountYuan").asText());
+        System.out.println("SIGNED_SINGLE_COMMISSION_TERMS_FREEZE_CORRECTION_APPROVED_TRANSFER_AND_TWO_CONFIRMATIONS_OK");
+    }
+
+    @Test
+    void actualDualCompletionGeneratesExactBothSidesAndEachBrokerConfirmsOnlyOwnSide() throws Exception {
+        installSingleSubmissionStore();
+        new ResourceDatabasePopulator(new FileSystemResource(Path.of("../sql/migrations/20261228_listing_commission_terms.sql")),
+                new FileSystemResource(Path.of("../sql/migrations/20261228_listing_commission_ledger.sql")),
+                new FileSystemResource(Path.of("../sql/migrations/20261225_hr_local_partial_prepare.sql")),
+                new FileSystemResource(Path.of("../sql/migrations/20261228_listing_hr_commission_handler.sql"))).execute(jdbc.getDataSource());
+        var terms=new com.bkanent.listing.service.ListingCommissionTerms(jdbc);
+        org.springframework.test.util.ReflectionTestUtils.setField(terms,"freezeEnabled",true);
+        var sameHandler=(com.bkanent.listing.service.ListingCommissionAuthority)t->
+                new com.bkanent.listing.service.ListingCommissionAuthority.Handler(t.originalActor(),t.originalBroker());
+        var factory=new org.springframework.beans.factory.support.StaticListableBeanFactory(Map.of("testOriginalHandler",sameHandler));
+        var commission=new com.bkanent.listing.service.ListingCommissionService(jdbc,tx.getTransactionManager(),terms,
+                factory.getBeanProvider(com.bkanent.listing.service.ListingCommissionAuthority.class),
+                factory.getBeanProvider(com.bkanent.listing.service.ListingCommissionManagerAuthority.class));
+        org.springframework.test.util.ReflectionTestUtils.setField(transferCompletionFixture,"commission",commission);
+        var registration=new ListingSigningCollaborationHttpTest().registerDualForTradeRehearsal(this,terms);
+        var approval=approveTradeRehearsal(registration);
+        var completed=completeTradeRehearsal(registration,approval);
+        assertEquals(1,value("SELECT COUNT(*) FROM listing_commission_generation"));assertEquals(2,value("SELECT COUNT(*) FROM listing_commission_side"));
+        var props=new ListingAuthorizationProperties();props.setEnabled(true);
+        props.setAuthorityPublicKeys(Map.of(KEY_ID,ServiceIdentityCrypto.encodePublicKey(authority.getPublic())));
+        var fees=MockMvcBuilders.standaloneSetup(new com.bkanent.listing.controller.ListingCommissionController(commission))
+                .setControllerAdvice(new AuthzRestExceptionHandler()).addFilters(new ListingAuthorizationIngressFilter(props)).build();
+        var ops=List.of("listing.commission.read.own","listing.commission.confirm.own","listing.commission.issue.own");
+        var buyerIds=Map.of("BROKER",42L,"COMPANY",101L);var sellerIds=Map.of("BROKER",41L,"COMPANY",101L);
+        var buyer=accepted(fees.perform(signedAs(new byte[0],ops,buyerIds,"/listings/commissions/mine/v1",false,"456",HttpMethod.GET)).andExpect(status().isOk()).andReturn()).path("items");
+        var seller=accepted(fees.perform(signedAs(new byte[0],ops,sellerIds,"/listings/commissions/mine/v1",false,"123",HttpMethod.GET)).andExpect(status().isOk()).andReturn()).path("items");
+        assertEquals(1,buyer.size());assertEquals(1,seller.size());
+        assertEquals("BUYER",buyer.get(0).path("feeSide").asText());assertEquals("SELLER",seller.get(0).path("feeSide").asText());
+        assertEquals("1983",buyer.get(0).path("attributedStoreId").asText());assertEquals("1881",seller.get(0).path("attributedStoreId").asText());
+        for(var item:List.of(buyer.get(0),seller.get(0))){
+            assertEquals("4.66",item.path("amountYuan").asText());assertEquals(completed.path("completionId").asText(),item.path("completionRef").asText());
+            boolean buying="BUYER".equals(item.path("feeSide").asText());
+            String confirm="/listings/commissions/"+item.path("commissionId").asText()+"/confirm/v1";
+            byte[] body=json.writeValueAsBytes(Map.of("requestId","dual-actual-"+item.path("feeSide").asText(),"expectedVersion",item.path("version").asLong(),"commissionDataHash",item.path("commissionDataHash").asText(),"confirmDecision",true));
+            fees.perform(signedAs(body,ops,buying?sellerIds:buyerIds,confirm,false,buying?"123":"456",HttpMethod.POST)).andExpect(status().isForbidden());
+            fees.perform(signedAs(body,ops,buying?buyerIds:sellerIds,confirm,false,buying?"456":"123",HttpMethod.POST)).andExpect(status().isOk());
+            assertEquals(buying?1:2,value("SELECT COUNT(*) FROM listing_commission_side WHERE status='CONFIRMED'"));
+        }
+        assertEquals(2,value("SELECT COUNT(*) FROM listing_commission_action"));
+        System.out.println("ACTUAL_SIGNED_DUAL_TRADE_COMPLETION_AND_INDEPENDENT_BUYER_SELLER_CONFIRMATIONS_OK");
+    }
+
+    @Test
     void oldFormalRegistrationReplayDoesNotCreateSingleSubmissionDayEvidence() throws Exception {
         installSingleSubmissionStore();
         var old = submitForCompany("legacy-single-day");

@@ -32,6 +32,9 @@ public class ListingSigningCollaborationCorrectionService {
     private final ListingSigningBrokerPairClient auth;
     private final ListingSigningIdentityClient identities;
     private final boolean enabled;
+    private ListingCommissionTerms commissionTerms;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindListingCommissionTerms(ListingCommissionTerms value){commissionTerms=value;}
 
     public ListingSigningCollaborationCorrectionService(JdbcTemplate jdbc, PlatformTransactionManager tm,
             ListingSigningCurrentVersionService versions, ListingSigningBrokerPairClient auth, ListingSigningIdentityClient identities,
@@ -343,8 +346,11 @@ public class ListingSigningCollaborationCorrectionService {
             var result = journal.append(listing, signing.toString(), state.hold(), actor.user(), ListingSigningRevisionJournal.RESUBMIT,
                     in.requestId(), hash, proposal.reason(), in.expectedRegistrationRevision(), facts, event.toString());
             if (dayProof != null) source.recordInRevision(dayProof, frozenTarget, actor.user(), actor.broker(), actor.company(), in.requestId());
+            boolean commissionRevised=commissionTerms!=null&&commissionTerms.recordCorrection(listing,signing.toString(),state.hold(),
+                    result.registrationRevision(),proposal.price(),hash,result.recordedAt().toEpochMilli());
             requireResubmitOperations();
             requireResubmitProof(current.state(), proof.grant().receipt(), proof.expiresAt());
+            if(commissionRevised&&dayProof!=null)source.requireCurrent(dayProof,frozenTarget);
             return result;
         }));
     }

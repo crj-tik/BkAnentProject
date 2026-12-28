@@ -40,6 +40,9 @@ public class ListingSigningRegistrationService {
     @org.springframework.beans.factory.annotation.Autowired(required=false)
     void bindHrReturnedSigning(ListingHrReturnedSigning scope){hrReturnedSigning=scope;}
     private ListingSingleSigningSubmissionDayStoreProvenance submissionDayStore;
+    private ListingCommissionTerms commissionTerms;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindListingCommissionTerms(ListingCommissionTerms value){commissionTerms=value;}
     private ListingSingleSigningResubmissionDayStoreProvenance resubmissionDayStore;
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
@@ -188,6 +191,7 @@ public class ListingSigningRegistrationService {
                 if(hrUnsigned!=null)hrUnsigned.requireReplay(adopted,repeated);
                 return replaySubmit(repeated,draft,facts.hash());
             }
+            if(commissionTerms!=null)commissionTerms.requireDayProof(dayProof);
             if(dayProof==null)verifySubmission(current,proof,draft,listing);
             else {
                 verifySingleSubmission(current,proof,draft,keeper,listing);
@@ -210,11 +214,20 @@ public class ListingSigningRegistrationService {
                     pair.buyer().attestationId(), pair.buyer().identityRevision(), pair.seller().attestationId(),
                     pair.seller().identityRevision(), company, signingId.toString(), holdId.toString());
             if(waitlist!=null)waitlist.registrationCommitted(listing,promoted,row.id());
+            boolean commissionFrozen=false;
             if (dayProof != null) {
                 source.recordInRegistration(dayProof,dayTarget,actor.user(),actor.broker(),company,in.requestId());
+                if(commissionTerms!=null && commissionTerms.freezeEnabled()){
+                    var ticket=dayProof.receipt();
+                    // 单经纪同一真实提交者负责买卖双方；两侧独立记账，日归属一致。
+                    commissionFrozen=commissionTerms.freeze(listing,row.id(),row.hold(),company,ticket.day(),actor.user(),actor.broker(),
+                            ticket.attributed(),actor.user(),actor.broker(),ticket.attributed(),facts.price(),facts.hash(),
+                            ticket.signature(),row.registered());
+                }
                 if(hrUnsigned!=null)hrUnsigned.append(adopted,row,in.requestId(),listing,company);
                 ensureProof(current,proof,draft.buyer());
             }
+            if(commissionFrozen)source.requireCurrent(dayProof,dayTarget);
             return signingReceipt(row, draft);
         }));
     }
@@ -372,6 +385,11 @@ public class ListingSigningRegistrationService {
                 source.recordInRevision(dayProof, frozenTarget, actor.user(), actor.broker(), frozenReturn.company(), declared.requestId());
                 if(hrReturnedSigning!=null)hrReturnedSigning.recordActual(adopted,receipt);
                 ensureProof(current, proof, draft.buyer());
+            }
+            if(commissionTerms!=null&&commissionTerms.recordCorrection(listing,signing.toString(),hold,
+                    receipt.registrationRevision(),facts.price(),hash,receipt.recordedAt().toEpochMilli())){
+                // 仅已有独立日票且本次真的追加金额时再核终点；普通合法补正不新增票据门禁。
+                if(dayProof!=null)source.requireCurrent(dayProof,frozenTarget);
             }
             return receipt;
         }));
