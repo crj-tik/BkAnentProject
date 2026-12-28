@@ -1146,6 +1146,87 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
     }
 
     @Test
+    void formalAppointmentDoesNotLoseApprovedEvidenceWithMissingPrimaryHold() throws Exception {
+        var original = submit("sales12-sign", 9);
+        var first = accepted(signing.perform(appointment(11,18,5,"original-plan",plannedAt,APPOINTMENT))
+                .andExpect(status().isOk()).andReturn());
+        confirmSigning(original,"sales12-approve");
+        // 已有批准的历史房源可能缺少主位，不能据此把旧房源重新当成在售。
+        jdbc.update("DELETE FROM listing_signing_primary_hold WHERE listing_id=11");
+        signing.perform(appointment(11,18,5,"new-plan",plannedAt,APPOINTMENT)).andExpect(status().isConflict());
+        assertEquals(first,accepted(signing.perform(appointment(11,18,5,"original-plan",plannedAt,APPOINTMENT))
+                .andExpect(status().isOk()).andReturn()));
+        assertEquals(1,value("SELECT COUNT(*) FROM listing_viewing_appointment"));
+    }
+
+    @Test
+    void onlyAnApprovedRelistAfterExactTerminationReopensBothAppointmentKinds() throws Exception {
+        var original = submit("sales12-ended-sign",9);
+        var approval = confirmSigning(original,"sales12-ended-approve");
+        authorizeTransferReviewer(original);
+        transferScope.setTerminationEnabled(true);
+        signing.perform(terminateTransfer(original,approval,"sales12-terminate","终止本次交易","774",true,TERMINATE))
+                .andExpect(status().isOk());
+        var tempClient = mock(com.bkanent.listing.customer.ListingTemporaryAppointmentClient.class);
+        when(tempClient.verify(anyString(),anyLong(),anyLong(),any(),anyLong())).thenAnswer(i ->
+                new com.bkanent.common.rpc.ListingTemporaryAppointmentRpcService.Proof(1,"synthetic","b".repeat(64),freshUntil()));
+        var auth=viewingAuthority(); auth.setEnabled(true);
+        var temporary=MockMvcBuilders.standaloneSetup(new com.bkanent.listing.controller.ListingTemporaryAppointmentController(
+                new com.bkanent.listing.service.ListingTemporaryAppointmentService(jdbc,tx.getTransactionManager(),tempClient)))
+                .setControllerAdvice(new AuthzRestExceptionHandler()).addFilters(new ListingAuthorizationIngressFilter(auth)).build();
+        var tempRights=List.of(ListingViewingAppointmentRequest.OPERATION,
+                com.bkanent.common.rag.ListingTemporaryAppointmentRequest.CUSTOMER_OPERATION,"listing.read");
+        var buyer=UUID.randomUUID();
+        var own=Map.of("BROKER",41L);
+        var query=List.of(new com.bkanent.common.authz.RequestBinding.QueryParameter("inquiryId","18"));
+        var sourceRights=List.of(ListingViewingAppointmentRequest.OPERATION,ListingViewingAppointmentRequest.CUSTOMER_OPERATION,
+                ListingAppointmentLifecycleService.READ,"listing.read");
+        var source="/listings/11/viewing-appointment-source/v1";
+        var tempSource="/listings/11/temporary-viewing-appointment-source/v1";
+        when(viewingSources.verifyEligibility(11,18)).thenAnswer(i ->
+                new com.bkanent.common.rpc.ListingViewingAppointmentRpcService.Eligibility(1,"mock","e".repeat(64),freshUntil()));
+        assertEquals("ON_SALE",jdbc.queryForObject("SELECT status FROM listing_info WHERE id=11",String.class));
+        signing.perform(appointment(11,18,5,"before-relist",plannedAt,APPOINTMENT)).andExpect(status().isConflict());
+        temporary.perform(temporaryAppointment(11,buyer,5,"temp-before-relist","123",tempRights)).andExpect(status().isConflict());
+        signing.perform(signedFor("listing-master-service",new byte[0],sourceRights,own,source,false,"123",HttpMethod.GET,query))
+                .andExpect(status().isConflict());
+        temporary.perform(signedAs(new byte[0],tempRights,own,tempSource,false,"123",HttpMethod.GET))
+                .andExpect(status().isConflict());
+        var ids=Map.of("BROKER",41L,"STORE",8L,"COMPANY",100L);
+        var delisted=accepted(registrationMvc.perform(signed(json.writeValueAsBytes(Map.of("expectedVersion",5,
+                "requestId","sales12-offline","reason","重新挂牌核验")),List.of(OWN),ids,"/listings/11/delist",false))
+                .andExpect(status().isOk()).andReturn());
+        String apps="/listings/11/listing-applications";
+        var application=accepted(registrationMvc.perform(signed(json.writeValueAsBytes(Map.of("requestId","sales12-relist",
+                "expectedVersion",6,"expectedDelistRecordId",delisted.path("delistRecordId").asLong())),
+                List.of(OWN,READ,"customer.read"),ids,apps,false)).andExpect(status().isOk()).andReturn());
+        assertEquals("RELIST",application.path("type").asText());
+        signing.perform(appointment(11,18,6,"submitted-only",plannedAt,APPOINTMENT)).andExpect(status().isConflict());
+        reviewScopes.setGrants(List.of(new com.bkanent.listing.config.ListingApplicationReviewScopeProperties.ScopeGrant(
+                456,11,123L,null,true)));
+        String review=apps+"/"+application.path("applicationId").asText()+"/review";
+        var reviewed=accepted(registrationMvc.perform(signedAs(json.writeValueAsBytes(Map.of("requestId","sales12-review",
+                "expectedSubmittedVersion",6,"decision","APPROVE")),List.of("listing.application.review"),
+                Map.of("COMPANY",100L),review,false,"456",HttpMethod.POST)).andExpect(status().isOk()).andReturn());
+        assertEquals("APPROVED",reviewed.path("applicationStatus").asText());
+        signing.perform(signedFor("listing-master-service",new byte[0],sourceRights,own,source,false,"123",HttpMethod.GET,query))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.listingVersion").value("7"));
+        temporary.perform(signedAs(new byte[0],tempRights,own,tempSource,false,"123",HttpMethod.GET))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.listingVersion").value("7"));
+        signing.perform(appointment(11,18,7,"formal-after-relist",plannedAt,APPOINTMENT)).andExpect(status().isOk());
+        temporary.perform(temporaryAppointment(11,buyer,7,"temp-after-relist","123",tempRights)).andExpect(status().isOk());
+        assertEquals(1,value("SELECT COUNT(*) FROM listing_viewing_appointment"));
+        assertEquals(1,value("SELECT COUNT(*) FROM listing_temporary_viewing_appointment"));
+        // 相同挂牌但复挂牌审核早于终止时，旧批准不能证明当前可约。
+        jdbc.update("UPDATE listing_application_review SET decided_at=? WHERE review_id=?",
+                java.sql.Timestamp.from(Instant.now().minusSeconds(3600)),reviewed.path("reviewId").asText());
+        signing.perform(appointment(11,18,7,"stale-relist",plannedAt,APPOINTMENT)).andExpect(status().isConflict());
+        temporary.perform(temporaryAppointment(11,buyer,7,"stale-relist-temp","123",tempRights)).andExpect(status().isConflict());
+        assertEquals(1,value("SELECT COUNT(*) FROM listing_viewing_appointment"));
+        assertEquals(1,value("SELECT COUNT(*) FROM listing_temporary_viewing_appointment"));
+    }
+
+    @Test
     void appointmentRequiresExactPermissionProofCurrentListingVersionAndFutureTime() throws Exception {
         signing.perform(appointment(11, 18, 5, "permission", plannedAt, List.of(ListingViewingAppointmentRequest.OPERATION)))
                 .andExpect(status().isForbidden());
@@ -1271,6 +1352,7 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         assertEquals("18",authorized.path("inquiryId").asText());
         assertEquals(3,authorized.size(),"不得泄露挂牌业主、客户或签约时间");
         when(viewingSources.verifyEligibility(11,18)).thenAnswer(req->{
+            assertFalse(TransactionSynchronizationManager.isActualTransactionActive(), "客户来源核验不占用房源锁");
             jdbc.update("UPDATE listing_info SET version=9007199254740994 WHERE id=11");
             return new com.bkanent.common.rpc.ListingViewingAppointmentRpcService.Eligibility(
                     1,"mock","f".repeat(64),Instant.now().plusSeconds(10).getEpochSecond());

@@ -99,7 +99,7 @@ public class ListingViewingAppointmentService {
             if (plannedMs <= now) throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
             var listing = rows.get(0);
             if (!"ON_SALE".equals(listing.status()) || !Objects.equals(listing.version(), in.expectedListingVersion())
-                    || approved(listingId)) throw conflict();
+                    || ListingAppointmentAdmission.blocked(jdbc, listingId, listing.version())) throw conflict();
             if (origin!=null && prepared==null) throw conflict();
             if(scope!=null)hrIntake.allowCreation(scope);
             var id = UUID.randomUUID().toString();
@@ -136,36 +136,28 @@ public class ListingViewingAppointmentService {
         AuthzRequestScope.requireOperation(ListingAppointmentLifecycleService.READ);
         AuthzRequestScope.requireOperation(AuthzRequestScope.hasOperation("listing.read.all")?"listing.read.all":"listing.read");
         AuthzRequestScope.requireBrokerIdentity();
+        // 两次本地检查各自持房源锁，不跨 Customer 调用；发现与新写入共用同一判定。
+        return Objects.requireNonNull(transaction.execute(tx -> lockedSource(id)));
+    }
+
+    private AuthorizedSource lockedSource(long id) {
         var rows=jdbc.query("""
-                SELECT l.version,l.status,l.owner_user_id,l.broker_id,
-                       CASE WHEN EXISTS (SELECT 1 FROM listing_signing_registration r
-                           JOIN listing_signing_draft d ON d.draft_id=r.draft_id AND d.listing_id=l.id
-                           WHERE r.status='APPROVED')
-                       OR EXISTS (SELECT 1 FROM listing_transfer_completion t WHERE t.listing_id=l.id)
-                       THEN 1 ELSE 0 END
-                FROM listing_info l WHERE l.id=? AND l.deleted=0
+                SELECT l.version,l.status,l.owner_user_id,l.broker_id
+                FROM listing_info l WHERE l.id=? AND l.deleted=0 FOR UPDATE
                 """,(r,n) -> new AuthorizedSource(r.getObject(1,Long.class),r.getString(2),r.getObject(3,Long.class),
-                        r.getObject(4,Long.class),r.getBoolean(5)),id);
+                        r.getObject(4,Long.class)),id);
         if (rows.size()!=1) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
         var row=rows.get(0);
         // 保持正式预约现状入口的可读范围；已签约或有办结证据不得经发现入口开放。
         AuthzRequestScope.requireUserOrLegacyBrokerOwnership(row.owner(),row.broker(),"listing.read","listing.read.all");
-        if (!"ON_SALE".equals(row.status()) || row.blocked()) throw conflict();
+        if (!"ON_SALE".equals(row.status())) throw conflict();
         if (row.version()==null || row.version()<0) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        if (ListingAppointmentAdmission.blocked(jdbc,id,row.version())) throw conflict();
         return row;
     }
 
     public record SourceVersion(String listingId,String listingVersion,String inquiryId) { }
-    private record AuthorizedSource(Long version,String status,Long owner,Long broker,boolean blocked) { }
-
-    private boolean approved(long listingId) {
-        return Boolean.TRUE.equals(jdbc.queryForObject("""
-                SELECT EXISTS (SELECT 1 FROM listing_signing_primary_hold h
-                JOIN listing_signing_registration r ON r.signing_id=h.signing_id AND r.initial_hold_id=h.hold_id
-                JOIN listing_signing_draft d ON d.draft_id=r.draft_id AND d.listing_id=h.listing_id
-                WHERE h.listing_id=? AND r.status='APPROVED')
-                """, Boolean.class, listingId));
-    }
+    private record AuthorizedSource(Long version,String status,Long owner,Long broker) { }
 
     private static long authorize() {
         AuthzRequestScope.requireOperation(ListingViewingAppointmentRequest.OPERATION);

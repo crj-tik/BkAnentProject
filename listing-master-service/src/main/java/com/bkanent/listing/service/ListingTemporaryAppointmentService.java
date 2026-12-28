@@ -61,7 +61,7 @@ public class ListingTemporaryAppointmentService {
             Entry prior = find(actor, in.requestId(), false);
             if (prior != null) return replay(prior, hash, broker);
             if (planned <= now) throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
-            if (!"ON_SALE".equals(locked.status()) || !in.expectedListingVersion().equals(locked.version()) || blocked(listing)) {
+            if (!"ON_SALE".equals(locked.status()) || !in.expectedListingVersion().equals(locked.version()) || ListingAppointmentAdmission.blocked(jdbc,listing,locked.version())) {
                 throw conflict();
             }
             if(scope!=null)hrIntake.allowCreation(scope);
@@ -92,10 +92,11 @@ public class ListingTemporaryAppointmentService {
         return transaction.execute(ignored -> {
             var source = loadAuthorizedSource(listing);
             // 与预约写入共用房源锁和阻断事实；旧审批缺主位不能使房源重新可约。
-            if (!"ON_SALE".equals(source.status()) || blocked(listing)) throw conflict();
+            if (!"ON_SALE".equals(source.status())) throw conflict();
             if (source.version() == null || source.version() < 0) {
                 throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
             }
+            if (ListingAppointmentAdmission.blocked(jdbc,listing,source.version())) throw conflict();
             authorize();
             return new SourceVersion(Long.toString(listing), Long.toString(source.version()));
         });
@@ -121,19 +122,6 @@ public class ListingTemporaryAppointmentService {
                 r.getString(3), Instant.ofEpochMilli(r.getLong(5)), Instant.ofEpochMilli(r.getLong(6)), "SCHEDULED"),
                 r.getLong(4), r.getBytes(7)), actor, id);
         return rows.isEmpty() ? null : rows.get(0);
-    }
-
-    private boolean blocked(long listing) {
-        // 签约与预约共用房源行锁；缺失现主位不能掩盖原审批。
-        return Boolean.TRUE.equals(jdbc.queryForObject("""
-                SELECT EXISTS (
-                    SELECT 1 FROM listing_signing_primary_hold h
-                    JOIN listing_signing_registration r ON r.signing_id=h.signing_id
-                    WHERE h.listing_id=? AND r.status='APPROVED'
-                    UNION ALL SELECT 1 FROM listing_signing_approval a WHERE a.listing_id=?
-                    UNION ALL SELECT 1 FROM listing_transfer_completion c WHERE c.listing_id=?
-                )
-                """, Boolean.class, listing, listing, listing));
     }
 
     private static Receipt replay(Entry entry, byte[] hash, long broker) {

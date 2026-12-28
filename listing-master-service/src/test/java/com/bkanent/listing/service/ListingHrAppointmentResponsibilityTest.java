@@ -180,7 +180,8 @@ class ListingHrAppointmentResponsibilityTest {
             jdbc.execute("CREATE TABLE listing_info(id BIGINT PRIMARY KEY,owner_user_id BIGINT,broker_id BIGINT,version BIGINT,status VARCHAR(20),deleted INT)");
             jdbc.execute("CREATE TABLE listing_registration_store_origin(listing_id BIGINT PRIMARY KEY,company_id BIGINT,store_org_id BIGINT,store_business_id BIGINT,listing_version BIGINT,verified_at_epoch BIGINT,receipt_digest VARCHAR(64),actor_user_id BIGINT,broker_id BIGINT)");
             jdbc.execute("CREATE TABLE listing_signing_primary_hold(listing_id BIGINT,hold_id VARCHAR(36),signing_id VARCHAR(36))");
-            jdbc.execute("CREATE TABLE listing_signing_registration(signing_id VARCHAR(36),initial_hold_id VARCHAR(36),status VARCHAR(24))");
+            jdbc.execute("CREATE TABLE listing_signing_registration(signing_id VARCHAR(36),draft_id VARCHAR(36),initial_hold_id VARCHAR(36),status VARCHAR(24))");
+            jdbc.execute("CREATE TABLE listing_signing_draft(draft_id VARCHAR(36),listing_id BIGINT)");
             jdbc.execute("CREATE TABLE listing_signing_approval(listing_id BIGINT)");
             jdbc.execute("CREATE TABLE listing_transfer_completion(listing_id BIGINT)");
             jdbc.execute("CREATE TABLE listing_signing_appointment_cancellation(source_type VARCHAR(16),appointment_id VARCHAR(36),listing_id BIGINT,appointment_actor_user_id BIGINT,broker_id BIGINT,cancelled_ms BIGINT)");
