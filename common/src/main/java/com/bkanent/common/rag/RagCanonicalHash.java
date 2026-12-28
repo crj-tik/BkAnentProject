@@ -30,6 +30,7 @@ public final class RagCanonicalHash {
             RagListingSearchRequest.class, RagListingReadRequest.class, RagAuthorizedListingReadRequest.class,
             RagAuthorizedListingBusinessSearchRequest.class, RagAuthorizedListingBusinessBatchReadRequest.class,
             RagContextAuthorizedMarketingCandidatesRequest.class, RagContextAuthorizedMarketingCandidateCheckRequest.class,
+            RagContextAuthorizedMarketingCaseAlternativesRequest.class,
             RagContextAuthorizedListingBusinessBatchReadRequest.class, RagContextAuthorizedBuyerMatchReadRequest.class, RagAuthorizedBuyerMatchRecordCheck.class,
             RagAuthorizedListingBusinessCheckRequest.class,
             RagContextAuthorizedListingReadRequest.class, RagAuthorizedListingAssetWriteRequest.class,
@@ -226,6 +227,14 @@ public final class RagCanonicalHash {
         if (request instanceof RagContextAuthorizedMarketingCandidateCheckRequest check) {
             var input = check.input();
             return hash(encode("rag.context-authorized-marketing-candidate-check.v1", List.of(check.contractVersion(),
+                    check.requestId(), input.listingRef().sourceSystem(), input.listingRef().sourceId(), input.marketingUse(),
+                    input.expectedListingVersion(), input.expectedBasisRef(),
+                    com.bkanent.common.authz.AuthzCanonicalHash.signedContextHash(check.authorizationContext()),
+                    com.bkanent.common.authz.AuthzCanonicalHash.signedFreshnessHash(check.freshness())), false));
+        }
+        if (request instanceof RagContextAuthorizedMarketingCaseAlternativesRequest check) {
+            var input = check.input();
+            return hash(encode("rag.context-authorized-marketing-case-alternatives.v1", List.of(check.contractVersion(),
                     check.requestId(), input.listingRef().sourceSystem(), input.listingRef().sourceId(), input.marketingUse(),
                     input.expectedListingVersion(), input.expectedBasisRef(),
                     com.bkanent.common.authz.AuthzCanonicalHash.signedContextHash(check.authorizationContext()),

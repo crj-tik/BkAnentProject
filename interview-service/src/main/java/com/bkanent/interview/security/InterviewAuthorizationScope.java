@@ -86,6 +86,20 @@ public final class InterviewAuthorizationScope {
                         response.snapshot().permissions());
     }
 
+    /** 跨域原交易核验仅接受当前已核签的用户入口；绝不转发票据或模型身份。 */
+    public static AuthzResponse requireGatewayResponse() {
+        AuthzResponse response = CURRENT.get();
+        if (A2aCredentialContext.snapshot() != null || McpAuthorizationScope.current() != null
+                || response == null || !"interview-service".equals(response.context().audience())) {
+            throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
+        }
+        if (com.bkanent.common.authz.AuthzDeadlines.effectiveDeadline(response.context(), response.snapshot(),
+                response.freshness()) <= java.time.Instant.now().getEpochSecond()) {
+            throw new AuthzException(AuthzErrorCode.EXPIRED);
+        }
+        return response;
+    }
+
     private static AuthorizationContext context() {
         A2aCredentialContext.Lease lease = A2aCredentialContext.snapshot();
         if (lease != null) {

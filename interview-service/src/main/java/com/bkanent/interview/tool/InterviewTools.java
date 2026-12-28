@@ -112,11 +112,11 @@ public class InterviewTools {
     }
 
     @Tool(description = "Open an interview case: validates the opening essentials, routes the T1-T8 outline, "
-            + "creates the prep card and a DRAFT session. Scenes: STORE_MANAGER, AGENT_DEAL, SECOND_HAND_PARTY, "
-            + "NEW_HOUSE_FIELD, COMMUNITY_EXPERT. Respondent roles depend on scene (e.g. OWNER, CUSTOMER for "
-            + "SECOND_HAND_PARTY; FIELD_OP, MARKETING_DIRECTOR, CONSULTANT for NEW_HOUSE_FIELD).")
+            + "creates the prep card and a DRAFT session. Scenes: STORE_MANAGER, AGENT_DEAL, "
+            + "NEW_HOUSE_FIELD, COMMUNITY_EXPERT. SECOND_HAND_PARTY requires the authenticated owner-trade entry; "
+            + "never invent a completed transaction or select a platform respondent for a formal seller.")
     public Map<String, Object> openInterviewCase(
-            @ToolParam(description = "Interview scene, one of STORE_MANAGER|AGENT_DEAL|SECOND_HAND_PARTY|NEW_HOUSE_FIELD|COMMUNITY_EXPERT") String scene,
+            @ToolParam(description = "Interview scene, one of STORE_MANAGER|AGENT_DEAL|NEW_HOUSE_FIELD|COMMUNITY_EXPERT; formal second-hand seller uses the authenticated owner-trade entry") String scene,
             @ToolParam(description = "Respondent role, scene-specific enum value") String respondentRole,
             @ToolParam(description = "One-sentence interview objective") String objective,
             @ToolParam(description = "Org level 1: division name, e.g. 交易中心") String divisionName,

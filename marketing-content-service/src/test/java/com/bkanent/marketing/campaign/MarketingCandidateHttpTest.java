@@ -139,6 +139,55 @@ class MarketingCandidateHttpTest {
         mvc.perform(signedTo(authority, path, body, List.of(WRITE, "listing.read"))).andExpect(status().isServiceUnavailable());
     }
 
+    @Test void exactAndCaseAlternativesUseSeparateSignedRoutesAndOwnPermissions() throws Exception {
+        var authority = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var provider = mock(ListingBusinessSourceRpcService.class);
+        var client = new MarketingCandidateReadClient("marketing-test", SECRET);
+        ReflectionTestUtils.setField(client, "listings", provider);
+        var mvc = MockMvcBuilders.standaloneSetup(new MarketingCandidateController(client))
+                .addFilters(new AuthzIngressFilter("/marketing", "marketing-content-service", AuthzContract.MAX_BODY_BYTES,
+                        Map.of("issuer", ServiceIdentityCrypto.encodePublicKey(authority.getPublic())))).build();
+        String ref = "{\"sourceSystem\":\"legacy-local\",\"sourceId\":\"10\"}";
+        String exact = "{\"listingRef\":" + ref + ",\"marketingUse\":\"FOR_SALE\"}";
+        String basis = "transfer-completion:" + "d".repeat(64);
+        String alternatives = "{\"listingRef\":" + ref + ",\"marketingUse\":\"COMPLETED_CASE\",\"expectedListingVersion\":\"listing-v8\",\"expectedBasisRef\":\"" + basis + "\"}";
+        var own = List.of(WRITE, "listing.read");
+        var wide = List.of(WRITE, "listing.read.all");
+        mvc.perform(signedTo(authority, PATH+"/exact",exact,wide)).andExpect(status().isForbidden());
+        mvc.perform(signedTo(authority, PATH+"/case-alternatives",alternatives,wide)).andExpect(status().isForbidden());
+        mvc.perform(signed(authority,"{\"ownListingRef\":"+ref+"}",own)).andExpect(status().isBadRequest());
+        verifyNoInteractions(provider);
+        when(provider.marketingCandidates(any(), any())).thenAnswer(call -> {
+            RagContextAuthorizedMarketingCandidatesRequest request = call.getArgument(0);
+            assertThat(request.queryJson()).isEqualTo("{\"marketingUse\":\"FOR_SALE\",\"ownListingRef\":" + ref + "}");
+            RagRequestSigner.verify(call.getArgument(1), RagCanonicalHash.requestHash(request), "listing-master-service", RagOperation.READ,
+                    request.requestId(), null, new RagSigningKey("marketing-test","marketing-content-service",null,
+                            Set.of(RagOperation.READ),SECRET.getBytes(StandardCharsets.UTF_8)),Instant.now());
+            return new ListingMarketingCandidatePage(List.of(new ListingMarketingCandidatePage.Item(
+                    new ListingRef("legacy-local","10"),"ON_SALE","FOR_SALE","listing-v8",
+                    Instant.EPOCH.toString(),"listing-snapshot:"+"a".repeat(64))),null);
+        });
+        mvc.perform(signedTo(authority,PATH+"/exact",exact,own)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items[0].listingRef.sourceId").value("10"))
+                .andExpect(header().string("Cache-Control","no-store"));
+        when(provider.marketingCaseAlternatives(any(),any())).thenAnswer(call -> {
+            var request = roundTrip(call.getArgument(0),RagContextAuthorizedMarketingCaseAlternativesRequest.class);
+            assertThat(request.input().expectedBasisRef()).isEqualTo(basis);
+            RagRequestSigner.verify(call.getArgument(1),RagCanonicalHash.requestHash(request),"listing-master-service",RagOperation.READ,
+                    request.requestId(),null,new RagSigningKey("marketing-test","marketing-content-service",null,
+                            Set.of(RagOperation.READ),SECRET.getBytes(StandardCharsets.UTF_8)),Instant.now());
+            return roundTrip(new com.bkanent.common.listing.ListingMarketingCaseAlternatives(List.of(
+                    new com.bkanent.common.listing.ListingSourceVersionRef(new ListingRef("legacy-local","16"),"listing-v5"))),
+                    com.bkanent.common.listing.ListingMarketingCaseAlternatives.class);
+        });
+        mvc.perform(signedTo(authority, PATH+"/case-alternatives",alternatives,own)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items[0].listingRef.sourceId").value("16"))
+                .andExpect(jsonPath("$.data.items[0].expectedRevision").value("listing-v5"))
+                .andExpect(jsonPath("$.data.items[0].evidenceNote").doesNotExist());
+        doThrow(new RagException(RagErrorCode.SOURCE_VERSION_CONFLICT)).when(provider).marketingCaseAlternatives(any(),any());
+        mvc.perform(signedTo(authority,PATH+"/case-alternatives",alternatives,own)).andExpect(status().isConflict());
+    }
+
     private static <T> T roundTrip(Object original, Class<T> type) throws Exception {
         var serializer = new Fastjson2ConstructorSerialization();
         var bytes = new ByteArrayOutputStream();

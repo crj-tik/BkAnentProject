@@ -491,6 +491,10 @@ public class InterviewReportService {
                 .last("LIMIT 1"));
         if (task == null) return;
         InterviewAssetEntity asset = assetMapper.selectById(task.getAssetId());
+        if(assetService.isHistoricalOnlySecondHand(asset)){
+            taskCommitter.block(claim,"owner_trade_binding_or_external_participation_required");
+            return;
+        }
         if (!matchesAcceptedSource(task, asset) || !assetService.isUsableReportSource(asset)) {
             taskCommitter.block(claim, "source_snapshot_changed");
             return;

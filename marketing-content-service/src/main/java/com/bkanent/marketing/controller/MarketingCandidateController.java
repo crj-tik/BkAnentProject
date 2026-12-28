@@ -23,6 +23,35 @@ public class MarketingCandidateController {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(candidates.search(request)));
     }
 
+    @PostMapping("/exact")
+    public ResponseEntity<ApiResponse<ListingMarketingCandidatePage>> exact(@RequestBody JsonNode request) {
+        if (request == null || !request.isObject() || request.size() != 2 || !request.has("listingRef")
+                || !request.path("marketingUse").isTextual()) throw invalid();
+        var ref = request.path("listingRef");
+        if (!ref.isObject() || ref.size() != 2 || !ref.path("sourceSystem").isTextual()
+                || !ref.path("sourceId").isTextual()) throw invalid();
+        var use = request.path("marketingUse").textValue();
+        if (!java.util.Set.of("FOR_SALE", "SHOWCASE", "COMPLETED_CASE").contains(use)) throw invalid();
+        com.bkanent.common.listing.ListingRef listingRef;
+        try {
+            listingRef = new com.bkanent.common.listing.ListingRef(ref.path("sourceSystem").textValue(),
+                    ref.path("sourceId").textValue());
+        } catch (IllegalArgumentException failure) {
+            throw invalid();
+        }
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(candidates.exact(listingRef, use)));
+    }
+
+    @PostMapping("/case-alternatives")
+    public ResponseEntity<ApiResponse<com.bkanent.common.listing.ListingMarketingCaseAlternatives>> alternatives(
+            @RequestBody ListingMarketingCandidateCheckInput request) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(candidates.caseAlternatives(request)));
+    }
+
+    private static RagException invalid() {
+        return new RagException(com.bkanent.common.rag.RagErrorCode.INVALID_ARGUMENT);
+    }
+
     @PostMapping("/check")
     public ResponseEntity<ApiResponse<ListingMarketingCandidatePage.Item>> check(@RequestBody ListingMarketingCandidateCheckInput request) {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(candidates.check(request)));

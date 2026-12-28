@@ -53,6 +53,12 @@ public class InterviewSessionStateMachine {
     }
 
     private final InterviewSessionMapper sessionMapper;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private com.bkanent.interview.service.InterviewTradeBoundary tradeBoundary;
+
+    public boolean isHistoricalOnly(InterviewSessionEntity session){
+        return tradeBoundary!=null&&tradeBoundary.legacyUnbound(session);
+    }
 
     public InterviewSessionStateMachine(InterviewSessionMapper sessionMapper) {
         this.sessionMapper = sessionMapper;
@@ -70,6 +76,11 @@ public class InterviewSessionStateMachine {
         InterviewSessionEntity session = sessionMapper.selectById(sessionId);
         if (session == null) {
             throw new IllegalTransitionException("session not found: " + sessionId);
+        }
+        if(isHistoricalOnly(session))throw new IllegalTransitionException("旧无原交易绑定的二手访谈仅保留历史");
+        // 本专项仅开台及原成交事实绑定；正式外部业主邀请与参与待 3.6。
+        if ("OWNER_TRADE".equals(session.getEntrySource()) && !QUESTIONS_CONFIRMED.equals(target)) {
+            throw new IllegalTransitionException("正式业主外部参与尚未开放");
         }
         String current = session.getStatus();
         if (!isAllowed(target, actor)) {

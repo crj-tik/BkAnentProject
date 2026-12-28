@@ -181,6 +181,46 @@ public class CustomerRpcIdentity {
                 trustedCaller(envelope).getSecret().getBytes(StandardCharsets.UTF_8));
     }
 
+    /** Interview 原业主证明窄读：必须为本次已签公司/经办及独立业务权限，不把通用档案读取当成交。 */
+    <T> T ownerTradeInterview(com.bkanent.common.interview.OwnerTradeInterview.OwnerRequest request,RagAuthEnvelope envelope,
+                              AuthzResponse authorization,Supplier<T> work){
+        final String interview="interview-service";
+        try{
+            if(request==null||envelope==null||authorization==null||!interview.equals(envelope.callerService())||envelope.actorMode()!=RagActorMode.USER)
+                throw new AuthzException(AuthzErrorCode.AUTHENTICATION_FAILED);
+            if(!"interview-owner-trade-current".equals(envelope.keyId()))throw new AuthzException(AuthzErrorCode.AUTHENTICATION_FAILED);
+            Instant now=Instant.now();
+            RagRequestSigner.verify(envelope,request.hash(),SERVICE,RagOperation.READ,request.requestId(),null,
+                new RagSigningKey(envelope.keyId(),interview,null,Set.of(RagOperation.READ),ownerTradeSecret()),now);
+            var ctx=authorization.context();
+            if(!interview.equals(ctx.audience())||!ctx.actorId().equals(envelope.actorId())||ctx.runId()!=null||ctx.sessionId()!=null
+                ||!request.authorizationEvidenceHash().equals(AuthzCanonicalHash.signedResponseHash(authorization))
+                ||envelope.expiresAtEpochSecond()>AuthzDeadlines.effectiveDeadline(ctx,authorization.snapshot(),authorization.freshness())
+                ||envelope.issuedAtEpochSecond()<ctx.issuedAtEpochSecond())throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+            try(var ignored=AuthzRequestScope.verifyAndOpenForwarded(authorization,interview,decodedAuthorityPublicKeys(),now)){
+                AuthzRequestScope.requireOperation(request.purpose().operation());
+                AuthzRequestScope.requireOperation(com.bkanent.common.interview.OwnerTradeInterview.MATERIAL);
+                AuthzRequestScope.requireOperation(com.bkanent.common.interview.OwnerTradeInterview.CUSTOMER_READ);
+                if(ctx.companyId()==null||ctx.companyId()!=request.companyId())throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+                AuthzRequestScope.requireBrokerIdentity();
+                return work.get();
+            }
+        }catch(AuthzException e){throw toRagException(e);}
+    }
+    RagAuthEnvelope signOwnerTradeInterview(RagAuthEnvelope original,boolean verified){
+        long now=Instant.now().getEpochSecond();
+        if(now>=original.expiresAtEpochSecond())throw new RagException(RagErrorCode.AUTHENTICATION_EXPIRED);
+        return RagRequestSigner.sign(new RagAuthEnvelope(1,original.keyId(),original.callerService(),SERVICE,RagOperation.READ,
+                original.requestId(),com.bkanent.common.interview.OwnerTradeInterview.ownerProofHash(original.requestHash(),verified),
+                RagActorMode.USER,original.actorId(),now,original.expiresAtEpochSecond(),null,null),
+                ownerTradeSecret());
+    }
+    private byte[] ownerTradeSecret(){
+        var secret=properties.getOwnerTradeInterviewSecret();
+        if(secret==null||secret.getBytes(StandardCharsets.UTF_8).length<32)throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
+        return secret.getBytes(StandardCharsets.UTF_8);
+    }
+
     private <T> T verifiedListingCommand(String requestId, String requestHash, String evidenceHash,
                                          String operation, RagAuthEnvelope envelope, AuthzResponse authorization,
                                          Supplier<T> scope) {

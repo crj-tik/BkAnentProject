@@ -28,6 +28,8 @@ public class InterviewAuthorizationService {
     private final InterviewAuthorizationProperties properties;
     private final InterviewSessionMapper sessionMapper;
     private final InterviewParticipantService participantService;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private InterviewTradeBoundary tradeBoundary;
 
     public InterviewAuthorizationService(InterviewAuthorizationProperties properties,
                                          InterviewSessionMapper sessionMapper,
@@ -44,7 +46,10 @@ public class InterviewAuthorizationService {
         requireOperation(operation);
         long actorId = InterviewAuthorizationScope.requireActorId();
         if (participantService.hasConfirmedRelation(
-                sessionId, actorId, InterviewParticipantService.CREATE)) return;
+                sessionId, actorId, InterviewParticipantService.CREATE)) {
+            if (isLegacyUnboundOwnerTrade(sessionId) || (!INITIATE.equals(operation) && isOwnerTrade(sessionId))) deny();
+            return;
+        }
         deny();
     }
 
@@ -74,9 +79,21 @@ public class InterviewAuthorizationService {
         requireInitiator(session.getId(), operation);
     }
 
+    /** 旧历史仍可按原明确权限撤回旧公开资产，绝不因此恢复新发布或其它业务写入。 */
+    public void requireExistingPublicationRevocationForCase(Long caseId){
+        requireEnabled();
+        requireOperation(InterviewAssetService.PUBLISH);
+        var session=sessionMapper.selectOne(new LambdaQueryWrapper<InterviewSessionEntity>()
+                .eq(InterviewSessionEntity::getCaseId,caseId)
+                .orderByDesc(InterviewSessionEntity::getId).last("LIMIT 1"));
+        if(session==null || !participantService.hasConfirmedRelation(session.getId(),
+                InterviewAuthorizationScope.requireActorId(),InterviewParticipantService.CREATE))deny();
+    }
+
     public void requireRespondent(Long sessionId) {
         requireEnabled();
         requireOperation(RESPOND);
+        if (isOwnerTrade(sessionId) || isLegacyUnboundOwnerTrade(sessionId)) deny();
         long actorId = InterviewAuthorizationScope.requireActorId();
         if (participantService.hasConfirmedRelation(sessionId, actorId, InterviewParticipantService.RESPOND)) return;
         deny();
@@ -158,6 +175,14 @@ public class InterviewAuthorizationService {
         InterviewSessionEntity session = sessionMapper.selectById(sessionId);
         if (session == null) deny();
         return session;
+    }
+
+    public boolean isLegacyUnboundOwnerTrade(Long sessionId) {
+        return tradeBoundary!=null && tradeBoundary.legacyUnbound(sessionMapper.selectById(sessionId));
+    }
+    public boolean isOwnerTrade(Long sessionId) {
+        InterviewSessionEntity session = sessionMapper.selectById(sessionId);
+        return session != null && "OWNER_TRADE".equals(session.getEntrySource());
     }
 
     private static void deny() {

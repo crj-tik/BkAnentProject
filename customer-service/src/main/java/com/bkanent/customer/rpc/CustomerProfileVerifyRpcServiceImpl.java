@@ -155,6 +155,34 @@ public class CustomerProfileVerifyRpcServiceImpl implements CustomerProfileVerif
                 identity.signListingFormalOwnerResult(authentication,accessible,proof,sourceRevision));
     }
 
+    @Override
+    public com.bkanent.common.interview.OwnerTradeInterview.OwnerReply verifyOwnerTradeInterview(
+        com.bkanent.common.interview.OwnerTradeInterview.OwnerRequest request,RagAuthEnvelope authentication,AuthzResponse authorization){
+        boolean verified=identity.ownerTradeInterview(request,authentication,authorization,()->{
+            if(formalOwners==null)throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+            try{
+                // 先核原具体业主档及当下本人归属。手机号、同名及另一客户角色都不能替代。
+                var profile=customerDomainService.getOne(new QueryWrapper<CustomerEntity>()
+                        .select("id","profile_type","owner_user_id","broker_id","deleted","identity_revision")
+                        .eq("id",request.ownerProfileId()));
+                if(profile==null||!Long.valueOf(request.ownerProfileId()).equals(profile.getId())
+                    ||!"OWNER".equals(profile.getProfileType())||!Integer.valueOf(0).equals(profile.getDeleted()))return false;
+                long actor=com.bkanent.common.authz.AuthzRequestScope.actorId(),broker=com.bkanent.common.authz.AuthzRequestScope.requireBrokerIdentity();
+                if(profile.getOwnerUserId()!=null?!Long.valueOf(actor).equals(profile.getOwnerUserId()):!Long.valueOf(broker).equals(profile.getBrokerId()))return false;
+                if(!actualSourceRole(profile))return false;
+                if(caseFence!=null)caseFence.profile(profile.getId(),profile.getOwnerUserId(),profile.getBrokerId());
+                var proof=formalOwners.currentFormalOwnerSourceEvidence(request.ownerProfileId(),request.companyId());
+                // 当前身份证据改变须重新作真实身份核验，不以相同名字或原交易旧证明猜测。
+                return proof!=null&&request.expectedAttestationId().equals(proof.attestationRef())
+                    &&request.expectedIdentityRevision()==proof.identityRevision();
+            }catch(com.bkanent.common.authz.AuthzException denied){
+                if(denied.code()==com.bkanent.common.authz.AuthzErrorCode.PERMISSION_DENIED)return false;
+                throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+            }catch(RagException e){throw e;}catch(RuntimeException unavailable){throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);}
+        });
+        return new com.bkanent.common.interview.OwnerTradeInterview.OwnerReply(verified,identity.signOwnerTradeInterview(authentication,verified));
+    }
+
     private ListingSubmissionOwnerVerifyReceipt verifyListingCommand(int version, String requestId, long ownerId,
             String evidenceHash, String requestHash, String operation, RagAuthEnvelope authentication,
             AuthzResponse authorization) {

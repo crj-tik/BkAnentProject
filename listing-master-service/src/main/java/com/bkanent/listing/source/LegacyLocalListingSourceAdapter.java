@@ -281,7 +281,34 @@ public class LegacyLocalListingSourceAdapter implements ListingSourceAdapter {
     private static void requireForSaleMarketingScope(LambdaQueryWrapper<ListingEntity> query, ListingAccessScope scope) {
         requireOnSaleScope(query, scope);
         query.notExists(ListingMapper.APPROVED_PRIMARY_SIGNING)
-                .notExists("SELECT 1 FROM listing_transfer_completion c WHERE c.listing_id=listing_info.id");
+                // 真正作废仅关闭旧成交；必须见原作废效果及其后的本房真实性复挂牌审核，才能再次作为在售房。
+                .notExists("""
+                    SELECT 1 FROM listing_transfer_completion c WHERE c.listing_id=listing_info.id
+                    AND NOT EXISTS (
+                      SELECT 1 FROM listing_transfer_void_effect e
+                      JOIN listing_transfer_void_confirmation f ON f.confirmation_id=e.confirmation_id AND f.completion_id=e.completion_id
+                      JOIN listing_status_record off_record ON off_record.id=e.status_record_id AND off_record.listing_id=e.listing_id
+                        AND off_record.action='TRANSFER_VOID_OFFLINE' AND off_record.to_status='OFFLINE'
+                        AND off_record.from_status IN ('ON_SALE','SOLD') AND off_record.operator_user_id=f.reviewer_user_id
+                        AND off_record.request_id=f.confirmation_id
+                      JOIN listing_signing_registration r ON r.signing_id=e.signing_id AND r.initial_hold_id=e.released_hold_id
+                        AND r.status='CANCELLED' AND r.registration_revision=e.revision_after
+                      JOIN listing_application a ON a.listing_id=e.listing_id AND a.type='RELIST' AND a.status='APPROVED'
+                        AND a.delist_record_id=off_record.id AND a.submitted_version>=e.listing_version_after
+                      JOIN listing_application_review v ON v.application_id=a.application_id AND v.listing_id=a.listing_id
+                        AND v.reviewed_submitted_version=a.submitted_version AND v.resulting_version=a.submitted_version+1
+                        AND v.decision='APPROVE' AND v.application_status='APPROVED' AND v.listing_status='ON_SALE'
+                        AND v.resulting_version<=listing_info.version
+                      JOIN listing_status_record on_record ON on_record.id=v.status_record_id AND on_record.listing_id=v.listing_id
+                        AND on_record.action='LISTING_APPROVED' AND on_record.from_status='OFFLINE'
+                        AND on_record.to_status='ON_SALE' AND on_record.request_id=v.review_id
+                        AND on_record.operator_user_id=v.reviewer_user_id AND on_record.id>off_record.id
+                      WHERE e.completion_id=c.completion_id AND e.listing_id=c.listing_id AND e.signing_id=c.signing_id
+                        AND e.approval_id=c.approval_id AND e.released_hold_id=c.hold_id AND e.revision_before=c.signing_revision
+                        AND e.revision_after=e.revision_before+1 AND e.listing_version_after=e.listing_version_before+1
+                        AND TIMESTAMPDIFF(MICROSECOND, FROM_UNIXTIME(0), v.decided_at)>e.effected_ms*1000
+                    )
+                    """);
     }
 
     private ListingSourceSnapshot workflowFacts(ListingRef ref, ListingEntity entity) {

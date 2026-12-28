@@ -9,6 +9,7 @@ import org.springframework.scheduling.annotation.EnableScheduling;
 /**
  * AI 深访服务启动类：治理面（A2A）+ 运行面（REST/SSE）+ 能力面（MCP）。
  */
+@org.apache.dubbo.config.spring.context.annotation.EnableDubbo
 @MapperScan("com.bkanent.interview.mapper")
 @ConfigurationPropertiesScan("com.bkanent.interview.config")
 @EnableScheduling

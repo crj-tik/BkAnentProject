@@ -154,7 +154,8 @@ public class InterviewAssetService {
     public boolean revokePublication(Long assetId) {
         authorizationService.requireOperation(PUBLISH);
         InterviewAssetEntity asset = requireAsset(assetId);
-        authorizationService.requireInitiatorForCase(asset.getCaseId(), PUBLISH);
+        if(isHistoricalOnlySecondHand(asset))authorizationService.requireExistingPublicationRevocationForCase(asset.getCaseId());
+        else authorizationService.requireInitiatorForCase(asset.getCaseId(), PUBLISH);
         if (!PUBLISHED.equals(asset.getVisibility())) return true;
         int revision = asset.getPublicationRevision() == null ? 0 : asset.getPublicationRevision();
         int changed = assetMapper.update(null, new LambdaUpdateWrapper<InterviewAssetEntity>()
@@ -169,6 +170,13 @@ public class InterviewAssetService {
         return changed == 1;
     }
 
+    /** 旧二手无交易绑定仅保留既有私有历史；当前正式卖方亦未开放真实参与。 */
+    public boolean isHistoricalOnlySecondHand(InterviewAssetEntity asset) {
+        if(asset==null||asset.getCaseId()==null)return false;
+        var c=caseMapper.selectById(asset.getCaseId());
+        return c!=null&&"SECOND_HAND_PARTY".equals(c.getScene());
+    }
+
     public boolean isPubliclyEligible(InterviewAssetEntity asset) {
         if (asset == null || !PUBLISHED.equals(asset.getVisibility())
                 || !ArchiveGrader.isPubliclyVisible(asset.getArchiveGrade())
@@ -178,8 +186,8 @@ public class InterviewAssetService {
                 || Sanitizer.containsCredentialShape(asset.getContent())
                 || !sha256(asset.getContent()).equals(asset.getContentHash())) return false;
         try {
-            requireUsableSource(asset);
-            return true;
+            var source=requireUsableSource(asset);
+            return !"SECOND_HAND_PARTY".equals(source.caseEntity().getScene());
         } catch (AuthzException | IllegalArgumentException invalidSource) {
             return false;
         }
@@ -188,7 +196,7 @@ public class InterviewAssetService {
     /** Requires a source suitable for private report generation, regardless of publication state. */
     public InterviewAssetEntity requireReportSource(Long caseId, Long assetId) {
         InterviewAssetEntity asset = requireAsset(assetId);
-        if (caseId == null || !caseId.equals(asset.getCaseId()) || !isUsableReportSource(asset)) {
+        if (caseId == null || !caseId.equals(asset.getCaseId()) || isHistoricalOnlySecondHand(asset) || !isUsableReportSource(asset)) {
             throw new IllegalArgumentException("report source is unavailable");
         }
         return asset;

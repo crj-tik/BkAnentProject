@@ -16,6 +16,13 @@ import com.bkanent.common.rag.RagContextAuthorizedMarketingCandidateCheckRequest
 
 /** User-authorized internal transport for the stable Listing source API. */
 public interface ListingBusinessSourceRpcService {
+    /** 仅由 Interview 走本次签入的原交易资格读取；旧服务明确不可用。 */
+    default com.bkanent.common.interview.OwnerTradeInterview.TradeReply ownerTradeInterview(
+            com.bkanent.common.interview.OwnerTradeInterview.TradeRequest request,
+            com.bkanent.common.rag.RagAuthEnvelope authentication,com.bkanent.common.authz.AuthzResponse authorization) {
+        throw new com.bkanent.common.rag.RagException(com.bkanent.common.rag.RagErrorCode.DEPENDENCY_UNAVAILABLE);
+    }
+
     /** 仅真实 Customer 原买方匹配、独立 Listing 读取权限下的在售源，未升级旧制品明确不可用。 */
     default com.bkanent.common.listing.ListingBuyerMatchRead.Reply buyerMatchRead(
             com.bkanent.common.rag.RagContextAuthorizedBuyerMatchReadRequest request,RagAuthEnvelope authentication){
@@ -36,6 +43,10 @@ public interface ListingBusinessSourceRpcService {
     ListingMarketingCandidatePage marketingCandidates(RagContextAuthorizedMarketingCandidatesRequest request, RagAuthEnvelope authentication);
     ListingMarketingCandidatePage.Item checkMarketingCandidate(RagContextAuthorizedMarketingCandidateCheckRequest request,
                                                              RagAuthEnvelope authentication);
+    default com.bkanent.common.listing.ListingMarketingCaseAlternatives marketingCaseAlternatives(
+            com.bkanent.common.rag.RagContextAuthorizedMarketingCaseAlternativesRequest request, RagAuthEnvelope authentication) {
+        throw new com.bkanent.common.rag.RagException(com.bkanent.common.rag.RagErrorCode.DEPENDENCY_UNAVAILABLE);
+    }
     /** 仅 Marketing 原受理件发送前的精确验证；旧制品不支持时拒绝而非回退读接口。 */
     default boolean checkAcceptedPublication(com.bkanent.common.rag.ListingAcceptedPublicationCheck request,
             RagAuthEnvelope authentication,AuthzResponse authorization,com.bkanent.common.authz.RequestBinding ingress) {

@@ -52,11 +52,12 @@ abstract class ListingDelistH2Fixture {
 
     @BeforeEach
     void setUp() {
-        setUp(new ListingMybatisH2Fixture());
+        setUp(new ListingMybatisH2Fixture(java.nio.file.Files.isDirectory(java.nio.file.Path.of("sql/migrations"))
+                ? java.nio.file.Path.of(".") : java.nio.file.Path.of(".."), false));
     }
 
     void setUp(java.nio.file.Path repositoryRoot) {
-        setUp(new ListingMybatisH2Fixture(repositoryRoot));
+        setUp(new ListingMybatisH2Fixture(repositoryRoot, false));
     }
 
     private void setUp(ListingMybatisH2Fixture fixture) {

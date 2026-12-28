@@ -20,6 +20,10 @@ public class ListingRagProperties {
     private Set<String> adminRoleCodes = Set.of();
     private boolean versionedAuthorizationRequired;
     private boolean dispatcherEnabled;
+    // 独立原成交用途密钥，不加入通用检索调用方集合。
+    private String ownerTradeInterviewSecret;
+    public String getOwnerTradeInterviewSecret(){return ownerTradeInterviewSecret;}
+    public void setOwnerTradeInterviewSecret(String value){ownerTradeInterviewSecret=value;}
     private Map<String, TrustedCaller> trustedCallers = new LinkedHashMap<>();
     public String getKeyId() { return keyId; }
     public void setKeyId(String value) { keyId = value; }

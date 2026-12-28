@@ -89,6 +89,7 @@ customer:
     key-id: ${CUSTOMER_LISTING_READ_KEY_ID:customer-read-current}
     signing-secret: ${CUSTOMER_LISTING_READ_SECRET:}
   profile-verify:
+    owner-trade-interview-secret: ${INTERVIEW_CUSTOMER_TRADE_SECRET:}
     trusted-callers:
       customer-verify-current:
         caller-service: listing-master-service

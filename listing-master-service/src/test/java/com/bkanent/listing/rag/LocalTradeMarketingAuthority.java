@@ -125,6 +125,9 @@ public final class LocalTradeMarketingAuthority {
                         case "/check" -> provider.checkMarketingCandidate(fixture.json.treeToValue(body.path("request"),
                                 RagContextAuthorizedMarketingCandidateCheckRequest.class),
                                 fixture.json.treeToValue(body.path("envelope"), RagAuthEnvelope.class));
+                        case "/case-alternatives" -> provider.marketingCaseAlternatives(fixture.json.treeToValue(body.path("request"),
+                                com.bkanent.common.rag.RagContextAuthorizedMarketingCaseAlternativesRequest.class),
+                                fixture.json.treeToValue(body.path("envelope"), RagAuthEnvelope.class));
                         case "/stop" -> Map.of("accepted", true);
                         default -> throw new IllegalArgumentException("unknown fixture operation");
                     };

@@ -5170,6 +5170,10 @@ class TradeMarketingDraftHttpTest {
                 return loopback(client, fixture, "/candidates", fence,
                         Map.of("request", call.getArgument(0), "envelope", call.getArgument(1)), ListingMarketingCandidatePage.class);
             }).when(listings).marketingCandidates(any(), any());
+            doAnswer(call -> loopback(client, fixture, "/case-alternatives", fence,
+                    Map.of("request", call.getArgument(0), "envelope", call.getArgument(1)),
+                    com.bkanent.common.listing.ListingMarketingCaseAlternatives.class))
+                    .when(listings).marketingCaseAlternatives(any(), any());
             var rejectTestSignature = new java.util.concurrent.atomic.AtomicBoolean(false);
             var legacyCheckProjection = new java.util.concurrent.atomic.AtomicBoolean(false);
             doAnswer(call -> {
@@ -5206,6 +5210,16 @@ class TradeMarketingDraftHttpTest {
             var sale = candidatePage("FOR_SALE", "123").at("/items/0");
             assertEquals("11", sale.at("/listingRef/sourceId").asText());
             assertCandidateStatusMatrix("FOR_SALE", sale);
+            String exactRoute = "/marketing/draft-listing-candidates/exact";
+            String alternativesRoute = "/marketing/draft-listing-candidates/case-alternatives";
+            var exactSale = json.createObjectNode().put("marketingUse","FOR_SALE");
+            exactSale.set("listingRef",sale.path("listingRef"));
+            var ownExact = saved(signed(HttpMethod.POST,exactRoute,exactSale.toString(),"123",OPS));
+            assertEquals(exactJson(sale), exactJson(ownExact.path("items").get(0)));
+            assertTrue(saved(signed(HttpMethod.POST,exactRoute,exactSale.toString(),"999",OPS)).path("items").isEmpty());
+            if (gateway != null) assertEquals(exactJson(sale),
+                    exactJson(gateway.ok("POST",exactRoute,exactSale.toString(),"owner").path("items").get(0)));
+
             rejectTestSignature.set(true);
             mvc.perform(signed(HttpMethod.POST, "/marketing/draft-listing-candidates/check",
                     exactJson(sale).toString(), "123", OPS)).andExpect(status().isUnauthorized());
@@ -5407,11 +5421,22 @@ class TradeMarketingDraftHttpTest {
             var checkedCase = saved(signed(HttpMethod.POST, "/marketing/draft-listing-candidates/check",
                     exactJson(completed).toString(), "123", OPS));
             assertEquals(exactJson(completed), exactJson(checkedCase));
+            assertTrue(saved(signed(HttpMethod.POST,alternativesRoute,exactJson(completed).toString(),"123",OPS)).path("items").isEmpty());
+            mvc.perform(signed(HttpMethod.POST,alternativesRoute,exactJson(completed).toString(),"999",OPS))
+                    .andExpect(status().isForbidden());
+            if (gateway != null) {
+                assertTrue(gateway.ok("POST",alternativesRoute,exactJson(completed).toString(),"owner").path("items").isEmpty());
+                gateway.expect("POST",alternativesRoute,exactJson(completed).toString(),"other-broker",403);
+            }
+
             String oldCaseSubmission = submitBody("live-case-old-version", current);
             mvc.perform(submit(id, oldCaseSubmission, "999", OPS)).andExpect(status().isForbidden());
             mvc.perform(submit(id, oldCaseSubmission, "123", List.of("listing.read"))).andExpect(status().isForbidden());
             // 仍有成交资格时，挂牌换版也不能用先前读到的依据送审。
             loopback(client, fixture, "/advance-listing-version", fence, Map.of(), JsonNode.class);
+            mvc.perform(signed(HttpMethod.POST,alternativesRoute,exactJson(completed).toString(),"123",OPS))
+                    .andExpect(status().isConflict());
+
             mvc.perform(submit(id, oldCaseSubmission, "123", OPS)).andExpect(status().isConflict());
             mvc.perform(review(id, 2, "123")).andExpect(status().isForbidden());
             assertTradeReviewWrites(1, 0);
@@ -5555,6 +5580,7 @@ class TradeMarketingDraftHttpTest {
             }
         };
         upstream.createContext(PATH, isolatedMarketing);
+        upstream.createContext("/marketing/draft-listing-candidates", isolatedMarketing);
         upstream.createContext("/marketing/publication/channels/", isolatedMarketing);
         Files.writeString(control.resolve("marketing.port"), Integer.toString(upstream.getAddress().getPort()));
         upstream.start();

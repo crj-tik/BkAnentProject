@@ -87,6 +87,47 @@ public class MarketingCandidateReadClient {
         return page;
     }
 
+    public ListingMarketingCandidatePage exact(ListingRef ref, String use) {
+        AuthzRequestScope.requireOperation("listing.read");
+        var page = fetch(exactQuery(ref, use));
+        exactCandidate(ref, use, page);
+        AuthzRequestScope.requireOperation("listing.read");
+        return page;
+    }
+
+    public com.bkanent.common.listing.ListingMarketingCaseAlternatives caseAlternatives(ListingMarketingCandidateCheckInput input) {
+        if (input == null || !"COMPLETED_CASE".equals(input.marketingUse())) throw new RagException(RagErrorCode.INVALID_ARGUMENT);
+        var authorization = AuthzRequestScope.requireCurrent();
+        AuthzRequestScope.requireOperation(WRITE);
+        AuthzRequestScope.requireOperation("listing.read");
+        if (listings == null || signingKey.length < 32) throw unavailable();
+        var context = authorization.context();
+        var freshness = authorization.freshness();
+        String requestId = UUID.randomUUID().toString();
+        var request = new com.bkanent.common.rag.RagContextAuthorizedMarketingCaseAlternativesRequest(
+                1, requestId, input, context, freshness);
+        long now = Instant.now().getEpochSecond();
+        long expires = Math.min(now + 25, Math.min(context.expiresAtEpochSecond(),
+                Math.min(context.runHardDeadlineEpochSecond(), freshness.notAfterEpochSecond())));
+        if (expires <= now) throw new RagException(RagErrorCode.AUTHENTICATION_EXPIRED);
+        var envelope = RagRequestSigner.sign(new RagAuthEnvelope(1, keyId, "listing-master-service", "marketing-content-service",
+                RagOperation.READ, requestId, RagCanonicalHash.requestHash(request), RagActorMode.USER,
+                context.actorId(), now, expires, null, null), signingKey);
+        com.bkanent.common.listing.ListingMarketingCaseAlternatives page;
+        try {
+            page = listings.marketingCaseAlternatives(request, envelope);
+        } catch (RagException failure) {
+            throw failure;
+        } catch (RuntimeException failure) {
+            throw unavailable();
+        }
+        AuthzRequestScope.requireOperation(WRITE);
+        AuthzRequestScope.requireOperation("listing.read");
+        if (page == null || page.items().stream().anyMatch(i -> input.listingRef().equals(i.listingRef())
+                || !"legacy-local".equals(i.listingRef().sourceSystem()))) throw unavailable();
+        return page;
+    }
+
     public ListingMarketingCandidateCheckInput findOwnTradeListing(ListingRef ref, String use) {
         AuthzRequestScope.requireOperation("listing.read");
         var result = fetch(exactQuery(ref, use));

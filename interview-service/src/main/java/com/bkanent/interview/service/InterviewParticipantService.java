@@ -19,6 +19,17 @@ public class InterviewParticipantService {
     public static final String REVOKED = "REVOKED";
 
     private final InterviewParticipantMapper mapper;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private com.bkanent.interview.mapper.InterviewSessionMapper sessionMapper;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private InterviewTradeBoundary tradeBoundary;
+
+    private boolean ownerTrade(Long sessionId) {
+        if (sessionMapper == null) return false;
+        var session = sessionMapper.selectById(sessionId);
+        return session != null && ("OWNER_TRADE".equals(session.getEntrySource())
+                || (tradeBoundary!=null && tradeBoundary.legacyUnbound(session)));
+    }
 
     public InterviewParticipantService(InterviewParticipantMapper mapper) { this.mapper = mapper; }
 
@@ -40,7 +51,7 @@ public class InterviewParticipantService {
     public boolean inviteRespondent(Long sessionId, Long inviterUserId, Long respondentUserId) {
         if (sessionId == null || sessionId <= 0 || inviterUserId == null || inviterUserId <= 0
                 || respondentUserId == null || respondentUserId <= 0) return false;
-        if (!hasConfirmedRelation(sessionId, inviterUserId, CREATE)) return false;
+        if (ownerTrade(sessionId) || !hasConfirmedRelation(sessionId, inviterUserId, CREATE)) return false;
         if (mapper.selectCount(new LambdaQueryWrapper<InterviewParticipantEntity>()
                 .eq(InterviewParticipantEntity::getSessionId, sessionId)
                 .eq(InterviewParticipantEntity::getUserId, respondentUserId)
@@ -52,6 +63,7 @@ public class InterviewParticipantService {
     @Transactional(rollbackFor = Exception.class)
     public boolean confirmRespondent(Long sessionId, Long authenticatedUserId) {
         if (sessionId == null || sessionId <= 0 || authenticatedUserId == null || authenticatedUserId <= 0) return false;
+        if (ownerTrade(sessionId)) return false;
         int updated = mapper.update(null, new LambdaUpdateWrapper<InterviewParticipantEntity>()
                 .set(InterviewParticipantEntity::getState, CONFIRMED)
                 .set(InterviewParticipantEntity::getConfirmedAt, LocalDateTime.now())
@@ -102,7 +114,7 @@ public class InterviewParticipantService {
                 .eq(InterviewParticipantEntity::getUserId, userId)
                 .eq(InterviewParticipantEntity::getRelation, RESPOND)
                 .eq(InterviewParticipantEntity::getState, PENDING)
-                .orderByDesc(InterviewParticipantEntity::getId));
+                .orderByDesc(InterviewParticipantEntity::getId)).stream().filter(invitation->!ownerTrade(invitation.getSessionId())).toList();
     }
 
     private static InterviewParticipantEntity relation(Long sessionId, Long userId, String relation,

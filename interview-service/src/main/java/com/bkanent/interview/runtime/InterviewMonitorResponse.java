@@ -10,6 +10,12 @@ public record InterviewMonitorResponse(
         Long currentQuestionId,
         long confirmedQuestions,
         long answeredQuestions,
-        boolean closingLocked
+        boolean closingLocked,
+        boolean ownerTrade,
+        boolean legacyUnboundOwnerTrade
 ) {
+    public InterviewMonitorResponse(Long sessionId, Long caseId,String status,String mode,String currentQuestion,
+            Long currentQuestionId,long confirmedQuestions,long answeredQuestions,boolean closingLocked) {
+        this(sessionId,caseId,status,mode,currentQuestion,currentQuestionId,confirmedQuestions,answeredQuestions,closingLocked,false,false);
+    }
 }

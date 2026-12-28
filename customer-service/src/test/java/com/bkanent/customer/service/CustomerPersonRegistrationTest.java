@@ -86,6 +86,112 @@ class CustomerPersonRegistrationTest {
     }
     @AfterEach void close(){database.shutdown();}
 
+    // 复用本域的真实正式档案核验和 Mapper，仅在隔离测试中向跨域验证夹具提供数据。
+    OwnerTradeCustomerRehearsal ownerTradeBridge(String authorityKeyId, java.security.PublicKey authorityKey, String secret) throws Exception {
+        jdbc.update("""
+            INSERT INTO customer_profile(id,profile_type,name,mobile,owner_user_id,broker_id,deleted,identity_revision)
+            VALUES(901,'OWNER','Synthetic Interview Owner','+12025550177',123,41,0,0)
+            """);
+        jdbc.update("INSERT INTO customer_profile_role(profile_id,role_code,owner_user_id,broker_id,role_version) VALUES(901,'OWNER',123,41,1)");
+        jdbc.update("INSERT INTO customer_profile_original_store(profile_id,company_id) VALUES(901,101)");
+        try(var owner=scope(123,41,101,attest)) {
+            registration.register(check("interview-bridge-owner","OWNER",901,173,"Synthetic Interview Owner"));
+        }
+        var configuration=new com.baomidou.mybatisplus.core.MybatisConfiguration();
+        configuration.setMapUnderscoreToCamelCase(true);
+        var factory=new com.baomidou.mybatisplus.extension.spring.MybatisSqlSessionFactoryBean();
+        factory.setConfiguration(configuration);factory.setDataSource(database);
+        var sessions=new org.mybatis.spring.SqlSessionTemplate(java.util.Objects.requireNonNull(factory.getObject()));
+        configuration.addMapper(com.bkanent.customer.mapper.CustomerMapper.class);
+        var domain=new com.bkanent.customer.service.impl.CustomerDomainServiceImpl();
+        org.springframework.test.util.ReflectionTestUtils.setField(domain,"baseMapper",sessions.getMapper(com.bkanent.customer.mapper.CustomerMapper.class));
+        var roleCtor=Class.forName("com.bkanent.customer.service.impl.CustomerProfileRoleStore").getDeclaredConstructor(JdbcTemplate.class);
+        roleCtor.setAccessible(true);
+        org.springframework.test.util.ReflectionTestUtils.setField(domain,"profileRoles",roleCtor.newInstance(jdbc));
+        var config=new com.bkanent.customer.config.CustomerProfileVerifyProperties();
+        config.setOwnerTradeInterviewSecret(secret);
+        var authorization=new com.bkanent.customer.config.CustomerAuthorizationProperties();
+        authorization.setAuthorityPublicKeys(Map.of(authorityKeyId,com.bkanent.common.security.ServiceIdentityCrypto.encodePublicKey(authorityKey)));
+        var rpc=new com.bkanent.customer.rpc.CustomerProfileVerifyRpcServiceImpl(new com.bkanent.customer.rpc.CustomerRpcIdentity(config,authorization),domain);
+        org.springframework.test.util.ReflectionTestUtils.setField(rpc,"formalOwners",identity);
+        var real=identity.currentFormalOwnerSourceEvidence(901,101);
+        assertThat(real).isNotNull();
+        return new OwnerTradeCustomerRehearsal(this,rpc,UUID.fromString(real.attestationRef()),real.identityRevision());
+    }
+
+    void invalidateOwnerTradeBridge() {
+        assertThat(jdbc.update("UPDATE customer_profile SET identity_revision=identity_revision+1 WHERE id=901")).isOne();
+    }
+
+    @Test
+    void signedOwnerTradeProviderUsesRealFormalCurrentOwnerSourceAndRejectsBuyerAndDrift() throws Exception {
+        // 真实归档/核验、档案 mapper 与角色真源共用 H2；只构造合成签入用户和服务密钥。
+        try(var owner=scope(21,41,51,attest)){registration.register(check("owner-trade-real-owner","OWNER",1,151,"Synthetic Person"));}
+        try(var buyer=scope(22,42,51,attest)){registration.register(check("owner-trade-real-buyer","CUSTOMER",2,151,"Synthetic Person"));}
+        var configuration=new com.baomidou.mybatisplus.core.MybatisConfiguration();
+        configuration.setMapUnderscoreToCamelCase(true);
+        var factory=new com.baomidou.mybatisplus.extension.spring.MybatisSqlSessionFactoryBean();
+        factory.setConfiguration(configuration);factory.setDataSource(database);
+        var sessions=new org.mybatis.spring.SqlSessionTemplate(java.util.Objects.requireNonNull(factory.getObject()));
+        configuration.addMapper(com.bkanent.customer.mapper.CustomerMapper.class);
+        var domain=new com.bkanent.customer.service.impl.CustomerDomainServiceImpl();
+        org.springframework.test.util.ReflectionTestUtils.setField(domain,"baseMapper",sessions.getMapper(com.bkanent.customer.mapper.CustomerMapper.class));
+        var roleCtor=Class.forName("com.bkanent.customer.service.impl.CustomerProfileRoleStore").getDeclaredConstructor(JdbcTemplate.class);
+        roleCtor.setAccessible(true);
+        org.springframework.test.util.ReflectionTestUtils.setField(domain,"profileRoles",roleCtor.newInstance(jdbc));
+        var kp=java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        String key="formal-owner-trade-auth",secret="synthetic-interview-customer-provider-0123456789",callerKey="interview-owner-trade-current";
+        var config=new com.bkanent.customer.config.CustomerProfileVerifyProperties();
+        config.setOwnerTradeInterviewSecret(secret);
+        var authorization=new com.bkanent.customer.config.CustomerAuthorizationProperties();
+        authorization.setAuthorityPublicKeys(Map.of(key,com.bkanent.common.security.ServiceIdentityCrypto.encodePublicKey(kp.getPublic())));
+        var rpc=new com.bkanent.customer.rpc.CustomerProfileVerifyRpcServiceImpl(new com.bkanent.customer.rpc.CustomerRpcIdentity(config,authorization),domain);
+        org.springframework.test.util.ReflectionTestUtils.setField(rpc,"formalOwners",identity);
+        var real=identity.currentFormalOwnerSourceEvidence(1,51);
+        assertThat(real).isNotNull();
+        var ops=List.of("interview.initiate","customer.read","listing.transfer.evidence.write.own");
+        assertThat(ownerTradeRead(rpc,kp,key,secret,callerKey,21,41,51,1,real.attestationRef(),real.identityRevision(),ops)).isTrue();
+        assertThat(ownerTradeRead(rpc,kp,key,secret,callerKey,22,42,51,2,real.attestationRef(),0,ops)).isFalse();
+        assertThat(ownerTradeRead(rpc,kp,key,secret,callerKey,22,42,51,1,real.attestationRef(),real.identityRevision(),ops)).isFalse();
+        assertThat(ownerTradeRead(rpc,kp,key,secret,callerKey,21,41,52,1,real.attestationRef(),real.identityRevision(),ops)).isFalse();
+        assertThat(ownerTradeRead(rpc,kp,key,secret,callerKey,21,41,51,1,real.attestationRef(),real.identityRevision()+1,ops)).isFalse();
+        assertThatThrownBy(()->ownerTradeRead(rpc,kp,key,secret,callerKey,21,41,51,1,real.attestationRef(),real.identityRevision(),List.of("customer.read","interview.initiate")))
+                .isInstanceOf(com.bkanent.common.rag.RagException.class);
+        jdbc.update("UPDATE customer_profile SET identity_revision=identity_revision+1 WHERE id=1");
+        assertThat(ownerTradeRead(rpc,kp,key,secret,callerKey,21,41,51,1,real.attestationRef(),real.identityRevision(),ops)).isFalse();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM customer_identity_attestation",Integer.class)).isOne();
+    }
+
+    private boolean ownerTradeRead(com.bkanent.customer.rpc.CustomerProfileVerifyRpcServiceImpl rpc,
+          java.security.KeyPair keys,String signer,String keySecret,String callerKey,long actor,long broker,long company,
+          long id,String attestation,long revision,List<String> ops){
+        long n=java.time.Instant.now().getEpochSecond();
+        String nonce=java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
+        String a=Long.toString(actor),hash="a".repeat(64);
+        var ids=Map.of("BROKER",broker,AuthzContract.COMPANY_IDENTITY,company);
+        var snap=com.bkanent.common.authz.AuthzSignature.sign(new com.bkanent.common.authz.AuthorizationSnapshot(a,1,1,false,ops,null,ids,
+                AuthzContract.ALGORITHM,signer,null),keys.getPrivate());
+        var ph=com.bkanent.common.authz.AuthzCanonicalHash.snapshotHash(snap);
+        var ctx=com.bkanent.common.authz.AuthzSignature.sign(new com.bkanent.common.authz.AuthorizationContext(a,1,0,ph,ops,
+                "interview-service",UUID.randomUUID().toString(),null,null,hash,hash,nonce,n,n+60,n+300,ids,
+                AuthzContract.ALGORITHM,signer,null),keys.getPrivate());
+        var fresh=com.bkanent.common.authz.AuthzSignature.sign(new com.bkanent.common.authz.AuthzFreshness(a,1,0,
+                com.bkanent.common.authz.AuthorizationStatus.ACTIVE,ph,n,n+30,nonce,AuthzContract.ALGORITHM,signer,null),keys.getPrivate());
+        var auth=new com.bkanent.common.authz.AuthzResponse(snap,ctx,fresh);
+        var req=new com.bkanent.common.interview.OwnerTradeInterview.OwnerRequest(UUID.randomUUID().toString(),id,attestation,revision,
+                company,"owner-trade:"+"b".repeat(64),com.bkanent.common.interview.OwnerTradeInterview.Purpose.OPEN,
+                com.bkanent.common.authz.AuthzCanonicalHash.signedResponseHash(auth));
+        byte[] secret=keySecret.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        var wire=com.bkanent.common.rag.RagRequestSigner.sign(new com.bkanent.common.rag.RagAuthEnvelope(1,callerKey,"customer-service",
+                "interview-service",com.bkanent.common.rag.RagOperation.READ,req.requestId(),req.hash(),
+                com.bkanent.common.rag.RagActorMode.USER,a,n,n+8,null,null),secret);
+        var reply=rpc.verifyOwnerTradeInterview(req,wire,auth);
+        com.bkanent.common.rag.RagRequestSigner.verify(reply.proof(),com.bkanent.common.interview.OwnerTradeInterview.ownerProofHash(req.hash(),reply.verified()),
+                "interview-service",com.bkanent.common.rag.RagOperation.READ,req.requestId(),null,
+                new com.bkanent.common.rag.RagSigningKey(callerKey,"customer-service",null,Set.of(com.bkanent.common.rag.RagOperation.READ),secret),java.time.Instant.now());
+        return reply.verified();
+    }
+
     @Test void oneConfirmedPersonAcrossOwnSourcesDifferentRolesWithoutAnyNewBusinessPermission(){
         var owner=check("owner","OWNER",1,151,"Synthetic Person");
         var buyer=check("buyer","CUSTOMER",2,151,"Synthetic Person");

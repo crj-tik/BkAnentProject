@@ -12,6 +12,12 @@ import com.bkanent.common.rag.RagContextAuthorizedCustomerProfileVerifyRequest;
 
 /** Listing-side verification of an owner profile before registering a listing. */
 public interface CustomerProfileVerifyRpcService {
+    /** 只核实原正式卖方证明，不返回客户身份原文。 */
+    default com.bkanent.common.interview.OwnerTradeInterview.OwnerReply verifyOwnerTradeInterview(
+            com.bkanent.common.interview.OwnerTradeInterview.OwnerRequest request,RagAuthEnvelope authentication,AuthzResponse authorization){
+        throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+    }
+
     CustomerProfileVerifyResponse verifyOwnerProfileContext(
             RagContextAuthorizedCustomerProfileVerifyRequest request, RagAuthEnvelope authentication);
 

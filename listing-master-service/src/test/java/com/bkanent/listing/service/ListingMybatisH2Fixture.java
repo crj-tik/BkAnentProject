@@ -51,10 +51,20 @@ public final class ListingMybatisH2Fixture implements AutoCloseable {
     }
 
     public ListingMybatisH2Fixture(java.nio.file.Path root) {
+        this(root, true);
+    }
+
+    public ListingMybatisH2Fixture(java.nio.file.Path root, boolean createRelistFacts) {
         JdbcDataSource dataSource = new JdbcDataSource();
         dataSource.setURL("jdbc:h2:mem:" + UUID.randomUUID() + ";MODE=MySQL;DB_CLOSE_DELAY=-1");
         jdbc = new JdbcTemplate(dataSource);
         createTables();
+        if (createRelistFacts) {
+            // 只读取的源夹具保留实际生命周期查询使用的字段；业务写入夹具自行创建完整结构。
+            jdbc.execute("CREATE TABLE listing_status_record(id BIGINT PRIMARY KEY,listing_id BIGINT,action VARCHAR(32),from_status VARCHAR(32),to_status VARCHAR(32),operator_user_id BIGINT,request_id VARCHAR(128))");
+            jdbc.execute("CREATE TABLE listing_application(application_id CHAR(36) PRIMARY KEY,listing_id BIGINT,type VARCHAR(16),status VARCHAR(24),delist_record_id BIGINT,submitted_version BIGINT)");
+            jdbc.execute("CREATE TABLE listing_application_review(review_id CHAR(36) PRIMARY KEY,application_id CHAR(36),listing_id BIGINT,reviewed_submitted_version BIGINT,resulting_version BIGINT,decision VARCHAR(16),application_status VARCHAR(24),listing_status VARCHAR(32),status_record_id BIGINT,reviewer_user_id BIGINT,decided_at TIMESTAMP(6))");
+        }
         applyTradeMarketingMigrations(dataSource, root);
         MybatisConfiguration configuration = new MybatisConfiguration();
         configuration.setEnvironment(new Environment("listing-h2-test", new JdbcTransactionFactory(), dataSource));

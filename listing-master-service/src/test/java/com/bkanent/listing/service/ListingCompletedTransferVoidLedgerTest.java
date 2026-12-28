@@ -57,7 +57,7 @@ class ListingCompletedTransferVoidLedgerTest {
     }
 
     private static final class Fixture implements AutoCloseable {
-        final ListingMybatisH2Fixture schema = new ListingMybatisH2Fixture();
+        final ListingMybatisH2Fixture schema = new ListingMybatisH2Fixture(Files.isDirectory(Path.of("sql/migrations")) ? Path.of(".") : Path.of(".."), false);
         final JdbcTemplate jdbc = schema.jdbc;
         final DataSourceTransactionManager tx = new DataSourceTransactionManager(jdbc.getDataSource());
         final ListingSigningCurrentVersionService listing = new ListingSigningCurrentVersionService(jdbc, tx, null, null);

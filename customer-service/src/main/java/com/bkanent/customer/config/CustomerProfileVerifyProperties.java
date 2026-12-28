@@ -17,6 +17,10 @@ public class CustomerProfileVerifyProperties {
     /**
      * 可信调用方：keyId → {caller-service, secret}。
      */
+    // 原成交访谈核验专用凭据，不开放通用客户来源接口。
+    private String ownerTradeInterviewSecret;
+    public String getOwnerTradeInterviewSecret() { return ownerTradeInterviewSecret; }
+    public void setOwnerTradeInterviewSecret(String value) { ownerTradeInterviewSecret=value; }
     private Map<String, TrustedCaller> trustedCallers = new LinkedHashMap<>();
 
     public Map<String, TrustedCaller> getTrustedCallers() {

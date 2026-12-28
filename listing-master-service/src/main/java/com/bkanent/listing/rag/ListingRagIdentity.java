@@ -284,6 +284,42 @@ public class ListingRagIdentity {
         }
     }
 
+    /** 原访谈发起/历史只准 Interview 本次签入的原成交窄用途，不开放通用房源读取或写权。 */
+    public com.bkanent.common.authz.AuthzRequestScope.Scope openOwnerTradeInterview(
+            com.bkanent.common.interview.OwnerTradeInterview.TradeRequest request,RagAuthEnvelope envelope,
+            com.bkanent.common.authz.AuthzResponse authorization,java.util.Map<String,java.security.PublicKey> keys){
+        final String caller="interview-service";
+        if(request==null||envelope==null||authorization==null||!caller.equals(envelope.callerService())
+                ||envelope.actorMode()!=RagActorMode.USER||!"interview-owner-trade-current".equals(envelope.keyId()))
+            throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
+        RagRequestSigner.verify(envelope,request.hash(),SERVICE,RagOperation.READ,request.requestId(),null,
+                new RagSigningKey("interview-owner-trade-current",caller,null,Set.of(RagOperation.READ),
+                        bytes(properties.getOwnerTradeInterviewSecret())),Instant.now());
+        var ctx=authorization.context();
+        try{
+            if(!caller.equals(ctx.audience())||!ctx.actorId().equals(envelope.actorId())||ctx.runId()!=null||ctx.sessionId()!=null
+              ||!request.authorizationEvidenceHash().equals(com.bkanent.common.authz.AuthzCanonicalHash.signedResponseHash(authorization))
+              ||envelope.expiresAtEpochSecond()>com.bkanent.common.authz.AuthzDeadlines.effectiveDeadline(ctx,authorization.snapshot(),authorization.freshness())
+              ||envelope.issuedAtEpochSecond()<ctx.issuedAtEpochSecond())throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.CONTEXT_CONFLICT);
+            var scope=com.bkanent.common.authz.AuthzRequestScope.verifyAndOpenForwarded(authorization,caller,keys,Instant.now());
+            try{
+                com.bkanent.common.authz.AuthzRequestScope.requireOperation(request.purpose().operation());
+                com.bkanent.common.authz.AuthzRequestScope.requireOperation(com.bkanent.common.interview.OwnerTradeInterview.MATERIAL);
+                com.bkanent.common.authz.AuthzRequestScope.requireOperation(com.bkanent.common.interview.OwnerTradeInterview.CUSTOMER_READ);
+                return scope;
+            }catch(RuntimeException e){scope.close();throw e;}
+        }catch(com.bkanent.common.authz.AuthzException e){throw toRagException(e);}
+    }
+    public RagAuthEnvelope signOwnerTradeInterview(RagAuthEnvelope original,com.bkanent.common.interview.OwnerTradeInterview.Facts facts){
+        long now=Instant.now().getEpochSecond();
+        if(!"interview-service".equals(original.callerService())||!"interview-owner-trade-current".equals(original.keyId()))
+            throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
+        if(now>=original.expiresAtEpochSecond())throw new RagException(RagErrorCode.AUTHENTICATION_EXPIRED);
+        return RagRequestSigner.sign(new RagAuthEnvelope(1,original.keyId(),"interview-service",SERVICE,RagOperation.READ,
+                original.requestId(),facts.proofHash(original.requestHash()),RagActorMode.USER,original.actorId(),now,
+                original.expiresAtEpochSecond(),null,null),bytes(properties.getOwnerTradeInterviewSecret()));
+    }
+
     /** Verifies an Auth-signed context carried by Marketing/MCP without forwarding a user bearer token. */
     public com.bkanent.listing.source.ListingAccessScope verifyAuthorizedBusinessSourceContext(
             com.bkanent.common.rag.RagContextAuthorizedListingBusinessBatchReadRequest request,
@@ -308,6 +344,19 @@ public class ListingRagIdentity {
                 request == null ? null : request.authorizationContext(), request == null ? null : request.freshness(),
                 envelope, authorityKeys);
         if (!request.authorizationContext().allowedOperations().contains("marketing.draft.write.own")) {
+            throw new RagException(RagErrorCode.FORBIDDEN);
+        }
+        return scope;
+    }
+
+    public com.bkanent.listing.source.ListingAccessScope verifyMarketingCaseAlternativesContext(
+            com.bkanent.common.rag.RagContextAuthorizedMarketingCaseAlternativesRequest request, RagAuthEnvelope envelope,
+            java.util.Map<String, java.security.PublicKey> authorityKeys) {
+        var scope = verifyMarketingBusinessContext(request, request == null ? null : request.requestId(),
+                request == null ? null : request.authorizationContext(), request == null ? null : request.freshness(),
+                envelope, authorityKeys);
+        if (!request.authorizationContext().allowedOperations().containsAll(
+                java.util.Set.of("marketing.draft.write.own", "listing.read"))) {
             throw new RagException(RagErrorCode.FORBIDDEN);
         }
         return scope;

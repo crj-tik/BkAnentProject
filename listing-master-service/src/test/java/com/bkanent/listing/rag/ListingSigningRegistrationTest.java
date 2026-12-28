@@ -274,6 +274,17 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         var h=accepted(signing.perform(signedAs(new byte[0],TRANSFER,broker,ownerRoot+"/history",false,"123",HttpMethod.GET)).andExpect(status().isOk()).andReturn());
         assertEquals("CANCELLED",h.path("registrationStatus").asText());assertTrue(h.at("/void/effectApplied").asBoolean());
         signing.perform(signedAs(new byte[0],TRANSFER,broker,file,false,"123",HttpMethod.GET)).andExpect(status().isOk()).andExpect(content().bytes(pdf));
+        var market = new com.bkanent.listing.source.ListingMarketingCandidateService(businessSource,"");
+        var scope = new com.bkanent.listing.source.ListingAccessScope(123,null,false);
+        var saleQuery = json.createObjectNode().put("marketingUse","FOR_SALE");
+        saleQuery.putObject("ownListingRef").put("sourceSystem","legacy-local").put("sourceId","11");
+        var caseQuery = saleQuery.deepCopy().put("marketingUse","COMPLETED_CASE");
+        assertTrue(market.search(saleQuery,()->scope).items().isEmpty());
+        assertTrue(market.search(caseQuery,()->scope).items().isEmpty());
+        // 单改挂牌字段并非真实复挂牌，旧成交不能重新有效。
+        jdbc.update("UPDATE listing_info SET status='ON_SALE' WHERE id=11");
+        assertTrue(market.search(saleQuery,()->scope).items().isEmpty());
+        jdbc.update("UPDATE listing_info SET status='OFFLINE' WHERE id=11");
         long anchor=jdbc.queryForObject("SELECT status_record_id FROM listing_transfer_void_effect",Long.class);
         var ids=Map.of("BROKER",41L,"STORE",8L,"COMPANY",100L);
         String apps="/listings/11/listing-applications";
@@ -285,6 +296,15 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
                 List.of("listing.application.review"),Map.of("COMPANY",100L),apps+"/"+app.path("applicationId").asText()+"/review",false,"456",HttpMethod.POST)).andExpect(status().isOk()).andReturn());
         assertEquals("APPROVED",reviewed.path("applicationStatus").asText());assertEquals("ON_SALE",jdbc.queryForObject("SELECT status FROM listing_info WHERE id=11",String.class));
         assertEquals(7,value("SELECT version FROM listing_info WHERE id=11"));
+        var saleAfter = market.search(saleQuery,()->scope);
+        assertFalse(saleAfter.items().isEmpty());
+        assertEquals("listing-v7",saleAfter.items().get(0).listingVersion());
+        assertTrue(market.search(caseQuery,()->scope).items().isEmpty());
+        // 审核早于作废的异常历史不能替代本轮真实性审核。
+        var reviewAt=jdbc.queryForObject("SELECT decided_at FROM listing_application_review",java.sql.Timestamp.class);
+        jdbc.update("UPDATE listing_application_review SET decided_at=?",java.sql.Timestamp.from(Instant.now().minusSeconds(3600)));
+        assertTrue(market.search(saleQuery,()->scope).items().isEmpty());
+        jdbc.update("UPDATE listing_application_review SET decided_at=?",reviewAt);
         signing.perform(appointment(11,18,7,"sales23-after-real-relist",plannedAt,APPOINTMENT)).andExpect(status().isOk());
         assertEquals(completion,accepted(signing.perform(companyTransferDecision(registration,latest,"sales23-complete",reviewer,"774",fullReview,"confirm")).andExpect(status().isOk()).andReturn()));
         assertEquals(returned,accepted(signing.perform(companyTransferDecision(registration,current,"sales23-return",reviewer,"774",fullReview,"return")).andExpect(status().isOk()).andReturn()));
@@ -3597,6 +3617,127 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
                 com.bkanent.common.rag.RagOperation.READ, requestId,
                 com.bkanent.common.rag.RagCanonicalHash.requestHash(request), com.bkanent.common.rag.RagActorMode.USER,
                 actor, now, now + 10, null, null), VIEWING_SECRET.getBytes(StandardCharsets.UTF_8));
+    }
+
+    // 跨域演练只替换既有合成身份服务的卖方证明，原签约、材料和审核仍走真实签名 HTTP。
+    OwnerTradeListingRehearsal ownerTradeBridge(String authorityKeyId, java.security.PublicKey authorityKey, String secret,
+            UUID sellerAttestation,long sellerRevision) throws Exception {
+        doAnswer(call -> {
+            assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
+            assertEquals(901L, (long) call.getArgument(4));
+            return new ListingSigningIdentityReceipt(1,"owner-trade-bridge","f".repeat(64),Instant.now().getEpochSecond()+20,
+                new ListingSigningIdentityReceipt.Party(call.<Long>getArgument(3),"11111111-1111-4111-8111-111111111111",1),
+                new ListingSigningIdentityReceipt.Party(901,sellerAttestation.toString(),sellerRevision));
+        }).when(signingIdentities).verify(anyString(), anyLong(), anyLong(), anyLong(), anyLong());
+        var registered=submitForCompany("owner-trade-bridge");
+        var approved=confirmSigning(registered,"owner-trade-bridge-approval");
+        transferScope.setQueueCompanyIds(java.util.Set.of(101L));transferScope.setCompletionEnabled(true);
+        var broker=Map.of("BROKER",41L,"COMPANY",101L);var company=Map.of("COMPANY",101L);
+        String submission=decisionPath(registered,"transfer-submissions");
+        String review=decisionPath(registered,"transfer-review");
+        var body=json.createObjectNode().put("requestId","owner-trade-bridge-material").put("approvalId",approved.path("approvalId").asText())
+            .put("holdId",approved.path("holdId").asText()).put("expectedRegistrationRevision",approved.path("registrationRevision").asLong())
+            .put("expectedEvidenceRevision",0).put("reportedTransferredAt","2026-12-02T09:00:00Z").put("evidenceNote","synthetic private source");
+        body.putArray("attachmentIds");
+        signing.perform(signedAs(json.writeValueAsBytes(body),TRANSFER,broker,submission,false,"123",HttpMethod.POST)).andExpect(status().isOk());
+        var current=accepted(signing.perform(signedAs(new byte[0],TRANSFER_CONFIRM,company,review+"/current",false,"774",HttpMethod.GET)).andExpect(status().isOk()).andReturn());
+        var completed=accepted(signing.perform(companyTransferDecision(registered,current,"owner-trade-bridge-complete",company,"774",TRANSFER_CONFIRM,"confirm")).andExpect(status().isOk()).andReturn());
+        UUID completion=UUID.fromString(completed.path("completionId").asText());
+        var config=new com.bkanent.listing.config.ListingRagProperties();
+        config.setOwnerTradeInterviewSecret(secret);
+        var identity=new ListingRagIdentity(config,new org.springframework.beans.factory.support.StaticListableBeanFactory()
+                   .getBeanProvider(com.bkanent.common.rpc.RagPrincipalRpcService.class));
+        var authorityConfig=new ListingAuthorizationProperties();authorityConfig.setEnabled(true);
+        authorityConfig.setAuthorityPublicKeys(Map.of(authorityKeyId,ServiceIdentityCrypto.encodePublicKey(authorityKey)));
+        var rpc=new com.bkanent.listing.rpc.ListingBusinessSourceRpcServiceImpl(identity,authorityConfig,businessSource,
+                new com.bkanent.listing.source.ListingMarketingCandidateService(businessSource,""),json);
+        org.springframework.test.util.ReflectionTestUtils.setField(rpc,"ownerTradeInterview",
+                new com.bkanent.listing.service.ListingOwnerTradeInterviewSource(jdbc,tx.getTransactionManager(),transferService,transferQueueFixture));
+        return new OwnerTradeListingRehearsal(this,rpc,UUID.fromString(registered.path("signingId").asText()),completion);
+    }
+
+    void voidOwnerTradeBridge(UUID signingId,UUID completionId) throws Exception {
+        var company=Map.of("COMPANY",101L);
+        String vp=decisionPath(json.createObjectNode().put("signingId",signingId.toString()),"transfer-review")+"/completion/"+completionId+"/void";
+        var initiate=List.of("listing.transfer.void.initiate");var confirm=List.of("listing.transfer.void.confirm");
+        var ready=accepted(signing.perform(signedAs(new byte[0],initiate,company,vp,false,"777",HttpMethod.GET)).andExpect(status().isOk()).andReturn());
+        var proposed=accepted(signing.perform(signedAs(json.writeValueAsBytes(Map.of("requestId","owner-trade-bridge-void","completionDigest",ready.path("completionDigest").asText(),"reason","合成独立作废理由")),initiate,company,vp,false,"777",HttpMethod.POST)).andExpect(status().isOk()).andReturn());
+        String verify=vp+"/"+proposed.path("proposalId").asText()+"/confirm";
+        signing.perform(signedAs(json.writeValueAsBytes(Map.of("requestId","owner-trade-bridge-void-confirm","completionDigest",ready.path("completionDigest").asText(),"proposalDigest",proposed.path("proposalDigest").asText())),confirm,company,verify,false,"776",HttpMethod.POST)).andExpect(status().isOk());
+    }
+
+    private static final String OWNER_TRADE_INTERVIEW_SECRET="synthetic-interview-listing-proof-key-0123456789";
+    private static final String OWNER_TRADE_INTERVIEW_KEY="interview-owner-trade-current";
+    private com.bkanent.common.interview.OwnerTradeInterview.TradeReply ownerTradeRead(JsonNode registered,String completion,
+              String actor,long company,List<String> ops,boolean tamper){
+        var config=new com.bkanent.listing.config.ListingRagProperties();
+        config.setOwnerTradeInterviewSecret(OWNER_TRADE_INTERVIEW_SECRET);
+        var identity=new ListingRagIdentity(config,new org.springframework.beans.factory.support.StaticListableBeanFactory()
+                   .getBeanProvider(com.bkanent.common.rpc.RagPrincipalRpcService.class));
+        var authority=viewingAuthority();authority.setEnabled(true);
+        var rpc=new com.bkanent.listing.rpc.ListingBusinessSourceRpcServiceImpl(identity,authority,null,null,json);
+        org.springframework.test.util.ReflectionTestUtils.setField(rpc,"ownerTradeInterview",
+                new com.bkanent.listing.service.ListingOwnerTradeInterviewSource(jdbc,tx.getTransactionManager(),transferService,transferQueueFixture));
+        var signed=viewingEvidence("interview-service",ops,Map.of("BROKER",41L,"COMPANY",company),actor);
+        var request=new com.bkanent.common.interview.OwnerTradeInterview.TradeRequest(UUID.randomUUID().toString(),11,
+                UUID.fromString(registered.path("signingId").asText()),UUID.fromString(completion),
+                com.bkanent.common.interview.OwnerTradeInterview.Purpose.OPEN,
+                com.bkanent.common.authz.AuthzCanonicalHash.signedResponseHash(signed));
+        long now=Instant.now().getEpochSecond();
+        var wire=com.bkanent.common.rag.RagRequestSigner.sign(new com.bkanent.common.rag.RagAuthEnvelope(1,
+            OWNER_TRADE_INTERVIEW_KEY,"listing-master-service","interview-service",com.bkanent.common.rag.RagOperation.READ,
+            request.requestId(),tamper?"c".repeat(64):request.hash(),com.bkanent.common.rag.RagActorMode.USER,actor,now,now+8,null,null),
+            OWNER_TRADE_INTERVIEW_SECRET.getBytes(StandardCharsets.UTF_8));
+        var reply=rpc.ownerTradeInterview(request,wire,signed);
+        com.bkanent.common.rag.RagRequestSigner.verify(reply.proof(),reply.facts().proofHash(request.hash()),"interview-service",
+            com.bkanent.common.rag.RagOperation.READ,request.requestId(),null,new com.bkanent.common.rag.RagSigningKey(
+            OWNER_TRADE_INTERVIEW_KEY,"listing-master-service",null,java.util.Set.of(com.bkanent.common.rag.RagOperation.READ),
+            OWNER_TRADE_INTERVIEW_SECRET.getBytes(StandardCharsets.UTF_8)),Instant.now());
+        return reply;
+    }
+
+    @Test
+    void ownerTradeInterviewUsesOnlyTheExactRealCompletedAndIndependentlyVoidedSource() throws Exception {
+        var ops=List.of("interview.initiate","customer.read",ListingTransferEvidenceService.OPERATION);
+        var registration=submitForCompany("owner-trade-source");
+        String none=UUID.randomUUID().toString();
+        assertThrows(com.bkanent.common.rag.RagException.class,()->ownerTradeRead(registration,none,"123",101,ops,false));
+        var approval=confirmSigning(registration,"owner-trade-approval");
+        assertThrows(com.bkanent.common.rag.RagException.class,()->ownerTradeRead(registration,none,"123",101,ops,false));
+        transferScope.setQueueCompanyIds(java.util.Set.of(101L));transferScope.setCompletionEnabled(true);
+        var broker=Map.of("BROKER",41L,"COMPANY",101L);var company=Map.of("COMPANY",101L);
+        String submission=decisionPath(registration,"transfer-submissions");
+        String review=decisionPath(registration,"transfer-review");
+        var body=json.createObjectNode().put("requestId","interview-source-material").put("approvalId",approval.path("approvalId").asText())
+            .put("holdId",approval.path("holdId").asText()).put("expectedRegistrationRevision",approval.path("registrationRevision").asLong())
+            .put("expectedEvidenceRevision",0).put("reportedTransferredAt","2026-12-02T09:00:00Z").put("evidenceNote","synthetic private source");
+        body.putArray("attachmentIds");
+        signing.perform(signedAs(json.writeValueAsBytes(body),TRANSFER,broker,submission,false,"123",HttpMethod.POST)).andExpect(status().isOk());
+        var current=accepted(signing.perform(signedAs(new byte[0],TRANSFER_CONFIRM,company,review+"/current",false,"774",HttpMethod.GET)).andExpect(status().isOk()).andReturn());
+        assertThrows(com.bkanent.common.rag.RagException.class,()->ownerTradeRead(registration,none,"123",101,ops,false));
+        var completed=accepted(signing.perform(companyTransferDecision(registration,current,"interview-source-complete",company,"774",TRANSFER_CONFIRM,"confirm")).andExpect(status().isOk()).andReturn());
+        String completion=completed.path("completionId").asText();
+        var f=ownerTradeRead(registration,completion,"123",101,ops,false).facts();
+        assertEquals(com.bkanent.common.interview.OwnerTradeInterview.Outcome.SUCCESS,f.outcome());
+        assertEquals("22222222-2222-4222-8222-222222222222",f.attestationId());
+        assertEquals(2,f.identityRevision());
+        assertEquals(101,f.companyId());
+        assertFalse(json.writeValueAsString(f).contains("synthetic private source"));
+        assertThrows(com.bkanent.common.rag.RagException.class,()->ownerTradeRead(registration,completion,"124",101,ops,false));
+        assertThrows(com.bkanent.common.rag.RagException.class,()->ownerTradeRead(registration,completion,"123",102,ops,false));
+        assertThrows(com.bkanent.common.rag.RagException.class,()->ownerTradeRead(registration,completion,"123",101,List.of("customer.read","interview.initiate"),false));
+        assertThrows(com.bkanent.common.rag.RagException.class,()->ownerTradeRead(registration,completion,"123",101,ops,true));
+        String vp=review+"/completion/"+completion+"/void";
+        var initiate=List.of("listing.transfer.void.initiate");var confirm=List.of("listing.transfer.void.confirm");
+        var ready=accepted(signing.perform(signedAs(new byte[0],initiate,company,vp,false,"777",HttpMethod.GET)).andExpect(status().isOk()).andReturn());
+        var proposed=accepted(signing.perform(signedAs(json.writeValueAsBytes(Map.of("requestId","interview-source-void","completionDigest",ready.path("completionDigest").asText(),"reason","合成独立作废理由")),initiate,company,vp,false,"777",HttpMethod.POST)).andExpect(status().isOk()).andReturn());
+        assertEquals(f,ownerTradeRead(registration,completion,"123",101,ops,false).facts());
+        String verify=vp+"/"+proposed.path("proposalId").asText()+"/confirm";
+        signing.perform(signedAs(json.writeValueAsBytes(Map.of("requestId","interview-source-void-confirm","completionDigest",ready.path("completionDigest").asText(),"proposalDigest",proposed.path("proposalDigest").asText())),confirm,company,verify,false,"776",HttpMethod.POST)).andExpect(status().isOk());
+        var voided=ownerTradeRead(registration,completion,"123",101,ops,false).facts();
+        assertEquals(com.bkanent.common.interview.OwnerTradeInterview.Outcome.FAILURE,voided.outcome());
+        assertNotEquals(f.sourceRef(),voided.sourceRef());assertEquals(f.completedMs(),voided.completedMs());
+        assertEquals(f.sellerProfileId(),voided.sellerProfileId());assertNotNull(voided.voidConfirmationId());
     }
 
     @Test

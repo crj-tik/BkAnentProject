@@ -180,6 +180,8 @@ public class InterviewController {
                 row.put("status", session.getStatus());
                 row.put("mode", session.getMode());
                 row.put("entrySource", session.getEntrySource());
+                row.put("ownerTrade", "OWNER_TRADE".equals(session.getEntrySource()));
+                row.put("legacyUnboundOwnerTrade",authorizationService.isLegacyUnboundOwnerTrade(session.getId()));
                 row.put("createdAt", session.getCreatedAt());
                 return row;
             }).toList();
@@ -246,6 +248,8 @@ public class InterviewController {
         } catch (AuthzException denied) {
             return ApiResponse.fail(denied.code().name(), "当前身份没有发起访谈权限");
         }
+        if(request!=null&&"SECOND_HAND_PARTY".equals(request.scene()))
+            return ApiResponse.fail("INTERVIEW_OWNER_TRADE_REQUIRED","二手正式卖方访谈须使用原成交核验入口");
         try {
             Map<String, Object> opened = prepService.openCase(
                     request.scene(), request.respondentRole(), request.caseStatus(), request.objective(),
@@ -423,7 +427,9 @@ public class InterviewController {
                 current == null ? null : current.getId(),
                 prepService.confirmedCount(session.getCaseId()),
                 prepService.answeredCount(session.getCaseId()),
-                Integer.valueOf(1).equals(session.getClosingLocked())
+                Integer.valueOf(1).equals(session.getClosingLocked()),
+                "OWNER_TRADE".equals(session.getEntrySource()),
+                authorizationService!=null&&authorizationService.isLegacyUnboundOwnerTrade(sessionId)
         ));
     }
 

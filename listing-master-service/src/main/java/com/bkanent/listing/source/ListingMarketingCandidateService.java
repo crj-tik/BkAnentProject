@@ -88,7 +88,7 @@ public class ListingMarketingCandidateService {
     private ListingMarketingCandidatePage findOwnTradeListing(JsonNode input, String use, ListingAccessScope scope,
                                                               Supplier<ListingAccessScope> verifiedScope) {
         var node = input.get("ownListingRef");
-        if (input.size() != 2 || !input.has("marketingUse") || "FOR_SALE".equals(use)
+        if (input.size() != 2 || !input.has("marketingUse")
                 || !node.isObject() || node.size() != 2 || !node.has("sourceSystem") || !node.has("sourceId")) {
             throw invalid();
         }

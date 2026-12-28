@@ -164,6 +164,20 @@ class ListingMarketingCandidateHttpTest extends ListingRegistrationHttpFixture {
                 () -> rpc.marketingCandidates(readOther, envelope(readOther, "124"))).code()).isEqualTo(RagErrorCode.INVALID_ARGUMENT);
     }
 
+    @Test void signedExactOwnForSaleRejectsOtherOwnerAndWideOnly() {
+        var operations = List.of(READ, "marketing.draft.write.own");
+        for (String id : List.of("10", "13", "17")) {
+            String body = "{\"marketingUse\":\"FOR_SALE\",\"ownListingRef\":{\"sourceSystem\":\"legacy-local\",\"sourceId\":\"" + id + "\"}}";
+            var signed = wire(body, "123", operations);
+            var page = rpc.marketingCandidates(signed, envelope(signed, "123"));
+            assertThat(page.nextCursor()).isNull();
+            assertThat(page.items()).hasSize("10".equals(id) ? 1 : 0);
+            var wide = wire(body, "123", List.of("listing.read.all","marketing.draft.write.own"));
+            assertThat(org.junit.jupiter.api.Assertions.assertThrows(RagException.class,
+                    () -> rpc.marketingCandidates(wide, envelope(wide,"123"))).code()).isEqualTo(RagErrorCode.FORBIDDEN);
+        }
+    }
+
     @Test void actualTradeScopeAndStatusFilteringPrecedePagingOnSignedRpc() throws Exception {
         seedApproved(10, 123);
         seedApproved(13, 124);
@@ -233,6 +247,24 @@ class ListingMarketingCandidateHttpTest extends ListingRegistrationHttpFixture {
         var signedList = wire(cases, "123", List.of(READ));
         assertThat(rpc.marketingCandidates(signedList, envelope(signedList, "123")).items()).hasSize(1);
 
+        jdbc.update("UPDATE listing_info SET district_code='CASE1' WHERE id IN (10,13,16,17)");
+        var verifiedCase = checkInput(query(cases, "123", List.of(READ)).path("items").get(0));
+        var alternative = alternatives(verifiedCase, "123", operations);
+        assertThat(alternative.items().stream().map(i -> i.listingRef().sourceId())).containsExactly("16");
+        assertThat(alternative.items().get(0).expectedRevision()).isEqualTo("listing-v5");
+        for (var deniedOperations : List.of(List.of(READ), List.of("listing.read.all", "marketing.draft.write.own"))) {
+            assertThat(org.junit.jupiter.api.Assertions.assertThrows(RagException.class,
+                    () -> alternatives(verifiedCase,"123",deniedOperations)).code()).isEqualTo(RagErrorCode.FORBIDDEN);
+        }
+        assertThat(org.junit.jupiter.api.Assertions.assertThrows(RagException.class,
+                    () -> alternatives(verifiedCase,"124",operations)).code()).isEqualTo(RagErrorCode.FORBIDDEN);
+        var stale = new com.bkanent.common.listing.ListingMarketingCandidateCheckInput(
+                verifiedCase.listingRef(),verifiedCase.marketingUse(),"listing-v999",verifiedCase.expectedBasisRef());
+        assertThat(org.junit.jupiter.api.Assertions.assertThrows(RagException.class,
+                    () -> alternatives(stale,"123",operations)).code()).isEqualTo(RagErrorCode.SOURCE_VERSION_CONFLICT);
+        jdbc.update("UPDATE listing_info SET district_code='CASE2' WHERE id=16");
+        assertThat(alternatives(verifiedCase,"123",operations).items()).isEmpty();
+
         // 保留原完成号、材料摘要和主位，仅改变本域的单个条件。
         for (var bad : List.of(
                 List.of("UPDATE listing_transfer_submission SET actor_user_id=? WHERE submission_id=?", 999, 123, material),
@@ -288,6 +320,18 @@ class ListingMarketingCandidateHttpTest extends ListingRegistrationHttpFixture {
         var auth = wire("{}", actor, operations);
         var request = new RagContextAuthorizedMarketingCandidateCheckRequest(1,auth.requestId(),input,auth.authorizationContext(),auth.freshness());
         return rpc.checkMarketingCandidate(request, checkEnvelope(request, actor));
+    }
+
+    private com.bkanent.common.listing.ListingMarketingCaseAlternatives alternatives(
+            com.bkanent.common.listing.ListingMarketingCandidateCheckInput input, String actor, List<String> permissions) {
+        var auth = wire("{}", actor, permissions);
+        var request = new com.bkanent.common.rag.RagContextAuthorizedMarketingCaseAlternativesRequest(
+                1,auth.requestId(),input,auth.authorizationContext(),auth.freshness());
+        long now = Instant.now().getEpochSecond();
+        var authorization = RagRequestSigner.sign(new RagAuthEnvelope(1, "candidate-test-caller", ListingRagIdentity.SERVICE,
+                "marketing-content-service", RagOperation.READ, request.requestId(), RagCanonicalHash.requestHash(request),
+                RagActorMode.USER, actor, now, now + 15, null, null),CALLER_SECRET.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        return rpc.marketingCaseAlternatives(request,authorization);
     }
 
     private void assertPointFailure(com.bkanent.common.listing.ListingMarketingCandidateCheckInput input, String actor,

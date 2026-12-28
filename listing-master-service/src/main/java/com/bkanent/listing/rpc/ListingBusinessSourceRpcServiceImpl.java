@@ -45,6 +45,21 @@ public class ListingBusinessSourceRpcServiceImpl implements ListingBusinessSourc
 
     @org.springframework.beans.factory.annotation.Autowired(required=false)
     private com.bkanent.listing.source.ListingBuyerMatchSource buyerMatchSource;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private com.bkanent.listing.service.ListingOwnerTradeInterviewSource ownerTradeInterview;
+    @Override
+    public com.bkanent.common.interview.OwnerTradeInterview.TradeReply ownerTradeInterview(
+            com.bkanent.common.interview.OwnerTradeInterview.TradeRequest request,RagAuthEnvelope authentication,AuthzResponse authorization){
+        if(!authorizationProperties.isEnabled())throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
+        if(ownerTradeInterview==null)throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+        try(var verified=identity.openOwnerTradeInterview(request,authentication,authorization,authorizationProperties.decodedAuthorityPublicKeys())){
+            var facts=ownerTradeInterview.read(request);
+            return new com.bkanent.common.interview.OwnerTradeInterview.TradeReply(facts,identity.signOwnerTradeInterview(authentication,facts));
+        }catch(com.bkanent.common.authz.AuthzException e){
+            throw new RagException(e.code()==com.bkanent.common.authz.AuthzErrorCode.PERMISSION_DENIED?RagErrorCode.FORBIDDEN:RagErrorCode.AUTHENTICATION_FAILED);
+        }
+    }
+
 
     @Override
     public com.bkanent.common.listing.ListingBuyerMatchRead.Reply buyerMatchRead(
@@ -143,6 +158,27 @@ public class ListingBusinessSourceRpcServiceImpl implements ListingBusinessSourc
         try {
             return candidates.check(request.input(),
                     () -> identity.verifyMarketingCandidateCheckContext(request, authentication, authority));
+        } catch (com.bkanent.listing.source.ListingBusinessApiException rejected) {
+            throw new RagException(switch (rejected.status().value()) {
+                case 400 -> RagErrorCode.INVALID_ARGUMENT;
+                case 401 -> RagErrorCode.AUTHENTICATION_FAILED;
+                case 403 -> RagErrorCode.FORBIDDEN;
+                case 409 -> RagErrorCode.SOURCE_VERSION_CONFLICT;
+                default -> RagErrorCode.DEPENDENCY_UNAVAILABLE;
+            });
+        }
+    }
+
+    @Override
+    public com.bkanent.common.listing.ListingMarketingCaseAlternatives marketingCaseAlternatives(
+            com.bkanent.common.rag.RagContextAuthorizedMarketingCaseAlternativesRequest request, RagAuthEnvelope authentication) {
+        if (request == null) throw new RagException(RagErrorCode.INVALID_ARGUMENT);
+        var authority = authorizationProperties.decodedAuthorityPublicKeys();
+        try {
+            var items = source.findCaseAlternatives(request.input(),
+                    () -> identity.verifyMarketingCaseAlternativesContext(request, authentication, authority));
+            if (items == null) throw com.bkanent.listing.source.ListingBusinessApiException.notAccessible();
+            return new com.bkanent.common.listing.ListingMarketingCaseAlternatives(items);
         } catch (com.bkanent.listing.source.ListingBusinessApiException rejected) {
             throw new RagException(switch (rejected.status().value()) {
                 case 400 -> RagErrorCode.INVALID_ARGUMENT;

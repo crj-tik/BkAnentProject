@@ -99,6 +99,10 @@ agent:
     watch-enabled: ${AGENT_SKILLS_WATCH_ENABLED:true}
 
 interview:
+  owner-trade:
+    enabled: ${INTERVIEW_OWNER_TRADE_ENABLED:false}
+    listing-secret: ${INTERVIEW_LISTING_TRADE_SECRET:}
+    customer-secret: ${INTERVIEW_CUSTOMER_TRADE_SECRET:}
   authorization:
     enabled: ${INTERVIEW_AUTHORIZATION_ENABLED:false}
     participant-ticket-ttl-minutes: ${INTERVIEW_TICKET_TTL_MINUTES:15}

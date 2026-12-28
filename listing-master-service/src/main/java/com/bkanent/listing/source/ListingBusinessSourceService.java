@@ -125,15 +125,22 @@ public class ListingBusinessSourceService {
     }
 
     public List<ListingSourceVersionRef> findWorkflowCaseAlternatives(ListingMarketingCandidateCheckInput input) {
+        return findCaseAlternatives(input, ListingBusinessSourceService::requireTradeWorkflowScope);
+    }
+
+    public List<ListingSourceVersionRef> findCaseAlternatives(ListingMarketingCandidateCheckInput input,
+            java.util.function.Supplier<ListingAccessScope> verifiedScope) {
         if (input == null || !"COMPLETED_CASE".equals(input.marketingUse())) {
             throw ListingBusinessApiException.invalidArgument();
         }
-        var scope = requireTradeWorkflowScope();
+        var scope = verifiedScope.get();
+        // 只取案例本人同区在售房，不允许全量读取或旧经纪号回退。
+        var own = new ListingAccessScope(scope.actorId(), null, false);
         if (!(source instanceof LegacyLocalListingSourceAdapter local)) {
             throw ListingBusinessApiException.dependencyUnavailable();
         }
-        var result = call(() -> local.caseAlternatives(input, scope));
-        if (!scope.equals(requireTradeWorkflowScope())) throw ListingBusinessApiException.authenticationRequired();
+        var result = call(() -> local.caseAlternatives(input, own));
+        if (!scope.equals(verifiedScope.get())) throw ListingBusinessApiException.authenticationRequired();
         return result;
     }
 

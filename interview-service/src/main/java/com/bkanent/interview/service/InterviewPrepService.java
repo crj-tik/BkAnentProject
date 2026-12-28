@@ -89,6 +89,24 @@ public class InterviewPrepService {
                                         String businessDistrict, Integer referenceMinutes,
                                         String entrySource, String creatorWorkNo,
                                         Long createdByUserId, Long respondentUserId) {
+        if ("OWNER_TRADE".equals(entrySource)) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        // 新二手客户侧正式访谈必须先校验原成交及正式卖方，普通表单/A2A 不得自报成功。
+        if ("SECOND_HAND_PARTY".equals(scene)) throw new IllegalArgumentException("二手正式卖方访谈须使用原成交核验入口");
+        return openCaseInternal(scene, respondentRole, caseStatus, objective, divisionName, regionName,
+                businessDistrict, referenceMinutes, entrySource, creatorWorkNo, createdByUserId, respondentUserId);
+    }
+
+    // 仅原交易核验服务在同一事务内创建正式卖方访谈；目标不是平台 USER。
+    Map<String, Object> openOwnerTradeCase(com.bkanent.common.interview.OwnerTradeInterview.Outcome outcome,
+                                          String objective, Integer minutes) {
+        return openCaseInternal("SECOND_HAND_PARTY", "OWNER",
+                outcome == com.bkanent.common.interview.OwnerTradeInterview.Outcome.SUCCESS ? "won" : "lost",
+                objective, null, null, null, minutes, "OWNER_TRADE", null, null, null);
+    }
+
+    private Map<String,Object> openCaseInternal(String scene, String respondentRole, String caseStatus,
+            String objective, String divisionName, String regionName, String businessDistrict,
+            Integer referenceMinutes, String entrySource, String creatorWorkNo, Long createdByUserId, Long respondentUserId) {
         authorizationService.requireOperation(InterviewAuthorizationService.INITIATE);
         long authenticatedActor = InterviewAuthorizationScope.requireActorId();
         if (createdByUserId != null && createdByUserId != authenticatedActor) {

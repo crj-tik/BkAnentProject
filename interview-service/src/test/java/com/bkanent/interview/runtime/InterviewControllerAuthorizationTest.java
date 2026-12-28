@@ -36,7 +36,7 @@ class InterviewControllerAuthorizationTest {
         when(prep.openCase(anyString(), anyString(), anyString(), anyString(), anyString(), anyString(),
                 anyString(), any(), anyString(), anyString(), anyLong(), anyLong()))
                 .thenReturn(Map.of("sessionId", 12L));
-        var request = new InterviewController.OpenCaseRequest("SECOND_HAND_PARTY", "OWNER", "objective",
+        var request = new InterviewController.OpenCaseRequest("NEW_HOUSE_FIELD", "CONSULTANT", "objective",
                 "division", "region", "district", "active", 30, "MODEL-SUPPLIED-WORKNO", 202L);
 
         try (var ignored = InterviewAuthorizationScope.open(InterviewAuthzFixture.response("101",
@@ -45,7 +45,7 @@ class InterviewControllerAuthorizationTest {
             assertTrue(response.success());
         }
 
-        verify(prep).openCase("SECOND_HAND_PARTY", "OWNER", "active", "objective", "division", "region",
+        verify(prep).openCase("NEW_HOUSE_FIELD", "CONSULTANT", "active", "objective", "division", "region",
                 "district", 30, "FORM", "MODEL-SUPPLIED-WORKNO", 101L, 202L);
     }
 

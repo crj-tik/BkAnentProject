@@ -42,6 +42,10 @@ public class InterviewReportTaskCommitter {
             blockLockedTask(task, claim, "source_snapshot_changed");
             return false;
         }
+        if(assetService.isHistoricalOnlySecondHand(source)){
+            blockLockedTask(task,claim,"owner_trade_binding_or_external_participation_required");
+            return false;
+        }
         if (report == null || !task.getCaseId().equals(report.getCaseId())
                 || !task.getAssetId().equals(report.getAssetId())
                 || !task.getSourceContentHash().equals(report.getSourceContentHash())
