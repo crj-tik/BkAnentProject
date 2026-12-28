@@ -85,6 +85,13 @@ class SupervisedDraftHttpBoundaryTest {
             """;
 
     @Test
+    void actualSaveWithWriteButWithoutListingReadNeverAdmitsTheCommand() throws Exception {
+        var f=new Fixture();
+        f.command(SAVE,"42",List.of(WRITE)).andExpect(status().isForbidden());
+        verifyNoInteractions(f.auth, f.memory, f.drafts);
+    }
+
+    @Test
     void tradePreflightUsesSignedOwnSessionAndOnlyReturnsStatusForAnExactDraft() throws Exception {
         var f = new Fixture();
         f.ownsSession();
@@ -146,16 +153,16 @@ class SupervisedDraftHttpBoundaryTest {
                     assertThat(input.at("/listingRef/sourceId").textValue()).isEqualTo("21");
                     return f.json.createObjectNode().put("status", "SAVED");
                 });
-        f.command(body, "42", List.of(WRITE)).andExpect(status().isOk()).andExpect(jsonPath("$.data.status").value("SAVED"));
-        f.command(body, "43", List.of(WRITE)).andExpect(status().isNotFound());
-        f.command(body, "42", List.of(REVIEW)).andExpect(status().isForbidden());
-        f.command(body.replace("generated-id", "another-id"), "42", List.of(WRITE))
+        f.command(body, "42", List.of("listing.read", "agent.workflow.read", "agent.workflow.artifact.read", WRITE)).andExpect(status().isOk()).andExpect(jsonPath("$.data.status").value("SAVED"));
+        f.command(body, "43", List.of("listing.read", "agent.workflow.read", "agent.workflow.artifact.read", WRITE)).andExpect(status().isNotFound());
+        f.command(body, "42", List.of("listing.read", "agent.workflow.read", "agent.workflow.artifact.read", REVIEW)).andExpect(status().isForbidden());
+        f.command(body.replace("generated-id", "another-id"), "42", List.of("listing.read", "agent.workflow.read", "agent.workflow.artifact.read", WRITE))
                 .andExpect(status().isNotFound()).andExpect(jsonPath("$.code").value("DRAFT_GENERATED_SOURCE_NOT_FOUND"));
-        f.command(body.replace("\"title\":\"Draft\"", "\"title\":\"Draft\",\"body\":\"假正文\""), "42", List.of(WRITE))
+        f.command(body.replace("\"title\":\"Draft\"", "\"title\":\"Draft\",\"body\":\"假正文\""), "42", List.of("listing.read", "agent.workflow.read", "agent.workflow.artifact.read", WRITE))
                 .andExpect(status().isBadRequest());
         var forged=(com.fasterxml.jackson.databind.node.ObjectNode)f.json.readTree(body);
         forged.putObject("bodyProvenance").put("kind","AGENT_GENERATED");
-        f.command(forged.toString(),"42",List.of(WRITE)).andExpect(status().isBadRequest());
+        f.command(forged.toString(),"42",List.of("listing.read", "agent.workflow.read", "agent.workflow.artifact.read", WRITE)).andExpect(status().isBadRequest());
         verify(f.drafts, times(1)).command(anyString(), anyString(), anyString(), anyString(), any());
         verify(f.queries, never()).savedMarketingCopy(eq("43"), anyString(), anyString(), anyString(), anyInt());
     }
@@ -186,7 +193,7 @@ class SupervisedDraftHttpBoundaryTest {
                             .put("status", "SAVED").put("privateCheckpoint", "must not leak");
                 });
         for (var body : List.of(SAVE, SUBMIT, DECIDE, RECOVER)) {
-            f.command(body, "42", List.of(WRITE, REVIEW, "auth.users.manage"))
+            f.command(body, "42", List.of("listing.read", WRITE, REVIEW, "auth.users.manage"))
                     .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
                     .andExpect(jsonPath("$.data.runId").value("run-1"))
                     .andExpect(jsonPath("$.data.privateCheckpoint").doesNotExist());
@@ -275,12 +282,12 @@ class SupervisedDraftHttpBoundaryTest {
                         .header("X-Authenticated-User-Id", "42"))
                 .andExpect(status().isUnauthorized());
         f.signed(post(COMMAND).contentType(MediaType.APPLICATION_JSON).content(SAVE.replace("Draft body", "tampered")),
-                "POST", COMMAND, SAVE, "42", List.of(WRITE)).andExpect(status().isConflict());
-        f.command(SAVE, "42", List.of(REVIEW)).andExpect(status().isForbidden());
-        f.command(DECIDE, "42", List.of(WRITE)).andExpect(status().isForbidden());
-        f.command(SUBMIT, "99", List.of(WRITE)).andExpect(status().isNotFound());
+                "POST", COMMAND, SAVE, "42", List.of("listing.read", WRITE)).andExpect(status().isConflict());
+        f.command(SAVE, "42", List.of("listing.read", REVIEW)).andExpect(status().isForbidden());
+        f.command(DECIDE, "42", List.of("listing.read", WRITE)).andExpect(status().isForbidden());
+        f.command(SUBMIT, "99", List.of("listing.read", WRITE)).andExpect(status().isNotFound());
         when(f.drafts.existingSession("42", "run-1")).thenReturn("session-1");
-        f.command(DECIDE.replace("session-1", "session-other"), "42", List.of(REVIEW))
+        f.command(DECIDE.replace("session-1", "session-other"), "42", List.of("listing.read", REVIEW))
                 .andExpect(status().isConflict());
         for (String bad : List.of(
                 SAVE.replace("\"type\":\"SAVE\"", "\"type\":\"PUBLISH\""),
@@ -292,7 +299,7 @@ class SupervisedDraftHttpBoundaryTest {
                 SAVE + "{}",
                 SUBMIT.replace("[]", "[\"asset-1\"]"),
                 DECIDE.replace("\"answers\":{}", "\"answers\":{\"listingRef\":\"x\"}"))) {
-            f.command(bad, "42", List.of(WRITE, REVIEW)).andExpect(status().isBadRequest());
+            f.command(bad, "42", List.of("listing.read", WRITE, REVIEW)).andExpect(status().isBadRequest());
         }
         verifyNoInteractions(f.auth, f.memory);
         verify(f.drafts, never()).command(anyString(), anyString(), anyString(), anyString(), any());
@@ -303,14 +310,14 @@ class SupervisedDraftHttpBoundaryTest {
         var f = new Fixture();
         var input = (com.fasterxml.jackson.databind.node.ObjectNode) f.json.readTree(SAVE);
         input.put("clearImages", true);
-        f.command(input.toString(), "42", List.of(WRITE)).andExpect(status().isBadRequest());
+        f.command(input.toString(), "42", List.of("listing.read", WRITE)).andExpect(status().isBadRequest());
         input.set("expectedDraft", f.json.readTree(SUBMIT).path("draft"));
         input.put("clearImages", false);
-        f.command(input.toString(), "42", List.of(WRITE)).andExpect(status().isBadRequest());
+        f.command(input.toString(), "42", List.of("listing.read", WRITE)).andExpect(status().isBadRequest());
         input.put("clearImages", "true");
-        f.command(input.toString(), "42", List.of(WRITE)).andExpect(status().isBadRequest());
+        f.command(input.toString(), "42", List.of("listing.read", WRITE)).andExpect(status().isBadRequest());
         input.put("clearImages", true);
-        f.command(input.toString(), "42", List.of(WRITE)).andExpect(status().isNotFound());
+        f.command(input.toString(), "42", List.of("listing.read", WRITE)).andExpect(status().isNotFound());
         f.ownsSession();
         when(f.drafts.existingSession("42", "run-1")).thenReturn("session-1");
         when(f.drafts.command(eq("42"), eq("run-1"), eq("session-1"), eq("save-1"), any()))
@@ -322,7 +329,7 @@ class SupervisedDraftHttpBoundaryTest {
                             .isEqualTo(f.execution.supervisedDraftExecutionHash("42", "run-1", "session-1", "save-1", mapped));
                     return f.json.createObjectNode().put("status", "SAVED");
                 });
-        f.command(input.toString(), "42", List.of(WRITE)).andExpect(status().isOk());
+        f.command(input.toString(), "42", List.of("listing.read", WRITE)).andExpect(status().isOk());
     }
 
     @Test
@@ -331,12 +338,12 @@ class SupervisedDraftHttpBoundaryTest {
         when(f.drafts.existingSession("42", "run-1")).thenReturn("session-1");
         when(f.drafts.recoveryOperation("42", "run-1", "session-1", "submit-1")).thenReturn(WRITE);
         when(f.drafts.recoveryOperation("42", "run-1", "session-1", "decide-1")).thenReturn(REVIEW);
-        f.command(RECOVER.replace("decide-1", "submit-1"), "42", List.of(REVIEW)).andExpect(status().isForbidden());
-        f.command(RECOVER.replace("decide-1", "unknown-1"), "42", List.of(REVIEW))
+        f.command(RECOVER.replace("decide-1", "submit-1"), "42", List.of("listing.read", REVIEW)).andExpect(status().isForbidden());
+        f.command(RECOVER.replace("decide-1", "unknown-1"), "42", List.of("listing.read", REVIEW))
                 .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("DRAFT_NOT_IN_FLIGHT"));
         verifyNoInteractions(f.auth, f.memory);
         f.wrongBoundRun = true;
-        f.command(RECOVER, "42", List.of(REVIEW)).andExpect(status().isConflict());
+        f.command(RECOVER, "42", List.of("listing.read", REVIEW)).andExpect(status().isConflict());
         verify(f.auth).bindExecution(any(), any(), any());
         verifyNoInteractions(f.memory);
         verify(f.drafts, never()).command(anyString(), anyString(), anyString(), anyString(), any());
@@ -347,7 +354,7 @@ class SupervisedDraftHttpBoundaryTest {
         var f = new Fixture();
         when(f.drafts.existingSession("42", "run-1")).thenReturn("session-1");
         f.session.set(new SessionMemoryResponse("session-1", "99", Map.of(), null, null, 1));
-        f.command(SUBMIT, "42", List.of(WRITE)).andExpect(status().isNotFound());
+        f.command(SUBMIT, "42", List.of("listing.read", WRITE)).andExpect(status().isNotFound());
         verify(f.auth).bindExecution(any(), any(), any());
         verify(f.memory, never()).upsertSessionMemory(any());
         verify(f.drafts, never()).command(anyString(), anyString(), anyString(), anyString(), any());

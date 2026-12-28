@@ -177,7 +177,7 @@ class ListingBuyerMatchSourceTest {
         long now=Instant.now().getEpochSecond();String nonce=Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
         var identities=Map.of("BROKER",41L,AuthzContract.COMPANY_IDENTITY,company);
         var snapshot=AuthzSignature.sign(new AuthorizationSnapshot("42",10,1,false,
-                operations.stream().filter(code->!AuthzOperationPolicy.isBaseline(code)).toList(),null,identities,"Ed25519",AUTH,null),key.getPrivate());
+                operations.stream().toList(),null,identities,"Ed25519",AUTH,null),key.getPrivate());
         String hash=AuthzCanonicalHash.snapshotHash(snapshot);
         var context=AuthzSignature.sign(new AuthorizationContext("42",10,1,hash,operations,"customer-service","record-http",
                 null,null,"b".repeat(64),"c".repeat(64),nonce,now,now+60,now+120,identities,"Ed25519",AUTH,null),key.getPrivate());

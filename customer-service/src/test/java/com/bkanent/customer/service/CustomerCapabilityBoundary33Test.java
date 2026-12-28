@@ -52,23 +52,25 @@ class CustomerCapabilityBoundary33Test {
         var mvc=MockMvcBuilders.standaloneSetup(new CustomerController(service,null))
                 .setControllerAdvice(new AuthzRestExceptionHandler()).addFilters(filter).build();
         String path="/customers/9/follow-records",body="{\"followType\":\"SHOWING\",\"content\":\"合成跟进备注\",\"resultTag\":\"INTERESTED\",\"inquiryId\":5}";
-        // 空角色有效权限快照；现行签名基线操作仍存在，实际原业务经纪身份独立核验。
-        mvc.perform(CustomerSignedHttpFixture.signed(keys,"POST",path,body,123,41,List.of()))
+        // 登录、实际经纪身份和显式跟进读写权限是三项独立条件。
+        mvc.perform(CustomerSignedHttpFixture.signed(keys,"GET",path,"",123,41,List.of())).andExpect(status().isForbidden());
+        mvc.perform(CustomerSignedHttpFixture.signed(keys,"POST",path,body,123,41,List.of())).andExpect(status().isForbidden());
+        mvc.perform(CustomerSignedHttpFixture.signed(keys,"POST",path,body,123,41,"customer.follow.write.own"))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.data.id").value(50)).andExpect(jsonPath("$.data.inquiryId").value(5));
         mvc.perform(CustomerSignedHttpFixture.signed(keys,"GET",path,"",123,41,"customer.follow.read.own"))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.data[0].followType").value("SHOWING"));
-        // 基线身份不依赖匹配角色授予，当前显式资源所有者可读自身记录，即使没有BROKER映射；写跟进仍需真实BROKER。
-        mvc.perform(CustomerSignedHttpFixture.signed(keys,"GET",path,"",123,Map.of(),List.of()))
+        // 明确授予跟进读的本人可读取；跟进写仍须真实经纪人身份，其他经办人不可据此读取。
+        mvc.perform(CustomerSignedHttpFixture.signed(keys,"GET",path,"",123,Map.of(),List.of("customer.follow.read.own")))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.data[0].id").value(50));
-        mvc.perform(CustomerSignedHttpFixture.signed(keys,"POST",path,body,123,Map.of(),List.of()))
+        mvc.perform(CustomerSignedHttpFixture.signed(keys,"POST",path,body,123,Map.of(),List.of("customer.follow.write.own")))
                 .andExpect(status().isForbidden());
-        mvc.perform(CustomerSignedHttpFixture.signed(keys,"GET",path,"",124,41,List.of()))
+        mvc.perform(CustomerSignedHttpFixture.signed(keys,"GET",path,"",124,41,List.of("customer.follow.read.own")))
                 .andExpect(status().isForbidden());
         // 通用SHOWING备注不等于正式实看、匹配或新咨询，不能隐式改原咨询状态。
         assertEquals(123L,saved.get().getOwnerUserId());assertEquals(41L,saved.get().getBrokerId());
         assertEquals("OPEN",inquiry.getStatus());assertEquals("CONFIRMED",inquiry.getValidationState());
         verify(follows,times(1)).save(any(CustomerFollowRecordEntity.class));verify(inquiries,times(1)).getById(5L);
         verifyNoMoreInteractions(inquiries);verifyNoInteractions(listing);
-        System.out.println("CUSTOMER33_REAL_SIGNED_BASELINE_OWN_FOLLOW_READ_WRITE_IDENTITY_AND_SCOPE_OK");
+        System.out.println("KI296_REAL_SIGNED_ROLE_ONLY_FOLLOW_OWNER_READ_WRITE_BROKER_AND_EMPTY_ROLE_DENY_OK");
     }
 }

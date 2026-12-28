@@ -16,6 +16,27 @@ import static org.mockito.Mockito.when;
 
 class StudioCapabilityServiceTest {
     @Test
+    void discoveryAndExactCurrentGrantAreBothRequiredAndTwoCustomerReadsDoNotImplyEachOther() {
+        var registry=mock(AgentRegistry.class);
+        var card=new AgentCard("customer-agent","客户","测试","1",List.of(),List.of("customer","listing"),
+                true,true,"http://localhost/a2a",List.of("text"),List.of("text"));
+        when(registry.listDescriptors()).thenReturn(List.of(new RegisteredAgentDescriptor("customer-agent","http://localhost",
+                "/.well-known/agent.json","/a2a",AgentRuntimeType.ALIBABA_A2A,AgentDescriptorSource.STATIC_CONFIG,card,Map.of())));
+        var service=new StudioCapabilityService(registry);
+        var onlyEntrust=service.list(false,null,List.of("customer.entrust.expiring.read","listing.read"));
+        assertThat(capability(onlyEntrust,"customers").get("directOperations")).isEqualTo(List.of("READ_ENTRUST"));
+        assertThat(capability(onlyEntrust,"listings").get("directOperations")).isEqualTo(List.of("READ"));
+        var onlyProfile=service.list(false,null,List.of("customer.read.all","customer.entrust.read.all"));
+        assertThat(capability(onlyProfile,"customers").get("directOperations")).isEqualTo(List.of("READ"));
+        assertThat(capability(onlyProfile,"listings").get("directOperations")).isEqualTo(List.of());
+        assertThat(capability(service.list(true,null,List.of()),"customers").get("directOperations")).isEqualTo(List.of());
+        when(registry.listDescriptors()).thenReturn(List.of());
+        var undiscovered=capability(service.list(false,null,List.of("customer.read","customer.entrust.expiring.read")),"customers");
+        assertThat(undiscovered.get("availability")).isEqualTo("UNKNOWN");
+        assertThat(undiscovered.get("directOperations")).isEqualTo(List.of());
+    }
+
+    @Test
     void retiredDomainsAreAbsentAndDiscoveryDoesNotGrantDirectOperations() {
         AgentRegistry registry = mock(AgentRegistry.class);
         when(registry.listDescriptors()).thenReturn(List.of());

@@ -5,12 +5,9 @@ import java.util.List;
 import java.util.Set;
 import java.util.TreeSet;
 
-/**
- * Shared classification of operation identifiers that are available to every authenticated actor.
- * These identifiers may bind a signed request to its domain action, but are never permission grants.
- */
+/** 业务操作仅由角色显式授予，技术会话不使用业务权限目录。 */
 public final class AuthzOperationPolicy {
-    private static final Set<String> BASELINE_OPERATIONS = Set.of(
+    private static final Set<String> FORMER_BASELINE_OPERATIONS = Set.of(
             "agent.chat.use",
             "agent.workflow.read",
             "agent.workflow.artifact.read",
@@ -40,37 +37,16 @@ public final class AuthzOperationPolicy {
 
     private AuthzOperationPolicy() { }
 
-    public static boolean isBaseline(String operation) {
-        return operation != null && BASELINE_OPERATIONS.contains(operation);
+    /** 仅用于核对历史迁移，名单本身不授予任何权限。 */
+    public static Set<String> formerBaselineOperations() { return FORMER_BASELINE_OPERATIONS; }
+    public static List<String> contextOperations(Collection<String> grants) {
+        TreeSet<String> result = new TreeSet<>();
+        if (grants != null) for (String code : grants) if (code != null && !code.isBlank()) result.add(code);
+        return List.copyOf(result);
     }
-
-    /**
-     * Returns the signed execution-operation set: restricted grants plus stable baseline action
-     * identifiers. The latter are not copied into AuthorizationSnapshot.permissions.
-     */
-    public static List<String> contextOperations(Collection<String> grantedPermissions) {
-        TreeSet<String> operations = new TreeSet<>(BASELINE_OPERATIONS);
-        if (grantedPermissions != null) {
-            grantedPermissions.stream().filter(value -> value != null && !isBaseline(value))
-                    .forEach(operations::add);
-        }
-        return List.copyOf(operations);
+    public static List<String> requiredPermissions(Collection<String> operations) { return contextOperations(operations); }
+    public static boolean allows(String operation, Collection<String> operations, Collection<String> permissions) {
+        return operation != null && operations != null && operations.contains(operation)
+                && permissions != null && permissions.contains(operation);
     }
-
-    /** Removes baseline action identifiers before checking role or service permission grants. */
-    public static List<String> requiredPermissions(Collection<String> operations) {
-        if (operations == null || operations.isEmpty()) return List.of();
-        return operations.stream().filter(value -> value != null && !isBaseline(value))
-                .collect(java.util.stream.Collectors.collectingAndThen(
-                        java.util.stream.Collectors.toCollection(TreeSet::new), List::copyOf));
-    }
-
-    /** Requires the Auth-signed request operation and, for restricted actions, its snapshot grant. */
-    public static boolean allows(String operation, Collection<String> contextOperations,
-                                 Collection<String> snapshotPermissions) {
-        if (operation == null || contextOperations == null || !contextOperations.contains(operation)) return false;
-        return isBaseline(operation) || snapshotPermissions != null && snapshotPermissions.contains(operation);
-    }
-
-    public static Set<String> baselineOperations() { return BASELINE_OPERATIONS; }
 }

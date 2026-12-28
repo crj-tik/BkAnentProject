@@ -224,16 +224,61 @@ class CustomerProfileVerifyRpcServiceImplTest {
     }
 
     @Test
-    void businessWideCallerVerifiesAnyBrokerProfile() {
+    void legacyReadOnlyCallerWithBroadRoleCannotVerifyOtherBroker() {
         ownerProfile(9L, 82L);
+        var signed = signedContext("agent-service", List.of("customer.read.all"), Map.of("BROKER", BROKER_ID));
+        var signedRequest = request(signed, 9L);
+
+        assertInaccessible(service().verifyOwnerProfileContext(signedRequest,
+                envelope(signedRequest, CALLER_KEY_ID, CALLER_SECRET)));
+    }
+
+    @Test
+    void legacyReadOnlyCallerWithBroadRoleCanStillVerifyOwnProfile() {
+        ownerProfile(9L, BROKER_ID);
+        var signed = signedContext("listing-master-service", List.of("customer.read.all"),
+                Map.of("BROKER", BROKER_ID));
+        var signedRequest = request(signed, 9L);
+
+        var result = service().verifyOwnerProfileContext(signedRequest,
+                envelope(signedRequest, CALLER_KEY_ID, CALLER_SECRET));
+        assertEquals(CustomerProfileVerifyResponse.VERIFIED, result.result());
+        assertEquals(9L, result.customerId());
+        assertEquals(BROKER_ID, result.brokerId());
+    }
+
+    @Test
+    void legacyReadOnlyUsesExplicitOwnerBeforeHistoricalBrokerAndDoesNotExposeOtherProfileType() {
+        var profile = ownerProfile(9L, BROKER_ID);
+        profile.setOwnerUserId(456L);
+        profile.setProfileType("CUSTOMER");
+        var signed = signedContext("listing-master-service", List.of("customer.read.all"),
+                Map.of("BROKER", BROKER_ID));
+        var signedRequest = request(signed, 9L);
+
+        assertInaccessible(service().verifyOwnerProfileContext(signedRequest,
+                envelope(signedRequest, CALLER_KEY_ID, CALLER_SECRET)));
+    }
+
+    @Test
+    void legacyReadOnlyCanVerifyExplicitOwnProfileWithoutInferringBrokerFromRequest() {
+        var profile = ownerProfile(9L, BROKER_ID);
+        profile.setOwnerUserId(Long.valueOf(ACTOR));
         var signed = signedContext("agent-service", List.of("customer.read.all"), Map.of());
         var signedRequest = request(signed, 9L);
 
-        CustomerProfileVerifyResponse response =
-                service().verifyOwnerProfileContext(signedRequest, envelope(signedRequest, CALLER_KEY_ID, CALLER_SECRET));
+        var result = service().verifyOwnerProfileContext(signedRequest,
+                envelope(signedRequest, CALLER_KEY_ID, CALLER_SECRET));
+        assertEquals(CustomerProfileVerifyResponse.VERIFIED, result.result());
+        assertEquals(9L, result.customerId());
+    }
 
-        assertEquals(CustomerProfileVerifyResponse.VERIFIED, response.result());
-        assertEquals(82L, response.brokerId());
+    private static void assertInaccessible(CustomerProfileVerifyResponse result) {
+        assertEquals(CustomerProfileVerifyResponse.NOT_ACCESSIBLE, result.result());
+        assertNull(result.customerId());
+        assertNull(result.profileType());
+        assertNull(result.brokerId());
+        assertNull(result.updatedAtEpochSecond());
     }
 
     @Test

@@ -22,8 +22,8 @@ class EffectivePermissionServiceTest {
         var result = calculate(user(false), List.of(grant(1, true, false, true, null, now.plusSeconds(90),
                 Set.of("listing.read", "listing.read.all", "invented.read")), grant(2, true, false, true, null, null,
                 Set.of("listing.read", "listing.read.all", "auth.users.manage", "disabled.read"))));
-        assertEquals(List.of("auth.users.manage", "listing.read.all"), result.permissions());
-        assertFalse(result.hasPermission("listing.read", now));
+        assertEquals(List.of("auth.users.manage", "listing.read", "listing.read.all"), result.permissions());
+        assertTrue(result.hasPermission("listing.read", now));
         assertTrue(result.hasPermission("listing.read.all", now));
         assertEquals(now.plusSeconds(90), result.grantDeadline());
         assertThrows(UnsupportedOperationException.class, () -> result.permissions().add("new.read"));
@@ -186,8 +186,8 @@ class EffectivePermissionServiceTest {
                 false, true, null, null, Set.of("listing.read", "invented.manage"))));
         assertFalse(result.businessAdmin());
         assertFalse(result.hasPermission("auth.users.manage", now));
-        assertTrue(result.permissions().isEmpty());
-        assertFalse(result.hasPermission("listing.read", now));
+        assertEquals(List.of("listing.read"), result.permissions());
+        assertTrue(result.hasPermission("listing.read", now));
     }
 
     @Test

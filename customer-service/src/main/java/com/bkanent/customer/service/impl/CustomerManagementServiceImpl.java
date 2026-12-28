@@ -179,9 +179,9 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
         CustomerEntity entity = requireReadableCustomer(customerId, ReadAction.PROFILE);
         return new CustomerDetailResponse(
                 profileView(entity),
-                ReadAction.FOLLOW.permits(entity) ? readFollowRecords(customerId) : List.of(),
-                ReadAction.ENTRUST.permits(entity) ? readEntrusts(customerId) : List.of(),
-                ReadAction.FAVORITE.permits(entity) ? readFavorites(customerId) : List.of()
+                ReadAction.FOLLOW.permits(entity, customerDomainService) ? readFollowRecords(customerId) : List.of(),
+                ReadAction.ENTRUST.permits(entity, customerDomainService) ? readEntrusts(customerId) : List.of(),
+                ReadAction.FAVORITE.permits(entity, customerDomainService) ? readFavorites(customerId) : List.of()
         );
     }
 
@@ -194,9 +194,9 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
         if(!roleCode.equalsIgnoreCase(source.getProfileType())) deny();
         boolean buyer="CUSTOMER".equals(roleCode);
         return new CustomerDetailResponse(roleProfile(profileView(source),roleCode),
-                ReadAction.FOLLOW.permits(source)?readFollowRecords(sourceProfileId):List.of(),
-                !buyer && ReadAction.ENTRUST.permits(source)?readEntrusts(sourceProfileId):List.of(),
-                buyer && ReadAction.FAVORITE.permits(source)?readFavorites(sourceProfileId):List.of());
+                ReadAction.FOLLOW.permits(source, customerDomainService)?readFollowRecords(sourceProfileId):List.of(),
+                !buyer && ReadAction.ENTRUST.permits(source, customerDomainService)?readEntrusts(sourceProfileId):List.of(),
+                buyer && ReadAction.FAVORITE.permits(source, customerDomainService)?readFavorites(sourceProfileId):List.of());
     }
 
     @Override
@@ -243,7 +243,7 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
                 acrossOwners ? null : AuthzRequestScope.businessIdentity("BROKER")).stream()
                 .filter(c->caseFence==null || caseFence.visibleProfile(c.getId(),c.getOwnerUserId(),c.getBrokerId()))
                 .map(c -> {
-                    ReadAction.PROFILE.requireAccess(c, operation);
+                    ReadAction.PROFILE.requireAccess(c, operation, customerDomainService);
                     customerDomainService.requireCurrentProfileRoleRead(c, operation,
                             acrossOwners ? ReadAction.PROFILE.all : null);
                     return roleProfile(profileView(c),selectedRole);
@@ -639,7 +639,7 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
     private CustomerEntity requireReadableCustomer(Long customerId, ReadAction action) {
         String operation = action.requireOperation();
         CustomerEntity customer = loadCustomer(customerId);
-        action.requireAccess(customer, operation);
+        action.requireAccess(customer, operation, customerDomainService);
         if (action == ReadAction.PROFILE || action == ReadAction.MATCH)
             customerDomainService.requireCurrentProfileRoleRead(customer, operation,
                     action.acrossOwners(operation) ? action.all : null);
@@ -669,19 +669,19 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
         }
 
         boolean acrossOwners(String operation) {
-            // 档案与匹配各自依赖明确有效角色权限，不能由档案全读推导匹配全量使用。
-            // 跟进、委托、收藏等独立领域本轮不改变既有准入。
-            return all.equals(operation) && (this == PROFILE || this == MATCH || AuthzRequestScope.businessAdmin());
+            return all.equals(operation);
         }
 
-        void requireAccess(CustomerEntity customer, String operation) {
+        void requireAccess(CustomerEntity customer, String operation, CustomerDomainService profiles) {
             AuthzRequestScope.requireUserOrLegacyBrokerOwnership(customer.getOwnerUserId(), customer.getBrokerId(),
                     operation, acrossOwners(operation) ? all : null);
+            // 专项全读不替代同公司来源和当前经办核验。
+            if (this != PROFILE && this != MATCH && acrossOwners(operation)) profiles.requireCurrentProfileRoleRead(customer, operation, all);
         }
 
-        boolean permits(CustomerEntity customer) {
+        boolean permits(CustomerEntity customer, CustomerDomainService profiles) {
             try {
-                requireAccess(customer, requireOperation());
+                requireAccess(customer, requireOperation(), profiles);
                 return true;
             } catch (AuthzException failure) {
                 if (failure.code() != AuthzErrorCode.PERMISSION_DENIED) throw failure;

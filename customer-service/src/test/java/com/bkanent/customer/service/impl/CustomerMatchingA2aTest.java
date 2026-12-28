@@ -1218,7 +1218,7 @@ class CustomerMatchingA2aTest {
     private AuthzRequestScope.Scope recordReadScope(KeyPair authority,String actor,long broker,long company,List<String> operations){
         long now=Instant.now().getEpochSecond();String nonce=nonce();
         var identities=Map.of("BROKER",broker,AuthzContract.COMPANY_IDENTITY,company);
-        var permissions=operations.stream().filter(code->!AuthzOperationPolicy.isBaseline(code)).toList();
+        var permissions=operations.stream().toList();
         var snapshot=AuthzSignature.sign(new AuthorizationSnapshot(actor,1,1,false,permissions,null,identities,
                 "Ed25519","fixture-auth",null),authority.getPrivate());
         String hash=AuthzCanonicalHash.snapshotHash(snapshot);

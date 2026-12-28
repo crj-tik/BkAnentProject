@@ -2477,7 +2477,7 @@ Auth、Gateway Docker readiness 均为健康；运行容器实际装载的 Auth/
 
 **修复与验证（2026-12-02）**：原 PUT/DELETE 入口要求当前负责人、签名写操作、请求键、房源版本及适用下架周期。在售直接换绑和解除关联被拒绝，普通更新夹带业主变化整单失败。受管迁移 850 记录前后业主和实际操作者。H2/MockMvc 验证下架、换绑、重新申请及审批后恢复在售，覆盖旧决定和旧周期重放、核验失败、并发和回滚。目标环境验收见 KI-291。
 
-## KI-296 [OPEN·P1] 客源全量读取码可绕过负责人范围，缺少管理员资格校验
+## KI-296 [FIXED·后端隔离已验·P1] 统一客源与现行入口纯角色授权（旧管理员资格条件已废止）
 
 **发现日期与依据**：2026-11-26。`CustomerManagementServiceImpl.authorizedQuery` 持有 `customer.read.all` 即按原查询读取。`requireCustomer` 使用的 `AuthzRequestScope.requireUserOrLegacyBrokerOwnership` 对相应全量操作直接放行。这些路径未单独验证管理员资格。
 
@@ -2492,6 +2492,10 @@ Auth、Gateway Docker readiness 均为健康；运行容器实际装载的 Auth/
 **2026-12-27 3.3 现行盘点（非补权限）**：已确认档案/匹配 `.all` 按明确角色授权及可信公司/实际范围，不依赖管理员资格。`CustomerManagementServiceImpl.ReadAction#acrossOwners` 的独立 FOLLOW/ENTRUST/FAVORITE 仍要求其 `.all` 与 `businessAdmin` 同时成立；跟进写入 `requireCustomer`、咨询的现行读写/状态入口使用各自精确 `.own/.all` 及实际关系和围栏，和上述读取门存在不同。按用户纯角色原则记录剩余差异；未查询实际生产角色分配、不默认授予、不以本次3.3盘点擅改独立准入或冒称全域统一。见 [3.3 矩阵](../openspec/changes/archive/2026-12-28-align-customer-matching-boundaries/evidence/3.3-current-capability-inventory.md)。
 
 **2026-12-27 基线操作独立差异（3.3 实际盘点）**：现行 `AuthzOperationPolicy` 有26项签名 baseline，Auth 在当前登录/可信调用/ACTIVE/当前权限版本核实后即便快照空角色，也将其加入 context，不写为角色 snapshot grant。Customer `read/create/update.own/follow.read.own/follow.write.own/favorite.read.own/favorite.write.own/match.own` 为其中八项；`.all` 与 `customer.inquiry.*` 不是基线。实际同本人只列匹配 own 的签名请求可读跟进，并非匹配授予跟进，而是各自签名基线；原 owner/业务身份/原实际范围仍为领域门，跟进写另需 BROKER，实际资源不得由基线推出。与已确认纯角色原则的剩余区别单列待核，不在3.3改变策略、角色、真实用户或授权；未查生产分配。见 [3.3 矩阵](../openspec/changes/archive/2026-12-28-align-customer-matching-boundaries/evidence/3.3-current-capability-inventory.md)。
+
+**2026-12-28 核准的修复口径**：业务读取按当前角色显式配置，跨经办人读取还须核实同公司来源，各子业务分别校验；不再把管理员标志作为全读附加条件。原26项业务能力从“登录即得”迁移为经纪人角色26项、经理5项，其它角色零自动增量。见 [用户确认矩阵](authorization/ki296-role-allocation.md)。历史记录及真实 MySQL 上线门禁保留。
+
+**2026-12-28 受控开发验收**：新版签发及授权续期、Studio 能力投影、跟进/委托/收藏三个独立全读，以及房源正式命令引用同公司经核业主已按明确角色授权修复。用户另确认旧通用只读 RPC 仅保留本人；实际 Provider 已收紧，跨经办只走新版正式命令，不影响普通全客户查询或签约。真实签名旧/新版、原 Listing 客户端及两域完整回归已通过。全仓同源合并 3599 项（3547 通过、52 条件跳过、0 失败），记录为开发收敛，不代表上线。见[验收回执与上线门禁](authorization/ki296-verification.md)。真实 MySQL/目标环境未运行。
 
 ## KI-297 [OPEN·P2] 房客匹配缺少明确的买方输入和空结果语义
 

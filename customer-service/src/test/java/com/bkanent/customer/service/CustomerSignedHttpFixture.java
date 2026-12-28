@@ -13,7 +13,7 @@ import java.util.UUID;
 
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 
-final class CustomerSignedHttpFixture {
+public final class CustomerSignedHttpFixture {
     private static final String SERVICE = "customer-service";
     private CustomerSignedHttpFixture() {}
 
@@ -27,7 +27,7 @@ final class CustomerSignedHttpFixture {
         return signed(keys,method,url,body,actor,Map.of("BROKER",broker),grants);
     }
 
-    static org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder signed(
+    public static org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder signed(
             KeyPair keys,String method,String url,String body,long actor,Map<String,Long> identities,List<String> grants) {
         var uri = java.net.URI.create(url);
         String path = uri.getPath();

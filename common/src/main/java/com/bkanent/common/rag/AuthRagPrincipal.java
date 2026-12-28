@@ -61,7 +61,7 @@ public record AuthRagPrincipal(Long userId, String roleCode, boolean accountActi
 
     public boolean hasPermission(String permissionCode) {
         return versionedAuthorization() && permissionCode != null
-                && (permissions.contains(permissionCode) || AuthzOperationPolicy.isBaseline(permissionCode));
+                && permissions.contains(permissionCode);
     }
 
     public AuthRagPrincipal withAttestation(RagAuthEnvelope value) {

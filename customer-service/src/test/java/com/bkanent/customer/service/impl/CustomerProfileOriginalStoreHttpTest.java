@@ -156,6 +156,48 @@ class CustomerProfileOriginalStoreHttpTest {
         assertNull(jdbc.queryForObject("SELECT created_by_user_id FROM customer_profile_role WHERE profile_id=91",Long.class));
     }
 
+    @Test void crossHandlerSubresourcesRequireTheirOwnGrantAndVerifiedCompany() throws Exception {
+        send(signed("CUSTOMER",ACTOR_A,BROKER_A,501L,BROKER_A,false));
+        var profile=new CustomerEntity(); profile.setId(101L); profile.setProfileType("CUSTOMER");
+        profile.setOwnerUserId(ACTOR_A); profile.setBrokerId(BROKER_A);
+        var roles=new CustomerProfileRoleStore(jdbc);
+        for (String op : List.of("customer.read.all","customer.follow.read.all","customer.entrust.read.all","customer.favorite.read.all")) {
+            try(var ignored=signed("CUSTOMER",ACTOR_B,BROKER_B,502L,BROKER_B,false,COMPANY,List.of(op)).open().get()) {
+                assertDoesNotThrow(()->roles.requireRead(profile,op,op));
+            }
+            try(var ignored=signed("CUSTOMER",ACTOR_B,BROKER_B,502L,BROKER_B,false,COMPANY+1,List.of(op)).open().get()) {
+                assertEquals(AuthzErrorCode.PERMISSION_DENIED,assertThrows(AuthzException.class,()->roles.requireRead(profile,op,op)).code());
+            }
+            try(var ignored=signed("CUSTOMER",ACTOR_B,BROKER_B,502L,BROKER_B,true,COMPANY,List.of()).open().get()) {
+                assertEquals(AuthzErrorCode.PERMISSION_DENIED,assertThrows(AuthzException.class,()->roles.requireRead(profile,op,op)).code());
+            }
+        }
+        // 原 HTTP 入口、签名过滤器和 H2 原公司记录一起验证；不以管理员或总档案读放行三个子资源。
+        var domain=mock(CustomerDomainService.class);
+        when(domain.getById(101L)).thenReturn(profile);
+        doAnswer(call->{roles.requireRead(call.getArgument(0),call.getArgument(1),call.getArgument(2));return null;})
+                .when(domain).requireCurrentProfileRoleRead(any(),anyString(),anyString());
+        var follows=mock(com.bkanent.customer.service.CustomerFollowRecordDomainService.class);
+        var entrusts=mock(com.bkanent.customer.service.OwnerEntrustRecordDomainService.class);
+        var favorites=mock(com.bkanent.customer.service.CustomerFavoriteListingDomainService.class);
+        var api=new CustomerManagementServiceImpl(domain,follows,entrusts,favorites,new CustomerConverter(),null,null);
+        var filter=new AuthzIngressFilter("/customers","customer-service",AuthzContract.MAX_BODY_BYTES,
+                Map.of("f",com.bkanent.common.security.ServiceIdentityCrypto.encodePublicKey(key.getPublic())));
+        var mvc=MockMvcBuilders.standaloneSetup(new CustomerController(api,null))
+                .setControllerAdvice(new AuthzRestExceptionHandler()).addFilters(filter).build();
+        for(var action:Map.of("follow-records","customer.follow.read.all","entrusts","customer.entrust.read.all","favorites","customer.favorite.read.all").entrySet()){
+            String path="/customers/101/"+action.getKey();
+            mvc.perform(com.bkanent.customer.service.CustomerSignedHttpFixture.signed(key,"GET",path,"",ACTOR_B,
+                Map.of("COMPANY",COMPANY),List.of(action.getValue()))).andExpect(status().isOk());
+            mvc.perform(com.bkanent.customer.service.CustomerSignedHttpFixture.signed(key,"GET",path,"",ACTOR_B,
+                Map.of("COMPANY",COMPANY+1),List.of(action.getValue()))).andExpect(status().isForbidden());
+            mvc.perform(com.bkanent.customer.service.CustomerSignedHttpFixture.signed(key,"GET",path,"",ACTOR_B,
+                Map.of("COMPANY",COMPANY),List.of("customer.read.all"))).andExpect(status().isForbidden());
+        }
+        verify(follows,times(1)).listByCustomerId(101L);verify(entrusts,times(1)).listByCustomerId(101L);verify(favorites,times(1)).listByCustomerId(101L);
+        System.out.println("KI296_CURRENT_SIGNED_HTTP_FOLLOW_ENTRUST_FAVORITE_EXACT_ROLE_COMPANY_AND_NO_SIBLING_ACCESS_OK");
+    }
+
     @Test void buyerMatchScopeRequiresExistingCompanyEvidenceForCrossOwnerNotAnAdministratorName() {
         send(signed("CUSTOMER",ACTOR_A,BROKER_A,501L,BROKER_A,false));
         send(signed("CUSTOMER",ACTOR_A,BROKER_A,null,BROKER_A,false));

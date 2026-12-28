@@ -68,7 +68,7 @@ public class OriginalAuthorizationStopProjection {
             // 仅从当前真实签名快照与原有效作用域比较；没有更高修订时不能猜具体撤回权限。
             if (current.permissionRevision() > stop.permissionRevision())
                 stop.priorPermissionCodes().stream().filter(code -> !current.permissions().contains(code))
-                        .filter(code -> !AuthzOperationPolicy.isBaseline(code)).forEach(removed::add);
+                        .forEach(removed::add);
         }
         String description = removed.isEmpty()
                 ? "原执行授权已失效，当前无法确证具体撤回权限。"

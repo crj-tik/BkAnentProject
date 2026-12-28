@@ -33,7 +33,7 @@ The authentication service SHALL validate token integrity and expiry, and SHALL 
 
 ### Requirement: RPC authorization SHALL verify the account exists and is active
 
-授权 RPC SHALL 在建立新外部请求或新业务执行上下文时验证真实凭据或有效受限委托，并核对账号存在、活跃且未删除，再提供包含可信身份和当前受限操作集合的版本化上下文。普遍基础操作仅要求有效身份及各自原有业务条件，不要求单独权限码；所有用户的受限权限均来自当前在效角色已显式授予的有效权限并集。正常运行中的管理员身份只来自在效的显式 `PLATFORM_ADMIN` 角色，不凭历史账号标记、请求声明或角色名称取得全量权限，也不得绕过真实业务状态或个人 Memory owner。仅凭 userId 和权限码的兼容资格查询 MUST NOT 建立请求主体、代替认证或受限委托，或作为业务资源范围许可。已接受签名执行上下文保留原主体、范围与硬截止，可在规定期限和最多 30 秒失效兼容窗口内供 Graph 与 subAgent 本地验签复用，按版本通知和对账失效，而非每节点重查账号；已知失效、硬到期或新入口不能使用旧上下文。
+授权 RPC SHALL 在建立新外部请求或新业务执行上下文时验证真实凭据或有效受限委托，并核对账号存在、活跃且未删除，再提供包含可信身份和当前受限操作集合的版本化上下文。技术登录、刷新、退出、自身身份不需要业务码；原26项基础业务操作须签入当前有效角色明授的精确操作码，不能仅凭登录或管理员标志取得；所有用户的受限权限均来自当前在效角色已显式授予的有效权限并集。正常运行中的管理员身份只来自在效的显式 `PLATFORM_ADMIN` 角色，不凭历史账号标记、请求声明或角色名称取得全量权限，也不得绕过真实业务状态或个人 Memory owner。仅凭 userId 和权限码的兼容资格查询 MUST NOT 建立请求主体、代替认证或受限委托，或作为业务资源范围许可。已接受签名执行上下文保留原主体、范围与硬截止，可在规定期限和最多 30 秒失效兼容窗口内供 Graph 与 subAgent 本地验签复用，按版本通知和对账失效，而非每节点重查账号；已知失效、硬到期或新入口不能使用旧上下文。
 
 #### Scenario: Unknown user requests permission
 - **WHEN** 新授权请求引用未知、停用或已删除用户
@@ -75,7 +75,7 @@ The Gateway SHALL permit the exact POST /auth/refresh operation to reach refresh
 
 ### Requirement: Gateway establishes one trustworthy request authorization
 
-Gateway SHALL 清除客户端伪造身份与授权头，对受保护请求一次向Auth认证并取得签名的请求级身份上下文及完整受限权限集合；基础操作可不要求操作码，但下游仍验证签名、audience、期限及请求关联，不再重复解析同一Bearer。公开规则 SHALL 使用路径和HTTP方法精确匹配，精确POST /auth/refresh仍由refresh凭据自身验证；直接服务入口没有可信上下文时必须走独立认证，不信固定marker或内网来源。现有签名、到期、注销撤销语义保持，已接受运行失效采用明确兼容窗口，不把权限快照变成长期登录凭据。
+Gateway SHALL 清除客户端伪造身份与授权头，对受保护请求一次向Auth认证并取得签名的请求级身份上下文及完整受限权限集合；技术认证操作可不要求业务码，但原26项基础业务操作不可免检，但下游仍验证签名、audience、期限及请求关联，不再重复解析同一Bearer。公开规则 SHALL 使用路径和HTTP方法精确匹配，精确POST /auth/refresh仍由refresh凭据自身验证；直接服务入口没有可信上下文时必须走独立认证，不信固定marker或内网来源。现有签名、到期、注销撤销语义保持，已接受运行失效采用明确兼容窗口，不把权限快照变成长期登录凭据。
 
 #### Scenario: Forged client authorization headers
 - **WHEN** 客户端携带伪造actor或管理员上下文头

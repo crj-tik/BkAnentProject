@@ -259,7 +259,9 @@ class ViewingHistoryReviewSignedHttpTest {
             jdbc.update("UPDATE customer_temporary_actual_viewing_item SET business_count_eligible=1 WHERE trip_id=?",tTrip);
             String movedF=json.readTree(mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",base,moveFormal.toString(),21,broker,submit))
                     .andExpect(status().isOk()).andExpect(jsonPath("$.data.recordedMs").value(recorded)).andReturn().getResponse().getContentAsString()).at("/data/caseId").asText();
-            String movedT=json.readTree(mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",base,moveTemp.toString(),21,broker,submit))
+            // 真实临客房源证据是另一个授权动作，只有历史补录权限不能替代原房源读取。
+            mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",base,moveTemp.toString(),21,broker,submit)).andExpect(status().isForbidden());
+            String movedT=json.readTree(mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",base,moveTemp.toString(),21,broker,tempWrite))
                     .andExpect(status().isOk()).andExpect(jsonPath("$.data.recordedMs").value(recorded)).andReturn().getResponse().getContentAsString()).at("/data/caseId").asText();
             mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",base,moveFormal.deepCopy().put("requestId","not-a-second-case").toString(),21,broker,submit))
                     .andExpect(status().isConflict());

@@ -27,18 +27,20 @@ public class StudioController {
     @GetMapping("/capabilities")
     public ApiResponse<List<Map<String, Object>>> capabilities(HttpServletResponse response) {
         response.setHeader(HttpHeaders.CACHE_CONTROL, "no-store");
-        return guarded(owner -> {
-            boolean administrator = identity.administrator();
-            var entry = AgentAuthorizationScope.current();
-            if (entry == null) return capabilities.list(administrator);
-            entry.requireActor(owner);
-            var session = entry.session();
-            // 仅投影由入站验证的当前 STORE 和权限快照，不将展示授权视为写入授权。
-            var result = capabilities.list(administrator, session.context().businessIdentities().get("STORE"),
-                    session.snapshot().permissions());
-            entry.requireActor(owner);
-            return result;
-        });
+        // 能力目录只投影当前身份的授权；不能把“查看本人工作”变成客户或房源的附加权限。
+        var actor = identity.authenticated();
+        String owner = String.valueOf(actor.userId());
+        boolean administrator = identity.can("auth.users.manage");
+        var entry = AgentAuthorizationScope.current();
+        if (entry == null) return ApiResponse.ok(capabilities.list(administrator));
+        entry.requireActor(owner);
+        var session = entry.session();
+        var current = session.snapshot().permissions().stream()
+                .filter(session.context().allowedOperations()::contains).toList();
+        var result = capabilities.list(administrator, session.context().businessIdentities().get("STORE"), current);
+        entry.requireActor(owner);
+        if (!actor.userId().equals(identity.authenticated().userId())) throw StudioException.missing();
+        return ApiResponse.ok(result);
     }
     @PostMapping("/works") public ApiResponse<Map<String, Object>> create(@RequestBody Map<String, Object> body) { return guarded(owner -> works.create(owner, body)); }
     @GetMapping("/works") public ApiResponse<Map<String, Object>> recent(@RequestParam(name = "keyword", required = false) String keyword, @RequestParam(name = "cursor", required = false) String cursor, @RequestParam(name = "limit", defaultValue = "20") int limit,
@@ -49,12 +51,16 @@ public class StudioController {
     @GetMapping("/works/{id}") public ApiResponse<Map<String, Object>> work(@PathVariable(name = "id") String id) {
         return guarded(owner -> {
             var snapshot = works.snapshot(owner, id);
+            if (!identity.can("agent.workflow.artifact.read")) {
+                snapshot.put("artifactSummaries", List.of());
+                return snapshot;
+            }
             var page = artifacts.list(owner, id, null, 100);
             var summaries = ((List<?>) page.get("items")).stream().map(item -> {
                 Map<String, Object> summary = new LinkedHashMap<>(); Map<?, ?> data = (Map<?, ?>) item;
                 for (String key : List.of("seriesId", "revisionId", "version", "sourceArtifactId", "title", "type", "schemaVersion", "freshness")) summary.put(key, data.get(key));
                 return summary;
-            }).toList(); snapshot.put("artifactSummaries", summaries); return snapshot;
+            }).toList(); identity.require("agent.workflow.artifact.read"); snapshot.put("artifactSummaries", summaries); return snapshot;
         });
     }
     @PostMapping("/works/{id}/context") public ApiResponse<Map<String, Object>> context(@PathVariable(name = "id") String id, @RequestBody Map<String, Object> body) { return guarded(owner -> works.context(owner, id, body)); }
@@ -62,10 +68,18 @@ public class StudioController {
     @PostMapping("/works/{id}/runs") public ApiResponse<Map<String, Object>> submit(@PathVariable(name = "id") String id, @RequestBody Map<String, Object> body) { return guarded(owner -> { artifacts.syncLatest(owner, id); return works.submit(owner, id, body); }); }
     @GetMapping("/works/{id}/runs") public ApiResponse<Map<String, Object>> runs(@PathVariable(name = "id") String id, @RequestParam(name = "cursor", required = false) String cursor, @RequestParam(name = "limit", defaultValue = "20") int limit) { return guarded(owner -> works.runs(owner, id, cursor, limit)); }
     @GetMapping("/works/{id}/messages") public ApiResponse<Map<String, Object>> messages(@PathVariable(name = "id") String id, @RequestParam(name = "cursor", required = false) String cursor, @RequestParam(name = "limit", defaultValue = "100") int limit) { return guarded(owner -> works.messages(owner, id, cursor, limit)); }
-    @GetMapping("/works/{id}/artifacts") public ApiResponse<Map<String, Object>> artifacts(@PathVariable(name = "id") String id, @RequestParam(name = "cursor", required = false) String cursor, @RequestParam(name = "limit", defaultValue = "100") int limit) { return guarded(owner -> artifacts.list(owner, id, cursor, limit)); }
-    @GetMapping("/artifact-series/{seriesId}") public ApiResponse<Map<String, Object>> artifact(@PathVariable(name = "seriesId") String seriesId, @RequestParam(name = "version", required = false) Long version) { return guarded(owner -> artifacts.get(owner, seriesId, version)); }
-    @PostMapping("/artifact-series/{seriesId}/revisions") public ApiResponse<Map<String, Object>> save(@PathVariable(name = "seriesId") String seriesId, @RequestBody Map<String, Object> body) { return guarded(owner -> artifacts.save(owner, seriesId, body)); }
-    @GetMapping("/artifact-series/{seriesId}/revisions") public ApiResponse<Map<String, Object>> revisions(@PathVariable(name = "seriesId") String seriesId, @RequestParam(name = "cursor", required = false) String cursor, @RequestParam(name = "limit", defaultValue = "100") int limit) { return guarded(owner -> artifacts.revisions(owner, seriesId, cursor, limit)); }
+    private <T> ApiResponse<T> guardedArtifacts(Function<String,T> action) {
+        return guarded(owner -> {
+            identity.require("agent.workflow.artifact.read");
+            T result=action.apply(owner);
+            identity.require("agent.workflow.artifact.read");
+            return result;
+        });
+    }
+    @GetMapping("/works/{id}/artifacts") public ApiResponse<Map<String, Object>> artifacts(@PathVariable(name = "id") String id, @RequestParam(name = "cursor", required = false) String cursor, @RequestParam(name = "limit", defaultValue = "100") int limit) { return guardedArtifacts(owner -> artifacts.list(owner, id, cursor, limit)); }
+    @GetMapping("/artifact-series/{seriesId}") public ApiResponse<Map<String, Object>> artifact(@PathVariable(name = "seriesId") String seriesId, @RequestParam(name = "version", required = false) Long version) { return guardedArtifacts(owner -> artifacts.get(owner, seriesId, version)); }
+    @PostMapping("/artifact-series/{seriesId}/revisions") public ApiResponse<Map<String, Object>> save(@PathVariable(name = "seriesId") String seriesId, @RequestBody Map<String, Object> body) { return guardedArtifacts(owner -> artifacts.save(owner, seriesId, body)); }
+    @GetMapping("/artifact-series/{seriesId}/revisions") public ApiResponse<Map<String, Object>> revisions(@PathVariable(name = "seriesId") String seriesId, @RequestParam(name = "cursor", required = false) String cursor, @RequestParam(name = "limit", defaultValue = "100") int limit) { return guardedArtifacts(owner -> artifacts.revisions(owner, seriesId, cursor, limit)); }
     @PostMapping("/works/{id}/commands") public ApiResponse<Map<String, Object>> command(@PathVariable(name = "id") String id, @RequestBody Map<String, Object> body) { return guarded(owner -> commands.execute(owner, id, body)); }
     @GetMapping("/works/{id}/commands/{requestId}") public ApiResponse<Map<String, Object>> receipt(@PathVariable(name = "id") String id, @PathVariable(name = "requestId") String requestId) { return guarded(owner -> commands.receipt(owner, id, requestId)); }
 }

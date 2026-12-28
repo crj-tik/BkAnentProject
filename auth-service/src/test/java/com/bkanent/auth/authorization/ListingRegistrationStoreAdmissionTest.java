@@ -38,6 +38,10 @@ class ListingRegistrationStoreAdmissionTest {
         fx.setup();
         jdbc = fx.jdbc;
         repository = new AuthorizationRepository(jdbc, new DataSourceTransactionManager(jdbc.getDataSource()), true);
+        jdbc.update("INSERT INTO auth_permission(permission_code,domain,operation,active,version) VALUES ('listing.create','listing','create',1,1)");
+        jdbc.update("INSERT INTO auth_role(id,role_code,role_name) VALUES (990,'FIXTURE_LISTING','房源登记测试')");
+        jdbc.update("INSERT INTO auth_role_permission VALUES (990,'listing.create')");
+        jdbc.update("INSERT INTO auth_user_role(user_id,role_id) VALUES (2,990)");
         var generator = KeyPairGenerator.getInstance("Ed25519");
         listing = generator.generateKeyPair();
         auth = generator.generateKeyPair();

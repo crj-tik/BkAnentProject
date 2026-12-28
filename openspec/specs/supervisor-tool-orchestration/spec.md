@@ -28,9 +28,9 @@
 - **WHEN** 新Agent已发现、真实能力分类/映射有效，当前用户上下文满足其基础身份要求或受限能力码已获授
 - **THEN** 后续目录本地交集显示该能力，不新增关键词/领域执行节点，也不逐能力发Auth请求
 
-#### Scenario: Universal MCP capability needs no operation code
-- **WHEN** 可信配置将search标记为普遍基础能力，且用户有有效绑定上下文
-- **THEN** 工具可见和执行而不要求操作码；实际请求仍有独立proof，目标域仍核owner/状态
+#### Scenario: First-party business capabilities require current grants
+- **WHEN** 旧配置将房源读取、访谈发起或业务对话标作基础能力，但当前角色未获得对应操作
+- **THEN** 一方业务能力不可对模型暴露或执行；服务发现、会话绑定和目标资源范围均不能替代授权。非业务的独立外部公开工具仍依原审批契约处理。
 
 #### Scenario: Restricted MCP capability requires its own operation grant
 - **WHEN** 可信配置将search标记为受限能力，但当前用户未获对应精确权限码

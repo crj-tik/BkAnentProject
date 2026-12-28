@@ -5,11 +5,11 @@
 ## Requirements
 ### Requirement: Restricted operations use registered permissions and role-derived grants
 
-系统 SHALL 只为默认不向所有有效登录用户开放、必须显式授予的受限拦截点登记唯一权限码；普遍开放的基础操作不要求权限码，但 MUST 使用有效身份上下文，并在适用时验证资源owner/参与关系和业务状态。`AuthorizationContext.allowedOperations` SHALL 携带当前有效受限权限与固定的基础动作标识以绑定已签名的业务动作；`AuthorizationSnapshot.permissions` SHALL 只包含受限权限，基础动作标识 MUST NOT 被解释为角色授予或权限快照成员。所有用户对受限操作的有效权限 SHALL 来自其在效角色明确授予的有效权限去重并集，用户与角色支持多对多关联及有效期。正常运行的管理员身份 SHALL 仅由在效显式 PLATFORM_ADMIN 角色派生；历史账号标记和角色字面值不能代替真实在效角色关系。新增权限登记 MUST NOT 自动授予任何账号或角色，受限拦截点引用不存在、停用或未授予权限 MUST 被拒绝。业务管理员身份及角色授予的权限 MUST NOT 绕过实际领域资源范围、个人 Memory owner 规则、业务状态、参数校验、审批或幂等。授权管理操作 MUST 同时核实 Auth 派生的在效显式管理员角色身份及入口精确管理权限并审计，未获双重条件的用户不得变更管理员角色或角色授权。
+系统 SHALL 对原26项基础业务动作和既有受限操作使用显式角色授权；仅登录、刷新、退出和查询自身身份等技术会话操作不需业务权限。实际动作 MUST 校验可信身份、资源owner/参与关系及业务状态。`AuthorizationContext.allowedOperations` SHALL 携带当前有效角色权限与原请求允许范围的交集以绑定已签名的业务动作；`AuthorizationSnapshot.permissions` SHALL 包含当前有效角色明确授予的业务权限；MUST NOT 给未获权用户附加固定业务动作。所有用户对受限操作的有效权限 SHALL 来自其在效角色明确授予的有效权限去重并集，用户与角色支持多对多关联及有效期。正常运行的管理员身份 SHALL 仅由在效显式 PLATFORM_ADMIN 角色派生；历史账号标记和角色字面值不能代替真实在效角色关系。新增权限登记 MUST NOT 自动授予任何账号或角色，受限拦截点引用不存在、停用或未授予权限 MUST 被拒绝。业务管理员身份及角色授予的权限 MUST NOT 绕过实际领域资源范围、个人 Memory owner 规则、业务状态、参数校验、审批或幂等。授权管理操作 MUST 同时核实 Auth 派生的在效显式管理员角色身份及入口精确管理权限并审计，未获双重条件的用户不得变更管理员角色或角色授权。
 
-#### Scenario: Universal baseline operation requires identity but no permission code
-- **WHEN** 已认证用户调用产品明确普遍开放的基础操作，且请求上下文有效
-- **THEN** 系统不要求该操作出现在权限码目录或角色授予中；涉及资源时仍验证可信actor与owner/参与关系，涉及状态转换时仍验证业务状态
+#### Scenario: Authenticated actor needs an explicit grant for a business operation
+- **WHEN** 没有业务授权的已认证用户尝试创建客户、查看房源或发起访谈
+- **THEN** 拒绝并不读取或变更业务数据；用户仍可登录、刷新、退出和查看自己的登录身份。已授权者须另过资源范围和状态校验
 
 #### Scenario: User holds two role bundles
 - **WHEN** 普通用户持有两个有效角色，其中部分权限重复且一项角色授予已经到期
@@ -41,7 +41,7 @@ Auth SHALL maintain explicit, typed mappings from a platform actor to business i
 
 ### Requirement: Shared versioned authorization and isolated execution identity
 
-系统 SHALL 为经认证用户提供受限操作的完整有效权限快照及单调授权版本；普遍基础操作不要求进入该权限集合。多个同用户同版本运行 SHALL 复用该快照，不按每个运行复制分布式权限副本。运行身份 MUST 绑定真实 actor、认证有效期、原 session/run 和请求政策；身份与受限权限 MUST 只经专用服务端上下文传播，不从 LLM、普通 metadata、userId 或 checkpoint 恢复凭据。授权版本变化 SHALL 不改变原 actor；角色增加也不得突破原请求政策、已绑定审批或服务委托范围。
+系统 SHALL 为经认证用户提供受限操作的完整有效权限快照及单调授权版本；原26项业务操作只有经角色显式授予才进入该权限集合。多个同用户同版本运行 SHALL 复用该快照，不按每个运行复制分布式权限副本。运行身份 MUST 绑定真实 actor、认证有效期、原 session/run 和请求政策；身份与受限权限 MUST 只经专用服务端上下文传播，不从 LLM、普通 metadata、userId 或 checkpoint 恢复凭据。授权版本变化 SHALL 不改变原 actor；角色增加也不得突破原请求政策、已绑定审批或服务委托范围。
 
 #### Scenario: Parallel sessions use one user permission version
 - **WHEN** 同一用户在不同 session 中并行运行，且授权版本相同

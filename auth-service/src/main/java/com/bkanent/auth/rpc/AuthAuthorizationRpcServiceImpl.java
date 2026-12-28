@@ -209,8 +209,7 @@ public class AuthAuthorizationRpcServiceImpl implements AuthAuthorizationRpcServ
                     || AuthzCanonicalHash.snapshotHash(snapshot(facts)).equals(original.permissionHash()),
                     AuthzErrorCode.CONTEXT_CONFLICT);
             List<String> operations = original.allowedOperations().stream()
-                    .filter(operation -> AuthzOperationPolicy.isBaseline(operation)
-                            || facts.permissions().contains(operation)).toList();
+                    .filter(facts.permissions()::contains).toList();
             long expiry = Math.min(principal.expiresAt(), AuthzDeadlines.contextExpiresAt(checkedAt.getEpochSecond(),
                     original.expiresAtEpochSecond(), original.runHardDeadlineEpochSecond(), deadline(facts)));
             require(expiry > checkedAt.getEpochSecond(), AuthzErrorCode.EXPIRED);

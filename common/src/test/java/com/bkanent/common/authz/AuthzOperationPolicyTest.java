@@ -9,29 +9,14 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 class AuthzOperationPolicyTest {
     @Test
-    void baselineActionsAreSignedButNeverPermissionGrants() {
-        assertThat(AuthzOperationPolicy.baselineOperations()).hasSize(26);
-        assertThat(AuthzOperationPolicy.isBaseline("customer.follow.write.own")).isTrue();
-        assertThat(AuthzOperationPolicy.isBaseline("customer.delete.own")).isFalse();
-
-        var contextOperations = AuthzOperationPolicy.contextOperations(
-                Set.of("agent.workflow.invoke.platform-operations.analytics"));
-        assertThat(contextOperations).contains("customer.follow.write.own", "agent.workflow.invoke.platform-operations.analytics");
-        assertThat(AuthzOperationPolicy.requiredPermissions(contextOperations))
-                .containsExactly("agent.workflow.invoke.platform-operations.analytics");
+    void onlySignedExplicitlyGrantedBusinessOperationsAreAllowed() {
+        assertThat(AuthzOperationPolicy.formerBaselineOperations()).hasSize(26);
+        assertThat(AuthzOperationPolicy.contextOperations(List.of())).isEmpty();
+        for (String code : AuthzOperationPolicy.formerBaselineOperations()) {
+            assertThat(AuthzOperationPolicy.requiredPermissions(Set.of(code))).containsExactly(code);
+            assertThat(AuthzOperationPolicy.allows(code, List.of(code), List.of())).isFalse();
+            assertThat(AuthzOperationPolicy.allows(code, List.of(), List.of(code))).isFalse();
+            assertThat(AuthzOperationPolicy.allows(code, List.of(code), List.of(code))).isTrue();
+        }
     }
-
-    @Test
-    void baselineActionRequiresSignedExecutionContextButNotSnapshotGrant() {
-        assertThat(AuthzOperationPolicy.allows("listing.read", List.of("listing.read"), List.of())).isTrue();
-        assertThat(AuthzOperationPolicy.allows("listing.read", List.of(), List.of())).isFalse();
-        assertThat(AuthzOperationPolicy.allows("agent.workflow.invoke.platform-operations.analytics",
-                List.of("agent.workflow.invoke.platform-operations.analytics"), List.of())).isFalse();
-        assertThat(AuthzOperationPolicy.allows("agent.workflow.invoke.platform-operations.analytics",
-                List.of("agent.workflow.invoke.platform-operations.analytics"),
-                List.of("agent.workflow.invoke.platform-operations.analytics"))).isTrue();
-        assertThat(AuthzOperationPolicy.allows("invented.action", List.of("invented.action"),
-                List.of())).isFalse();
-    }
-
 }

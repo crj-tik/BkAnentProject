@@ -137,7 +137,7 @@ public class AgentAuthorizationProperties {
     public String permissionForCapability(String capabilityId) {
         return capabilityPermissions.get(capabilityId);
     }
-    /** Resolves a capability to its signed action; baseline actions never become role grants. */
+    /** 旧能力映射名称可兼容，映射后的业务操作必须实际授予。 */
     public String operationForCapability(String capabilityId) {
         String restrictedOperation = permissionForCapability(capabilityId);
         if (restrictedOperation != null) return restrictedOperation;
@@ -147,7 +147,7 @@ public class AgentAuthorizationProperties {
         if (capabilityId == null) return null;
         return switch (capabilityId) {
             case "a2a:listing-agent" -> "listing.read";
-            // 普遍基础开台动作只经现有签名身份和领域参与关系/状态授权，不增加角色权限。
+            // 能力注册不授予权限；仍须验证签名权限及领域参与关系。
             case "a2a:interview-agent" -> "interview.initiate";
             case "a2a:platform-operations-agent" -> "agent.chat.use";
             default -> null;

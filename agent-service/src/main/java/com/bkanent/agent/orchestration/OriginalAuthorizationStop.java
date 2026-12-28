@@ -36,7 +36,6 @@ public record OriginalAuthorizationStop(String actorId, String runId, String ses
                     || snapshot.permissionRevision() != context.permissionRevision()) return null;
             var prior = snapshot.permissions().stream()
                     .filter(authorization.allowedOperations()::contains)
-                    .filter(code -> !AuthzOperationPolicy.isBaseline(code))
                     .distinct().sorted().toList();
             return new OriginalAuthorizationStop(actor, run, sessionId, snapshot.permissionRevision(),
                     state.name(), error, prior, approved == null ? null : approved.approvalId(),

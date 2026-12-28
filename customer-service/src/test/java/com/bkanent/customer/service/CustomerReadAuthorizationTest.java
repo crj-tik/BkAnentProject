@@ -61,7 +61,7 @@ class CustomerReadAuthorizationTest {
     @Test
     void exactProfileWideReadDoesNotExpandIndependentReadsEvenWithTheSameBroker() {
         customer(1L, 124L, 41L);
-        var independent = new java.util.ArrayList<>(ALL_READS);
+        var independent = new java.util.ArrayList<>(List.of("customer.read.all"));
         independent.remove("customer.match.all");
         independent.add("customer.match.own");
         try (var ignored = CustomerAuthzScopeFixture.open(false, independent, BROKER)) {
@@ -131,9 +131,10 @@ class CustomerReadAuthorizationTest {
         }
         verifyNoInteractions(entrusts, favorites, listings);
         try (var ignored = CustomerAuthzScopeFixture.open(false, List.of("customer.follow.read.all"), BROKER)) {
-            denied(() -> management.listFollowRecords(1L));
+            assertThat(management.listFollowRecords(1L)).hasSize(1);
+            verify(customers, atLeastOnce()).requireCurrentProfileRoleRead(any(),eq("customer.follow.read.all"),eq("customer.follow.read.all"));
         }
-        verify(follows, times(2)).listByCustomerId(1L);
+        verify(follows, times(3)).listByCustomerId(1L);
     }
 
     @Test

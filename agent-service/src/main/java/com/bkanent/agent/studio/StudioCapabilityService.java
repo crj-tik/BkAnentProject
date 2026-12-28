@@ -19,8 +19,20 @@ public class StudioCapabilityService {
                 descriptor.agentCard().supportedDomains().forEach(domain -> domains.add(domain.toLowerCase(Locale.ROOT)));
         });
         List<Map<String, Object>> result = new ArrayList<>();
-        result.add(capability("listings", "房源与客户匹配", "查找房源、比较差异，围绕真实需求做选择。", "找房与客户", "/tools/listings", domains.contains("listing"), "客户需求、区域与预算"));
-        result.add(capability("customers", "客户与跟进", "核对需求、跟进、收藏和业主委托。", "找房与客户", "/tools/customers", false, "客户档案与业务经纪人"));
+        boolean listingDiscovered = domains.contains("listing"), customerDiscovered = domains.contains("customer");
+        var listings = capability("listings", "房源与客户匹配", "查找房源、比较差异，围绕真实需求做选择。", "找房与客户", "/tools/listings", listingDiscovered, "客户需求、区域与预算");
+        if (listingDiscovered && (signedPermissions.contains("listing.read") || signedPermissions.contains("listing.read.all")))
+            listings.put("directOperations", List.of("READ"));
+        result.add(listings);
+        var customers = capability("customers", "客户与跟进", "核对需求、跟进、收藏和业主委托。", "找房与客户", "/tools/customers", customerDiscovered, "客户档案与业务经纪人");
+        if (customerDiscovered) {
+            // 档案查询和到期委托列表分别校验，不从发现状态推导授权。
+            List<String> operations = new ArrayList<>();
+            if (signedPermissions.contains("customer.read") || signedPermissions.contains("customer.read.all")) operations.add("READ");
+            if (signedPermissions.contains("customer.entrust.expiring.read")) operations.add("READ_ENTRUST");
+            customers.put("directOperations", List.copyOf(operations));
+        }
+        result.add(customers);
         result.add(capability("marketing", "营销内容", "基于真实房源创作、编辑和保存内容。", "内容与推广", "/tools/marketing", domains.contains("marketing"), "房源、平台与内容要求"));
         result.add(capability("media", "媒体与素材", "提交生成要求，跟踪真实任务和输出。", "内容与推广", "/tools/media", domains.contains("media"), "素材、生成类型与要求"));
         boolean platformOperationsDiscovered = domains.contains("platform-operations");

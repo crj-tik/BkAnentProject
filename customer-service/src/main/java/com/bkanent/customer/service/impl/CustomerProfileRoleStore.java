@@ -53,6 +53,10 @@ final class CustomerProfileRoleStore {
                     AuthzRequestScope.businessIdentity("BROKER"),
                     AuthzRequestScope.businessIdentity(AuthzContract.COMPANY_IDENTITY),
                     wideOperation!=null && AuthzRequestScope.hasOperation(wideOperation));
+        else if (wideOperation != null && java.util.Set.of("customer.read.all", "customer.follow.read.all",
+                "customer.entrust.read.all","customer.favorite.read.all").contains(operation))
+            requireCompanyScope(profile, role, AuthzRequestScope.actorId(), AuthzRequestScope.businessIdentity("BROKER"),
+                    AuthzRequestScope.businessIdentity(AuthzContract.COMPANY_IDENTITY), true);
         return role.version();
     }
 
@@ -102,6 +106,9 @@ final class CustomerProfileRoleStore {
     private void requireBuyerMatchScope(CustomerEntity profile, Role role, long actor, Long broker, Long company, boolean wide) {
         // HTTP 和结构动作共用实际买方/原负责人/原公司判定；不从读权限、管理员标记推导匹配。
         if (!"CUSTOMER".equals(role.code())) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        requireCompanyScope(profile, role, actor, broker, company, wide);
+    }
+    private void requireCompanyScope(CustomerEntity profile, Role role, long actor, Long broker, Long company, boolean wide) {
         boolean own = role.owner() != null ? role.owner() == actor
                 : role.broker() != null && Objects.equals(role.broker(), broker);
         if(!wide&&!own)throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);

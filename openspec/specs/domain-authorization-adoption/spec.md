@@ -5,7 +5,7 @@
 ## Requirements
 ### Requirement: Domain admission classifies operations and verifies subject mapping
 
-每个业务域 SHALL 对真实REST/RPC/A2A/MCP动作分类为普遍基础操作或受限拦截点，并记录执行入口、可信actor来源、业务目标字段、资源真源和适用状态条件；只有受限拦截点 SHALL 登记稳定权限码并要求显式授予。普遍基础操作不要求操作码，但 MUST 使用有效身份上下文并在适用时校验资源owner/关系和业务状态。需要broker范围时，brokerId SHALL 来自Auth维护并签入版本化授权上下文的userId→brokerId映射。不存在的资源主体映射或未落地能力 MUST 明确拒绝，不以工具描述、固定caller名称、模型userId/employeeId/brokerId/recipient或服务公钥登记推断授权。业务管理员权限 SHALL 仅作用于明确获准的业务资源范围，不扩展个人Memory。
+每个业务域 SHALL 对真实REST/RPC/A2A/MCP动作分类为普遍基础操作或受限拦截点，并记录执行入口、可信actor来源、业务目标字段、资源真源和适用状态条件；业务动作（含原26项）SHALL 使用登记的精确权限并显式授予；技术会话认证独立。业务入口 MUST 另验有效身份、资源owner/关系和业务状态。需要broker范围时，brokerId SHALL 来自Auth维护并签入版本化授权上下文的userId→brokerId映射。不存在的资源主体映射或未落地能力 MUST 明确拒绝，不以工具描述、固定caller名称、模型userId/employeeId/brokerId/recipient或服务公钥登记推断授权。业务管理员权限 SHALL 仅作用于明确获准的业务资源范围，不扩展个人Memory。
 
 #### Scenario: Broker mapping is absent or stale
 - **WHEN** Auth上下文没有当前版本的BROKER映射，或本地授权上下文因映射变更已DIRTY

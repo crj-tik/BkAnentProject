@@ -267,7 +267,8 @@ public class AgentPermissionService {
                     com.bkanent.common.authz.AuthzErrorCode.AUTHENTICATION_REQUIRED);
             entry.requireActor(Long.toString(userId));
             entry.requireRunAssociation();
-            return true;
+            // 旧能力名仍须以实际角色权限核验，不以会话关联代替授权。
+            permissionCode = authorizationProperties.operationForCapability(capabilityId);
         }
         return permissionCode != null && hasPermission(userId, permissionCode);
     }

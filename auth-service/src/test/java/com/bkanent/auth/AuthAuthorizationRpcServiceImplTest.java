@@ -33,7 +33,6 @@ class AuthAuthorizationRpcServiceImplTest {
     private static final String HASH = "a".repeat(64);
     private static final List<String> PERMISSIONS = List.of(
             "agent.workflow.invoke.platform-operations.analytics", "interview.read");
-    private static final List<String> BASELINE_OPERATIONS = AuthzOperationPolicy.contextOperations(List.of());
 
     @Test
     void entryAuthenticatesOnceAndReturnsRequestBoundSignedAuthority() throws Exception {
@@ -41,16 +40,15 @@ class AuthAuthorizationRpcServiceImplTest {
         var response = f.service.resolveRequestAuthorization(TOKEN, f.request, f.entryProof());
         AuthzSignature.verifyResponse(response, "agent-service", f.request.requestId(),
                 AuthzCanonicalHash.resolveRequestHash(TOKEN, f.request), f.request.nonce(), f.authorityKeys(), f.clock.instant());
-        assertThat(response.snapshot().permissions()).containsExactly("agent.workflow.invoke.platform-operations.analytics");
-        assertThat(response.context().allowedOperations()).containsAll(BASELINE_OPERATIONS)
-                .contains("agent.workflow.invoke.platform-operations.analytics");
+        assertThat(response.snapshot().permissions()).containsExactlyElementsOf(PERMISSIONS);
+        assertThat(response.context().allowedOperations()).containsExactlyElementsOf(PERMISSIONS);
         assertThat(response.context().runHardDeadlineEpochSecond()).isLessThanOrEqualTo(f.now + 300);
         verify(f.tokens, times(1)).parse(TOKEN);
         verify(f.repository, times(1)).snapshot(eq(7L), any(Instant.class));
     }
 
     @Test
-    void activeEmptyRoleSnapshotReceivesExistingBaselineOperationsNotNewRoleGrants() throws Exception {
+    void activeEmptyRoleSnapshotAuthenticatesWithoutBusinessOperations() throws Exception {
         Fixture f=new Fixture();
         when(f.repository.snapshot(eq(7L),any())).thenReturn(Optional.of(new EffectivePermissionService.Snapshot(
                 7,1,1,"ACTIVE",false,1,List.of(),Instant.ofEpochSecond(f.now+25),Map.of())));
@@ -60,9 +58,9 @@ class AuthAuthorizationRpcServiceImplTest {
         assertThat(response.snapshot().permissions()).isEmpty();
         assertThat(response.context().businessIdentities()).isEmpty();
         assertThat(response.context().allowedOperations()).containsExactlyElementsOf(AuthzOperationPolicy.contextOperations(List.of()));
-        assertThat(response.context().allowedOperations()).contains("customer.follow.read.own","customer.follow.write.own","customer.match.own")
+        assertThat(response.context().allowedOperations()).doesNotContain("customer.follow.read.own","customer.follow.write.own","customer.match.own")
                 .doesNotContain("customer.follow.read.all","customer.follow.write.all","customer.match.all","customer.inquiry.write.own");
-        System.out.println("CUSTOMER33_ACTUAL_AUTH_ACTIVE_EMPTY_ROLE_BASELINE_CONTEXT_NO_RESTRICTED_GRANTS_OK");
+        System.out.println("KI296_AUTHENTICATED_WITH_NO_BUSINESS_GRANTS_OK");
     }
 
     @Test
@@ -503,8 +501,8 @@ class AuthAuthorizationRpcServiceImplTest {
         assertThat(session.context().issuedAtEpochSecond()).isEqualTo(f.now + 10);
         assertThat(session.context().runHardDeadlineEpochSecond()).isEqualTo(f.now + 300);
         assertThat(session.context().expiresAtEpochSecond()).isEqualTo(f.now + 300);
-        assertThat(refreshed.snapshot().permissions()).containsExactly("agent.workflow.invoke.platform-operations.review");
-        assertThat(refreshed.context().allowedOperations()).containsExactlyElementsOf(BASELINE_OPERATIONS);
+        assertThat(refreshed.snapshot().permissions()).containsExactly("agent.workflow.invoke.platform-operations.review", "interview.read", "memory.read");
+        assertThat(refreshed.context().allowedOperations()).containsExactly("interview.read");
         assertThat(refreshed.freshness().checkedAtEpochSecond()).isEqualTo(f.now + 10);
         assertThat(refreshed.freshness().notAfterEpochSecond()).isEqualTo(f.now + 40);
         var child = f.delegate(session.context(), List.of("interview.read"), 21);
@@ -720,18 +718,18 @@ class AuthAuthorizationRpcServiceImplTest {
         AuthzResponse restricted = f.refresh(entry.context(), 10);
         session.refresh(restricted, correlation(restricted));
         assertThat(restricted.snapshot().businessAdmin()).isTrue();
-        assertThat(session.allowedOperations()).containsExactlyElementsOf(BASELINE_OPERATIONS);
+        assertThat(session.allowedOperations()).containsExactly("interview.read");
         f.clock.advance(10);
         f.version(3, 1, List.of("agent.workflow.invoke.platform-operations.analytics", "interview.read", "memory.read"), null, true);
         AuthzResponse regranted = f.refresh(session.context(), 11);
         session.refresh(regranted, correlation(regranted));
-        assertThat(session.allowedOperations()).containsExactlyElementsOf(BASELINE_OPERATIONS);
+        assertThat(session.allowedOperations()).containsExactly("interview.read");
         f.clock.advance(10);
         f.version(4, 1, List.of("memory.read"), null, false);
         AuthzResponse empty = f.refresh(session.context(), 12);
         session.refresh(empty, correlation(empty));
         assertThat(session.state()).isEqualTo(AuthorizationLocalState.VALID);
-        assertThat(session.allowedOperations()).containsExactlyElementsOf(BASELINE_OPERATIONS);
+        assertThat(session.allowedOperations()).isEmpty();
         assertThatThrownBy(() -> session.requirePermission("agent.workflow.invoke.platform-operations.review"))
                 .isInstanceOf(AuthzException.class).hasMessage("PERMISSION_DENIED");
     }
@@ -749,7 +747,7 @@ class AuthAuthorizationRpcServiceImplTest {
         AuthzResponse c2 = f.service.refreshAuthorization(TOKEN, c1.context(), revokeBinding,
                 f.refreshProof(TOKEN, c1.context(), revokeBinding));
         session.refresh(c2, revokeCorrelation);
-        assertThat(session.allowedOperations()).containsExactlyElementsOf(BASELINE_OPERATIONS);
+        assertThat(session.allowedOperations()).containsExactly("interview.read");
         f.clock.advance(10);
         f.version(3, 1, PERMISSIONS, null, false);
         session.onNotification("7", 3, 1);
@@ -770,7 +768,7 @@ class AuthAuthorizationRpcServiceImplTest {
         assertThat(session.context()).isSameAs(c2.context());
         assertThat(session.snapshot()).isSameAs(c2.snapshot());
         assertThat(session.freshness()).isSameAs(c2.freshness());
-        assertThat(session.allowedOperations()).containsExactlyElementsOf(BASELINE_OPERATIONS);
+        assertThat(session.allowedOperations()).containsExactly("interview.read");
         assertThat(session.state()).isEqualTo(AuthorizationLocalState.DIRTY);
         RequestBinding safeBinding = f.refreshBinding(session.context(), 12);
         var safeCorrelation = new AuthorizationSession.ResponseCorrelation(safeBinding.requestId(),
@@ -780,7 +778,7 @@ class AuthAuthorizationRpcServiceImplTest {
         session.refresh(limited, safeCorrelation);
         assertThat(session.state()).isEqualTo(AuthorizationLocalState.VALID);
         assertThat(session.context().permissionRevision()).isEqualTo(3);
-        assertThat(session.allowedOperations()).containsExactlyElementsOf(BASELINE_OPERATIONS);
+        assertThat(session.allowedOperations()).containsExactly("interview.read");
         assertThat(session.context().runHardDeadlineEpochSecond()).isEqualTo(f.now + 300);
         assertThatThrownBy(() -> session.requirePermission("agent.workflow.invoke.platform-operations.analytics"))
                 .isInstanceOf(AuthzException.class).hasMessage("PERMISSION_DENIED");

@@ -79,6 +79,19 @@ class AuthAccountMutationServiceTest {
     }
 
     @Test
+    void approvedDemoSeedMatchesActualRoleDirectoryAndDoesNotChangeAdminOrUserBindings() {
+        var former=com.bkanent.common.authz.AuthzOperationPolicy.formerBaselineOperations();
+        for (String role:java.util.List.of("BROKER","MANAGER","ADMIN")) {
+            var held=new java.util.HashSet<>(jdbc.queryForList("SELECT rp.permission_code FROM auth_role_permission rp JOIN auth_role r ON r.id=rp.role_id WHERE r.role_code=?",String.class,role));
+            held.retainAll(former);
+            var expected=role.equals("BROKER") ? former : role.equals("MANAGER") ? java.util.Set.of(
+                "agent.chat.use","agent.workflow.read","agent.workflow.artifact.read","notification.message.read.own","notification.message.mark-read.own") : java.util.Set.of();
+            assertEquals(expected,held);
+        }
+        assertEquals(2,jdbc.queryForObject("SELECT COUNT(*) FROM auth_user_role",Integer.class));
+    }
+
+    @Test
     void noRoleAdminAndOrdinaryEmptyRolesAndMultiRoleAllAuthenticateWithoutLegacyNames() throws Exception {
         jdbc.update("DELETE FROM auth_user_role WHERE user_id=2");
         jdbc.update("UPDATE user_account SET role_code='UNKNOWN' WHERE id=2");
@@ -96,7 +109,7 @@ class AuthAccountMutationServiceTest {
         var ordinary = controller.login(new AuthLoginRequest("broker01", "correct-password", null));
         assertTrue(ordinary.success());
         assertNotNull(rpc.resolvePrincipal(ordinary.data().accessToken()));
-        assertTrue(rpc.hasPermission(1L, "agent.chat.use"));
+        assertFalse(rpc.hasPermission(1L, "agent.chat.use"));
         mvc.perform(get("/auth/roles").header("Authorization", "Bearer " + ordinary.data().accessToken()))
                 .andExpect(status().isForbidden());
         jdbc.update("INSERT INTO auth_role_permission SELECT id,'business.kpi.read.all' FROM auth_role WHERE role_code='MANAGER'");

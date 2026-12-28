@@ -81,7 +81,7 @@ public final class InterviewAuthorizationScope {
     public static boolean hasGatewayRestrictedPermission(String permission) {
         if (A2aCredentialContext.snapshot() != null || McpAuthorizationScope.current() != null) return false;
         AuthzResponse response = CURRENT.get();
-        return response != null && permission != null && !AuthzOperationPolicy.isBaseline(permission)
+        return response != null && permission != null
                 && AuthzOperationPolicy.allows(permission, response.context().allowedOperations(),
                         response.snapshot().permissions());
     }

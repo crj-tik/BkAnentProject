@@ -198,7 +198,7 @@ class RoleAuthorizationManagementServiceTest {
                 + "VALUES (50,'PLATFORM_ADMIN','平台管理员',1,0,0,'MANAGEMENT')");
         List<String> catalog = service.catalog(admin).stream().filter(AuthorizationFacts.Permission::active)
                 .map(AuthorizationFacts.Permission::code)
-                .filter(code -> !com.bkanent.common.authz.AuthzOperationPolicy.isBaseline(code)).toList();
+                .filter(code -> !EffectivePermissionService.requiresExplicitGrant(code)).toList();
         service.updatePreparedAdministratorPermissions(admin, catalog);
 
         var migrated = service.setPlatformAdministrator(admin, 3, true);
@@ -223,7 +223,7 @@ class RoleAuthorizationManagementServiceTest {
         status(HttpStatus.CONFLICT, () -> service.enableRoleOnlyMode(admin));
         List<String> catalog = service.catalog(admin).stream().filter(AuthorizationFacts.Permission::active)
                 .map(AuthorizationFacts.Permission::code)
-                .filter(code -> !com.bkanent.common.authz.AuthzOperationPolicy.isBaseline(code)).toList();
+                .filter(code -> !EffectivePermissionService.requiresExplicitGrant(code)).toList();
         service.updatePreparedAdministratorPermissions(admin, catalog);
         service.setPlatformAdministrator(admin, 3, true);
         var result = service.enableRoleOnlyMode(admin);
@@ -247,7 +247,7 @@ class RoleAuthorizationManagementServiceTest {
                 java.sql.Timestamp.from(now.plusSeconds(1000)));
         var before = fixture.repository.snapshot(3, now).orElseThrow();
         assertTrue(before.permissions().contains(specialty));
-        var expectedShared = before.permissions().stream().filter(code -> !code.equals(specialty)).toList();
+        var expectedShared = before.permissions().stream().filter(code -> !EffectivePermissionService.requiresExplicitGrant(code)).toList();
         var offline = new AuthRoleCutoverOffline(fixture.repository, service, new com.fasterxml.jackson.databind.ObjectMapper());
         var plan = offline.execute(new AuthRoleCutoverOffline.Command("plan",admin,null,null));
         assertEquals(java.util.Set.copyOf(expectedShared), plan.get("proposedStandingRolePermissions"));
@@ -449,7 +449,7 @@ class RoleAuthorizationManagementServiceTest {
                 + "VALUES (50,'PLATFORM_ADMIN','平台管理员',1,0,0,'MANAGEMENT')");
         List<String> catalog = service.catalog(admin).stream().filter(AuthorizationFacts.Permission::active)
                 .map(AuthorizationFacts.Permission::code)
-                .filter(code -> !com.bkanent.common.authz.AuthzOperationPolicy.isBaseline(code)).toList();
+                .filter(code -> !EffectivePermissionService.requiresExplicitGrant(code)).toList();
         service.updatePreparedAdministratorPermissions(admin, catalog);
     }
     private UserAccountEntity account(long id) { var account=new UserAccountEntity(); account.setId(id); return account; }

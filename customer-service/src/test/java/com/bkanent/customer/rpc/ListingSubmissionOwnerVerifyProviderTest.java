@@ -40,6 +40,8 @@ class ListingSubmissionOwnerVerifyProviderTest {
     private static final Map<String, Long> BROKER = Map.of("BROKER", 41L);
     private final KeyPair keys = generateKeys();
     private final CustomerDomainService db = mock(CustomerDomainService.class);
+    private final com.bkanent.customer.service.CustomerIdentityAttestationService formalOwners =
+            mock(com.bkanent.customer.service.CustomerIdentityAttestationService.class);
     private final long now = Instant.now().getEpochSecond();
 
     private static KeyPair generateKeys() {
@@ -55,7 +57,9 @@ class ListingSubmissionOwnerVerifyProviderTest {
         hmacKeys.setTrustedCallers(Map.of(KEY, caller));
         var authKeys = new CustomerAuthorizationProperties();
         authKeys.setAuthorityPublicKeys(Map.of(AUTH, ServiceIdentityCrypto.encodePublicKey(keys.getPublic())));
-        return new CustomerProfileVerifyRpcServiceImpl(new CustomerRpcIdentity(hmacKeys, authKeys), db);
+        var provider=new CustomerProfileVerifyRpcServiceImpl(new CustomerRpcIdentity(hmacKeys, authKeys), db);
+        provider.bindFormalOwners(formalOwners);
+        return provider;
     }
 
     private record HttpEntry(RequestBinding binding, AuthzResponse auth) { }
@@ -224,11 +228,22 @@ class ListingSubmissionOwnerVerifyProviderTest {
     }
 
     @Test
-    void exactWideReadNeedsSignedAdminToCrossOwnersAndDoesNotReplaceSubmissionPermission() {
+    void crossHandlerNeedsSignedListingActionAndWideReadAndFormalSameCompanyOwnerSource() {
         profile(777L, 41L);
         assertEquals(UNAVAILABLE, check(evidence(false, List.of(ALL, SUBMIT))).result());
         assertEquals(UNAVAILABLE, check(evidence(true, List.of(READ, SUBMIT))).result());
-        assertEquals(VERIFIED, check(evidence(true, List.of(ALL, SUBMIT))).result());
+        assertEquals(UNAVAILABLE, check(evidence(true, List.of(ALL, SUBMIT))).result());
+        var ids=Map.of("COMPANY",17L,"BROKER",41L);
+        var signed=entry(LISTING,false,List.of(ALL,SUBMIT),ids,now).auth();
+        assertEquals(UNAVAILABLE,check(signed).result());
+        when(formalOwners.currentFormalOwnerSourceEvidence(9L,17L)).thenReturn(
+                new com.bkanent.customer.service.CustomerIdentityAttestationService.FormalOwnerSourceEvidence("verified-source",42));
+        assertEquals(VERIFIED,check(signed).result());
+        assertEquals(UNAVAILABLE,check(entry(LISTING,true,List.of(READ,SUBMIT),ids,now).auth()).result());
+        assertEquals(UNAVAILABLE,check(entry(LISTING,false,List.of(ALL,SUBMIT),Map.of("COMPANY",18L),now).auth()).result());
+        when(formalOwners.currentFormalOwnerSourceEvidence(9L,17L)).thenReturn(
+                new com.bkanent.customer.service.CustomerIdentityAttestationService.FormalOwnerSourceEvidence("previous-source",41));
+        assertEquals(UNAVAILABLE,check(signed).result());
         for (var operations : List.of(List.of(ALL), List.of(SUBMIT), List.of(READ, "listing.status.update.all"))) {
             assertEquals(RagErrorCode.FORBIDDEN, assertThrows(RagException.class,
                     () -> check(evidence(true, operations))).code());
@@ -389,12 +404,15 @@ class ListingSubmissionOwnerVerifyProviderTest {
     }
 
     @Test
-    void registrationRequiresExactCreateAndCurrentCustomerScopeIncludingSignedWideAdmin() {
+    void registrationRequiresExactCreateAndFormalSourceInsteadOfAdministratorFlag() {
         var row = profile(999L, 41L);
         assertEquals(UNAVAILABLE, registrationCheck(evidence(false, List.of(READ, "listing.create"))).result());
         assertEquals(UNAVAILABLE, registrationCheck(evidence(false, List.of(ALL, "listing.create"))).result());
         assertEquals(UNAVAILABLE, registrationCheck(evidence(true, List.of(READ, "listing.create"))).result());
-        assertEquals(VERIFIED, registrationCheck(evidence(true, List.of(ALL, "listing.create"))).result());
+        assertEquals(UNAVAILABLE, registrationCheck(evidence(true, List.of(ALL, "listing.create"))).result());
+        when(formalOwners.currentFormalOwnerSourceEvidence(9L,17L)).thenReturn(
+                new com.bkanent.customer.service.CustomerIdentityAttestationService.FormalOwnerSourceEvidence("verified-source",42));
+        assertEquals(VERIFIED,registrationCheck(entry(LISTING,false,List.of(ALL,"listing.create"),Map.of("COMPANY",17L),now).auth()).result());
         row.setOwnerUserId(null);
         assertEquals(VERIFIED, registrationCheck(evidence(false, List.of(READ, "listing.create"))).result());
         for (var operations : List.of(List.of(READ, SUBMIT), List.of("listing.create"),

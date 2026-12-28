@@ -16,8 +16,8 @@ class PreparedManagementRoleMigrationTest {
         if (!Files.exists(root.resolve("sql/migrations"))) root = root.getParent();
         String migration = Files.readString(root.resolve("sql/migrations/20261111_prepare_management_role.sql"));
         String check = Files.readString(root.resolve("docker/mysql/checks/auth-prepared-management-role.sql"));
-        assertEquals(AuthzOperationPolicy.baselineOperations(), excludedOperations(migration));
-        assertEquals(AuthzOperationPolicy.baselineOperations(), excludedOperations(check));
+        assertEquals(AuthzOperationPolicy.formerBaselineOperations(), excludedOperations(migration));
+        assertEquals(AuthzOperationPolicy.formerBaselineOperations(), excludedOperations(check));
         assertFalse(Pattern.compile("(?i)INSERT\\s+INTO\\s+auth_user_role").matcher(migration).find());
         assertTrue(migration.contains("1, 0, 'MANAGEMENT'"));
         assertTrue(check.contains("assignable=0"));

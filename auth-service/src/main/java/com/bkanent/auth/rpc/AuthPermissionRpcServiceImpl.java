@@ -56,14 +56,12 @@ public class AuthPermissionRpcServiceImpl implements AuthPermissionRpcService {
             try {
                 var authorization = userManagementService.authorization(userId);
                 return "ACTIVE".equals(authorization.status())
-                        && (AuthzOperationPolicy.isBaseline(permissionCode)
-                        || authorization.hasPermission(permissionCode, java.time.Instant.now()));
+                        && authorization.hasPermission(permissionCode, java.time.Instant.now());
             } catch (com.bkanent.auth.service.UserManagementException missing) { return false; }
         }
         if (EffectivePermissionService.requiresExplicitGrant(permissionCode)) return false;
         UserAccountEntity account = userAccountService.getById(userId);
         if (!isActive(account)) return false;
-        if (AuthzOperationPolicy.isBaseline(permissionCode)) return true;
         if (java.util.Set.of("agent.rag.manage", "agent.vector-store.manage", "agent.mcp.vector-store.manage",
                 "rag.space.manage", "memory.constraint.manage", "auth.users.manage").contains(permissionCode)
                 || permissionCode.endsWith(".admin") || permissionCode.endsWith(".manage")
@@ -71,12 +69,11 @@ public class AuthPermissionRpcServiceImpl implements AuthPermissionRpcService {
                 || permissionCode.endsWith(".replay") || permissionCode.endsWith(".index")) {
             return "ADMIN".equals(account.getRoleCode());
         }
-        return permissionCode.equals("agent.chat.use") || permissionCode.equals("agent.mcp.chat.use")
-                || permissionCode.equals("agent.workflow.read") || permissionCode.equals("agent.workflow.artifact.read")
+        return permissionCode.equals("agent.mcp.chat.use")
                 || permissionCode.startsWith("agent.workflow.invoke.") || permissionCode.startsWith("agent.mcp.server.")
                 || java.util.Set.of("agent.rag.read", "agent.rag.search", "agent.vector-store.read",
                     "agent.mcp.vector-store.read", "agent.rag.memory.search", "agent.rag.listing.query",
-                    "agent.mcp.tools.read", "agent.mcp.catalog.read", "agent.mcp.debug.read", "listing.read", "memory.constraint.read").contains(permissionCode);
+                    "agent.mcp.tools.read", "agent.mcp.catalog.read", "agent.mcp.debug.read", "memory.constraint.read").contains(permissionCode);
     }
 
     @Override

@@ -59,7 +59,7 @@ class AuthPermissionRpcServiceImplTest {
     @Test
     void managementRequiresAdminAndUnknownPermissionsAreDenied() {
         assertFalse(permissionService.hasPermission(7L, "agent.rag.manage"));
-        assertTrue(permissionService.hasPermission(7L, "agent.chat.use"));
+        assertFalse(permissionService.hasPermission(7L, "agent.chat.use"));
         assertFalse(permissionService.hasPermission(7L, "invented.permission"));
         activeAccount.setRoleCode("ADMIN");
         assertTrue(permissionService.hasPermission(7L, "agent.rag.manage"));
@@ -109,7 +109,7 @@ class AuthPermissionRpcServiceImplTest {
 
     @Test
     void onlyActiveNonDeletedAccountsHavePermission() {
-        assertTrue(permissionService.hasPermission(7L, "listing.read"));
+        assertFalse(permissionService.hasPermission(7L, "listing.read"));
         assertFalse(permissionService.hasPermission(7L, ""));
 
         activeAccount.setAccountStatus("DISABLED");
@@ -141,12 +141,15 @@ class AuthPermissionRpcServiceImplTest {
     }
 
     @Test
-    void versionedBaselineActionsNeedAnActiveAuthSnapshotButNoPermissionGrant() {
+    void versionedOperationsRequireCurrentExplicitGrant() {
         when(userManagementService.isVersionedAuthorization()).thenReturn(true);
         when(userManagementService.authorization(7L)).thenReturn(new EffectivePermissionService.Snapshot(
                 7, 4, 2, "ACTIVE", false, 1, List.of(), null));
-        assertTrue(permissionService.hasPermission(7L, "listing.read"));
+        assertFalse(permissionService.hasPermission(7L, "listing.read"));
         assertFalse(permissionService.hasPermission(7L, "listing.delete.all"));
+        when(userManagementService.authorization(7L)).thenReturn(new EffectivePermissionService.Snapshot(
+                7, 5, 2, "ACTIVE", false, 1, List.of("listing.read"), null));
+        assertTrue(permissionService.hasPermission(7L, "listing.read"));
 
         when(userManagementService.authorization(7L)).thenReturn(new EffectivePermissionService.Snapshot(
                 7, 4, 2, "DISABLED", false, 1, List.of(), null));

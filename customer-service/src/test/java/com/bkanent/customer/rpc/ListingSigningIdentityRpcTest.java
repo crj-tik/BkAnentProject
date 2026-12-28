@@ -46,7 +46,7 @@ class ListingSigningIdentityRpcTest {
 
     @Test
     void formalProjectRequiresCurrentExactSourceInquiryAfterOriginalIdentityCheck() {
-        var auth=evidence(List.of(ListingSigningIdentityRequest.OPERATION,ListingSigningIdentityRequest.CUSTOMER_OPERATION),LISTING);
+        var auth=evidence(List.of(ListingSigningIdentityRequest.OPERATION,ListingSigningIdentityRequest.CUSTOMER_OPERATION, "customer.read"),LISTING);
         var old=query(auth,10,4);
         var project=com.bkanent.common.rpc.ListingProjectEvidence.fromCanonicalAddress("440106","合成项目","合成项目路1");
         var req=new ListingSigningIdentityRequest(old.contractVersion(),old.requestId(),old.commandId(),old.listingId(),
@@ -75,7 +75,7 @@ class ListingSigningIdentityRpcTest {
 
     @Test
     void signedListingCommandReturnsOnlyTheBoundCurrentPair() {
-        var proof = evidence(List.of(ListingSigningIdentityRequest.OPERATION, ListingSigningIdentityRequest.CUSTOMER_OPERATION), LISTING);
+        var proof = evidence(List.of(ListingSigningIdentityRequest.OPERATION, ListingSigningIdentityRequest.CUSTOMER_OPERATION, "customer.read"), LISTING);
         var request = query(proof, 10, 4);
         var envelope = envelope(request, SECRET);
         when(identities.requirePairForVerifiedListing(9, 10, 21, 41L,100L)).thenReturn(
@@ -92,20 +92,21 @@ class ListingSigningIdentityRpcTest {
 
     @Test
     void proofCannotBeReusedForAnotherPartyVersionOrPermissions() {
-        var signed = evidence(List.of(ListingSigningIdentityRequest.OPERATION, ListingSigningIdentityRequest.CUSTOMER_OPERATION), LISTING);
+        var signed = evidence(List.of(ListingSigningIdentityRequest.OPERATION, ListingSigningIdentityRequest.CUSTOMER_OPERATION, "customer.read"), LISTING);
         var request = query(signed, 10, 4);
         var good = envelope(request, SECRET);
         assertThrows(RagException.class, () -> rpc.precheck(query(signed, 11, 4), good, signed));
         assertThrows(RagException.class, () -> rpc.precheck(query(signed, 10, 5), good, signed));
         assertThrows(RagException.class, () -> rpc.precheck(request, envelope(request, new byte[32]), signed));
         for (var grants : List.of(List.of(ListingSigningIdentityRequest.OPERATION, "customer.read.all"),
-                List.of(ListingSigningIdentityRequest.CUSTOMER_OPERATION))) {
+                List.of(ListingSigningIdentityRequest.CUSTOMER_OPERATION,"customer.read"),
+                List.of(ListingSigningIdentityRequest.OPERATION,ListingSigningIdentityRequest.CUSTOMER_OPERATION))) {
             var missing = evidence(grants, LISTING);
             var denied = query(missing, 10, 4);
             assertEquals(RagErrorCode.FORBIDDEN,
                     assertThrows(RagException.class, () -> rpc.precheck(denied, envelope(denied, SECRET), missing)).code());
         }
-        var wrongAudience = evidence(List.of(ListingSigningIdentityRequest.OPERATION, ListingSigningIdentityRequest.CUSTOMER_OPERATION),
+        var wrongAudience = evidence(List.of(ListingSigningIdentityRequest.OPERATION, ListingSigningIdentityRequest.CUSTOMER_OPERATION, "customer.read"),
                 "agent-service");
         var wrong = query(wrongAudience, 10, 4);
         assertThrows(RagException.class, () -> rpc.precheck(wrong, envelope(wrong, SECRET), wrongAudience));
@@ -114,7 +115,7 @@ class ListingSigningIdentityRpcTest {
 
     @Test
     void unverifiablePairAndDependencyErrorNeverProduceAReceipt() {
-        var signed = evidence(List.of(ListingSigningIdentityRequest.OPERATION, ListingSigningIdentityRequest.CUSTOMER_OPERATION), LISTING);
+        var signed = evidence(List.of(ListingSigningIdentityRequest.OPERATION, ListingSigningIdentityRequest.CUSTOMER_OPERATION, "customer.read"), LISTING);
         var request = query(signed, 10, 4);
         var envelope = envelope(request, SECRET);
         when(identities.requirePairForVerifiedListing(9, 10, 21, 41L,100L))
@@ -129,7 +130,7 @@ class ListingSigningIdentityRpcTest {
 
     @Test
     void collaborationBuyerResponseCanOnlyProveTheSignedActorAndExactRequest() {
-        var grants = List.of(ListingSigningBuyerRequest.OPERATION, ListingSigningBuyerRequest.CUSTOMER_OPERATION);
+        var grants = List.of(ListingSigningBuyerRequest.OPERATION, ListingSigningBuyerRequest.CUSTOMER_OPERATION, "customer.read");
         var auth = evidence(grants, LISTING);
         var request = buyer(auth, 9, 1, "11111111-1111-4111-8111-111111111111");
         var envelope = envelope(request.requestId(), request, SECRET);
@@ -166,7 +167,7 @@ class ListingSigningIdentityRpcTest {
 
     @Test
     void onlyListingSellerPermissionProvesTheExactBoundOwner() {
-        var auth = evidence(List.of(ListingSigningSellerRequest.OPERATION, ListingSigningSellerRequest.CUSTOMER_OPERATION), LISTING);
+        var auth = evidence(List.of(ListingSigningSellerRequest.OPERATION, ListingSigningSellerRequest.CUSTOMER_OPERATION, "customer.read"), LISTING);
         var request = new ListingSigningSellerRequest(1, "rpc-seller-test", "command-seller", 77, 4,
                 "11111111-1111-4111-8111-111111111111", 1, 10, AuthzCanonicalHash.signedResponseHash(auth));
         var proof = envelope(request.requestId(), request, SECRET);
@@ -191,7 +192,7 @@ class ListingSigningIdentityRpcTest {
 
     @Test
     void registrationRequiresTheAuthGrantAndReturnsOnlyTheSignedSameRequestVerdict() {
-        var auth = evidence(SigningRegistrationQualification.SELLER_OPERATIONS, LISTING);
+        var auth = evidence(java.util.stream.Stream.concat(SigningRegistrationQualification.SELLER_OPERATIONS.stream(),java.util.stream.Stream.of("customer.read")).toList(), LISTING);
         var request = registration(4, 3);
         long now = Instant.now().getEpochSecond();
         String nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
@@ -217,7 +218,7 @@ class ListingSigningIdentityRpcTest {
 
     @Test
     void correctionResubmitRequiresItsOwnGrantAndRejectsProofForDifferentSnapshot() {
-        var auth = evidence(SigningRegistrationQualification.CORRECTION_SELLER_OPERATIONS, LISTING);
+        var auth = evidence(java.util.stream.Stream.concat(SigningRegistrationQualification.CORRECTION_SELLER_OPERATIONS.stream(),java.util.stream.Stream.of("customer.read")).toList(), LISTING);
         var request = correctionQualification("a".repeat(64));
         long now = Instant.now().getEpochSecond();
         String nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
@@ -267,7 +268,7 @@ class ListingSigningIdentityRpcTest {
 
     @Test
     void correctionProofIsPurposeAndSnapshotBoundAndReadsOnlyTheRequestedActorSide() {
-        var auth = evidence(List.of(ListingSigningCorrectionIdentityRequest.OPERATION, ListingSigningCorrectionIdentityRequest.IDENTITY), LISTING);
+        var auth = evidence(List.of(ListingSigningCorrectionIdentityRequest.OPERATION, ListingSigningCorrectionIdentityRequest.IDENTITY, "customer.read"), LISTING);
         var request = correction(auth, false, "b".repeat(64), 9);
         when(identities.requireOwnBuyerForVerifiedCollaboration(9,21,41L,100L))
                 .thenReturn(new CustomerIdentityAttestationService.SigningParty(9,"own-buy-attestation",4));

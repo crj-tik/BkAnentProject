@@ -26,8 +26,8 @@ import java.time.ZoneId;
  *
  * <p>NOT_FOUND / NOT_ACCESSIBLE / INVALID_PROFILE_TYPE 是正常返回值（不抛异常），
  * 仅验签或上下文失败才抛出 RagException；档案事实只来自本地真源，
- * 不以请求字段推断归属。业务管理员（customer.read.all）放行任意档案，
- * 非管理员要求档案 brokerId 与当前 BROKER 映射一致。
+ * 不以请求字段推断归属。旧只读协议仅验证本人源；跨经办引用必须走新版房源命令，
+ * 由该命令独立核验当前角色、公司与正式业主证据。
  */
 @DubboService(serialization = "fastjson2ctor", preferSerialization = "fastjson2ctor")
 @org.springframework.transaction.annotation.Transactional(readOnly=true,isolation=org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
@@ -58,17 +58,19 @@ public class CustomerProfileVerifyRpcServiceImpl implements CustomerProfileVerif
         if (profile == null) {
             return notVerified(request, CustomerProfileVerifyResponse.NOT_FOUND);
         }
+        // 旧请求不能证明实际房源命令；即使有客户全读权限，也不能借此核验他人档案。
+        // 优先采用明确的源档负责人，存量空负责人仅按签名经纪身份回退。
+        boolean ownerMatches = profile.getOwnerUserId() != null
+                ? profile.getOwnerUserId().equals(caller.actorUserId())
+                : caller.brokerId() != null && caller.brokerId().equals(profile.getBrokerId());
+        if (!ownerMatches) {
+            return notVerified(request, CustomerProfileVerifyResponse.NOT_ACCESSIBLE);
+        }
         try { if (caseFence!=null) caseFence.profile(profile.getId(),profile.getOwnerUserId(),profile.getBrokerId()); }
         catch (com.bkanent.common.authz.AuthzException pending) { return notVerified(request,CustomerProfileVerifyResponse.NOT_ACCESSIBLE); }
         if (profile.getProfileType() == null
                 || !request.request().expectedProfileType().equalsIgnoreCase(profile.getProfileType())) {
             return notVerified(request, CustomerProfileVerifyResponse.INVALID_PROFILE_TYPE);
-        }
-        boolean ownerMatches = profile.getOwnerUserId() != null
-                ? profile.getOwnerUserId().equals(caller.actorUserId())
-                : caller.brokerId() != null && caller.brokerId().equals(profile.getBrokerId());
-        if (!caller.businessWide() && !ownerMatches) {
-            return notVerified(request, CustomerProfileVerifyResponse.NOT_ACCESSIBLE);
         }
         if(!actualSourceRole(profile)) return notVerified(request,CustomerProfileVerifyResponse.NOT_ACCESSIBLE);
         return new CustomerProfileVerifyResponse(request.request().requestId(),
@@ -169,11 +171,28 @@ public class CustomerProfileVerifyRpcServiceImpl implements CustomerProfileVerif
             // Do not serialize SQL or profile diagnostics to the caller.
             throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
         }
-        boolean verified = profile != null && Long.valueOf(ownerId).equals(profile.getId())
-                && Integer.valueOf(0).equals(profile.getDeleted()) && "OWNER".equals(profile.getProfileType())
-                && (caller.businessWide() || (profile.getOwnerUserId() != null
-                    ? profile.getOwnerUserId().equals(caller.actorUserId())
-                    : caller.brokerId() != null && caller.brokerId().equals(profile.getBrokerId())));
+        boolean validOwner = profile != null && Long.valueOf(ownerId).equals(profile.getId())
+                && Integer.valueOf(0).equals(profile.getDeleted()) && "OWNER".equals(profile.getProfileType());
+        boolean own = validOwner && (profile.getOwnerUserId() != null
+                ? profile.getOwnerUserId().equals(caller.actorUserId())
+                : caller.brokerId() != null && caller.brokerId().equals(profile.getBrokerId()));
+        boolean verified = own;
+        // 跨经办人只引用有权房源命令所需的同公司正式业主源，不改变负责人，也不能用全读代替签约资格。
+        if (validOwner && !own && caller.businessWide()) {
+            Long company=authorization.context().companyId();
+            if (company != null && company > 0) {
+                if (formalOwners == null) throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+                try {
+                    var evidence=formalOwners.currentFormalOwnerSourceEvidence(ownerId,company);
+                    verified=evidence!=null && evidence.attestationRef()!=null && !evidence.attestationRef().isBlank()
+                            && profile.getIdentityRevision()!=null && evidence.identityRevision()==profile.getIdentityRevision();
+                } catch (com.bkanent.common.authz.AuthzException failure) {
+                    if (failure.code()!=com.bkanent.common.authz.AuthzErrorCode.PERMISSION_DENIED)
+                        throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+                    verified=false;
+                }
+            }
+        }
         if (verified) verified=actualSourceRole(profile);
         if (verified && caseFence!=null) try { caseFence.profile(profile.getId(),profile.getOwnerUserId(),profile.getBrokerId()); }
             catch (com.bkanent.common.authz.AuthzException pending) { throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE); }

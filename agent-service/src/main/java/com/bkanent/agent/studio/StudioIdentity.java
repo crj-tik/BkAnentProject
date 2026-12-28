@@ -22,18 +22,41 @@ public class StudioIdentity {
         this.request = request;
     }
 
-    public AuthenticatedPrincipal current() {
+    public AuthenticatedPrincipal authenticated() {
         String authorization = request.getHeader("Authorization");
         if (authorization == null || !authorization.regionMatches(true, 0, "Bearer ", 0, 7))
             throw new StudioException(HttpStatus.UNAUTHORIZED, "AUTH_401", "请重新登录");
         AuthenticatedPrincipal current = auth.resolvePrincipal(authorization.substring(7).trim());
         if (current == null || current.userId() == null || !principal.userId().equals(String.valueOf(current.userId())))
             throw new StudioException(HttpStatus.UNAUTHORIZED, "AUTH_401", "当前登录状态已失效");
-        if (!auth.hasPermission(current.userId(), "agent.workflow.read"))
+        return current;
+    }
+
+    public AuthenticatedPrincipal current() {
+        AuthenticatedPrincipal current = authenticated();
+        var entry=com.bkanent.agent.authorization.AgentAuthorizationScope.current();
+        if (entry!=null) entry.requireActor(String.valueOf(current.userId()));
+        // 当前请求授予范围和 Auth 的实际角色权限必须同时允许读取本人工作。
+        if ((entry!=null && !com.bkanent.common.authz.AuthzOperationPolicy.allows("agent.workflow.read",
+                entry.session().context().allowedOperations(),entry.session().snapshot().permissions()))
+                || !auth.hasPermission(current.userId(), "agent.workflow.read"))
             throw new StudioException(HttpStatus.FORBIDDEN, "ACTION_NOT_ALLOWED", "当前角色尚未开放此能力");
         return current;
     }
 
+    public boolean can(String code) {
+        var actor=authenticated();
+        var entry=com.bkanent.agent.authorization.AgentAuthorizationScope.current();
+        if (entry != null) {
+            entry.requireActor(String.valueOf(actor.userId()));
+            return com.bkanent.common.authz.AuthzOperationPolicy.allows(code, entry.session().context().allowedOperations(),
+                    entry.session().snapshot().permissions());
+        }
+        return auth.hasPermission(actor.userId(),code);
+    }
+    public void require(String code) {
+        if (!can(code)) throw new StudioException(HttpStatus.FORBIDDEN,"ACTION_NOT_ALLOWED","当前角色未授予此项操作");
+    }
     public String owner() { return String.valueOf(current().userId()); }
     public boolean administrator() { return auth.hasPermission(current().userId(), "auth.users.manage"); }
 }

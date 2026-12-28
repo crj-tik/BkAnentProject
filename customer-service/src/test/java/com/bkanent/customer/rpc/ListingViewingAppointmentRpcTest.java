@@ -136,7 +136,7 @@ class ListingViewingAppointmentRpcTest {
     }
 
     @Test void eligibilityChecksExactOwnedOpenInquiryWithoutPlanOrBuyerData() {
-        var auth=evidence(List.of(OPS.get(0),OPS.get(1),ListingViewingAppointmentEligibilityRequest.APPOINTMENT_READ),LISTING);
+        var auth=evidence(List.of(OPS.get(0),OPS.get(1),ListingViewingAppointmentEligibilityRequest.APPOINTMENT_READ,"customer.read"),LISTING);
         var noRead=evidence(OPS,LISTING);
         var lacksRead=new ListingViewingAppointmentEligibilityRequest(1,"eligibility-denied",77,18,AuthzCanonicalHash.signedResponseHash(noRead));
         assertEquals(RagErrorCode.FORBIDDEN,assertThrows(RagException.class,

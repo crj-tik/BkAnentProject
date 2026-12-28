@@ -120,8 +120,8 @@ public class CustomerRpcIdentity {
             if (!context.allowedOperations().contains(operation)) {
                 throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
             }
-            // BROKER 映射原样返回：非业务管理员缺失映射时由档案归属比对得出 NOT_ACCESSIBLE，
-            // 与决策 7 的"映射缺失拒绝登记"端到端语义一致（登记侧收到不可访问即拒绝）。
+            // 旧协议只确认签名读权限和身份。提供方必须独立核实本人归属；
+            // 明确负责人缺失时才使用签名 BROKER 映射，不将全读视为跨经办命令证明。
             Long brokerId = context.businessIdentities().get("BROKER");
             return new VerifiedProfileCaller(Long.parseLong(context.actorId()), businessWide, brokerId);
         } catch (AuthzException failure) {
@@ -143,7 +143,7 @@ public class CustomerRpcIdentity {
             if (additionallyRequiredOperation != null) AuthzRequestScope.requireOperation(additionallyRequiredOperation);
             boolean hasWideRead = AuthzRequestScope.hasOperation(BUSINESS_WIDE_OPERATION);
             if (!hasWideRead) AuthzRequestScope.requireOperation(OWN_OPERATION);
-            return new VerifiedProfileCaller(AuthzRequestScope.actorId(), hasWideRead && AuthzRequestScope.businessAdmin(),
+            return new VerifiedProfileCaller(AuthzRequestScope.actorId(), hasWideRead,
                     AuthzRequestScope.businessIdentity("BROKER"));
         });
     }

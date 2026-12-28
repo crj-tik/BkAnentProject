@@ -283,9 +283,11 @@ class MediaImageBatchRuntimeTest {
                 .setControllerAdvice(new AuthzRestExceptionHandler())
                 .addFilters(new MediaAuthorizationIngressFilter(properties)).build();
         mvc.perform(get(PATH)).andExpect(status().isUnauthorized());
-        performImageRead(mvc, "74", List.of("media.task.read.own"), List.of()).andExpect(status().isForbidden());
-        performImageRead(mvc, "73", List.of("agent.workflow.read"), List.of()).andExpect(status().isForbidden());
-        performImageRead(mvc, "73", List.of("media.task.read.own"), List.of())
+        // 空角色登录、本人的工作读、其他人的媒体本人读，均不构成读取此媒体任务的授权。
+        performImageRead(mvc, "73", List.of(), List.of()).andExpect(status().isForbidden());
+        performImageRead(mvc, "74", List.of("media.task.read.own"), List.of("media.task.read.own")).andExpect(status().isForbidden());
+        performImageRead(mvc, "73", List.of("agent.workflow.read"), List.of("agent.workflow.read")).andExpect(status().isForbidden());
+        performImageRead(mvc, "73", List.of("media.task.read.own"), List.of("media.task.read.own"))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.data.length()").value(1))
                 .andExpect(jsonPath("$.data[0].itemId").value(item.itemId().toString()))
                 .andExpect(jsonPath("$.data[0].imageUuid").value(item.imageUuid().toString()))

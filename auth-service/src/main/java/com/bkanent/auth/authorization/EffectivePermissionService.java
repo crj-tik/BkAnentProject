@@ -36,7 +36,8 @@ public final class EffectivePermissionService {
             SigningRegistrationQualification.RESUBMIT_CORRECTION);
 
     public static boolean requiresExplicitGrant(String operation) {
-        return operation != null && EXPLICIT_GRANT_OPERATIONS.contains(operation);
+        return operation != null && (EXPLICIT_GRANT_OPERATIONS.contains(operation)
+                || AuthzOperationPolicy.formerBaselineOperations().contains(operation));
     }
 
     public Snapshot calculate(AuthorizationFacts facts, Instant now) {
@@ -46,7 +47,6 @@ public final class EffectivePermissionService {
                 .max().orElse(0);
         TreeSet<String> registered = new TreeSet<>();
         facts.catalog().stream().filter(AuthorizationFacts.Permission::active)
-                .filter(permission -> !AuthzOperationPolicy.isBaseline(permission.code()))
                 .map(AuthorizationFacts.Permission::code).forEach(registered::add);
         TreeSet<String> permissions = new TreeSet<>();
         Instant deadline = null;
@@ -80,7 +80,6 @@ public final class EffectivePermissionService {
         }
         TreeSet<String> registered = new TreeSet<>();
         facts.catalog().stream().filter(AuthorizationFacts.Permission::active)
-                .filter(permission -> !AuthzOperationPolicy.isBaseline(permission.code()))
                 .map(AuthorizationFacts.Permission::code).forEach(registered::add);
         TreeSet<String> permissions = new TreeSet<>();
         Instant deadline = null;

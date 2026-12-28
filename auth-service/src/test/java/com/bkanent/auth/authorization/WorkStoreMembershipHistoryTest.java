@@ -41,7 +41,7 @@ class WorkStoreMembershipHistoryTest {
         var covered=java.util.Set.of(family);
         var read="listing.viewing.appointment.read.own";
         var cancel="listing.viewing.appointment.cancel.own";
-        assertTrue(AuthzOperationPolicy.isBaseline("listing.read"));
+        assertFalse(AuthzOperationPolicy.allows("listing.read", java.util.List.of("listing.read"), java.util.List.of()));
         assertDoesNotThrow(()->HrHandoffAuthorityConfiguration.requireHandledFamilies(covered,java.util.Set.of(read,cancel)::contains));
         assertThrows(AuthzException.class,()->HrHandoffAuthorityConfiguration.requireHandledFamilies(covered,java.util.Set.of(read,"listing.read.all")::contains));
         assertThrows(AuthzException.class,()->HrHandoffAuthorityConfiguration.requireHandledFamilies(covered,java.util.Set.of(cancel,"listing.read.all")::contains));
@@ -379,6 +379,10 @@ class WorkStoreMembershipHistoryTest {
         var localStart = ListingRegistrationDayStoreReceipt.dayStart(ListingRegistrationDayStoreReceipt.businessDate(actual));
         Assumptions.assumeTrue(actual.isAfter(localStart.plusSeconds(1)));
         orgClockForSignedFixture(localStart);
+        jdbc.update("INSERT INTO auth_permission(permission_code,domain,operation,active,version) VALUES ('listing.create','listing','create',1,1)");
+        jdbc.update("INSERT INTO auth_role(id,role_code,role_name) VALUES (990,'FIXTURE_LISTING','房源登记测试')");
+        jdbc.update("INSERT INTO auth_role_permission VALUES (990,'listing.create')");
+        jdbc.update("INSERT INTO auth_user_role(user_id,role_id) VALUES (1,990)");
         jdbc.update("INSERT INTO auth_user_business_identity(user_id,identity_type,identity_id) VALUES (1,'BROKER',901)");
         clock.set(actual);
         var state = repository.snapshot(1, actual).orElseThrow();

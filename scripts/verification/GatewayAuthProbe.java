@@ -22,7 +22,7 @@ class GatewayAuthProbe {
             var items = java.util.regex.Pattern.compile("\\('([^']+)','([^']+)','([^']+)'\\)").matcher(sql);
             while (items.find()) {
                 // 已退休的通用动作仍由签名上下文绑定，不恢复为数据库角色授权。
-                if (AuthzOperationPolicy.isBaseline(items.group(1))) continue;
+
                 try (var read = c.prepareStatement("SELECT domain,operation,active FROM auth_permission WHERE permission_code=?")) {
                     read.setString(1, items.group(1));
                     try (var row = read.executeQuery()) {
@@ -42,7 +42,7 @@ class GatewayAuthProbe {
             var entries = java.util.regex.Pattern.compile("\\(([0-9]+),'([^']+)'\\)").matcher(sql);
             try (var insert = c.prepareStatement("INSERT INTO auth_role_permission(role_id,permission_code) VALUES (?,?)")) {
                 while (entries.find()) {
-                    if (AuthzOperationPolicy.isBaseline(entries.group(2))) continue;
+
                     insert.setLong(1, Long.parseLong(entries.group(1)));
                     insert.setString(2, entries.group(2));
                     insert.executeUpdate();

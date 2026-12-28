@@ -85,11 +85,11 @@ class AuthorizationRepositoryTest {
         grant(1, 30, 1, null, null);
         grant(1, 40, 1, null, null);
         var snapshot = repository.snapshot(1, now).orElseThrow();
-        assertEquals(List.of("listing.read.all"), snapshot.permissions());
+        assertEquals(List.of("listing.read", "listing.read.all"), snapshot.permissions());
         assertEquals(now.plusSeconds(60), snapshot.grantDeadline());
         assertEquals(1, repository.loadFacts(1, now).orElseThrow().grants().size());
         // assignable=0 only forbids new assignments; existing live grants still apply.
-        assertFalse(snapshot.hasPermission("listing.read", now));
+        assertTrue(snapshot.hasPermission("listing.read", now));
         assertTrue(snapshot.hasPermission("listing.read.all", now));
     }
 
@@ -97,12 +97,12 @@ class AuthorizationRepositoryTest {
     void jdbcMultiRoleAndFutureWindowAndGrantInactiveAreHandled() {
         grant(1, 10, 1, null, null);
         grant(1, 20, 1, now.plusSeconds(30), null);
-        assertEquals(List.of("listing.read.all"), repository.snapshot(1, now).orElseThrow().permissions());
+        assertEquals(List.of("listing.read", "listing.read.all"), repository.snapshot(1, now).orElseThrow().permissions());
         assertEquals(now.plusSeconds(30), repository.snapshot(1, now).orElseThrow().grantDeadline());
-        assertEquals(List.of("auth.users.manage", "listing.read.all"),
+        assertEquals(List.of("auth.users.manage", "listing.read", "listing.read.all"),
                 repository.snapshot(1, now.plusSeconds(30)).orElseThrow().permissions());
         jdbc.update("UPDATE auth_user_role SET active=0 WHERE user_id=1 AND role_id=20");
-        assertEquals(List.of("listing.read.all"), repository.snapshot(1, now.plusSeconds(30)).orElseThrow().permissions());
+        assertEquals(List.of("listing.read", "listing.read.all"), repository.snapshot(1, now.plusSeconds(30)).orElseThrow().permissions());
     }
 
     @Test
@@ -349,7 +349,7 @@ class AuthorizationRepositoryTest {
         var changed = repository.mutatePermission("listing.read.all", "PERMISSION_DISABLED",
                 template -> template.update("UPDATE auth_permission SET active=0,version=version+1 WHERE permission_code='listing.read.all'"));
         assertEquals(List.of(1L,2L,3L,4L), changed.versions().stream().map(AuthorizationRepository.UserVersion::userId).toList());
-        assertTrue(repository.snapshot(1, now).orElseThrow().permissions().isEmpty());
+        assertEquals(List.of("listing.read"),repository.snapshot(1, now).orElseThrow().permissions());
         assertFalse(repository.snapshot(3, now).orElseThrow().hasPermission("listing.read.all", now));
         assertThrows(IllegalStateException.class, () -> repository.mutatePermission("listing.read.all", "ROLLBACK", template -> {
             template.update("UPDATE auth_permission SET active=1 WHERE permission_code='listing.read.all'");

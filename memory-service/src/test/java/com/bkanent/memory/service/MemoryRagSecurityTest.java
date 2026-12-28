@@ -116,11 +116,9 @@ class MemoryRagSecurityTest {
         assertTrue(personal.activeOnly());
         assertEquals("42", personal.ownerId());
         assertEquals(personalPrincipal, personal.authPrincipal());
-        var baselineWithoutPermissionGrant = f.security.scope(personalRequest,
-                versionedPrincipal(now, true, List.of(), List.of("rag.space.manage")));
-        assertEquals("42", baselineWithoutPermissionGrant.ownerId());
-        assertFalse(baselineWithoutPermissionGrant.businessWideRead());
-        assertTrue(baselineWithoutPermissionGrant.activeOnly());
+        // 只配置空间管理权限，不能代替本人的记忆检索权限。
+        assertEquals(RagErrorCode.FORBIDDEN, assertThrows(RagException.class, () -> f.security.scope(
+                personalRequest, versionedPrincipal(now, true, List.of(), List.of("rag.space.manage")))).code());
 
         var constraintRequest = RagSearchRequest.defaults("versioned-constraint", "memory.constraint", "q");
         var constraintPrincipal = versionedPrincipal(now, true, List.of(), List.of("memory.constraint.read"));

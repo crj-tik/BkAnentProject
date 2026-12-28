@@ -3390,7 +3390,8 @@ class MarketingHandoffMaterialCutTest {
 
     @Test
     void diagnosticNeverMergesIndependentCutsOrClearsAgentAndClosureBlockers() throws Exception {
-        var clock=Clock.systemUTC();
+        // 本例验证清单与授权边界，不让构建机负载把五秒内的独立断言变成过期断言。
+        var clock=Clock.fixed(Instant.now(),ZoneOffset.UTC);
         var now=clock.instant();
         var history=new MarketingHandoffEvidenceLedger(jdbc,clock);
         history.recordCanonical(ASSIGNMENT,0,ASSIGNED,ADMIN,"diagnostic-assign",now.minusSeconds(4),now.plusSeconds(90));

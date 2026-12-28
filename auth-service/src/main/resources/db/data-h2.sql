@@ -56,7 +56,58 @@ INSERT INTO auth_permission(permission_code,domain,operation) VALUES
 ('marketing.campaign.publish.manage','marketing','campaign.publish.manage'),
 ('marketing.campaign.channel.bind','marketing','campaign.channel.bind'),
 ('marketing.campaign.rights.review','marketing','campaign.rights.review');
+-- 本地受控种子与受管迁移使用同一角色分配，但不更改任何用户身份。
+INSERT INTO auth_permission(permission_code,domain,operation) VALUES
+('listing.create','listing','create'),
+('listing.update.own','listing','update.own'),
+('customer.read','customer','read'),
+('customer.create','customer','create'),
+('customer.update.own','customer','update.own'),
+('customer.follow.read.own','customer','follow.read.own'),
+('customer.follow.write.own','customer','follow.write.own'),
+('customer.favorite.read.own','customer','favorite.read.own'),
+('customer.favorite.write.own','customer','favorite.write.own'),
+('customer.match.own','customer','match.own'),
+('compare.report.create','listing','comparison.report.create'),
+('compare.report.read.own','listing','comparison.report.read.own'),
+('media.task.read.own','media','task.read.own'),
+('notification.message.read.own','notification','message.read.own'),
+('notification.message.mark-read.own','notification','message.mark-read.own'),
+('interview.initiate','interview','initiate'),
+('interview.end','interview','end'),
+('memory.write','memory','write'),
+('memory.search','memory','search');
 INSERT INTO auth_role_permission(role_id,permission_code)
 SELECT r.id,p.permission_code FROM auth_role r CROSS JOIN auth_permission p
-WHERE r.role_code='BROKER' AND p.permission_code IN
-('agent.chat.use','agent.workflow.read','agent.workflow.artifact.read','interview.read','interview.respond','listing.read','memory.read');
+WHERE (r.role_code='BROKER' AND p.permission_code IN (
+'agent.chat.use',
+'agent.workflow.read',
+'agent.workflow.artifact.read',
+'listing.read',
+'listing.create',
+'listing.update.own',
+'customer.read',
+'customer.create',
+'customer.update.own',
+'customer.follow.read.own',
+'customer.follow.write.own',
+'customer.favorite.read.own',
+'customer.favorite.write.own',
+'customer.match.own',
+'compare.report.create',
+'compare.report.read.own',
+'media.task.read.own',
+'notification.message.read.own',
+'notification.message.mark-read.own',
+'interview.initiate',
+'interview.read',
+'interview.respond',
+'interview.end',
+'memory.read',
+'memory.write',
+'memory.search')) OR (r.role_code='MANAGER' AND p.permission_code IN (
+'agent.chat.use',
+'agent.workflow.read',
+'agent.workflow.artifact.read',
+'notification.message.read.own',
+'notification.message.mark-read.own'));

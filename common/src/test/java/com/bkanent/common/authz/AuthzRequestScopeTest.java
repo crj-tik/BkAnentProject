@@ -23,7 +23,7 @@ class AuthzRequestScopeTest {
         try (var scope = AuthzRequestScope.verifyAndOpen(admission.response(), admission.binding(), TOKEN,
                 "customer-service", "POST", "/customers", null, BODY, Map.of(KID, key.getPublic()), Instant.ofEpochSecond(NOW))) {
             assertTrue(AuthzRequestScope.present());
-            assertTrue(admission.response().snapshot().permissions().isEmpty());
+            assertEquals(BROKER_PERMISSIONS, admission.response().snapshot().permissions());
             assertEquals(123, AuthzRequestScope.actorId());
             assertEquals(41L, AuthzRequestScope.requireBrokerIdentity());
             AuthzRequestScope.requireOperation("customer.read");
