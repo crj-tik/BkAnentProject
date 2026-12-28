@@ -311,7 +311,9 @@ class CustomerActualViewingTest {
         assertThat(calls.get()).isZero();
         var precheck = data(mvc.perform(signed("POST", endpoint, body, 21, 41, WRITE)).andExpect(status().isOk())
                 .andExpect(header().string("Cache-Control", "no-store")).andReturn());
-        assertThat(precheck.size()).isEqualTo(1);
+        assertThat(precheck.size()).isEqualTo(3);
+        assertThat(precheck.path("timeBasis").asText()).isEqualTo("BEFORE_SIGNING_APPROVAL");
+        assertThat(precheck.path("businessCountEligible").asBoolean()).isTrue();
         assertThat(precheck.path("reasonStatus").asText()).isEqualTo("REASON_NOT_REQUIRED");
         listingSource = (request, envelope, auth) -> {
             assertThat(request.listingId()).isEqualTo(77);
@@ -324,12 +326,22 @@ class CustomerActualViewingTest {
         // 北京次日零点和前一毫秒使用各自确切观察，不接受前端补造时间分类。
         mvc.perform(signed("POST", endpoint, body.replace(occurred.toString(), occurred.minusMillis(1).toString()),
                 21, 41, WRITE)).andExpect(status().isOk())
-                .andExpect(jsonPath("$.data.reasonStatus").value("REASON_NOT_REQUIRED"));
+                .andExpect(jsonPath("$.data.reasonStatus").value("REASON_NOT_REQUIRED"))
+                .andExpect(jsonPath("$.data.timeBasis").value("SIGNING_APPROVAL_DAY"))
+                .andExpect(jsonPath("$.data.businessCountEligible").value(true));
         // 预检后批准事实变化时，正式写入仍拒绝缺说明，且没有任何既存写入。
         mvc.perform(signed("POST", PATH, timed("fresh-policy", occurred, "111"), 21, 41, WRITE))
                 .andExpect(status().isBadRequest());
         mvc.perform(signed("POST", endpoint, body, 21, 41, WRITE)).andExpect(status().isOk())
-                .andExpect(jsonPath("$.data.reasonStatus").value("REASON_REQUIRED"));
+                .andExpect(jsonPath("$.data.reasonStatus").value("REASON_REQUIRED"))
+                .andExpect(jsonPath("$.data.timeBasis").value("AFTER_SIGNING_APPROVAL_DAY_ANOMALY"))
+                .andExpect(jsonPath("$.data.businessCountEligible").value(false));
+        // 已终止但尚未真正复挂牌的实际发生时点，预检和新写均不能转成一般/异常登记。
+        listingSource = (request, envelope, auth) -> { throw new RagException(RagErrorCode.SOURCE_VERSION_CONFLICT); };
+        mvc.perform(signed("POST", endpoint, body, 21, 41, WRITE)).andExpect(status().isConflict());
+        mvc.perform(signed("POST", PATH, timed("unrestored-new-view", occurred, "111"), 21, 41, WRITE))
+                .andExpect(status().isConflict());
+        assertThat(count("trip")).isZero();
         listingSource = (request, envelope, auth) -> { throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE); };
         mvc.perform(signed("POST", endpoint, body, 21, 41, WRITE)).andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.reasonStatus").value("UNDETERMINED"));
@@ -348,6 +360,22 @@ class CustomerActualViewingTest {
                 .andExpect(jsonPath("$.data.reasonStatus").doesNotExist());
         assertThat(count("trip")).isZero();
         assertThat(count("item")).isZero();
+    }
+
+    @Test
+    void relistedGapPreservesActualDateAndCountOnSignedWriteAndReplay() throws Exception {
+        var at=Instant.parse("2026-12-01T09:00:00Z");
+        listingSource=(request,envelope,auth)->new ListingActualViewingRpcService.Result(1,request.requestId(),
+            request.listingId(),7,request.occurredMs(),ListingActualViewingRpcService.Disposition.RELISTED_GAP_VIEWING);
+        var body=timed("formal-gap-after-relist",at,"111");
+        var prior=data(mvc.perform(signed("POST",PATH,body,21,41,WRITE)).andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.items[0].timeBasis").value("RELISTED_GAP_VIEWING"))
+            .andExpect(jsonPath("$.data.items[0].businessCountEligible").value(true))
+            .andExpect(jsonPath("$.data.items[0].occurredAt").value(at.toString())).andReturn());
+        listingSource=(r,e,a)->{throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);};
+        assertThat(data(mvc.perform(signed("POST",PATH,body,21,41,WRITE)).andExpect(status().isOk()).andReturn())).isEqualTo(prior);
+        assertThat(count("trip")).isOne();
+        assertThat(count("item")).isOne();
     }
 
     @Test

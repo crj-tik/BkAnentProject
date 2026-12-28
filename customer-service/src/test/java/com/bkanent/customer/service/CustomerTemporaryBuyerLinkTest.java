@@ -246,9 +246,9 @@ class CustomerTemporaryBuyerLinkTest {
         formalTrip(TRIP, "official-month", 21, 41, next);
         String foreign = "88888888-8888-4888-8888-888888888888";
         formalTrip(foreign, "different-month", 22, 42, midnight);
-        jdbc.update("UPDATE customer_actual_viewing_item SET occurred_ms=?,time_basis='SIGNING_APPROVAL_DAY' WHERE trip_id=?", midnight, TRIP);
+        jdbc.update("UPDATE customer_actual_viewing_item SET occurred_ms=?,time_basis='RELISTED_GAP_VIEWING' WHERE trip_id=?", midnight, TRIP);
         jdbc.update("UPDATE customer_actual_viewing_item SET occurred_ms=?,time_basis='SIGNING_APPROVAL_DAY' WHERE trip_id=?", midnight, foreign);
-        jdbc.update("UPDATE customer_temporary_actual_viewing_item SET occurred_ms=?,business_count_eligible=1 WHERE trip_id=?", midnight, TRIP);
+        jdbc.update("UPDATE customer_temporary_actual_viewing_item SET occurred_ms=?,business_count_eligible=1,time_basis='RELISTED_GAP_VIEWING' WHERE trip_id=?", midnight, TRIP);
         jdbc.update("""
                 INSERT INTO customer_actual_viewing_item
                    (trip_id,ordinal_no,listing_id,source_inquiry_id,checked_listing_version,occurred_ms,time_basis)
@@ -264,6 +264,10 @@ class CustomerTemporaryBuyerLinkTest {
         var monthly = new CustomerOwnViewingMonthService(jdbc);
         var expected = new CustomerOwnViewingMonthService.Summary("2026-12", asOf, 2, 3, 1, 2);
         assertThat(monthly.summarize(asOf,21,41)).isEqualTo(expected);
+        // 固定12月→1月边界：两条12月间隙补登记不计入次年1月，1月仅自身原有效逐套。
+        var january=monthly.summarize(Instant.parse("2027-01-01T02:00:00Z"),21,41);
+        assertThat(january.eligibleListings()).isOne();
+        assertThat(january.anomalyListings()).isZero();
         // 真实反馈写入、幂等回放不参与行程或逐套计数；无登记复制。
         String first="/customers/9/actual-viewings/"+TRIP+"/items/12/feedback/v1";
         String second="/customers/temporary-buyers/"+own+"/actual-viewings/"+TRIP+"/items/11/feedback/v1";

@@ -880,22 +880,28 @@ public class ListingManagementServiceImpl implements ListingManagementService {
         return toBuyerView(entity);
     }
 
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private com.bkanent.listing.service.ListingActualViewingEligibility actualViewingHistory;
+
     @Override
     public TemporaryActualViewingSource temporaryActualViewingSource(long listingId) {
         requireTemporaryActualViewingOperations();
         if (listingId <= 0) throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
         var row = listingDomainService.getById(listingId);
-        // 与临客直查 RPC 共用在售主表和经办判定。签约已审的在售事实仍可能用于历史实看，
-        // 不能用公开买方检索作为来源，也不据版本给出可写结论。
-        if (row == null || !Integer.valueOf(0).equals(row.getDeleted())
-                || !ListingStatusEnum.ON_SALE.name().equals(row.getStatus())) {
-            throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
-        }
+        // 版本发现只提供确切引用，不能借公开房源筛选替代权限；非在售只接受真实原批准历史。
+        if (row == null || !Integer.valueOf(0).equals(row.getDeleted())) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
         AuthzRequestScope.requireUserOrLegacyBrokerOwnership(row.getOwnerUserId(), row.getBrokerId(),
                 "listing.read", "listing.read.all");
         requireTemporaryActualViewingOperations();
-        if (row.getVersion() == null || row.getVersion() < 0) {
-            throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        if (row.getVersion() == null || row.getVersion() < 0) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        if(!ListingStatusEnum.ON_SALE.name().equals(row.getStatus())){
+            try{
+                if(actualViewingHistory==null||!actualViewingHistory.hasVerifiedApprovalHistory(listingId,row.getVersion()))
+                    throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+            }catch(com.bkanent.common.rag.RagException unavailable){
+                throw new AuthzException(unavailable.code()==com.bkanent.common.rag.RagErrorCode.FORBIDDEN
+                    ?AuthzErrorCode.PERMISSION_DENIED:AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+            }
         }
         return new TemporaryActualViewingSource(Long.toString(listingId), Long.toString(row.getVersion()));
     }

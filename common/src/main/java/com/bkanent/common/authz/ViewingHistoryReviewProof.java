@@ -27,7 +27,7 @@ public final class ViewingHistoryReviewProof {
     private static final String DOMAIN = "bkanent:auth:customer:viewing-history:v1";
     private ViewingHistoryReviewProof() { }
 
-    public enum Phase { SUBMIT, REVIEW, READ_REVIEW, REVIEW_QUEUE, READ_ANOMALY }
+    public enum Phase { SUBMIT, REVIEW, READ_REVIEW, REVIEW_QUEUE, READ_ANOMALY, ANOMALY_QUEUE }
 
     public static YearMonth month(long milliseconds) {
         return YearMonth.from(Instant.ofEpochMilli(milliseconds).atZone(BEIJING));
@@ -41,7 +41,7 @@ public final class ViewingHistoryReviewProof {
         }
         public Target {
             AuthzContract.require(phase!=null && occurrences!=null);
-            if(phase==Phase.REVIEW_QUEUE) {
+            if(phase==Phase.REVIEW_QUEUE || phase==Phase.ANOMALY_QUEUE) {
                 AuthzContract.require(brokerActor==0 && brokerId==0 && revision==0 && recordId==null && occurrences.isEmpty());
             } else {
                 AuthzContract.require(brokerActor>0 && brokerId>0 && revision>=1
@@ -59,13 +59,14 @@ public final class ViewingHistoryReviewProof {
             }
             AuthzContract.hash(recordDigest);
         }
-        public boolean anomaly() { return phase==Phase.READ_ANOMALY; }
-        public boolean queue() { return phase==Phase.REVIEW_QUEUE; }
+        public boolean anomaly() { return phase==Phase.READ_ANOMALY || phase==Phase.ANOMALY_QUEUE; }
+        public boolean queue() { return phase==Phase.REVIEW_QUEUE || phase==Phase.ANOMALY_QUEUE; }
         public boolean read() { return queue() || phase==Phase.READ_REVIEW || anomaly(); }
         public static Target reviewQueue() {
             return new Target(Phase.REVIEW_QUEUE,0,0,null,0,List.of(),sha("history-review-queue"),null,null);
         }
-        public String path() { return anomaly() ? ANOMALIES+"/"+sourceKind+"/"+recordId+"/"+listingId
+        public static Target anomalyQueue() { return new Target(Phase.ANOMALY_QUEUE,0,0,null,0,List.of(),sha("viewing-anomaly-queue"),null,null); }
+        public String path() { return phase==Phase.ANOMALY_QUEUE ? ANOMALIES : anomaly() ? ANOMALIES+"/"+sourceKind+"/"+recordId+"/"+listingId
                 : queue() ? BASE+"/review" : phase==Phase.READ_REVIEW ? BASE+"/"+recordId+"/review-material"
                 : phase==Phase.REVIEW ? BASE+"/"+recordId+"/decision" : recordId==null ? BASE : BASE+"/"+recordId+"/resubmit"; }
         public String operation() { return anomaly() ? ANOMALY_READ : phase==Phase.SUBMIT ? SUBMIT : REVIEW; }
@@ -74,7 +75,7 @@ public final class ViewingHistoryReviewProof {
         String canonical() {
             return phase + ":" + brokerActor + ":" + brokerId + ":" + (recordId == null ? "-" : recordId)
                     + ":" + revision + ":" + occurrences.stream().map(String::valueOf).collect(Collectors.joining(",")) + ":" + recordDigest
-                    + (anomaly()?":"+sourceKind+":"+listingId:"");
+                    + (phase==Phase.READ_ANOMALY?":"+sourceKind+":"+listingId:"");
         }
         @Override public String toString() { return "HistoricalViewingTarget[受限]"; }
     }
@@ -105,7 +106,7 @@ public final class ViewingHistoryReviewProof {
                     && original.query().get(0).name().equals("revision") && original.query().get(0).value().equals(Long.toString(target.revision())));
             if(target.queue()) check(original.query().stream().map(RequestBinding.QueryParameter::name).distinct().count()==original.query().size()
                     && original.query().stream().allMatch(q->q.name().equals("limit")||q.name().equals("before")));
-            if(target.anomaly()) check(target.occurrences().get(0)<=now.toEpochMilli());
+            if(target.phase()==Phase.READ_ANOMALY) check(target.occurrences().get(0)<=now.toEpochMilli());
             else if(!target.queue()) check(month(target.occurrences().get(0)).isBefore(month(now.toEpochMilli())));
         }
         @Override public String toString() { return "HistoricalViewingAuthorization[受限]"; }

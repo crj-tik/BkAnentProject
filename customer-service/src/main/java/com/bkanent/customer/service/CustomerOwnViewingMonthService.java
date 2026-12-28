@@ -108,7 +108,7 @@ public class CustomerOwnViewingMonthService {
         String additional = company == null ? "" : """
                   UNION ALL
                   SELECT c.case_id,2,CASE
-                    WHEN h.counted_day_class IN ('ON_SALE_AT_CHECK','BEFORE_SIGNING_APPROVAL','SIGNING_APPROVAL_DAY') THEN 1
+                    WHEN h.counted_day_class IN ('ON_SALE_AT_CHECK','BEFORE_SIGNING_APPROVAL','SIGNING_APPROVAL_DAY','RELISTED_GAP_VIEWING') THEN 1
                     WHEN h.counted_day_class='AFTER_SIGNING_APPROVAL_DAY_ANOMALY' THEN 0
                     ELSE NULL END
                   FROM customer_viewing_history_sealed_item h
@@ -131,7 +131,7 @@ public class CustomerOwnViewingMonthService {
                        COUNT(CASE WHEN e.eligibility IS NULL THEN 1 END)
                 FROM (
                   SELECT t.trip_id,0 AS source_rank,CASE
-                    WHEN COALESCE(vt.time_basis,i.time_basis) IN ('ON_SALE_AT_CHECK','BEFORE_SIGNING_APPROVAL','SIGNING_APPROVAL_DAY')
+                    WHEN COALESCE(vt.time_basis,i.time_basis) IN ('ON_SALE_AT_CHECK','BEFORE_SIGNING_APPROVAL','SIGNING_APPROVAL_DAY','RELISTED_GAP_VIEWING')
                        AND (CASE WHEN vt.time_version IS NULL THEN i.anomaly_reason ELSE vt.anomaly_reason END) IS NULL THEN 1
                     WHEN COALESCE(vt.time_basis,i.time_basis)='AFTER_SIGNING_APPROVAL_DAY_ANOMALY'
                        AND (CASE WHEN vt.time_version IS NULL THEN i.anomaly_reason ELSE vt.anomaly_reason END) IS NOT NULL THEN 0
@@ -146,7 +146,7 @@ public class CustomerOwnViewingMonthService {
                   UNION ALL
                   SELECT t.trip_id,1,CASE
                     WHEN COALESCE(vt.business_count_eligible,i.business_count_eligible)=1
-                       AND COALESCE(vt.time_basis,i.time_basis) IN ('ON_SALE_AT_CHECK','BEFORE_SIGNING_APPROVAL','SIGNING_APPROVAL_DAY')
+                       AND COALESCE(vt.time_basis,i.time_basis) IN ('ON_SALE_AT_CHECK','BEFORE_SIGNING_APPROVAL','SIGNING_APPROVAL_DAY','RELISTED_GAP_VIEWING')
                        AND (CASE WHEN vt.time_version IS NULL THEN i.anomaly_reason ELSE vt.anomaly_reason END) IS NULL THEN 1
                     WHEN COALESCE(vt.business_count_eligible,i.business_count_eligible)=0
                        AND COALESCE(vt.time_basis,i.time_basis)='AFTER_SIGNING_APPROVAL_DAY_ANOMALY'

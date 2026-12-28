@@ -28,6 +28,9 @@ public class CustomerTemporaryActualViewingService {
     private final ViewingRegistrationMonthPolicy months;
     private ViewingHistoryReviewService isolatedHistory;
     private ViewingAnomalyService isolatedAnomalies;
+    private TemporaryViewingRegistrationOrigin registrationOrigin;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void useRegistrationOrigin(TemporaryViewingRegistrationOrigin origin){registrationOrigin=origin;}
     @org.springframework.beans.factory.annotation.Autowired(required=false)
     void useIsolatedAnomalies(ViewingAnomalyService enabled){ isolatedAnomalies=enabled; }
     @org.springframework.beans.factory.annotation.Autowired(required=false)
@@ -78,8 +81,9 @@ public class CustomerTemporaryActualViewingService {
         String buyer = buyerRef.toString();
         requireOwned(buyer, original, false);
         CustomerActualViewingService.ReasonStatus result;
+        Disposition basis=null;
         try {
-            var basis = listing.requireEligible(input.listingId(), input.expectedListingVersion(),
+            basis = listing.requireEligible(input.listingId(), input.expectedListingVersion(),
                     input.occurredAt().toEpochMilli());
             result = basis == Disposition.AFTER_SIGNING_APPROVAL_DAY_ANOMALY
                     ? CustomerActualViewingService.ReasonStatus.REASON_REQUIRED
@@ -93,7 +97,7 @@ public class CustomerTemporaryActualViewingService {
         if (!original.equals(current)) throw denied();
         AuthzRequestScope.requireOperation(AuthzRequestScope.hasOperation("listing.read.all") ? "listing.read.all" : "listing.read");
         requireOwned(buyer, current, false);
-        return new CustomerActualViewingService.AnomalyPrecheck(result);
+        return CustomerActualViewingService.AnomalyPrecheck.authoritative(result,basis);
     }
 
     private Trip recover(String buyer, Owner owner, String requestId, byte[] hash, RuntimeException original) {
@@ -136,6 +140,8 @@ public class CustomerTemporaryActualViewingService {
                     """, trip, i + 1, item.listingId(), item.expectedListingVersion(), item.occurredAt().toEpochMilli(),
                     evidence.get(i).name(), item.intention(), item.liked(), item.concerns(), item.nextStep(),
                     evidence.get(i) != Disposition.AFTER_SIGNING_APPROVAL_DAY_ANOMALY, item.anomalyReason(), item.rating());
+            if(registrationOrigin!=null)registrationOrigin.record(trip,buyer,owner.actor(),owner.broker(),item.listingId(),
+                    item.expectedListingVersion(),item.occurredAt().toEpochMilli(),recorded,hash);
             if(isolatedAnomalies!=null && evidence.get(i)==Disposition.AFTER_SIGNING_APPROVAL_DAY_ANOMALY)
                 isolatedAnomalies.freezeTemporary(trip,buyer,owner.actor(),owner.broker(),item.listingId(),
                         item.expectedListingVersion(),item.occurredAt().toEpochMilli(),recorded,hash);

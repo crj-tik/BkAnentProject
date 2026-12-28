@@ -542,11 +542,11 @@ public class AuthAuthorizationRpcServiceImpl implements AuthAuthorizationRpcServ
     @Override
     public ViewingHistoryReviewProof.Receipt checkCustomerViewingHistory(ViewingHistoryReviewProof.Request request,CallerProof proof) {
         try {
-            require(request!=null && proof!=null && !request.target().anomaly(),AuthzErrorCode.PERMISSION_DENIED);
+            require(request!=null && proof!=null,AuthzErrorCode.PERMISSION_DENIED);
             var trusted=properties.getTrustedCallers().get(proof.keyId());
             require(trusted!=null && !trusted.getPublicKey().isBlank() && ViewingHistoryReviewProof.APP.equals(trusted.getService())
                     && trusted.getAudiences().contains(ViewingHistoryReviewProof.APP)
-                    && trusted.getOperations().contains(AuthzRpcOperation.CHECK_CUSTOMER_VIEWING_HISTORY.name())
+                    && trusted.getOperations().contains(request.target().rpcOperation().name())
                     && trusted.getPermissionCodes().contains(request.target().operation()),AuthzErrorCode.PERMISSION_DENIED);
             var key=ServiceIdentityCrypto.decodePublicKey(trusted.getPublicKey());
             require(!authorityKeys.containsValue(key),AuthzErrorCode.PERMISSION_DENIED);

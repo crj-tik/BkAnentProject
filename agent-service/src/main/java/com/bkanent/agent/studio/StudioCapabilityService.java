@@ -34,6 +34,7 @@ public class StudioCapabilityService {
             if(signedPermissions.containsAll(List.of("customer.viewing.read.own","customer.temporary-buyer.read.own"))) operations.add("VIEWING_HISTORY_REPORT");
             if (signedPermissions.contains("customer.viewing.write.own")) operations.add("VIEWING_HISTORY_SUBMIT");
             if (signedStore!=null && signedStore>0 && signedPermissions.contains("customer.viewing.history.review")) operations.add("HISTORY_REVIEW");
+            if (signedStore!=null && signedStore>0 && signedPermissions.contains("customer.viewing.anomaly.read.exact")) operations.add("VIEWING_ANOMALY_READ");
             customers.put("directOperations", List.copyOf(operations));
         }
         result.add(customers);

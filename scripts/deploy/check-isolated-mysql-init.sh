@@ -1157,6 +1157,46 @@ SQL
     [ "$viewing_lifecycle" = "$(printf '2\n1\n1\n4\n0')" ] || { echo 'Viewing lifecycle effective time isolation probe failed' >&2; exit 1; }
     printf '%s\n' 'Verified viewing lifecycle latest correction per source and problem note isolation.'
 fi
+# 复挂牌间隙分类扩展须保留原真实时点、现行计数及旧异常约束。
+if grep -Fxq 'customer-viewing-relisted-gap-20261228-v1' <<<"$expected"; then
+    gap_probe="$(isolated_mysql <<'SQL'
+START TRANSACTION;
+SET @formal=UUID(); SET @temp=UUID(); SET @contact=UNHEX(SHA2(UUID(),256)); SET @ref=UUID();
+INSERT INTO bk_customer.customer_profile(profile_type,name,mobile,owner_user_id)
+ VALUES ('CUSTOMER','Synthetic relisted gap','000',21);
+SET @buyer=LAST_INSERT_ID();
+INSERT INTO bk_customer.customer_actual_viewing_trip
+ (trip_id,buyer_id,owner_user_id,broker_id,request_id,request_hash,recorded_ms)
+ VALUES (@formal,@buyer,21,41,@formal,UNHEX(SHA2(@formal,256)),200);
+INSERT INTO bk_customer.customer_actual_viewing_item
+ (trip_id,ordinal_no,listing_id,source_inquiry_id,checked_listing_version,occurred_ms,time_basis,anomaly_reason)
+ VALUES (@formal,1,71,111,'7',100,'RELISTED_GAP_VIEWING',NULL),
+        (@formal,2,72,112,'5',90,'AFTER_SIGNING_APPROVAL_DAY_ANOMALY','合成原异常');
+INSERT INTO bk_customer.customer_temporary_buyer_person(contact_lookup_key) VALUES (@contact);
+INSERT INTO bk_customer.customer_temporary_buyer_owner
+ (buyer_ref,contact_lookup_key,owner_user_id,broker_id,verified_ms) VALUES (@ref,@contact,21,41,50);
+INSERT INTO bk_customer.customer_temporary_actual_viewing_trip
+ (trip_id,temporary_buyer_ref,owner_user_id,broker_id,request_id,request_hash,recorded_ms)
+ VALUES (@temp,@ref,21,41,@temp,UNHEX(SHA2(@temp,256)),200);
+INSERT INTO bk_customer.customer_temporary_actual_viewing_item
+ (trip_id,ordinal_no,listing_id,verified_listing_version,occurred_ms,time_basis,business_count_eligible,anomaly_reason)
+ VALUES (@temp,1,71,7,100,'RELISTED_GAP_VIEWING',1,NULL);
+INSERT INTO bk_customer.customer_viewing_lifecycle_event
+ (event_id,source_kind,trip_id,listing_id,event_no,event_kind,previous_version,time_version,recorded_ms,event_ms,
+  previous_occurred_ms,occurred_ms,time_basis,anomaly_reason,business_count_eligible,reason,actor_user_id,broker_id,
+  request_id,request_hash,proof_listing_version,proof_request_id)
+ VALUES (UUID(),'FORMAL',@formal,71,1,'TIME_CORRECTION',0,1,200,300,100,101,'RELISTED_GAP_VIEWING',NULL,1,'合成更正',21,41,UUID(),UNHEX(SHA2(UUID(),256)),7,UUID());
+SELECT COUNT(*) FROM bk_customer.customer_actual_viewing_item WHERE trip_id=@formal AND time_basis='RELISTED_GAP_VIEWING' AND occurred_ms=100 AND anomaly_reason IS NULL;
+SELECT COUNT(*) FROM bk_customer.customer_actual_viewing_item WHERE trip_id=@formal AND time_basis='AFTER_SIGNING_APPROVAL_DAY_ANOMALY' AND occurred_ms=90;
+SELECT COUNT(*) FROM bk_customer.customer_temporary_actual_viewing_item WHERE trip_id=@temp AND time_basis='RELISTED_GAP_VIEWING' AND occurred_ms=100 AND business_count_eligible=1;
+SELECT COUNT(*) FROM bk_customer.customer_viewing_effective_time WHERE trip_id=@formal AND time_basis='RELISTED_GAP_VIEWING' AND occurred_ms=101 AND business_count_eligible=1;
+ROLLBACK;
+SELECT COUNT(*) FROM bk_customer.customer_viewing_lifecycle_event WHERE trip_id=@formal;
+SQL
+)"
+    [ "$gap_probe" = "$(printf '1\n1\n1\n1\n0')" ] || { echo 'Relisted gap isolation probe failed' >&2; exit 1; }
+    printf '%s\n' 'Verified counted relisted gap preserves original and effective times and old anomaly.'
+fi
 # 历史月审批同一事务中保留封存事实、原行程关联和报告版本；记录纯异常不会增加有效套数。
 if grep -Fxq 'customer-viewing-history-20261228-v1' <<<"$expected"; then
     viewing_history="$(isolated_mysql <<'SQL'

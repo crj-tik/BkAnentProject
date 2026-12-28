@@ -61,7 +61,7 @@ public class ViewingHistoryIsolatedAuthConfiguration {
     public static ViewingHistoryReviewProof.Receipt checkCurrent(AuthorizationRepository repository,Clock clock,
             Map<String,PublicKey> callerKeys,String authorityId,PublicKey authority,PrivateKey signingKey,
             ViewingHistoryReviewProof.Request request,CallerProof proof) {
-        if(!repository.roleOnlyMode() || request.target().anomaly()) throw denied(); // 异常跨经办读取仍是独立隔离能力，非1.5授权。
+        if(!repository.roleOnlyMode()) throw denied(); // 仅接受现行纯角色授权。
         return new Provider(repository,clock,0,0,callerKeys,authorityId,authority,signingKey).verify(request,proof);
     }
 
@@ -88,7 +88,7 @@ public class ViewingHistoryIsolatedAuthConfiguration {
             var original=req.original();
             var c=req.ingress().context();
             boolean anomaly=req.target().anomaly();
-            if(anomaly && (anomalyManager<=0 || anomalyStore<=0)) throw denied();
+            if(anomaly && reviewer>0 && (anomalyManager<=0 || anomalyStore<=0)) throw denied();
             var op=req.target().rpcOperation();
             AuthzSignature.verifyCallerProof(caller, ViewingHistoryReviewProof.APP,"auth-service",op,
                     caller.requestId(),req.hash(),caller.nonce(),Set.of(op),callerKeys,now);
@@ -110,7 +110,7 @@ public class ViewingHistoryIsolatedAuthConfiguration {
                     if(reviewer==0 && !repo.roleOnlyMode())throw denied();
                     var operator=repo.snapshot(actor,at).orElseThrow(ViewingHistoryIsolatedAuthConfiguration::denied);
                     var duty=new WorkStoreDayAttribution(repo);
-                    if(anomaly) {
+                    if(anomaly && reviewer>0 && !target.queue()) {
                         // 只准获专权的指定经理读本店发生日异常，不能用经纪人现店回推历史归属。
                         if(actor!=anomalyManager || actor==target.brokerActor() || operator.businessAdmin()
                                 || !"ACTIVE".equals(operator.status()) || !operator.permissions().contains(target.operation())
@@ -128,6 +128,7 @@ public class ViewingHistoryIsolatedAuthConfiguration {
                                 clock.instant(),keyId,key);
                     }
                     if(target.queue()) {
+                        if(anomaly && reviewer>0) throw denied(); // 隔离旧能力不放大为列表。
                         // 仅供本次 Customer 待审查询，绝不返回全公司人员或生成代办票。
                         if(!"ACTIVE".equals(operator.status()) || operator.permissionRevision()!=c.permissionRevision()
                                 || operator.credentialEpoch()!=c.credentialEpoch() || !operator.permissions().contains(target.operation())
@@ -170,7 +171,8 @@ public class ViewingHistoryIsolatedAuthConfiguration {
                     for(long ms:target.occurrences()) {
                         var occurrence=Instant.ofEpochMilli(ms);
                         requireHistoricalBroker(company,target.brokerActor(),target.brokerId(),occurrence);
-                        var originalDay=duty.readHistorical(target.brokerActor(),company,occurrence,at);
+                        var originalDay=anomaly ? duty.readRecordedViewing(target.brokerActor(),company,occurrence,at)
+                                : duty.readHistorical(target.brokerActor(),company,occurrence,at);
                         exact.add(new ViewingHistoryReviewProof.Day(ms,originalDay.attributed(),originalDay.workingAtOccurrence()));
                     }
                     return ViewingHistoryReviewProof.Receipt.issue(req,caller,actor,company,brokerStore.organization(),

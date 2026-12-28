@@ -113,6 +113,8 @@ class StudioCapabilityServiceTest {
         String read="customer.viewing.read.own",write="customer.viewing.write.own",temp="customer.temporary-buyer.read.own",review="customer.viewing.history.review";
         assertThat(capability(service.list(true,23L,List.of()),"customers").get("directOperations")).isEqualTo(List.of());
         assertThat(capability(service.list(false,23L,List.of(review)),"customers").get("directOperations")).isEqualTo(List.of("HISTORY_REVIEW"));
+        assertThat(capability(service.list(false,23L,List.of("customer.viewing.anomaly.read.exact")),"customers").get("directOperations")).isEqualTo(List.of("VIEWING_ANOMALY_READ"));
+        assertThat(capability(service.list(false,null,List.of("customer.viewing.anomaly.read.exact")),"customers").get("directOperations")).isEqualTo(List.of());
         assertThat(capability(service.list(false,null,List.of(review)),"customers").get("directOperations")).isEqualTo(List.of());
         assertThat(capability(service.list(false,23L,List.of(read)),"customers").get("directOperations")).isEqualTo(List.of("VIEWING_HISTORY"));
         assertThat(capability(service.list(false,23L,List.of(read,temp,write)),"customers").get("directOperations"))

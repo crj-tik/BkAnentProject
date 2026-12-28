@@ -93,8 +93,9 @@ public class CustomerActualViewingService {
         requireFormalBuyer(authorizeBuyer(buyerId, actor, broker, false));
         var original = source(buyerId, actor, broker, request.inquiryId(), false);
         ReasonStatus reasonStatus;
+        com.bkanent.common.rpc.ListingActualViewingRpcService.Disposition basis=null;
         try {
-            var basis = listings.requireEligible(original.listingId(), request.occurredAt().toEpochMilli());
+            basis = listings.requireEligible(original.listingId(), request.occurredAt().toEpochMilli());
             reasonStatus = basis == com.bkanent.common.rpc.ListingActualViewingRpcService.Disposition.AFTER_SIGNING_APPROVAL_DAY_ANOMALY
                     ? ReasonStatus.REASON_REQUIRED : ReasonStatus.REASON_NOT_REQUIRED;
         } catch (AuthzException unavailable) {
@@ -107,7 +108,7 @@ public class CustomerActualViewingService {
         if (!original.sameEligibility(source(buyerId, actor, broker, request.inquiryId(), false))) {
             throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
         }
-        return new AnomalyPrecheck(reasonStatus);
+        return AnomalyPrecheck.authoritative(reasonStatus,basis);
     }
 
     private Trip save(long buyerId, Registration request, long actor, long broker, byte[] hash,
@@ -421,7 +422,16 @@ public class CustomerActualViewingService {
 
     public record Registration(String requestId, List<Entry> items) {}
     public record PrecheckRequest(long inquiryId, Instant occurredAt) {}
-    public record AnomalyPrecheck(ReasonStatus reasonStatus) {}
+    /** 预检只提示本次权威分类，提交仍按原发生时点重新核验，不给预约或写入凭据。 */
+    public record AnomalyPrecheck(ReasonStatus reasonStatus,
+            @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL) String timeBasis,
+            @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL) Boolean businessCountEligible) {
+        public AnomalyPrecheck(ReasonStatus reasonStatus){this(reasonStatus,null,null);}
+        public static AnomalyPrecheck authoritative(ReasonStatus status,com.bkanent.common.rpc.ListingActualViewingRpcService.Disposition basis){
+            return basis==null?new AnomalyPrecheck(status):new AnomalyPrecheck(status,basis.name(),
+                    basis!=com.bkanent.common.rpc.ListingActualViewingRpcService.Disposition.AFTER_SIGNING_APPROVAL_DAY_ANOMALY);
+        }
+    }
     public enum ReasonStatus { REASON_REQUIRED, REASON_NOT_REQUIRED, UNDETERMINED }
 
     public record Entry(long inquiryId, Instant occurredAt, String intention, String liked, String concerns,

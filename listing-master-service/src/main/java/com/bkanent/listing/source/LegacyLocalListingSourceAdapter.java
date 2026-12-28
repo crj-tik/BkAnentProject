@@ -281,6 +281,8 @@ public class LegacyLocalListingSourceAdapter implements ListingSourceAdapter {
     private static void requireForSaleMarketingScope(LambdaQueryWrapper<ListingEntity> query, ListingAccessScope scope) {
         requireOnSaleScope(query, scope);
         query.notExists(ListingMapper.APPROVED_PRIMARY_SIGNING)
+                .notExists(ListingMapper.UNRESTORED_APPROVED_SIGNING)
+                .notExists(ListingMapper.UNVERIFIED_SIGNING_FACTS)
                 // 真正作废仅关闭旧成交；必须见原作废效果及其后的本房真实性复挂牌审核，才能再次作为在售房。
                 .notExists("""
                     SELECT 1 FROM listing_transfer_completion c WHERE c.listing_id=listing_info.id

@@ -22,9 +22,9 @@ auth:
       customer-viewing-history-current:
         service: customer-service
         public-key: ${CUSTOMER_VIEWING_HISTORY_AUTH_PUBLIC_KEY:}
-        operations: [CHECK_CUSTOMER_VIEWING_HISTORY]
+        operations: [CHECK_CUSTOMER_VIEWING_HISTORY, CHECK_CUSTOMER_VIEWING_ANOMALY]
         audiences: [customer-service]
-        permission-codes: [customer.viewing.write.own, customer.viewing.history.review]
+        permission-codes: [customer.viewing.write.own, customer.viewing.history.review, customer.viewing.anomaly.read.exact]
       gateway-current:
         service: gateway
         public-key: ${GATEWAY_IDENTITY_PUBLIC_KEY:}

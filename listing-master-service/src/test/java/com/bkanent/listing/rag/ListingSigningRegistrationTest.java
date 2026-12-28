@@ -269,6 +269,18 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         assertEquals(0,count("primary_hold"));assertEquals(1,value("SELECT COUNT(*) FROM listing_transfer_void_effect"));
         assertEquals("OFFLINE",jdbc.queryForObject("SELECT status FROM listing_info WHERE id=11",String.class));
         assertEquals(6,value("SELECT version FROM listing_info WHERE id=11"));
+        long firstApproved=jdbc.queryForObject("SELECT approved_ms FROM listing_signing_approval",Long.class);
+        long ended=jdbc.queryForObject("SELECT effected_ms FROM listing_transfer_void_effect",Long.class);
+        var tempGrant=viewingEvidence("customer-service",List.of(VIEWING_WRITE,"listing.read"),Map.of("BROKER",41L),"123");
+        assertEquals("SIGNING_APPROVAL_DAY",directCheck(11,6,firstApproved,tempGrant).disposition().name());
+        assertEquals("BEFORE_SIGNING_APPROVAL",dualActualViewingAt(firstApproved-1).disposition().name());
+        assertEquals("SIGNING_APPROVAL_DAY",dualActualViewingAt(firstApproved).disposition().name());
+        assertEquals(com.bkanent.common.rag.RagErrorCode.SOURCE_VERSION_CONFLICT,
+                assertThrows(com.bkanent.common.rag.RagException.class,()->dualActualViewingAt(ended)).code());
+        var sourceGrants=List.of(VIEWING_WRITE,"customer.temporary-buyer.read.own","listing.read");
+        var knownSource=accepted(registrationMvc.perform(signedAs(new byte[0],sourceGrants,Map.of("BROKER",41L),
+                "/listings/11/temporary-actual-viewing-source/v1",false,"123",HttpMethod.GET)).andExpect(status().isOk()).andReturn());
+        assertEquals("6",knownSource.path("listingVersion").asText());
         assertEquals(before.get("COMPLETION_ID"),jdbc.queryForObject("SELECT completion_id FROM listing_transfer_completion",String.class));
         assertEquals(before.get("CONFIRMED_MS"),jdbc.queryForObject("SELECT confirmed_ms FROM listing_transfer_completion",Long.class));
         var h=accepted(signing.perform(signedAs(new byte[0],TRANSFER,broker,ownerRoot+"/history",false,"123",HttpMethod.GET)).andExpect(status().isOk()).andReturn());
@@ -284,6 +296,9 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         // 单改挂牌字段并非真实复挂牌，旧成交不能重新有效。
         jdbc.update("UPDATE listing_info SET status='ON_SALE' WHERE id=11");
         assertTrue(market.search(saleQuery,()->scope).items().isEmpty());
+        assertTrue(buyerIds().isEmpty());
+        assertEquals(com.bkanent.common.rag.RagErrorCode.SOURCE_VERSION_CONFLICT,
+                assertThrows(com.bkanent.common.rag.RagException.class,()->dualActualViewingAt(ended)).code());
         jdbc.update("UPDATE listing_info SET status='OFFLINE' WHERE id=11");
         long anchor=jdbc.queryForObject("SELECT status_record_id FROM listing_transfer_void_effect",Long.class);
         var ids=Map.of("BROKER",41L,"STORE",8L,"COMPANY",100L);
@@ -306,6 +321,15 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         assertTrue(market.search(saleQuery,()->scope).items().isEmpty());
         jdbc.update("UPDATE listing_application_review SET decided_at=?",reviewAt);
         signing.perform(appointment(11,18,7,"sales23-after-real-relist",plannedAt,APPOINTMENT)).andExpect(status().isOk());
+        assertEquals(List.of(11L),buyerIds());
+        Thread.sleep(5);
+        long newViewing=System.currentTimeMillis()-1;
+        assertEquals("ON_SALE_AT_CHECK",dualActualViewingAt(newViewing).disposition().name());
+        assertEquals("ON_SALE_AT_CHECK",directCheck(11,7,newViewing,tempGrant).disposition().name());
+        assertEquals("RELISTED_GAP_VIEWING",dualActualViewingAt(ended).disposition().name());
+        assertEquals("RELISTED_GAP_VIEWING",directCheck(11,7,ended,tempGrant).disposition().name());
+        assertEquals("SIGNING_APPROVAL_DAY",dualActualViewingAt(firstApproved).disposition().name());
+        assertEquals("SIGNING_APPROVAL_DAY",directCheck(11,7,firstApproved,tempGrant).disposition().name());
         assertEquals(completion,accepted(signing.perform(companyTransferDecision(registration,latest,"sales23-complete",reviewer,"774",fullReview,"confirm")).andExpect(status().isOk()).andReturn()));
         assertEquals(returned,accepted(signing.perform(companyTransferDecision(registration,current,"sales23-return",reviewer,"774",fullReview,"return")).andExpect(status().isOk()).andReturn()));
         assertEquals(1,value("SELECT COUNT(*) FROM listing_transfer_completion"));assertEquals(1,value("SELECT COUNT(*) FROM listing_transfer_submission_attachment"));
@@ -1361,6 +1385,11 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
     void onlyAnApprovedRelistAfterExactTerminationReopensBothAppointmentKinds() throws Exception {
         var original = submit("sales12-ended-sign",9);
         var approval = confirmSigning(original,"sales12-ended-approve");
+        // 合成测试把实际批准行的时点置于北京自然日边界；其后的终止与复挂牌仍走各真实接口。
+        long cutoff=Instant.parse("2026-11-30T16:00:00Z").toEpochMilli();
+        long oldApproved=cutoff-1000;
+        jdbc.update("UPDATE listing_signing_approval SET approved_ms=? WHERE listing_id=11",oldApproved);
+        var tempGrant=viewingEvidence("customer-service",List.of(VIEWING_WRITE,"listing.read"),Map.of("BROKER",41L),"123");
         authorizeTransferReviewer(original);
         transferScope.setTerminationEnabled(true);
         signing.perform(terminateTransfer(original,approval,"sales12-terminate","终止本次交易","774",true,TERMINATE))
@@ -1384,6 +1413,16 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         when(viewingSources.verifyEligibility(11,18)).thenAnswer(i ->
                 new com.bkanent.common.rpc.ListingViewingAppointmentRpcService.Eligibility(1,"mock","e".repeat(64),freshUntil()));
         assertEquals("ON_SALE",jdbc.queryForObject("SELECT status FROM listing_info WHERE id=11",String.class));
+        assertTrue(buyerIds().isEmpty());
+        assertEquals("BEFORE_SIGNING_APPROVAL",dualActualViewingAt(oldApproved-1).disposition().name());
+        assertEquals("SIGNING_APPROVAL_DAY",dualActualViewingAt(cutoff-1).disposition().name());
+        assertEquals("AFTER_SIGNING_APPROVAL_DAY_ANOMALY",dualActualViewingAt(cutoff).disposition().name());
+        assertEquals("AFTER_SIGNING_APPROVAL_DAY_ANOMALY",directCheck(11,5,cutoff,tempGrant).disposition().name());
+        long termination=jdbc.queryForObject("SELECT terminated_ms FROM listing_transfer_termination",Long.class);
+        assertEquals(com.bkanent.common.rag.RagErrorCode.SOURCE_VERSION_CONFLICT,
+                assertThrows(com.bkanent.common.rag.RagException.class,()->dualActualViewingAt(termination)).code());
+        assertEquals(com.bkanent.common.rag.RagErrorCode.SOURCE_VERSION_CONFLICT,
+                assertThrows(com.bkanent.common.rag.RagException.class,()->directCheck(11,5,termination,tempGrant)).code());
         signing.perform(appointment(11,18,5,"before-relist",plannedAt,APPOINTMENT)).andExpect(status().isConflict());
         temporary.perform(temporaryAppointment(11,buyer,5,"temp-before-relist","123",tempRights)).andExpect(status().isConflict());
         signing.perform(signedFor("listing-master-service",new byte[0],sourceRights,own,source,false,"123",HttpMethod.GET,query))
@@ -1413,15 +1452,46 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
                 .andExpect(status().isOk()).andExpect(jsonPath("$.data.listingVersion").value("7"));
         signing.perform(appointment(11,18,7,"formal-after-relist",plannedAt,APPOINTMENT)).andExpect(status().isOk());
         temporary.perform(temporaryAppointment(11,buyer,7,"temp-after-relist","123",tempRights)).andExpect(status().isOk());
+        assertEquals(List.of(11L),buyerIds());
+        Thread.sleep(5);
+        long newAt=System.currentTimeMillis()-1;
+        assertEquals("ON_SALE_AT_CHECK",dualActualViewingAt(newAt).disposition().name());
+        assertEquals("ON_SALE_AT_CHECK",directCheck(11,7,newAt,tempGrant).disposition().name());
+        assertEquals("RELISTED_GAP_VIEWING",dualActualViewingAt(termination).disposition().name());
+        assertEquals("RELISTED_GAP_VIEWING",directCheck(11,7,termination,tempGrant).disposition().name());
+        assertEquals("AFTER_SIGNING_APPROVAL_DAY_ANOMALY",dualActualViewingAt(cutoff).disposition().name());
+        assertEquals("AFTER_SIGNING_APPROVAL_DAY_ANOMALY",directCheck(11,7,cutoff,tempGrant).disposition().name());
         assertEquals(1,value("SELECT COUNT(*) FROM listing_viewing_appointment"));
         assertEquals(1,value("SELECT COUNT(*) FROM listing_temporary_viewing_appointment"));
         // 相同挂牌但复挂牌审核早于终止时，旧批准不能证明当前可约。
+        var genuineReviewAt=jdbc.queryForObject("SELECT decided_at FROM listing_application_review WHERE review_id=?",
+                java.sql.Timestamp.class,reviewed.path("reviewId").asText());
         jdbc.update("UPDATE listing_application_review SET decided_at=? WHERE review_id=?",
                 java.sql.Timestamp.from(Instant.now().minusSeconds(3600)),reviewed.path("reviewId").asText());
         signing.perform(appointment(11,18,7,"stale-relist",plannedAt,APPOINTMENT)).andExpect(status().isConflict());
         temporary.perform(temporaryAppointment(11,buyer,7,"stale-relist-temp","123",tempRights)).andExpect(status().isConflict());
+        assertTrue(buyerIds().isEmpty());
+        assertEquals(com.bkanent.common.rag.RagErrorCode.SOURCE_VERSION_CONFLICT,
+                assertThrows(com.bkanent.common.rag.RagException.class,()->dualActualViewingAt(newAt)).code());
+        assertEquals("AFTER_SIGNING_APPROVAL_DAY_ANOMALY",dualActualViewingAt(cutoff).disposition().name());
         assertEquals(1,value("SELECT COUNT(*) FROM listing_viewing_appointment"));
         assertEquals(1,value("SELECT COUNT(*) FROM listing_temporary_viewing_appointment"));
+        // 恢复真实复挂牌证据后在同一物理ID完成第二次真实签约；旧间隙及旧次日分类始终独立。
+        jdbc.update("UPDATE listing_application_review SET decided_at=? WHERE review_id=?",genuineReviewAt,reviewed.path("reviewId").asText());
+        String nextDraft=accepted(signing.perform(request(DRAFT,
+                "{\"buyerProfileId\":10,\"expectedVersion\":7,\"requestId\":\"sales25-next-cycle-draft\"}",OPS,"123"))
+                .andExpect(status().isOk()).andReturn()).path("draftId").asText();
+        var next=accepted(signing.perform(signedSubmission(nextDraft,declaration("sales25-next-cycle-submit","320.25")))
+                .andExpect(status().isOk()).andReturn());
+        confirmSigning(next,"sales25-next-cycle-approved");
+        long secondApproved=jdbc.queryForObject("SELECT approved_ms FROM listing_signing_approval WHERE signing_id=?",Long.class,next.path("signingId").asText());
+        assertEquals("RELISTED_GAP_VIEWING",dualActualViewingAt(termination).disposition().name());
+        assertEquals("AFTER_SIGNING_APPROVAL_DAY_ANOMALY",dualActualViewingAt(cutoff).disposition().name());
+        assertEquals("BEFORE_SIGNING_APPROVAL",dualActualViewingAt(newAt).disposition().name());
+        assertEquals("SIGNING_APPROVAL_DAY",dualActualViewingAt(secondApproved).disposition().name());
+        assertEquals(2,value("SELECT COUNT(*) FROM listing_signing_approval WHERE listing_id=11"));
+        assertEquals(7,value("SELECT version FROM listing_info WHERE id=11"));
+        assertTrue(buyerIds().isEmpty());
     }
 
     @Test
@@ -3341,12 +3411,13 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         signing.perform(completeTransfer(registration, current, "stale-complete", "checked", "774", true, TRANSFER_CONFIRM))
                 .andExpect(status().isConflict());
         var eligibility = new com.bkanent.listing.service.ListingActualViewingEligibility(jdbc);
-        assertEquals(com.bkanent.common.rag.RagErrorCode.SOURCE_VERSION_CONFLICT,
-                assertThrows(com.bkanent.common.rag.RagException.class, () -> eligibility.check(11, approvedMs)).code());
-        assertEquals("ON_SALE_AT_CHECK", eligibility.check(11, approvedMs - 1).disposition().name());
+        assertEquals("SIGNING_APPROVAL_DAY", eligibility.check(11, approvedMs).disposition().name());
+        assertEquals("BEFORE_SIGNING_APPROVAL", eligibility.check(11, approvedMs - 1).disposition().name());
         long terminatedMs = jdbc.queryForObject("SELECT terminated_ms FROM listing_transfer_termination", Long.class);
-        assertEquals("ON_SALE_AT_CHECK", eligibility.check(11, terminatedMs).disposition().name());
-        assertEquals(List.of(11L), buyerIds()); // Listing still satisfies its independent ON_SALE qualification.
+        assertEquals(com.bkanent.common.rag.RagErrorCode.SOURCE_VERSION_CONFLICT,
+                assertThrows(com.bkanent.common.rag.RagException.class, () -> eligibility.check(11, terminatedMs)).code());
+        assertTrue(buyerIds().isEmpty()); // 仍为 ON_SALE 不证明已实际复挂牌。
+        signing.perform(appointment(11,18,5,"sales25-terminated-not-relisted",plannedAt,APPOINTMENT)).andExpect(status().isConflict());
         var next = submit("terminate-next", 10);
         assertNotEquals(registration.path("holdId"), next.path("holdId"));
         assertEquals(receipt, accepted(signing.perform(terminateTransfer(registration, approval, "terminate", "withdrawn",
@@ -3891,12 +3962,13 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         assertEquals(11, historical.listingId());
         assertEquals(past, historical.occurredMs());
         assertEquals(historical, eligibility.check(11, past));
-        var rejected = assertThrows(com.bkanent.common.rag.RagException.class, () -> eligibility.check(11, approved));
-        assertEquals(com.bkanent.common.rag.RagErrorCode.SOURCE_VERSION_CONFLICT, rejected.code());
+        assertEquals("SIGNING_APPROVAL_DAY", eligibility.check(11, approved).disposition().name());
         for (int i = 0; i < 20 && System.currentTimeMillis() <= approved; i++) Thread.sleep(1);
         assertTrue(System.currentTimeMillis() > approved);
-        assertEquals(com.bkanent.common.rag.RagErrorCode.SOURCE_VERSION_CONFLICT,
-                assertThrows(com.bkanent.common.rag.RagException.class, () -> eligibility.check(11, approved + 1)).code());
+        var boundary = Instant.ofEpochMilli(approved).atZone(java.time.ZoneId.of("Asia/Shanghai")).toLocalDate()
+                .plusDays(1).atStartOfDay(java.time.ZoneId.of("Asia/Shanghai")).toInstant().toEpochMilli();
+        assertEquals(approved+1<boundary?"SIGNING_APPROVAL_DAY":"AFTER_SIGNING_APPROVAL_DAY_ANOMALY",
+                eligibility.check(11,approved+1).disposition().name());
         assertEquals("ON_SALE_AT_CHECK", eligibility.check(12, approved).disposition().name());
         signing.perform(appointment(11, 18, 5, "after-approval-appointment", plannedAt, APPOINTMENT))
                 .andExpect(status().isConflict());
@@ -4117,6 +4189,30 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
 
     JsonNode approveTradeRehearsal(JsonNode registration) throws Exception {
         return confirmSigning(registration, "trade-marketing-jvm-approve");
+    }
+
+    long terminateTradeRehearsal(JsonNode registration,JsonNode approval) throws Exception {
+        authorizeTransferReviewer(registration);
+        transferScope.setTerminationEnabled(true);
+        signing.perform(terminateTransfer(registration,approval,"sales25-native-ended","合成原交易终止","774",true,TERMINATE))
+            .andExpect(status().isOk());
+        return jdbc.queryForObject("SELECT terminated_ms FROM listing_transfer_termination WHERE listing_id=11",Long.class);
+    }
+
+    long relistTradeRehearsal() throws Exception {
+        var ids=Map.of("BROKER",41L,"STORE",8L,"COMPANY",100L);
+        var delisted=accepted(registrationMvc.perform(signed(json.writeValueAsBytes(Map.of("expectedVersion",5,
+            "requestId","sales25-native-offline","reason","合成原房下架")),List.of(OWN),ids,"/listings/11/delist",false))
+            .andExpect(status().isOk()).andReturn());
+        String apps="/listings/11/listing-applications";
+        var app=accepted(registrationMvc.perform(signed(json.writeValueAsBytes(Map.of("requestId","sales25-native-relist",
+            "expectedVersion",6,"expectedDelistRecordId",delisted.path("delistRecordId").asLong())),
+            List.of(OWN,READ,"customer.read"),ids,apps,false)).andExpect(status().isOk()).andReturn());
+        reviewScopes.setGrants(List.of(new com.bkanent.listing.config.ListingApplicationReviewScopeProperties.ScopeGrant(456,11,123L,null,true)));
+        registrationMvc.perform(signedAs(json.writeValueAsBytes(Map.of("requestId","sales25-native-relist-review",
+            "expectedSubmittedVersion",6,"decision","APPROVE")),List.of("listing.application.review"),Map.of("COMPANY",100L),
+            apps+"/"+app.path("applicationId").asText()+"/review",false,"456",HttpMethod.POST)).andExpect(status().isOk());
+        return value("SELECT version FROM listing_info WHERE id=11");
     }
 
     JsonNode completeTradeRehearsal(JsonNode registration, JsonNode approval) throws Exception {

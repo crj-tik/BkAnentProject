@@ -46,7 +46,7 @@ public class ListingDirectActualViewingRpcServiceImpl implements ListingDirectAc
             return transaction.execute(status -> {
                 var visible = jdbc.query("""
                         SELECT owner_user_id,broker_id,version FROM listing_info
-                        WHERE id=? AND deleted=0 AND status='ON_SALE' FOR UPDATE
+                        WHERE id=? AND deleted=0 FOR UPDATE
                         """, (r, n) -> new Source(r.getObject(1, Long.class), r.getObject(2, Long.class),
                         r.getObject(3, Long.class)), request.listingId());
                 if (visible.size() != 1) throw new RagException(RagErrorCode.FORBIDDEN);
@@ -61,7 +61,7 @@ public class ListingDirectActualViewingRpcServiceImpl implements ListingDirectAc
                 }
                 // 临客复用签约自然日分类，但不跳过本人房源授权或确切版本核验。
                 var result = ListingActualViewingRpcServiceImpl.checkLocked(eligibility, request.requestId(),
-                        request.listingId(), request.occurredMs(), envelope, true);
+                        request.listingId(), request.occurredMs(), envelope);
                 AuthzRequestScope.requireUserOrLegacyBrokerOwnership(row.owner(), row.broker(),
                         "listing.read", "listing.read.all");
                 return result;

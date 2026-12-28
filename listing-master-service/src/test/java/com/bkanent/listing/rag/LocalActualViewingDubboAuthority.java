@@ -80,6 +80,7 @@ public final class LocalActualViewingDubboAuthority {
             signal(args[2], "ready", url.getPort());
 
             JsonNode approved = null;
+            Long priorMonthApproved=null;
             try (var commands = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
                 String command;
                 while ((command = commands.readLine()) != null) {
@@ -110,6 +111,45 @@ public final class LocalActualViewingDubboAuthority {
                             approved = fixture.approveTradeRehearsal(registration);
                             signal(args[2], "approved", fixture.jdbc.queryForObject(
                                     "SELECT approved_ms FROM listing_signing_approval WHERE listing_id=11", Long.class));
+                        }
+                        case "approve-at-beijing-boundary" -> {
+                            if (!"direct".equals(args[3]) || registration==null || approved!=null)
+                                throw new IllegalStateException("新建临客时间边界专测");
+                            approved=fixture.approveTradeRehearsal(registration);
+                            // 独立合成库的唯一批准行按北京昨日最后一毫秒设置；不修改任何业务/生产时间。
+                            long cutoff=java.time.Instant.now().atZone(java.time.ZoneId.of("Asia/Shanghai"))
+                                .toLocalDate().atStartOfDay(java.time.ZoneId.of("Asia/Shanghai")).toInstant().toEpochMilli();
+                            if(fixture.jdbc.update("UPDATE listing_signing_approval SET approved_ms=? WHERE listing_id=11",cutoff-1)!=1)
+                                throw new IllegalStateException("缺少本房唯一批准");
+                            signal(args[2],"boundary",cutoff);
+                        }
+                        case "approve-prior-month-history" -> {
+                            if(!"direct".equals(args[3])||registration==null||approved!=null)
+                                throw new IllegalStateException("历史月独立合成专测");
+                            approved=fixture.approveTradeRehearsal(registration);
+                            priorMonthApproved=java.time.YearMonth.now(java.time.ZoneId.of("Asia/Shanghai")).minusMonths(1)
+                                .atDay(2).atTime(10,0).atZone(java.time.ZoneId.of("Asia/Shanghai")).toInstant().toEpochMilli();
+                            if(fixture.jdbc.update("UPDATE listing_signing_approval SET approved_ms=? WHERE listing_id=11",priorMonthApproved)!=1)
+                                throw new IllegalStateException("缺少准确合成原批准");
+                            signal(args[2],"prior-approved",priorMonthApproved);
+                        }
+                        case "terminate-prior-month-history" -> {
+                            if(!"direct".equals(args[3])||registration==null||approved==null||priorMonthApproved==null)
+                                throw new IllegalStateException("历史月需先原批准");
+                            fixture.terminateTradeRehearsal(registration,approved);
+                            long ended=priorMonthApproved+2L*24*60*60*1000;
+                            if(fixture.jdbc.update("UPDATE listing_transfer_termination SET terminated_ms=? WHERE listing_id=11",ended)!=1)
+                                throw new IllegalStateException("缺少准确合成原终止");
+                            signal(args[2],"prior-ended",ended);
+                        }
+                        case "terminate" -> {
+                            if (!"direct".equals(args[3]) || registration==null || approved==null)
+                                throw new IllegalStateException("临客专测必须先批准");
+                            signal(args[2],"terminated",fixture.terminateTradeRehearsal(registration,approved));
+                        }
+                        case "relist" -> {
+                            if (!"direct".equals(args[3]))throw new IllegalStateException("仅临客独立专测");
+                            signal(args[2],"relisted",fixture.relistTradeRehearsal());
                         }
                         case "transfer" -> {
                             if (approved == null) throw new IllegalStateException("Transfer requires approval");

@@ -121,7 +121,9 @@ public class ListingDomainServiceImpl extends ServiceImpl<ListingMapper, Listing
         return getOne(new LambdaQueryWrapper<ListingEntity>()
                 .eq(ListingEntity::getId, listingId)
                 .eq(ListingEntity::getStatus, ListingStatusEnum.ON_SALE.name())
-                .notExists(ListingMapper.APPROVED_PRIMARY_SIGNING));
+                .notExists(ListingMapper.APPROVED_PRIMARY_SIGNING)
+                .notExists(ListingMapper.UNRESTORED_APPROVED_SIGNING)
+                .notExists(ListingMapper.UNVERIFIED_SIGNING_FACTS));
     }
 
     private ListingOnSalePage searchOnSalePage(ListingBuyerSearchQuery query, boolean prospectOnly) {
@@ -131,7 +133,9 @@ public class ListingDomainServiceImpl extends ServiceImpl<ListingMapper, Listing
         int limit = normalizeLimit(effective.limit());
         LambdaQueryWrapper<ListingEntity> wrapper = new LambdaQueryWrapper<>();
         wrapper.eq(ListingEntity::getStatus, ListingStatusEnum.ON_SALE.name());
-        wrapper.notExists(prospectOnly, ListingMapper.APPROVED_PRIMARY_SIGNING);
+        wrapper.notExists(prospectOnly, ListingMapper.APPROVED_PRIMARY_SIGNING)
+                .notExists(prospectOnly, ListingMapper.UNRESTORED_APPROVED_SIGNING)
+                .notExists(prospectOnly, ListingMapper.UNVERIFIED_SIGNING_FACTS);
         wrapper.eq(StringUtils.hasText(effective.districtCode()),
                 ListingEntity::getDistrictCode, effective.districtCode());
         wrapper.like(StringUtils.hasText(effective.communityName()),

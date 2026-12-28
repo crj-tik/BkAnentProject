@@ -102,6 +102,7 @@ abstract class ListingRegistrationHttpFixture extends ListingApplicationH2Fixtur
                 session.getMapper(ListingPriceRecordMapper.class), history, receipts, customer, assets,
                 privateInfo, tx.getTransactionManager(), session.getMapper(ListingCorrectionRecordMapper.class));
         org.springframework.test.util.ReflectionTestUtils.setField(rawManagement,"physicalJdbc",jdbc);
+        org.springframework.test.util.ReflectionTestUtils.setField(rawManagement,"actualViewingHistory",new com.bkanent.listing.service.ListingActualViewingEligibility(jdbc));
         management=transactional(rawManagement);
         authority = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var ingress = new ListingAuthorizationProperties();

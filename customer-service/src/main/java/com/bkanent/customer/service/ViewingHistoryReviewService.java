@@ -405,7 +405,8 @@ public class ViewingHistoryReviewService {
         return r!=null && r.requestId()!=null && r.listingId()==listing && r.occurredMs()==occurred && r.listingVersion()>=0
                 && (exactVersion==null || exactVersion.equals(r.listingVersion()))
                 && (r.disposition()==Disposition.ON_SALE_AT_CHECK || r.disposition()==Disposition.BEFORE_SIGNING_APPROVAL
-                     || r.disposition()==Disposition.SIGNING_APPROVAL_DAY || r.disposition()==Disposition.AFTER_SIGNING_APPROVAL_DAY_ANOMALY);
+                     || r.disposition()==Disposition.SIGNING_APPROVAL_DAY || r.disposition()==Disposition.AFTER_SIGNING_APPROVAL_DAY_ANOMALY
+                     || r.disposition()==Disposition.RELISTED_GAP_VIEWING);
     }
 
     private Ordinary checkOrdinaryCorrection(Submit command,List<Source> checked,UUID existing,long actor,long broker,boolean lock) {

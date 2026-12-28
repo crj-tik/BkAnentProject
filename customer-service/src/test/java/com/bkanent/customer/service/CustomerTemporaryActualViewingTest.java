@@ -161,9 +161,11 @@ class CustomerTemporaryActualViewingTest {
 
         assertThat(data(mvc.perform(signed("POST", url, after, 21, 41, WRITES))
                 .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store")).andReturn()))
-                .isEqualTo(json.readTree("{\"reasonStatus\":\"REASON_REQUIRED\"}"));
+                .isEqualTo(json.readTree("{\"reasonStatus\":\"REASON_REQUIRED\",\"timeBasis\":\"AFTER_SIGNING_APPROVAL_DAY_ANOMALY\",\"businessCountEligible\":false}"));
         mvc.perform(signed("POST", url, precheckBody(11, 5, cutoff.minusMillis(1)), 21, 41, WRITES))
-                .andExpect(status().isOk()).andExpect(jsonPath("$.data.reasonStatus").value("REASON_NOT_REQUIRED"));
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.reasonStatus").value("REASON_NOT_REQUIRED"))
+                .andExpect(jsonPath("$.data.timeBasis").value("SIGNING_APPROVAL_DAY"))
+                .andExpect(jsonPath("$.data.businessCountEligible").value(true));
         mvc.perform(signed("POST", url, precheckBody(11, 4, cutoff), 21, 41, WRITES)).andExpect(status().isConflict());
 
         source = (request, envelope, authorization) -> { throw new RagException(RagErrorCode.FORBIDDEN); };
@@ -556,6 +558,64 @@ class CustomerTemporaryActualViewingTest {
         }
         System.out.println("TEMPORARY_ACTUAL_VIEWING_DUBBO_REHEARSAL_OK");
         System.out.println("TEMPORARY_VIEWING_FEEDBACK_DUBBO_REHEARSAL_OK");
+    }
+
+    @Test
+    @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named="actualViewingDubboRehearsal",matches="true")
+    void nativeBeijingBoundaryRequiresReasonAndDoesNotCountAnomaly(@org.junit.jupiter.api.io.TempDir Path work) throws Exception {
+        feedbackClock.set(Instant.now());
+        jdbc.update("UPDATE customer_temporary_buyer_owner SET owner_user_id=123 WHERE buyer_ref=?",OWN);
+        try(var authority=ActualViewingDubboRehearsal.startDirect(work,keys,SECRET)){
+            source=authority.rpc();
+            var cutoff=Instant.ofEpochMilli(authority.step("approve-at-beijing-boundary","boundary"));
+            String precheck=path(OWN)+"/anomaly-precheck";
+            mvc.perform(signed("POST",precheck,precheckBody(11,5,cutoff.minusMillis(1)),123,41,WRITES))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.timeBasis").value("SIGNING_APPROVAL_DAY"))
+                .andExpect(jsonPath("$.data.businessCountEligible").value(true));
+            mvc.perform(signed("POST",precheck,precheckBody(11,5,cutoff),123,41,WRITES))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.reasonStatus").value("REASON_REQUIRED"))
+                .andExpect(jsonPath("$.data.timeBasis").value("AFTER_SIGNING_APPROVAL_DAY_ANOMALY"))
+                .andExpect(jsonPath("$.data.businessCountEligible").value(false));
+            mvc.perform(signed("POST",path(OWN),command("native-missing-reason",item(11,5,cutoff)),123,41,WRITES))
+                .andExpect(status().isBadRequest());
+            var abnormal=new java.util.HashMap<>(item(11,5,cutoff));abnormal.put("anomalyReason","合成北京次日误到场");
+            String body=command("native-boundary-item",abnormal,item(12,5,cutoff));
+            var receipt=data(mvc.perform(signed("POST",path(OWN),body,123,41,WRITES)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items[0].timeBasis").value("AFTER_SIGNING_APPROVAL_DAY_ANOMALY"))
+                .andExpect(jsonPath("$.data.items[0].businessCountEligible").value(false))
+                .andExpect(jsonPath("$.data.items[1].timeBasis").value("ON_SALE_AT_CHECK"))
+                .andExpect(jsonPath("$.data.items[1].businessCountEligible").value(true)).andReturn());
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM customer_temporary_actual_viewing_item WHERE business_count_eligible=1",Long.class)).isOne();
+            // 实际 Listing 原批准终止后，无复挂牌时同一版本也不得登记新的发生时点。
+            var ended=Instant.ofEpochMilli(authority.step("terminate","terminated"));
+            mvc.perform(signed("POST",precheck,precheckBody(11,5,ended),123,41,WRITES)).andExpect(status().isConflict());
+            var forbidden=new java.util.HashMap<>(item(11,5,ended));forbidden.put("anomalyReason","不能绕过复挂牌");
+            mvc.perform(signed("POST",path(OWN),command("native-unrestored",forbidden),123,41,WRITES))
+                .andExpect(status().isConflict());
+            assertThat(count("trip")).isOne();
+            assertThat(authority.step("relist","relisted")).isEqualTo(7);
+            mvc.perform(signed("POST",precheck,precheckBody(11,5,ended),123,41,WRITES)).andExpect(status().isConflict());
+            mvc.perform(signed("POST",precheck,precheckBody(11,7,ended),123,41,WRITES)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.timeBasis").value("RELISTED_GAP_VIEWING"))
+                .andExpect(jsonPath("$.data.businessCountEligible").value(true))
+                .andExpect(jsonPath("$.data.reasonStatus").value("REASON_NOT_REQUIRED"));
+            String late=command("native-gap-after-relist",item(11,7,ended));
+            var accepted=data(mvc.perform(signed("POST",path(OWN),late,123,41,WRITES)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items[0].timeBasis").value("RELISTED_GAP_VIEWING"))
+                .andExpect(jsonPath("$.data.items[0].businessCountEligible").value(true))
+                .andExpect(jsonPath("$.data.items[0].occurredAt").value(ended.toString())).andReturn());
+            mvc.perform(signed("POST",precheck,precheckBody(11,7,cutoff),123,41,WRITES)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.timeBasis").value("AFTER_SIGNING_APPROVAL_DAY_ANOMALY"));
+            assertThat(data(mvc.perform(signed("GET",path(OWN)+"/"+receipt.path("tripId").asText(),"",123,41,READS))
+                .andExpect(status().isOk()).andReturn())).isEqualTo(receipt);
+            authority.stop();
+            assertThat(data(mvc.perform(signed("POST",path(OWN),body,123,41,WRITES)).andExpect(status().isOk()).andReturn())).isEqualTo(receipt);
+            assertThat(data(mvc.perform(signed("POST",path(OWN),late,123,41,WRITES)).andExpect(status().isOk()).andReturn())).isEqualTo(accepted);
+            assertThat(count("trip")).isEqualTo(2);
+            assertThat(count("item")).isEqualTo(3);
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM customer_temporary_actual_viewing_item WHERE business_count_eligible=1",Long.class)).isEqualTo(2);
+        }
+        System.out.println("BEIJING_ACTUAL_VIEWING_DUBBO_REHEARSAL_OK");
     }
 
     private static ListingActualViewingRpcService.Result accepted(ListingDirectActualViewingCheckRequest request, long version) {
