@@ -42,6 +42,27 @@ class ViewingHistoryAuthorityClientConfiguration {
     }
 }
 
+/** 正式调用采用既有 Auth authorization RPC，不复用回环指定用户的隔离地址。 */
+@Configuration(proxyBeanMethods=false)
+@Profile("!viewing-history-rehearsal")
+@ConditionalOnProperty(prefix="customer.viewing-history",name="enabled",havingValue="true")
+class ViewingHistoryLiveAuthorityConfiguration {
+    @DubboReference(group="authorization",version="1.0",check=false,retries=0,timeout=2000,
+            parameters={"serialization=fastjson2ctor"})
+    private AuthAuthorizationRpcService rpc;
+
+    @Bean
+    ViewingHistoryAuthorityClient liveHistoryAuthority(CustomerAuthorizationProperties properties,Environment env) {
+        String prefix="customer.viewing-history.";
+        if(!properties.isEnabled())throw new IllegalStateException("正式历史实看必须由已启用的签名入口办理");
+        return new ViewingHistoryAuthorityClient((r,p)->rpc.checkCustomerViewingHistory(r,p),
+                env.getRequiredProperty(prefix+"caller-key-id"),
+                ServiceIdentityCrypto.loadPrivateKey(Path.of(env.getRequiredProperty(prefix+"caller-private-key-file"))),
+                properties.getAuthorityPublicKeys().entrySet().stream().collect(Collectors.toUnmodifiableMap(
+                        Map.Entry::getKey,e->ServiceIdentityCrypto.decodePublicKey(e.getValue()))),Clock.systemUTC());
+    }
+}
+
 final class ViewingHistoryAuthorityClient {
     private final ViewingHistoryReviewProof.Rpc rpc;
     private final String id;

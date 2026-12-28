@@ -27,10 +27,8 @@ public class CustomerOwnViewingMonthService {
         AuthzRequestScope.requireOperation(CustomerActualViewingService.READ);
         AuthzRequestScope.requireOperation(CustomerTemporaryBuyerService.READ);
         var now=Instant.now();long actor=AuthzRequestScope.actorId(),broker=AuthzRequestScope.requireBrokerIdentity();
-        if(!isolatedHistory) return summarize(now,actor,broker);
         Long company=AuthzRequestScope.businessIdentity(com.bkanent.common.authz.AuthzContract.COMPANY_IDENTITY);
-        if(company==null || company<=0) throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.PERMISSION_DENIED);
-        return summarize(jdbc,YearMonth.from(now.atZone(BEIJING)),now,actor,broker,company);
+        return summarize(jdbc,YearMonth.from(now.atZone(BEIJING)),now,actor,broker,company!=null&&company>0?company:null);
     }
 
     Summary summarize(Instant asOf, long actor, long broker) {
@@ -64,6 +62,25 @@ public class CustomerOwnViewingMonthService {
         return found;
     }
 
+
+    @Transactional(readOnly=true)
+    public ReportPage monthVersions(String text,String before,int limit) {
+        AuthzRequestScope.requireOperation(CustomerActualViewingService.READ);
+        AuthzRequestScope.requireOperation(CustomerTemporaryBuyerService.READ);
+        if(!isolatedHistory)throw denied();
+        String period=requirePriorMonth(text,Instant.now()).toString();
+        if(before==null || limit<1 || limit>50)throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.INVALID_ARGUMENT);
+        long cursor=Long.MAX_VALUE;
+        if(!before.isEmpty())try {
+            if(!before.matches("[1-9][0-9]{0,18}"))throw new NumberFormatException();
+            cursor=Long.parseLong(before);
+        }catch(NumberFormatException invalid){throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.INVALID_ARGUMENT);}
+        var rows=ViewingMonthReportVersions.page(jdbc,reportCompany(),AuthzRequestScope.actorId(),AuthzRequestScope.requireBrokerIdentity(),period,cursor,limit+1);
+        var items=rows.subList(0,Math.min(rows.size(),limit));
+        return new ReportPage(java.util.List.copyOf(items),rows.size()>limit?Long.toString(items.get(items.size()-1).version()):null);
+    }
+    public record ReportPage(java.util.List<ReportVersion> items,String nextBefore) {}
+
     private static YearMonth requirePriorMonth(String text,Instant now) {
         final YearMonth month;
         try { if(text==null || !text.matches("[0-9]{4}-[0-9]{2}")) throw new java.time.DateTimeException("month");month=YearMonth.parse(text); }
@@ -90,13 +107,16 @@ public class CustomerOwnViewingMonthService {
         // 历史批准仅向原发生月追加可信逐套事实，不单开一套计数或报告平台。
         String additional = company == null ? "" : """
                   UNION ALL
-                  SELECT c.case_id,2,1
+                  SELECT c.case_id,2,CASE
+                    WHEN h.counted_day_class IN ('ON_SALE_AT_CHECK','BEFORE_SIGNING_APPROVAL','SIGNING_APPROVAL_DAY') THEN 1
+                    WHEN h.counted_day_class='AFTER_SIGNING_APPROVAL_DAY_ANOMALY' THEN 0
+                    ELSE NULL END
                   FROM customer_viewing_history_sealed_item h
                   JOIN customer_viewing_history_case c ON c.case_id=h.case_id AND c.revision_no=h.revision_no
                   WHERE c.record_state='SEALED' AND h.company_id=? AND c.broker_actor=? AND c.broker_id=? AND h.business_month=?
                 """;
         // 待审、退回和批准都排除原行程旧贡献；是否计入新月份以已封存的逐套事实为准。
-        String moved = company==null?"":"""
+        String moved = """
             AND NOT EXISTS (SELECT 1 FROM customer_viewing_history_month_correction m
                 WHERE m.original_trip_id=t.trip_id AND m.original_kind='%s')
             """;

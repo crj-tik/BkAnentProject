@@ -263,7 +263,7 @@ def main() -> None:
     # 这些事实表允许向后兼容的 nullable 扩列；真实 MySQL 夹具须显式列旧字段，不能依赖当前列数。
     source = (ROOT / "scripts/deploy/check-isolated-mysql-init.sh").read_text(encoding="utf-8")
     implicit = re.search(r"(?i)\bINSERT\s+(?:IGNORE\s+)?INTO\s+(?:bk_customer\.)?"
-                         r"customer_(?:(?:temporary_)?actual_viewing_(?:item|feedback)|viewing_lifecycle_event)\s*VALUES\b", source)
+                         r"customer_(?:(?:temporary_)?actual_viewing_(?:item|feedback)|viewing_lifecycle_event|viewing_history_[a-z_]+)\s*VALUES\b", source)
     if implicit:
         fail("viewing fixture must use explicit columns after additive migrations: " + implicit.group())
     print("OK: viewing fixture uses explicit columns for versioned actual facts and feedback")

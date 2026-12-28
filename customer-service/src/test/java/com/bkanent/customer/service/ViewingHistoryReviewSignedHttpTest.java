@@ -103,13 +103,13 @@ class ViewingHistoryReviewSignedHttpTest {
                         Set.of(request.target().rpcOperation()),Map.of("customer-history",service.getPublic()),now);
                 request.requireOriginal(now);
                 long who=Long.parseLong(request.ingress().context().actorId());
-                if(request.target().phase()==ViewingHistoryReviewProof.Phase.REVIEW && who!=30L)
+                if((request.target().phase()==ViewingHistoryReviewProof.Phase.REVIEW || request.target().phase()==ViewingHistoryReviewProof.Phase.READ_REVIEW || request.target().queue()) && who!=30L)
                     throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
                 if(request.target().anomaly() && who!=32L) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
                 var source=new ListingRegistrationDayStoreReceipt.Store(71,881,1881,1);
                 var work=new ListingRegistrationDayStoreReceipt.Store(72,882,1882,1);
                 var days=request.target().occurrences().stream().map(t->new ViewingHistoryReviewProof.Day(t,source,work)).toList();
-                return ViewingHistoryReviewProof.Receipt.issue(request,caller,who,50,request.target().anomaly()?881:882,days,now,"auth-history",authority.getPrivate());
+                return ViewingHistoryReviewProof.Receipt.issue(request,caller,who,50,request.target().anomaly()?881:882,days,request.target().queue()?List.of(new ViewingHistoryReviewProof.BrokerRef(21,41)):List.of(),now,"auth-history",authority.getPrivate());
             },"customer-history",service.getPrivate(),Map.of("auth-history",authority.getPublic()),Clock.systemUTC());
             var formal=new ListingActualViewingClient("test","test-local-listing-fenced-reads-only");
             var temporary=new ListingDirectActualViewingClient("test","test-local-listing-fenced-reads-only");
@@ -163,6 +163,20 @@ class ViewingHistoryReviewSignedHttpTest {
                     .andExpect(status().isConflict());
             String id=json.readTree(mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",base,source,21,broker,submit))
                     .andExpect(status().isOk()).andExpect(jsonPath("$.data.state").value("PENDING")).andReturn().getResponse().getContentAsString()).at("/data/caseId").asText();
+            String ownMaterial=base+"/"+id+"/material",reviewMaterial=base+"/"+id+"/review-material";
+            mvc.perform(CustomerSignedHttpFixture.signed(gateway,"GET",base+"/mine?limit=1","",21,broker,summary))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.data.items[0].caseInfo.caseId").value(id));
+            mvc.perform(CustomerSignedHttpFixture.signed(gateway,"GET",base+"/review?limit=1","",30,manager,review))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.data.items[0].caseInfo.caseId").value(id));
+            mvc.perform(CustomerSignedHttpFixture.signed(gateway,"GET",base+"/review","",31,other,review)).andExpect(status().isForbidden());
+            mvc.perform(CustomerSignedHttpFixture.signed(gateway,"GET",base+"/review","",21,broker,summary)).andExpect(status().isForbidden());
+            mvc.perform(CustomerSignedHttpFixture.signed(gateway,"GET",reviewMaterial,"",30,manager,review))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.data.canReview").value(true))
+                    .andExpect(jsonPath("$.data.material.items[0].attributedStore").value("881"))
+                    .andExpect(jsonPath("$.data.material.items[0].workingStore").value("882"))
+                    .andExpect(jsonPath("$.data.material.items[0].listingReceipt").doesNotExist());
+            mvc.perform(CustomerSignedHttpFixture.signed(gateway,"GET",reviewMaterial,"",31,other,review)).andExpect(status().isForbidden());
+            mvc.perform(CustomerSignedHttpFixture.signed(gateway,"GET",ownMaterial,"",30,manager,summary)).andExpect(status().isForbidden());
             String monthPath=base+"/mine/months/"+month;
             String versions=monthPath+"/versions/";
             mvc.perform(CustomerSignedHttpFixture.signed(gateway,"GET",versions+"latest","",21,broker,summary)).andExpect(status().isForbidden());
@@ -173,6 +187,11 @@ class ViewingHistoryReviewSignedHttpTest {
             mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",decision,returned,31,other,review)).andExpect(status().isForbidden());
             mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",decision,returned,30,manager,review)).andExpect(status().isOk())
                     .andExpect(jsonPath("$.data.state").value("RETURNED"));
+            var ownReadWrite=List.of(CustomerActualViewingService.READ,CustomerTemporaryBuyerService.READ,ViewingHistoryReviewProof.SUBMIT);
+            mvc.perform(CustomerSignedHttpFixture.signed(gateway,"GET",ownMaterial,"",21,broker,ownReadWrite))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.data.canResubmit").value(true));
+            mvc.perform(CustomerSignedHttpFixture.signed(gateway,"GET",base+"/review","",30,manager,review))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.data.items.length()").value(0));
             var revised=source.replace("formal-1","formal-2").replace("\"expectedRevision\":0","\"expectedRevision\":1").replace("原说明","修订说明");
             mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",base+"/"+id+"/resubmit",revised,21,broker,submit)).andExpect(status().isOk())
                     .andExpect(jsonPath("$.data.revision").value(2));
@@ -206,12 +225,12 @@ class ViewingHistoryReviewSignedHttpTest {
                 """.formatted(temp,when+800);
             jdbc.update("INSERT INTO customer_temporary_actual_viewing_trip(trip_id,temporary_buyer_ref,broker_id,owner_user_id) VALUES(?,?,41,21)",arrived,temp);
             jdbc.update("INSERT INTO customer_temporary_actual_viewing_item(trip_id,listing_id,time_basis,anomaly_reason,occurred_ms,business_count_eligible) VALUES(?,80,'ON_SALE_AT_CHECK',NULL,?,1)",arrived,when+800);
-            mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",base,temporaryInput,21,broker,List.of(ViewingHistoryReviewProof.SUBMIT,"listing.read")))
+            mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",base,temporaryInput,21,broker,List.of(ViewingHistoryReviewProof.SUBMIT,CustomerTemporaryBuyerService.READ,"listing.read")))
                     .andExpect(status().isConflict());
             jdbc.update("DELETE FROM customer_temporary_actual_viewing_item WHERE trip_id=?",arrived);
             jdbc.update("DELETE FROM customer_temporary_actual_viewing_trip WHERE trip_id=?",arrived);
             String tmpId=json.readTree(mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",base,temporaryInput,21,broker,
-                    List.of(ViewingHistoryReviewProof.SUBMIT,"listing.read"))).andExpect(status().isOk()).andReturn().getResponse().getContentAsString()).at("/data/caseId").asText();
+                    List.of(ViewingHistoryReviewProof.SUBMIT,CustomerTemporaryBuyerService.READ,"listing.read"))).andExpect(status().isOk()).andReturn().getResponse().getContentAsString()).at("/data/caseId").asText();
             mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",base+"/"+tmpId+"/decision",approve.replace("approve-2","temp-approve").replace("\"expectedRevision\":2","\"expectedRevision\":1"),30,manager,review))
                     .andExpect(status().isOk()).andExpect(jsonPath("$.data.state").value("SEALED"));
             mvc.perform(CustomerSignedHttpFixture.signed(gateway,"GET",monthPath,"",21,broker,summary)).andExpect(status().isOk())
@@ -270,12 +289,12 @@ class ViewingHistoryReviewSignedHttpTest {
             mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",base,moveFormal.deepCopy().put("correctionReason"," ").toString(),21,broker,submit))
                     .andExpect(status().isBadRequest());
             jdbc.update("UPDATE customer_temporary_actual_viewing_item SET business_count_eligible=NULL WHERE trip_id=?",tTrip);
-            mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",base,moveTemp.toString(),21,broker,submit)).andExpect(status().isConflict());
+            mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",base,moveTemp.toString(),21,broker,tempWrite)).andExpect(status().isConflict());
             jdbc.update("UPDATE customer_temporary_actual_viewing_item SET business_count_eligible=1 WHERE trip_id=?",tTrip);
             String movedF=json.readTree(mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",base,moveFormal.toString(),21,broker,submit))
                     .andExpect(status().isOk()).andExpect(jsonPath("$.data.recordedMs").value(recorded)).andReturn().getResponse().getContentAsString()).at("/data/caseId").asText();
             // 真实临客房源证据是另一个授权动作，只有历史补录权限不能替代原房源读取。
-            mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",base,moveTemp.toString(),21,broker,submit)).andExpect(status().isForbidden());
+            mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",base,moveTemp.toString(),21,broker,List.of(ViewingHistoryReviewProof.SUBMIT,CustomerTemporaryBuyerService.READ))).andExpect(status().isForbidden());
             String movedT=json.readTree(mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",base,moveTemp.toString(),21,broker,tempWrite))
                     .andExpect(status().isOk()).andExpect(jsonPath("$.data.recordedMs").value(recorded)).andReturn().getResponse().getContentAsString()).at("/data/caseId").asText();
             mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",base,moveFormal.deepCopy().put("requestId","not-a-second-case").toString(),21,broker,submit))
@@ -422,6 +441,85 @@ class ViewingHistoryReviewSignedHttpTest {
             assertEquals(1,readonly.queryForObject("SELECT COUNT(*) FROM rehearsal_temporary_viewing_anomaly_origin WHERE trip_id=? AND listing_id=82 AND company_id=50",Integer.class,aT));
             System.out.println("SIGNED_EXACT_ANOMALY_FORMAL_TEMPORARY_SOURCE_AND_MANAGER_PHYSICAL_COLD_OK");
             System.out.println("SIGNED_MONTH_CORRECTION_FORMAL_TEMPORARY_PENDING_ZERO_REPORT_FEEDBACK_GUARD_COLD_OK");
+            // 旧报告、历史确切版本与封存后同一事件说明必须保持不变。
+            mvc.perform(CustomerSignedHttpFixture.signed(gateway,"GET",ownMaterial+"?revision=1","",21,broker,ownReadWrite))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.data.materialRevision").value(1))
+                    .andExpect(jsonPath("$.data.caseInfo.revision").value(2)).andExpect(jsonPath("$.data.canResubmit").value(false))
+                    .andExpect(jsonPath("$.data.canAnnotate").value(false)).andExpect(jsonPath("$.data.material.items[0].concerns").value("原说明"));
+            mvc.perform(CustomerSignedHttpFixture.signed(gateway,"GET",monthPath+"/versions?limit=1","",21,broker,summary))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.data.items[0].version").value(5)).andExpect(jsonPath("$.data.nextBefore").value("5"));
+            String notePath=base+"/"+id+"/problem-notes";
+            String noteBody="{\"requestId\":\"history-note-one\",\"expectedRevision\":2,\"listingId\":77,\"reason\":\"封存问题说明\"}";
+            String firstNote=mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",notePath,noteBody,21,broker,ownReadWrite))
+                    .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+            assertEquals(json.readTree(firstNote).path("data"),json.readTree(mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",notePath,noteBody,21,broker,ownReadWrite))
+                    .andExpect(status().isOk()).andReturn().getResponse().getContentAsString()).path("data"));
+            mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",notePath,noteBody.replace("封存问题说明","不同说明"),21,broker,ownReadWrite)).andExpect(status().isConflict());
+            mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",notePath,noteBody,30,manager,review)).andExpect(status().isForbidden());
+            mvc.perform(CustomerSignedHttpFixture.signed(gateway,"GET",ownMaterial,"",21,broker,ownReadWrite)).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.problemNotes.length()").value(1)).andExpect(jsonPath("$.data.caseInfo.revision").value(2));
+            assertEquals(latest,report(mvc,gateway,json,versions+"latest",21,broker,summary));
+            assertEquals(0,jdbc.queryForObject("SELECT COUNT(*) FROM customer_viewing_effective_time WHERE source_kind='HISTORY'",Integer.class));
+            // 历史异常必须提供原因，审批封存后只增加异常数。
+            var anomalyHistory=json.createObjectNode().put("requestId","history-anomaly-review").put("expectedRevision",0)
+                    .put("buyerKind","FORMAL").put("buyerRef","9").put("actualConfirmed",true);
+            anomalyHistory.putArray("items").addObject().put("inquiryId",112).put("occurredMs",when+500).put("rating",4)
+                    .put("anomalyReason","真实历史签约次日异常");
+            String ah=json.readTree(mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",base,anomalyHistory.toString(),21,broker,submit))
+                    .andExpect(status().isOk()).andReturn().getResponse().getContentAsString()).at("/data/caseId").asText();
+            mvc.perform(CustomerSignedHttpFixture.signed(gateway,"GET",base+"/"+ah+"/review-material","",30,manager,review)).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.material.items[0].rating").value(4)).andExpect(jsonPath("$.data.material.items[0].businessCountEligible").value(false));
+            mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",base+"/"+ah+"/decision",approve.replace("approve-2","history-anomaly-approve").replace("\"expectedRevision\":2","\"expectedRevision\":1"),30,manager,review))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.data.state").value("SEALED"));
+            mvc.perform(CustomerSignedHttpFixture.signed(gateway,"GET",monthPath,"",21,broker,summary)).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.eligibleTrips").value(4)).andExpect(jsonPath("$.data.eligibleListings").value(4))
+                    .andExpect(jsonPath("$.data.anomalyListings").value(2));
+            assertEquals(v1,report(mvc,gateway,json,versions+"1",21,broker,summary));
+            // 20套是当前普通行程的上限，历史整单必须与它一致，不能沿用旧隔离10套。
+            var big=json.createObjectNode().put("requestId","history-twenty").put("expectedRevision",0).put("buyerKind","TEMPORARY")
+                    .put("buyerRef",temp).put("actualConfirmed",true);
+            var twenty=big.putArray("items");
+            for(int i=0;i<20;i++)twenty.addObject().put("listingId",900+i).put("listingVersion",4).put("occurredMs",when+1200+i);
+            String largeId=json.readTree(mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",base,big.toString(),21,broker,
+                    List.of(ViewingHistoryReviewProof.SUBMIT,CustomerTemporaryBuyerService.READ,"listing.read"))).andExpect(status().isOk())
+                    .andReturn().getResponse().getContentAsString()).at("/data/caseId").asText();
+            mvc.perform(CustomerSignedHttpFixture.signed(gateway,"GET",base+"/"+largeId+"/review-material","",30,manager,review)).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.material.items.length()").value(20));
+            // 真实普通入口整单20套，改月使用每套现行精确版本，仍保留原版4及原发生月回执。
+            var batch=json.createObjectNode().put("requestId","ordinary-twenty-before-move");
+            var batchItems=batch.putArray("items");
+            for(int i=0;i<20;i++)batchItems.addObject().put("listingId",1000+i).put("expectedListingVersion",4)
+                    .put("occurredAt",Instant.ofEpochMilli(originalWhen).toString()).put("rating",3);
+            String sourceTrip=json.readTree(mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",originalTemp,batch.toString(),21,broker,tempWrite))
+                    .andExpect(status().isOk()).andReturn().getResponse().getContentAsString()).at("/data/tripId").asText();
+            long batchRecorded=jdbc.queryForObject("SELECT recorded_ms FROM customer_temporary_actual_viewing_trip WHERE trip_id=?",Long.class,sourceTrip);
+            var batchMove=json.createObjectNode().put("requestId","move-entire-twenty").put("expectedRevision",0).put("buyerKind","TEMPORARY")
+                    .put("buyerRef",temp).put("actualConfirmed",true).put("sourceTripId",sourceTrip).put("sourceRecordedMs",batchRecorded)
+                    .put("correctionReason","整趟日期确实录错");
+            var dst=batchMove.putArray("items");
+            for(int i=0;i<20;i++)dst.addObject().put("listingId",1000+i).put("listingVersion",5).put("occurredMs",when+2200+i);
+            mvc.perform(CustomerSignedHttpFixture.signed(gateway,"GET",currentMonth,"",21,broker,summary)).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.eligibleListings").value(20));
+            String batchCase=json.readTree(mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",base,batchMove.toString(),21,broker,tempWrite))
+                    .andExpect(status().isOk()).andReturn().getResponse().getContentAsString()).at("/data/caseId").asText();
+            mvc.perform(CustomerSignedHttpFixture.signed(gateway,"GET",currentMonth,"",21,broker,summary)).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.eligibleListings").value(0));
+            mvc.perform(CustomerSignedHttpFixture.signed(gateway,"GET",base+"/"+batchCase+"/review-material","",30,manager,review)).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.material.items.length()").value(20)).andExpect(jsonPath("$.data.material.items[0].rating").value(3))
+                    .andExpect(jsonPath("$.data.material.items[0].version").value("5"));
+            mvc.perform(CustomerSignedHttpFixture.signed(gateway,"GET",originalTemp+"/"+sourceTrip,"",21,broker,summary)).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.historyCaseId").value(batchCase)).andExpect(jsonPath("$.data.historyState").value("PENDING"));
+            String approveTwenty=approve.replace("approve-2","history-twenty-approve").replace("\"expectedRevision\":2","\"expectedRevision\":1");
+            mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",base+"/"+batchCase+"/decision",approveTwenty,30,manager,review))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.data.state").value("SEALED"));
+            assertEquals(20,jdbc.queryForObject("SELECT COUNT(*) FROM customer_temporary_actual_viewing_item WHERE trip_id=? AND verified_listing_version=4",Integer.class,sourceTrip));
+            mvc.perform(CustomerSignedHttpFixture.signed(gateway,"GET",monthPath,"",21,broker,summary)).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.eligibleTrips").value(5)).andExpect(jsonPath("$.data.eligibleListings").value(24))
+                    .andExpect(jsonPath("$.data.anomalyListings").value(2));
+            mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",base+"/"+batchCase+"/decision",approveTwenty,30,manager,review))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.data.state").value("SEALED"));
+            assertEquals(20,jdbc.queryForObject("SELECT COUNT(*) FROM customer_viewing_history_sealed_item WHERE case_id=?",Integer.class,batchCase));
+            System.out.println("HISTORY_CURRENT_QUEUE_EXACT_MATERIAL_20_ITEMS_PROBLEM_NOTE_ANOMALY_REPORT_OK");
         } finally { /* 每次事务通信释放，夹具销毁由本次隔离测试管理。 */ }
     }
 

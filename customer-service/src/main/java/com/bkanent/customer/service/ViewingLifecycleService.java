@@ -47,7 +47,7 @@ public class ViewingLifecycleService {
     @org.springframework.beans.factory.annotation.Autowired(required=false)
     void useIsolatedHistory(ViewingHistoryReviewService service) { this.historical=service; }
 
-    public enum SourceKind { FORMAL,TEMPORARY }
+    public enum SourceKind { FORMAL,TEMPORARY,HISTORY }
     public enum EventKind { TIME_CORRECTION,PROBLEM_NOTE }
 
     public record Target(SourceKind sourceKind,String buyer,UUID tripId,long listing) {
@@ -59,7 +59,7 @@ public class ViewingLifecycleService {
     public record Current(SourceKind sourceKind,String buyerId,String buyerRef,UUID tripId,String listingId,
                           String sourceInquiryId,String verifiedListingVersion,Instant recordedAt,Instant originalOccurredAt,
                           Instant occurredAt,long version,String timeBasis,Boolean businessCountEligible,String anomalyReason,
-                          boolean sealed,Instant sealedAt,boolean canCorrect,boolean canAnnotate) {}
+                          boolean sealed,Instant sealedAt,boolean canCorrect,boolean canAnnotate,UUID historyCaseId,String historyState,String historyBusinessMonth) {}
     public record Event(UUID eventId,SourceKind sourceKind,String buyerId,String buyerRef,UUID tripId,String listingId,
                         long eventNo,EventKind kind,long previousVersion,long version,Instant previousOccurredAt,Instant occurredAt,
                         String reason,String anomalyReason,Instant recordedAt,Instant eventAt,String actorUserId,
@@ -84,6 +84,7 @@ public class ViewingLifecycleService {
             boolean listingRead=target.sourceKind()==SourceKind.FORMAL || AuthzRequestScope.hasOperation("listing.read")
                     || AuthzRequestScope.hasOperation("listing.read.all");
             // 原月结束自动封存，无需定时任务先跑；历史纠正已有独立审批，普通入口不干预。
+            var moved=ViewingHistoryReviewService.moved(jdbc,target.sourceKind().name(),target.tripId());
             boolean correct=ownedWrite && listingRead && !s.historicalMove() && !sealed && s.state().eligible()!=null;
             boolean note=ownedWrite && !s.historicalMove() && sealed;
             AuthzRequestScope.requireOperation(CustomerActualViewingService.READ);
@@ -92,7 +93,7 @@ public class ViewingLifecycleService {
                     target.sourceKind()==SourceKind.TEMPORARY?s.original().listingVersion():null,
                     instant(s.original().recorded()),instant(s.original().occurred()),instant(s.state().occurred()),
                     s.state().version(),s.state().basis(),s.state().eligible(),s.state().anomaly(),sealed,
-                    sealed?month(s.state().occurred()).plusMonths(1).atDay(1).atStartOfDay(BEIJING).toInstant():null,correct,note);
+                    sealed?month(s.state().occurred()).plusMonths(1).atDay(1).atStartOfDay(BEIJING).toInstant():null,correct,note,moved==null?null:moved.historyCaseId(),moved==null?null:moved.historyState(),moved==null?null:moved.historyBusinessMonth());
         });
     }
 
@@ -190,6 +191,11 @@ public class ViewingLifecycleService {
 
     private Event append(Target target,Caller caller,Snapshot snapshot,EventKind kind,long occurred,String basis,Boolean eligible,
                          String anomaly,String reason,String request,byte[] hash,Long proofVersion,String proofRequest,Instant now) {
+        return appendRecord(jdbc,target,caller,snapshot,kind,occurred,basis,eligible,anomaly,reason,request,hash,proofVersion,proofRequest,now);
+    }
+
+    private static Event appendRecord(JdbcTemplate jdbc,Target target,Caller caller,Snapshot snapshot,EventKind kind,long occurred,String basis,Boolean eligible,
+                         String anomaly,String reason,String request,byte[] hash,Long proofVersion,String proofRequest,Instant now) {
         // 原买方、原逐套和同源审核共锁；事件序号不取决于毫秒。问题说明不增加时间修订。
         long sequence=Objects.requireNonNull(jdbc.queryForObject("""
                 SELECT COALESCE(MAX(event_no),0) FROM customer_viewing_lifecycle_event
@@ -205,9 +211,38 @@ public class ViewingLifecycleService {
                 """,id,target.sourceKind().name(),target.tripId().toString(),target.listing(),sequence,kind.name(),snapshot.state().version(),
                 version,snapshot.original().recorded(),now.toEpochMilli(),snapshot.state().occurred(),occurred,basis,anomaly,eligible,
                 reason,caller.actor(),caller.broker(),request,hash,proofVersion,proofRequest);
-        Stored actual=byRequest(caller.actor(),request);
+        Stored actual=byRequest(jdbc,caller.actor(),request);
         if(actual==null)throw conflict();
         return replay(target,caller,actual,hash);
+    }
+
+
+    public record HistoricalProblem(UUID eventId,UUID caseId,String listingId,long version,Instant eventAt,String actorUserId,String reason) {}
+
+    static HistoricalProblem annotateHistory(JdbcTemplate jdbc,UUID id,long listing,long recorded,long occurred,long version,
+            String basis,Boolean eligible,String anomaly,long actor,long broker,String request,Long expected,String text) {
+        validKey(request,expected);
+        String note=reason(text,500);
+        if(expected!=version || listing<=0)throw conflict();
+        AuthzRequestScope.requireOperation(CustomerActualViewingService.WRITE);
+        Target target=new Target(SourceKind.HISTORY,"",id,listing);
+        Caller caller=new Caller(actor,broker);
+        var snapshot=new Snapshot(new Original(recorded,occurred,0,null,basis,eligible,anomaly),
+                new State(version,occurred,basis,eligible,anomaly),true);
+        byte[] hash=fingerprint(target,EventKind.PROBLEM_NOTE,version,0,note,null,null);
+        Stored prior=byRequest(jdbc,actor,request);
+        Event event=prior==null?appendRecord(jdbc,target,caller,snapshot,EventKind.PROBLEM_NOTE,occurred,basis,eligible,anomaly,note,
+                request,hash,null,null,Instant.now()):replay(target,caller,prior,hash);
+        return new HistoricalProblem(event.eventId(),id,Long.toString(listing),event.version(),event.eventAt(),event.actorUserId(),event.reason());
+    }
+
+    static List<HistoricalProblem> historicalProblems(JdbcTemplate jdbc,UUID id,long version) {
+        return jdbc.query("""
+            SELECT event_id,listing_id,time_version,event_ms,actor_user_id,reason FROM customer_viewing_lifecycle_event
+            WHERE source_kind='HISTORY' AND trip_id=? AND time_version=? AND event_kind='PROBLEM_NOTE'
+            ORDER BY event_ms,event_id
+            """,(r,n)->new HistoricalProblem(UUID.fromString(r.getString(1)),id,Long.toString(r.getLong(2)),r.getLong(3),
+                    Instant.ofEpochMilli(r.getLong(4)),Long.toString(r.getLong(5)),r.getString(6)),id.toString(),version);
     }
 
     private Event findReplay(Target target,Caller caller,String request,byte[] hash) {
@@ -225,7 +260,7 @@ public class ViewingLifecycleService {
     }
 
     private Snapshot snapshot(Target target,Caller caller,boolean lock) {
-        if(target==null || target.tripId()==null || target.listing()<=0)throw invalid();
+        if(target==null || target.sourceKind()==SourceKind.HISTORY || target.tripId()==null || target.listing()<=0)throw invalid();
         String suffix=lock?" FOR UPDATE":"";
         List<Integer> owner;
         String sql;
@@ -266,7 +301,7 @@ public class ViewingLifecycleService {
                 target.sourceKind().name(),target.tripId().toString(),target.listing());
         if(effective.size()>1)throw conflict();
         State state=effective.isEmpty()?new State(0,original.occurred(),original.basis(),original.eligible(),original.anomaly()):effective.get(0);
-        boolean move=historical!=null && historical.hasOrdinaryMonthCorrection(target.sourceKind().name(),target.tripId());
+        boolean move=ViewingHistoryReviewService.moved(jdbc,target.sourceKind().name(),target.tripId())!=null;
         return new Snapshot(original,state,move);
     }
 
@@ -304,7 +339,8 @@ public class ViewingLifecycleService {
         }
         return HexFormat.of().parseHex(com.bkanent.common.authz.AuthzCanonicalHash.bodyHash(bytes.toByteArray()));
     }
-    private Stored byRequest(long actor,String request) {
+    private Stored byRequest(long actor,String request) {return byRequest(jdbc,actor,request);}
+    private static Stored byRequest(JdbcTemplate jdbc,long actor,String request) {
         var rows=jdbc.query(SELECT+" WHERE actor_user_id=? AND request_id=?",STORED,actor,request);
         return rows.isEmpty()?null:rows.get(0);
     }

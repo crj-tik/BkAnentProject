@@ -1157,6 +1157,56 @@ SQL
     [ "$viewing_lifecycle" = "$(printf '2\n1\n1\n4\n0')" ] || { echo 'Viewing lifecycle effective time isolation probe failed' >&2; exit 1; }
     printf '%s\n' 'Verified viewing lifecycle latest correction per source and problem note isolation.'
 fi
+# 历史月审批同一事务中保留封存事实、原行程关联和报告版本；记录纯异常不会增加有效套数。
+if grep -Fxq 'customer-viewing-history-20261228-v1' <<<"$expected"; then
+    viewing_history="$(isolated_mysql <<'SQL'
+START TRANSACTION;
+SET @history_case = UUID();
+SET @trip = UUID();
+INSERT INTO bk_customer.customer_viewing_history_case
+(case_id,company_id,broker_actor,broker_id,buyer_kind,buyer_ref,recorded_ms,revision_no,record_state,sealed_ms)
+VALUES(@history_case,50,21,41,'FORMAL','9',300,2,'SEALED',400);
+INSERT INTO bk_customer.customer_viewing_history_revision(case_id,revision_no,business_month,material,digest,recorded_ms)
+VALUES(@history_case,1,'2025-11','{}',REPEAT('a',64),310),(@history_case,2,'2025-11','{}',REPEAT('b',64),320);
+INSERT INTO bk_customer.customer_viewing_history_month_correction(original_kind,original_trip_id,case_id,original_recorded_ms,original_digest)
+VALUES('FORMAL',@trip,@history_case,300,REPEAT('c',64));
+INSERT INTO bk_customer.customer_viewing_history_decision(case_id,revision_no,reviewer_id,reviewer_store_org,decided_ms,verdict,reason,signed_evidence_digest)
+VALUES(@history_case,1,30,882,330,'RETURN','核对',REPEAT('d',64)),(@history_case,2,30,882,400,'APPROVE',NULL,REPEAT('e',64));
+INSERT INTO bk_customer.customer_viewing_history_sealed_item
+(case_id,revision_no,ordinal_no,listing_id,company_id,occurred_store_org,business_month,occurred_ms,counted_day_class)
+VALUES(@history_case,2,1,71,50,881,'2025-11',100,'SIGNING_APPROVAL_DAY'),(@history_case,2,2,72,50,881,'2025-11',110,'AFTER_SIGNING_APPROVAL_DAY_ANOMALY');
+INSERT INTO bk_customer.customer_viewing_history_month_report_version
+(company_id,actor_id,broker_id,business_month,report_version,source_case_id,approval_revision,report_stage,calculated_ms,eligible_trips,eligible_listings,anomaly_listings,unclassified_listings)
+VALUES(50,21,41,'2025-11',1,@history_case,2,'BEFORE',400,0,0,0,0),(50,21,41,'2025-11',2,@history_case,2,'AFTER',400,1,1,1,0);
+SELECT COUNT(*) FROM bk_customer.customer_viewing_history_revision WHERE case_id=@history_case;
+SELECT COUNT(*) FROM bk_customer.customer_viewing_history_sealed_item WHERE case_id=@history_case AND occurred_store_org=881 AND counted_day_class='SIGNING_APPROVAL_DAY';
+SELECT COUNT(*) FROM bk_customer.customer_viewing_history_sealed_item WHERE case_id=@history_case AND counted_day_class='AFTER_SIGNING_APPROVAL_DAY_ANOMALY';
+SELECT COUNT(*) FROM bk_customer.customer_viewing_history_month_report_version WHERE source_case_id=@history_case AND ((report_version=1 AND eligible_listings=0) OR (report_version=2 AND eligible_listings=1 AND anomaly_listings=1));
+SELECT COUNT(*) FROM bk_customer.customer_viewing_history_month_correction WHERE case_id=@history_case AND original_trip_id=@trip;
+INSERT INTO bk_customer.customer_viewing_lifecycle_event
+(event_id,source_kind,trip_id,listing_id,event_no,event_kind,previous_version,time_version,recorded_ms,event_ms,
+ previous_occurred_ms,occurred_ms,time_basis,anomaly_reason,business_count_eligible,reason,actor_user_id,broker_id,
+ request_id,request_hash,proof_listing_version,proof_request_id)
+VALUES(UUID(),'HISTORY',@history_case,71,1,'PROBLEM_NOTE',2,2,300,500,100,100,'SIGNING_APPROVAL_DAY',NULL,1,
+ '合成封存问题说明',21,41,UUID(),UNHEX(SHA2(UUID(),256)),NULL,NULL);
+SELECT COUNT(*) FROM bk_customer.customer_viewing_lifecycle_event WHERE source_kind='HISTORY' AND trip_id=@history_case;
+SELECT COUNT(*) FROM bk_customer.customer_viewing_effective_time WHERE source_kind='HISTORY' AND trip_id=@history_case;
+ROLLBACK;
+SELECT COUNT(*) FROM bk_customer.customer_viewing_history_case WHERE case_id=@history_case;
+SQL
+)"
+    [ "$viewing_history" = "$(printf '2\n1\n1\n2\n1\n1\n0\n0')" ] || { echo 'Viewing history isolation probe failed' >&2; exit 1; }
+    printf '%s\n' 'Verified historical viewing seal, anomaly exclusion, original link, report versions and rollback.'
+fi
+if grep -Fxq 'customer-viewing-history-auth-20261228-v1' <<<"$expected"; then
+    viewing_history_role="$(isolated_mysql <<'SQL'
+SELECT COUNT(*) FROM bk_auth.auth_role_permission rp JOIN bk_auth.auth_role r ON r.id=rp.role_id WHERE rp.permission_code='customer.viewing.history.review' AND r.role_code='MANAGER';
+SELECT COUNT(*) FROM bk_auth.auth_role_permission rp JOIN bk_auth.auth_role r ON r.id=rp.role_id WHERE rp.permission_code='customer.viewing.history.review' AND r.role_code<>'MANAGER';
+SQL
+)"
+    [ "$viewing_history_role" = "$(printf '1\n0')" ] || { echo 'Viewing history explicit manager role probe failed' >&2; exit 1; }
+    printf '%s\n' 'Verified historical viewing review only assigned to manager role in fresh migration.'
+fi
 if grep -Fxq 'listing-temporary-appointment-auth-20261209-v1' <<<"$expected"; then
     temporary_appointments="$(isolated_mysql <<'SQL'
 START TRANSACTION;

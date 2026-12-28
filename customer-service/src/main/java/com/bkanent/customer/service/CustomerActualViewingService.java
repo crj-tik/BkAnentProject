@@ -141,7 +141,9 @@ public class CustomerActualViewingService {
         for (int i = 0; i < current.size(); i++) {
             var item = request.items().get(i);
             var source = current.get(i);
-            if(isolatedHistory!=null) isolatedHistory.requireNoShiftedOrdinaryRepeat(ViewingHistoryReviewService.BuyerKind.FORMAL,
+            if(isolatedHistory!=null)isolatedHistory.requireNoShiftedOrdinaryRepeat(ViewingHistoryReviewService.BuyerKind.FORMAL,
+                    actor,buyerId,source.listingId(),item.occurredAt().toEpochMilli());
+            else ViewingHistoryReviewService.requireNoShiftedOrdinaryRepeat(jdbc,ViewingHistoryReviewService.BuyerKind.FORMAL,
                     actor,buyerId,source.listingId(),item.occurredAt().toEpochMilli());
             jdbc.update("""
                     INSERT INTO customer_actual_viewing_item(trip_id,ordinal_no,listing_id,source_inquiry_id,checked_listing_version,
@@ -283,7 +285,7 @@ public class CustomerActualViewingService {
         }, (Object[]) trips);
         AuthzRequestScope.requireOperation(READ);
         var last = page.get(page.size() - 1);
-        return new History(page.stream().map(r -> trip(r, byTrip.getOrDefault(r.id(), List.of()))).toList(),
+        return new History(page.stream().map(r -> withHistory(trip(r, byTrip.getOrDefault(r.id(), List.of())))).toList(),
                 rows.size() > limit ? last.recorded() + "~" + last.id() : null);
     }
 
@@ -336,7 +338,8 @@ public class CustomerActualViewingService {
                 SELECT listing_id,source_inquiry_id,checked_listing_version,occurred_ms,intention,liked,concerns,next_step,trip_id,time_basis,anomaly_reason,rating
                 FROM customer_actual_viewing_item WHERE trip_id=? ORDER BY ordinal_no
                 """;
-        return trip(row,jdbc.query(sql,(item,n)->viewed(item,current),row.id()));
+        var original=trip(row,jdbc.query(sql,(item,n)->viewed(item,current),row.id()));
+        return current?withHistory(original):original;
     }
 
     private static Viewed viewed(java.sql.ResultSet item,boolean current) throws java.sql.SQLException {
@@ -431,7 +434,17 @@ public class CustomerActualViewingService {
                          String intention, String liked, String concerns, String nextStep,
                          String timeBasis, Boolean businessCountEligible, String anomalyReason, Integer rating,
                          Long timeVersion,Instant effectiveOccurredAt,String effectiveTimeBasis,Boolean effectiveBusinessCountEligible,String effectiveAnomalyReason) {}
-    public record Trip(String tripId, long buyerId, long recordedByUserId, Instant recordedAt, List<Viewed> items) {}
+    private Trip withHistory(Trip original) {
+        var moved=ViewingHistoryReviewService.moved(jdbc,"FORMAL",UUID.fromString(original.tripId()));
+        return moved==null?original:new Trip(original.tripId(),original.buyerId(),original.recordedByUserId(),
+                original.recordedAt(),original.items(),moved.historyCaseId(),moved.historyState(),moved.historyBusinessMonth());
+    }
+    public record Trip(String tripId, long buyerId, long recordedByUserId, Instant recordedAt, List<Viewed> items,
+                       @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL) UUID historyCaseId,@com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL) String historyState,@com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL) String historyBusinessMonth) {
+        public Trip(String tripId,long buyerId,long recordedByUserId,Instant recordedAt,List<Viewed> items) {
+            this(tripId,buyerId,recordedByUserId,recordedAt,items,null,null,null);
+        }
+    }
     public record History(List<Trip> items, String nextAfter) {}
     private record Cursor(long recorded, String id) {}
     private record TripRow(String id, long buyerId, long actor, long recorded, byte[] hash) {}

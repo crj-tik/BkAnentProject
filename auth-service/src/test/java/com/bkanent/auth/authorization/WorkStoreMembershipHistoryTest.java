@@ -249,12 +249,50 @@ class WorkStoreMembershipHistoryTest {
         var own=new ViewingHistoryReviewProof.Target(ViewingHistoryReviewProof.Phase.SUBMIT,1,901,null,1,List.of(occurred),"d".repeat(64));
         var byBroker=historyRequest(own,1,auth);
         assertEquals(101,rpc.verify(byBroker,historyCaller(byBroker,customer)).days().get(0).attributed().organization());
+        // 正式入口不再要求指定单人，显式审核权限和当前在店范围共同判定。
+        jdbc.update("UPDATE auth_authorization_policy SET role_only_mode=1 WHERE policy_id=1");
+        var liveConfig=new com.bkanent.auth.config.AuthAuthorizationProperties() {
+            @Override public java.security.PrivateKey signingKey(){return auth.getPrivate();}
+        };
+        liveConfig.setResponseKeyId("history-authority");
+        liveConfig.setResponsePublicKey(com.bkanent.common.security.ServiceIdentityCrypto.encodePublicKey(auth.getPublic()));
+        var registered=new com.bkanent.auth.config.AuthAuthorizationProperties.TrustedCaller();
+        registered.setService("customer-service");
+        registered.setPublicKey(com.bkanent.common.security.ServiceIdentityCrypto.encodePublicKey(customer.getPublic()));
+        registered.setAudiences(java.util.Set.of("customer-service"));
+        registered.setOperations(java.util.Set.of("CHECK_CUSTOMER_VIEWING_HISTORY"));
+        registered.setPermissionCodes(java.util.Set.of(ViewingHistoryReviewProof.SUBMIT,ViewingHistoryReviewProof.REVIEW));
+        liveConfig.setTrustedCallers(java.util.Map.of("history-customer",registered));
+        var provider=new com.bkanent.auth.rpc.AuthAuthorizationRpcServiceImpl(tokens,repository,liveConfig,clock);
+        ViewingHistoryReviewProof.Rpc live=provider::checkCustomerViewingHistory;
+        var exact=historyRequest(target,2,auth);
+        registered.setPermissionCodes(java.util.Set.of(ViewingHistoryReviewProof.SUBMIT));
+        assertThrows(AuthzException.class,()->live.verify(exact,historyCaller(exact,customer)));
+        registered.setPermissionCodes(java.util.Set.of(ViewingHistoryReviewProof.SUBMIT,ViewingHistoryReviewProof.REVIEW));
+        var queue=historyRequest(ViewingHistoryReviewProof.Target.reviewQueue(),2,auth);
+        var scope=live.verify(queue,historyCaller(queue,customer));
+        assertEquals(List.of(new ViewingHistoryReviewProof.BrokerRef(1,901)),scope.managerBrokers());
+        var material=new ViewingHistoryReviewProof.Target(ViewingHistoryReviewProof.Phase.READ_REVIEW,1,901,recordId,2,List.of(occurred),"a".repeat(64));
+        var materialRequest=historyRequest(material,2,auth);
+        assertEquals(101,live.verify(materialRequest,historyCaller(materialRequest,customer)).days().get(0).attributed().organization());
+        var noRole=historyRequest(target,3,auth);
+        assertThrows(AuthzException.class,()->live.verify(noRole,historyCaller(noRole,customer)));
+        jdbc.update("INSERT INTO auth_user_role(user_id,role_id,active) VALUES(3,10,1)");
+        var otherManager=historyRequest(target,3,auth);
+        assertEquals(102,live.verify(otherManager,historyCaller(otherManager,customer)).currentBrokerStoreOrg());
+        var ownQueue=historyRequest(ViewingHistoryReviewProof.Target.reviewQueue(),1,auth);
+        assertThrows(AuthzException.class,()->live.verify(ownQueue,historyCaller(ownQueue,customer)));
         jdbc.update("UPDATE auth_user_role SET active=0 WHERE user_id=2 AND role_id=10");
         var revoked=historyRequest(target,2,auth);
+        assertThrows(AuthzException.class,()->live.verify(revoked,historyCaller(revoked,customer)));
         assertThrows(AuthzException.class,()->rpc.verify(revoked,historyCaller(revoked,customer)));
         jdbc.update("UPDATE auth_user_role SET active=1 WHERE user_id=2 AND role_id=10");
+        // 原组织夹具的旧管理员只用于合成调店写入；真实审核始终在纯角色模式执行。
+        jdbc.update("UPDATE auth_authorization_policy SET role_only_mode=0 WHERE policy_id=1");
         clock.set(actual.plusSeconds(1));org.movePrimaryMember(admin,102,2,103);
+        jdbc.update("UPDATE auth_authorization_policy SET role_only_mode=1 WHERE policy_id=1");
         var moved=historyRequest(target,2,auth);
+        assertThrows(AuthzException.class,()->live.verify(moved,historyCaller(moved,customer)));
         assertThrows(AuthzException.class,()->rpc.verify(moved,historyCaller(moved,customer)));
         jdbc.update("DELETE FROM auth_authorization_audit WHERE action='BROKER_IDENTITY_ASSIGNED' AND target_id=901");
         var unknown=historyRequest(own,1,auth);
@@ -308,8 +346,8 @@ class WorkStoreMembershipHistoryTest {
     private ViewingHistoryReviewProof.Request historyRequest(ViewingHistoryReviewProof.Target t,long actor,java.security.KeyPair key) {
         var facts=repository.snapshot(actor,clock.instant()).orElseThrow();
         long now=clock.instant().getEpochSecond();String body="a".repeat(64),id=java.util.UUID.randomUUID().toString(),u=Long.toString(actor);
-        var bind=new RequestBinding("gateway","customer-service",t.anomaly()?"GET":"POST",t.path(),t.path(),List.of(),id,null,null,
-                t.anomaly()?AuthzCanonicalHash.bodyHash(new byte[0]):body,body,nonce(),now,now+30);
+        var bind=new RequestBinding("gateway","customer-service",t.read()?"GET":"POST",t.path(),t.path(),List.of(),id,null,null,
+                t.read()?AuthzCanonicalHash.bodyHash(new byte[0]):body,body,nonce(),now,now+30);
         String credential=AuthzCanonicalHash.credentialDigest("history-isolated-fixture");
         var snapshot=AuthzSignature.sign(new AuthorizationSnapshot(u,facts.permissionRevision(),facts.catalogVersion(),facts.businessAdmin(),
                 facts.permissions(),null,facts.businessIdentities(),AuthzContract.ALGORITHM,"history-authority",null),key.getPrivate());

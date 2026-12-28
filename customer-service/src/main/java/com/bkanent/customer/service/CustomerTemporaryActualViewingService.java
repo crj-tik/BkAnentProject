@@ -125,7 +125,9 @@ public class CustomerTemporaryActualViewingService {
         if (!trip.equals(accepted.tripId())) return replay(accepted, buyer, owner, hash);
         for (int i = 0; i < command.items().size(); i++) {
             var item = command.items().get(i);
-            if(isolatedHistory!=null) isolatedHistory.requireNoShiftedOrdinaryRepeat(ViewingHistoryReviewService.BuyerKind.TEMPORARY,
+            if(isolatedHistory!=null)isolatedHistory.requireNoShiftedOrdinaryRepeat(ViewingHistoryReviewService.BuyerKind.TEMPORARY,
+                    owner.actor(),buyer,item.listingId(),item.occurredAt().toEpochMilli());
+            else ViewingHistoryReviewService.requireNoShiftedOrdinaryRepeat(jdbc,ViewingHistoryReviewService.BuyerKind.TEMPORARY,
                     owner.actor(),buyer,item.listingId(),item.occurredAt().toEpochMilli());
             jdbc.update("""
                     INSERT INTO customer_temporary_actual_viewing_item(trip_id,ordinal_no,listing_id,verified_listing_version,
@@ -208,7 +210,8 @@ public class CustomerTemporaryActualViewingService {
                     version==null?null:r.getString(14),version==null?null:r.getObject(15,Boolean.class),version==null?null:r.getString(16));
         },row.tripId());
         if (items.isEmpty()) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
-        return new Trip(row.tripId(), row.buyerRef(), row.actor(), Instant.ofEpochMilli(row.ms()), List.copyOf(items));
+        var original=new Trip(row.tripId(), row.buyerRef(), row.actor(), Instant.ofEpochMilli(row.ms()), List.copyOf(items));
+        return current?withHistory(original):original;
     }
 
     private static TripRow row(java.sql.ResultSet row, int ignored) throws java.sql.SQLException {
@@ -286,7 +289,17 @@ public class CustomerTemporaryActualViewingService {
             this(listingId, expectedListingVersion, occurredAt, intention, liked, concerns, nextStep, null, null);
         }
     }
-    public record Trip(String tripId, String temporaryBuyerRef, long recordedByUserId, Instant recordedAt, List<Viewed> items) {}
+    private Trip withHistory(Trip original) {
+        var moved=ViewingHistoryReviewService.moved(jdbc,"TEMPORARY",UUID.fromString(original.tripId()));
+        return moved==null?original:new Trip(original.tripId(),original.temporaryBuyerRef(),original.recordedByUserId(),
+                original.recordedAt(),original.items(),moved.historyCaseId(),moved.historyState(),moved.historyBusinessMonth());
+    }
+    public record Trip(String tripId, String temporaryBuyerRef, long recordedByUserId, Instant recordedAt, List<Viewed> items,
+                       @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL) UUID historyCaseId,@com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL) String historyState,@com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL) String historyBusinessMonth) {
+        public Trip(String tripId,String temporaryBuyerRef,long recordedByUserId,Instant recordedAt,List<Viewed> items) {
+            this(tripId,temporaryBuyerRef,recordedByUserId,recordedAt,items,null,null,null);
+        }
+    }
     public record Viewed(long listingId, long verifiedListingVersion, Instant occurredAt, String timeBasis,
                          String intention, String liked, String concerns, String nextStep,
                          Boolean businessCountEligible, String anomalyReason, Integer rating,

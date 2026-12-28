@@ -58,6 +58,10 @@ public interface AuthAuthorizationRpcService {
         throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
     }
 
+    /** 只核历史实看及当前所属门店审核，不授代办权限。 */
+    default ViewingHistoryReviewProof.Receipt checkCustomerViewingHistory(ViewingHistoryReviewProof.Request request,CallerProof proof) {
+        throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+    }
     /** 挂牌原命令的北京日归属；旧 Auth 不支持时保持依赖不可用，不回退即时店。 */
     default ListingRegistrationDayStoreReceipt checkListingRegistrationDayStore(RequestBinding original,
             String credentialDigest, AuthzResponse ingress, CallerProof proof) throws AuthzException {

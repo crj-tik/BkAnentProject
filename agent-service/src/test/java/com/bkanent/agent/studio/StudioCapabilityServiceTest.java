@@ -102,6 +102,23 @@ class StudioCapabilityServiceTest {
         assertThat(capability(all, "knowledge").get("directOperations")).isEqualTo(List.of());
     }
 
+    @Test
+    void viewingHistoryUsesDistinctSignedOwnReadWriteReportAndStoreReviewOperations() {
+        AgentRegistry registry=mock(AgentRegistry.class);
+        var card=new AgentCard("customer-agent","客户","客户能力","1.0.0",List.of(),List.of("customer"),true,true,
+                "http://customer-service/a2a",List.of("text"),List.of("text"));
+        when(registry.listDescriptors()).thenReturn(List.of(new RegisteredAgentDescriptor("customer-agent","http://customer-service",
+                "/.well-known/agent.json","/a2a",AgentRuntimeType.ALIBABA_A2A,AgentDescriptorSource.STATIC_CONFIG,card,Map.of())));
+        var service=new StudioCapabilityService(registry);
+        String read="customer.viewing.read.own",write="customer.viewing.write.own",temp="customer.temporary-buyer.read.own",review="customer.viewing.history.review";
+        assertThat(capability(service.list(true,23L,List.of()),"customers").get("directOperations")).isEqualTo(List.of());
+        assertThat(capability(service.list(false,23L,List.of(review)),"customers").get("directOperations")).isEqualTo(List.of("HISTORY_REVIEW"));
+        assertThat(capability(service.list(false,null,List.of(review)),"customers").get("directOperations")).isEqualTo(List.of());
+        assertThat(capability(service.list(false,23L,List.of(read)),"customers").get("directOperations")).isEqualTo(List.of("VIEWING_HISTORY"));
+        assertThat(capability(service.list(false,23L,List.of(read,temp,write)),"customers").get("directOperations"))
+                .isEqualTo(List.of("VIEWING_HISTORY","VIEWING_HISTORY_REPORT","VIEWING_HISTORY_SUBMIT"));
+    }
+
     private Map<String, Object> capability(List<Map<String, Object>> capabilities, String id) {
         return capabilities.stream().filter(item -> id.equals(item.get("id"))).findFirst().orElseThrow();
     }

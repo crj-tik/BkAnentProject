@@ -65,6 +65,10 @@ agent:
         agent-service-current: ${AGENT_SERVICE_IDENTITY_PUBLIC_KEY:}
 
 customer:
+  viewing-history:
+    enabled: ${CUSTOMER_VIEWING_HISTORY_ENABLED:false}
+    caller-key-id: ${CUSTOMER_VIEWING_HISTORY_AUTH_KEY_ID:customer-viewing-history-current}
+    caller-private-key-file: ${CUSTOMER_VIEWING_HISTORY_AUTH_PRIVATE_KEY_FILE:}
   history:
     memory-public-key: ${MEMORY_SERVICE_IDENTITY_PUBLIC_KEY:}
     memory-key-id: ${MEMORY_HISTORY_KEY_ID:memory-service-current}

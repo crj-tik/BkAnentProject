@@ -8,19 +8,20 @@ import java.util.UUID;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
-/** 隔离历史审批只保留同一份本人月汇总的版本，不产生第二套统计。 */
+/** 正式历史审批只保留同一份本人月汇总的版本，不产生第二套统计。 */
 final class ViewingMonthReportVersions {
     private ViewingMonthReportVersions() { }
 
-    static void publish(JdbcTemplate jdbc,long company,long actor,long broker,String period,UUID caseId,long approval,long ms,int added) {
+    static void publish(JdbcTemplate jdbc,long company,long actor,long broker,String period,UUID caseId,long approval,long ms,Summary before,long added,long anomalies) {
         if(!TransactionSynchronizationManager.isActualTransactionActive()
-                || !TransactionSynchronizationManager.hasResource(jdbc.getDataSource()) || added<=0)
+                || !TransactionSynchronizationManager.hasResource(jdbc.getDataSource()) || before==null || added+anomalies<=0)
             throw new IllegalStateException("月报留存必须随本案批准同事务");
         var after=CustomerOwnViewingMonthService.summarize(jdbc,YearMonth.parse(period),Instant.ofEpochMilli(ms),actor,broker,company);
-        // 已封存本案在同一聚合中只增加一趟及 N 套；同一 SQL 快照剔除这笔增量即为批准前版本。
-        if(after.eligibleTrips()<1 || after.eligibleListings()<added) throw new IllegalStateException("批准后月汇总缺确切来源");
-        var before=new Summary(period,after.calculatedAt(),after.eligibleTrips()-1,after.eligibleListings()-added,
-                after.anomalyListings(),after.unclassifiedListings());
+        // 报告前后均取同一事务的真实聚合；纯异常只增异常数，混合行程仅增加一趟有效实看。
+        if(!period.equals(before.businessMonth()) || after.eligibleTrips()!=before.eligibleTrips()+(added>0?1:0)
+                || after.eligibleListings()!=before.eligibleListings()+added
+                || after.anomalyListings()!=before.anomalyListings()+anomalies
+                || after.unclassifiedListings()!=before.unclassifiedListings()) throw new IllegalStateException("批准后月汇总缺确切来源");
         var tail=find(jdbc,company,actor,broker,period,null);
         long version=tail==null?0:tail.version();
         if(tail==null || !sameCounts(tail.summary(),before)) {
@@ -43,6 +44,18 @@ final class ViewingMonthReportVersions {
             """,company,actor,broker,s.businessMonth(),version,id.toString(),approval,stage,s.calculatedAt().toEpochMilli(),
                 s.eligibleTrips(),s.eligibleListings(),s.anomalyListings(),s.unclassifiedListings());
         if(changed!=1) throw new IllegalStateException("月报版本未落账");
+    }
+
+    static java.util.List<ReportVersion> page(JdbcTemplate jdbc,long company,long actor,long broker,String period,long before,int limit) {
+        return jdbc.query("""
+           SELECT report_version,report_stage,source_case_id,approval_revision,calculated_ms,
+                  eligible_trips,eligible_listings,anomaly_listings,unclassified_listings
+           FROM customer_viewing_history_month_report_version
+           WHERE company_id=? AND actor_id=? AND broker_id=? AND business_month=? AND report_version<?
+           ORDER BY report_version DESC LIMIT ?
+           """,(r,n)->new ReportVersion(r.getLong(1),r.getString(2),UUID.fromString(r.getString(3)),r.getLong(4),
+                new Summary(period,Instant.ofEpochMilli(r.getLong(5)),r.getLong(6),r.getLong(7),r.getLong(8),r.getLong(9))),
+                company,actor,broker,period,before,limit);
     }
 
     static ReportVersion find(JdbcTemplate jdbc,long company,long actor,long broker,String period,Long exact) {

@@ -23,7 +23,7 @@ import org.springframework.core.env.Environment;
 @Configuration(proxyBeanMethods = false)
 @Profile(ViewingHistoryReviewProof.PROFILE)
 @ConditionalOnProperty(prefix="customer.viewing-history.rehearsal", name="enabled", havingValue="true")
-class ViewingHistoryIsolatedAuthConfiguration {
+public class ViewingHistoryIsolatedAuthConfiguration {
     private static final AuthzRpcOperation OP = AuthzRpcOperation.CHECK_CUSTOMER_VIEWING_HISTORY;
     @Bean
     ServiceBean<ViewingHistoryReviewProof.Rpc> historicalViewingAuth(AuthorizationRepository repository,
@@ -55,6 +55,14 @@ class ViewingHistoryIsolatedAuthConfiguration {
         svc.setGroup(ViewingHistoryReviewProof.GROUP); svc.setVersion("1.0"); svc.setRegister(false);
         svc.setSerialization("fastjson2ctor"); svc.setPreferSerialization("fastjson2ctor");
         return svc;
+    }
+
+    // 正式能力复用同一份发生日证据；只按角色权限和当前唯一门店决定审核人。
+    public static ViewingHistoryReviewProof.Receipt checkCurrent(AuthorizationRepository repository,Clock clock,
+            Map<String,PublicKey> callerKeys,String authorityId,PublicKey authority,PrivateKey signingKey,
+            ViewingHistoryReviewProof.Request request,CallerProof proof) {
+        if(!repository.roleOnlyMode() || request.target().anomaly()) throw denied(); // 异常跨经办读取仍是独立隔离能力，非1.5授权。
+        return new Provider(repository,clock,0,0,callerKeys,authorityId,authority,signingKey).verify(request,proof);
     }
 
     static final class Provider implements ViewingHistoryReviewProof.Rpc {
@@ -99,6 +107,7 @@ class ViewingHistoryIsolatedAuthConfiguration {
                 return repo.withWriterLock(()-> {
                     var at=clock.instant();
                     req.requireOriginal(at);
+                    if(reviewer==0 && !repo.roleOnlyMode())throw denied();
                     var operator=repo.snapshot(actor,at).orElseThrow(ViewingHistoryIsolatedAuthConfiguration::denied);
                     var duty=new WorkStoreDayAttribution(repo);
                     if(anomaly) {
@@ -118,6 +127,30 @@ class ViewingHistoryIsolatedAuthConfiguration {
                                 java.util.List.of(new ViewingHistoryReviewProof.Day(ms,origin.attributed(),origin.workingAtOccurrence())),
                                 clock.instant(),keyId,key);
                     }
+                    if(target.queue()) {
+                        // 仅供本次 Customer 待审查询，绝不返回全公司人员或生成代办票。
+                        if(!"ACTIVE".equals(operator.status()) || operator.permissionRevision()!=c.permissionRevision()
+                                || operator.credentialEpoch()!=c.credentialEpoch() || !operator.permissions().contains(target.operation())
+                                || !company.equals(operator.businessIdentities().get(AuthzContract.COMPANY_IDENTITY))) throw denied();
+                        var store=duty.read(actor,company,at,at).current();
+                        if(!matches(operator,store) || (reviewer>0 && (actor!=reviewer || store.organization()!=reviewerStore))) throw denied();
+                        var ids=repo.jdbc().queryForList("""
+                            SELECT DISTINCT user_id FROM auth_org_membership WHERE org_id=? AND is_primary=1 AND status='ACTIVE'
+                              AND (valid_from IS NULL OR valid_from<=?) AND (valid_until IS NULL OR valid_until>?)
+                            ORDER BY user_id
+                            """,Long.class,store.organization(),Timestamp.from(at),Timestamp.from(at));
+                        var brokers=new ArrayList<ViewingHistoryReviewProof.BrokerRef>();
+                        for(long user:ids) {
+                            if(user==actor) continue;
+                            var member=repo.snapshot(user,at).orElse(null);
+                            if(member==null || !"ACTIVE".equals(member.status()) || !company.equals(member.businessIdentities().get(AuthzContract.COMPANY_IDENTITY))
+                                    || !matches(member,store) || !repo.hasUniqueCurrentStore(user,company,store.organization(),at)) continue;
+                            Long business=member.businessIdentities().get("BROKER");
+                            if(business!=null && business>0) brokers.add(new ViewingHistoryReviewProof.BrokerRef(user,business));
+                        }
+                        return ViewingHistoryReviewProof.Receipt.issue(req,caller,actor,company,store.organization(),
+                                java.util.List.of(),brokers,clock.instant(),keyId,key);
+                    }
                     var broker=repo.snapshot(target.brokerActor(),at).orElseThrow(ViewingHistoryIsolatedAuthConfiguration::denied);
                     if(!"ACTIVE".equals(operator.status()) || !"ACTIVE".equals(broker.status())
                             || operator.permissionRevision()!=c.permissionRevision() || operator.credentialEpoch()!=c.credentialEpoch()
@@ -131,8 +164,8 @@ class ViewingHistoryIsolatedAuthConfiguration {
                             || operatorStore.organization()!=brokerStore.organization()) throw denied();
                     if (target.phase()==ViewingHistoryReviewProof.Phase.SUBMIT) {
                         if(actor!=target.brokerActor()) throw denied();
-                    } else if(actor==target.brokerActor() || actor!=reviewer || operatorStore.organization()!=reviewerStore
-                            || operator.businessAdmin()) throw denied();
+                    } else if(actor==target.brokerActor() || (reviewer>0
+                            && (actor!=reviewer || operatorStore.organization()!=reviewerStore || operator.businessAdmin()))) throw denied();
                     var exact = new ArrayList<ViewingHistoryReviewProof.Day>();
                     for(long ms:target.occurrences()) {
                         var occurrence=Instant.ofEpochMilli(ms);

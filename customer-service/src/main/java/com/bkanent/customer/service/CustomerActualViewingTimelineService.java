@@ -136,8 +136,10 @@ public class CustomerActualViewingTimelineService {
             boolean historic = row.rank() == 1;
             List<Item> items = (historic ? temporary : formal).get(row.id());
             if (items == null || items.isEmpty()) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+            var moved=ViewingHistoryReviewService.moved(jdbc,historic?"TEMPORARY":"FORMAL",java.util.UUID.fromString(row.id()));
             result.add(new Trip(row.id(), historic ? "LINKED_TEMPORARY" : "FORMAL", row.actor(),
-                    Instant.ofEpochMilli(row.ms()), List.copyOf(items)));
+                    Instant.ofEpochMilli(row.ms()), List.copyOf(items),moved==null?null:moved.historyCaseId(),
+                    moved==null?null:moved.historyState(),moved==null?null:moved.historyBusinessMonth()));
         }
         requirePermissions();
         var last = page.get(page.size() - 1);
@@ -203,7 +205,8 @@ public class CustomerActualViewingTimelineService {
     private static AuthzException invalid() { return new AuthzException(AuthzErrorCode.INVALID_ARGUMENT); }
 
     public record Page(List<Trip> items, String nextAfter) {}
-    public record Trip(String tripId, String origin, long recordedByUserId, Instant recordedAt, List<Item> items) {}
+    public record Trip(String tripId, String origin, long recordedByUserId, Instant recordedAt, List<Item> items,
+                       @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL) java.util.UUID historyCaseId,@com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL) String historyState,@com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL) String historyBusinessMonth) {}
     public record Item(long listingId, Long sourceInquiryId, String checkedListingVersion, Instant occurredAt,
                        String timeBasis, String intention, String liked, String concerns, String nextStep,
                        Boolean businessCountEligible, String anomalyReason,

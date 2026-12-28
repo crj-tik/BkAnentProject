@@ -18,6 +18,13 @@ auth:
     private-key-file: ${SERVICE_IDENTITY_PRIVATE_KEY_FILE:/run/secrets/service-identity.pem}
     response-public-key: ${AUTH_SERVICE_IDENTITY_PUBLIC_KEY:}
     trusted-callers:
+      # 历史实看独立短证据，未配置专用公钥时只关闭该RPC，不影响其他现有调用。
+      customer-viewing-history-current:
+        service: customer-service
+        public-key: ${CUSTOMER_VIEWING_HISTORY_AUTH_PUBLIC_KEY:}
+        operations: [CHECK_CUSTOMER_VIEWING_HISTORY]
+        audiences: [customer-service]
+        permission-codes: [customer.viewing.write.own, customer.viewing.history.review]
       gateway-current:
         service: gateway
         public-key: ${GATEWAY_IDENTITY_PUBLIC_KEY:}

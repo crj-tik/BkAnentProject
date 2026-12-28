@@ -148,7 +148,8 @@ public class CustomerActualViewingFeedbackService {
         if (previous != null) return receipt(source, original, previous, command, values);
         // 旧文字只作历史读取。仅原请求精确重放例外，任何新写拒绝旧字段。
         if (command.liked()!=null || command.nextStep()!=null) throw invalid();
-        if (isolatedHistory!=null) isolatedHistory.requireNewOrdinaryFeedback(source.name(),original.tripId(),original.occurredAt());
+        if(isolatedHistory!=null)isolatedHistory.requireNewOrdinaryFeedback(source.name(),original.tripId(),original.occurredAt());
+        else if(ViewingHistoryReviewService.moved(jdbc,source.name(),original.tripId())!=null)throw conflict();
         // 无论是否启用历史审核试点，普通带看过北京自然月都不能再补反馈。
         if (!ordinaryMonth(original)) throw conflict();
         State state = state(source, original);
@@ -207,8 +208,7 @@ public class CustomerActualViewingFeedbackService {
     }
 
     private Editability editability(Source source, Original original) {
-        boolean sealed = !ordinaryMonth(original) || isolatedHistory != null
-                && !isolatedHistory.ordinaryFeedbackEditable(source.name(),original.tripId(),original.occurredAt());
+        boolean sealed = !ordinaryMonth(original) || ViewingHistoryReviewService.moved(jdbc,source.name(),original.tripId())!=null;
         boolean canConfirm = !sealed && AuthzRequestScope.hasOperation(source.permission);
         int available = canConfirm ? SUPPORTED & ~state(source, original).used() : 0;
         return new Editability((available & RATING) != 0, (available & INTENTION) != 0,

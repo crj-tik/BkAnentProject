@@ -30,6 +30,10 @@ public class StudioCapabilityService {
             List<String> operations = new ArrayList<>();
             if (signedPermissions.contains("customer.read") || signedPermissions.contains("customer.read.all")) operations.add("READ");
             if (signedPermissions.contains("customer.entrust.expiring.read")) operations.add("READ_ENTRUST");
+            if (signedPermissions.contains("customer.viewing.read.own")) operations.add("VIEWING_HISTORY");
+            if(signedPermissions.containsAll(List.of("customer.viewing.read.own","customer.temporary-buyer.read.own"))) operations.add("VIEWING_HISTORY_REPORT");
+            if (signedPermissions.contains("customer.viewing.write.own")) operations.add("VIEWING_HISTORY_SUBMIT");
+            if (signedStore!=null && signedStore>0 && signedPermissions.contains("customer.viewing.history.review")) operations.add("HISTORY_REVIEW");
             customers.put("directOperations", List.copyOf(operations));
         }
         result.add(customers);

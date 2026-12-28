@@ -13,8 +13,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
-import org.springframework.context.annotation.Profile;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -22,8 +21,7 @@ import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
 
 @Service
-@Profile(ViewingHistoryReviewProof.PROFILE)
-@ConditionalOnProperty(prefix="customer.viewing-history.rehearsal",name="enabled",havingValue="true")
+@ConditionalOnExpression("${customer.viewing-history.enabled:false} || ${customer.viewing-history.rehearsal.enabled:false}")
 public class ViewingHistoryReviewService {
     private static final long KEEP = 10_000;
     private final JdbcTemplate jdbc;
@@ -40,7 +38,14 @@ public class ViewingHistoryReviewService {
     }
 
     public enum BuyerKind { FORMAL,TEMPORARY }
-    public record Entry(Long inquiryId,Long listingId,Long listingVersion,Long occurredMs,String intention,String concerns) { }
+    public record Entry(Long inquiryId,Long listingId,Long listingVersion,Long occurredMs,String intention,String concerns,
+        @com.fasterxml.jackson.databind.annotation.JsonDeserialize(using=ViewingFeedbackRating.class)
+        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL) Integer rating,
+        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL) String anomalyReason) {
+        public Entry(Long inquiryId,Long listingId,Long listingVersion,Long occurredMs,String intention,String concerns) {
+            this(inquiryId,listingId,listingVersion,occurredMs,intention,concerns,null,null);
+        }
+    }
     public record Submit(String requestId,Long expectedRevision,BuyerKind buyerKind,String buyerRef,
                          Boolean actualConfirmed,List<Entry> items,UUID sourceTripId,Long sourceRecordedMs,String correctionReason) {
         public Submit(String requestId,Long expectedRevision,BuyerKind buyerKind,String buyerRef,Boolean actualConfirmed,List<Entry> items) {
@@ -53,11 +58,18 @@ public class ViewingHistoryReviewService {
     private record Source(long listing,long version,String inputDigest) { }
     public record Item(long sourceId,long listing,long version,long occurred,String timeBasis,long attributedStore,long workingStore,
                        long attributedMembership,long workingMembership,String sourceDigest,String intention,String concerns,
-                       ListingActualViewingRpcService.Result listingReceipt) { }
+                       ListingActualViewingRpcService.Result listingReceipt,
+                       @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL) Integer rating,
+                       @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL) String anomalyReason,
+                       @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL) Boolean businessCountEligible,
+                       @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL) String liked,
+                       @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL) String nextStep) {
+        boolean eligible(){return businessCountEligible==null ? listingReceipt.disposition()!=Disposition.AFTER_SIGNING_APPROVAL_DAY_ANOMALY : businessCountEligible;}
+    }
     public record Material(String businessMonth,List<Item> items,OriginalLink origin,String correctionReason) { }
     public record OriginalLink(UUID trip,long recordedMs,String digest) { }
     private record OrdinaryRow(long recorded,long ordinal,long property,long inquiry,String version,long occurred,
-                               String classification,String anomaly,String intention,String concerns,Boolean eligible) { }
+                               String classification,String anomaly,String intention,String concerns,Boolean eligible,Integer rating,String liked,String nextStep,long feedbackVersion) { }
     private record Ordinary(OriginalLink link,List<OrdinaryRow> items) { }
     private record Revision(String digest,Material material) { }
     private record Replay(String hash,String body) { }
@@ -65,6 +77,7 @@ public class ViewingHistoryReviewService {
     public View submit(UUID existing,Submit raw) {
         AuthzRequestScope.requireOperation(ViewingHistoryReviewProof.SUBMIT);
         var command=normalize(raw);
+        if(command.buyerKind()==BuyerKind.TEMPORARY)AuthzRequestScope.requireOperation(CustomerTemporaryBuyerService.READ);
         long actor=AuthzRequestScope.actorId(), broker=AuthzRequestScope.requireBrokerIdentity(), company=company();
         String key=command.requestId();
         long expected=command.expectedRevision();
@@ -85,7 +98,10 @@ public class ViewingHistoryReviewService {
             var src=checked.get(i);var occurrence=times.get(i);
             var receipt=command.buyerKind()==BuyerKind.FORMAL ? formal.evidence(src.listing(),occurrence)
                     : temporary.evidence(src.listing(),src.version(),occurrence);
-            if(!eligibleReceipt(receipt,src.listing(),occurrence,command.buyerKind()==BuyerKind.TEMPORARY?src.version():null)) throw denied();
+            if(!validReceipt(receipt,src.listing(),occurrence,command.buyerKind()==BuyerKind.TEMPORARY?src.version():null)) throw denied();
+            boolean anomaly=receipt.disposition()==Disposition.AFTER_SIGNING_APPROVAL_DAY_ANOMALY;
+            // 次日异常保留为实际事实，审核不能把它变成有效业绩；缺真实异常说明不受理。
+            if(anomaly!=(command.items().get(i).anomalyReason()!=null)) throw denied();
             listingReceipts.add(receipt);
         }
         var proof=auth.verify(new ViewingHistoryReviewProof.Target(ViewingHistoryReviewProof.Phase.SUBMIT,
@@ -97,7 +113,10 @@ public class ViewingHistoryReviewService {
                     listingReceipts.get(i).disposition().name(),day.attributed().organization(),day.workingAtEvent().organization(),
                     day.attributed().membership(),day.workingAtEvent().membership(),src.inputDigest(),
                     ordinary==null?input.intention():ordinary.items().get(i).intention(),
-                    ordinary==null?input.concerns():ordinary.items().get(i).concerns(),listingReceipts.get(i)));
+                    ordinary==null?input.concerns():ordinary.items().get(i).concerns(),listingReceipts.get(i),
+                    ordinary==null?input.rating():ordinary.items().get(i).rating(),input.anomalyReason(),
+                    listingReceipts.get(i).disposition()!=Disposition.AFTER_SIGNING_APPROVAL_DAY_ANOMALY,
+                    ordinary==null?null:ordinary.items().get(i).liked(),ordinary==null?null:ordinary.items().get(i).nextStep()));
         }
         var material=new Material(ViewingHistoryReviewProof.month(times.get(0)).toString(),List.copyOf(items),ordinary==null?null:ordinary.link(),command.correctionReason());
         return Objects.requireNonNull(tx.execute(status-> {
@@ -168,7 +187,7 @@ public class ViewingHistoryReviewService {
             }
             var rawItems=items.stream().map(item->new Entry(live.kind()==BuyerKind.FORMAL?item.sourceId():null,
                     live.kind()==BuyerKind.TEMPORARY?item.listing():null,live.kind()==BuyerKind.TEMPORARY?item.version():null,
-                    item.occurred(),null,null)).toList();
+                    item.occurred(),null,null,null,item.anomalyReason())).toList();
             var linked=original.material().origin();
             var sameSource=new Submit(key,live.revision(),live.kind(),live.buyer(),true,rawItems,
                     linked==null?null:linked.trip(),linked==null?null:linked.recordedMs(),original.material().correctionReason());
@@ -178,6 +197,8 @@ public class ViewingHistoryReviewService {
             if(approve) requireNoOrdinaryDuplicate(sameSource,checked,live.actor());
             for(int i=0;i<checked.size();i++) if(!checked.get(i).inputDigest().equals(items.get(i).sourceDigest())) throw conflict();
             long now=System.currentTimeMillis();String state=approve?"SEALED":"RETURNED";
+            var before=approve?CustomerOwnViewingMonthService.summarize(jdbc,YearMonth.parse(original.material().businessMonth()),
+                    Instant.ofEpochMilli(now),live.actor(),live.broker(),company):null;
             auth.finish(proof);
             jdbc.update("""
                 INSERT INTO customer_viewing_history_decision(case_id,revision_no,reviewer_id,reviewer_store_org,decided_ms,verdict,reason,signed_evidence_digest)
@@ -190,15 +211,17 @@ public class ViewingHistoryReviewService {
                 for(int i=0;i<items.size();i++) {
                     var item=items.get(i);
                     // 实看异常只能留在既有异常事实，不由历史审核转为可计数。
-                    if(!eligibleReceipt(item.listingReceipt(),item.listing(),item.occurred(),live.kind()==BuyerKind.TEMPORARY?item.version():null)
-                            || !item.timeBasis().equals(item.listingReceipt().disposition().name())) throw denied();
+                    if(!validReceipt(item.listingReceipt(),item.listing(),item.occurred(),live.kind()==BuyerKind.TEMPORARY?item.version():null)
+                            || !item.timeBasis().equals(item.listingReceipt().disposition().name())
+                            || item.eligible()!=(item.listingReceipt().disposition()!=Disposition.AFTER_SIGNING_APPROVAL_DAY_ANOMALY)
+                            || item.eligible()==(item.anomalyReason()!=null)) throw denied();
                     jdbc.update("""
                         INSERT INTO customer_viewing_history_sealed_item(case_id,revision_no,ordinal_no,listing_id,company_id,
                          occurred_store_org,business_month,occurred_ms,counted_day_class) VALUES(?,?,?,?,?,?,?,?,?)
                         """,id.toString(),live.revision(),i+1,item.listing(),company,item.attributedStore(),original.material().businessMonth(),item.occurred(),item.timeBasis());
                 }
                 ViewingMonthReportVersions.publish(jdbc,company,live.actor(),live.broker(),original.material().businessMonth(),
-                        id,live.revision(),now,items.size());
+                        id,live.revision(),now,before,items.stream().filter(Item::eligible).count(),items.stream().filter(i->!i.eligible()).count());
             }
             var result=new View(id,live.revision(),state,original.material().businessMonth(),live.recorded(),approve?now:null,reason);
             saveAction(reviewer,key,id,hash,result);return result;
@@ -208,13 +231,147 @@ public class ViewingHistoryReviewService {
     public View readOwn(UUID id) {
         AuthzRequestScope.requireOperation(CustomerActualViewingService.READ);
         var row=load(id,false);own(row,AuthzRequestScope.actorId(),AuthzRequestScope.requireBrokerIdentity(),company());
+        if(row.kind()==BuyerKind.TEMPORARY)AuthzRequestScope.requireOperation(CustomerTemporaryBuyerService.READ);
+        return view(row);
+    }
+    private View view(CaseRow row) {
+        UUID id=row.id();
         var material=revision(id,row.revision()).material();
         var reasons=jdbc.query("SELECT reason FROM customer_viewing_history_decision WHERE case_id=? AND revision_no=?",
                 (r,n)->r.getString(1),id.toString(),row.revision());
         return new View(id,row.revision(),row.state(),material.businessMonth(),row.recorded(),row.sealed(),reasons.isEmpty()?null:reasons.get(0));
     }
 
+
+    public record CaseSummary(View caseInfo,BuyerKind buyerKind,String buyerRef,String brokerActor,String brokerId) {}
+    public record CasePage(List<CaseSummary> items,String nextBefore) {}
+    public record ItemView(String sourceId,String listing,String version,long occurred,String timeBasis,String attributedStore,String workingStore,
+                           Integer rating,String intention,String concerns,String anomalyReason,boolean businessCountEligible,String liked,String nextStep) {}
+    public record MaterialView(String businessMonth,List<ItemView> items,OriginalLink origin,String correctionReason) {}
+    public record DecisionView(long revision,String reviewerId,String reviewerStoreOrg,long decidedMs,String verdict,String reason) {}
+    public record Detail(View caseInfo,BuyerKind buyerKind,String buyerRef,String brokerActor,String brokerId,long materialRevision,
+                         MaterialView material,List<DecisionView> decisions,boolean canResubmit,boolean canReview,boolean canAnnotate,List<ViewingLifecycleService.HistoricalProblem> problemNotes) {}
+    public record Moved(UUID historyCaseId,String historyState,String historyBusinessMonth) {}
+
+    public CasePage mine(String before,int limit) {
+        AuthzRequestScope.requireOperation(CustomerActualViewingService.READ);
+        long actor=AuthzRequestScope.actorId(),broker=AuthzRequestScope.requireBrokerIdentity(),company=company();
+        return list(company,"broker_actor=? AND broker_id=?"+(AuthzRequestScope.hasOperation(CustomerTemporaryBuyerService.READ)?"":" AND buyer_kind='FORMAL'"),
+                List.of(actor,broker),before,limit,null);
+    }
+
+    public CasePage reviewQueue(String before,int limit) {
+        AuthzRequestScope.requireOperation(ViewingHistoryReviewProof.REVIEW);
+        // 真实 Auth 当前店清单先到达后才查询，不用发生日店或旧提交时店做权限。
+        var proof=auth.verify(ViewingHistoryReviewProof.Target.reviewQueue());
+        var members=proof.receipt().managerBrokers();
+        if(members.isEmpty()) { auth.finish(proof);return new CasePage(List.of(),null); }
+        var args=new ArrayList<Object>();
+        var parts=new ArrayList<String>();
+        for(var member:members) {
+            parts.add("(broker_actor=? AND broker_id=?)");args.add(member.actor());args.add(member.brokerId());
+        }
+        return list(company(),"record_state='PENDING' AND ("+String.join(" OR ",parts)+")",args,before,limit,proof);
+    }
+
+    private CasePage list(long company,String predicate,List<?> parameters,String before,int limit,ViewingHistoryAuthorityClient.Prepared proof) {
+        if(limit<1 || limit>50 || before==null)throw invalid();
+        var args=new ArrayList<Object>();args.add(company);args.addAll(parameters);
+        String cursor="";
+        if(!before.isEmpty()) {
+            if(!before.matches("[1-9][0-9]{0,18}~[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}"))throw invalid();
+            var pieces=before.split("~",2);long ms;
+            try {ms=Long.parseLong(pieces[0]);}catch(NumberFormatException bad){throw invalid();}
+            cursor=" AND (recorded_ms<? OR (recorded_ms=? AND case_id<?))";args.add(ms);args.add(ms);args.add(pieces[1]);
+        }
+        args.add(limit+1);
+        final String boundary=cursor;
+        return tx.execute(status->{
+            var rows=jdbc.query("SELECT case_id FROM customer_viewing_history_case WHERE company_id=? AND "+predicate+boundary
+                    +" ORDER BY recorded_ms DESC,case_id DESC LIMIT ?",(r,n)->UUID.fromString(r.getString(1)),args.toArray());
+            var page=new ArrayList<CaseSummary>();
+            for(UUID id:rows.subList(0,Math.min(limit,rows.size()))) {
+                var row=load(id,true);
+                // SQL范围与当前回读必须属于同一锁内事实；不展示竞态后已封存的待审项。
+                if(proof!=null && !"PENDING".equals(row.state()))continue;
+                page.add(new CaseSummary(view(row),row.kind(),row.buyer(),Long.toString(row.actor()),Long.toString(row.broker())));
+            }
+            if(proof!=null)auth.finish(proof); else AuthzRequestScope.requireOperation(CustomerActualViewingService.READ);
+            String next=rows.size()>limit&&!page.isEmpty()?page.get(page.size()-1).caseInfo().recordedMs()+"~"+page.get(page.size()-1).caseInfo().caseId():null;
+            return new CasePage(List.copyOf(page),next);
+        });
+    }
+
+    public Detail detail(UUID id,Long exact,boolean reviewer) {
+        AuthzRequestScope.requireOperation(reviewer?ViewingHistoryReviewProof.REVIEW:CustomerActualViewingService.READ);
+        var row=load(id,false);
+        long version=exact==null?row.revision():exact;
+        if(version<1||version>row.revision())throw conflict();
+        var frozen=revision(id,version);
+        ViewingHistoryAuthorityClient.Prepared proof=null;
+        if(reviewer) {
+            if(row.company()!=company()||row.actor()==AuthzRequestScope.actorId())throw denied();
+            proof=auth.verify(new ViewingHistoryReviewProof.Target(ViewingHistoryReviewProof.Phase.READ_REVIEW,row.actor(),row.broker(),id,
+                version,frozen.material().items().stream().map(Item::occurred).toList(),frozen.digest()));
+        } else {
+            own(row,AuthzRequestScope.actorId(),AuthzRequestScope.requireBrokerIdentity(),company());
+            if(row.kind()==BuyerKind.TEMPORARY)AuthzRequestScope.requireOperation(CustomerTemporaryBuyerService.READ);
+        }
+        final var checked=proof;
+        return tx.execute(status->{
+            var live=load(id,true);var material=revision(id,version);
+            if(!row.equals(live)||!frozen.equals(material))throw conflict();
+            if(checked!=null)auth.finish(checked);
+            else AuthzRequestScope.requireOperation(CustomerActualViewingService.READ);
+            var m=material.material();
+            var items=m.items().stream().map(i->new ItemView(i.sourceId()==0?null:Long.toString(i.sourceId()),Long.toString(i.listing()),
+                    Long.toString(i.version()),i.occurred(),i.timeBasis(),Long.toString(i.attributedStore()),Long.toString(i.workingStore()),
+                    i.rating(),i.intention(),i.concerns(),i.anomalyReason(),i.eligible(),i.liked(),i.nextStep())).toList();
+            var decisions=jdbc.query("""
+                SELECT revision_no,reviewer_id,reviewer_store_org,decided_ms,verdict,reason
+                FROM customer_viewing_history_decision WHERE case_id=? AND revision_no<=? ORDER BY revision_no DESC
+                """,(r,n)->new DecisionView(r.getLong(1),Long.toString(r.getLong(2)),Long.toString(r.getLong(3)),r.getLong(4),r.getString(5),r.getString(6)),
+                    id.toString(),version);
+            return new Detail(view(live),live.kind(),live.buyer(),Long.toString(live.actor()),Long.toString(live.broker()),version,
+                    new MaterialView(m.businessMonth(),items,m.origin(),m.correctionReason()),decisions,
+                    !reviewer&&version==live.revision()&&"RETURNED".equals(live.state())&&AuthzRequestScope.hasOperation(ViewingHistoryReviewProof.SUBMIT),
+                    reviewer&&version==live.revision()&&"PENDING".equals(live.state()),
+                    !reviewer&&version==live.revision()&&"SEALED".equals(live.state())&&AuthzRequestScope.hasOperation(ViewingHistoryReviewProof.SUBMIT),
+                    ViewingLifecycleService.historicalProblems(jdbc,id,version));
+        });
+    }
+
+    public record HistoricalNote(String requestId,Long expectedRevision,Long listingId,String reason) {}
+    public ViewingLifecycleService.HistoricalProblem problemNote(UUID id,HistoricalNote command) {
+        AuthzRequestScope.requireOperation(ViewingHistoryReviewProof.SUBMIT);
+        if(command==null||command.expectedRevision()==null||command.listingId()==null||command.listingId()<=0)throw invalid();
+        long actor=AuthzRequestScope.actorId(),broker=AuthzRequestScope.requireBrokerIdentity(),company=company();
+        return tx.execute(status->{
+            var row=load(id,true);own(row,actor,broker,company);
+            if(row.kind()==BuyerKind.TEMPORARY)AuthzRequestScope.requireOperation(CustomerTemporaryBuyerService.READ);
+            if(!"SEALED".equals(row.state())||row.revision()!=command.expectedRevision())throw conflict();
+            var material=revision(id,row.revision()).material();
+            var item=material.items().stream().filter(i->i.listing()==command.listingId()).findFirst().orElseThrow(ViewingHistoryReviewService::denied);
+            return ViewingLifecycleService.annotateHistory(jdbc,id,item.listing(),row.recorded(),item.occurred(),row.revision(),
+                    item.timeBasis(),item.eligible(),item.anomalyReason(),actor,broker,command.requestId(),command.expectedRevision(),command.reason());
+        });
+    }
+
+    // 跨月关联落账后即停止原行程贡献，即使正式审批服务临时关闭也不能恢复旧贡献。
+    static Moved moved(JdbcTemplate jdbc,String kind,UUID trip) {
+        var rows=jdbc.query("""
+            SELECT c.case_id,c.record_state,r.business_month FROM customer_viewing_history_month_correction x
+            JOIN customer_viewing_history_case c ON c.case_id=x.case_id
+            JOIN customer_viewing_history_revision r ON r.case_id=c.case_id AND r.revision_no=c.revision_no
+            WHERE x.original_kind=? AND x.original_trip_id=?
+            """,(r,n)->new Moved(UUID.fromString(r.getString(1)),r.getString(2),r.getString(3)),kind,trip.toString());
+        if(rows.size()>1)throw conflict();return rows.isEmpty()?null:rows.get(0);
+    }
+
     void requireNoShiftedOrdinaryRepeat(BuyerKind kind,long actor,Object buyer,long listing,long occurred) {
+        requireNoShiftedOrdinaryRepeat(jdbc,kind,actor,buyer,listing,occurred);
+    }
+    static void requireNoShiftedOrdinaryRepeat(JdbcTemplate jdbc,BuyerKind kind,long actor,Object buyer,long listing,long occurred) {
         String sql=kind==BuyerKind.FORMAL?"""
             SELECT 1 FROM customer_actual_viewing_trip t JOIN customer_actual_viewing_item i ON i.trip_id=t.trip_id
             LEFT JOIN customer_viewing_effective_time vt ON vt.source_kind='FORMAL' AND vt.trip_id=i.trip_id AND vt.listing_id=i.listing_id
@@ -240,16 +397,15 @@ public class ViewingHistoryReviewService {
     }
 
     boolean hasOrdinaryMonthCorrection(String kind,UUID trip) {
-        return !jdbc.queryForList("SELECT 1 FROM customer_viewing_history_month_correction WHERE original_kind=? AND original_trip_id=?",
-                    Integer.class,kind,trip.toString()).isEmpty();
+        return moved(jdbc,kind,trip)!=null;
     }
 
-    private static boolean eligibleReceipt(ListingActualViewingRpcService.Result r,long listing,long occurred,Long exactVersion) {
+    private static boolean validReceipt(ListingActualViewingRpcService.Result r,long listing,long occurred,Long exactVersion) {
         // 只读提交时的真实 Listing 批准日判定和原回执，经理不能改日、状态、号码或批准来源。
         return r!=null && r.requestId()!=null && r.listingId()==listing && r.occurredMs()==occurred && r.listingVersion()>=0
                 && (exactVersion==null || exactVersion.equals(r.listingVersion()))
                 && (r.disposition()==Disposition.ON_SALE_AT_CHECK || r.disposition()==Disposition.BEFORE_SIGNING_APPROVAL
-                     || r.disposition()==Disposition.SIGNING_APPROVAL_DAY);
+                     || r.disposition()==Disposition.SIGNING_APPROVAL_DAY || r.disposition()==Disposition.AFTER_SIGNING_APPROVAL_DAY_ANOMALY);
     }
 
     private Ordinary checkOrdinaryCorrection(Submit command,List<Source> checked,UUID existing,long actor,long broker,boolean lock) {
@@ -263,18 +419,18 @@ public class ViewingHistoryReviewService {
         boolean formal=command.buyerKind()==BuyerKind.FORMAL;
         String sql=formal?"""
             SELECT t.recorded_ms,i.ordinal_no,i.listing_id,i.source_inquiry_id,i.checked_listing_version,i.occurred_ms,
-                   i.time_basis,i.anomaly_reason,i.intention,i.concerns,NULL
+                   i.time_basis,i.anomaly_reason,i.intention,i.concerns,NULL,i.rating,i.liked,i.next_step
             FROM customer_actual_viewing_trip t JOIN customer_actual_viewing_item i ON i.trip_id=t.trip_id
             WHERE t.trip_id=? AND t.owner_user_id=? AND t.broker_id=? AND t.buyer_id=? ORDER BY i.ordinal_no
             """:"""
             SELECT t.recorded_ms,i.ordinal_no,i.listing_id,0,i.verified_listing_version,i.occurred_ms,
-                   i.time_basis,i.anomaly_reason,i.intention,i.concerns,i.business_count_eligible
+                   i.time_basis,i.anomaly_reason,i.intention,i.concerns,i.business_count_eligible,i.rating,i.liked,i.next_step
             FROM customer_temporary_actual_viewing_trip t JOIN customer_temporary_actual_viewing_item i ON i.trip_id=t.trip_id
             WHERE t.trip_id=? AND t.owner_user_id=? AND t.broker_id=? AND t.temporary_buyer_ref=? ORDER BY i.ordinal_no
             """;
         Object buyer=formal?Long.valueOf(command.buyerRef()):command.buyerRef();
         var actual=jdbc.query(sql+suffix,(rs,i)->new OrdinaryRow(rs.getLong(1),rs.getLong(2),rs.getLong(3),rs.getLong(4),
-                rs.getString(5),rs.getLong(6),rs.getString(7),rs.getString(8),rs.getString(9),rs.getString(10),rs.getObject(11,Boolean.class)),
+                rs.getString(5),rs.getLong(6),rs.getString(7),rs.getString(8),rs.getString(9),rs.getString(10),rs.getObject(11,Boolean.class),rs.getObject(12,Integer.class),rs.getString(13),rs.getString(14),0),
                 command.sourceTripId().toString(),actor,broker,buyer);
         if(actual.isEmpty()) throw denied();
         // 原行仍持锁；若有效时间已在当月更正，沿用修订值进入既有供审批来源校验。
@@ -284,22 +440,29 @@ public class ViewingHistoryReviewService {
                     SELECT occurred_ms,time_basis,anomaly_reason,business_count_eligible FROM customer_viewing_effective_time
                     WHERE source_kind=? AND trip_id=? AND listing_id=?
                     """,(r,n)->new OrdinaryRow(old.recorded(),old.ordinal(),old.property(),old.inquiry(),old.version(),
-                    r.getLong(1),r.getString(2),r.getString(3),old.intention(),old.concerns(),formal?null:r.getObject(4,Boolean.class)),
+                    r.getLong(1),r.getString(2),r.getString(3),old.intention(),old.concerns(),formal?null:r.getObject(4,Boolean.class),old.rating(),old.liked(),old.nextStep(),0),
                     command.buyerKind().name(),command.sourceTripId().toString(),old.property());
             if(revised.size()>1)throw conflict();
-            effective.add(revised.isEmpty()?old:revised.get(0));
+            var base=revised.isEmpty()?old:revised.get(0);
+            var feedback=jdbc.query("SELECT intention,concerns,rating,liked,next_step,feedback_version FROM "
+                            +(formal?"customer_actual_viewing_feedback":"customer_temporary_actual_viewing_feedback")
+                            +" WHERE trip_id=? AND listing_id=? ORDER BY feedback_version DESC LIMIT 1"+suffix,
+                    (r,n)->new OrdinaryRow(base.recorded(),base.ordinal(),base.property(),base.inquiry(),base.version(),base.occurred(),
+                            base.classification(),base.anomaly(),r.getString(1),r.getString(2),base.eligible(),r.getObject(3,Integer.class),
+                            r.getString(4),r.getString(5),r.getLong(6)),command.sourceTripId().toString(),base.property());
+            effective.add(feedback.isEmpty()?base:feedback.get(0));
         }
         actual=effective;
         if(actual.size()!=command.items().size()) throw conflict();
         var current=ViewingHistoryReviewProof.month(System.currentTimeMillis());
         for(int i=0;i<actual.size();i++) {
             var old=actual.get(i);var item=command.items().get(i);var newSource=checked.get(i);
-            // 只移动原有逐套记录；旧月已封存、未知和异常不被重新包装成可计数。
+            // 只移动原有逐套记录，不覆盖登记、原房源版本或已确认反馈。新时刻另用真实房源证据分类。
+            Boolean count=CustomerActualViewingService.businessCountEligible(old.classification());
             if(old.recorded()!=command.sourceRecordedMs() || old.ordinal()!=i+1 || old.property()!=newSource.listing()
                     || existing==null && !current.equals(ViewingHistoryReviewProof.month(old.occurred()))
-                    || old.classification()==null || !List.of("ON_SALE_AT_CHECK","BEFORE_SIGNING_APPROVAL","SIGNING_APPROVAL_DAY").contains(old.classification())
-                    || old.anomaly()!=null || (formal?old.inquiry()!=item.inquiryId():!Boolean.TRUE.equals(old.eligible())
-                    || !Long.toString(newSource.version()).equals(old.version()))) throw conflict();
+                    || count==null || count==(old.anomaly()!=null)
+                    || (formal?old.inquiry()!=item.inquiryId():!Objects.equals(count,old.eligible()))) throw conflict();
         }
         var basis=new OriginalLink(command.sourceTripId(),command.sourceRecordedMs(),hash("ordinary-trip",command.buyerKind().name(),
                 command.sourceTripId(),actor,broker,command.buyerRef(),actual));
@@ -399,7 +562,7 @@ public class ViewingHistoryReviewService {
     private Submit normalize(Submit raw) {
         if(raw==null || raw.buyerKind()==null || raw.buyerRef()==null || !Boolean.TRUE.equals(raw.actualConfirmed())
                 || raw.expectedRevision()==null || raw.expectedRevision()<0 || raw.expectedRevision()>=KEEP || raw.items()==null
-                || raw.items().isEmpty() || raw.items().size()>10) throw invalid();
+                || raw.items().isEmpty() || raw.items().size()>20) throw invalid();
         String key=requestKey(raw.requestId());String ref;
         try {
             if (raw.buyerKind()==BuyerKind.FORMAL) { long id=Long.parseLong(raw.buyerRef());if(id<=0) throw invalid();ref=Long.toString(id); }
@@ -414,10 +577,12 @@ public class ViewingHistoryReviewService {
             if(!m.isBefore(cur) || (hist!=null && !hist.equals(m))) throw invalid();hist=m;
             if(raw.buyerKind()==BuyerKind.FORMAL ? entry.inquiryId()==null || entry.inquiryId()<=0 || entry.listingId()!=null || entry.listingVersion()!=null
                     : entry.inquiryId()!=null || entry.listingId()==null || entry.listingId()<=0 || entry.listingVersion()==null || entry.listingVersion()<0) throw invalid();
-            items.add(new Entry(entry.inquiryId(),entry.listingId(),entry.listingVersion(),entry.occurredMs(),optional(entry.intention(),240),optional(entry.concerns(),500)));
+            if(!CustomerActualViewingService.validRating(entry.rating()))throw invalid();
+            items.add(new Entry(entry.inquiryId(),entry.listingId(),entry.listingVersion(),entry.occurredMs(),optional(entry.intention(),240),
+                    optional(entry.concerns(),1000),entry.rating(),optional(entry.anomalyReason(),1000)));
         }
         if((raw.sourceTripId()==null)!=(raw.sourceRecordedMs()==null) || raw.sourceRecordedMs()!=null && raw.sourceRecordedMs()<=0
-                || raw.sourceTripId()!=null && items.stream().anyMatch(e->e.intention()!=null||e.concerns()!=null)) throw invalid();
+                || raw.sourceTripId()!=null && items.stream().anyMatch(e->e.intention()!=null||e.concerns()!=null||e.rating()!=null)) throw invalid();
         String reason=optional(raw.correctionReason(),500);
         if((raw.sourceTripId()==null)!=(reason==null)) throw invalid();
         return new Submit(key,raw.expectedRevision(),raw.buyerKind(),ref,true,List.copyOf(items),raw.sourceTripId(),raw.sourceRecordedMs(),reason);
