@@ -3,6 +3,7 @@ package com.bkanent.listing.controller;
 import com.bkanent.common.model.ApiResponse;
 import com.bkanent.listing.service.ListingTransferCompletionService;
 import com.bkanent.listing.service.ListingTransferEvidenceService;
+import com.bkanent.listing.service.ListingTransferHistory;
 import org.springframework.http.CacheControl;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
@@ -22,6 +23,15 @@ public class ListingTransferCompletionController {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(service.review(listing, signing)));
     }
 
+    @GetMapping("/history")
+    public ResponseEntity<ApiResponse<ListingTransferHistory.History>> history(@PathVariable("id") long listing,@PathVariable("signingId") UUID signing){
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ApiResponse.ok(service.history(listing,signing)));
+    }
+    @GetMapping("/submissions/{submissionId}/attachments/{attachmentId}")
+    public ResponseEntity<byte[]> original(@PathVariable("id") long listing,@PathVariable("signingId") UUID signing,
+        @PathVariable("submissionId") UUID submission,@PathVariable("attachmentId") UUID attachment){
+        return ListingTransferEvidenceController.download(service.original(listing,signing,submission,attachment));
+    }
     @GetMapping("/completion")
     public ResponseEntity<ApiResponse<ListingTransferCompletionService.Receipt>> completion(
             @PathVariable(name = "id") long listing, @PathVariable(name = "signingId") UUID signing) {

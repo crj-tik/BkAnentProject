@@ -74,9 +74,20 @@ public class ListingOwnSigningHistoryService {
                     """+filter+seek+" ORDER BY r.registered_ms DESC,r.signing_id DESC LIMIT ?",
                     (rs, n) -> new Row(rs.getString(1), rs.getString(2), rs.getLong(3), rs.getLong(4)), args.toArray());
             var items = rows.stream().limit(limit).map(row -> {
-                String progress = transferAuthorized && "APPROVED".equals(row.status()) && "ON_SALE".equals(owner.status())
-                        && Objects.equals(owner.seller(), row.seller())
-                        ? transfer.progressUnderListingLock(listingId, row.signingId()) : null;
+                String progress=null;
+                if(transferAuthorized&&Objects.equals(owner.seller(),row.seller())){
+                    if("APPROVED".equals(row.status())&&"ON_SALE".equals(owner.status()))progress=transfer.progressUnderListingLock(listingId,row.signingId());
+                    else {
+                        // 已结束的原交易只投影真实过户终止或独立作废，不把普通签约取消伪装成过户。
+                        progress=jdbc.queryForObject("""
+                            SELECT CASE WHEN EXISTS(SELECT 1 FROM listing_transfer_void_effect e JOIN listing_transfer_void_confirmation f
+                              ON f.confirmation_id=e.confirmation_id AND f.completion_id=e.completion_id
+                              WHERE e.listing_id=? AND e.signing_id=?) THEN 'VOIDED'
+                              WHEN EXISTS(SELECT 1 FROM listing_transfer_termination t WHERE t.listing_id=? AND t.signing_id=?) THEN 'TERMINATED'
+                              WHEN EXISTS(SELECT 1 FROM listing_transfer_completion c WHERE c.listing_id=? AND c.signing_id=?) THEN 'CONFIRMED' ELSE NULL END
+                            """,String.class,listingId,row.signingId(),listingId,row.signingId(),listingId,row.signingId());
+                    }
+                }
                 return new Item(listingId, row.signingId(), row.status(), row.revision(), progress);
             }).toList();
             AuthzRequestScope.requireOperation(ListingSigningRegistrationService.WRITE);

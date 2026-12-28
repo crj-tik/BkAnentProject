@@ -46,6 +46,7 @@ abstract class ListingDelistH2Fixture {
     TransactionTemplate tx;
     ListingRagOutbox outbox;
     ListingStatusRecordMapper history;
+    ListingMapper actualListings;
     ListingCommandReceiptService receipts;
     ObjectMapper json;
 
@@ -68,6 +69,7 @@ abstract class ListingDelistH2Fixture {
         cfg.addMapper(ListingStatusRecordMapper.class);
         var session = new SqlSessionTemplate(new MybatisSqlSessionFactoryBuilder().build(cfg));
         var listings = session.getMapper(ListingMapper.class);
+        actualListings=listings;
         history = session.getMapper(ListingStatusRecordMapper.class);
         domain = new ListingDomainServiceImpl();
         ReflectionTestUtils.setField(domain, "baseMapper", listings);

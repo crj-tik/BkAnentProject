@@ -218,12 +218,12 @@ public class ListingDelistService {
                        s.layout AS old_layout,s.area AS old_area,s.asking_price_yuan AS old_price,
                        b.owner_customer_id AS bound_owner,b.resulting_version AS binding_version,
                        (SELECT MAX(h.id) FROM listing_status_record h WHERE h.listing_id=l.id
-                          AND (h.from_status='ON_SALE' OR h.to_status='ON_SALE')) AS last_sale_id,
+                          AND (h.from_status='ON_SALE' OR h.to_status='ON_SALE' OR h.action='TRANSFER_VOID_OFFLINE')) AS last_sale_id,
                        EXISTS(SELECT 1 FROM listing_status_record h WHERE h.listing_id=l.id
                           AND h.from_status='PENDING_REVIEW' AND h.to_status='OFFLINE') AS pending_to_offline
                 FROM listing_info l
                 LEFT JOIN listing_status_record r ON r.id=(SELECT MAX(h.id) FROM listing_status_record h
-                          WHERE h.listing_id=l.id AND h.from_status='ON_SALE' AND h.to_status='OFFLINE')
+                          WHERE h.listing_id=l.id AND (h.from_status='ON_SALE' OR h.action='TRANSFER_VOID_OFFLINE') AND h.to_status='OFFLINE')
                 LEFT JOIN listing_delist_snapshot s ON s.delist_record_id=r.id AND s.listing_id=l.id
                 LEFT JOIN listing_owner_binding_change b ON b.id=(SELECT c.id FROM listing_owner_binding_change c
                           WHERE c.listing_id=l.id AND c.delist_record_id=r.id

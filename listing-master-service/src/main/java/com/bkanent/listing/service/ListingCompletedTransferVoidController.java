@@ -31,10 +31,10 @@ public class ListingCompletedTransferVoidController {
     private final ListingCompletedTransferVoidLedger ledger;
 
     public ListingCompletedTransferVoidController(JdbcTemplate jdbc, PlatformTransactionManager tx,
-                                                  ListingSigningCurrentVersionService listing, ObjectMapper json) {
+                                                  ListingSigningCurrentVersionService listing, ObjectMapper json,ListingTransferVoidEffect effect,ListingTransferReviewQueueService reviewScope) {
         this.json = json;
         this.ledger = new ListingCompletedTransferVoidLedger(true, jdbc, tx, listing,
-                ListingCompletedTransferVoidController::current, Clock.systemUTC());
+                command->current(command,listing,reviewScope), Clock.systemUTC(),effect,reviewScope::completedMaterialSource);
     }
 
     @GetMapping
@@ -43,7 +43,7 @@ public class ListingCompletedTransferVoidController {
             @PathVariable("completionId") UUID completion) {
         requireIngress("GET", path(listing, signing, completion), new byte[0]);
         var action = AuthzRequestScope.hasOperation(CONFIRM.operation) ? CONFIRM : INITIATE;
-        return reply(ledger.inspect(action, listing, signing, completion));
+        return reply(ledger.inspect(action, listing, signing, completion,AuthzRequestScope.hasOperation(INITIATE.operation),AuthzRequestScope.hasOperation(CONFIRM.operation)));
     }
 
     @PostMapping
@@ -51,9 +51,11 @@ public class ListingCompletedTransferVoidController {
             @PathVariable("id") long listing, @PathVariable("signingId") UUID signing,
             @PathVariable("completionId") UUID completion, @RequestBody byte[] raw) {
         requireIngress("POST", path(listing, signing, completion), raw);
-        var body = body(raw, 2);
+        var body = body(raw, 3);
+        String reason=field(body,"reason").strip();
+        if(reason.isBlank()||reason.length()>600)throw invalid();
         return reply(ledger.initiate(new ListingCompletedTransferVoidLedger.Command(INITIATE, listing, signing,
-                completion, null, field(body, "completionDigest"), null, field(body, "requestId"))));
+                completion, null, field(body, "completionDigest"), null, field(body, "requestId"),reason)));
     }
 
     @PostMapping("/{proposalId}/confirm")
@@ -67,14 +69,17 @@ public class ListingCompletedTransferVoidController {
                 completion, proposal, field(body, "completionDigest"), field(body, "proposalDigest"), field(body, "requestId"))));
     }
 
-    private static ListingCompletedTransferVoidLedger.Grant current(ListingCompletedTransferVoidLedger.Command command) {
+    private static ListingCompletedTransferVoidLedger.Grant current(ListingCompletedTransferVoidLedger.Command command,ListingSigningCurrentVersionService listing,ListingTransferReviewQueueService reviewScope) {
         // 业务类型权限与公司必须出自真实签名；管理员身份不能代替作废操作授权。
         AuthzRequestScope.requireOperation(command.action().operation);
         var ctx = AuthzRequestScope.requireCurrent().context();
         Long company = ctx.companyId();
         if (company == null || company <= 0) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        if(command.action()==CONFIRM)reviewScope.excludeActualReviewer(command.listingId(),command.signingId());
+        if(command.action()==CONFIRM&&(listing.designatedFollowUp(command.listingId(),command.signingId())||
+                listing.isCollaborationParticipant(command.listingId(),command.signingId())))throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
         return new ListingCompletedTransferVoidLedger.Grant(command.action(), AuthzRequestScope.actorId(), company, true,
-                AuthzRequestScope.businessAdmin(), ctx.permissionRevision(), ctx.permissionRevision(), ctx.credentialEpoch(),
+                AuthzRequestScope.hasOperation(INITIATE.operation), ctx.permissionRevision(), ctx.permissionRevision(), ctx.credentialEpoch(),
                 ListingCompletedTransferVoidLedger.commandDigest(command));
     }
 

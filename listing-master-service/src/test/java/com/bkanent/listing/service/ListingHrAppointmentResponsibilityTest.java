@@ -180,10 +180,14 @@ class ListingHrAppointmentResponsibilityTest {
             jdbc.execute("CREATE TABLE listing_info(id BIGINT PRIMARY KEY,owner_user_id BIGINT,broker_id BIGINT,version BIGINT,status VARCHAR(20),deleted INT)");
             jdbc.execute("CREATE TABLE listing_registration_store_origin(listing_id BIGINT PRIMARY KEY,company_id BIGINT,store_org_id BIGINT,store_business_id BIGINT,listing_version BIGINT,verified_at_epoch BIGINT,receipt_digest VARCHAR(64),actor_user_id BIGINT,broker_id BIGINT)");
             jdbc.execute("CREATE TABLE listing_signing_primary_hold(listing_id BIGINT,hold_id VARCHAR(36),signing_id VARCHAR(36))");
-            jdbc.execute("CREATE TABLE listing_signing_registration(signing_id VARCHAR(36),draft_id VARCHAR(36),initial_hold_id VARCHAR(36),status VARCHAR(24))");
+            jdbc.execute("CREATE TABLE listing_signing_registration(signing_id VARCHAR(36),draft_id VARCHAR(36),initial_hold_id VARCHAR(36),status VARCHAR(24),registration_revision BIGINT)");
             jdbc.execute("CREATE TABLE listing_signing_draft(draft_id VARCHAR(36),listing_id BIGINT)");
-            jdbc.execute("CREATE TABLE listing_signing_approval(listing_id BIGINT)");
-            jdbc.execute("CREATE TABLE listing_transfer_completion(listing_id BIGINT)");
+            jdbc.execute("CREATE TABLE listing_signing_approval(listing_id BIGINT,approval_id VARCHAR(36),signing_id VARCHAR(36),hold_id VARCHAR(36),revision_after BIGINT,approved_ms BIGINT)");
+            // 此隔离预约演习没有历史成交；保留真实生产依赖表的全部查询字段，不能绕过作废围栏。
+            jdbc.execute("CREATE TABLE listing_transfer_completion(listing_id BIGINT,completion_id VARCHAR(36),signing_id VARCHAR(36),approval_id VARCHAR(36),hold_id VARCHAR(36),signing_revision BIGINT)");
+            jdbc.execute("CREATE TABLE listing_transfer_void_effect(confirmation_id VARCHAR(36),completion_id VARCHAR(36),listing_id BIGINT,signing_id VARCHAR(36),approval_id VARCHAR(36),released_hold_id VARCHAR(36),revision_before BIGINT,revision_after BIGINT,effected_ms BIGINT,status_record_id BIGINT)");
+            jdbc.execute("CREATE TABLE listing_transfer_void_confirmation(confirmation_id VARCHAR(36),completion_id VARCHAR(36),reviewer_user_id BIGINT)");
+            jdbc.execute("CREATE TABLE listing_status_record(id BIGINT,listing_id BIGINT,action VARCHAR(32),from_status VARCHAR(32),to_status VARCHAR(32),operator_user_id BIGINT,request_id VARCHAR(128))");
             jdbc.execute("CREATE TABLE listing_signing_appointment_cancellation(source_type VARCHAR(16),appointment_id VARCHAR(36),listing_id BIGINT,appointment_actor_user_id BIGINT,broker_id BIGINT,cancelled_ms BIGINT)");
             for(var file:List.of("../sql/migrations/20261209_listing_temporary_appointment.sql","../sql/migrations/20261209_listing_appointment_cancellation.sql",
                     "../scripts/verification/fixtures/listing-hr-temporary-appointment.sql","../scripts/verification/fixtures/listing-hr-effect-membership.sql")){

@@ -54,10 +54,12 @@ public class ListingTransferCompletionService {
         return Objects.requireNonNull(transaction.execute(tx -> {
             // 新路径只读确切待审材料；锁内重新核对范围，不给确认、退回或终止权限。
             var owner = versions.lockListing(listing);
-            boolean companyRead = queue.canReadPending(listing, signing);
+            boolean companyPending=queue.canReadPending(listing,signing);
+            boolean companyTerminate=AuthzRequestScope.hasOperation(TERMINATE)&&scope.isTerminationEnabled()&&queue.canReviewApproved(listing,signing);
+            boolean companyRead=companyPending||companyTerminate;
             if (!companyRead) authorizeLegacy(listing, signing, owner);
             var current = evidence.currentUnderListingLock(listing, signing.toString());
-            if (companyRead && (!"SUBMITTED".equals(current.status()) || !queue.canReadPending(listing, signing))) throw denied();
+            if(companyRead && !companyPending && "CONFIRMED".equals(current.status()))throw denied();
             // 同一房源锁下的已审批主位与当前材料；显示提示并不授权后续命令。
             boolean canReturn = scope.isReturnEnabled() && AuthzRequestScope.hasOperation(RETURN)
                     && "SUBMITTED".equals(current.status()) && current.registrationRevision() > 0
@@ -66,7 +68,31 @@ public class ListingTransferCompletionService {
                     && current.contentDigest().matches("[a-f0-9]{64}")
                     // 旧逐笔管理员在读权限检查时已按原退回规则核过经办关系。
                     && (!companyRead || queue.canReviewApproved(listing, signing));
-            return current.withReturnCapability(canReturn);
+            boolean canConfirm=scope.isCompletionEnabled()&&AuthzRequestScope.hasOperation(CONFIRM)&&"SUBMITTED".equals(current.status())
+                    &&(!companyRead||companyPending);
+            boolean canTerminate=scope.isTerminationEnabled()&&AuthzRequestScope.hasOperation(TERMINATE)&&!"CONFIRMED".equals(current.status())
+                    &&(!companyRead||companyTerminate);
+            if(companyRead&&!companyPending&&!canTerminate)throw denied();
+            return current.withReviewCapabilities(canReturn,canConfirm,canTerminate);
+        }));
+    }
+
+    private void requireHistoricalReview(long listing,UUID signing){
+        requireReviewAccess();
+        if(listing<=0||signing==null)throw invalid();
+        var owner=versions.lockListing(listing);
+        if(!queue.canReadHistory(listing,signing))authorizeLegacy(listing,signing,owner);
+    }
+    public ListingTransferHistory.History history(long listing,UUID signing){
+        return Objects.requireNonNull(transaction.execute(tx->{
+            requireHistoricalReview(listing,signing);
+            return new ListingTransferHistory(jdbc,new ListingTransferAttachments(jdbc)).read(listing,signing);
+        }));
+    }
+    public ListingTransferAttachments.Original original(long listing,UUID signing,UUID submission,UUID attachment){
+        return Objects.requireNonNull(transaction.execute(tx->{
+            requireHistoricalReview(listing,signing);
+            return new ListingTransferAttachments(jdbc).original(listing,signing.toString(),submission,attachment);
         }));
     }
 
@@ -75,14 +101,15 @@ public class ListingTransferCompletionService {
         if (listing <= 0 || signing == null) throw invalid();
         return Objects.requireNonNull(transaction.execute(tx -> {
             var owner = versions.lockListing(listing);
-            boolean companyReview = authorizeApproved(listing, signing, owner);
+            boolean companyReview = queue.canReadHistory(listing,signing);
+            if(!companyReview)authorizeLegacy(listing,signing,owner);
             var receipts = jdbc.query("""
                     SELECT completion_id,listing_id,signing_id,submission_id,evidence_revision,transferred_ms,confirmed_ms
                     FROM listing_transfer_completion WHERE listing_id=? AND signing_id=?
                     """, (r, n) -> new Receipt(r.getString(1), r.getLong(2), r.getString(3), r.getString(4), r.getLong(5),
                     Instant.ofEpochMilli(r.getLong(6)), Instant.ofEpochMilli(r.getLong(7)), COMPLETED),
                     listing, signing.toString());
-            if (companyReview && !queue.canReviewApproved(listing, signing)) throw denied();
+            if (companyReview && !queue.canReadHistory(listing, signing)) throw denied();
             return receipts.stream().findFirst();
         }));
     }
@@ -101,7 +128,9 @@ public class ListingTransferCompletionService {
         return Objects.requireNonNull(transaction.execute(tx -> {
             var owner = versions.lockListing(listing);
             authorizeCompletion();
-            boolean companyReview = authorizeApproved(listing, signing, owner);
+            boolean companyReview=queue.canReviewApproved(listing,signing);
+            boolean companyHistory=!companyReview&&queue.canReadHistory(listing,signing);
+            if(!companyReview&&!companyHistory)authorizeLegacy(listing,signing,owner);
             long actor = AuthzRequestScope.actorId();
             // 先核当前范围再查旧回执；材料出队不影响有权的原请求重试。
             var previous = jdbc.query("""
@@ -113,9 +142,10 @@ public class ListingTransferCompletionService {
                                 Instant.ofEpochMilli(r.getLong(6)), Instant.ofEpochMilli(r.getLong(7)), COMPLETED);
                     }, actor, in.requestId());
             if (!previous.isEmpty()) {
-                if (companyReview && !queue.canReviewApproved(listing, signing)) throw denied();
+                if ((companyReview||companyHistory) && !queue.canReadHistory(listing, signing)) throw denied();
                 return previous.get(0);
             }
+            if(companyHistory)throw conflict(); // 历史入口只能重放已写入的原决定，不可再次确认或退回。
             if(hrReturned!=null)hrReturned.requireIndependentMutationOpen(listing,id);
             // 新确认必须是同笔待审材料，批准、主位、版本和摘要逐项匹配。
             if (companyReview && !queue.canReadPending(listing, signing)) throw conflict();
@@ -142,6 +172,7 @@ public class ListingTransferCompletionService {
             // 办结回执是成交事实，不改变签约批准、主位或挂牌状态。
             authorizeCompletion();
             authorizeApproved(listing, signing, owner);
+            ListingTransferAuthorityHistory.record(jdbc,ListingTransferAuthorityHistory.Action.COMPLETE,receipt.completionId(),listing,id,now);
             return receipt;
         }));
     }
@@ -158,7 +189,9 @@ public class ListingTransferCompletionService {
         return Objects.requireNonNull(transaction.execute(tx -> {
             var owner = versions.lockListing(listing);
             authorizeReturn();
-            boolean companyReview = authorizeApproved(listing, signing, owner);
+            boolean companyReview=queue.canReviewApproved(listing,signing);
+            boolean companyHistory=!companyReview&&queue.canReadHistory(listing,signing);
+            if(!companyReview&&!companyHistory)authorizeLegacy(listing,signing,owner);
             long actor = AuthzRequestScope.actorId();
             // 重试先核当前范围，仍有权时只返回原退回回执，不作用于后来补件。
             var previous = jdbc.query("""
@@ -170,9 +203,10 @@ public class ListingTransferCompletionService {
                                 r.getLong(6), r.getString(7), Instant.ofEpochMilli(r.getLong(8)), "RETURNED");
                     }, actor, in.requestId());
             if (!previous.isEmpty()) {
-                if (companyReview && !queue.canReviewApproved(listing, signing)) throw denied();
+                if ((companyReview||companyHistory) && !queue.canReadHistory(listing, signing)) throw denied();
                 return previous.get(0);
             }
+            if(companyHistory)throw conflict(); // 历史入口只能重放已写入的原决定，不可再次确认或退回。
             if(hrReturned!=null)hrReturned.requireIndependentMutationOpen(listing,id);
             // 退回只作用于当前待审材料，必须匹配该笔签约、主位、材料版本和摘要。
             if (companyReview && !queue.canReadPending(listing, signing)) throw conflict();
@@ -194,6 +228,7 @@ public class ListingTransferCompletionService {
             // 只追加退回历史，保留签约主位；补件由原经办人提交并重新入队。
             authorizeReturn();
             authorizeApproved(listing, signing, owner);
+            ListingTransferAuthorityHistory.record(jdbc,ListingTransferAuthorityHistory.Action.RETURN,receipt.returnId(),listing,id,now);
             return receipt;
         }));
     }
@@ -271,6 +306,7 @@ public class ListingTransferCompletionService {
             } else {
                 authorizeLegacy(listing, signing, owner);
             }
+            ListingTransferAuthorityHistory.record(jdbc,ListingTransferAuthorityHistory.Action.TERMINATE,key,listing,id,now);
             return new TerminationReceipt(key, listing, id, approval, hold, revision + 1, actor, reason,
                     Instant.ofEpochMilli(now), "TERMINATED_BEFORE_COMPLETION");
         }));

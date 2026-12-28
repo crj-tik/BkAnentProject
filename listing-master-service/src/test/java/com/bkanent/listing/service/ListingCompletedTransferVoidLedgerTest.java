@@ -41,7 +41,7 @@ class ListingCompletedTransferVoidLedgerTest {
     }
 
     private static Command initiate(String key, String expected) {
-        return new Command(Action.INITIATE, 42, SIGN, COMPLETE, null, expected, null, key);
+        return new Command(Action.INITIATE, 42, SIGN, COMPLETE, null, expected, null, key,"合成作废理由");
     }
 
     private static Command confirm(Receipt proposal, String key) {
@@ -61,13 +61,26 @@ class ListingCompletedTransferVoidLedgerTest {
         final JdbcTemplate jdbc = schema.jdbc;
         final DataSourceTransactionManager tx = new DataSourceTransactionManager(jdbc.getDataSource());
         final ListingSigningCurrentVersionService listing = new ListingSigningCurrentVersionService(jdbc, tx, null, null);
+        final ListingTransferVoidEffect effect;
 
         Fixture() {
             Path root = Files.isDirectory(Path.of("sql/migrations")) ? Path.of(".") : Path.of("..");
             jdbc.execute("ALTER TABLE listing_signing_registration ADD COLUMN registered_company_id BIGINT NULL");
             new ResourceDatabasePopulator(new FileSystemResource(root.resolve("sql/migrations/20261216_listing_completed_transfer_void.sql")))
                     .execute(jdbc.getDataSource());
-            jdbc.update("INSERT INTO listing_info(id,broker_id,owner_user_id,owner_customer_id,version,status,deleted) VALUES(42,101,11,201,50,'SOLD',0)");
+            jdbc.execute("CREATE TABLE listing_status_record(id BIGINT AUTO_INCREMENT PRIMARY KEY,listing_id BIGINT,from_status VARCHAR(32),to_status VARCHAR(32),action VARCHAR(32),reason VARCHAR(255),operator_user_id BIGINT,request_id VARCHAR(128),created_at TIMESTAMP)");
+            jdbc.execute("CREATE TABLE listing_delist_snapshot(delist_record_id BIGINT PRIMARY KEY,listing_id BIGINT,listing_version BIGINT,owner_customer_id BIGINT,title VARCHAR(128),address VARCHAR(255),layout VARCHAR(32),area DECIMAL(10,2),asking_price_yuan DECIMAL(16,2))");
+            jdbc.execute("CREATE TABLE listing_rag_revision(listing_id BIGINT PRIMARY KEY,revision BIGINT,tombstone BOOLEAN,content_hash VARCHAR(64),latest_event_id VARCHAR(64),updated_at TIMESTAMP)");
+            jdbc.execute("CREATE TABLE listing_rag_outbox(event_id VARCHAR(64) PRIMARY KEY,listing_id BIGINT,revision BIGINT,content_hash VARCHAR(64),payload CLOB,state VARCHAR(32),attempts INT,next_attempt_at TIMESTAMP,created_at TIMESTAMP)");
+            var cfg=new com.baomidou.mybatisplus.core.MybatisConfiguration();
+            cfg.setEnvironment(new org.apache.ibatis.mapping.Environment("void-real",new org.mybatis.spring.transaction.SpringManagedTransactionFactory(),jdbc.getDataSource()));
+            cfg.addMapper(com.bkanent.listing.mapper.ListingMapper.class);cfg.addMapper(com.bkanent.listing.mapper.ListingStatusRecordMapper.class);
+            var session=new org.mybatis.spring.SqlSessionTemplate(new com.baomidou.mybatisplus.core.MybatisSqlSessionFactoryBuilder().build(cfg));
+            var mapper=session.getMapper(com.bkanent.listing.mapper.ListingMapper.class);
+            var outbox=new com.bkanent.listing.rag.ListingRagOutbox(jdbc,mapper,new com.fasterxml.jackson.databind.ObjectMapper().findAndRegisterModules(),
+                new com.bkanent.listing.converter.ListingConverter(),new com.bkanent.listing.search.ListingKnowledgeDocumentAssembler(),new com.bkanent.listing.config.ListingRagProperties());
+            effect=new ListingTransferVoidEffect(jdbc,mapper,session.getMapper(com.bkanent.listing.mapper.ListingStatusRecordMapper.class),outbox);
+            jdbc.update("INSERT INTO listing_info(id,broker_id,owner_user_id,owner_customer_id,version,status,deleted,title,address,layout,area,asking_price_yuan) VALUES(42,101,11,201,50,'SOLD',0,'合成房','合成地址','2室',80,1000000)");
             jdbc.update("INSERT INTO listing_signing_draft VALUES(?,42,1,202,201,11,101,'draft',1)", DRAFT.toString());
             jdbc.update("""
                     INSERT INTO listing_signing_registration(signing_id,draft_id,initial_hold_id,actor_user_id,request_id,
@@ -82,13 +95,14 @@ class ListingCompletedTransferVoidLedgerTest {
             jdbc.update("INSERT INTO listing_transfer_completion VALUES(?,42,?,?,?,2,?,3,?,13,'complete',?,'',6,8)",
                     COMPLETE.toString(), SIGN.toString(), APPROVAL.toString(), HOLD.toString(), SUB.toString(),
                     new byte[32], new byte[32]);
+            jdbc.update("INSERT INTO listing_signing_primary_hold(listing_id,hold_id,signing_id,held_ms) VALUES(42,?,?,1)",HOLD.toString(),SIGN.toString());
         }
 
         ListingCompletedTransferVoidLedger lane(boolean enabled, Authority authority) {
             return lane(enabled, authority, CLOCK);
         }
         ListingCompletedTransferVoidLedger lane(boolean enabled, Authority authority, Clock clock) {
-            return new ListingCompletedTransferVoidLedger(enabled, jdbc, tx, listing, authority, clock);
+            return new ListingCompletedTransferVoidLedger(enabled, jdbc, tx, listing, authority, clock,effect,java.util.function.UnaryOperator.identity());
         }
         ListingCompletedTransferVoidLedger actor(long actor, boolean admin) {
             return lane(true, command -> grant(command, actor, 50, true, admin));
@@ -123,11 +137,14 @@ class ListingCompletedTransferVoidLedgerTest {
             var original = f.oldCutoff();
             var administrator = f.actor(21, true);
             var reviewer = f.actor(22, false);
-            assertEquals(new View(basis(50), null, null, Status.NOT_PROPOSED),
-                    administrator.inspect(Action.INITIATE, 42, SIGN, COMPLETE));
+            var initial=administrator.inspect(Action.INITIATE,42,SIGN,COMPLETE);
+            assertEquals(Status.NOT_PROPOSED,initial.status());assertEquals(basis(50),initial.completionDigest());
+            assertTrue(initial.canInitiate());assertFalse(initial.canConfirm());
             var proposal = administrator.initiate(initiate("apply", basis(50)));
-            assertEquals(new View(basis(50), proposal.id(), proposal.proposalDigest(), Status.PENDING_REVIEW),
-                    reviewer.inspect(Action.CONFIRM, 42, SIGN, COMPLETE));
+            var pending=reviewer.inspect(Action.CONFIRM,42,SIGN,COMPLETE);
+            assertEquals(Status.PENDING_REVIEW,pending.status());assertEquals(proposal.id(),pending.proposalId());
+            assertEquals(proposal.proposalDigest(),pending.proposalDigest());assertTrue(pending.canConfirm());
+            assertEquals("合成作废理由",pending.reason());assertEquals(21L,pending.proposedByUserId());
             assertEquals(Status.PENDING_REVIEW, proposal.status());
             assertEquals(proposal, administrator.initiate(initiate("apply", basis(50))));
             assertEquals(0, f.decisions());
@@ -148,12 +165,17 @@ class ListingCompletedTransferVoidLedgerTest {
             var decision = reviewer.confirm(confirm(proposal, "approve"));
             assertEquals(Status.VOID_CONFIRMED, decision.status());
             assertEquals(decision, reviewer.confirm(confirm(proposal, "approve")));
-            assertEquals(new View(basis(50), proposal.id(), proposal.proposalDigest(), Status.VOID_CONFIRMED),
-                    reviewer.inspect(Action.CONFIRM, 42, SIGN, COMPLETE));
+            var finished=reviewer.inspect(Action.CONFIRM,42,SIGN,COMPLETE);
+            assertEquals(Status.VOID_CONFIRMED,finished.status());assertEquals(decision.id(),finished.confirmationId());
+            assertEquals(22L,finished.confirmedByUserId());assertTrue(finished.effectApplied());assertFalse(finished.canConfirm());
             assertEquals(proposal, administrator.initiate(initiate("apply", basis(50))));
             assertEquals(original, f.oldCutoff());
-            assertEquals("SOLD", f.jdbc.queryForObject("SELECT status FROM listing_info WHERE id=42", String.class));
-            assertEquals(51L, f.jdbc.queryForObject("SELECT version FROM listing_info WHERE id=42", Long.class));
+            assertEquals("OFFLINE", f.jdbc.queryForObject("SELECT status FROM listing_info WHERE id=42", String.class));
+            assertEquals(52L, f.jdbc.queryForObject("SELECT version FROM listing_info WHERE id=42", Long.class));
+            assertEquals("CANCELLED",f.jdbc.queryForObject("SELECT status FROM listing_signing_registration",String.class));
+            assertEquals(0,f.jdbc.queryForObject("SELECT COUNT(*) FROM listing_signing_primary_hold",Integer.class));
+            assertEquals(1,f.jdbc.queryForObject("SELECT COUNT(*) FROM listing_transfer_void_effect",Integer.class));
+            assertEquals(1,f.jdbc.queryForObject("SELECT COUNT(*) FROM listing_rag_outbox",Integer.class));
         }
     }
 
@@ -225,8 +247,6 @@ class ListingCompletedTransferVoidLedgerTest {
 
     @Test void actualCandidateAndScopedTradeBasisExcludeOnlyConfirmedVoid() {
         try (var f = new Fixture()) {
-            f.jdbc.update("INSERT INTO listing_signing_primary_hold(listing_id,hold_id,signing_id,held_ms) VALUES(42,?,?,1)",
-                    HOLD.toString(),SIGN.toString());
             var current = new ListingTradeCaseStatus(f.jdbc,f.listing,f.tx);
             var fact = com.bkanent.common.listing.ListingCompletedTransferBasis.of(42,50,COMPLETE.toString(),6);
             var q = new com.bkanent.common.rag.ListingTradeCaseStatusCheck(id(9).toString(),50,11,42,50,fact);

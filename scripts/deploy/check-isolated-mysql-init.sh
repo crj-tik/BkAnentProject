@@ -1207,6 +1207,64 @@ SQL
     [ "$viewing_history_role" = "$(printf '1\n0')" ] || { echo 'Viewing history explicit manager role probe failed' >&2; exit 1; }
     printf '%s\n' 'Verified historical viewing review only assigned to manager role in fresh migration.'
 fi
+# 首版私有原件按确切签约及版本关联；作废决定与状态效果分账，原成交保留。
+if grep -Fxq 'listing-transfer-private-material-and-void-effect-20261228-v1' <<<"$expected"; then
+    transfer_private="$(isolated_mysql <<'SQL'
+START TRANSACTION;
+INSERT INTO bk_listing.listing_info(title,address,layout,area,total_price,status,version,owner_customer_id,owner_user_id)
+VALUES ('synthetic private transfer','synthetic address','2BR',70,100,'ON_SALE',1,901,123);
+SET @private_listing=LAST_INSERT_ID(), @private_draft=UUID(), @private_sign=UUID(), @private_hold=UUID(), @private_approval=UUID();
+SET @private_sub=UUID(), @private_attachment=UUID(), @private_completion=UUID(), @private_proposal=UUID(), @private_confirm=UUID();
+INSERT INTO bk_listing.listing_signing_draft(draft_id,listing_id,listing_version,buyer_profile_id,seller_profile_id,actor_user_id,broker_id,request_id,created_ms)
+VALUES(@private_draft,@private_listing,1,501,901,123,41,UUID(),1);
+INSERT INTO bk_listing.listing_signing_registration(signing_id,draft_id,initial_hold_id,actor_user_id,request_id,request_hash,signed_at_ms,
+ declared_price_yuan,declared_evidence,buyer_attestation_id,buyer_identity_revision,seller_attestation_id,seller_identity_revision,registered_ms,status,registration_revision,registered_company_id)
+VALUES(@private_sign,@private_draft,@private_hold,123,UUID(),UNHEX(SHA2(UUID(),256)),1,100,'synthetic',UUID(),1,UUID(),1,2,'APPROVED',2,50);
+INSERT INTO bk_listing.listing_signing_primary_hold(listing_id,hold_id,signing_id,held_ms) VALUES(@private_listing,@private_hold,@private_sign,1);
+INSERT INTO bk_listing.listing_signing_approval(approval_id,listing_id,signing_id,hold_id,actor_user_id,request_id,request_hash,
+ revision_before,revision_after,facts_revision,listing_version,version_digest,reason,approved_ms)
+VALUES(@private_approval,@private_listing,@private_sign,@private_hold,125,UUID(),UNHEX(SHA2(UUID(),256)),1,2,1,1,UNHEX(SHA2(UUID(),256)),'synthetic',3);
+INSERT INTO bk_listing.listing_transfer_submission(submission_id,listing_id,signing_id,approval_id,hold_id,signing_revision,evidence_revision,actor_user_id,broker_id,request_id,request_hash,content_digest,reported_transfer_ms,evidence_note,revision_reason,submitted_ms)
+VALUES(@private_sub,@private_listing,@private_sign,@private_approval,@private_hold,2,1,123,41,UUID(),UNHEX(SHA2(UUID(),256)),UNHEX(SHA2('synthetic',256)),4,'','',5);
+INSERT INTO bk_listing.listing_transfer_attachment(attachment_id,listing_id,signing_id,actor_user_id,broker_id,file_name,content_type,total_bytes,sha256,chunk_count,created_ms,is_complete)
+VALUES(@private_attachment,@private_listing,@private_sign,123,41,'synthetic.pdf','application/pdf',4,UNHEX(SHA2('test',256)),1,5,TRUE);
+INSERT INTO bk_listing.listing_transfer_attachment_chunk(attachment_id,chunk_index,content) VALUES(@private_attachment,0,'test');
+INSERT INTO bk_listing.listing_transfer_submission_attachment(submission_id,attachment_id) VALUES(@private_sub,@private_attachment);
+INSERT INTO bk_listing.listing_transfer_completion(completion_id,listing_id,signing_id,approval_id,hold_id,signing_revision,submission_id,evidence_revision,content_digest,actor_user_id,request_id,request_hash,reason,transferred_ms,confirmed_ms)
+VALUES(@private_completion,@private_listing,@private_sign,@private_approval,@private_hold,2,@private_sub,1,UNHEX(SHA2('synthetic',256)),126,UUID(),UNHEX(SHA2(UUID(),256)),'synthetic',4,6);
+INSERT INTO bk_listing.listing_transfer_action_authority(action_id,action_kind,listing_id,signing_id,actor_user_id,company_id,broker_id,permission_revision,credential_epoch,permission_hash,signed_operation,recorded_ms)
+VALUES(@private_sub,'SUBMIT',@private_listing,@private_sign,123,50,41,1,0,UNHEX(SHA2(UUID(),256)),'listing.transfer.evidence.write.own',5),
+(@private_completion,'COMPLETE',@private_listing,@private_sign,126,50,NULL,1,0,UNHEX(SHA2(UUID(),256)),'listing.transfer.complete',6);
+INSERT INTO bk_listing.listing_transfer_void_request(proposal_id,completion_id,company_id,proposer_user_id,proposer_key,completion_digest,proposal_digest,proposed_ms)
+VALUES(@private_proposal,@private_completion,50,127,UUID(),UNHEX(SHA2(UUID(),256)),UNHEX(SHA2(UUID(),256)),7);
+INSERT INTO bk_listing.listing_transfer_void_reason(proposal_id,reason,authority_version,permission_revision,credential_epoch)
+VALUES(@private_proposal,'synthetic reason',1,1,1);
+SELECT COUNT(*) FROM bk_listing.listing_signing_primary_hold WHERE listing_id=@private_listing;
+INSERT INTO bk_listing.listing_transfer_void_confirmation(confirmation_id,proposal_id,completion_id,proposer_user_id,reviewer_user_id,reviewer_key,decision_digest,confirmed_ms,authority_version,permission_revision,credential_epoch)
+VALUES(@private_confirm,@private_proposal,@private_completion,127,128,UUID(),UNHEX(SHA2(UUID(),256)),8,1,1,1);
+UPDATE bk_listing.listing_signing_registration SET status='CANCELLED',registration_revision=3 WHERE signing_id=@private_sign;
+DELETE FROM bk_listing.listing_signing_primary_hold WHERE listing_id=@private_listing AND hold_id=@private_hold;
+UPDATE bk_listing.listing_info SET status='OFFLINE',version=2 WHERE id=@private_listing;
+INSERT INTO bk_listing.listing_status_record(listing_id,from_status,to_status,action,reason,operator_user_id,request_id)
+VALUES(@private_listing,'ON_SALE','OFFLINE','TRANSFER_VOID_OFFLINE','synthetic',128,@private_confirm);
+SET @private_record=LAST_INSERT_ID();
+INSERT INTO bk_listing.listing_transfer_void_effect(confirmation_id,completion_id,listing_id,signing_id,approval_id,released_hold_id,revision_before,revision_after,listing_version_before,listing_version_after,status_record_id,index_event_id,effected_ms)
+VALUES(@private_confirm,@private_completion,@private_listing,@private_sign,@private_approval,@private_hold,2,3,1,2,@private_record,UUID(),8);
+SELECT COUNT(*) FROM bk_listing.listing_transfer_submission_attachment m JOIN bk_listing.listing_transfer_attachment a ON a.attachment_id=m.attachment_id
+ JOIN bk_listing.listing_transfer_attachment_chunk c ON c.attachment_id=a.attachment_id
+ WHERE m.submission_id=@private_sub AND UNHEX(SHA2(c.content,256))=a.sha256;
+SELECT COUNT(*) FROM bk_listing.listing_transfer_action_authority WHERE signing_id=@private_sign AND permission_revision=1;
+SELECT COUNT(*) FROM bk_listing.listing_transfer_void_effect e JOIN bk_listing.listing_transfer_completion c ON c.completion_id=e.completion_id
+ JOIN bk_listing.listing_info l ON l.id=e.listing_id WHERE e.confirmation_id=@private_confirm AND c.confirmed_ms=6 AND l.status='OFFLINE' AND l.version=2;
+SELECT COUNT(*) FROM bk_listing.listing_signing_primary_hold WHERE listing_id=@private_listing;
+ROLLBACK;
+SELECT COUNT(*) FROM bk_listing.listing_transfer_attachment WHERE attachment_id=@private_attachment;
+SELECT COUNT(*) FROM bk_listing.listing_transfer_void_effect WHERE confirmation_id=@private_confirm;
+SQL
+)"
+    [ "$transfer_private" = "$(printf '1\n1\n2\n1\n0\n0\n0')" ] || { echo 'Private transfer material and void effect isolation probe failed' >&2; exit 1; }
+    printf '%s\n' 'Verified private transfer attachment version, independent void effect, immutable completion and transaction rollback.'
+fi
 if grep -Fxq 'listing-temporary-appointment-auth-20261209-v1' <<<"$expected"; then
     temporary_appointments="$(isolated_mysql <<'SQL'
 START TRANSACTION;

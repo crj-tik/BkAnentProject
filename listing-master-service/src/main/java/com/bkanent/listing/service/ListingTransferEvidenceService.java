@@ -17,6 +17,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 
@@ -37,6 +38,7 @@ public class ListingTransferEvidenceService {
     void bindHrReturnedTransfer(ListingHrReturnedTransfer actual) { hrReturned=actual; }
     private final TransactionTemplate transaction;
     private final ListingSigningCurrentVersionService versions;
+    private final ListingTransferAttachments attachments;
 
     private ListingTransferFirstDayStoreProvenance firstDayStore;
     private ListingTransferCorrectionDayStoreProvenance correctionDayStore;
@@ -52,6 +54,7 @@ public class ListingTransferEvidenceService {
         this.jdbc = jdbc;
         this.transaction = new TransactionTemplate(tx);
         this.versions = versions;
+        this.attachments = new ListingTransferAttachments(jdbc);
     }
 
     public Receipt submit(long listing, UUID signing, Submission in) {
@@ -75,7 +78,8 @@ public class ListingTransferEvidenceService {
                 || in.reportedTransferredAt().isAfter(Instant.ofEpochMilli(MAX_EVIDENCE_MS))
                 || in.reportedTransferredAt().getNano() % 1_000_000 != 0
                 || in.requestId() == null || !in.requestId().matches("[A-Za-z0-9._:-]{1,96}")
-                || in.evidenceNote() == null || in.evidenceNote().isBlank() || in.evidenceNote().length() > 1200
+                || in.evidenceNote() != null && in.evidenceNote().length() > 1200
+                || (in.evidenceNote() == null || in.evidenceNote().isBlank()) && (in.attachmentIds()==null || in.attachmentIds().isEmpty())
                 || in.revisionReason() != null && in.revisionReason().length() > 600
                 || in.expectedEvidenceRevision() > 0 && (in.revisionReason() == null || in.revisionReason().isBlank())) {
             throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
@@ -83,12 +87,18 @@ public class ListingTransferEvidenceService {
         String id = signing.toString();
         String approval = in.approvalId().toString();
         String hold = in.holdId().toString();
-        String note = in.evidenceNote().strip();
+        String note = in.evidenceNote()==null ? "" : in.evidenceNote().strip();
         String reason = in.revisionReason() == null ? "" : in.revisionReason().strip();
         long transferMs = in.reportedTransferredAt().toEpochMilli();
         // Fixed-width hash of each free-text field prevents boundary ambiguity without returning submitted text.
-        String material = digest(String.join("\n", "listing-transfer-material:v1", Long.toString(listing), id, approval,
-                hold, in.expectedRegistrationRevision().toString(), Long.toString(transferMs), digest(note), digest(reason)));
+        String baseMaterial=materialDigest(listing,id,approval,hold,in.expectedRegistrationRevision(),transferMs,note,reason,List.of());
+        // 先核本人及同笔完整原件，以确定摘要；远程历史门店取票后再在锁内复核。
+        List<ListingTransferAttachments.Metadata> manifest = in.attachmentIds()==null || in.attachmentIds().isEmpty() ? List.of()
+                : Objects.requireNonNull(transaction.execute(tx -> {
+                    var actor=requireOwnRegistration(listing,id,in.expectedReturnId(),false);
+                    return attachments.manifest(listing,id,actor.actor(),actor.broker(),in.attachmentIds());
+                }));
+        String material=manifest.isEmpty()?baseMaterial:digest(baseMaterial+"\n"+ListingTransferAttachments.digest(manifest));
         // 旧主动补件继续使用原摘要；按退回补正的原键还绑定确切退回决定。
         String hashInput = "listing-transfer-submit:v1\n" + in.expectedEvidenceRevision() + "\n" + material;
         if (in.expectedReturnId() != null) hashInput += "\nreturned:" + in.expectedReturnId();
@@ -177,6 +187,8 @@ public class ListingTransferEvidenceService {
             } catch (DuplicateKeyException race) {
                 throw conflict();
             }
+            if(!manifest.equals(attachments.manifest(listing,id,locked.actor(),locked.broker(),in.attachmentIds())))throw conflict();
+            attachments.bind(receipt.submissionId(),manifest);
             if (proof != null) source.recordInSubmission(proof, target, locked.actor(), locked.broker(), company, in.requestId());
             if (correctionProof != null) correctionSource.recordInSubmission(correctionProof, finalCorrectionTarget,
                     locked.actor(), locked.broker(), company, in.requestId());
@@ -186,6 +198,7 @@ public class ListingTransferEvidenceService {
                         in.expectedEvidenceRevision(),prior.digest());
             }
             if(scope!=null&&locked.actor()==scope.actor())hrIntake.record(scope,ListingHrScopeAdmission.Kind.TRANSFER,receipt.submissionId());
+            ListingTransferAuthorityHistory.record(jdbc,ListingTransferAuthorityHistory.Action.SUBMIT,receipt.submissionId(),listing,id,now);
             return receipt;
         }));
     }
@@ -247,6 +260,89 @@ public class ListingTransferEvidenceService {
         }));
     }
 
+    public ListingTransferAttachments.UploadReceipt upload(long listing,UUID signing,ListingTransferAttachments.Upload in) {
+        AuthzRequestScope.requireOperation(OPERATION);
+        if(listing<=0||signing==null)throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+        return Objects.requireNonNull(transaction.execute(tx->{
+            requireOwnRegistration(listing,signing.toString(),null,true);
+            var current=currentUnderListingLock(listing,signing.toString());
+            if("CONFIRMED".equals(current.status()))throw conflict();
+            var actor=requireOwnRegistration(listing,signing.toString(),
+                    current.returnDetails()==null?null:UUID.fromString(current.returnDetails().returnId()),false);
+            return attachments.append(listing,signing.toString(),actor.actor(),actor.broker(),in);
+        }));
+    }
+
+    public void discard(long listing,UUID signing,UUID attachment) {
+        AuthzRequestScope.requireOperation(OPERATION);
+        transaction.executeWithoutResult(tx->{
+            requireOwnRegistration(listing,signing.toString(),null,true);
+            var current=currentUnderListingLock(listing,signing.toString());
+            if("CONFIRMED".equals(current.status()))throw conflict();
+            var actor=requireOwnRegistration(listing,signing.toString(),
+                    current.returnDetails()==null?null:UUID.fromString(current.returnDetails().returnId()),false);
+            attachments.discard(listing,signing.toString(),actor.actor(),actor.broker(),attachment);
+        });
+    }
+
+    // 已结束的本笔历史仍按原经办及原房关系检查；不凭当前门店或明细查询权取件。
+    void requireOwnHistory(long listing,UUID signing) {
+        AuthzRequestScope.requireOperation(OPERATION);
+        if(listing<=0||signing==null)throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+        var owner=versions.lockListing(listing);
+        long actor=AuthzRequestScope.actorId(),broker=AuthzRequestScope.requireBrokerIdentity();
+        String id=signing.toString();
+        if("ON_SALE".equals(owner.status()) && Boolean.TRUE.equals(jdbc.queryForObject(
+                "SELECT EXISTS(SELECT 1 FROM listing_signing_registration WHERE signing_id=? AND status='APPROVED')",Boolean.class,id))){
+            requireOwnRegistration(listing,id,null,true);
+            return;
+        }
+        var adopted=hrReturned==null?null:hrReturned.lookup(listing,id,true);
+        if(adopted!=null){
+            hrReturned.requireAssigned(adopted,actor,broker);
+            if(!Objects.equals(owner.user(),adopted.originalActor())||!Objects.equals(owner.broker(),adopted.originalBroker())
+                    ||!historicalOwner(listing,id,adopted.originalActor(),adopted.originalBroker()))throw denied();
+            return;
+        }
+        var first=hrUnsigned==null?null:hrUnsigned.registered(listing,id);
+        if(first!=null){
+            if(actor!=first.receiver()||broker!=first.receiverBroker()
+                    ||!Objects.equals(owner.user(),first.original())||!Objects.equals(owner.broker(),first.originalBroker())
+                    ||hrUnsigned.active(listing,signing,actor,broker)==null
+                    ||!Boolean.TRUE.equals(jdbc.queryForObject("""
+                    SELECT EXISTS(SELECT 1 FROM listing_signing_registration r JOIN listing_signing_draft d ON d.draft_id=r.draft_id
+                      JOIN listing_info l ON l.id=d.listing_id AND l.owner_customer_id=d.seller_profile_id AND l.deleted=0
+                      JOIN listing_signing_approval a ON a.listing_id=l.id AND a.signing_id=r.signing_id AND a.hold_id=r.initial_hold_id
+                      WHERE l.id=? AND r.signing_id=? AND r.actor_user_id=? AND d.actor_user_id=? AND d.broker_id=?
+                        AND (r.status='CANCELLED' OR EXISTS(SELECT 1 FROM listing_transfer_completion c WHERE c.signing_id=r.signing_id AND c.listing_id=l.id)))
+                    """,Boolean.class,listing,id,actor,first.original(),first.originalBroker())))throw denied();
+            return;
+        }
+        if(!historicalOwner(listing,id,actor,broker))throw denied();
+    }
+    private boolean historicalOwner(long listing,String id,long actor,long broker){
+        return Boolean.TRUE.equals(jdbc.queryForObject("""
+            SELECT EXISTS(SELECT 1 FROM listing_signing_registration r JOIN listing_signing_draft d ON d.draft_id=r.draft_id
+              JOIN listing_info l ON l.id=d.listing_id AND l.owner_customer_id=d.seller_profile_id AND l.deleted=0
+              JOIN listing_signing_approval a ON a.listing_id=l.id AND a.signing_id=r.signing_id AND a.hold_id=r.initial_hold_id
+              WHERE l.id=? AND r.signing_id=? AND r.actor_user_id=? AND d.actor_user_id=? AND d.broker_id=?
+                AND ((l.owner_user_id=? ) OR (l.owner_user_id IS NULL AND l.broker_id=?))
+                AND (r.status='CANCELLED' OR EXISTS(SELECT 1 FROM listing_transfer_completion c WHERE c.signing_id=r.signing_id AND c.listing_id=l.id)))
+            """,Boolean.class,listing,id,actor,actor,broker,actor,broker));
+    }
+    public ListingTransferHistory.History history(long listing,UUID signing){
+        return Objects.requireNonNull(transaction.execute(tx->{
+            requireOwnHistory(listing,signing);
+            return new ListingTransferHistory(jdbc,attachments).read(listing,signing);
+        }));
+    }
+    public ListingTransferAttachments.Original original(long listing,UUID signing,UUID submission,UUID attachment){
+        return Objects.requireNonNull(transaction.execute(tx->{
+            requireOwnHistory(listing,signing);
+            return attachments.original(listing,signing.toString(),submission,attachment);
+        }));
+    }
+
     Current currentUnderListingLock(long listing, String id) {
         var binding = approvedInProgress(listing, id);
         boolean completed = completed(listing, id);
@@ -263,17 +359,20 @@ public class ListingTransferEvidenceService {
         if (next.isEmpty()) return new Current(listing, id, binding.approval(), binding.hold(), binding.revision(),
                 null, 0, null, null, null, null, null, "NOT_SUBMITTED", null, false, false);
         var current = next.get(0);
+        var files=attachments.read(current.submissionId());
+        if(!current.contentDigest().equals(materialDigest(listing,id,binding.approval(),binding.hold(),binding.revision(),
+                current.reportedTransferredAt().toEpochMilli(),current.evidenceNote(),current.revisionReason(),files)))throw conflict();
         var returns = jdbc.query("""
                 SELECT return_id,actor_user_id,reason,returned_ms FROM listing_transfer_return
                 WHERE submission_id=? AND listing_id=? AND signing_id=? AND evidence_revision=?
                 """, (r, n) -> new ReturnDetails(r.getString(1), r.getLong(2), r.getString(3),
                         Instant.ofEpochMilli(r.getLong(4))), current.submissionId(), listing, id, current.evidenceRevision());
-        if (returns.isEmpty()) return current;
+        if (returns.isEmpty()) return current.withAttachments(files);
         if (completed) throw conflict();
         return new Current(current.listingId(), current.signingId(), current.approvalId(), current.holdId(),
                 current.registrationRevision(), current.submissionId(), current.evidenceRevision(),
                 current.reportedTransferredAt(), current.evidenceNote(), current.revisionReason(), current.submittedAt(),
-                current.contentDigest(), "RETURNED", returns.get(0), true, false);
+                current.contentDigest(), "RETURNED", returns.get(0), true, false).withAttachments(files);
     }
 
     /** Caller holds the listing lock and has already checked the exact own-transfer authority. */
@@ -384,6 +483,11 @@ public class ListingTransferEvidenceService {
                 Long.class, listing, signing);
     }
 
+    static String materialDigest(long listing,String signing,String approval,String hold,long revision,long transferMs,String note,String reason,List<ListingTransferAttachments.Metadata> manifest){
+        String original=digest(String.join("\n","listing-transfer-material:v1",Long.toString(listing),signing,approval,hold,
+                Long.toString(revision),Long.toString(transferMs),digest(note),digest(reason)));
+        return manifest.isEmpty()?original:digest(original+"\n"+ListingTransferAttachments.digest(manifest));
+    }
     private static String digest(String text) { return AuthzCanonicalHash.bodyHash(text.getBytes(StandardCharsets.UTF_8)); }
     private static byte[] bytes(String hex) { return HexFormat.of().parseHex(hex); }
     private static AuthzException denied() { return new AuthzException(AuthzErrorCode.PERMISSION_DENIED); }
@@ -391,16 +495,37 @@ public class ListingTransferEvidenceService {
 
     public record Submission(String requestId, UUID approvalId, UUID holdId, Long expectedRegistrationRevision,
                              Long expectedEvidenceRevision, Instant reportedTransferredAt, String evidenceNote, String revisionReason,
-                             UUID expectedReturnId) { }
+                             UUID expectedReturnId, List<UUID> attachmentIds) {
+        public Submission(String requestId,UUID approvalId,UUID holdId,Long expectedRegistrationRevision,Long expectedEvidenceRevision,
+                          Instant reportedTransferredAt,String evidenceNote,String revisionReason,UUID expectedReturnId){
+            this(requestId,approvalId,holdId,expectedRegistrationRevision,expectedEvidenceRevision,reportedTransferredAt,evidenceNote,revisionReason,expectedReturnId,null);
+        }
+    }
     public record Receipt(String submissionId, long listingId, String signingId, String approvalId, String holdId, long evidenceRevision,
                           Instant submittedAt, String originalStatus) { }
     public record Current(long listingId, String signingId, String approvalId, String holdId, long registrationRevision, String submissionId,
                           long evidenceRevision, Instant reportedTransferredAt, String evidenceNote, String revisionReason, Instant submittedAt,
-                          String contentDigest, String status, ReturnDetails returnDetails, boolean canCorrectReturnedMaterial, boolean canReturn) {
+                          String contentDigest, String status, ReturnDetails returnDetails, boolean canCorrectReturnedMaterial, boolean canReturn,
+                          boolean canConfirm,boolean canTerminate,List<ListingTransferAttachments.Metadata> attachments) {
+        public Current(long listingId,String signingId,String approvalId,String holdId,long registrationRevision,String submissionId,
+                       long evidenceRevision,Instant reportedTransferredAt,String evidenceNote,String revisionReason,Instant submittedAt,
+                       String contentDigest,String status,ReturnDetails returnDetails,boolean canCorrectReturnedMaterial,boolean canReturn){
+            this(listingId,signingId,approvalId,holdId,registrationRevision,submissionId,evidenceRevision,reportedTransferredAt,evidenceNote,
+                    revisionReason,submittedAt,contentDigest,status,returnDetails,canCorrectReturnedMaterial,canReturn,false,false,List.of());
+        }
+        @com.fasterxml.jackson.annotation.JsonProperty("canReadAttachments") public boolean canReadAttachments(){return true;}
+        Current withAttachments(List<ListingTransferAttachments.Metadata> files){
+            return new Current(listingId,signingId,approvalId,holdId,registrationRevision,submissionId,evidenceRevision,reportedTransferredAt,
+                    evidenceNote,revisionReason,submittedAt,contentDigest,status,returnDetails,canCorrectReturnedMaterial,canReturn,canConfirm,canTerminate,files);
+        }
+        Current withReviewCapabilities(boolean ret,boolean confirm,boolean terminate){
+            return new Current(listingId,signingId,approvalId,holdId,registrationRevision,submissionId,evidenceRevision,reportedTransferredAt,
+                    evidenceNote,revisionReason,submittedAt,contentDigest,status,returnDetails,false,ret,confirm,terminate,attachments);
+        }
         Current withReturnCapability(boolean available) {
             return new Current(listingId, signingId, approvalId, holdId, registrationRevision, submissionId,
                     evidenceRevision, reportedTransferredAt, evidenceNote, revisionReason, submittedAt,
-                    contentDigest, status, returnDetails, canCorrectReturnedMaterial, available);
+                    contentDigest, status, returnDetails, canCorrectReturnedMaterial, available, canConfirm, canTerminate,attachments);
         }
     }
     public record ReturnDetails(String returnId, long returnedByUserId, String reason, Instant returnedAt) { }

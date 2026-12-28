@@ -93,12 +93,12 @@ if phase=='trade-void-warm':
     assert read['status']=='NOT_PROPOSED'
     call('GET',cancel,outsider,expect=403)
     call('GET',trade['completion_path']+'/'+str(uuid.uuid4())+'/void',reviewer,expect=403)
-    begin={'requestId':'case-void-real-admin','completionDigest':read['completionDigest']}
+    begin={'requestId':'case-void-real-admin','completionDigest':read['completionDigest'],'reason':'合成真实作废原因'}
     call('POST',cancel,reviewer,begin,expect=403)
     proposed=call('POST',cancel,admin,begin)
     assert proposed['status']=='PENDING_REVIEW'
     review=call('GET',cancel,reviewer)
-    assert review=={**read,'status':'PENDING_REVIEW','proposalId':proposed['proposalId'],'proposalDigest':proposed['proposalDigest']}
+    assert review['status']=='PENDING_REVIEW' and review['proposalId']==proposed['proposalId'] and review['proposalDigest']==proposed['proposalDigest'] and review['completionDigest']==read['completionDigest'] and review['reason']==begin['reason'] and review['canConfirm'] and not review['effectApplied']
     assert call('GET',pending_uri,officer)['canConfirm'] is True and call('GET',uri,old)==view and not inbox(officer)
     confirm=cancel+'/'+review['proposalId']+'/confirm'
     approve={'requestId':'case-void-real-independent','completionDigest':review['completionDigest'],'proposalDigest':review['proposalDigest']}
@@ -107,7 +107,7 @@ if phase=='trade-void-warm':
     call('POST',confirm,reviewer,{**approve,'proposalDigest':'0'*64},expect=409)
     final=call('POST',confirm,reviewer,approve)
     assert final['status']=='VOID_CONFIRMED' and call('POST',confirm,reviewer,approve)==final
-    assert call('POST',cancel,admin,begin)==proposed and call('GET',cancel,reviewer)['status']=='VOID_CONFIRMED'
+    assert call('POST',cancel,admin,begin)==proposed and call('GET',cancel,reviewer)['status']=='VOID_CONFIRMED' and call('GET',cancel,reviewer)['effectApplied']
     print('TRADE_VOID_NATIVE_REAL_ADMIN_REQUEST_ONLY_AND_DISTINCT_REVIEWER_ACTUAL_CONFIRM_OK',flush=True)
     original_receipt=call('GET',original['read'],officer)
     original_sent=call('POST',original['post'],officer,original['input'])
@@ -147,7 +147,8 @@ if phase=='trade-void-warm':
     print('TRADE_VOID_NATIVE_INDEPENDENT_RIGHT_REVOKE_ONLY_REMOVES_EXACT_FIRST_PNG_OK',flush=True)
 else:
     state=json.loads(saved.read_text(encoding='utf-8'))
-    assert call('GET',state['cancel'],reviewer)['status']=='VOID_CONFIRMED'
+    cold_void=call('GET',state['cancel'],reviewer)
+    assert cold_void['status']=='VOID_CONFIRMED' and cold_void['effectApplied'] and cold_void['reason']==state['begin']['reason']
     assert call('POST',state['confirm'],reviewer,state['approve'])==state['final']
     assert call('POST',state['cancel'],admin,state['begin'])==state['proposed']
     blocked(state,after_right_revoke=True)

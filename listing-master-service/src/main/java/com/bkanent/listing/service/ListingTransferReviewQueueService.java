@@ -46,14 +46,15 @@ public class ListingTransferReviewQueueService {
             """;
 
     private static final String PRIOR_REPORTER=" AND s.actor_user_id=r.actor_user_id AND s.broker_id=d.broker_id";
-    private static final String CONTINUATION_PENDING=PENDING.replace(PRIOR_REPORTER,"""
+    private static final String CONTINUATION_REPORTER="""
                   AND ((s.actor_user_id=r.actor_user_id AND s.broker_id=d.broker_id) OR EXISTS (
                       SELECT 1 FROM listing_hr_transfer_continuation x JOIN listing_hr_transfer_handler y
                         ON y.signing_id=x.signing_id AND y.case_ref=x.case_ref AND y.version_no=x.version_no AND y.effect_id=x.effect_id
                        AND y.original_actor=r.actor_user_id AND y.original_broker=d.broker_id AND y.company_id=r.registered_company_id
                        AND y.next_actor=x.actual_actor AND y.next_broker=x.actual_broker
                       WHERE x.submission_id=s.submission_id AND x.signing_id=r.signing_id AND x.actual_actor=s.actor_user_id AND x.actual_broker=s.broker_id))
-            """) + """
+            """;
+    private static final String CONTINUATION_PENDING=PENDING.replace(PRIOR_REPORTER,CONTINUATION_REPORTER) + """
               AND NOT EXISTS (SELECT 1 FROM listing_hr_transfer_handler m WHERE m.signing_id=r.signing_id AND m.listing_id=l.id AND m.next_actor=?)
             """;
     private static final String CURRENT_TRANSFER_CASES="""
@@ -120,6 +121,25 @@ public class ListingTransferReviewQueueService {
         return company != null && Boolean.TRUE.equals(jdbc.queryForObject("SELECT EXISTS(SELECT 1 " + firstHandoffScope(TERMINATED_SCOPE)
                 + " AND l.id=? AND r.signing_id=? AND t.actor_user_id=?)",
                 Boolean.class, company, actor, actor, listing, signing.toString(), actor));
+    }
+
+    // 原交易历史脱离活动主位，但必须绑定原公司、原批准及独立专项审核范围。
+    String completedMaterialSource(String sql){
+        if(hrReturned!=null){
+            sql=sql.replace(PRIOR_REPORTER,CONTINUATION_REPORTER);
+            if(hrReturned.successorEnabled())sql=sql.replace("listing_hr_transfer_handler y",CURRENT_TRANSFER_CASES+" y");
+        }
+        return firstHandoffScope(sql);
+    }
+    void excludeActualReviewer(long listing,UUID signing){
+        if(hrReturned!=null)hrReturned.excludeActualReviewer(listing,signing.toString(),AuthzRequestScope.actorId());
+    }
+    boolean canReadHistory(long listing,UUID signing){
+        if(hrReturned!=null)hrReturned.excludeActualReviewer(listing,signing.toString(),AuthzRequestScope.actorId());
+        return inCompanyScope(BOUND_REGISTRATION+"""
+                WHERE r.registered_company_id=? AND r.actor_user_id<>?
+                  AND EXISTS (SELECT 1 FROM listing_signing_approval a WHERE a.listing_id=l.id AND a.signing_id=r.signing_id AND a.hold_id=r.initial_hold_id)
+                """+ListingSigningCurrentVersionService.COLLABORATION_BUYER_EXCLUSION,listing,signing);
     }
 
     boolean canReadPending(long listing, UUID signing) {

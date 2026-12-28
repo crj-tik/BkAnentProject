@@ -146,7 +146,9 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         signingHistoryFixture=new com.bkanent.listing.service.ListingOwnSigningHistoryService(jdbc,tx.getTransactionManager(),versions,transferService);
         var history=new com.bkanent.listing.controller.ListingOwnSigningHistoryController(signingHistoryFixture);
         signing = MockMvcBuilders.standaloneSetup(controller, cancellation, revisions, currentVersion, appointments,
-                appointmentLifecycle(), approval, transferEvidence, transferCompletion, new ListingTransferReviewQueueController(transferQueue), history).setControllerAdvice(new AuthzRestExceptionHandler())
+                appointmentLifecycle(), approval, transferEvidence, transferCompletion, new ListingTransferReviewQueueController(transferQueue), history,
+                new com.bkanent.listing.service.ListingCompletedTransferVoidController(jdbc,tx.getTransactionManager(),versions,json,
+                    new com.bkanent.listing.service.ListingTransferVoidEffect(jdbc,actualListings,this.history,outbox),transferQueue)).setControllerAdvice(new AuthzRestExceptionHandler())
                 .addFilters(new ListingAuthorizationIngressFilter(props)).build();
         when(viewingSources.verify(anyString(), anyLong(), anyLong(), anyLong(), anyLong())).thenAnswer(call -> {
             assertFalse(TransactionSynchronizationManager.isActualTransactionActive(), "Customer proof must precede the listing lock");
@@ -165,6 +167,182 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
             assertEquals(901L, (long) call.getArgument(4));
             return identityReceipt(call.getArgument(3), call.getArgument(4));
         });
+    }
+
+    @Test
+    void privateTransferOriginalsAndIndependentVoidAreActualSignedVersionedWorkflow() throws Exception {
+        var registration=submitForCompany("sales23-private");
+        var approval=confirmSigning(registration,"sales23-signing");
+        var broker=Map.of("BROKER",41L,"COMPANY",101L);
+        var reviewer=Map.of("COMPANY",101L);
+        var wrongCompany=Map.of("COMPANY",102L);
+        transferScope.setQueueCompanyIds(java.util.Set.of(101L,102L));
+        transferScope.setCompletionEnabled(true);transferScope.setReturnEnabled(true);transferScope.setTerminationEnabled(true);
+        var fullReview=List.of(ListingTransferCompletionService.READ,ListingTransferCompletionService.CONFIRM,
+                ListingTransferCompletionService.RETURN,ListingTransferCompletionService.TERMINATE);
+        String ownerRoot=decisionPath(registration,"transfer-submissions"), reviewRoot=decisionPath(registration,"transfer-review");
+        var noMaterial=accepted(signing.perform(signedAs(new byte[0],fullReview,reviewer,reviewRoot+"/current",false,"774",HttpMethod.GET))
+            .andExpect(status().isOk()).andReturn());
+        assertEquals("NOT_SUBMITTED",noMaterial.path("status").asText());assertTrue(noMaterial.path("canTerminate").asBoolean());
+        assertFalse(noMaterial.path("canConfirm").asBoolean());
+        byte[] pdf=new byte[512*1024+23];byte[] prefix="%PDF-1.7\n".getBytes(StandardCharsets.UTF_8);
+        System.arraycopy(prefix,0,pdf,0,prefix.length);
+        byte[] eof="\n%%EOF".getBytes(StandardCharsets.UTF_8);System.arraycopy(eof,0,pdf,pdf.length-eof.length,eof.length);
+        String id=UUID.randomUUID().toString(),sha=com.bkanent.common.authz.AuthzCanonicalHash.bodyHash(pdf);
+        String upload=ownerRoot+"/attachments/chunks";
+        var first=Map.of("attachmentId",id,"fileName","合成依据.pdf","contentType","application/pdf","sha256",sha,
+                "totalBytes",pdf.length,"chunkIndex",0,"chunkCount",2,"dataBase64",java.util.Base64.getEncoder().encodeToString(java.util.Arrays.copyOfRange(pdf,0,512*1024)));
+        byte[] firstBytes=json.writeValueAsBytes(first);
+        signing.perform(signedAs(firstBytes,TRANSFER,broker,upload,false,"124",HttpMethod.POST)).andExpect(status().isForbidden());
+        var chunk=accepted(signing.perform(signedAs(firstBytes,TRANSFER,broker,upload,false,"123",HttpMethod.POST)).andExpect(status().isOk()).andReturn());
+        assertFalse(chunk.path("complete").asBoolean());assertEquals(1,chunk.path("receivedChunks").asInt());
+        assertEquals(chunk,accepted(signing.perform(signedAs(firstBytes,TRANSFER,broker,upload,false,"123",HttpMethod.POST)).andExpect(status().isOk()).andReturn()));
+        var submit=json.createObjectNode().put("requestId","sales23-v1").put("approvalId",approval.path("approvalId").asText())
+            .put("holdId",approval.path("holdId").asText()).put("expectedRegistrationRevision",approval.path("registrationRevision").asLong())
+            .put("expectedEvidenceRevision",0).put("reportedTransferredAt","2026-12-02T09:00:00Z").put("evidenceNote","");
+        submit.putArray("attachmentIds").add(id);
+        byte[] material=json.writeValueAsBytes(submit);
+        signing.perform(signedAs(material,TRANSFER,broker,ownerRoot,false,"123",HttpMethod.POST)).andExpect(status().isConflict());
+        var last=new java.util.HashMap<String,Object>(first);last.put("chunkIndex",1);
+        last.put("dataBase64",java.util.Base64.getEncoder().encodeToString(java.util.Arrays.copyOfRange(pdf,512*1024,pdf.length)));
+        byte[] lastBytes=json.writeValueAsBytes(last);
+        assertTrue(accepted(signing.perform(signedAs(lastBytes,TRANSFER,broker,upload,false,"123",HttpMethod.POST)).andExpect(status().isOk()).andReturn()).path("complete").asBoolean());
+        var receipt=accepted(signing.perform(signedAs(material,TRANSFER,broker,ownerRoot,false,"123",HttpMethod.POST)).andExpect(status().isOk()).andReturn());
+        assertEquals(receipt,accepted(signing.perform(signedAs(material,TRANSFER,broker,ownerRoot,false,"123",HttpMethod.POST)).andExpect(status().isOk()).andReturn()));
+        String original=receipt.path("submissionId").asText();
+        String file=ownerRoot+"/"+original+"/attachments/"+id,reviewFile=reviewRoot+"/submissions/"+original+"/attachments/"+id;
+        signing.perform(signedAs(new byte[0],TRANSFER,broker,file,false,"123",HttpMethod.GET)).andExpect(status().isOk())
+            .andExpect(header().string("Cache-Control","no-store")).andExpect(header().string("X-Content-Type-Options","nosniff"))
+            .andExpect(content().bytes(pdf));
+        signing.perform(signedAs(new byte[0],TRANSFER_REVIEW,reviewer,reviewFile,false,"774",HttpMethod.GET)).andExpect(status().isOk()).andExpect(content().bytes(pdf));
+        signing.perform(signedAs(new byte[0],TRANSFER_REVIEW,wrongCompany,reviewFile,false,"774",HttpMethod.GET)).andExpect(status().isForbidden());
+        signing.perform(signedAs(new byte[0],REVIEW,reviewer,reviewFile,true,"777",HttpMethod.GET)).andExpect(status().isForbidden());
+        signing.perform(signedAs(new byte[0],TRANSFER,broker,file,false,"124",HttpMethod.GET)).andExpect(status().isForbidden());
+        signing.perform(signedAs(new byte[0],TRANSFER,broker,ownerRoot+"/attachments/"+id+"/discard",false,"123",HttpMethod.POST)).andExpect(status().isConflict());
+        var current=accepted(signing.perform(signedAs(new byte[0],fullReview,reviewer,reviewRoot+"/current",false,"774",HttpMethod.GET)).andExpect(status().isOk()).andReturn());
+        assertTrue(current.path("canConfirm").asBoolean());assertTrue(current.path("canReturn").asBoolean());
+        assertEquals(sha,current.at("/attachments/0/sha256").asText());assertTrue(current.path("canReadAttachments").asBoolean());
+        var returned=accepted(signing.perform(companyTransferDecision(registration,current,"sales23-return",reviewer,"774",fullReview,"return")).andExpect(status().isOk()).andReturn());
+        var returnedCurrent=accepted(signing.perform(signedAs(new byte[0],fullReview,reviewer,reviewRoot+"/current",false,"774",HttpMethod.GET)).andExpect(status().isOk()).andReturn());
+        assertEquals("RETURNED",returnedCurrent.path("status").asText());assertTrue(returnedCurrent.path("canTerminate").asBoolean());
+        assertEquals(1,count("primary_hold"));assertFalse(returnedCurrent.path("canConfirm").asBoolean());
+        var correction=submit.deepCopy().put("requestId","sales23-v2").put("expectedEvidenceRevision",1)
+            .put("revisionReason","合成补正").put("expectedReturnId",returned.path("returnId").asText()).put("evidenceNote","合成新正文");
+        correction.putArray("attachmentIds");
+        var second=accepted(signing.perform(signedAs(json.writeValueAsBytes(correction),TRANSFER,broker,ownerRoot+"/correct-returned",false,"123",HttpMethod.POST)).andExpect(status().isOk()).andReturn());
+        signing.perform(companyTransferDecision(registration,current,"sales23-stale",reviewer,"774",fullReview,"confirm")).andExpect(status().isConflict());
+        var latest=accepted(signing.perform(signedAs(new byte[0],fullReview,reviewer,reviewRoot+"/current",false,"774",HttpMethod.GET)).andExpect(status().isOk()).andReturn());
+        assertEquals(second.path("submissionId"),latest.path("submissionId"));
+        var completion=accepted(signing.perform(companyTransferDecision(registration,latest,"sales23-complete",reviewer,"774",fullReview,"confirm")).andExpect(status().isOk()).andReturn());
+        assertEquals("ON_SALE",jdbc.queryForObject("SELECT status FROM listing_info WHERE id=11",String.class));
+        assertEquals(5,value("SELECT version FROM listing_info WHERE id=11"));
+        assertEquals(1,count("primary_hold"));
+        var historical=accepted(signing.perform(signedAs(new byte[0],fullReview,reviewer,reviewRoot+"/history",false,"774",HttpMethod.GET)).andExpect(status().isOk()).andReturn());
+        assertEquals("CONFIRMED",historical.at("/materials/0/status").asText());assertEquals("RETURNED",historical.at("/materials/1/status").asText());
+        assertEquals(sha,historical.at("/materials/1/attachments/0/sha256").asText());
+        assertEquals(774L,historical.at("/completion/confirmedByUserId").asLong());assertTrue(historical.path("canReadAttachments").asBoolean());
+        assertEquals(4,historical.path("authorizationHistory").size());
+        var completedAuthority=java.util.stream.StreamSupport.stream(historical.path("authorizationHistory").spliterator(),false)
+            .filter(x->x.path("actionId").equals(completion.path("completionId"))).findFirst().orElseThrow();
+        assertEquals("COMPLETE",completedAuthority.path("action").asText());
+        assertEquals(774L,completedAuthority.path("actorUserId").asLong());
+        assertEquals(101L,completedAuthority.path("companyId").asLong());
+        assertEquals(1L,completedAuthority.path("permissionRevision").asLong());
+        assertTrue(completedAuthority.path("permissionHash").asText().matches("[a-f0-9]{64}"));
+        var before=jdbc.queryForMap("SELECT * FROM listing_transfer_completion");
+        String vp=reviewRoot+"/completion/"+completion.path("completionId").asText()+"/void";
+        var initiate=List.of("listing.transfer.void.initiate");var confirm=List.of("listing.transfer.void.confirm");
+        var ready=accepted(signing.perform(signedAs(new byte[0],initiate,reviewer,vp,false,"777",HttpMethod.GET)).andExpect(status().isOk()).andReturn());
+        assertTrue(ready.path("canInitiate").asBoolean());
+        byte[] proposedBody=json.writeValueAsBytes(Map.of("requestId","sales23-void","completionDigest",ready.path("completionDigest").asText(),"reason","合成独立作废理由"));
+        signing.perform(signedAs(proposedBody,List.of(),reviewer,vp,true,"777",HttpMethod.POST)).andExpect(status().isForbidden());
+        var proposed=accepted(signing.perform(signedAs(proposedBody,initiate,reviewer,vp,false,"777",HttpMethod.POST)).andExpect(status().isOk()).andReturn());
+        assertEquals(1,count("primary_hold"));assertEquals(0,value("SELECT COUNT(*) FROM listing_transfer_void_effect"));
+        var inspect=accepted(signing.perform(signedAs(new byte[0],confirm,reviewer,vp,false,"776",HttpMethod.GET)).andExpect(status().isOk()).andReturn());
+        assertEquals("合成独立作废理由",inspect.path("reason").asText());assertTrue(inspect.path("canConfirm").asBoolean());
+        String verify=vp+"/"+proposed.path("proposalId").asText()+"/confirm";
+        byte[] decision=json.writeValueAsBytes(Map.of("requestId","sales23-void-confirm","completionDigest",ready.path("completionDigest").asText(),"proposalDigest",proposed.path("proposalDigest").asText()));
+        signing.perform(signedAs(decision,confirm,reviewer,verify,false,"777",HttpMethod.POST)).andExpect(status().isForbidden());
+        signing.perform(signedAs(decision,confirm,wrongCompany,verify,false,"776",HttpMethod.POST)).andExpect(status().isForbidden());
+        var done=accepted(signing.perform(signedAs(decision,confirm,reviewer,verify,false,"776",HttpMethod.POST)).andExpect(status().isOk()).andReturn());
+        assertEquals(done,accepted(signing.perform(signedAs(decision,confirm,reviewer,verify,false,"776",HttpMethod.POST)).andExpect(status().isOk()).andReturn()));
+        assertEquals(0,count("primary_hold"));assertEquals(1,value("SELECT COUNT(*) FROM listing_transfer_void_effect"));
+        assertEquals("OFFLINE",jdbc.queryForObject("SELECT status FROM listing_info WHERE id=11",String.class));
+        assertEquals(6,value("SELECT version FROM listing_info WHERE id=11"));
+        assertEquals(before.get("COMPLETION_ID"),jdbc.queryForObject("SELECT completion_id FROM listing_transfer_completion",String.class));
+        assertEquals(before.get("CONFIRMED_MS"),jdbc.queryForObject("SELECT confirmed_ms FROM listing_transfer_completion",Long.class));
+        var h=accepted(signing.perform(signedAs(new byte[0],TRANSFER,broker,ownerRoot+"/history",false,"123",HttpMethod.GET)).andExpect(status().isOk()).andReturn());
+        assertEquals("CANCELLED",h.path("registrationStatus").asText());assertTrue(h.at("/void/effectApplied").asBoolean());
+        signing.perform(signedAs(new byte[0],TRANSFER,broker,file,false,"123",HttpMethod.GET)).andExpect(status().isOk()).andExpect(content().bytes(pdf));
+        long anchor=jdbc.queryForObject("SELECT status_record_id FROM listing_transfer_void_effect",Long.class);
+        var ids=Map.of("BROKER",41L,"STORE",8L,"COMPANY",100L);
+        String apps="/listings/11/listing-applications";
+        var app=accepted(registrationMvc.perform(signed(json.writeValueAsBytes(Map.of("requestId","sales23-relist","expectedVersion",6,
+                "expectedDelistRecordId",anchor)),List.of(OWN,READ,"customer.read"),ids,apps,false)).andExpect(status().isOk()).andReturn());
+        assertEquals("RELIST",app.path("type").asText());
+        reviewScopes.setGrants(List.of(new com.bkanent.listing.config.ListingApplicationReviewScopeProperties.ScopeGrant(456,11,123L,null,true)));
+        var reviewed=accepted(registrationMvc.perform(signedAs(json.writeValueAsBytes(Map.of("requestId","sales23-relist-review","expectedSubmittedVersion",6,"decision","APPROVE")),
+                List.of("listing.application.review"),Map.of("COMPANY",100L),apps+"/"+app.path("applicationId").asText()+"/review",false,"456",HttpMethod.POST)).andExpect(status().isOk()).andReturn());
+        assertEquals("APPROVED",reviewed.path("applicationStatus").asText());assertEquals("ON_SALE",jdbc.queryForObject("SELECT status FROM listing_info WHERE id=11",String.class));
+        assertEquals(7,value("SELECT version FROM listing_info WHERE id=11"));
+        signing.perform(appointment(11,18,7,"sales23-after-real-relist",plannedAt,APPOINTMENT)).andExpect(status().isOk());
+        assertEquals(completion,accepted(signing.perform(companyTransferDecision(registration,latest,"sales23-complete",reviewer,"774",fullReview,"confirm")).andExpect(status().isOk()).andReturn()));
+        assertEquals(returned,accepted(signing.perform(companyTransferDecision(registration,current,"sales23-return",reviewer,"774",fullReview,"return")).andExpect(status().isOk()).andReturn()));
+        assertEquals(1,value("SELECT COUNT(*) FROM listing_transfer_completion"));assertEquals(1,value("SELECT COUNT(*) FROM listing_transfer_submission_attachment"));
+    }
+
+    @Test
+    void privateAttachmentValidationAndDiscardDoNotCreateBusinessMaterial() throws Exception {
+        var r=submitForCompany("sales23-upload-guard");confirmSigning(r,"sales23-upload-guard-approve");
+        var ids=Map.of("BROKER",41L,"COMPANY",101L);String path=decisionPath(r,"transfer-submissions/attachments/chunks");
+        byte[] pdf="%PDF-1.7\n合成\n%%EOF".getBytes(StandardCharsets.UTF_8);
+        String id=UUID.randomUUID().toString();
+        var good=new java.util.HashMap<String,Object>(Map.of("attachmentId",id,"fileName","合成.pdf","contentType","application/pdf",
+            "sha256",com.bkanent.common.authz.AuthzCanonicalHash.bodyHash(pdf),"totalBytes",pdf.length,"chunkIndex",0,"chunkCount",1,
+            "dataBase64",java.util.Base64.getEncoder().encodeToString(pdf)));
+        for(var bad:List.<Map<String,Object>>of(Map.of("fileName","../secret.pdf"),Map.of("contentType","text/html"),
+                Map.of("totalBytes",5*1024*1024+1),Map.of("chunkIndex",1),Map.of("chunkCount",2),Map.of("dataBase64","invalid!"))){
+            var req=new java.util.HashMap<>(good);req.putAll(bad);
+            signing.perform(signedAs(json.writeValueAsBytes(req),TRANSFER,ids,path,false,"123",HttpMethod.POST)).andExpect(status().isBadRequest());
+        }
+        byte[] invalid="not a pdf".getBytes(StandardCharsets.UTF_8);
+        var wrongFormat=new java.util.HashMap<>(good);wrongFormat.put("totalBytes",invalid.length);
+        wrongFormat.put("sha256",com.bkanent.common.authz.AuthzCanonicalHash.bodyHash(invalid));
+        wrongFormat.put("dataBase64",java.util.Base64.getEncoder().encodeToString(invalid));
+        signing.perform(signedAs(json.writeValueAsBytes(wrongFormat),TRANSFER,ids,path,false,"123",HttpMethod.POST)).andExpect(status().isBadRequest());
+        var wrongHash=new java.util.HashMap<>(good);wrongHash.put("sha256","0".repeat(64));
+        signing.perform(signedAs(json.writeValueAsBytes(wrongHash),TRANSFER,ids,path,false,"123",HttpMethod.POST)).andExpect(status().isConflict());
+        assertEquals(0,value("SELECT COUNT(*) FROM listing_transfer_attachment"));
+        assertEquals(0,value("SELECT COUNT(*) FROM listing_transfer_attachment_chunk"));
+        for(int i=0;i<5;i++){
+            good.put("attachmentId",i==0?id:UUID.randomUUID().toString());
+            signing.perform(signedAs(json.writeValueAsBytes(good),TRANSFER,ids,path,false,"123",HttpMethod.POST)).andExpect(status().isOk());
+        }
+        good.put("attachmentId",UUID.randomUUID().toString());
+        signing.perform(signedAs(json.writeValueAsBytes(good),TRANSFER,ids,path,false,"123",HttpMethod.POST)).andExpect(status().isConflict());
+        String discard=decisionPath(r,"transfer-submissions/attachments/"+id+"/discard");
+        signing.perform(signedAs(new byte[0],TRANSFER,ids,discard,false,"124",HttpMethod.POST)).andExpect(status().isForbidden());
+        signing.perform(signedAs(new byte[0],TRANSFER,ids,discard,false,"123",HttpMethod.POST)).andExpect(status().isNoContent());
+        signing.perform(signedAs(new byte[0],TRANSFER,ids,discard,false,"123",HttpMethod.POST)).andExpect(status().isNoContent());
+        signing.perform(signedAs(json.writeValueAsBytes(good),TRANSFER,ids,path,false,"123",HttpMethod.POST)).andExpect(status().isOk());
+        assertEquals(5,value("SELECT COUNT(*) FROM listing_transfer_attachment"));
+        assertEquals(0,value("SELECT COUNT(*) FROM listing_transfer_submission"));
+        assertEquals(0,completionCount());assertEquals(1,count("primary_hold"));
+    }
+
+    @Test
+    void independentTerminationBeforeMaterialKeepsExactHistoryAndNoVoid() throws Exception {
+        var registration=submitForCompany("sales23-termination");
+        var approval=confirmSigning(registration,"sales23-termination-approve");
+        var reviewer=Map.of("COMPANY",101L);transferScope.setQueueCompanyIds(java.util.Set.of(101L));transferScope.setTerminationEnabled(true);
+        var detail=decisionPath(registration,"transfer-review/current");
+        var current=accepted(signing.perform(signedAs(new byte[0],TERMINATE,reviewer,detail,false,"774",HttpMethod.GET)).andExpect(status().isOk()).andReturn());
+        assertEquals("NOT_SUBMITTED",current.path("status").asText());assertTrue(current.path("canTerminate").asBoolean());
+        var receipt=accepted(signing.perform(companyTermination(registration,approval,"sales23-terminate",reviewer,"774",TERMINATE)).andExpect(status().isOk()).andReturn());
+        var history=accepted(signing.perform(signedAs(new byte[0],TRANSFER_REVIEW,reviewer,decisionPath(registration,"transfer-review/history"),false,"775",HttpMethod.GET)).andExpect(status().isOk()).andReturn());
+        assertEquals(receipt.path("terminationId"),history.at("/termination/terminationId"));assertEquals("CANCELLED",history.path("registrationStatus").asText());
+        assertEquals(0,history.path("materials").size());assertTrue(history.path("completion").isNull());assertEquals(0,count("primary_hold"));
+        assertEquals(1,history.path("authorizationHistory").size());assertEquals("TERMINATE",history.at("/authorizationHistory/0/action").asText());
     }
 
     @Test
@@ -3034,7 +3212,10 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
                 .andExpect(status().isForbidden());
         signing.perform(terminateTransfer(registration, approval, "frozen-termination", "withdrawn", "774", true, TERMINATE))
                 .andExpect(status().isForbidden());
-        assertEquals(returned, transferReview(registration));
+        // 独立审核人只能查看原退回事实，不能继承经办补正按钮。
+        var reviewerReturned=transferReview(registration);
+        assertFalse(reviewerReturned.path("canCorrectReturnedMaterial").asBoolean());
+        assertEquals(((com.fasterxml.jackson.databind.node.ObjectNode)returned.deepCopy()).put("canCorrectReturnedMaterial",false),reviewerReturned);
         assertEquals(0, completionCount());
         assertEquals(1, count("primary_hold"));
         transferScope.setReturnEnabled(true);

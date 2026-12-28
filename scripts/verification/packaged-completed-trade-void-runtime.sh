@@ -19,11 +19,18 @@ PY
     SELECT v.confirmation_id,v.proposal_id,v.completion_id,v.proposer_user_id,v.reviewer_user_id,
            v.confirmed_ms,HEX(v.decision_digest),c.submission_id,c.hold_id,c.signing_revision,c.evidence_revision,
            HEX(c.content_digest),c.transferred_ms,c.confirmed_ms,c.actor_user_id,
+           e.released_hold_id,e.revision_before,e.revision_after,e.listing_version_before,e.listing_version_after,e.status_record_id,e.index_event_id,
            m.display_id,m.decision_id,m.command_id,m.command_hash,m.snapshot_hash,m.shown_at_ms,
            n.id,n.idempotency_key,n.recipient_user_id,
            d.attempt_id,d.receipt_id,d.recorded_at,d.snapshot_hash,q.original_deadline_epoch,r.revoked_epoch,s.expires_epoch
       FROM bk_listing.listing_transfer_void_confirmation v
       JOIN bk_listing.listing_transfer_completion c ON c.completion_id=v.completion_id
+      JOIN bk_listing.listing_transfer_void_effect e ON e.confirmation_id=v.confirmation_id AND e.completion_id=c.completion_id
+          AND e.released_hold_id=c.hold_id AND e.revision_before=c.signing_revision AND e.revision_after=e.revision_before+1
+      JOIN bk_listing.listing_signing_registration reg ON reg.signing_id=e.signing_id AND reg.status='CANCELLED' AND reg.registration_revision=e.revision_after
+      JOIN bk_listing.listing_info l ON l.id=e.listing_id AND l.status='OFFLINE' AND l.version=e.listing_version_after
+      JOIN bk_listing.listing_status_record s0 ON s0.id=e.status_record_id AND s0.listing_id=e.listing_id
+          AND s0.action='TRANSFER_VOID_OFFLINE' AND s0.to_status='OFFLINE'
       JOIN bk_marketing.marketing_trade_case_site_display m ON BINARY m.void_confirmation_id=BINARY v.confirmation_id
           AND m.listing_id=c.listing_id
       JOIN bk_notification.notification_record n ON n.id=m.notice_id AND n.recipient_user_id=m.publisher_id
@@ -34,7 +41,8 @@ PY
       JOIN bk_marketing.marketing_hr_internal_case_mq_right r ON r.right_id=a.image_right_id
       JOIN bk_marketing.marketing_hr_internal_case_mq_right s ON s.right_id=a.second_image_right_id
       WHERE v.confirmation_id='$confirmation' AND v.completion_id='$completion' AND v.proposer_user_id=101
-          AND v.reviewer_user_id=229 AND m.display_id='$display' AND m.decision_id='$id'
+          AND v.reviewer_user_id=229 AND NOT EXISTS(SELECT 1 FROM bk_listing.listing_signing_primary_hold h WHERE h.listing_id=e.listing_id AND h.hold_id=e.released_hold_id)
+          AND m.display_id='$display' AND m.decision_id='$id'
           AND m.shown_at_ms<=v.confirmed_ms AND m.author_id=103 AND m.publisher_id=228 AND m.department_id=892 AND m.company_id=50
           AND n.id='$notice' AND n.recipient_user_id=228 AND n.channel='STATION' AND n.scene_code='MARKETING_TRADE_CASE_VOID'
           AND n.receiver_address IS NULL AND n.external_webhook IS NULL

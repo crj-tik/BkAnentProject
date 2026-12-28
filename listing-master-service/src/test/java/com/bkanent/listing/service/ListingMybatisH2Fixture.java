@@ -78,7 +78,8 @@ public final class ListingMybatisH2Fixture implements AutoCloseable {
                 "20261209_listing_primary_signing", "20261209_listing_signing_approval",
                 "20261209_listing_signing_cancellation", "20261209_listing_transfer_submission",
                 "20261209_listing_transfer_completion", "20261210_listing_transfer_return",
-                "20261210_listing_transfer_termination", "20261216_listing_completed_transfer_void")) {
+                "20261210_listing_transfer_termination", "20261216_listing_completed_transfer_void",
+                "20261228_listing_transfer_private_material_and_void_effect")) {
             var path = root.resolve("sql/migrations/" + migration + ".sql");
             new org.springframework.jdbc.datasource.init.ResourceDatabasePopulator(
                     new org.springframework.core.io.FileSystemResource(path)).execute(dataSource);

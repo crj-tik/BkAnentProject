@@ -11,13 +11,14 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
+import java.time.Instant;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.function.Supplier;
 
-/** 办结后作废只追加决定；不提供默认授权器。 */
+/** 作废独立决定及原主位状态效果在同一事务追加；保留原成交。 */
 final class ListingCompletedTransferVoidLedger {
     enum Action {
         INITIATE("listing.transfer.void.initiate"), CONFIRM("listing.transfer.void.confirm");
@@ -27,10 +28,16 @@ final class ListingCompletedTransferVoidLedger {
 
     enum Status { NOT_PROPOSED, PENDING_REVIEW, VOID_CONFIRMED }
 
-    record View(String completionDigest, UUID proposalId, String proposalDigest, Status status) { }
+    record View(String completionDigest, UUID proposalId, String proposalDigest, Status status,
+                boolean canInitiate,boolean canConfirm,Long proposedByUserId,Instant proposedAt,String reason,
+                Long confirmedByUserId,Instant confirmedAt,UUID confirmationId,boolean effectApplied) { }
 
     record Command(Action action, long listingId, UUID signingId, UUID completionId, UUID proposalId,
-                   String completionDigest, String proposalDigest, String key) { }
+                   String completionDigest, String proposalDigest, String key,String reason) {
+        Command(Action action,long listingId,UUID signingId,UUID completionId,UUID proposalId,String completionDigest,String proposalDigest,String key){
+            this(action,listingId,signingId,completionId,proposalId,completionDigest,proposalDigest,key,null);
+        }
+    }
 
     // 授权只能由可信服务按实际签入和现时授予重读，业务正文不提供主体或公司。
     @FunctionalInterface
@@ -41,9 +48,9 @@ final class ListingCompletedTransferVoidLedger {
 
     record Receipt(UUID id, UUID proposalId, UUID completionId, Status status, String proposalDigest, long recordedMs) { }
 
-    private record Source(String digest, long confirmedMs) { }
+    private record Source(String digest, long confirmedMs,long reporter,long submitter) { }
     private record Proposed(UUID id, UUID completion, long company, long proposer, String key,
-                            String completionDigest, String digest, long time) { }
+                            String completionDigest, String digest, long time,String reason) { }
     private record Confirmed(UUID id, long reviewer, String key, String digest, long time) { }
 
     private final JdbcTemplate jdbc;
@@ -52,9 +59,11 @@ final class ListingCompletedTransferVoidLedger {
     private final Authority authority;
     private final Clock clock;
     private final boolean enabled;
+    private final ListingTransferVoidEffect effect;
+    private final java.util.function.UnaryOperator<String> sourceScope;
 
     ListingCompletedTransferVoidLedger(boolean enabled, JdbcTemplate jdbc, PlatformTransactionManager manager,
-                                       ListingSigningCurrentVersionService listing, Authority authority, Clock clock) {
+                                       ListingSigningCurrentVersionService listing, Authority authority, Clock clock,ListingTransferVoidEffect effect,java.util.function.UnaryOperator<String> sourceScope) {
         this.enabled = enabled;
         this.jdbc = Objects.requireNonNull(jdbc);
         this.transaction = new TransactionTemplate(Objects.requireNonNull(manager));
@@ -62,9 +71,14 @@ final class ListingCompletedTransferVoidLedger {
         this.listing = Objects.requireNonNull(listing);
         this.authority = Objects.requireNonNull(authority);
         this.clock = Objects.requireNonNull(clock);
+        this.effect=Objects.requireNonNull(effect);
+        this.sourceScope=Objects.requireNonNull(sourceScope);
     }
 
     View inspect(Action action, long listingId, UUID signingId, UUID completionId) {
+        return inspect(action,listingId,signingId,completionId,action==Action.INITIATE,action==Action.CONFIRM);
+    }
+    View inspect(Action action,long listingId,UUID signingId,UUID completionId,boolean initiateAllowed,boolean confirmAllowed) {
         requireEnabled();
         // 查询不伪造业务提案，只复用同一授权和原成交锁。
         var scope = new Command(action, listingId, signingId, completionId, null, "0".repeat(64), null, "inspect");
@@ -72,15 +86,22 @@ final class ListingCompletedTransferVoidLedger {
         return locked(scope, grant, () -> {
             var source = loadSource(scope, grant.company());
             var rows = proposals(completionId);
-            if (rows.isEmpty()) return new View(source.digest(), null, null, Status.NOT_PROPOSED);
+            if (rows.isEmpty()) return new View(source.digest(),null,null,Status.NOT_PROPOSED,initiateAllowed&&effect.eligible(listingId,signingId,completionId),false,
+                    null,null,null,null,null,null,false);
             var saved = rows.get(0);
             verifyProposal(scope, source, grant.company(), saved);
-            int confirmed = jdbc.queryForObject("""
-                    SELECT COUNT(*) FROM listing_transfer_void_confirmation
-                    WHERE proposal_id=? AND completion_id=? AND proposer_user_id=? AND reviewer_user_id<>?
-                    """, Integer.class, saved.id().toString(), completionId.toString(), saved.proposer(), saved.proposer());
-            return new View(source.digest(), saved.id(), saved.digest(),
-                    confirmed == 1 ? Status.VOID_CONFIRMED : Status.PENDING_REVIEW);
+            var decisions=jdbc.query("""
+                    SELECT f.confirmation_id,f.reviewer_user_id,f.confirmed_ms,e.confirmation_id
+                    FROM listing_transfer_void_confirmation f LEFT JOIN listing_transfer_void_effect e ON e.confirmation_id=f.confirmation_id
+                        AND e.completion_id=f.completion_id
+                    WHERE f.proposal_id=? AND f.completion_id=? AND f.proposer_user_id=? AND f.reviewer_user_id<>?
+                    """,(r,n)->new View(source.digest(),saved.id(),saved.digest(),Status.VOID_CONFIRMED,false,false,
+                    saved.proposer(),Instant.ofEpochMilli(saved.time()),saved.reason(),r.getLong(2),Instant.ofEpochMilli(r.getLong(3)),
+                    UUID.fromString(r.getString(1)),r.getString(4)!=null),saved.id().toString(),completionId.toString(),saved.proposer(),saved.proposer());
+            if(!decisions.isEmpty())return decisions.get(0);
+            return new View(source.digest(),saved.id(),saved.digest(),Status.PENDING_REVIEW,false,
+                    confirmAllowed&&saved.proposer()!=grant.actor()&&source.reporter()!=grant.actor()&&source.submitter()!=grant.actor()&&saved.reason()!=null&&effect.eligible(listingId,signingId,completionId),
+                    saved.proposer(),Instant.ofEpochMilli(saved.time()),saved.reason(),null,null,null,false);
         });
     }
 
@@ -96,20 +117,25 @@ final class ListingCompletedTransferVoidLedger {
                 var saved = previous.get(0);
                 verifyProposal(command, source, grant.company(), saved);
                 if (saved.proposer() != grant.actor()) throw denied();
-                if (!saved.key().equals(command.key())) throw conflict();
+                if (!saved.key().equals(command.key())||!Objects.equals(saved.reason(),command.reason())) throw conflict();
                 // 发起重试只返回原受理事实，即使后来已独立确认也不伪造新的发起回执。
                 return new Receipt(saved.id(), saved.id(), saved.completion(), Status.PENDING_REVIEW, saved.digest(), saved.time());
             }
+            if(command.reason()==null||command.reason().isBlank())throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+            if(!effect.eligible(command.listingId(),command.signingId(),command.completionId()))throw conflict();
             UUID id = UUID.randomUUID();
             long now = clock.millis();
             if (now < source.confirmedMs()) throw conflict();
-            String proposalDigest = proposalDigest(command, id, grant.actor(), grant.company(), command.key(), basis, now);
+            String proposalDigest = proposalDigest(command, id, grant.actor(), grant.company(), command.key(), basis, now,command.reason());
             jdbc.update("""
                     INSERT INTO listing_transfer_void_request(proposal_id, completion_id, company_id, proposer_user_id,
                         proposer_key, completion_digest, proposal_digest, proposed_ms)
                     VALUES (?,?,?,?,?,?,?,?)
                     """, id.toString(), command.completionId().toString(), grant.company(), grant.actor(), command.key(),
                     bytes(basis), bytes(proposalDigest), now);
+            if(command.reason()!=null)jdbc.update("""
+                    INSERT INTO listing_transfer_void_reason(proposal_id,reason,authority_version,permission_revision,credential_epoch) VALUES(?,?,?,?,?)
+                    """,id.toString(),command.reason(),grant.authorityVersion(),grant.permissionRevision(),grant.credentialEpoch());
             return new Receipt(id, id, command.completionId(), Status.PENDING_REVIEW, proposalDigest, now);
         });
     }
@@ -118,8 +144,9 @@ final class ListingCompletedTransferVoidLedger {
         requireEnabled();
         validate(command, Action.CONFIRM);
         var grant = current(command);
-        return locked(command, grant, () -> {
+        return locked(command, grant, true, () -> {
             var source = exactSource(command, grant.company());
+            if(grant.actor()==source.reporter()||grant.actor()==source.submitter())throw denied();
             String basis = source.digest();
             var rows = proposals(command.completionId());
             if (rows.size() != 1) throw denied();
@@ -143,7 +170,9 @@ final class ListingCompletedTransferVoidLedger {
             UUID id = UUID.randomUUID();
             long now = clock.millis();
             if (now < proposal.time() || now < source.confirmedMs()) throw conflict();
-            // 只追加独立作废决定，不改原始过户、房源、签约或营销状态。
+            // 新提案必须有明确理由。历史仅记录决定的旧回执仍能读取，绝不补造状态效果。
+            if(proposal.reason()==null)throw conflict();
+            // 独立决定及同笔状态效果一同提交；不改原始过户与营销事实。
             jdbc.update("""
                     INSERT INTO listing_transfer_void_confirmation(confirmation_id, proposal_id, completion_id,
                         proposer_user_id, reviewer_user_id, reviewer_key, decision_digest, confirmed_ms,
@@ -152,14 +181,15 @@ final class ListingCompletedTransferVoidLedger {
                     """, id.toString(), proposal.id().toString(), proposal.completion().toString(), proposal.proposer(),
                     grant.actor(), command.key(), bytes(digest), now, grant.authorityVersion(),
                     grant.permissionRevision(), grant.credentialEpoch());
+            effect.apply(command.listingId(),command.signingId(),command.completionId(),id,grant.actor(),now);
             return new Receipt(id, proposal.id(), proposal.completion(), Status.VOID_CONFIRMED, proposal.digest(), now);
         });
     }
 
     private static String proposalDigest(Command scope, UUID id, long proposer, long company, String key,
-                                         String basis, long time) {
+                                         String basis, long time,String reason) {
         var original = new Command(Action.INITIATE, scope.listingId(), scope.signingId(), scope.completionId(),
-                null, basis, null, key);
+                null, basis, null, key,reason);
         return hash("listing-transfer-void-proposal:v1", commandDigest(original), Long.toString(proposer),
                 Long.toString(company), basis, id.toString(), Long.toString(time));
     }
@@ -170,15 +200,16 @@ final class ListingCompletedTransferVoidLedger {
         if (saved.proposer() <= 0 || saved.time() < source.confirmedMs()
                 || !saved.key().matches("[A-Za-z0-9._:-]{1,96}") || !saved.completionDigest().equals(source.digest())
                 || !saved.digest().equals(proposalDigest(scope, saved.id(), saved.proposer(), company, saved.key(),
-                        source.digest(), saved.time()))) throw conflict();
+                        source.digest(), saved.time(),saved.reason()))) throw conflict();
     }
 
     private List<Proposed> proposals(UUID completionId) {
         return jdbc.query("""
-                SELECT proposal_id, company_id, proposer_user_id, proposer_key, completion_digest, proposal_digest, proposed_ms
-                FROM listing_transfer_void_request WHERE completion_id=? FOR UPDATE
+                SELECT p.proposal_id,p.company_id,p.proposer_user_id,p.proposer_key,p.completion_digest,p.proposal_digest,p.proposed_ms,r.reason
+                FROM listing_transfer_void_request p LEFT JOIN listing_transfer_void_reason r ON r.proposal_id=p.proposal_id
+                WHERE p.completion_id=? FOR UPDATE
                 """, (row, index) -> new Proposed(UUID.fromString(row.getString(1)), completionId, row.getLong(2),
-                row.getLong(3), row.getString(4), hex(row.getBytes(5)), hex(row.getBytes(6)), row.getLong(7)), completionId.toString());
+                row.getLong(3), row.getString(4), hex(row.getBytes(5)), hex(row.getBytes(6)), row.getLong(7),row.getString(8)), completionId.toString());
     }
 
     private Source exactSource(Command command, long company) {
@@ -189,9 +220,9 @@ final class ListingCompletedTransferVoidLedger {
 
     private Source loadSource(Command command, long company) {
         // 公司与版本来自原成交链；历史缺据不使用当前经纪人或门店补推。
-        var rows = jdbc.query("""
+        var rows = jdbc.query(sourceScope.apply("""
                 SELECT r.registered_company_id, c.approval_id, c.hold_id, c.submission_id,
-                       c.signing_revision, c.evidence_revision, c.content_digest, c.transferred_ms, c.confirmed_ms
+                       c.signing_revision, c.evidence_revision, c.content_digest, c.transferred_ms, c.confirmed_ms, r.actor_user_id,s.actor_user_id
                 FROM listing_transfer_completion c
                 JOIN listing_signing_registration r ON r.signing_id=c.signing_id AND r.initial_hold_id=c.hold_id
                 JOIN listing_signing_draft d ON d.draft_id=r.draft_id AND d.listing_id=c.listing_id AND d.actor_user_id=r.actor_user_id
@@ -210,10 +241,10 @@ final class ListingCompletedTransferVoidLedger {
                         AND t.signing_id=c.signing_id AND t.approval_id=c.approval_id AND t.released_hold_id=c.hold_id)
                     AND NOT EXISTS (SELECT 1 FROM listing_signing_cancellation n WHERE n.listing_id=c.listing_id
                         AND n.signing_id=c.signing_id AND n.released_hold_id=c.hold_id)
-                """, (row, index) -> new Source(hash("listing-completed-transfer-void-basis:v1", Long.toString(row.getLong(1)),
+                """), (row, index) -> new Source(hash("listing-completed-transfer-void-basis:v1", Long.toString(row.getLong(1)),
                 Long.toString(command.listingId()), command.signingId().toString(), command.completionId().toString(),
                 row.getString(2), row.getString(3), row.getString(4), Long.toString(row.getLong(5)),
-                Long.toString(row.getLong(6)), hex(row.getBytes(7)), Long.toString(row.getLong(8)), Long.toString(row.getLong(9))), row.getLong(9)),
+                Long.toString(row.getLong(6)), hex(row.getBytes(7)), Long.toString(row.getLong(8)), Long.toString(row.getLong(9))), row.getLong(9),row.getLong(10),row.getLong(11)),
                 command.completionId().toString(), command.listingId(), command.signingId().toString(), company);
         if (rows.size() != 1) throw denied();
         return rows.get(0);
@@ -229,25 +260,32 @@ final class ListingCompletedTransferVoidLedger {
     }
 
     static String commandDigest(Command command) {
-        return hash("listing-transfer-void-command:v1", command.action().operation, Long.toString(command.listingId()),
+        String original=hash("listing-transfer-void-command:v1", command.action().operation, Long.toString(command.listingId()),
                 command.signingId().toString(), command.completionId().toString(),
                 command.proposalId() == null ? "-" : command.proposalId().toString(), command.completionDigest(),
                 command.proposalDigest() == null ? "-" : command.proposalDigest(), command.key());
+        return command.reason()==null?original:hash(original,"reason",hash(command.reason()));
     }
 
     private static void validate(Command command, Action action) {
         if (command == null || command.action() != action || command.listingId() <= 0 || command.signingId() == null
                 || command.completionId() == null || !validDigest(command.completionDigest()) || command.key() == null
                 || !command.key().matches("[A-Za-z0-9._:-]{1,96}")
-                || (action == Action.INITIATE && (command.proposalId() != null || command.proposalDigest() != null))
+                || (action == Action.INITIATE && (command.proposalId() != null || command.proposalDigest() != null
+                    ||command.reason()!=null&&(command.reason().isBlank()||command.reason().length()>600)))
+                || (action==Action.CONFIRM&&command.reason()!=null)
                 || (action == Action.CONFIRM && (command.proposalId() == null || !validDigest(command.proposalDigest()))))
             throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
     }
 
     private <T> T locked(Command command, Grant before, Supplier<T> work) {
+        return locked(command,before,false,work);
+    }
+    private <T> T locked(Command command,Grant before,boolean apply,Supplier<T> work) {
         try {
             return Objects.requireNonNull(transaction.execute(status -> {
-                // 使用原业务房源锁，之后才读历史出处和两张作废账。
+                // 状态写入统一先锁索引修订，再锁原房源，避免与复挂牌/下架逆序。
+                if(apply)effect.lock(command.listingId());
                 listing.lockListing(command.listingId());
                 unchanged(before, current(command));
                 T result = work.get();
