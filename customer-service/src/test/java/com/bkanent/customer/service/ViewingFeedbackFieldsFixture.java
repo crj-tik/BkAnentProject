@@ -13,6 +13,7 @@ final class ViewingFeedbackFieldsFixture {
     static void install(DataSource db) throws Exception {
         Path migration = Path.of("sql/migrations/20261228_customer_viewing_feedback_fields.sql");
         if (!Files.isRegularFile(migration)) migration = Path.of("..").resolve(migration);
+        ViewingLifecycleFixture.install(db);
         var matcher = Pattern.compile("'(ALTER TABLE ([a-z_]+) ADD COLUMN [^']+)', 'SELECT 1'").matcher(Files.readString(migration));
         var jdbc = new JdbcTemplate(db);
         boolean mysql;

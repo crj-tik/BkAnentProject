@@ -1130,6 +1130,33 @@ SQL
     [ "$viewing_feedback" = "$(printf '2\n1\n0\n0')" ] || { echo 'Viewing feedback isolation probe failed' >&2; exit 1; }
     printf '%s\n' 'Verified viewing feedback revisions preserve the original item and have no default grant.'
 fi
+# 同一逐套只读最新有效时间；封存说明与不同来源不能替代时间修订。
+if grep -Fxq 'customer-viewing-lifecycle-20261228-v1' <<<"$expected"; then
+    viewing_lifecycle="$(isolated_mysql <<'SQL'
+START TRANSACTION;
+SET @trip = UUID();
+INSERT INTO bk_customer.customer_viewing_lifecycle_event
+ (event_id,source_kind,trip_id,listing_id,event_no,event_kind,previous_version,time_version,recorded_ms,event_ms,
+  previous_occurred_ms,occurred_ms,time_basis,anomaly_reason,business_count_eligible,reason,actor_user_id,broker_id,
+  request_id,request_hash,proof_listing_version,proof_request_id)
+ VALUES
+ (UUID(),'FORMAL',@trip,71,1,'TIME_CORRECTION',0,1,100,200,90,95,'SIGNING_APPROVAL_DAY',NULL,1,'合成更正',21,41,UUID(),UNHEX(SHA2(UUID(),256)),3,UUID()),
+ (UUID(),'FORMAL',@trip,71,2,'TIME_CORRECTION',1,2,100,300,95,97,'AFTER_SIGNING_APPROVAL_DAY_ANOMALY','合成异常',0,'合成再次更正',21,41,UUID(),UNHEX(SHA2(UUID(),256)),4,UUID()),
+ (UUID(),'FORMAL',@trip,71,3,'PROBLEM_NOTE',2,2,100,400,97,97,'AFTER_SIGNING_APPROVAL_DAY_ANOMALY','合成异常',0,'封存问题说明',21,41,UUID(),UNHEX(SHA2(UUID(),256)),NULL,NULL),
+ (UUID(),'TEMPORARY',@trip,71,1,'TIME_CORRECTION',0,1,100,200,90,96,'ON_SALE_AT_CHECK',NULL,1,'临客单独更正',21,41,UUID(),UNHEX(SHA2(UUID(),256)),3,UUID());
+SELECT COUNT(*) FROM bk_customer.customer_viewing_effective_time WHERE trip_id=@trip;
+SELECT COUNT(*) FROM bk_customer.customer_viewing_effective_time WHERE source_kind='FORMAL' AND trip_id=@trip
+ AND time_version=2 AND occurred_ms=97 AND business_count_eligible=0 AND anomaly_reason='合成异常';
+SELECT COUNT(*) FROM bk_customer.customer_viewing_effective_time WHERE source_kind='TEMPORARY' AND trip_id=@trip
+ AND time_version=1 AND occurred_ms=96 AND business_count_eligible=1;
+SELECT COUNT(*) FROM bk_customer.customer_viewing_lifecycle_event WHERE trip_id=@trip;
+ROLLBACK;
+SELECT COUNT(*) FROM bk_customer.customer_viewing_lifecycle_event WHERE trip_id=@trip;
+SQL
+)"
+    [ "$viewing_lifecycle" = "$(printf '2\n1\n1\n4\n0')" ] || { echo 'Viewing lifecycle effective time isolation probe failed' >&2; exit 1; }
+    printf '%s\n' 'Verified viewing lifecycle latest correction per source and problem note isolation.'
+fi
 if grep -Fxq 'listing-temporary-appointment-auth-20261209-v1' <<<"$expected"; then
     temporary_appointments="$(isolated_mysql <<'SQL'
 START TRANSACTION;

@@ -221,6 +221,15 @@ public class CustomerActualViewingService {
         return sources.get(0);
     }
 
+    record CorrectionSource(String version,Long owner,Long broker,LocalDateTime checkedAt) {}
+
+    CorrectionSource requireCorrectionSource(long buyer,long inquiry,long listing,long actor,long broker,boolean lock) {
+        requireFormalBuyer(authorizeBuyer(buyer,actor,broker,lock));
+        var checked=source(buyer,actor,broker,inquiry,lock);
+        if(checked.listingId()!=listing) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        return new CorrectionSource(checked.version(),checked.owner(),checked.broker(),checked.checkedAt());
+    }
+
     private static void requireFormalBuyer(String profile) {
         if (!CustomerProfileTypeEnum.CUSTOMER.name().equalsIgnoreCase(profile)) throw denied();
     }
@@ -235,7 +244,7 @@ public class CustomerActualViewingService {
                 WHERE trip_id=? AND buyer_id=? AND owner_user_id=?
                 """, CustomerActualViewingService::row, tripId.toString(), buyerId, actor);
         if (rows.isEmpty()) throw denied();
-        return load(rows.get(0));
+        return load(rows.get(0),true);
     }
 
     @Transactional(readOnly = true)
@@ -264,10 +273,13 @@ public class CustomerActualViewingService {
         var byTrip = new HashMap<String, List<Viewed>>();
         var placeholders = String.join(",", java.util.Collections.nCopies(trips.length, "?"));
         jdbc.query("""
-                SELECT listing_id,source_inquiry_id,checked_listing_version,occurred_ms,intention,liked,concerns,next_step,trip_id,time_basis,anomaly_reason,rating
-                FROM customer_actual_viewing_item WHERE trip_id IN (%s) ORDER BY trip_id,ordinal_no
+                SELECT i.listing_id,i.source_inquiry_id,i.checked_listing_version,i.occurred_ms,i.intention,i.liked,i.concerns,i.next_step,i.trip_id,i.time_basis,i.anomaly_reason,i.rating,
+                    vt.time_version,vt.occurred_ms,vt.time_basis,vt.business_count_eligible,vt.anomaly_reason
+                FROM customer_actual_viewing_item i LEFT JOIN customer_viewing_effective_time vt
+                    ON vt.source_kind='FORMAL' AND vt.trip_id=i.trip_id AND vt.listing_id=i.listing_id
+                WHERE i.trip_id IN (%s) ORDER BY i.trip_id,i.ordinal_no
                 """.formatted(placeholders), item -> {
-            byTrip.computeIfAbsent(item.getString(9), ignore -> new ArrayList<>()).add(viewed(item));
+            byTrip.computeIfAbsent(item.getString(9), ignore -> new ArrayList<>()).add(viewed(item,true));
         }, (Object[]) trips);
         AuthzRequestScope.requireOperation(READ);
         var last = page.get(page.size() - 1);
@@ -310,17 +322,29 @@ public class CustomerActualViewingService {
         return new TripRow(row.getString(1), row.getLong(2), row.getLong(3), row.getLong(4), row.getBytes(5));
     }
 
-    private Trip load(TripRow row) {
-        var items = jdbc.query("""
+    private Trip load(TripRow row) { return load(row,false); }
+
+    private Trip load(TripRow row,boolean current) {
+        // 原登记回执只读原发生和原分类；当前详情额外投影有效修订，不覆盖原字段。
+        String sql=current?"""
+                SELECT i.listing_id,i.source_inquiry_id,i.checked_listing_version,i.occurred_ms,i.intention,i.liked,i.concerns,i.next_step,i.trip_id,i.time_basis,i.anomaly_reason,i.rating,
+                    vt.time_version,vt.occurred_ms,vt.time_basis,vt.business_count_eligible,vt.anomaly_reason
+                FROM customer_actual_viewing_item i LEFT JOIN customer_viewing_effective_time vt
+                    ON vt.source_kind='FORMAL' AND vt.trip_id=i.trip_id AND vt.listing_id=i.listing_id
+                WHERE i.trip_id=? ORDER BY i.ordinal_no
+                """:"""
                 SELECT listing_id,source_inquiry_id,checked_listing_version,occurred_ms,intention,liked,concerns,next_step,trip_id,time_basis,anomaly_reason,rating
                 FROM customer_actual_viewing_item WHERE trip_id=? ORDER BY ordinal_no
-                """, (item, n) -> viewed(item), row.id());
-        return trip(row, items);
+                """;
+        return trip(row,jdbc.query(sql,(item,n)->viewed(item,current),row.id()));
     }
 
-    private static Viewed viewed(java.sql.ResultSet item) throws java.sql.SQLException {
+    private static Viewed viewed(java.sql.ResultSet item,boolean current) throws java.sql.SQLException {
+        var revision=current?item.getObject(13,Long.class):null;
         return new Viewed(item.getLong(1), item.getLong(2), item.getString(3), Instant.ofEpochMilli(item.getLong(4)),
-                item.getString(5), item.getString(6), item.getString(7), item.getString(8), item.getString(10), businessCountEligible(item.getString(10)), item.getString(11), item.getObject(12,Integer.class));
+                item.getString(5), item.getString(6), item.getString(7), item.getString(8), item.getString(10), businessCountEligible(item.getString(10)), item.getString(11), item.getObject(12,Integer.class),
+                revision,revision==null?null:Instant.ofEpochMilli(item.getLong(14)),revision==null?null:item.getString(15),
+                revision==null?null:item.getObject(16,Boolean.class),revision==null?null:item.getString(17));
     }
 
     static Boolean businessCountEligible(String timeBasis) {
@@ -405,7 +429,8 @@ public class CustomerActualViewingService {
     }
     public record Viewed(long listingId, long sourceInquiryId, String checkedListingVersion, Instant occurredAt,
                          String intention, String liked, String concerns, String nextStep,
-                         String timeBasis, Boolean businessCountEligible, String anomalyReason, Integer rating) {}
+                         String timeBasis, Boolean businessCountEligible, String anomalyReason, Integer rating,
+                         Long timeVersion,Instant effectiveOccurredAt,String effectiveTimeBasis,Boolean effectiveBusinessCountEligible,String effectiveAnomalyReason) {}
     public record Trip(String tripId, long buyerId, long recordedByUserId, Instant recordedAt, List<Viewed> items) {}
     public record History(List<Trip> items, String nextAfter) {}
     private record Cursor(long recorded, String id) {}

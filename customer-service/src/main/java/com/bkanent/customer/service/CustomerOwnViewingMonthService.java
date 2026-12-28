@@ -111,29 +111,33 @@ public class CustomerOwnViewingMonthService {
                        COUNT(CASE WHEN e.eligibility IS NULL THEN 1 END)
                 FROM (
                   SELECT t.trip_id,0 AS source_rank,CASE
-                    WHEN i.time_basis IN ('ON_SALE_AT_CHECK','BEFORE_SIGNING_APPROVAL','SIGNING_APPROVAL_DAY')
-                       AND i.anomaly_reason IS NULL THEN 1
-                    WHEN i.time_basis='AFTER_SIGNING_APPROVAL_DAY_ANOMALY' AND i.anomaly_reason IS NOT NULL THEN 0
+                    WHEN COALESCE(vt.time_basis,i.time_basis) IN ('ON_SALE_AT_CHECK','BEFORE_SIGNING_APPROVAL','SIGNING_APPROVAL_DAY')
+                       AND (CASE WHEN vt.time_version IS NULL THEN i.anomaly_reason ELSE vt.anomaly_reason END) IS NULL THEN 1
+                    WHEN COALESCE(vt.time_basis,i.time_basis)='AFTER_SIGNING_APPROVAL_DAY_ANOMALY'
+                       AND (CASE WHEN vt.time_version IS NULL THEN i.anomaly_reason ELSE vt.anomaly_reason END) IS NOT NULL THEN 0
                     ELSE NULL END AS eligibility
                   FROM customer_actual_viewing_trip t
                   JOIN customer_actual_viewing_item i ON i.trip_id=t.trip_id
+                  LEFT JOIN customer_viewing_effective_time vt ON vt.source_kind='FORMAL' AND vt.trip_id=i.trip_id AND vt.listing_id=i.listing_id
                   JOIN customer_profile p ON p.id=t.buyer_id AND p.deleted=0 AND p.profile_type='CUSTOMER'
                        AND p.broker_id=t.broker_id AND (p.owner_user_id=t.owner_user_id OR p.owner_user_id IS NULL)
-                  WHERE t.owner_user_id=? AND t.broker_id=? AND i.occurred_ms>=? AND i.occurred_ms<?
+                  WHERE t.owner_user_id=? AND t.broker_id=? AND COALESCE(vt.occurred_ms,i.occurred_ms)>=? AND COALESCE(vt.occurred_ms,i.occurred_ms)<?
                   %s
                   UNION ALL
                   SELECT t.trip_id,1,CASE
-                    WHEN i.business_count_eligible=1
-                       AND i.time_basis IN ('ON_SALE_AT_CHECK','BEFORE_SIGNING_APPROVAL','SIGNING_APPROVAL_DAY')
-                       AND i.anomaly_reason IS NULL THEN 1
-                    WHEN i.business_count_eligible=0 AND i.time_basis='AFTER_SIGNING_APPROVAL_DAY_ANOMALY'
-                       AND i.anomaly_reason IS NOT NULL THEN 0
+                    WHEN COALESCE(vt.business_count_eligible,i.business_count_eligible)=1
+                       AND COALESCE(vt.time_basis,i.time_basis) IN ('ON_SALE_AT_CHECK','BEFORE_SIGNING_APPROVAL','SIGNING_APPROVAL_DAY')
+                       AND (CASE WHEN vt.time_version IS NULL THEN i.anomaly_reason ELSE vt.anomaly_reason END) IS NULL THEN 1
+                    WHEN COALESCE(vt.business_count_eligible,i.business_count_eligible)=0
+                       AND COALESCE(vt.time_basis,i.time_basis)='AFTER_SIGNING_APPROVAL_DAY_ANOMALY'
+                       AND (CASE WHEN vt.time_version IS NULL THEN i.anomaly_reason ELSE vt.anomaly_reason END) IS NOT NULL THEN 0
                     ELSE NULL END
                   FROM customer_temporary_actual_viewing_trip t
                   JOIN customer_temporary_actual_viewing_item i ON i.trip_id=t.trip_id
+                  LEFT JOIN customer_viewing_effective_time vt ON vt.source_kind='TEMPORARY' AND vt.trip_id=i.trip_id AND vt.listing_id=i.listing_id
                   JOIN customer_temporary_buyer_owner o ON o.buyer_ref=t.temporary_buyer_ref
                        AND o.owner_user_id=t.owner_user_id AND o.broker_id=t.broker_id
-                  WHERE t.owner_user_id=? AND t.broker_id=? AND i.occurred_ms>=? AND i.occurred_ms<?
+                  WHERE t.owner_user_id=? AND t.broker_id=? AND COALESCE(vt.occurred_ms,i.occurred_ms)>=? AND COALESCE(vt.occurred_ms,i.occurred_ms)<?
                   %s
                   %s
                 ) e

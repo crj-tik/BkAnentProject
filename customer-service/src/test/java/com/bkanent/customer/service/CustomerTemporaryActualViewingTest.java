@@ -118,14 +118,18 @@ class CustomerTemporaryActualViewingTest {
         var manager = new JdbcTransactionManager(database);
         var proxy = new ProxyFactory(new CustomerTemporaryActualViewingService(jdbc, client, manager, org.mockito.Mockito.mock(ViewingRegistrationMonthPolicy.class)));
         proxy.addAdvice(new TransactionInterceptor(manager, new AnnotationTransactionAttributeSource()));
+        var lifecycle = new ViewingLifecycleService(jdbc,null,null,client,manager,feedbackClock);
         var feedback = new ProxyFactory(new CustomerActualViewingFeedbackService(jdbc,feedbackClock));
         feedback.addAdvice(new TransactionInterceptor(manager, new AnnotationTransactionAttributeSource()));
         var filter = new AuthzIngressFilter("/customers", "customer-service", AuthzContract.MAX_BODY_BYTES,
                 Map.of("f", ServiceIdentityCrypto.encodePublicKey(keys.getPublic())));
         mvc = MockMvcBuilders.standaloneSetup(new CustomerTemporaryActualViewingController(
                         (CustomerTemporaryActualViewingService) proxy.getProxy()),
-                        new CustomerTemporaryActualViewingFeedbackController((CustomerActualViewingFeedbackService) feedback.getProxy()))
+                        new CustomerTemporaryActualViewingFeedbackController((CustomerActualViewingFeedbackService) feedback.getProxy()),
+                        new com.bkanent.customer.controller.ViewingLifecycleController(lifecycle))
                 .addFilters(filter)
+                .setMessageConverters(new org.springframework.http.converter.json.MappingJackson2HttpMessageConverter(
+                        new ObjectMapper().findAndRegisterModules().disable(com.fasterxml.jackson.databind.SerializationFeature.WRITE_DATES_AS_TIMESTAMPS)))
                 .setControllerAdvice(new AuthzRestExceptionHandler()).build();
     }
 
@@ -363,6 +367,53 @@ class CustomerTemporaryActualViewingTest {
         assertThat(jdbc.queryForObject("SELECT rating FROM customer_temporary_actual_viewing_item WHERE trip_id=? AND listing_id=11",Integer.class,trip)).isEqualTo(2);
     }
 
+    private static String lifecyclePath(String buyer,String trip,long listing){
+        return path(buyer)+"/"+trip+"/items/"+listing+"/lifecycle/v1";
+    }
+
+    private String lifecycleCorrection(String key,long version,Instant occurred,long listingVersion,String reason) throws Exception {
+        return json.writeValueAsString(Map.of("requestId",key,"expectedVersion",version,"occurredAt",occurred.toString(),
+                "expectedListingVersion",listingVersion,"reason",reason));
+    }
+
+    @Test
+    void temporaryLifecycleRequiresExactListingVersionAndRetainsOriginalAndSealedNotes() throws Exception {
+        feedbackClock.set(Instant.parse("2026-12-28T12:00:00Z"));
+        String original=command("temp-life",item(11,5,EARLIER),item(12,6,EARLIER));
+        var registered=data(mvc.perform(signed("POST",path(OWN),original,21,41,WRITES)).andExpect(status().isOk()).andReturn());
+        String trip=registered.path("tripId").asText(), life=lifecyclePath(OWN,trip,11);
+        var grants=List.of(CustomerActualViewingService.READ,WRITE,TEMP,"listing.read");
+        mvc.perform(signed("GET",life,"",21,41,grants)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.canCorrect").value(true)).andExpect(jsonPath("$.data.verifiedListingVersion").value("5"));
+        String change=lifecycleCorrection("tmp-correct",0,EARLIER.plusSeconds(3600),7,"最新房源版核实修正");
+        // 由现行房源签名校验拒绝过期版本，而不是以旧实看版本永久限制更正。
+        source=(request,envelope,auth)->accepted(request,7);
+        mvc.perform(signed("POST",life+"/time-correction",lifecycleCorrection("stale-listing",0,EARLIER.plusSeconds(3600),5,"陈旧房源版"),21,41,WRITES))
+                .andExpect(status().isServiceUnavailable());
+        mvc.perform(signed("POST",life+"/time-correction",change,21,41,List.of(WRITE,TEMP))).andExpect(status().isForbidden());
+        mvc.perform(signed("POST",life+"/time-correction",change,22,42,WRITES)).andExpect(status().isForbidden());
+        var accepted=data(mvc.perform(signed("POST",life+"/time-correction",change,21,41,WRITES)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.buyerRef").value(OWN)).andExpect(jsonPath("$.data.version").value(1)).andReturn());
+        assertThat(accepted.path("recordedAt")).isEqualTo(registered.path("recordedAt"));
+        assertThat(data(mvc.perform(signed("POST",path(OWN),original,21,41,WRITES)).andExpect(status().isOk()).andReturn())).isEqualTo(registered);
+        mvc.perform(signed("GET",path(OWN)+"/"+trip,"",21,41,READS)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items[0].occurredAt").value(EARLIER.toString()))
+                .andExpect(jsonPath("$.data.items[0].effectiveOccurredAt").value(EARLIER.plusSeconds(3600).toString()));
+        feedbackClock.set(Instant.parse("2026-12-31T16:00:00Z"));
+        source=(request,envelope,auth)->{throw new IllegalStateException("旧回执不得再调房源");};
+        assertThat(data(mvc.perform(signed("POST",life+"/time-correction",change,21,41,WRITES)).andExpect(status().isOk()).andReturn())).isEqualTo(accepted);
+        String issue=json.writeValueAsString(Map.of("requestId","tmp-problem","expectedVersion",1,"reason","合成问题说明"));
+        mvc.perform(signed("POST",life+"/problem-notes",issue,21,41,List.of(WRITE,TEMP))).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.version").value(1));
+        mvc.perform(signed("POST",life+"/time-correction",lifecycleCorrection("after-seal",1,EARLIER.plusSeconds(7200),7,"不得新改"),21,41,WRITES))
+                .andExpect(status().isConflict());
+        mvc.perform(signed("GET",life+"/history","",22,42,READS)).andExpect(status().isForbidden());
+        mvc.perform(signed("GET",life+"/history","",21,41,READS)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items.length()").value(2));
+        assertThat(count("trip")).isOne();assertThat(count("item")).isEqualTo(2);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM customer_viewing_lifecycle_event",Integer.class)).isEqualTo(2);
+    }
+
     @Test
     void simultaneousFeedbackForSameTemporaryItemAcceptsOneVersion() throws Exception {
         var registered = data(mvc.perform(signed("POST", path(OWN), command("race-trip", item(11, 5, EARLIER)),
@@ -482,11 +533,15 @@ class CustomerTemporaryActualViewingTest {
                     .andExpect(status().isOk()).andExpect(jsonPath("$.data.items[0].timeBasis").value("BEFORE_SIGNING_APPROVAL"))
                     .andReturn();
             String trip = data(recorded).path("tripId").asText();
+            mvc.perform(signed("POST",lifecyclePath(OWN,trip,11)+"/time-correction",
+                    lifecycleCorrection("native-temp-life",0,early.minusMillis(10),5,"真实临客Dubbo复核"),123,41,WRITES))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.data.version").value(1));
             authority.stop();
             assertThat(data(mvc.perform(signed("POST", path(OWN), form, 123, 41, WRITES))
                     .andExpect(status().isOk()).andReturn())).isEqualTo(data(recorded));
-            assertThat(data(mvc.perform(signed("GET", path(OWN) + "/" + trip, "", 123, 41, READS))
-                    .andExpect(status().isOk()).andReturn())).isEqualTo(data(recorded));
+            var currentActual=data(mvc.perform(signed("GET",path(OWN)+"/"+trip,"",123,41,READS))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.data.items[0].effectiveOccurredAt").value(early.minusMillis(10).toString())).andReturn());
+            assertThat(currentActual.at("/items/0/occurredAt")).isEqualTo(data(recorded).at("/items/0/occurredAt"));
             String item = feedbackPath(OWN, trip, 11);
             var feedback = data(mvc.perform(signed("POST", item, feedback("historical-feedback", 0, "kept"),
                     123, 41, FEEDBACK)).andExpect(status().isOk())

@@ -112,13 +112,17 @@ class CustomerActualViewingTest {
         var manager = new JdbcTransactionManager(database);
         var proxy = new ProxyFactory(new CustomerActualViewingService(jdbc, client, manager, org.mockito.Mockito.mock(ViewingRegistrationMonthPolicy.class)));
         proxy.addAdvice(new TransactionInterceptor(manager, new AnnotationTransactionAttributeSource()));
+        var lifecycle = new ViewingLifecycleService(jdbc,(CustomerActualViewingService)proxy.getProxy(),client,null,manager,feedbackClock);
         var feedback = new ProxyFactory(new CustomerActualViewingFeedbackService(jdbc,feedbackClock));
         feedback.addAdvice(new TransactionInterceptor(manager, new AnnotationTransactionAttributeSource()));
         keys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var filter = new AuthzIngressFilter("/customers", SERVICE, AuthzContract.MAX_BODY_BYTES,
                 Map.of("f", ServiceIdentityCrypto.encodePublicKey(keys.getPublic())));
         mvc = MockMvcBuilders.standaloneSetup(new CustomerActualViewingController((CustomerActualViewingService) proxy.getProxy()),
-                        new CustomerActualViewingFeedbackController((CustomerActualViewingFeedbackService) feedback.getProxy()))
+                        new CustomerActualViewingFeedbackController((CustomerActualViewingFeedbackService) feedback.getProxy()),
+                        new com.bkanent.customer.controller.ViewingLifecycleController(lifecycle))
+                .setMessageConverters(new org.springframework.http.converter.json.MappingJackson2HttpMessageConverter(
+                        new ObjectMapper().findAndRegisterModules().disable(com.fasterxml.jackson.databind.SerializationFeature.WRITE_DATES_AS_TIMESTAMPS)))
                 .setControllerAdvice(new AuthzRestExceptionHandler()).addFilters(filter).build();
     }
 
@@ -583,6 +587,114 @@ class CustomerActualViewingTest {
         assertThat(count("feedback")).isEqualTo(2);assertThat(count("trip")).isOne();
     }
 
+    private static String lifecyclePath(String trip,long listing) {
+        return PATH+"/"+trip+"/items/"+listing+"/lifecycle/v1";
+    }
+
+    private static String correction(String id,long version,String time,String reason) {
+        return """
+            {"requestId":"%s","expectedVersion":%d,"occurredAt":"%s","reason":"%s"}
+            """.formatted(id,version,time,reason);
+    }
+
+    @Test
+    void lifecycleCorrectionSealsAtBeijingMonthAndPreservesOriginalReceipt() throws Exception {
+        feedbackClock.set(Instant.parse("2026-12-28T12:00:00Z"));
+        String original=payload("lifecycle-register","111,112");
+        var registered=data(mvc.perform(signed("POST",PATH,original,21,41,WRITE)).andExpect(status().isOk()).andReturn());
+        String trip=registered.path("tripId").asText(), life=lifecyclePath(trip,77), sibling=lifecyclePath(trip,88);
+        var grants=List.of(READ,WRITE);
+        var initial=data(mvc.perform(CustomerSignedHttpFixture.signed(keys,"GET",life,"",21,41,grants))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.canCorrect").value(true))
+                .andExpect(jsonPath("$.data.canAnnotate").value(false)).andReturn());
+        mvc.perform(signed("GET",life,"",21,41,READ)).andExpect(status().isOk()).andExpect(jsonPath("$.data.canCorrect").value(false));
+        String changed=correction("correct-once",0,"2026-12-02T09:00:00Z","合成日期修正");
+        for(var permission:List.of(READ,CONFIRM))mvc.perform(signed("POST",life+"/time-correction",changed,21,41,permission)).andExpect(status().isForbidden());
+        mvc.perform(signed("POST",life+"/time-correction",changed,22,41,WRITE)).andExpect(status().isForbidden());
+        mvc.perform(signed("POST",life+"/time-correction",correction("wrong-month",0,"2026-11-30T15:00:00Z","跨月不得直接补正"),21,41,WRITE))
+                .andExpect(status().isConflict());
+        var first=data(mvc.perform(signed("POST",life+"/time-correction",changed,21,41,WRITE)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.version").value(1)).andExpect(jsonPath("$.data.kind").value("TIME_CORRECTION"))
+                .andExpect(jsonPath("$.data.previousOccurredAt").value("2026-12-01T09:00:00Z")).andReturn());
+        assertThat(first.path("recordedAt")).isEqualTo(registered.path("recordedAt"));
+        assertThat(data(mvc.perform(signed("POST",PATH,original,21,41,WRITE)).andExpect(status().isOk()).andReturn())).isEqualTo(registered);
+        assertThat(data(mvc.perform(signed("POST",life+"/time-correction",changed,21,41,WRITE)).andExpect(status().isOk()).andReturn())).isEqualTo(first);
+        mvc.perform(signed("POST",life+"/time-correction",changed.replace("合成日期修正","异内容"),21,41,WRITE)).andExpect(status().isConflict());
+        mvc.perform(signed("POST",life+"/time-correction",changed.replace("correct-once","stale-time"),21,41,WRITE)).andExpect(status().isConflict());
+        mvc.perform(signed("GET",PATH+"/"+trip,"",21,41,READ)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items[0].occurredAt").value("2026-12-01T09:00:00Z"))
+                .andExpect(jsonPath("$.data.items[0].effectiveOccurredAt").value("2026-12-02T09:00:00Z"))
+                .andExpect(jsonPath("$.data.items[1].effectiveOccurredAt").doesNotExist());
+        mvc.perform(signed("GET",sibling,"",21,41,READ)).andExpect(status().isOk()).andExpect(jsonPath("$.data.version").value(0));
+        // 现有权威 Listing 分类切换成次日异常时，须明确实际原因且有效统计资格随新证据改变。
+        listingSource=(request,envelope,auth)->new ListingActualViewingRpcService.Result(1,request.requestId(),request.listingId(),99,
+                request.occurredMs(),ListingActualViewingRpcService.Disposition.AFTER_SIGNING_APPROVAL_DAY_ANOMALY);
+        String anomaly=correction("correct-anomaly",1,"2026-12-03T09:00:00Z","核对实际发生日期");
+        mvc.perform(signed("POST",life+"/time-correction",anomaly,21,41,WRITE)).andExpect(status().isBadRequest());
+        String classified=anomaly.replace("\"reason\":","\"anomalyReason\":\"合成次日到场\",\"reason\":");
+        var second=data(mvc.perform(signed("POST",life+"/time-correction",classified,21,41,WRITE)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.businessCountEligible").value(false))
+                .andExpect(jsonPath("$.data.timeBasis").value("AFTER_SIGNING_APPROVAL_DAY_ANOMALY")).andReturn());
+        assertThat(second.path("version").asLong()).isEqualTo(2);
+        mvc.perform(signed("GET",life,"",21,41,READ)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.originalOccurredAt").value("2026-12-01T09:00:00Z"))
+                .andExpect(jsonPath("$.data.occurredAt").value("2026-12-03T09:00:00Z"));
+        // Listing 返回前跨北京自然月，最终持锁复核失败，不会创建第3份修订。
+        feedbackClock.set(Instant.parse("2026-12-31T15:59:59.999Z"));
+        listingSource=(request,envelope,auth)->{
+            feedbackClock.set(Instant.parse("2026-12-31T16:00:00Z"));
+            return result(request,request.listingId());
+        };
+        mvc.perform(signed("POST",life+"/time-correction",correction("cross-in-proof",2,"2026-12-04T09:00:00Z","跨界复核"),21,41,WRITE))
+                .andExpect(status().isConflict());
+        mvc.perform(CustomerSignedHttpFixture.signed(keys,"GET",life,"",21,41,grants)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.sealed").value(true)).andExpect(jsonPath("$.data.canCorrect").value(false))
+                .andExpect(jsonPath("$.data.canAnnotate").value(true));
+        String note="{\"requestId\":\"sealed-note\",\"expectedVersion\":2,\"reason\":\"发现合成问题仅留说明\"}";
+        var noted=data(mvc.perform(signed("POST",life+"/problem-notes",note,21,41,WRITE)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.kind").value("PROBLEM_NOTE")).andExpect(jsonPath("$.data.version").value(2)).andReturn());
+        assertThat(data(mvc.perform(signed("POST",life+"/problem-notes",note,21,41,WRITE)).andExpect(status().isOk()).andReturn())).isEqualTo(noted);
+        assertThat(data(mvc.perform(signed("POST",life+"/time-correction",changed,21,41,WRITE)).andExpect(status().isOk()).andReturn())).isEqualTo(first);
+        mvc.perform(signed("POST",life+"/time-correction",correction("sealed-change",2,"2026-12-04T09:00:00Z","过月不准"),21,41,WRITE)).andExpect(status().isConflict());
+        mvc.perform(signed("DELETE",life,"",21,41,WRITE)).andExpect(status().isMethodNotAllowed());
+        mvc.perform(signed("POST",feedbackPath(trip,77),feedback("sealed-time-feedback",0,"不能改封存反馈"),21,41,CONFIRM)).andExpect(status().isConflict());
+        var page=data(mvc.perform(signed("GET",life+"/history?limit=2","",21,41,READ)).andExpect(status().isOk()).andReturn());
+        assertThat(page.at("/items/0")).isEqualTo(noted);assertThat(page.at("/items/1")).isEqualTo(second);
+        mvc.perform(signed("GET",sibling+"/history?before="+page.path("nextBefore").asText(),"",21,41,READ)).andExpect(status().isBadRequest());
+        assertThat(data(mvc.perform(signed("GET",life+"/history?before="+page.path("nextBefore").asText(),"",21,41,READ)).andExpect(status().isOk()).andReturn()).at("/items/0")).isEqualTo(first);
+        assertThat(count("trip")).isOne();assertThat(count("item")).isEqualTo(2);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM customer_viewing_lifecycle_event",Integer.class)).isEqualTo(3);
+        assertThat(jdbc.queryForObject("SELECT occurred_ms FROM customer_actual_viewing_item WHERE trip_id=? AND listing_id=77",Long.class,trip))
+                .isEqualTo(Instant.parse("2026-12-01T09:00:00Z").toEpochMilli());
+        jdbc.update("UPDATE customer_profile SET owner_user_id=22 WHERE id=9");
+        mvc.perform(signed("GET",life+"/history","",21,41,READ)).andExpect(status().isForbidden());
+        mvc.perform(signed("POST",life+"/problem-notes",note,21,41,WRITE)).andExpect(status().isForbidden());
+    }
+
+    @Test
+    void lifecycleConcurrentTimeCorrectionsCannotBothRebaseSameItem() throws Exception {
+        feedbackClock.set(Instant.parse("2026-12-28T12:00:00Z"));
+        String trip=id(mvc.perform(signed("POST",PATH,payload("correction-race","111"),21,41,WRITE)).andExpect(status().isOk()).andReturn());
+        String life=lifecyclePath(trip,77);
+        var gate=new CyclicBarrier(2);
+        listingSource=(request,envelope,auth)->{
+            try {gate.await(5,TimeUnit.SECONDS);}catch(Exception e){throw new IllegalStateException(e);}
+            return result(request,request.listingId());
+        };
+        var pool=Executors.newFixedThreadPool(2);
+        try {
+            var jobs=new java.util.ArrayList<java.util.concurrent.Future<Integer>>();
+            for(int i=0;i<2;i++) {
+                final int candidate=i;
+                jobs.add(pool.submit(()->mvc.perform(signed("POST",life+"/time-correction",
+                        correction("time-race-"+candidate,0,"2026-12-0"+(candidate+2)+"T09:00:00Z","竞争修订"),
+                        21,41,WRITE)).andReturn().getResponse().getStatus()));
+            }
+            assertThat(List.of(jobs.get(0).get(10,TimeUnit.SECONDS),jobs.get(1).get(10,TimeUnit.SECONDS))).containsExactlyInAnyOrder(200,409);
+        }finally{pool.shutdownNow();}
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM customer_viewing_lifecycle_event",Integer.class)).isOne();
+    }
+
     @Test
     void feedbackNeedsExplicitConfirmationExactOwnershipAndDedicatedGrant() throws Exception {
         String trip = id(mvc.perform(signed("POST", PATH, payload("ownership-trip", "111"), 21, 41, WRITE))
@@ -704,6 +816,10 @@ class CustomerActualViewingTest {
             assertThat(count("trip")).isEqualTo(4);
             assertThat(count("item")).isEqualTo(6);
 
+            var another=lifecyclePath(firstId,11);
+            mvc.perform(signed("POST",another+"/time-correction",
+                    correction("native-formal-correction",0,earlier.minusMillis(10).toString(),"真实Dubbo复核"),21,41,WRITE))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.data.version").value(1));
             authority.stop();
             assertThat(id(mvc.perform(signed("POST", PATH, first, 21, 41, WRITE))
                     .andExpect(status().isOk()).andReturn())).isEqualTo(firstId);

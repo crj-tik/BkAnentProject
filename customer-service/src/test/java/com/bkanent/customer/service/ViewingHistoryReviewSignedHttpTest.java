@@ -95,7 +95,7 @@ class ViewingHistoryReviewSignedHttpTest {
             jdbc.update("INSERT INTO customer_listing_inquiry VALUES(111,9,77,0,'CONFIRMED',CURRENT_TIMESTAMP,21,41,'3',0),(112,9,78,0,'CONFIRMED',CURRENT_TIMESTAMP,21,41,'3',0)");
             jdbc.update("INSERT INTO customer_inquiry_day_store_origin VALUES(111,77,?,?,21,41,50),(112,78,?,?,21,41,50)",when/1000-4,"b".repeat(64),when/1000-4,"c".repeat(64));
             jdbc.update("INSERT INTO customer_temporary_buyer_owner VALUES(?,21,41,?)",temp,when-4000);
-            jdbc.update("INSERT INTO customer_actual_viewing_trip(trip_id,buyer_id,broker_id,owner_user_id) VALUES(?,9,41,21)",old);
+            jdbc.update("INSERT INTO customer_actual_viewing_trip(trip_id,buyer_id,broker_id,owner_user_id,recorded_ms) VALUES(?,9,41,21,?)",old,when+3000);
             jdbc.update("INSERT INTO customer_actual_viewing_item(trip_id,listing_id,time_basis,anomaly_reason,occurred_ms) VALUES(?,77,'AFTER_SIGNING_APPROVAL_DAY_ANOMALY','已签约次日异常',?)",old,when+2134);
             var client=new ViewingHistoryAuthorityClient((request,caller)->{
                 var now=Instant.now();AuthzSignature.verifyCallerProof(caller,"customer-service","auth-service",
@@ -133,6 +133,8 @@ class ViewingHistoryReviewSignedHttpTest {
             var feedbackApi=(CustomerActualViewingFeedbackService)fp.getProxy();
             var ordinaryFormal=new CustomerActualViewingService(jdbc,formal,tx,new ViewingRegistrationMonthPolicy());
             var ordinaryTemp=new CustomerTemporaryActualViewingService(jdbc,temporary,tx,new ViewingRegistrationMonthPolicy());
+            var lifecycle=new ViewingLifecycleService(jdbc,ordinaryFormal,formal,temporary,tx);
+            lifecycle.useIsolatedHistory(domain);
             ordinaryFormal.useIsolatedViewingHistory(domain);ordinaryTemp.useIsolatedViewingHistory(domain);
             var anomalies=new ViewingAnomalyService(jdbc,client);ordinaryTemp.useIsolatedAnomalies(anomalies);
             var mvc=MockMvcBuilders.standaloneSetup(new ViewingHistoryReviewController(domain,months),
@@ -141,7 +143,8 @@ class ViewingHistoryReviewSignedHttpTest {
                     new com.bkanent.customer.controller.CustomerActualViewingFeedbackController(feedbackApi),
                     new com.bkanent.customer.controller.CustomerTemporaryActualViewingFeedbackController(feedbackApi),
                     new com.bkanent.customer.controller.CustomerActualViewingController(ordinaryFormal),
-                    new com.bkanent.customer.controller.CustomerTemporaryActualViewingController(ordinaryTemp))
+                    new com.bkanent.customer.controller.CustomerTemporaryActualViewingController(ordinaryTemp),
+                    new com.bkanent.customer.controller.ViewingLifecycleController(lifecycle))
                     .setControllerAdvice(new AuthzRestExceptionHandler()).addFilters(new AuthzIngressFilter("/customers","customer-service",
                             AuthzContract.MAX_BODY_BYTES,Map.of("f",ServiceIdentityCrypto.encodePublicKey(gateway.getPublic())))).build();
             String base=ViewingHistoryReviewProof.BASE;
@@ -236,6 +239,17 @@ class ViewingHistoryReviewSignedHttpTest {
             String originalFormal="/customers/9/actual-viewings",originalTemp="/customers/temporary-buyers/"+temp+"/actual-viewings";
             String fFeedback=originalFormal+"/"+fTrip+"/items/77/feedback/v1",tFeedback=originalTemp+"/"+tTrip+"/items/81/feedback/v1";
             String oldFeedback=originalFormal+"/"+old+"/items/77/feedback/v1";
+            String oldLifecycle=originalFormal+"/"+old+"/items/77/lifecycle/v1";
+            String currentLifecycle=originalFormal+"/"+fTrip+"/items/77/lifecycle/v1";
+            var lifecycleWrite=List.of(CustomerActualViewingService.WRITE);
+            var lifecycleRead=List.of(CustomerActualViewingService.READ);
+            String problem=json.createObjectNode().put("requestId","old-month-problem").put("expectedVersion",0).put("reason","封存问题说明").toString();
+            var priorNote=json.readTree(mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",oldLifecycle+"/problem-notes",problem,21,broker,lifecycleWrite))
+                    .andExpect(status().isOk()).andReturn().getResponse().getContentAsString()).path("data");
+            String monthCorrection=json.createObjectNode().put("requestId","same-month-correction").put("expectedVersion",0)
+                    .put("occurredAt",Instant.ofEpochMilli(originalWhen+1).toString()).put("reason","当前月原日期复核").toString();
+            var effectiveCorrected=json.readTree(mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",currentLifecycle+"/time-correction",monthCorrection,21,broker,lifecycleWrite))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.data.version").value(1)).andReturn().getResponse().getContentAsString()).path("data");
             String feedbackDraft="{\"requestId\":\"kept-formal\",\"expectedVersion\":0,\"confirmed\":true,\"concerns\":\"原已确认意见\"}";
             var preservedReturn=mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",fFeedback,feedbackDraft,21,broker,formalFeedback))
                     .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
@@ -365,8 +379,28 @@ class ViewingHistoryReviewSignedHttpTest {
                 var process=new ProcessBuilder(restart.toString()).inheritIO().start();
                 if(!process.waitFor(60,TimeUnit.SECONDS)) { process.destroyForcibly();fail("原生隔离库冷启超时"); }
                 assertEquals(0,process.exitValue(),"原生隔离库冷启失败");
-            } else jdbc.execute("SHUTDOWN");
+            } else {
+                jdbc.execute("SHUTDOWN");
+                // 真正另一个 Java 进程重新创建 Customer 控制器；不能沿用旧实例缓存。
+                String classpath=System.getProperty("surefire.test.class.path",System.getProperty("java.class.path"));
+                Path childLog=closedFiles.resolve("viewing-lifecycle-cold-probe.log");
+                var child=new ProcessBuilder(Path.of(System.getProperty("java.home"),"bin","java").toString(),"-cp",classpath,
+                        ViewingLifecycleColdProcessProbe.class.getName(),url,old,priorNote.path("eventId").asText(),
+                        fTrip,effectiveCorrected.path("eventId").asText()).redirectErrorStream(true).redirectOutput(childLog.toFile()).start();
+                if(!child.waitFor(45,TimeUnit.SECONDS)){child.destroyForcibly();fail("新 JVM 生命周期回查超时");}
+                String output=Files.readString(childLog);
+                assertEquals(0,child.exitValue(),output);
+                assertTrue(output.contains("VIEWING_LIFECYCLE_FRESH_JVM_SIGNED_READ_OK"));
+                System.out.println("VIEWING_LIFECYCLE_FRESH_JVM_SIGNED_READ_OK");
+            }
             // 冷库上的请求仍经过同一个真实 Customer 入口、Gateway 绑定和权限过滤，不仅是 SQL。
+            assertEquals(priorNote,json.readTree(mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",oldLifecycle+"/problem-notes",problem,21,broker,lifecycleWrite))
+                    .andExpect(status().isOk()).andReturn().getResponse().getContentAsString()).path("data"));
+            assertEquals(effectiveCorrected,json.readTree(mvc.perform(CustomerSignedHttpFixture.signed(gateway,"POST",currentLifecycle+"/time-correction",monthCorrection,21,broker,lifecycleWrite))
+                    .andExpect(status().isOk()).andReturn().getResponse().getContentAsString()).path("data"));
+            mvc.perform(CustomerSignedHttpFixture.signed(gateway,"GET",currentLifecycle+"/history","",21,broker,lifecycleRead))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.data.items.length()").value(1));
+            System.out.println("VIEWING_LIFECYCLE_COLD_EFFECTIVE_AND_PROBLEM_NOTE_OK");
             assertEquals(v1,report(mvc,gateway,json,versions+"1",21,broker,summary));
             assertEquals(v2,report(mvc,gateway,json,versions+"2",21,broker,summary));
             assertEquals(latest,report(mvc,gateway,json,versions+"latest",21,broker,summary));

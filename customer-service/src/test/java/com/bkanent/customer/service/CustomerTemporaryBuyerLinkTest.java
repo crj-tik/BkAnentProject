@@ -23,6 +23,7 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.transaction.annotation.AnnotationTransactionAttributeSource;
 import org.springframework.transaction.interceptor.TransactionInterceptor;
 
+import java.time.Instant;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.KeyPair;
@@ -54,6 +55,7 @@ class CustomerTemporaryBuyerLinkTest {
     private MockMvc mvc;
     private String own;
     private String other;
+    private final ViewingFeedbackTestClock lifecycleClock=new ViewingFeedbackTestClock();
     private static final String TIMELINE = "/customers/9/actual-viewing-timeline/v1";
     private static final List<String> TIMELINE_GRANTS = List.of(CustomerActualViewingService.READ, CustomerTemporaryBuyerService.READ);
     private static final String TRIP = "11111111-1111-4111-8111-111111111111";
@@ -119,6 +121,15 @@ class CustomerTemporaryBuyerLinkTest {
         // The old history endpoint still uses its existing source and response schema.
         var ordinary = proxy(new CustomerActualViewingService(jdbc, new ListingActualViewingClient("", ""), tx, org.mockito.Mockito.mock(ViewingRegistrationMonthPolicy.class)),
                 tx, CustomerActualViewingService.class);
+        var direct=new ListingDirectActualViewingClient("customer-read-current",APPOINTMENT_SECRET);
+        org.springframework.test.util.ReflectionTestUtils.setField(direct,"listings",(com.bkanent.common.rpc.ListingDirectActualViewingRpcService)
+                (request,envelope,authorization)-> {
+            assertThat(org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            return new com.bkanent.common.rpc.ListingActualViewingRpcService.Result(1,request.requestId(),request.listingId(),
+                    request.expectedListingVersion(),request.occurredMs(),
+                    com.bkanent.common.rpc.ListingActualViewingRpcService.Disposition.AFTER_SIGNING_APPROVAL_DAY_ANOMALY);
+        });
+        var lifecycle=new ViewingLifecycleService(jdbc,ordinary,null,direct,tx,lifecycleClock);
         listingClient = new ListingAppointmentHistoryClient("customer-read-current", APPOINTMENT_SECRET);
         appointmentRpc = org.mockito.Mockito.mock(com.bkanent.common.rpc.ListingAppointmentHistoryRpcService.class);
         org.springframework.test.util.ReflectionTestUtils.setField(listingClient, "listings", appointmentRpc);
@@ -134,7 +145,8 @@ class CustomerTemporaryBuyerLinkTest {
                         new com.bkanent.customer.controller.CustomerArchivedAppointmentController(timeline, listingClient),
                         new com.bkanent.customer.controller.CustomerArchivedTimelineController(
                                 new CustomerArchivedTimelineService(timeline, listingClient)),
-                        new com.bkanent.customer.controller.CustomerActualViewingController(ordinary))
+                        new com.bkanent.customer.controller.CustomerActualViewingController(ordinary),
+                        new com.bkanent.customer.controller.ViewingLifecycleController(lifecycle))
                 .setControllerAdvice(new AuthzRestExceptionHandler()).addFilters(filter).build();
         own = temporary(21, 41, "register");
         other = temporary(22, 42, "register");
@@ -278,6 +290,49 @@ class CustomerTemporaryBuyerLinkTest {
                 .andExpect(jsonPath("$.data.businessMonth").isString())
                 .andExpect(jsonPath("$.data.eligibleTrips").isNumber())
                 .andExpect(jsonPath("$.data.tripId").doesNotExist());
+    }
+
+    @Test
+    void effectiveTimeChangesCurrentMonthOnceAndSealedNotesDoNotChangeContribution() throws Exception {
+        Instant original=Instant.parse("2026-12-01T09:00:00Z");
+        Instant corrected=Instant.parse("2026-12-02T09:00:00Z");
+        Instant asOf=Instant.parse("2026-12-23T00:00:00Z");
+        lifecycleClock.set(asOf);
+        jdbc.update("""
+                UPDATE customer_temporary_actual_viewing_item SET occurred_ms=?,business_count_eligible=1
+                WHERE trip_id=? AND listing_id=11
+                """,original.toEpochMilli(),TRIP);
+        var monthly=new CustomerOwnViewingMonthService(jdbc);
+        assertThat(monthly.summarize(asOf,21,41).eligibleListings()).isOne();
+        link(own,form("lifecycle-link",NAME,PHONE,DOCUMENT,true,true),21,41,GRANTS).andExpect(status().isOk());
+        String path="/customers/temporary-buyers/"+own+"/actual-viewings/"+TRIP+"/items/11/lifecycle/v1";
+        String command=json.createObjectNode().put("requestId","new-effective-time").put("expectedVersion",0)
+                .put("expectedListingVersion",5).put("occurredAt",corrected.toString()).put("reason","合成时间纠正")
+                .put("anomalyReason","合成违反自然日安排").toString();
+        var rights=List.of(CustomerActualViewingService.WRITE,CustomerTemporaryBuyerService.READ,"listing.read");
+        var accepted=mvc.perform(CustomerSignedHttpFixture.signed(keys,"POST",path+"/time-correction",command,21,41,rights))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.businessCountEligible").value(false)).andReturn();
+        var correctedCount=monthly.summarize(asOf,21,41);
+        assertThat(correctedCount.eligibleListings()).isZero();assertThat(correctedCount.eligibleTrips()).isZero();
+        assertThat(correctedCount.anomalyListings()).isOne();
+        var replay=mvc.perform(CustomerSignedHttpFixture.signed(keys,"POST",path+"/time-correction",command,21,41,rights))
+                .andExpect(status().isOk()).andReturn();
+        assertThat(json.readTree(replay.getResponse().getContentAsByteArray())).isEqualTo(json.readTree(accepted.getResponse().getContentAsByteArray()));
+        var projected=read(TIMELINE,21,41,TIMELINE_GRANTS).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items[0].items[0].timeVersion").value(1))
+                .andExpect(jsonPath("$.data.items[0].items[0].businessCountEligible").value(false))
+                .andExpect(jsonPath("$.data.items[0].items[0].originalBusinessCountEligible").value(true)).andReturn();
+        var item=json.readTree(projected.getResponse().getContentAsByteArray()).at("/data/items/0/items/0");
+        assertThat(item.path("occurredAt").decimalValue().longValue()).isEqualTo(corrected.getEpochSecond());
+        assertThat(item.path("originalOccurredAt").decimalValue().longValue()).isEqualTo(original.getEpochSecond());
+        lifecycleClock.set(Instant.parse("2026-12-31T16:00:00Z"));
+        String note=json.createObjectNode().put("requestId","sealed-lifecycle-note").put("expectedVersion",1).put("reason","仅记录封存疑问").toString();
+        mvc.perform(CustomerSignedHttpFixture.signed(keys,"POST",path+"/problem-notes",note,21,41,rights)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.version").value(1));
+        assertThat(monthly.summarize(asOf,21,41)).isEqualTo(correctedCount);
+        assertThat(monthly.summarize(Instant.parse("2027-01-01T02:00:00Z"),21,41).anomalyListings()).isZero();
+        assertThat(count("customer_temporary_actual_viewing_item")).isOne();
+        assertThat(count("customer_viewing_lifecycle_event")).isEqualTo(2);
     }
 
     @Test

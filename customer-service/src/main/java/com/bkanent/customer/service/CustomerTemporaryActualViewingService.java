@@ -153,7 +153,7 @@ public class CustomerTemporaryActualViewingService {
                 """, CustomerTemporaryActualViewingService::row, tripId.toString(), buyerRef.toString(),
                 owner.actor(), owner.broker());
         if (rows.size() != 1) throw denied();
-        var result = load(rows.get(0));
+        var result = load(rows.get(0),true);
         owner(CustomerActualViewingService.READ);
         return result;
     }
@@ -187,12 +187,26 @@ public class CustomerTemporaryActualViewingService {
         return load(row);
     }
 
-    private Trip load(TripRow row) {
-        var items = jdbc.query("""
+    private Trip load(TripRow row) {return load(row,false);}
+
+    private Trip load(TripRow row,boolean current) {
+        // 正式/临客保留同一原回执语义；只有当前 GET 附加有效时间及自然日分类。
+        String sql=current?"""
+                SELECT i.listing_id,i.verified_listing_version,i.occurred_ms,i.time_basis,i.intention,i.liked,i.concerns,i.next_step,i.business_count_eligible,i.anomaly_reason,i.rating,
+                    vt.time_version,vt.occurred_ms,vt.time_basis,vt.business_count_eligible,vt.anomaly_reason
+                FROM customer_temporary_actual_viewing_item i LEFT JOIN customer_viewing_effective_time vt
+                    ON vt.source_kind='TEMPORARY' AND vt.trip_id=i.trip_id AND vt.listing_id=i.listing_id
+                WHERE i.trip_id=? ORDER BY i.ordinal_no
+                """:"""
                 SELECT listing_id,verified_listing_version,occurred_ms,time_basis,intention,liked,concerns,next_step,business_count_eligible,anomaly_reason,rating
                 FROM customer_temporary_actual_viewing_item WHERE trip_id=? ORDER BY ordinal_no
-                """, (r, n) -> new Viewed(r.getLong(1), r.getLong(2), Instant.ofEpochMilli(r.getLong(3)),
-                r.getString(4), r.getString(5), r.getString(6), r.getString(7), r.getString(8), r.getObject(9, Boolean.class), r.getString(10), r.getObject(11,Integer.class)), row.tripId());
+                """;
+        var items = jdbc.query(sql,(r,n)-> {
+            Long version=current?r.getObject(12,Long.class):null;
+            return new Viewed(r.getLong(1), r.getLong(2), Instant.ofEpochMilli(r.getLong(3)),r.getString(4),r.getString(5),r.getString(6),r.getString(7),r.getString(8),
+                    r.getObject(9,Boolean.class),r.getString(10),r.getObject(11,Integer.class),version,version==null?null:Instant.ofEpochMilli(r.getLong(13)),
+                    version==null?null:r.getString(14),version==null?null:r.getObject(15,Boolean.class),version==null?null:r.getString(16));
+        },row.tripId());
         if (items.isEmpty()) throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
         return new Trip(row.tripId(), row.buyerRef(), row.actor(), Instant.ofEpochMilli(row.ms()), List.copyOf(items));
     }
@@ -275,7 +289,8 @@ public class CustomerTemporaryActualViewingService {
     public record Trip(String tripId, String temporaryBuyerRef, long recordedByUserId, Instant recordedAt, List<Viewed> items) {}
     public record Viewed(long listingId, long verifiedListingVersion, Instant occurredAt, String timeBasis,
                          String intention, String liked, String concerns, String nextStep,
-                         Boolean businessCountEligible, String anomalyReason, Integer rating) {}
+                         Boolean businessCountEligible, String anomalyReason, Integer rating,
+                         Long timeVersion,Instant effectiveOccurredAt,String effectiveTimeBasis,Boolean effectiveBusinessCountEligible,String effectiveAnomalyReason) {}
     private record Owner(long actor, long broker) {}
     private record TripRow(String tripId, String buyerRef, long actor, long broker, long ms, byte[] hash) {}
 }

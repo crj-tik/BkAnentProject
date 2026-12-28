@@ -217,14 +217,16 @@ public class ViewingHistoryReviewService {
     void requireNoShiftedOrdinaryRepeat(BuyerKind kind,long actor,Object buyer,long listing,long occurred) {
         String sql=kind==BuyerKind.FORMAL?"""
             SELECT 1 FROM customer_actual_viewing_trip t JOIN customer_actual_viewing_item i ON i.trip_id=t.trip_id
+            LEFT JOIN customer_viewing_effective_time vt ON vt.source_kind='FORMAL' AND vt.trip_id=i.trip_id AND vt.listing_id=i.listing_id
             JOIN customer_viewing_history_month_correction x ON x.original_kind='FORMAL' AND x.original_trip_id=t.trip_id
-            WHERE t.owner_user_id=? AND t.buyer_id=? AND i.listing_id=? AND i.occurred_ms=? LIMIT 1
+            WHERE t.owner_user_id=? AND t.buyer_id=? AND i.listing_id=? AND (i.occurred_ms=? OR vt.occurred_ms=?) LIMIT 1
             """:"""
             SELECT 1 FROM customer_temporary_actual_viewing_trip t JOIN customer_temporary_actual_viewing_item i ON i.trip_id=t.trip_id
+            LEFT JOIN customer_viewing_effective_time vt ON vt.source_kind='TEMPORARY' AND vt.trip_id=i.trip_id AND vt.listing_id=i.listing_id
             JOIN customer_viewing_history_month_correction x ON x.original_kind='TEMPORARY' AND x.original_trip_id=t.trip_id
-            WHERE t.owner_user_id=? AND t.temporary_buyer_ref=? AND i.listing_id=? AND i.occurred_ms=? LIMIT 1
+            WHERE t.owner_user_id=? AND t.temporary_buyer_ref=? AND i.listing_id=? AND (i.occurred_ms=? OR vt.occurred_ms=?) LIMIT 1
             """;
-        if(!jdbc.queryForList(sql,Integer.class,actor,buyer,listing,occurred).isEmpty()) throw conflict();
+        if(!jdbc.queryForList(sql,Integer.class,actor,buyer,listing,occurred,occurred).isEmpty()) throw conflict();
     }
 
     void requireNewOrdinaryFeedback(String kind,UUID trip,Instant occurred) {
@@ -234,7 +236,11 @@ public class ViewingHistoryReviewService {
 
     boolean ordinaryFeedbackEditable(String kind,UUID trip,Instant occurred) {
         return ViewingHistoryReviewProof.month(occurred.toEpochMilli()).equals(ViewingHistoryReviewProof.month(System.currentTimeMillis()))
-                && jdbc.queryForList("SELECT 1 FROM customer_viewing_history_month_correction WHERE original_kind=? AND original_trip_id=?",
+                && !hasOrdinaryMonthCorrection(kind,trip);
+    }
+
+    boolean hasOrdinaryMonthCorrection(String kind,UUID trip) {
+        return !jdbc.queryForList("SELECT 1 FROM customer_viewing_history_month_correction WHERE original_kind=? AND original_trip_id=?",
                     Integer.class,kind,trip.toString()).isEmpty();
     }
 
@@ -271,6 +277,19 @@ public class ViewingHistoryReviewService {
                 rs.getString(5),rs.getLong(6),rs.getString(7),rs.getString(8),rs.getString(9),rs.getString(10),rs.getObject(11,Boolean.class)),
                 command.sourceTripId().toString(),actor,broker,buyer);
         if(actual.isEmpty()) throw denied();
+        // 原行仍持锁；若有效时间已在当月更正，沿用修订值进入既有供审批来源校验。
+        var effective=new ArrayList<OrdinaryRow>(actual.size());
+        for(var old:actual) {
+            var revised=jdbc.query("""
+                    SELECT occurred_ms,time_basis,anomaly_reason,business_count_eligible FROM customer_viewing_effective_time
+                    WHERE source_kind=? AND trip_id=? AND listing_id=?
+                    """,(r,n)->new OrdinaryRow(old.recorded(),old.ordinal(),old.property(),old.inquiry(),old.version(),
+                    r.getLong(1),r.getString(2),r.getString(3),old.intention(),old.concerns(),formal?null:r.getObject(4,Boolean.class)),
+                    command.buyerKind().name(),command.sourceTripId().toString(),old.property());
+            if(revised.size()>1)throw conflict();
+            effective.add(revised.isEmpty()?old:revised.get(0));
+        }
+        actual=effective;
         if(actual.size()!=command.items().size()) throw conflict();
         var current=ViewingHistoryReviewProof.month(System.currentTimeMillis());
         for(int i=0;i<actual.size();i++) {
@@ -295,13 +314,15 @@ public class ViewingHistoryReviewService {
         boolean formal=command.buyerKind()==BuyerKind.FORMAL;
         String sql=formal?"""
                 SELECT 1 FROM customer_actual_viewing_trip t JOIN customer_actual_viewing_item i ON i.trip_id=t.trip_id
-                WHERE t.owner_user_id=? AND t.buyer_id=? AND i.listing_id=? AND i.occurred_ms=? LIMIT 1
+                LEFT JOIN customer_viewing_effective_time vt ON vt.source_kind='FORMAL' AND vt.trip_id=i.trip_id AND vt.listing_id=i.listing_id
+                WHERE t.owner_user_id=? AND t.buyer_id=? AND i.listing_id=? AND (i.occurred_ms=? OR vt.occurred_ms=?) LIMIT 1
                 """:"""
                 SELECT 1 FROM customer_temporary_actual_viewing_trip t JOIN customer_temporary_actual_viewing_item i ON i.trip_id=t.trip_id
-                WHERE t.owner_user_id=? AND t.temporary_buyer_ref=? AND i.listing_id=? AND i.occurred_ms=? LIMIT 1
+                LEFT JOIN customer_viewing_effective_time vt ON vt.source_kind='TEMPORARY' AND vt.trip_id=i.trip_id AND vt.listing_id=i.listing_id
+                WHERE t.owner_user_id=? AND t.temporary_buyer_ref=? AND i.listing_id=? AND (i.occurred_ms=? OR vt.occurred_ms=?) LIMIT 1
                 """;
         Object buyer=formal?Long.valueOf(command.buyerRef()):command.buyerRef();
-        for(int i=0;i<checked.size();i++) if(!jdbc.queryForList(sql,Integer.class,actor,buyer,checked.get(i).listing(),command.items().get(i).occurredMs()).isEmpty()) throw conflict();
+        for(int i=0;i<checked.size();i++) if(!jdbc.queryForList(sql,Integer.class,actor,buyer,checked.get(i).listing(),command.items().get(i).occurredMs(),command.items().get(i).occurredMs()).isEmpty()) throw conflict();
     }
 
     private List<Source> resolveSources(Submit c,long actor,long broker,long company,boolean lock) {
