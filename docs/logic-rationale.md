@@ -5047,3 +5047,11 @@
 **根因**　单路预留无法派发一次双路补检，且会使两种策略在补检前就看到不同候选。只看最终前五会漏掉尾部被删除、替换或重复的文档。分别核对已复核池、重排输入和公开返回的覆盖，才能区分融合容量与重排截断造成的丢失。覆盖不参与评分。
 
 **位置与关联**　`RagListingPlan`、`RagListingBudget`、`RagListingRound`、`RagHitVisibility`、`RerankValidator.verifyRanking`、`RagRetrievalService.listing`。关联 LR-582、KI-439、[T14～T16 验收记录](rag-t14-t16-dev.md)。
+
+## LR-584 正式基线分开核对运行制品、原请求表达能力和真源证据
+
+**结论**　T05-LIVE 先比较运行镜像修订和 JVM 实际启动 JAR 与原版构建产物，再核对旧业务入口能否无损构造全部开发请求。原 Agent 响应中的 `retrieval` 仅用于核对领域回查，RETURN 单独采集自 RAG 出口。预检、进程内验签和受控记录复核均不能发出正式放行。
+
+**根因**　共享镜像包含多个服务文件，健康状态和镜像名都不能证明 JVM 正在运行指定版本。原 Listing 会重新鉴权、查询当前版本、重组正文、按条件补取并裁剪公开候选。用 Agent 的安全响应反推原始召回或 RPC 返回，会隐藏截断、失效和补取差异。T05-DEV 的测试层千问适配也未包含在冻结的原版 A 中。
+
+**位置与关联**　`t05_live_preflight.py`、`RagLiveEntryIT`、`RagLiveBusiness`、`RagLiveReview`、`RagLiveCompatibility`。关联 LR-553、LR-563、LR-579、KI-413、KI-440 及 [LIVE 记录](rag-t05-live-preflight.md)。
