@@ -1,0 +1,142 @@
+package com.bkanent.auth.authorization;
+
+import com.bkanent.auth.config.AuthAuthorizationProperties;
+import com.bkanent.auth.config.AuthTokenProperties;
+import com.bkanent.auth.entity.UserAccountEntity;
+import com.bkanent.auth.rpc.AuthAuthorizationRpcServiceImpl;
+import com.bkanent.auth.service.AuthTokenService;
+import com.bkanent.auth.service.InMemoryTokenRevocationStore;
+import com.bkanent.common.authz.*;
+import com.bkanent.common.security.ServiceIdentityCrypto;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import java.nio.file.*;
+import java.security.*;
+import java.time.*;
+import java.util.*;
+import java.util.stream.*;
+
+/** 完全隔离的合成组织：实际目录 API 记录任职历史，角色专权与当前店由真实 Auth 服务核验。 */
+public final class SalesRateAuthFixture {
+    public static final String KEY_ID="registration-test-authority",GATEWAY="sales34-test-gateway",
+          RATE="listing-commission-rate-current",DAY="sales34-signing-day",PAIR="sales34-signing-pair";
+    public static final long COMPANY=101,STORE_A=881,STORE_B=882,STORE_C=883,STORE_A_ID=1881,STORE_B_ID=1882,STORE_C_ID=1883;
+    public static final long SELLER=123,BUYER=456,SELLER_BROKER=41,BUYER_BROKER=42,MANAGER_A=700,MANAGER_B=701,
+       OTHER=702,OUTSIDE=703,UNPRIVILEGED=704,SIGN_REVIEW=775,SIGN_RETURN=776,TRANSFER_REVIEW=774,ORG_ADMIN=750,
+       UPPER=751,RELATION_REVIEWER=752,UNRELATED_UPPER=753,DEPARTMENT=885,SAME_STORE_OTHER_MANAGER=705;
+    public static final String OWN_READ="listing.commission.rate.read.own",OWN_REQUEST="listing.commission.rate.request.own",
+       STORE_READ="listing.commission.rate.read.store",STORE_REVIEW="listing.commission.rate.review.store",
+       UPPER_READ="listing.commission.rate.read.supervisor",UPPER_REVIEW="listing.commission.rate.review.supervisor",
+       CONFIGURE="auth.commission.rate.supervisor.configure",REVIEW_RELATION="auth.commission.rate.supervisor.review";
+    private final JdbcTemplate jdbc;
+    private final AuthorizationRepository repository;
+    private final AuthTokenService tokens;
+    private final OrganizationManagementService organization;
+    public final KeyPair authority;
+    public final AuthAuthorizationRpcServiceImpl provider;
+    public final KeyPair dayKey,rateKey,pairKey,gateway;
+    private record Actor(long user,Long broker,long org,List<String> permissions) {}
+    private static List<String> union(List<String> a,String...b){return Stream.concat(a.stream(),Arrays.stream(b)).distinct().toList();}
+    public SalesRateAuthFixture()throws Exception {
+        var gen=KeyPairGenerator.getInstance("Ed25519");
+        authority=gen.generateKeyPair(); gateway=gen.generateKeyPair(); dayKey=gen.generateKeyPair();
+        rateKey=gen.generateKeyPair(); pairKey=gen.generateKeyPair();
+        var base=new AuthorizationRepositoryTest();base.setup(); jdbc=base.jdbc;
+        jdbc.update("UPDATE auth_authorization_policy SET role_only_mode=1 WHERE policy_id=1");
+        var logout=Files.readString(Path.of("../sql/migrations/20261025_authorization_account_events.sql"));
+        jdbc.execute(logout.substring(logout.indexOf("CREATE TABLE")).replace(" CHARACTER SET ascii COLLATE ascii_bin","")
+            .replace(" ON UPDATE CURRENT_TIMESTAMP(6)","").replace(" ENGINE=InnoDB","").replaceAll(",\\s*KEY idx_auth_logout_[a-zA-Z0-9_]+\\s*\\([^)]*\\)",""));
+        var history=Files.readString(Path.of("../sql/migrations/20261215_auth_work_store_membership_event.sql"));
+        jdbc.execute(history.replace(" CHARACTER SET ascii COLLATE ascii_bin","").replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4","")
+           .replaceAll(",\\s*KEY idx_auth_work_store_[a-zA-Z0-9_]+\\s*\\([^)]*\\)",""));
+        var relation=Files.readString(Path.of("../sql/migrations/20261228_auth_commission_rate_supervisor.sql"));
+        var relationDdl=relation.substring(relation.indexOf("CREATE TABLE"),relation.indexOf("START TRANSACTION"))
+                .replace(" CHARACTER SET ascii COLLATE ascii_bin","").replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4","")
+                .replaceAll(",\\s*KEY ix_rate_supervisor_[a-zA-Z0-9_]+\\s*\\([^)]*\\)","")
+                .replaceAll("UNIQUE KEY ([a-zA-Z0-9_]+)\\s*\\(","CONSTRAINT $1 UNIQUE (");
+        jdbc.execute(relationDdl);
+        repository=new AuthorizationRepository(jdbc,new DataSourceTransactionManager(jdbc.getDataSource()),true);
+        jdbc.update("INSERT INTO auth_org_unit(id,org_code,org_name,org_type,parent_id,store_business_id) VALUES (101,'C','合成公司','COMPANY',NULL,NULL),(102,'O','隔离其他公司','COMPANY',NULL,NULL),(881,'A','合成原店A','STORE',101,1881),(882,'B','合成原店B','STORE',101,1882),(883,'C2','合成其他店','STORE',101,1883),(884,'X','合成异公司店','STORE',102,1884),(885,'FUNCTION','合成职能部门','DEPARTMENT',101,NULL)");
+        jdbc.update("INSERT INTO auth_role(id,role_code,role_name,role_type,active,assignable,deleted) VALUES(499,'PLATFORM_ADMIN','合成组织管理员','MANAGEMENT',1,0,0)");
+        jdbc.update("INSERT INTO auth_role_permission(role_id,permission_code) VALUES(499,'auth.users.manage')");
+        jdbc.update("INSERT INTO auth_permission(permission_code,domain,operation,active,version) VALUES(?,'auth','commission.rate.supervisor.configure',1,1)",CONFIGURE);
+        jdbc.update("INSERT INTO auth_role_permission(role_id,permission_code) VALUES(499,?)",CONFIGURE);
+        seed(ORG_ADMIN,null);jdbc.update("INSERT INTO auth_user_role(user_id,role_id,active) VALUES(?,499,1)",ORG_ADMIN);
+        var seller=union(SigningRegistrationQualification.SELLER_OPERATIONS,
+            SigningRegistrationQualification.REGISTER,SigningBrokerPair.INVITE,com.bkanent.common.rag.ListingSigningSellerRequest.OPERATION,
+            com.bkanent.common.rag.ListingSigningSellerRequest.CUSTOMER_OPERATION,
+            ListingSingleSigningSubmissionDayStoreReceipt.OPERATION,
+            com.bkanent.common.rag.ListingSigningIdentityRequest.OPERATION,
+            com.bkanent.common.rag.ListingSigningIdentityRequest.CUSTOMER_OPERATION,
+            "listing.transfer.submit.own","listing.transfer.evidence.write.own","listing.commission.read.own","listing.commission.confirm.own",
+            OWN_READ,OWN_REQUEST);
+        var buyer=union(SigningRegistrationQualification.BUYER_OPERATIONS,
+            SigningBrokerPair.RECEIVE,com.bkanent.common.rag.ListingSigningBuyerRequest.OPERATION,
+            com.bkanent.common.rag.ListingSigningBuyerRequest.CUSTOMER_OPERATION,
+            "listing.commission.read.own","listing.commission.confirm.own",OWN_READ,OWN_REQUEST);
+        var actors=List.of(new Actor(SELLER,SELLER_BROKER,STORE_A,seller),
+            new Actor(BUYER,BUYER_BROKER,STORE_B,buyer),new Actor(MANAGER_A,null,STORE_A,List.of(STORE_READ,STORE_REVIEW)),
+            new Actor(MANAGER_B,null,STORE_B,List.of(STORE_READ,STORE_REVIEW)),new Actor(OTHER,43L,STORE_C,List.of(OWN_READ,OWN_REQUEST,STORE_READ,STORE_REVIEW)),
+            new Actor(OUTSIDE,44L,884,List.of(OWN_READ,OWN_REQUEST,STORE_READ,STORE_REVIEW)),new Actor(UNPRIVILEGED,45L,STORE_A,List.of()),
+            new Actor(UPPER,null,DEPARTMENT,List.of(UPPER_READ,UPPER_REVIEW)),new Actor(RELATION_REVIEWER,null,DEPARTMENT,List.of(REVIEW_RELATION)),
+            new Actor(UNRELATED_UPPER,null,DEPARTMENT,List.of(UPPER_READ,UPPER_REVIEW)),new Actor(SAME_STORE_OTHER_MANAGER,null,STORE_A,List.of(STORE_READ,STORE_REVIEW)),
+            new Actor(SIGN_REVIEW,null,STORE_C,List.of("listing.signing.review.read","listing.signing.review.approve")),
+            new Actor(SIGN_RETURN,null,STORE_C,List.of("listing.signing.return","listing.signing.review.read")),
+            new Actor(TRANSFER_REVIEW,null,STORE_C,List.of("listing.transfer.evidence.review.read","listing.transfer.complete","listing.transfer.evidence.return")));
+        var policy=new TreeMap<String,Long>();long next=500;
+        for(var a:actors){
+            seed(a.user,a.broker);
+            for(var code:a.permissions){
+                Long role=policy.get(code);
+                if(role==null){
+                    role=next++;policy.put(code,role);
+                    jdbc.update("INSERT INTO auth_role(id,role_code,role_name,role_type,active,assignable,deleted) VALUES(?,?,?,'MANAGEMENT',1,1,0)",role,"SYNTHETIC_"+role,code);
+                    if(jdbc.queryForObject("SELECT COUNT(*) FROM auth_permission WHERE permission_code=?",Integer.class,code)==0)
+                        jdbc.update("INSERT INTO auth_permission(permission_code,domain,operation,active,version) VALUES(?,?,?,1,1)",code,code.substring(0,code.indexOf('.')),code.substring(code.indexOf('.')+1));
+                    jdbc.update("INSERT INTO auth_role_permission(role_id,permission_code) VALUES(?,?)",role,code);
+                }
+                jdbc.update("INSERT INTO auth_user_role(user_id,role_id,active) VALUES(?,?,1)",a.user,role);
+            }
+        }
+        var tokenConfig=new AuthTokenProperties();tokenConfig.setAllowRandomSecret(true);
+        tokens=new AuthTokenService(tokenConfig,new InMemoryTokenRevocationStore());tokens.initialize();
+        organization=new OrganizationManagementService(tokens,repository,Clock.systemUTC(),true);
+        // 先建立真实目录事件、再使用任何门店短票。真实调店同一目录方法，不篡改历史任职。
+        organization.addPrimaryMember(token(ORG_ADMIN),DEPARTMENT,ORG_ADMIN);
+        for(var a:actors)organization.addPrimaryMember(token(ORG_ADMIN),a.org,a.user);
+        var p=new AuthAuthorizationProperties(){@Override public PrivateKey signingKey(){return authority.getPrivate();}};
+        p.setLibraryOrgIdentitiesEnabled(true);p.setResponseKeyId(KEY_ID);p.setResponsePublicKey(ServiceIdentityCrypto.encodePublicKey(authority.getPublic()));
+        p.setListingSigningDraftDayStoreEnabled(true);p.setListingSingleSigningSubmissionDayStoreEnabled(true);p.setListingSingleSigningResubmissionDayStoreEnabled(true);
+        p.setListingCollaborationRegistrationDayStoreEnabled(true);
+        p.setTrustedCallers(Map.of(
+            GATEWAY,caller("gateway",gateway,Set.of("RESOLVE_REQUEST_AUTHORIZATION"),Set.of("listing-master-service"),Set.of()),
+            RATE,caller("listing-master-service",rateKey,Set.of("CHECK_LISTING_COMMISSION_RATE_STORE"),Set.of("listing-master-service"),Set.of(OWN_READ,OWN_REQUEST,STORE_READ,STORE_REVIEW,UPPER_READ,UPPER_REVIEW,
+                ListingSingleSigningSubmissionDayStoreReceipt.OPERATION,ListingCollaborationRegistrationDayStoreReceipt.OPERATION)),
+            DAY,caller("listing-master-service",dayKey,Set.of("CHECK_LISTING_SIGNING_DRAFT_DAY_STORE","CHECK_LISTING_SINGLE_SIGNING_SUBMISSION_DAY_STORE","CHECK_LISTING_SINGLE_SIGNING_RESUBMISSION_DAY_STORE","CHECK_LISTING_COLLABORATION_REGISTRATION_DAY_STORE"),Set.of("listing-master-service"),Set.of()),
+            PAIR,caller("listing-master-service",pairKey,Set.of("CHECK_SIGNING_BROKER_PAIR","CHECK_SIGNING_REGISTRATION_PAIR"),Set.of("listing-master-service"),Set.of())
+        ));
+        provider=new AuthAuthorizationRpcServiceImpl(tokens,repository,p,Clock.systemUTC());
+    }
+    private void seed(long actor,Long broker){
+        jdbc.update("INSERT INTO user_account(id,username,password_hash,display_name,role_code,tenant_code,business_admin) VALUES(?,?,'not-a-secret',?,'UNKNOWN','test',0)",actor,"sales34_synthetic_"+actor,"合成经办"+actor);
+        jdbc.update("INSERT INTO auth_user_authorization_state(user_id,status) VALUES(?,'ACTIVE')",actor);
+        if(broker!=null)jdbc.update("INSERT INTO auth_user_business_identity(user_id,identity_type,identity_id) VALUES(?,'BROKER',?)",actor,broker);
+    }
+    private static AuthAuthorizationProperties.TrustedCaller caller(String service,KeyPair key,Set<String> ops,Set<String> aud,Set<String> permissions){
+        var c=new AuthAuthorizationProperties.TrustedCaller();c.setService(service);c.setPublicKey(ServiceIdentityCrypto.encodePublicKey(key.getPublic()));c.setOperations(ops);c.setAudiences(aud);c.setPermissionCodes(permissions);return c;
+    }
+    public org.springframework.test.web.servlet.MockMvc governanceHttp(){
+        return org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(
+                new CommissionRateSupervisorController(new CommissionRateSupervisorManagement(tokens,repository))).build();
+    }
+    public String token(long actor){var a=new UserAccountEntity();a.setId(actor);a.setUsername("sales34_synthetic_"+actor);a.setRoleCode("UNKNOWN");a.setTenantCode("test");return tokens.issueAccessToken(a);}
+    public void grant(long actor,String operation){repository.mutateUsers(List.of(actor),"SALES34_COMPOSED_ASSIGN",false,tx->{
+        long role=tx.queryForObject("SELECT role_id FROM auth_role_permission WHERE permission_code=?",Long.class,operation);
+        if(tx.update("UPDATE auth_user_role SET active=1 WHERE user_id=? AND role_id=?",actor,role)==0)
+            tx.update("INSERT INTO auth_user_role(user_id,role_id,active) VALUES(?,?,1)",actor,role);
+    });}
+    public void move(long actor,long before,long after){organization.movePrimaryMember(token(ORG_ADMIN),before,actor,after);}
+    public void revoke(long actor,String operation){repository.mutateUsers(List.of(actor),"SALES34_COMPOSED_REVOKE",false,tx->tx.update("""
+         UPDATE auth_user_role SET active=0 WHERE user_id=? AND role_id IN (SELECT role_id FROM auth_role_permission WHERE permission_code=?)
+         """,actor,operation));}
+}

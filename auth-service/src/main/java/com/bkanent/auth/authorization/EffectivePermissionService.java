@@ -37,7 +37,12 @@ public final class EffectivePermissionService {
             com.bkanent.common.authz.SalesReportScopeReceipt.OWN,
             com.bkanent.common.authz.SalesReportScopeReceipt.STORE,
             com.bkanent.common.authz.SalesReportScopeReceipt.ALL,
-            com.bkanent.common.authz.SalesReportScopeReceipt.RANK);
+            com.bkanent.common.authz.SalesReportScopeReceipt.RANK,
+            // 新签约费率申请、店审、直属主管审批及关系配置复核都必须显式授权。
+            "listing.commission.rate.read.own","listing.commission.rate.request.own",
+            "listing.commission.rate.read.store","listing.commission.rate.review.store",
+            "listing.commission.rate.read.supervisor","listing.commission.rate.review.supervisor",
+            "auth.commission.rate.supervisor.configure","auth.commission.rate.supervisor.review");
 
     public static boolean requiresExplicitGrant(String operation) {
         return operation != null && (EXPLICIT_GRANT_OPERATIONS.contains(operation)

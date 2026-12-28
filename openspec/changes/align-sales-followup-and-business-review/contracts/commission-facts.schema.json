@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:bkanent:domain:commission-facts:2.0",
   "title": "交易完成生成佣金与经纪人确认契约草案",
-  "description": "2026-12-12 问答修订，2026-12-14 整理；LR-452、KI-404。纯规划、尚未注册或启用。替代1.0逐笔到账草案；根oneOf只校验服务端输出，写入须选择独立命令定义。使用现有共同A2A信封，身份/归属/当前状态/版本/计算/余额和幂等均由服务端核验。",
+  "description": "2026-12-12 问答修订，2026-12-14 整理；LR-452、KI-404。2026-12-28 销售3.4费率四定义已替换为现行HTTP命令及回执；其余未实施定义仍属规划。替代1.0逐笔到账草案；根oneOf只校验服务端输出，写入须选择独立命令定义。使用现有共同A2A信封，身份/归属/当前状态/版本/计算/余额和幂等均由服务端核验。",
   "oneOf": [
     {
       "$ref": "#/$defs/CommissionTerms"
@@ -210,218 +210,195 @@
       "type": "object",
       "additionalProperties": false,
       "required": [
-        "dealId",
-        "expectedTermsVersion",
-        "feeSide",
-        "proposedRateBps",
+        "requestId",
+        "expectedVersion",
+        "rateBps",
         "reason"
       ],
       "properties": {
-        "dealId": {
-          "$ref": "#/$defs/Id"
+        "requestId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._:-]{1,96}$"
         },
-        "expectedTermsVersion": {
-          "$ref": "#/$defs/Version"
+        "expectedVersion": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775807
         },
-        "feeSide": {
-          "$ref": "#/$defs/FeeSide"
-        },
-        "proposedRateBps": {
+        "rateBps": {
           "$ref": "#/$defs/RateBps"
         },
         "reason": {
-          "$ref": "#/$defs/Reason"
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500,
+          "pattern": "\\S"
         }
       },
-      "description": "仅签约发起前按侧申请。每次上下调均审批，不接收操作者、审批结果或冻结时间。"
+      "description": "现行签约前提报 HTTP 请求体。未签来源及侧别由路径精确确定，不接收操作者、原店或审批结果；仅从未调整一侧版本0，已有提报恢复默认同样新审。"
     },
     "RateAdjustmentReceipt": {
       "type": "object",
       "additionalProperties": false,
       "required": [
         "kind",
-        "adjustmentId",
-        "version",
-        "dealId",
-        "expectedTermsVersion",
-        "feeSide",
-        "proposedRateBps",
-        "reason",
-        "proposedByUserId",
-        "proposedAt",
+        "proposalId",
+        "side",
+        "reviewedVersion",
+        "resultingVersion",
+        "proposalHash",
+        "operatorUserId",
+        "decidedAt",
         "status"
       ],
       "properties": {
         "kind": {
-          "const": "RATE_ADJUSTMENT_SUBMITTED"
+          "const": "RATE_REQUESTED"
         },
-        "adjustmentId": {
-          "$ref": "#/$defs/Id"
+        "proposalId": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
         },
-        "version": {
-          "$ref": "#/$defs/Version"
-        },
-        "dealId": {
-          "$ref": "#/$defs/Id"
-        },
-        "expectedTermsVersion": {
-          "$ref": "#/$defs/Version"
-        },
-        "feeSide": {
+        "side": {
           "$ref": "#/$defs/FeeSide"
         },
-        "proposedRateBps": {
-          "$ref": "#/$defs/RateBps"
+        "reviewedVersion": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775807
         },
-        "reason": {
-          "$ref": "#/$defs/Reason"
+        "resultingVersion": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9223372036854775807
         },
-        "proposedByUserId": {
-          "$ref": "#/$defs/UserId"
+        "proposalHash": {
+          "$ref": "#/$defs/Hash"
         },
-        "proposedAt": {
+        "operatorUserId": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*$"
+        },
+        "decidedAt": {
           "$ref": "#/$defs/Timestamp"
         },
         "status": {
-          "const": "PENDING_STORE_MANAGER"
+          "const": "PENDING"
         }
-      }
+      },
+      "description": "现行提报原动作回执；此处版本不是冻结合同版本。"
     },
     "RateDecisionInput": {
       "type": "object",
       "additionalProperties": false,
       "required": [
-        "adjustmentId",
+        "requestId",
         "expectedVersion",
-        "expectedTermsVersion",
-        "decision"
+        "proposalHash",
+        "approved",
+        "reason"
       ],
       "properties": {
-        "adjustmentId": {
-          "$ref": "#/$defs/Id"
+        "requestId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._:-]{1,96}$"
         },
         "expectedVersion": {
-          "$ref": "#/$defs/Version"
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9223372036854775807
         },
-        "expectedTermsVersion": {
-          "$ref": "#/$defs/Version"
+        "proposalHash": {
+          "$ref": "#/$defs/Hash"
         },
-        "decision": {
-          "enum": [
-            "APPROVE",
-            "REJECT"
-          ]
+        "approved": {
+          "type": "boolean"
         },
         "reason": {
-          "$ref": "#/$defs/Reason"
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500,
+          "pattern": "\\S"
         }
       },
-      "allOf": [
-        {
-          "if": {
-            "properties": {
-              "decision": {
-                "const": "REJECT"
-              }
-            },
-            "required": [
-              "decision"
-            ]
-          },
-          "then": {
-            "required": [
-              "reason"
-            ]
-          }
-        }
-      ]
+      "description": "现行费率审核 HTTP 请求体。原申请UUID由路径确定，按对应本店或真实直属上级独立权限审批确切版本/摘要。"
     },
     "RateDecisionReceipt": {
       "type": "object",
       "additionalProperties": false,
       "required": [
         "kind",
-        "decisionId",
-        "adjustmentId",
+        "proposalId",
+        "side",
         "reviewedVersion",
-        "dealId",
-        "feeSide",
-        "decision",
-        "resultingTermsVersion",
-        "decidedByUserId",
-        "decidedAt"
+        "resultingVersion",
+        "proposalHash",
+        "operatorUserId",
+        "decidedAt",
+        "status"
       ],
       "properties": {
         "kind": {
-          "const": "RATE_ADJUSTMENT_DECIDED"
+          "enum": [
+            "RATE_APPROVED",
+            "RATE_REJECTED"
+          ]
         },
-        "decisionId": {
-          "$ref": "#/$defs/Id"
+        "proposalId": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
         },
-        "adjustmentId": {
-          "$ref": "#/$defs/Id"
-        },
-        "reviewedVersion": {
-          "$ref": "#/$defs/Version"
-        },
-        "dealId": {
-          "$ref": "#/$defs/Id"
-        },
-        "feeSide": {
+        "side": {
           "$ref": "#/$defs/FeeSide"
         },
-        "decision": {
-          "enum": [
-            "APPROVE",
-            "REJECT"
-          ]
+        "reviewedVersion": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9223372036854775807
         },
-        "resultingTermsVersion": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Version"
-            },
-            {
-              "type": "null"
-            }
-          ]
+        "resultingVersion": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9223372036854775807
         },
-        "decidedByUserId": {
-          "$ref": "#/$defs/UserId"
+        "proposalHash": {
+          "$ref": "#/$defs/Hash"
+        },
+        "operatorUserId": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*$"
         },
         "decidedAt": {
           "$ref": "#/$defs/Timestamp"
         },
-        "reason": {
-          "$ref": "#/$defs/Reason"
+        "status": {
+          "enum": [
+            "APPROVED",
+            "REJECTED"
+          ]
         }
       },
+      "description": "现行审核原动作回执；只证明本次原决定，不取代当前关系/权限和最终冻结验签。",
       "allOf": [
         {
           "if": {
             "properties": {
-              "decision": {
-                "const": "APPROVE"
+              "kind": {
+                "const": "RATE_APPROVED"
               }
-            },
-            "required": [
-              "decision"
-            ]
+            }
           },
           "then": {
             "properties": {
-              "resultingTermsVersion": {
-                "$ref": "#/$defs/Version"
+              "status": {
+                "const": "APPROVED"
               }
             }
           },
           "else": {
-            "required": [
-              "reason"
-            ],
             "properties": {
-              "resultingTermsVersion": {
-                "type": "null"
+              "status": {
+                "const": "REJECTED"
               }
             }
           }

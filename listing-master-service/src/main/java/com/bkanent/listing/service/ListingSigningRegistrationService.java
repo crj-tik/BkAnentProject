@@ -41,6 +41,10 @@ public class ListingSigningRegistrationService {
     void bindHrReturnedSigning(ListingHrReturnedSigning scope){hrReturnedSigning=scope;}
     private ListingSingleSigningSubmissionDayStoreProvenance submissionDayStore;
     private ListingCommissionTerms commissionTerms;
+    private ListingCommissionRateService commissionRates;
+    @org.springframework.beans.factory.annotation.Autowired
+    void bindCommissionRates(ListingCommissionRateService value){commissionRates=value;}
+
     @org.springframework.beans.factory.annotation.Autowired(required=false)
     void bindListingCommissionTerms(ListingCommissionTerms value){commissionTerms=value;}
     private ListingSingleSigningResubmissionDayStoreProvenance resubmissionDayStore;
@@ -147,7 +151,7 @@ public class ListingSigningRegistrationService {
         var previous=signingByRequest(actor.user(),in.requestId());
         if(previous!=null){
             if(hrUnsigned!=null)hrUnsigned.requireReplay(adopted,previous);
-            return replaySubmit(previous,draft,facts.hash());
+            return replaySubmit(previous,draft,facts.hash(),in.commissionRatePlanHash());
         }
         // 主体不能替换为原经办：两份 Customer 身份仍由有权的新提交者本人重新核验。
         var input=new ListingSigningPrecheckService.Input(draft.buyer(),draft.version(),in.requestId());
@@ -164,6 +168,7 @@ public class ListingSigningRegistrationService {
         UUID holdId=promoted==null?UUID.randomUUID():promoted;
         ListingSingleSigningSubmissionDayStoreReceipt.Target target = null;
         ListingSingleSigningSubmissionDayStoreProvenance.Prepared prepared = null;
+        ListingCommissionRateService.PreparedFreeze ratePrepared=null;
         if (source != null) {
             var replay = transaction.execute(status -> {
                 var current=lockListing(listing,keeper);
@@ -171,25 +176,32 @@ public class ListingSigningRegistrationService {
                 if(hrUnsigned!=null)hrUnsigned.assertCurrent(listing,draftId,adopted,repeated==null);
                 if(repeated!=null){
                     if(hrUnsigned!=null)hrUnsigned.requireReplay(adopted,repeated);
-                    return replaySubmit(repeated,draft,facts.hash());
+                    return replaySubmit(repeated,draft,facts.hash(),in.commissionRatePlanHash());
                 }
                 verifySingleSubmission(current,proof,draft,keeper,listing);
                 return null;
             });
             if (replay != null) return replay;
+            // 费率当前审批证明仅在真实新提交、锁外获取；默认无提报不增加远程授权步骤。
+            if(commissionRates!=null&&commissionTerms!=null&&commissionTerms.freezeEnabled()){
+                Long company=AuthzRequestScope.businessIdentity(com.bkanent.common.authz.AuthzContract.COMPANY_IDENTITY);
+                ratePrepared=commissionRates.prepareFreeze(listing,"DRAFT",draft.id(),draft.version(),company==null?0:company,
+                        actor.user(),actor.broker(),actor.user(),actor.broker(),in.commissionRatePlanHash());
+            }
             // 草稿和当前双方核验摘要随这份独立请求签发；不传原档案内容。
             target = singleSubmissionTarget(listing, draftId, draft, facts, proof, signingId, holdId);
             prepared = source.prepare(target);
         }
         var dayTarget = target;
         var dayProof = prepared;
+        var rateProof=ratePrepared;
         return Objects.requireNonNull(transaction.execute(status -> {
             var current=lockListing(listing,keeper);
             var repeated=signingByRequest(actor.user(),in.requestId());
             if(hrUnsigned!=null)hrUnsigned.assertCurrent(listing,draftId,adopted,repeated==null);
             if(repeated!=null){
                 if(hrUnsigned!=null)hrUnsigned.requireReplay(adopted,repeated);
-                return replaySubmit(repeated,draft,facts.hash());
+                return replaySubmit(repeated,draft,facts.hash(),in.commissionRatePlanHash());
             }
             if(commissionTerms!=null)commissionTerms.requireDayProof(dayProof);
             if(dayProof==null)verifySubmission(current,proof,draft,listing);
@@ -210,6 +222,18 @@ public class ListingSigningRegistrationService {
                     SELECT EXISTS(SELECT 1 FROM listing_info WHERE id=? AND owner_user_id=?)
                     """,Boolean.class,listing,keeper.user()))
                     ?AuthzRequestScope.businessIdentity(com.bkanent.common.authz.AuthzContract.COMPANY_IDENTITY):null;
+            // 同一原房行锁先核并冻结两侧精确当前费率计划；普通候补及原牌、签约事实均不改变。
+            ListingCommissionRateService.Selection selected=null;
+            if(commissionTerms!=null&&commissionTerms.freezeEnabled()&&dayProof!=null){
+                var ticket=dayProof.receipt();
+                if(commissionRates!=null) selected=Objects.requireNonNull(commissionRates.freezeSelection(listing,"DRAFT",draft.id(),draft.version(),
+                        company==null?0:company,actor.user(),actor.broker(),ticket.current(),actor.user(),actor.broker(),
+                        ticket.current(),in.commissionRatePlanHash(),signingId.toString(),rateProof));
+                else if(in.commissionRatePlanHash()!=null)throw conflict();
+            }else{
+                if(commissionRates!=null)commissionRates.requireNoPlanIfFreezeDisabled(listing,"DRAFT",draft.id(),in.commissionRatePlanHash());
+                else if(in.commissionRatePlanHash()!=null)throw conflict();
+            }
             var row = persistPrimary(jdbc, listing, draft.id(), actor.user(), in.requestId(), facts,
                     pair.buyer().attestationId(), pair.buyer().identityRevision(), pair.seller().attestationId(),
                     pair.seller().identityRevision(), company, signingId.toString(), holdId.toString());
@@ -222,13 +246,18 @@ public class ListingSigningRegistrationService {
                     // 单经纪同一真实提交者负责买卖双方；两侧独立记账，日归属一致。
                     commissionFrozen=commissionTerms.freeze(listing,row.id(),row.hold(),company,ticket.day(),actor.user(),actor.broker(),
                             ticket.attributed(),actor.user(),actor.broker(),ticket.attributed(),facts.price(),facts.hash(),
-                            ticket.signature(),row.registered());
+                            ticket.signature(),row.registered(),
+                            selected==null?ListingCommissionTerms.DEFAULT_RATE_BPS:selected.buyerRateBps(),
+                            selected==null?ListingCommissionTerms.DEFAULT_RATE_BPS:selected.sellerRateBps());
                 }
                 if(hrUnsigned!=null)hrUnsigned.append(adopted,row,in.requestId(),listing,company);
                 ensureProof(current,proof,draft.buyer());
             }
             emitSales(com.bkanent.common.sales.SalesBusinessEvent.Kind.SIGNED,row.id(),row.id(),row.registered());
-            if(commissionFrozen)source.requireCurrent(dayProof,dayTarget);
+            if(commissionFrozen){
+                source.requireCurrent(dayProof,dayTarget);
+                if(commissionRates!=null)commissionRates.requireFreezeCurrent(rateProof);
+            }
             return signingReceipt(row, draft);
         }));
     }
@@ -300,7 +329,7 @@ public class ListingSigningRegistrationService {
     /** A correction is an append-only version for the same parties and slot, not a new declaration. */
     public RevisionReceipt resubmit(long listing, UUID signing, Correction input) {
         var actor = actor();
-        if (input == null || input.declaration() == null) throw invalid();
+        if (input == null || input.declaration() == null || input.declaration().commissionRatePlanHash()!=null) throw invalid();
         var declared = input.declaration();
         String reason = ListingSigningRevisionJournal.reason(listing, signing, input.holdId(),
                 input.expectedRegistrationRevision(), declared.requestId(), input.reason());
@@ -456,7 +485,8 @@ public class ListingSigningRegistrationService {
                 || input.declaredPriceYuan().scale() < -14 || input.declaredPriceYuan().scale() > 2
                 || input.declaredPriceYuan().signum() <= 0
                 || input.declaredPriceYuan().compareTo(new BigDecimal("99999999999999.99")) > 0
-                || input.evidenceNote() == null || input.evidenceNote().isBlank() || input.evidenceNote().length() > 600) throw invalid();
+                || input.evidenceNote() == null || input.evidenceNote().isBlank() || input.evidenceNote().length() > 600
+                || input.commissionRatePlanHash()!=null&&!input.commissionRatePlanHash().matches("[a-f0-9]{64}")) throw invalid();
         long signedMs = input.signedAt().toEpochMilli();
         var price = input.declaredPriceYuan().setScale(2, RoundingMode.UNNECESSARY);
         String evidence = input.evidenceNote().strip();
@@ -520,9 +550,12 @@ public class ListingSigningRegistrationService {
         return draftReceipt(row);
     }
 
-    private static SigningReceipt replaySubmit(Signing row, Draft draft, byte[] hash) {
+    private SigningReceipt replaySubmit(Signing row, Draft draft, byte[] hash,String submittedRatePlanHash) {
         actor();
         if (!row.draft().equals(draft.id()) || !MessageDigest.isEqual(row.hash(), hash)) throw conflict();
+        // 同一请求的合同摘要保持既有格式；费率由独立冻结计划原回执精确核对。
+        if(commissionRates!=null)commissionRates.requireReplay(row.id(),submittedRatePlanHash);
+        else if(submittedRatePlanHash!=null)throw conflict();
         return signingReceipt(row, draft);
     }
 
@@ -546,7 +579,11 @@ public class ListingSigningRegistrationService {
     private static AuthzException conflict() { return new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT); }
 
     public record Submission(String requestId, Boolean signedConfirmed, Instant signedAt, BigDecimal declaredPriceYuan,
-                             String evidenceNote) {}
+                             String evidenceNote,String commissionRatePlanHash) {
+        public Submission(String requestId,Boolean signedConfirmed,Instant signedAt,BigDecimal declaredPriceYuan,String evidenceNote){
+            this(requestId,signedConfirmed,signedAt,declaredPriceYuan,evidenceNote,null);
+        }
+    }
     public record RevisionReceipt(String eventId, long listingId, String signingId, String holdId,
                                   long registrationRevision, Instant recordedAt, String status) { }
     public record Correction(UUID holdId, Long expectedRegistrationRevision, String reason, Submission declaration) { }

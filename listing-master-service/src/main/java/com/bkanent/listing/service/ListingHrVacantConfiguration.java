@@ -79,6 +79,11 @@ class ListingHrVacantConfiguration {
         result.bindScope(scope);return result;
     }
     @Bean
+    ListingCommissionRateHandoff commissionRateHandoff(JdbcTemplate jdbc,Environment e){
+        HandoffIsolatedAdminSupport.requireLoopback(e);
+        return new ListingCommissionRateHandoff(jdbc,visibility,pin(e,"marketing"),pin(e,"source-listing").id(),key(e),Clock.systemUTC());
+    }
+    @Bean
     ListingHrWaitlistResponsibility hrWaitlistResponsibility(JdbcTemplate jdbc,Environment e){
         HandoffIsolatedAdminSupport.requireLoopback(e);
         return new ListingHrWaitlistResponsibility(jdbc,visibility,pin(e,"marketing"),pin(e,"source-listing"),key(e),Clock.systemUTC());

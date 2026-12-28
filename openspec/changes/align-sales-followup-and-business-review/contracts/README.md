@@ -1,6 +1,6 @@
 # 带看、佣金与受访参与契约规划
 
-2026-12-12 业务问答确认，2026-12-14 整理。以下是 LR-451/452/453/454/455 的目标契约，KI-403/404/405 跟踪实施差异；未注册新运行接口，不代表已实现或已部署。沿用[共同 A2A 信封](../../archive/2026-12-23-align-listing-marketing-workflows/contracts/a2a-workflow.schema.json)，不另建领域信封。
+2026-12-12 业务问答确认，2026-12-14 整理。以下是 LR-451/452/453/454/455 的目标契约，KI-403/404/405 跟踪实施差异；未实施部分仍为规划；2026-12-28 3.4 费率 HTTP 契约按实际入口替换，不等于目标部署。沿用[共同 A2A 信封](../../archive/2026-12-23-align-listing-marketing-workflows/contracts/a2a-workflow.schema.json)，不另建领域信封。
 
 ## 佣金契约 2.0
 
@@ -11,9 +11,9 @@
 | 定义 | 输入/输出及状态 |
 | --- | --- |
 | `CommissionTerms` | 输出两侧费率/经纪人/门店、政策与交易额快照；正式发起签约时由 `PRE_SIGNING` 转 `LOCKED_AT_SIGNING` 并固定时间 |
-| `RateAdjustmentInput` | 仅签约前单侧费率申请，含交易、预期费用版、侧别、拟用基点及原因 |
-| `RateAdjustmentReceipt` | 输出 `PENDING_STORE_MANAGER`；每次上调或下调均新申请，默认值不额外申请 |
-| `RateDecisionInput` / `RateDecisionReceipt` | 对应侧所属门店经理批准/退回精确版本；批准产生新费用版，双方有调整均批准后才能发起，发起后拒绝再调 |
+| `RateAdjustmentInput` | 现行签约前单侧提报命令，请求 ID、当前侧版本（未曾提报为0）、拟用基点、非空原因；未签来源及侧别由路径确定 |
+| `RateAdjustmentReceipt` | 原动作 `RATE_REQUESTED/PENDING`；上调、下调及已经提报过的侧恢复默认，均新申请 |
+| `RateDecisionInput` / `RateDecisionReceipt` | 原申请ID路径、请求ID、预期提报版本、原摘要、明确批准/拒绝与原因；原动作 `RATE_APPROVED/APPROVED` 或 `RATE_REJECTED/REJECTED`。普通经纪找当前侧店经理，经理本人侧仅由实际直属上级独立审批；签约锁内核最新双侧且重新核权 |
 | `GeneratedCommission` | 输出系统按交易/侧别唯一生成的金额、完成依据、完成月份及 `PENDING_BROKER_CONFIRMATION` |
 | `CommissionConfirmationInput` / `ConfirmedCommission` | 对应侧经纪人确认精确佣金版本和摘要后才计业绩；同人双侧分别确认，跨月仍归原完成月 |
 | `CommissionIssueInput` / `CommissionIssueReceipt` | 对生成金额有异议时保持待确认，经理核查原事实，不能借异议改签约后费率 |
@@ -39,9 +39,15 @@ Schema 只校验结构；下列条件须在服务端事务及当前授权下核�
 }
 ```
 
+### 现行销售 3.4 HTTP 边界（3.5 及以后仍属规划）
+
+- Listing：`GET /listings/{listingId}/signing/fee-rates/{sourceKind}/{sourceId}/v1`；`POST .../{side}/request/v1`；sourceKind 为 `DRAFT` 或 `COLLABORATION`，sourceVersion 是实际房源版本。本人侧历史独立读/请求权。列表/详情/动作沿 `/listings/commission-rate-reviews/store/v1`、`/{proposalId}/v1`、`/{proposalId}/review/v1`，以及独立 `/supervisor/v1`、`/{proposalId}/supervisor/v1`、`/{proposalId}/supervisor-review/v1`。Listing 使用原 ApiResponse 信封。
+- 只读 Plan 逐侧包含 DEFAULT/PENDING/APPROVED/REJECTED/STALE/FROZEN、精确 proposalId/hash/version、实际本人历史及动作门禁。已批准本地计划可准备提交，不替代最后签约事务中实时短签验证；关系/授权/门店变化可导致最终拒绝。默认从未提报两侧时旧资格的 `commissionRateReady=true`、`commissionRatePlanHash=null`；已提报仅以服务端当前准确摘要发起原签约，保存原提交摘要供同键重放。禁止新调用将前端自算或最新版本代入已落库的旧原键。
+- Auth 沿现行管理端 raw DTO：`GET /auth/authorization/commission-rate-supervisors/v1`、`GET .../candidates/v1`、`GET .../{relationId}/v1`、`POST .../v1`、`POST .../{relationId}/review/v1`。明确原请求 ID/预期关系版本/摘要，独立有权配置与第二人复核，ASSIGN或REVOKE；仅实际有效生效关系授予本次审阅范围，独立角色码不默认授予。具体治理历史与门槛见本轮验收文档，未部署也不新增五层组织模型。
+
 ### 状态、归期与可靠事件
 
-- 正式发起签约先锁当前费用及两侧关系，费率审批与发起竞争同一版本；发起后拒绝迟到审批修改费用。默认免审批不等于免签约审核。
+- 正式发起签约先锁当前费用及两侧关系，费率审批与发起竞争同一版本；发起后拒绝迟到审批修改费用。仅从未提报一侧默认免额外审批，不等于免签约审核；已有调费恢复默认亦必须精确新版本获批。
 - 权威完成事件按 `(dealId, feeSide)` 唯一生成佣金；经纪人确认后发出原完成月报告刷新事件。重复事件或写成功回执丢失按原事实恢复，不再生成一笔。
 - 佣金异议保持未确认，退款申请为 `PENDING_STORE_MANAGER → APPROVE/REJECT`；实际退款另为 `PENDING_STORE_MANAGER_CONFIRMATION → CONFIRMED`。申请/批准不扣，确认实退才扣。拒绝、冲突和依赖失败不当成已确认。
 - 报告分列签约套数/总价、完成套数和已确认净佣金，按签约月、完成月分别归期。所有报告带统计时间、可刷新、原版本保留。11月完成佣金1万元在12月确认或退款，均刷新11月，12月不重复增减。

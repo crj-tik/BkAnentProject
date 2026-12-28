@@ -1,0 +1,6 @@
+SELECT IF(
+ (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema='bk_auth' AND table_name='auth_listing_commission_rate_supervisor' AND column_name IN
+ ('relation_id','relation_version','company_id','manager_user_id','store_org_id','store_business_id','store_membership_id','store_mapping_version','supervisor_user_id','status','valid_from_ms','valid_until_ms','operation_kind','prior_relation_id','prior_relation_version','configured_by','config_permission_revision','config_event_id','reviewed_by','review_permission_revision','review_event_id','created_ms','reviewed_ms','proposal_hash','request_id','command_hash','reason','review_request_id','review_command_hash','review_reason','review_approved'))=31
+ AND (SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema='bk_auth' AND table_name='auth_listing_commission_rate_supervisor' AND index_name='uk_rate_supervisor_version' AND non_unique=0)=3
+ AND (SELECT COUNT(*) FROM bk_auth.auth_permission WHERE permission_code IN ('auth.commission.rate.supervisor.configure','auth.commission.rate.supervisor.review','listing.commission.rate.read.supervisor','listing.commission.rate.review.supervisor') AND active=1)=4
+ AND EXISTS(SELECT 1 FROM bk_auth.auth_authorization_migration WHERE migration_id='20261228_auth_commission_rate_supervisor'),1,0);

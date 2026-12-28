@@ -41,6 +41,44 @@ class StudioCapabilityServiceTest {
         assertThat(undiscovered.get("directOperations")).isEqualTo(List.of());
     }
 
+    @Test void independentCommissionRateCapabilityRequiresActualIdentityAndExactGrant(){
+        var registry=mock(AgentRegistry.class);
+        var card=new AgentCard("listing-agent","房源","测试","1",List.of(),List.of("listing"),
+                true,true,"http://localhost/a2a",List.of("text"),List.of("text"));
+        when(registry.listDescriptors()).thenReturn(List.of(new RegisteredAgentDescriptor("listing-agent","http://localhost",
+                "/.well-known/agent.json","/a2a",AgentRuntimeType.ALIBABA_A2A,AgentDescriptorSource.STATIC_CONFIG,card,Map.of())));
+        var service=new StudioCapabilityService(registry);
+        var read=com.bkanent.common.authz.ListingCommissionRateStoreReceipt.READ_OWN;
+        var request=com.bkanent.common.authz.ListingCommissionRateStoreReceipt.REQUEST_OWN;
+        var storeRead=com.bkanent.common.authz.ListingCommissionRateStoreReceipt.READ_STORE;
+        var review=com.bkanent.common.authz.ListingCommissionRateStoreReceipt.REVIEW_STORE;
+        var all=List.of(read,request,storeRead,review);
+        assertThat(capability(service.list(true,501L,101L,null,100L,all),"listings").get("directOperations"))
+                .isEqualTo(List.of("COMMISSION_RATE_STORE_READ","COMMISSION_RATE_STORE_REVIEW"));
+        assertThat(capability(service.list(false,501L,101L,901L,100L,List.of(read,request)),"listings").get("directOperations"))
+                .isEqualTo(List.of("COMMISSION_RATE_READ","COMMISSION_RATE_REQUEST"));
+        assertThat(capability(service.list(false,501L,101L,901L,100L,List.of(request)),"listings").get("directOperations"))
+                .isEqualTo(List.of("COMMISSION_RATE_REQUEST"));
+        assertThat(capability(service.list(false,501L,101L,null,100L,List.of(review)),"listings").get("directOperations"))
+                .isEqualTo(List.of("COMMISSION_RATE_STORE_REVIEW"));
+        assertThat(capability(service.list(true,null,101L,901L,100L,all),"listings").get("directOperations")).isEqualTo(List.of());
+        assertThat(capability(service.list(true,501L,null,901L,100L,all),"listings").get("directOperations")).isEqualTo(List.of());
+        assertThat(capability(service.list(true,501L,101L,901L,null,all),"listings").get("directOperations")).isEqualTo(List.of());
+        assertThat(capability(service.list(true,501L,101L,901L,100L,List.of()),"listings").get("directOperations")).isEqualTo(List.of());
+        assertThat(capability(service.list(false,501L,101L,901L,100L,all),"listings").get("directOperations"))
+                .isEqualTo(List.of("COMMISSION_RATE_READ","COMMISSION_RATE_REQUEST","COMMISSION_RATE_STORE_READ","COMMISSION_RATE_STORE_REVIEW"));
+        var sr=com.bkanent.common.authz.ListingCommissionRateStoreReceipt.READ_SUPERVISOR;
+        var sw=com.bkanent.common.authz.ListingCommissionRateStoreReceipt.REVIEW_SUPERVISOR;
+        assertThat(capability(service.list(false,null,null,null,100L,301L,List.of(sr,sw)),"listings").get("directOperations"))
+                .isEqualTo(List.of("COMMISSION_RATE_SUPERVISOR_READ","COMMISSION_RATE_SUPERVISOR_REVIEW"));
+        assertThat(capability(service.list(false,501L,101L,null,100L,List.of(sr)),"listings").get("directOperations"))
+                .isEqualTo(List.of("COMMISSION_RATE_SUPERVISOR_READ"));
+        assertThat(capability(service.list(true,null,null,null,null,301L,List.of(sr,sw)),"listings").get("directOperations")).isEqualTo(List.of());
+        assertThat(capability(service.list(true,null,null,null,100L,null,List.of(sr,sw)),"listings").get("directOperations")).isEqualTo(List.of());
+        when(registry.listDescriptors()).thenReturn(List.of());
+        assertThat(capability(service.list(true,501L,101L,901L,100L,all),"listings").get("directOperations")).isEqualTo(List.of());
+    }
+
     @Test
     void retiredDomainsAreAbsentAndDiscoveryDoesNotGrantDirectOperations() {
         AgentRegistry registry = mock(AgentRegistry.class);

@@ -40,17 +40,28 @@ public class ListingCommissionTerms {
                 long buyer, long buyerBroker, ListingRegistrationDayStoreReceipt.Store buyerStore,
                 long seller, long sellerBroker, ListingRegistrationDayStoreReceipt.Store sellerStore,
                 BigDecimal amount, byte[] declarationsHash, String signedDayTicket, long registered) {
+        // 无费率提报的历史入口或隔离夹具仍采用已明确的默认政策。
+        return freeze(listing,signing,hold,company,day,buyer,buyerBroker,buyerStore,seller,sellerBroker,sellerStore,
+                amount,declarationsHash,signedDayTicket,registered,DEFAULT_RATE_BPS,DEFAULT_RATE_BPS);
+    }
+
+    /** 正式发起事务在同一原房锁内选定两侧费率；后续补正只复用冻结链。 */
+    boolean freeze(long listing, String signing, String hold, Long company, String day,
+                long buyer, long buyerBroker, ListingRegistrationDayStoreReceipt.Store buyerStore,
+                long seller, long sellerBroker, ListingRegistrationDayStoreReceipt.Store sellerStore,
+                BigDecimal amount, byte[] declarationsHash, String signedDayTicket, long registered,
+                int buyerRateBps,int sellerRateBps) {
         if (!freezeEnabled) return false;
         requireTransaction();
         if (company == null || company <= 0 || listing <= 0 || buyer <= 0 || buyerBroker <= 0 ||
                 seller <= 0 || sellerBroker <= 0 || buyerStore == null || sellerStore == null ||
-                signedDayTicket == null || signedDayTicket.isBlank() ||
+                signedDayTicket == null || signedDayTicket.isBlank() || buyerRateBps<0 || buyerRateBps>10000 || sellerRateBps<0 || sellerRateBps>10000 ||
                 (buyer == seller && (buyerBroker != sellerBroker || !buyerStore.equals(sellerStore)))) throw conflict();
         var date=LocalDate.parse(day);
         // 签名票据只保留摘要；不存可携带授权的原始凭证。
         var row=new Row(new Frozen(signing,listing,1,1,company,buyer,buyerBroker,buyerStore.organization(),
                 buyerStore.business(),seller,sellerBroker,sellerStore.organization(),sellerStore.business(),
-                POLICY_ID,POLICY_VERSION,DEFAULT_RATE_BPS,DEFAULT_RATE_BPS,money(amount),""),
+                POLICY_ID,POLICY_VERSION,buyerRateBps,sellerRateBps,money(amount),""),
                 hold,date,hash(signedDayTicket),hex(declarationsHash),null,registered);
         if (!matchesFacts(row)) throw conflict();
         insert(row);

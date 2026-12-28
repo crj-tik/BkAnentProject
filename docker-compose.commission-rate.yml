@@ -1,0 +1,13 @@
+# 只在目标环境验齐签约日门店证据、专用密钥和受管迁移后显式叠加。
+# 不自动开启冻结或生成凭据；专用私钥只挂载到 Listing。
+services:
+  listing-master-service:
+    volumes:
+      - type: bind
+        source: ${LISTING_COMMISSION_RATE_AUTH_HOST_PRIVATE_KEY_FILE:?Explicit commission rate signing key file required}
+        target: /run/secrets/listing-commission-rate.pem
+        read_only: true
+        bind:
+          create_host_path: false
+    environment:
+      LISTING_COMMISSION_RATE_AUTH_PRIVATE_KEY_FILE: /run/secrets/listing-commission-rate.pem

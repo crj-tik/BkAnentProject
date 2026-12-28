@@ -33,6 +33,13 @@ auth:
         operations: [CHECK_SALES_REPORT_SCOPE]
         audiences: [platform-operations-service]
         permission-codes: [business.sales.report.read.own, business.sales.report.read.store, business.sales.report.read.all, business.sales.ranking.read.store]
+      # 新签约前费率确权专用密钥；不复用佣金异议服务权限。
+      listing-commission-rate-current:
+        service: listing-master-service
+        public-key: ${LISTING_COMMISSION_RATE_AUTH_PUBLIC_KEY:}
+        operations: [CHECK_LISTING_COMMISSION_RATE_STORE]
+        audiences: [listing-master-service]
+        permission-codes: [listing.commission.rate.read.own, listing.commission.rate.request.own, listing.commission.rate.read.store, listing.commission.rate.review.store, listing.commission.rate.read.supervisor, listing.commission.rate.review.supervisor, listing.signing.write.own, listing.signing.collaboration.registration.write.own]
       listing-commission-review-current:
         service: listing-master-service
         public-key: ${LISTING_COMMISSION_REVIEW_AUTH_PUBLIC_KEY:}

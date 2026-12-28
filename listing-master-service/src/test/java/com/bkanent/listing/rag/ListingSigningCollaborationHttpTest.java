@@ -579,7 +579,9 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
         });
         var qualified = accepted(http.perform(qualify(checkPath, 123, 41, 101, 1, SigningRegistrationQualification.SELLER_OPERATIONS))
                 .andExpect(header().string("Cache-Control", "no-store")).andReturn());
-        assertKeys(qualified, "collaborationId", "listingId", "collaborationVersion", "status");
+        assertKeys(qualified, "collaborationId", "listingId", "collaborationVersion", "status", "commissionRateReady", "commissionRatePlanHash");
+        assertTrue(qualified.path("commissionRateReady").asBoolean());
+        assertTrue(qualified.path("commissionRatePlanHash").isNull());
         assertEquals("QUALIFICATIONS_RECHECKED", qualified.path("status").asText());
         assertEquals(buyer, accepted(http.perform(read(buyerPath, 456, 42, 101, CONFIRM, false)).andReturn()));
         assertEquals(seller, accepted(http.perform(read(sellerPath, 123, 41, 101, CONFIRM_SELLER, false)).andReturn()));

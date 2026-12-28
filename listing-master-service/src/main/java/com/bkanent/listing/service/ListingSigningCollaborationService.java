@@ -39,6 +39,9 @@ public class ListingSigningCollaborationService {
     void bindWaitlist(ListingSigningWaitlist actual){waitlist=actual;}
     private ListingCollaborationRegistrationDayStoreProvenance registrationDayStore;
     private ListingCommissionTerms commissionTerms;
+    private ListingCommissionRateService commissionRates;
+    @org.springframework.beans.factory.annotation.Autowired
+    void bindCommissionRates(ListingCommissionRateService value){commissionRates=value;}
     @org.springframework.beans.factory.annotation.Autowired(required=false)
     void bindListingCommissionTerms(ListingCommissionTerms value){commissionTerms=value;}
     private ListingHrCollaborationOrigin hrOriginal;
@@ -183,7 +186,13 @@ public class ListingSigningCollaborationService {
         return Objects.requireNonNull(tx.execute(status -> {
             lockRegistration(check, false);
             // 此结果不带凭据，不登记、不占主位；正式写入须重做当前复核。
-            return new RegistrationQualification(id, listingId, expectedVersion, "QUALIFICATIONS_RECHECKED");
+            var row=check.row();
+            // 已有真实签约资格仅得到本单能否发起的必要门禁，不授费率详情或改价权限。
+            var rates=commissionRates==null?null:Objects.requireNonNull(commissionRates.qualification(listingId,"COLLABORATION",id.toString(),
+                    row.listingVersion(),check.grant().receipt().companyId(),check.hr()==null?row.buyer():check.hr().receiver(),
+                    check.grant().receipt().buyerBrokerId(),row.seller(),row.sellerBroker()));
+            return new RegistrationQualification(id, listingId, expectedVersion, "QUALIFICATIONS_RECHECKED",
+                    rates==null||rates.ready(),rates==null?null:rates.planHash());
         }));
     }
 
@@ -256,7 +265,7 @@ public class ListingSigningCollaborationService {
                 || input.expectedCollaborationVersion() <= 0) throw invalid();
         requireRegistrationCheck(true);
         var facts = ListingSigningRegistrationService.declarationFor(new ListingSigningRegistrationService.Submission(
-                input.requestId(), input.signedConfirmed(), input.signedAt(), input.declaredPriceYuan(), input.evidenceNote()),
+                input.requestId(), input.signedConfirmed(), input.signedAt(), input.declaredPriceYuan(), input.evidenceNote(),input.commissionRatePlanHash()),
                 "listing-signing-collaboration:v1", id + "\n" + input.expectedCollaborationVersion());
         // 只给确已交接的原卖方回读原登记回执。客户经办已转，不能以新写核验来决定旧回执是否存在。
         var originalReplay=readAdoptedOriginalReceipt(listingId,id,input,facts);
@@ -269,33 +278,58 @@ public class ListingSigningCollaborationService {
         UUID signingId = UUID.randomUUID();
         UUID promoted=waitlist==null?null:registrationTx.execute(status->{
             lockRegistration(check,true);
-            if(replayOrAssertNew(check.row(),input.requestId(),facts.hash())!=null)return null;
+            if(replayOrAssertNew(check.row(),input.requestId(),facts.hash(),input.commissionRatePlanHash())!=null)return null;
             return waitlistPromotion(check);
         });
         UUID holdId=promoted==null?UUID.randomUUID():promoted;
         ListingCollaborationRegistrationDayStoreReceipt.Target target = null;
         ListingCollaborationRegistrationDayStoreProvenance.Prepared prepared = null;
+        ListingCommissionRateService.PreparedFreeze ratePrepared=null;
         if (source != null) {
             var previous = registrationTx.execute(status -> {
                 lockRegistration(check, true);
-                return replayOrAssertNew(check.row(), input.requestId(), facts.hash());
+                return replayOrAssertNew(check.row(), input.requestId(), facts.hash(),input.commissionRatePlanHash());
             });
             if (previous != null) return previous;
+            if(commissionRates!=null&&commissionTerms!=null&&commissionTerms.freezeEnabled()){
+                var row=check.row();
+                ratePrepared=commissionRates.prepareFreeze(listingId,"COLLABORATION",id.toString(),row.listingVersion(),
+                        check.grant().receipt().companyId(),check.hr()==null?row.buyer():check.hr().receiver(),
+                        check.grant().receipt().buyerBrokerId(),row.seller(),row.sellerBroker(),input.commissionRatePlanHash());
+            }
+
             // 日票只属于卖方这次提交；既有资格与两侧本人确切确认始终独立复核。
             target = dayTarget(check, facts, draftId, signingId, holdId,commissionTerms!=null&&commissionTerms.freezeEnabled());
             prepared = source.prepare(target);
         }
         var dayProof = prepared;
+        var rateProof=ratePrepared;
         var frozenTarget = target;
         return Objects.requireNonNull(registrationTx.execute(status -> {
             lockRegistration(check, true);
-            var old = replayOrAssertNew(check.row(), input.requestId(), facts.hash());
+            var old = replayOrAssertNew(check.row(), input.requestId(), facts.hash(),input.commissionRatePlanHash());
             if (old != null) return old;
             if(commissionTerms!=null)commissionTerms.requireDayProof(dayProof);
             if(waitlist==null)ListingSigningWaitlist.failIfDisabledWithActiveOrders(jdbc,listingId);
             if(!Objects.equals(promoted,waitlistPromotion(check)))throw conflict();
             var row = check.row();
             String draft = draftId.toString();
+            ListingCommissionRateService.Selection selected=null;
+            if(commissionTerms!=null&&commissionTerms.freezeEnabled()&&dayProof!=null){
+                var ticket=dayProof.receipt();
+                long buyerActor=check.hr()==null?row.buyer():check.hr().receiver();
+                long buyerBroker=check.grant().receipt().buyerBrokerId();
+                if(!ticket.target().hasBuyer()||ticket.target().buyerActor()!=buyerActor
+                        ||ticket.target().buyerBroker()!=buyerBroker||ticket.buyerCurrent()==null)throw conflict();
+                // 费率审批用双方实时所属店；原业绩门店仍取实际签约自然日的归属票据。
+                if(commissionRates!=null)selected=Objects.requireNonNull(commissionRates.freezeSelection(listingId,"COLLABORATION",id.toString(),
+                        row.listingVersion(),check.grant().receipt().companyId(),buyerActor,buyerBroker,ticket.buyerCurrent(),
+                        row.seller(),row.sellerBroker(),ticket.current(),input.commissionRatePlanHash(),signingId.toString(),rateProof));
+                else if(input.commissionRatePlanHash()!=null)throw conflict();
+            }else{
+                if(commissionRates!=null)commissionRates.requireNoPlanIfFreezeDisabled(listingId,"COLLABORATION",id.toString(),input.commissionRatePlanHash());
+                else if(input.commissionRatePlanHash()!=null)throw conflict();
+            }
             try {
                 // 内部草稿仅兼容既有审核和签约读模型，在本事务里与登记、主位同时出现。
                 jdbc.update("""
@@ -325,7 +359,9 @@ public class ListingSigningCollaborationService {
                                 ||ticket.target().buyerBroker()!=buyerBroker||ticket.buyerAttributed()==null)throw conflict();
                         commissionFrozen=commissionTerms.freeze(listingId,signing.id(),signing.hold(),check.grant().receipt().companyId(),
                                 ticket.day(),buyerActor,buyerBroker,ticket.buyerAttributed(),row.seller(),row.sellerBroker(),
-                                ticket.attributed(),facts.price(),facts.hash(),ticket.signature(),signing.registered());
+                                ticket.attributed(),facts.price(),facts.hash(),ticket.signature(),signing.registered(),
+                                selected==null?ListingCommissionTerms.DEFAULT_RATE_BPS:selected.buyerRateBps(),
+                                selected==null?ListingCommissionTerms.DEFAULT_RATE_BPS:selected.sellerRateBps());
                     }
                 }
                 emitSales(com.bkanent.common.sales.SalesBusinessEvent.Kind.SIGNED,signing.id(),signing.id(),signing.registered());
@@ -333,7 +369,10 @@ public class ListingSigningCollaborationService {
                 requireRegistrationCheck(true);
                 checkPair(check.grant().receipt(), check.actor(), true);
                 if (clock.millis() >= row.expires() || Instant.now().getEpochSecond() >= check.verifiedUntil()) throw expired();
-                if(commissionFrozen)source.requireCurrent(dayProof,frozenTarget);
+                if(commissionFrozen){
+                    source.requireCurrent(dayProof,frozenTarget);
+                    if(commissionRates!=null)commissionRates.requireFreezeCurrent(rateProof);
+                }
                 return new FormalReceipt(id, listingId, signing.id(), signing.hold(), 1,
                         Instant.ofEpochMilli(signing.registered()), "PENDING_REVIEW");
             } catch (DuplicateKeyException race) {
@@ -356,15 +395,22 @@ public class ListingSigningCollaborationService {
         requireRegistrationCheck(true);
         if(input.expectedCollaborationVersion()!=INVITATION_VERSION||!recorded.request().equals(input.requestId())
                 ||!MessageDigest.isEqual(recorded.hash(),facts.hash()))throw conflict();
+        requireRateReplay(recorded.signing(),input.commissionRatePlanHash());
         // 只返回持久的原键与主位引用，完全不进入登记写事务或新客户核验。
         return new FormalReceipt(id,listingId,recorded.signing(),recorded.hold(),INVITATION_VERSION,Instant.ofEpochMilli(recorded.at()),"PENDING_REVIEW");
     }
 
-    private FormalReceipt replayOrAssertNew(Collaboration row, String request, byte[] hash) {
+    private void requireRateReplay(String signing,String submittedRatePlanHash){
+        if(commissionRates!=null)commissionRates.requireReplay(signing,submittedRatePlanHash);
+        else if(submittedRatePlanHash!=null)throw conflict();
+    }
+
+    private FormalReceipt replayOrAssertNew(Collaboration row, String request, byte[] hash,String submittedRatePlanHash) {
         var old = registrationFor(row);
         if (old != null) {
             // 已消费的同一原件回旧回执，既不新取日票也不恢复已释放的主位。
             if (!old.request().equals(request) || !MessageDigest.isEqual(old.hash(), hash)) throw conflict();
+            requireRateReplay(old.signing(),submittedRatePlanHash);
             return new FormalReceipt(row.id(), row.listing(), old.signing(), old.hold(), 1,
                     Instant.ofEpochMilli(old.at()), "PENDING_REVIEW");
         }
@@ -753,9 +799,17 @@ public class ListingSigningCollaborationService {
     public record BuyerInput(Long buyerProfileId, Long expectedCollaborationVersion, String requestId) {}
     public record BuyerConfirmation(UUID collaborationId, long listingId, long collaborationVersion,
                                     Instant confirmedAt, String status) {}
-    public record RegistrationQualification(UUID collaborationId, long listingId, long collaborationVersion, String status) {}
+    public record RegistrationQualification(UUID collaborationId, long listingId, long collaborationVersion, String status,
+                                            Boolean commissionRateReady,String commissionRatePlanHash) {
+        public RegistrationQualification(UUID collaborationId,long listingId,long collaborationVersion,String status){
+            this(collaborationId,listingId,collaborationVersion,status,true,null);
+        }
+    }
     public record RegistrationInput(Long expectedCollaborationVersion, String requestId, Boolean signedConfirmed,
-                                    Instant signedAt, BigDecimal declaredPriceYuan, String evidenceNote) {
+                                    Instant signedAt, BigDecimal declaredPriceYuan, String evidenceNote,String commissionRatePlanHash) {
+        public RegistrationInput(Long expectedCollaborationVersion,String requestId,Boolean signedConfirmed,Instant signedAt,BigDecimal declaredPriceYuan,String evidenceNote){
+            this(expectedCollaborationVersion,requestId,signedConfirmed,signedAt,declaredPriceYuan,evidenceNote,null);
+        }
         @com.fasterxml.jackson.annotation.JsonAnySetter
         public void rejectExtra(String name, Object value) {
             // 不接受档案编号、组织、主位或其他预检回执。

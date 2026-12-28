@@ -113,6 +113,23 @@ class ListingComparisonControllerMappingTest {
             }
             assertEquals(7,mappings.values().stream().filter(handler->handler.getBeanType()==ListingCommissionController.class).count());
 
+            var rateRoutes=Map.of(
+                    "/listings/{listingId}/signing/fee-rates/{sourceKind}/{sourceId}/v1","GET",
+                    "/listings/{listingId}/signing/fee-rates/{sourceKind}/{sourceId}/{side}/request/v1","POST",
+                    "/listings/commission-rate-reviews/store/v1","GET",
+                    "/listings/commission-rate-reviews/{proposalId}/v1","GET",
+                    "/listings/commission-rate-reviews/{proposalId}/review/v1","POST",
+                    "/listings/commission-rate-reviews/supervisor/v1","GET",
+                    "/listings/commission-rate-reviews/{proposalId}/supervisor/v1","GET",
+                    "/listings/commission-rate-reviews/{proposalId}/supervisor-review/v1","POST");
+            for(var route:rateRoutes.entrySet()){
+                var actual=mappings.entrySet().stream().filter(e->e.getKey().getPatternValues().contains(route.getKey())).toList();
+                assertEquals(1,actual.size(),route.getKey());
+                assertEquals(ListingCommissionRateController.class,actual.get(0).getValue().getBeanType());
+                assertEquals(java.util.Set.of(org.springframework.web.bind.annotation.RequestMethod.valueOf(route.getValue())),
+                        actual.get(0).getKey().getMethodsCondition().getMethods());
+            }
+            assertEquals(8,mappings.values().stream().filter(handler->handler.getBeanType()==ListingCommissionRateController.class).count());
             var service = context.getBean(ListingComparisonService.class);
             var report = new ListingComparisonReportResponse("report-1", "domain-parallel-v1",
                     "listing-comparison-v1", Instant.parse("2026-10-27T00:00:00Z"), ListingDataMode.UNKNOWN,
@@ -174,6 +191,7 @@ class ListingComparisonControllerMappingTest {
         // 控制器扫描测试只验证路径；真实出站事务另由签名业务入口集成测试验证。
         @Bean com.bkanent.listing.service.ListingSalesEventOutbox salesEventOutbox() { return mock(com.bkanent.listing.service.ListingSalesEventOutbox.class); }
         @Bean ListingComparisonService comparisonService() { return mock(ListingComparisonService.class); }
+        @Bean com.bkanent.listing.service.ListingCommissionRateService commissionRateService(){return mock(com.bkanent.listing.service.ListingCommissionRateService.class);}
         @Bean com.bkanent.listing.service.ListingCommissionService commissionService() { return mock(com.bkanent.listing.service.ListingCommissionService.class); }
         @Bean ListingBusinessSourceService businessSourceService() { return mock(ListingBusinessSourceService.class); }
         @Bean ListingMarketingCandidateService marketingCandidateService() { return mock(ListingMarketingCandidateService.class); }

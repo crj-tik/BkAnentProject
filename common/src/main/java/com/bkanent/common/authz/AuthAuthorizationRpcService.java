@@ -116,6 +116,12 @@ public interface AuthAuthorizationRpcService {
         throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
     }
 
+    /** 仅签约前佣金费率各独立用途及真实当前门店证明。 */
+    default ListingCommissionRateStoreReceipt checkListingCommissionRateStore(ListingCommissionRateStoreReceipt.Target target,
+            RequestBinding original,String credentialDigest,AuthzResponse ingress,CallerProof proof) throws AuthzException {
+        throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+    }
+
     default ListingCommissionReviewStoreReceipt checkListingCommissionReviewStore(ListingCommissionReviewStoreReceipt.Target target,
             RequestBinding original,String credentialDigest,AuthzResponse ingress,CallerProof proof) throws AuthzException {
         throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);

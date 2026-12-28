@@ -16,6 +16,9 @@ public class StudioCapabilityService {
         return list(administrator,signedStore,null,null,null,signedPermissions);
     }
     List<Map<String,Object>> list(boolean administrator,Long signedStore,Long signedOrgStore,Long signedBroker,Long signedCompany,List<String> signedPermissions) {
+        return list(administrator,signedStore,signedOrgStore,signedBroker,signedCompany,null,signedPermissions);
+    }
+    List<Map<String,Object>> list(boolean administrator,Long signedStore,Long signedOrgStore,Long signedBroker,Long signedCompany,Long signedDepartment,List<String> signedPermissions) {
         Set<String> domains = new HashSet<>();
         registry.listDescriptors().forEach(descriptor -> {
             if (descriptor.agentCard() != null && descriptor.agentCard().supportedDomains() != null)
@@ -32,6 +35,17 @@ public class StudioCapabilityService {
             if(signedPermissions.containsAll(List.of("listing.commission.read.own","listing.commission.confirm.own")))operations.add("COMMISSION_CONFIRM");
             if(signedPermissions.containsAll(List.of("listing.commission.read.own","listing.commission.issue.own")))operations.add("COMMISSION_ISSUE");
             if(signedStore!=null&&signedStore>0&&signedPermissions.contains("listing.commission.issue.review.store"))operations.add("COMMISSION_ISSUE_REVIEW");
+            // 费率审批与到账/异议权限独立。本人须真经纪身份，店级须真实签名公司及当前店。
+            boolean actualRateStore=signedCompany!=null&&signedCompany>0&&signedOrgStore!=null&&signedOrgStore>0&&signedStore!=null&&signedStore>0;
+            boolean actualRateBroker=actualRateStore&&signedBroker!=null&&signedBroker>0;
+            if(actualRateBroker&&signedPermissions.contains(com.bkanent.common.authz.ListingCommissionRateStoreReceipt.READ_OWN))operations.add("COMMISSION_RATE_READ");
+            if(actualRateBroker&&signedPermissions.contains(com.bkanent.common.authz.ListingCommissionRateStoreReceipt.REQUEST_OWN))operations.add("COMMISSION_RATE_REQUEST");
+            if(actualRateStore&&signedPermissions.contains(com.bkanent.common.authz.ListingCommissionRateStoreReceipt.READ_STORE))operations.add("COMMISSION_RATE_STORE_READ");
+            if(actualRateStore&&signedPermissions.contains(com.bkanent.common.authz.ListingCommissionRateStoreReceipt.REVIEW_STORE))operations.add("COMMISSION_RATE_STORE_REVIEW");
+            boolean actualRateSupervisor=signedCompany!=null&&signedCompany>0&&
+                    (actualRateStore||signedDepartment!=null&&signedDepartment>0);
+            if(actualRateSupervisor&&signedPermissions.contains(com.bkanent.common.authz.ListingCommissionRateStoreReceipt.READ_SUPERVISOR))operations.add("COMMISSION_RATE_SUPERVISOR_READ");
+            if(actualRateSupervisor&&signedPermissions.contains(com.bkanent.common.authz.ListingCommissionRateStoreReceipt.REVIEW_SUPERVISOR))operations.add("COMMISSION_RATE_SUPERVISOR_REVIEW");
             listings.put("directOperations",List.copyOf(operations));
         }
         result.add(listings);
