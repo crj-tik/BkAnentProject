@@ -45,6 +45,7 @@ import java.nio.file.Path;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
@@ -144,6 +145,10 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
         return registerDualForTradeRehearsal(fixture,null);
     }
     JsonNode registerDualForTradeRehearsal(ListingSigningRegistrationTest fixture,com.bkanent.listing.service.ListingCommissionTerms terms) throws Exception {
+        return registerDualForTradeRehearsal(fixture,terms,null);
+    }
+    JsonNode registerDualForTradeRehearsal(ListingSigningRegistrationTest fixture,com.bkanent.listing.service.ListingCommissionTerms terms,
+        com.bkanent.listing.service.ListingSalesEventOutbox events) throws Exception {
         // 共用房源与交易库；走真实邀请、双边确认和登记接口，不手工补协作关联。
         jdbc = fixture.jdbc;
         tx = fixture.tx;
@@ -154,6 +159,7 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
         apply("20261210_listing_signing_seller_confirmation");
         setupPairAndIdentityProofs();
         enableRegistrationProof();
+        if(events!=null)org.springframework.test.util.ReflectionTestUtils.setField(collaborationForDayStore,"salesEvents",events);
         if(terms!=null){
             apply("20261215_listing_signing_collab_registration_day_store_origin");
             org.springframework.test.util.ReflectionTestUtils.setField(collaborationForDayStore,"commissionTerms",terms);
@@ -1118,6 +1124,14 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
 
     @Test
     void sameConfirmedCorrectionSubmitsExactlyOnceWithOriginalHoldAndReturnsToSpecialist() throws Exception {
+        // 旧双边签约没有冻结日店，仅真实双方和原公司可作为经营事件路由。
+        for(String file:List.of("20261209_listing_transfer_submission","20261209_listing_transfer_completion",
+                "20261210_listing_transfer_return","20261210_listing_transfer_termination","20261216_listing_completed_transfer_void",
+                "20261215_listing_signing_single_submission_day_store_origin","20261228_listing_commission_terms","20261228_listing_sales_event_outbox"))apply(file);
+        var facts=new com.bkanent.listing.service.ListingSalesFactsService(jdbc,tx.getTransactionManager(),new com.bkanent.listing.service.ListingCommissionTerms(jdbc));
+        var events=new com.bkanent.listing.service.ListingSalesEventOutbox(jdbc,json,facts);
+        org.springframework.test.util.ReflectionTestUtils.setField(collaborationForDayStore,"salesEvents",events);
+        org.springframework.test.util.ReflectionTestUtils.setField(correctionsForDayStore,"salesEvents",events);
         var c=registerForCorrection("resubmit");
         returnBySpecialist(c);
         enableCorrectionProof();
@@ -1155,6 +1169,15 @@ class ListingSigningCollaborationHttpTest extends ListingRegistrationHttpFixture
         assertEquals("PENDING_REVIEW",jdbc.queryForObject("SELECT status FROM listing_signing_registration",String.class));
         assertEquals(new java.math.BigDecimal("310.60"),jdbc.queryForObject("SELECT declared_price_yuan FROM listing_signing_registration",java.math.BigDecimal.class));
         assertEquals(new java.math.BigDecimal("322.10"),jdbc.queryForObject("SELECT declared_price_yuan FROM listing_signing_revision WHERE action='RESUBMIT'",java.math.BigDecimal.class));
+        assertEquals(2,value("SELECT COUNT(*) FROM listing_sales_event_outbox"));
+        var correctionEvent=json.readValue(jdbc.queryForObject("SELECT payload FROM listing_sales_event_outbox WHERE event_kind='SIGNING_CORRECTED'",String.class),
+             com.bkanent.common.sales.SalesBusinessEvent.Event.class);
+        assertEquals(101,correctionEvent.companyId());
+        assertEquals(Set.of(com.bkanent.common.sales.SalesBusinessEvent.companyRoute(101),com.bkanent.common.sales.SalesBusinessEvent.personalRoute(101,123),
+                com.bkanent.common.sales.SalesBusinessEvent.personalRoute(101,456),com.bkanent.common.sales.SalesBusinessEvent.allStoresRoute(101)),
+                Set.copyOf(correctionEvent.routingKeys()));
+        System.out.println("SALES32_EVENT_DUAL_CORRECTION_REPLAY_EXACT_OLD_PARTIES_UNKNOWN_STORE_OK");
+
     }
 
     @Test

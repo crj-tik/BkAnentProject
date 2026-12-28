@@ -227,6 +227,7 @@ public class ListingSigningRegistrationService {
                 if(hrUnsigned!=null)hrUnsigned.append(adopted,row,in.requestId(),listing,company);
                 ensureProof(current,proof,draft.buyer());
             }
+            emitSales(com.bkanent.common.sales.SalesBusinessEvent.Kind.SIGNED,row.id(),row.id(),row.registered());
             if(commissionFrozen)source.requireCurrent(dayProof,dayTarget);
             return signingReceipt(row, draft);
         }));
@@ -386,8 +387,10 @@ public class ListingSigningRegistrationService {
                 if(hrReturnedSigning!=null)hrReturnedSigning.recordActual(adopted,receipt);
                 ensureProof(current, proof, draft.buyer());
             }
-            if(commissionTerms!=null&&commissionTerms.recordCorrection(listing,signing.toString(),hold,
-                    receipt.registrationRevision(),facts.price(),hash,receipt.recordedAt().toEpochMilli())){
+            boolean commissionRevised=commissionTerms!=null&&commissionTerms.recordCorrection(listing,signing.toString(),hold,
+                    receipt.registrationRevision(),facts.price(),hash,receipt.recordedAt().toEpochMilli());
+            emitSales(com.bkanent.common.sales.SalesBusinessEvent.Kind.SIGNING_CORRECTED,signing.toString(),receipt.eventId(),receipt.recordedAt().toEpochMilli());
+            if(commissionRevised){
                 // 仅已有独立日票且本次真的追加金额时再核终点；普通合法补正不新增票据门禁。
                 if(dayProof!=null)source.requireCurrent(dayProof,frozenTarget);
             }
@@ -556,4 +559,10 @@ public class ListingSigningRegistrationService {
     record Signing(String id, String draft, String hold, byte[] hash, long registered) {}
     private record ListingRow(Long version, Long seller, Long owner, Long broker, String status, int deleted) {}
     record Facts(long signedMs, BigDecimal price, String evidence, byte[] hash) {}
+    private ListingSalesEventOutbox salesEvents;
+    @org.springframework.beans.factory.annotation.Autowired
+    void bindSalesEvents(ListingSalesEventOutbox value){salesEvents=value;}
+    private void emitSales(com.bkanent.common.sales.SalesBusinessEvent.Kind kind,String signing,String fact,long recorded){
+        if(salesEvents!=null)salesEvents.append(kind,signing,fact,recorded);
+    }
 }

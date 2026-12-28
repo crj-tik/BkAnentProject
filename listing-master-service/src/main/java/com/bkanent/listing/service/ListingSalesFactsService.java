@@ -270,6 +270,48 @@ public final class ListingSalesFactsService {
         return new Attribution(List.of(),false,frozen);
     }
 
+    /** 事件与报告共用同一个原归属证据读取；不能把当前办理人当历史贡献者。 */
+    record EventBasis(long company,Long signedAt,Long previousSignedAt,Long completedAt,List<String> routingKeys){}
+    EventBasis eventBasis(String signing,boolean correction,String commissionConfirmation,boolean recovery){
+        var companies=jdbc.query("SELECT registered_company_id FROM listing_signing_registration WHERE signing_id=?", (rs,n)->rs.getObject(1,Long.class),signing);
+        if(companies.size()!=1)throw inconsistent();
+        Long company=companies.get(0);
+        if(company==null||company<=0)return null;
+        var rows=jdbc.query(SELECT+" AND r.signing_id=?",ListingSalesFactsService::row,company,signing);
+        if(rows.size()!=1)throw inconsistent();
+        var r=rows.get(0);
+        if(recovery&&(r.signedAt()==null||r.signedAt()<=0||r.signedAt()>r.submittedAt()||r.completion()!=null&&!r.completionExact()))throw inconsistent();
+        var a=attribution(r);var keys=new TreeSet<String>();
+        keys.add(com.bkanent.common.sales.SalesBusinessEvent.companyRoute(company));
+        String commissionSide=null;
+        if(commissionConfirmation!=null){
+            var sides=jdbc.queryForList("""
+                SELECT s.fee_side FROM listing_commission_action a JOIN listing_commission_side s ON s.commission_id=a.commission_id
+                WHERE a.decision_id=? AND a.kind='COMMISSION_CONFIRMED' AND s.signing_id=? AND s.company_id=?
+                AND a.company_id=s.company_id AND a.data_hash=s.data_hash AND a.resulting_version=s.version_no AND s.status='CONFIRMED'
+                """,String.class,commissionConfirmation,signing,company);
+            if(sides.size()!=1)throw inconsistent();commissionSide=sides.get(0);
+        }
+        for(var party:a.parties()){
+            if(commissionSide!=null&&!commissionSide.equals(party.side()))continue;
+            if(party.actor()!=null&&party.actor()>0)keys.add(com.bkanent.common.sales.SalesBusinessEvent.personalRoute(company,party.actor()));
+            if(party.known())keys.add(com.bkanent.common.sales.SalesBusinessEvent.storeRoute(company,party.storeOrg(),party.storeBusiness()));
+        }
+        if(!a.complete())keys.add(com.bkanent.common.sales.SalesBusinessEvent.allStoresRoute(company));
+        Long previous=null;
+        if(correction){
+            previous=jdbc.queryForObject("""
+                SELECT CASE WHEN v.event_id IS NULL THEN r.signed_at_ms ELSE v.signed_at_ms END
+                FROM listing_signing_registration r
+                LEFT JOIN listing_signing_revision v ON v.signing_id=r.signing_id AND v.hold_id=r.initial_hold_id
+                    AND v.action='RESUBMIT' AND v.revision_after=(SELECT MAX(x.revision_after) FROM listing_signing_revision x
+                     WHERE x.signing_id=r.signing_id AND x.hold_id=r.initial_hold_id AND x.action='RESUBMIT' AND x.revision_after<?)
+                WHERE r.signing_id=?
+                """,Long.class,r.factsRevision(),signing);
+        }
+        return new EventBasis(company,r.signedAt(),previous,r.completionExact()?r.transferredAt():null,List.copyOf(keys));
+    }
+
     private static boolean included(Scope scope,Party party){
         return switch(scope.target().scope()){
             case COMPANY -> true;

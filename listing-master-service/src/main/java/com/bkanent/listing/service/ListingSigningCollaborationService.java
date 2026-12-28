@@ -328,6 +328,7 @@ public class ListingSigningCollaborationService {
                                 ticket.attributed(),facts.price(),facts.hash(),ticket.signature(),signing.registered());
                     }
                 }
+                emitSales(com.bkanent.common.sales.SalesBusinessEvent.Kind.SIGNED,signing.id(),signing.id(),signing.registered());
                 // 写入耗时过长时回滚，不留下内部草稿、登记或主位中的任一部分。
                 requireRegistrationCheck(true);
                 checkPair(check.grant().receipt(), check.actor(), true);
@@ -810,4 +811,10 @@ public class ListingSigningCollaborationService {
     private record Listing(Long version, Long sellerProfile, Long owner, boolean active) {}
     private record Collaboration(UUID id, long listing, long listingVersion, long sellerProfile, long seller, long buyer,
                                  long sellerBroker, long buyerBroker, long company, long created, long expires) {}
+    private ListingSalesEventOutbox salesEvents;
+    @org.springframework.beans.factory.annotation.Autowired
+    void bindSalesEvents(ListingSalesEventOutbox value){salesEvents=value;}
+    private void emitSales(com.bkanent.common.sales.SalesBusinessEvent.Kind kind,String signing,String fact,long recorded){
+        if(salesEvents!=null)salesEvents.append(kind,signing,fact,recorded);
+    }
 }

@@ -11,7 +11,7 @@
 | 页面 | 主要功能 | 当前接口 | 设计要点 |
 | --- | --- | --- | --- |
 | 新版经营月报 | 分列签约套数/总价、实际完成套数、原完成月已确认佣金 | `GET /platform-operations/analytics/sales-reports/v1/months/{month}?scope=PERSONAL\|STORE\|COMPANY` | 范围由当前真实授权确定；本人显示当前店/其他店归属，未知为 null，不能使用旧数据补齐 |
-| 报告刷新与版本历史 | 显式幂等刷新、按版本查旧报告、后台原月自动复核 | 同前缀 `POST /months/{month}/refresh` 及 `GET /months/{month}/versions`、`GET /months/{month}/versions/{version}`，均要求 scope | 刷新使用 requestId；旧统计时间、版本/水位、变化来源只读保留；自动复核只在服务端进行 |
+| 报告刷新与版本历史 | 显式幂等刷新、按版本查旧报告、真实经营 MQ 事件触发原月回算 | 同前缀 `POST /months/{month}/refresh` 及 `GET /months/{month}/versions`、`GET /months/{month}/versions/{version}`，均要求 scope | 刷新使用 requestId；旧统计时间、版本/水位、变化来源只读保留；事件回算只在服务端进行；浏览器不定时扫描或自行推算 |
 | 正式同店排行 | 按已确认佣金、完成套数、签约总价/套数四项独立排序 | `GET /platform-operations/analytics/sales-reports/v1/rankings?month&metric&before&limit` | 当前可信店完整人员集合计算后分页；同值并列、未知不排名；不可据榜单下钻他人业务 |
 | 旧口径历史资料 | 仅在获得原有独立查看权限后，独立读取旧汇总、KPI、原榜、工作量、流转及门店资料 | `GET /analytics/big-dashboard`、`/kpis/monthly`、`/kpis/assessments`、`/rankings`、`/workloads/daily`、`/listing-turnover-report`、`/store-dashboard` | 结果明确 `LEGACY_HISTORY_ONLY`，不进入正式报告/排行；旧 `POST /analytics/rankings/rebuild` 已关闭（原获权者返回410），不删除旧数据/缓存、不重建或补缺为零 |
 | 复盘列表 | 当前真实本店复盘，正式月报读与复盘读双权 | `GET /platform-operations/reviews?cursor&limit`，storeId可选 | 旧来源仅历史；正式来源为确切本店已发布报告版及统计时点，变更待重核 |

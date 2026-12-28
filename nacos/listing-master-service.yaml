@@ -107,6 +107,13 @@ agent:
     external-dir: ${AGENT_SKILLS_EXTERNAL_DIR:}
     watch-enabled: ${AGENT_SKILLS_WATCH_ENABLED:true}
 listing:
+  sales-events:
+    # 事务outbox持久化与发送启用独立，真实Broker/签名配置后启用，只发已提交经营事实。
+    enabled: ${LISTING_SALES_EVENTS_ENABLED:false}
+    namesrv: ${LISTING_SALES_EVENTS_NAMESRV:}
+    producer-group: ${LISTING_SALES_EVENTS_PRODUCER_GROUP:listing-sales-events-v1}
+    dispatch-delay-ms: ${LISTING_SALES_EVENTS_DISPATCH_DELAY_MS:1000}
+    recovery-delay-ms: ${LISTING_SALES_COMPANY_RECOVERY_DELAY_MS:2000}
   sales-report:
     projection-enabled: ${LISTING_SALES_REPORT_PROJECTION_ENABLED:false}
     platform-public-key: ${PLATFORM_SALES_AUTH_PUBLIC_KEY:}

@@ -73,8 +73,15 @@ public final class ListingTransferVoidEffect {
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,confirmation.toString(),completion.toString(),listing,signing.toString(),s.approval(),s.hold(),s.revision(),s.revision()+1,
             oldVersion,oldVersion+1,record.getId(),event.eventId(),now);
+        emitSales(com.bkanent.common.sales.SalesBusinessEvent.Kind.TRANSFER_VOIDED,signing.toString(),confirmation.toString(),now);
         // 已封存候补及原通知是历史证据，作废不重新打开旧周期、不触发递补。
     }
     private record Source(String approval,String hold,long revision,long reporter,long submitter){}
     private static AuthzException conflict(){return new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);}
+    private ListingSalesEventOutbox salesEvents;
+    @org.springframework.beans.factory.annotation.Autowired
+    void bindSalesEvents(ListingSalesEventOutbox value){salesEvents=value;}
+    private void emitSales(com.bkanent.common.sales.SalesBusinessEvent.Kind kind,String signing,String fact,long recorded){
+        if(salesEvents!=null)salesEvents.append(kind,signing,fact,recorded);
+    }
 }

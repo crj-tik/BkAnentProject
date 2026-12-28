@@ -37,6 +37,7 @@ public class SalesReportService {
                 if(old!=null){fresh(scope);return old;}
             }
             long base=repository.headVersion(key);
+            long eventEpoch=repository.eventEpoch(key);
             // 跨域网络调用不持本地数据库锁。读取前取报告版本，提交点重新比较，禁止迟到结果覆盖新报告。
             var facts=access.read(scope);
             var values=SalesReportCalculator.calculate(scope,facts);
@@ -48,6 +49,8 @@ public class SalesReportService {
                         var old=repository.priorRefresh(key,scope.actor(),requestId);
                         if(old!=null){fresh(scope);return old;}
                     }
+                    // 事件在读源期间到达时，重读真实源，不能提交错过原期变更的快照。
+                    if(!repository.eventEpochCurrent(key,eventEpoch))throw new Changed();
                     long current=repository.headVersion(key);
                     var latest=repository.latest(key);
                     if(current!=base&&(latest==null||!latest.snapshot().factWatermark().equals(watermark)

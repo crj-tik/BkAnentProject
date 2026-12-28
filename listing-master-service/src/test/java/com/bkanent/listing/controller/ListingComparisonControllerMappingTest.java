@@ -171,6 +171,8 @@ class ListingComparisonControllerMappingTest {
     @ComponentScan(basePackageClasses = ListingComparisonController.class, useDefaultFilters = false,
             includeFilters = @ComponentScan.Filter(type = FilterType.ANNOTATION, classes = RestController.class))
     static class ControllerConfiguration {
+        // 控制器扫描测试只验证路径；真实出站事务另由签名业务入口集成测试验证。
+        @Bean com.bkanent.listing.service.ListingSalesEventOutbox salesEventOutbox() { return mock(com.bkanent.listing.service.ListingSalesEventOutbox.class); }
         @Bean ListingComparisonService comparisonService() { return mock(ListingComparisonService.class); }
         @Bean com.bkanent.listing.service.ListingCommissionService commissionService() { return mock(com.bkanent.listing.service.ListingCommissionService.class); }
         @Bean ListingBusinessSourceService businessSourceService() { return mock(ListingBusinessSourceService.class); }

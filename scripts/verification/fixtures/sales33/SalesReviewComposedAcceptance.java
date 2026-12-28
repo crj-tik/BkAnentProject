@@ -83,7 +83,7 @@ public final class SalesReviewComposedAcceptance {
             listing.seed(4,true,true,true,"700.00",epoch("2026-09-30T16:10:00Z"),epoch("2026-10-02T04:00:00Z"),epoch("2026-10-31T16:10:00Z"));
             var ds=new DriverManagerDataSource("jdbc:h2:mem:sales33-platform-"+UUID.randomUUID()+";MODE=MySQL;DB_CLOSE_DELAY=-1","sa","");
             var j=new JdbcTemplate(ds);var tm=new DataSourceTransactionManager(ds);
-            migration(j,"20261228_platform_sales_report_versions");JdbcReviewRepositoryTest.createTables(j);
+            SalesReportComposedAcceptance.installPlatformReportSchema(j);JdbcReviewRepositoryTest.createTables(j);
             var reportAccess=new SalesReportAccessClient(auth::checkSalesReportScope,lr.proxy::read,lr.proxy::refreshRegistered,"platform-sales-report-current",platform.getPrivate(),
                 Map.of("sales32-auth",fx.authority.getPublic()),Map.of("sales32-listing",listing.keys.getPublic()),Clock.systemUTC());
             var reports=new SalesReportRepository(j,JSON,tm);

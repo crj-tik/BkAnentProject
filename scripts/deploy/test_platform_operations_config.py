@@ -277,6 +277,48 @@ def main() -> None:
     if "supportedSanitizationRevision != 1" not in source_properties:
         raise SystemExit("Platform Operations source admission must pin the sanitizer revision")
 
+    # 经营事件只在真实签名/MQ配置明确启用时连接；不再保留常规定期报告扫描开关。
+    listing_app = read("listing-master-service/src/main/resources/application.yml")
+    listing_nacos = read("nacos/listing-master-service.yaml")
+    listing_block = listing_block_match.group(1)
+    for key, default in (
+        ("PLATFORM_SALES_REPORT_ENABLED", "false"),
+        ("PLATFORM_SALES_EVENTS_CONSUMER_ENABLED", "false"),
+        ("PLATFORM_SALES_EVENTS_NAME_SERVER", ""),
+        ("PLATFORM_SALES_EVENTS_CONSUMER_GROUP", "platform-sales-business-events-v1"),
+        ("PLATFORM_SALES_REPORT_QUEUE_DELAY_MS", "1000"),
+        ("PLATFORM_SALES_LISTING_KEY_ID", "listing-master-service-current"),
+        ("PLATFORM_SALES_LISTING_PUBLIC_KEY", ""),
+    ):
+        require(env, f"{key}=", "经营事件环境配置")
+        require(block, f"{key}:", "经营事件Compose消费端")
+        require(app, f"${{{key}:{default}}}", "经营事件本地消费端")
+        require(nacos, f"${{{key}:{default}}}", "经营事件Nacos消费端")
+    for key, default in (
+        ("LISTING_SALES_EVENTS_ENABLED", "false"),
+        ("LISTING_SALES_EVENTS_NAMESRV", ""),
+        ("LISTING_SALES_EVENTS_PRODUCER_GROUP", "listing-sales-events-v1"),
+        ("LISTING_SALES_EVENTS_DISPATCH_DELAY_MS", "1000"),
+        ("LISTING_SALES_COMPANY_RECOVERY_DELAY_MS", "2000"),
+        ("LISTING_SALES_REPORT_PROJECTION_ENABLED", "false"),
+    ):
+        require(env, f"{key}=", "经营事件环境配置")
+        require(listing_block, f"{key}:", "经营事件Compose生产端")
+        require(listing_app, f"${{{key}:{default}}}", "经营事件本地生产端")
+        require(listing_nacos, f"${{{key}:{default}}}", "经营事件Nacos生产端")
+    for source_text in (env, compose, app, nacos):
+        if "PLATFORM_SALES_REPORT_REFRESH_DELAY_MS" in source_text or "refresh-delay-ms:" in source_text:
+            raise SystemExit("旧报告定时扫描配置仍启用")
+    for safe in ("LISTING_SALES_EVENTS_ENABLED=false", "PLATFORM_SALES_EVENTS_CONSUMER_ENABLED=false",
+                 "PLATFORM_SALES_AUTH_PRIVATE_KEY_FILE=", "PLATFORM_SALES_LISTING_PUBLIC_KEY="):
+        require(env, safe, "真实MQ和独立身份默认关闭")
+    grants = read("sql/migrations/20261228_platform_sales_event_runtime_privileges.sql")
+    expected = {
+        f"GRANT SELECT, INSERT, UPDATE ON bk_platform_operations.business_sales_report_event_{table} TO 'platform_operations_app'@'%';"
+        for table in ("clock", "inbox", "task")
+    }
+    if set(line for line in grants.splitlines() if line.startswith("GRANT ")) != expected:
+        raise SystemExit("经营事件运行账号权限必须是确切三张表的九项读写授权")
     print("OK: consolidated service, Compose, Nacos, Auth/Memory/RAG identities and source-view gates are synchronized")
 
 

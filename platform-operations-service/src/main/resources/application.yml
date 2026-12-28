@@ -40,7 +40,11 @@ platform-operations:
   sales:
     # 真实跨域权限/事实验签齐备后才启用；不退回旧通用业绩金额。
     enabled: ${PLATFORM_SALES_REPORT_ENABLED:false}
-    refresh-delay-ms: ${PLATFORM_SALES_REPORT_REFRESH_DELAY_MS:30000}
+    # 只处理真实MQ已入箱、待办失败和租约恢复，不按时间枚举报告。
+    queue-delay-ms: ${PLATFORM_SALES_REPORT_QUEUE_DELAY_MS:1000}
+    events-enabled: ${PLATFORM_SALES_EVENTS_CONSUMER_ENABLED:false}
+    events-name-server: ${PLATFORM_SALES_EVENTS_NAME_SERVER:}
+    events-consumer-group: ${PLATFORM_SALES_EVENTS_CONSUMER_GROUP:platform-sales-business-events-v1}
     auth-key-id: ${PLATFORM_SALES_AUTH_KEY_ID:platform-sales-report-current}
     auth-private-key-file: ${PLATFORM_SALES_AUTH_PRIVATE_KEY_FILE:}
     listing-key-id: ${PLATFORM_SALES_LISTING_KEY_ID:listing-master-service-current}

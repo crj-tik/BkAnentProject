@@ -135,7 +135,7 @@ paths:
     get:
       operationId: getAuthoritativeSalesMonth
       summary: 新版真实经营月报
-      description: 当前签名授权和真实来源；自动登记该确切原月投影，不接受人员、门店或公司参数。
+      description: 当前签名授权和真实来源；自动登记该确切原月投影；真实经营事件经服务端持久入箱后回算匹配已登记原期，不定期遍历报告。不接受人员、门店或公司参数。
       parameters:
         - $ref: '#/components/parameters/salesMonth'
         - $ref: '#/components/parameters/salesScope'

@@ -11,8 +11,6 @@ import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.time.Instant;
 import java.util.List;
 import java.util.concurrent.*;
@@ -43,11 +41,9 @@ class SalesReportRefreshOrderTest {
         return scope;
     }
     private static SalesReportRepository storage() throws Exception {
-        var ds=new DriverManagerDataSource("jdbc:h2:mem:sales-report-order;MODE=MySQL;DB_CLOSE_DELAY=-1","sa","");
+        var ds=new DriverManagerDataSource("jdbc:h2:mem:sales-report-order-"+java.util.UUID.randomUUID()+";MODE=MySQL;DB_CLOSE_DELAY=-1","sa","");
         var jdbc=new JdbcTemplate(ds);
-        String ddl=Files.readString(Path.of("..","sql","migrations","20261228_platform_sales_report_versions.sql"))
-                .replaceAll("(?i) CHARACTER SET ascii COLLATE ascii_bin","").replaceAll("(?i) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4","");
-        for(String statement:ddl.split(";"))if(!statement.isBlank())jdbc.execute(statement);
+        SalesReportEventTestFixtures.createTables(jdbc);
         return new SalesReportRepository(jdbc,new ObjectMapper().findAndRegisterModules().disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS),
                 new DataSourceTransactionManager(ds));
     }
@@ -89,5 +85,38 @@ class SalesReportRefreshOrderTest {
             assertThat(reads.get()).isEqualTo(3);
             assertThat(service.versions(MONTH,SalesReportScopeReceipt.Scope.PERSONAL,null,20).items()).containsExactly(current);
         }finally{releaseOld.countDown();pool.shutdownNow();}
+    }
+
+    @Test void incomingEventDuringFirstReadRechecksBeforeBindingNewScope()throws Exception {
+        var scope=scope();var repo=storage();long at=Instant.now().toEpochMilli();
+        var old=facts(false,at);var latest=facts(true,at+1);
+        var oldInFlight=new CountDownLatch(1);var releaseOld=new CountDownLatch(1);var reads=new AtomicInteger();
+        var access=new SalesReportAccess(){
+            public SalesReportScopeReceipt authorize(String period,SalesReportScopeReceipt.Scope target){return scope;}
+            public RegisteredRead readRegistered(String ref,String key,String month){throw new AssertionError("未登记的报告不能被后台读取");}
+            public SalesReportFacts.Reply read(SalesReportScopeReceipt ignored){
+                if(reads.getAndIncrement()==0){
+                    oldInFlight.countDown();
+                    try{if(!releaseOld.await(10,TimeUnit.SECONDS))throw new AssertionError("等待超时");}
+                    catch(InterruptedException e){throw new AssertionError(e);}
+                    return old;
+                }return latest;
+            }
+        };
+        var service=new SalesReportService(access,repo);
+        var pool=Executors.newSingleThreadExecutor();
+        try{
+            var delayed=pool.submit(()->service.current(MONTH,SalesReportScopeReceipt.Scope.PERSONAL));
+            assertThat(oldInFlight.await(10,TimeUnit.SECONDS)).isTrue();
+            var event=SalesReportEventTestFixtures.event(com.bkanent.common.sales.SalesBusinessEvent.Kind.CANCELLED,1L,List.of(MONTH),
+                    List.of(com.bkanent.common.sales.SalesBusinessEvent.companyRoute(1),com.bkanent.common.sales.SalesBusinessEvent.personalRoute(1,101)));
+            assertThat(SalesReportEventTestFixtures.receive(repo,event,()->{})).isEqualTo(org.apache.rocketmq.client.consumer.listener.ConsumeConcurrentlyStatus.CONSUME_SUCCESS);
+            // 该范围尚未登记，事件已消费也不能让迟到的首次旧读取成为最新报告。
+            new SalesReportRefreshWorker(access,repo).refreshDue();
+            releaseOld.countDown();var first=delayed.get(10,TimeUnit.SECONDS);
+            assertThat(reads.get()).isEqualTo(2);assertThat(first.metrics().signedCount()).isZero();assertThat(first.version()).isEqualTo(1);
+            assertThat(service.versions(MONTH,SalesReportScopeReceipt.Scope.PERSONAL,null,20).items()).containsExactly(first);
+        }finally{releaseOld.countDown();pool.shutdownNow();}
+        System.out.println("SALES32_EVENT_NEW_REGISTRATION_CONCURRENT_SOURCE_RECHECK_OK");
     }
 }

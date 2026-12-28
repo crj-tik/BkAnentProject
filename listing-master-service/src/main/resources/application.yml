@@ -49,6 +49,12 @@ dubbo:
     protocol: dubbo
 
 listing:
+  sales-events:
+    enabled: ${LISTING_SALES_EVENTS_ENABLED:false}
+    namesrv: ${LISTING_SALES_EVENTS_NAMESRV:}
+    producer-group: ${LISTING_SALES_EVENTS_PRODUCER_GROUP:listing-sales-events-v1}
+    dispatch-delay-ms: ${LISTING_SALES_EVENTS_DISPATCH_DELAY_MS:1000}
+    recovery-delay-ms: ${LISTING_SALES_COMPANY_RECOVERY_DELAY_MS:2000}
   sales-report:
     projection-enabled: ${LISTING_SALES_REPORT_PROJECTION_ENABLED:false}
     platform-public-key: ${PLATFORM_SALES_AUTH_PUBLIC_KEY:}

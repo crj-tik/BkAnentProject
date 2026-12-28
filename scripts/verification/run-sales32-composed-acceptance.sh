@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 三域真实签名契约复核，仅合成数据、环回 Dubbo、各域隔离 H2；不运行目标数据库或外部服务。
+# 三域真实签名和经营事件复核：原生环回 Dubbo、隔离 H2、生产 MQ 适配器受控 transport。未连接真实 Broker。
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 if [ "${SALES32_SKIP_BUILD:-0}" != 1 ]; then
@@ -31,10 +31,11 @@ if [ -z "$cp_value" ]; then echo 'Missing classpath from real reactor tests' >&2
 "${JAVA_HOME:+$JAVA_HOME/bin/}javac" -encoding UTF-8 -parameters -cp "$cp_value" -d "$work" scripts/verification/fixtures/sales32/*.java
 # Auth's existing repository fixture and Listing's DDL fixture resolve migrations relative to the module working directory.
 cd auth-service
-DUBBO_IP_TO_BIND=::1 DUBBO_IP_TO_REGISTRY=::1 timeout 120s "${JAVA_HOME:+$JAVA_HOME/bin/}java" \
+DUBBO_IP_TO_BIND=::1 DUBBO_IP_TO_REGISTRY=::1 timeout 150s "${JAVA_HOME:+$JAVA_HOME/bin/}java" \
     -XX:ActiveProcessorCount=2 -Xmx1200m -cp "$work:$cp_value" com.bkanent.business.sales.SalesReportComposedAcceptance \
     | tee "$work/result.log"
-if ! grep -qx 'SALES32_NATIVE_AUTH_LISTING_PLATFORM_SIGNED_MONTH_REPORT_SCOPE_VERSIONS_RANK_OK' "$work/result.log" ||
-    ! grep -qx 'SALES32_REGISTERED_NATIVE_SCHEDULED_ORIGINAL_MONTH_REFRESH_RACE_AND_DENIAL_OK' "$work/result.log"; then
+if ! grep -qx 'SALES32_EVENT_NATIVE_AUTH_LISTING_PLATFORM_ORIGINAL_MONTH_RECOVERY_SCOPE_OK' "$work/result.log" ||
+    ! grep -qx 'SALES32_EVENT_CONTROLLED_TRANSPORT_ACK_REDELIVERY_OUT_OF_ORDER_NO_IDLE_SCAN_OK' "$work/result.log" ||
+    ! grep -qx 'SALES32_SOURCE_RECOVERED_REAL_SIGNED_LEGACY_AND_ORIGINAL_MONTH_EVENT_OK' "$work/result.log"; then
     echo 'Actual composed acceptance did not finish every assertion' >&2; exit 1
 fi

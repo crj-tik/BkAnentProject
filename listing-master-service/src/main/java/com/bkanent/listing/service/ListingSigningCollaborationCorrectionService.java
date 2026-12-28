@@ -348,6 +348,7 @@ public class ListingSigningCollaborationCorrectionService {
             if (dayProof != null) source.recordInRevision(dayProof, frozenTarget, actor.user(), actor.broker(), actor.company(), in.requestId());
             boolean commissionRevised=commissionTerms!=null&&commissionTerms.recordCorrection(listing,signing.toString(),state.hold(),
                     result.registrationRevision(),proposal.price(),hash,result.recordedAt().toEpochMilli());
+            emitSales(com.bkanent.common.sales.SalesBusinessEvent.Kind.SIGNING_CORRECTED,signing.toString(),result.eventId(),result.recordedAt().toEpochMilli());
             requireResubmitOperations();
             requireResubmitProof(current.state(), proof.grant().receipt(), proof.expiresAt());
             if(commissionRevised&&dayProof!=null)source.requireCurrent(dayProof,frozenTarget);
@@ -683,4 +684,10 @@ public class ListingSigningCollaborationCorrectionService {
     private record Confirmed(String request, String snapshotHash, long profile, String attestation, long identityRevision, long at) {}
     private record Proposal(UUID id, long version, byte[] hash, long signedAt, BigDecimal price, long proposedAt,
                             String evidence, String reason) {}
+    private ListingSalesEventOutbox salesEvents;
+    @org.springframework.beans.factory.annotation.Autowired
+    void bindSalesEvents(ListingSalesEventOutbox value){salesEvents=value;}
+    private void emitSales(com.bkanent.common.sales.SalesBusinessEvent.Kind kind,String signing,String fact,long recorded){
+        if(salesEvents!=null)salesEvents.append(kind,signing,fact,recorded);
+    }
 }

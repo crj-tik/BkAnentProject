@@ -350,6 +350,7 @@ public final class ListingCommissionService {
             } catch(org.springframework.dao.DuplicateKeyException conflict){throw conflict();}
             if(jdbc.update("UPDATE listing_commission_side SET version_no=?,status=? WHERE commission_id=? AND version_no=? AND status=? AND data_hash=?",
                     version+1,to,row.id(),version,from,dataHash)!=1)throw conflict();
+            if(CONFIRMED.equals(to))emitSales(com.bkanent.common.sales.SalesBusinessEvent.Kind.COMMISSION_CONFIRMED,row.signing(),decisionId,now);
             scope(operation,!REVIEW.equals(operation));
             if(REVIEW.equals(operation))manager.requireCurrent(managerProof,row.target(),handler);
             if(!Objects.equals(handler,current(load(id,false),false)))throw denied();
@@ -569,4 +570,10 @@ public final class ListingCommissionService {
     private static AuthzException invalid(){return new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);}
     private static AuthzException denied(){return new AuthzException(AuthzErrorCode.PERMISSION_DENIED);}
     private static AuthzException conflict(){return new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);}
+    private ListingSalesEventOutbox salesEvents;
+    @org.springframework.beans.factory.annotation.Autowired
+    void bindSalesEvents(ListingSalesEventOutbox value){salesEvents=value;}
+    private void emitSales(com.bkanent.common.sales.SalesBusinessEvent.Kind kind,String signing,String fact,long recorded){
+        if(salesEvents!=null)salesEvents.append(kind,signing,fact,recorded);
+    }
 }

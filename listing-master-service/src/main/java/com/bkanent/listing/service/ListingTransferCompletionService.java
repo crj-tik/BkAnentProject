@@ -178,6 +178,7 @@ public class ListingTransferCompletionService {
             ListingTransferAuthorityHistory.record(jdbc,ListingTransferAuthorityHistory.Action.COMPLETE,receipt.completionId(),listing,id,now);
             // 实际办结事件同事务生成两侧账；重复旧回执不再生成，后续确认才进入业绩。
             if(commission!=null)commission.recordCompletion(listing,id,receipt.completionId());
+            emitSales(com.bkanent.common.sales.SalesBusinessEvent.Kind.TRANSFER_COMPLETED,id,receipt.completionId(),now);
             return receipt;
         }));
     }
@@ -312,6 +313,7 @@ public class ListingTransferCompletionService {
                 authorizeLegacy(listing, signing, owner);
             }
             ListingTransferAuthorityHistory.record(jdbc,ListingTransferAuthorityHistory.Action.TERMINATE,key,listing,id,now);
+            emitSales(com.bkanent.common.sales.SalesBusinessEvent.Kind.TERMINATED,id,key,now);
             return new TerminationReceipt(key, listing, id, approval, hold, revision + 1, actor, reason,
                     Instant.ofEpochMilli(now), "TERMINATED_BEFORE_COMPLETION");
         }));
@@ -403,4 +405,10 @@ public class ListingTransferCompletionService {
                                 long returnedByUserId, String reason, Instant returnedAt, String originalStatus) { }
     public record Receipt(String completionId, long listingId, String signingId, String submissionId, long evidenceRevision,
                           Instant transferredAt, Instant confirmedAt, String originalStatus) { }
+    private ListingSalesEventOutbox salesEvents;
+    @org.springframework.beans.factory.annotation.Autowired
+    void bindSalesEvents(ListingSalesEventOutbox value){salesEvents=value;}
+    private void emitSales(com.bkanent.common.sales.SalesBusinessEvent.Kind kind,String signing,String fact,long recorded){
+        if(salesEvents!=null)salesEvents.append(kind,signing,fact,recorded);
+    }
 }

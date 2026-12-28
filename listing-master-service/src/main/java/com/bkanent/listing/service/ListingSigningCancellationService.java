@@ -92,6 +92,7 @@ public class ListingSigningCancellationService {
             }
             if(waitlist==null)ListingSigningWaitlist.failIfDisabledWithActiveOrders(jdbc,listingId);
             if(waitlist!=null)waitlist.afterOriginalReleased(listingId,UUID.fromString(id));
+            emitSales(com.bkanent.common.sales.SalesBusinessEvent.Kind.CANCELLED,signing,id,cancelledMs);
             authorizeLocked(listingId, signingId, owner);
             return new Receipt(id, listingId, signing, hold, expected + 1, Instant.ofEpochMilli(cancelledMs), "CANCELLED");
         }));
@@ -127,4 +128,10 @@ public class ListingSigningCancellationService {
     public record Receipt(String cancellationId, long listingId, String signingId, String releasedHoldId,
                           long registrationRevision, Instant cancelledAt, String status) { }
     private record Stored(Receipt receipt, byte[] hash) { }
+    private ListingSalesEventOutbox salesEvents;
+    @org.springframework.beans.factory.annotation.Autowired
+    void bindSalesEvents(ListingSalesEventOutbox value){salesEvents=value;}
+    private void emitSales(com.bkanent.common.sales.SalesBusinessEvent.Kind kind,String signing,String fact,long recorded){
+        if(salesEvents!=null)salesEvents.append(kind,signing,fact,recorded);
+    }
 }
