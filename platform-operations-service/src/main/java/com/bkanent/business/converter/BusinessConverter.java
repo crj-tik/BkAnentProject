@@ -73,6 +73,7 @@ public class BusinessConverter {
     }
 
     public StoreDashboardResponse toDashboard(StoreDashboardSnapshotEntity entity) {
+        if(entity==null)return null;
         return new StoreDashboardResponse(
                 entity.getStoreName(),
                 entity.getRegionName(),

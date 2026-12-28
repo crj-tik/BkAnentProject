@@ -16,7 +16,8 @@ paths:
   /platform-operations/analytics/kpis/monthly:
     get:
       operationId: listMonthlyKpis
-      summary: 查询月度 KPI
+      summary: 旧口径历史资料：查询月度 KPI
+      description: 仅 LEGACY_HISTORY_ONLY 旧资料，缺值为未知，不属于新版正式月报或排行。
       parameters:
         - $ref: '#/components/parameters/month'
       responses:
@@ -26,7 +27,8 @@ paths:
   /platform-operations/analytics/workloads/daily:
     get:
       operationId: listDailyWorkloads
-      summary: 查询员工日工作量
+      summary: 旧口径历史资料：查询员工日工作量
+      description: 仅 LEGACY_HISTORY_ONLY 旧资料，缺值为未知，不属于新版正式月报或排行。
       parameters:
         - name: statDate
           in: query
@@ -39,7 +41,8 @@ paths:
   /platform-operations/analytics/kpis/assessments:
     get:
       operationId: calculateKpiAssessments
-      summary: 查询月度 KPI 考核指标
+      summary: 旧口径历史资料：查询月度 KPI 考核指标
+      description: 仅 LEGACY_HISTORY_ONLY 旧资料，缺值为未知，不属于新版正式月报或排行。
       parameters:
         - $ref: '#/components/parameters/month'
       responses:
@@ -49,7 +52,8 @@ paths:
   /platform-operations/analytics/rankings:
     get:
       operationId: listRankings
-      summary: 查询经营排行榜
+      summary: 旧口径历史资料：查询经营排行榜
+      description: 仅 LEGACY_HISTORY_ONLY 旧资料，缺值为未知，不属于新版正式月报或排行。
       parameters:
         - $ref: '#/components/parameters/month'
         - name: scope
@@ -67,17 +71,19 @@ paths:
   /platform-operations/analytics/rankings/rebuild:
     post:
       operationId: rebuildRankings
-      summary: 重建指定月份排行榜
+      summary: 已关闭旧排行榜重建
+      deprecated: true
       parameters:
         - $ref: '#/components/parameters/month'
       responses:
-        '200': { $ref: '#/components/responses/Success' }
+        '410': { description: LEGACY_HISTORY_READ_ONLY；仅保留原历史数据和缓存 }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
   /platform-operations/analytics/listing-turnover-report:
     get:
       operationId: listListingTurnoverReports
-      summary: 查询房源流转效率
+      summary: 旧口径历史资料：查询房源流转效率
+      description: 仅 LEGACY_HISTORY_ONLY 旧资料，缺值为未知，不属于新版正式月报或排行。
       parameters:
         - $ref: '#/components/parameters/month'
       responses:
@@ -87,7 +93,8 @@ paths:
   /platform-operations/analytics/store-dashboard:
     get:
       operationId: getStoreDashboard
-      summary: 查询门店经营看板
+      summary: 旧口径历史资料：查询门店经营看板
+      description: 仅 LEGACY_HISTORY_ONLY 旧资料，缺值为未知，不属于新版正式月报或排行。
       parameters:
         - name: storeName
           in: query
@@ -100,7 +107,8 @@ paths:
   /platform-operations/analytics/big-dashboard:
     get:
       operationId: getBigDashboard
-      summary: 查询经营汇总看板
+      summary: 旧口径历史资料：查询经营汇总看板
+      description: 仅 LEGACY_HISTORY_ONLY 旧资料，缺值为未知，不属于新版正式月报或排行。
       parameters:
         - $ref: '#/components/parameters/month'
         - name: startDate
@@ -123,6 +131,115 @@ paths:
         '200': { $ref: '#/components/responses/Success' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
+  /platform-operations/analytics/sales-reports/v1/months/{month}:
+    get:
+      operationId: getAuthoritativeSalesMonth
+      summary: 新版真实经营月报
+      description: 当前签名授权和真实来源；自动登记该确切原月投影，不接受人员、门店或公司参数。
+      parameters:
+        - $ref: '#/components/parameters/salesMonth'
+        - $ref: '#/components/parameters/salesScope'
+      responses:
+        '200': { $ref: '#/components/responses/SalesReportSuccess' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /platform-operations/analytics/sales-reports/v1/months/{month}/refresh:
+    post:
+      operationId: refreshAuthoritativeSalesMonth
+      summary: 幂等刷新确切原月报告
+      parameters:
+        - $ref: '#/components/parameters/salesMonth'
+        - $ref: '#/components/parameters/salesScope'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [requestId]
+              properties:
+                requestId: { type: string, minLength: 1, maxLength: 96 }
+      responses:
+        '200': { $ref: '#/components/responses/SalesReportSuccess' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /platform-operations/analytics/sales-reports/v1/months/{month}/versions:
+    get:
+      operationId: listAuthoritativeSalesMonthVersions
+      summary: 当前获权范围的旧报告分页
+      parameters:
+        - $ref: '#/components/parameters/salesMonth'
+        - $ref: '#/components/parameters/salesScope'
+        - name: before
+          in: query
+          schema: { type: integer, minimum: 1, format: int64 }
+        - $ref: '#/components/parameters/salesLimit'
+      responses:
+        '200':
+          description: 不可变旧版按版本降序
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SalesSuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        required: [items, nextBefore]
+                        properties:
+                          items: { type: array, items: { $ref: '#/components/schemas/SalesReportSnapshot' } }
+                          nextBefore: { type: [string, 'null'] }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /platform-operations/analytics/sales-reports/v1/months/{month}/versions/{version}:
+    get:
+      operationId: readAuthoritativeSalesMonthVersion
+      summary: 当前获权范围的精确旧报告
+      parameters:
+        - $ref: '#/components/parameters/salesMonth'
+        - $ref: '#/components/parameters/salesScope'
+        - name: version
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1, format: int64 }
+      responses:
+        '200': { $ref: '#/components/responses/SalesReportSuccess' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { description: 当前范围没有此版 }
+  /platform-operations/analytics/sales-reports/v1/rankings:
+    get:
+      operationId: listAuthoritativeStoreRanking
+      summary: 当前真实同店正式排行
+      parameters:
+        - $ref: '#/components/parameters/month'
+        - name: metric
+          in: query
+          schema: { type: string, enum: [CONFIRMED_COMMISSION, COMPLETED_COUNT, SIGNED_AMOUNT, SIGNED_COUNT], default: CONFIRMED_COMMISSION }
+        - name: before
+          in: query
+          schema: { type: string }
+        - $ref: '#/components/parameters/salesLimit'
+      responses:
+        '200':
+          description: 全范围实算再分页；无明细钻取及未知值不排名
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SalesSuccessEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/SalesRankPage' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
   /platform-operations/reviews:
     get:
       operationId: listReviews
@@ -539,6 +656,20 @@ components:
       bearerFormat: JWT
       description: Auth 登录签发的访问令牌，由 Gateway 校验；不要提交内部签名授权头。
   parameters:
+    salesMonth:
+      name: month
+      in: path
+      required: true
+      schema: { type: string, pattern: '^[1-9][0-9]{3}-(0[1-9]|1[0-2])$' }
+    salesScope:
+      name: scope
+      in: query
+      required: true
+      schema: { type: string, enum: [PERSONAL, STORE, COMPANY] }
+    salesLimit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100, default: 25 }
     month:
       name: month
       in: query
@@ -555,6 +686,84 @@ components:
       required: true
       schema: { type: string }
   schemas:
+    SalesSuccessEnvelope:
+      type: object
+      required: [success, code, message, data]
+      properties:
+        success: { type: boolean, const: true }
+        code: { type: string }
+        message: { type: string }
+    SalesMetrics:
+      type: object
+      required: [signedCount, signedAmountYuan, completedCount, confirmedCommissionYuan]
+      properties:
+        signedCount: { type: [integer, 'null'], minimum: 0 }
+        signedAmountYuan: { type: [string, 'null'], pattern: '^[0-9]+[.][0-9]{2}$' }
+        completedCount: { type: [integer, 'null'], minimum: 0 }
+        confirmedCommissionYuan: { type: [string, 'null'], pattern: '^[0-9]+[.][0-9]{2}$' }
+    SalesReportSnapshot:
+      type: object
+      required: [reportId, month, scope, scopeRef, version, ruleVersion, calculatedAt, factWatermark, metrics, unknownReasons, changeRefs]
+      properties:
+        reportId: { type: string, format: uuid }
+        previousReportRef: { type: [string, 'null'] }
+        month: { type: string }
+        scope: { type: string, enum: [PERSONAL, STORE, COMPANY] }
+        scopeRef: { type: string }
+        currentStoreRef: { type: [string, 'null'] }
+        version: { type: integer, minimum: 1 }
+        ruleVersion: { type: integer }
+        calculatedAt: { type: string, format: date-time }
+        factWatermark: { type: string, pattern: '^[a-f0-9]{64}$' }
+        metrics: { $ref: '#/components/schemas/SalesMetrics' }
+        currentStoreMetrics: { anyOf: [{ $ref: '#/components/schemas/SalesMetrics' }, { type: 'null' }] }
+        otherStoreMetrics: { anyOf: [{ $ref: '#/components/schemas/SalesMetrics' }, { type: 'null' }] }
+        unknownReasons: { type: array, items: { type: string } }
+        changeRefs:
+          type: array
+          items:
+            type: object
+            properties:
+              dealRef: { type: string }
+              beforeHash: { type: [string, 'null'] }
+              afterHash: { type: [string, 'null'] }
+              endKind: { type: string, enum: [NONE, CANCELLED, TERMINATED, VOIDED, SOURCE_UNKNOWN] }
+              endRef: { type: [string, 'null'] }
+              completionRef: { type: [string, 'null'] }
+              registrationRevision: { type: integer }
+              factsRevision: { type: integer }
+              confirmedCommissionRefs:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    feeSide: { type: string, enum: [BUYER, SELLER] }
+                    commissionId: { type: string }
+                    version: { type: integer }
+                    confirmationRef: { type: string }
+                    confirmedAt: { type: string, format: date-time }
+    SalesRankPage:
+      type: object
+      required: [month, scopeRef, metric, ruleVersion, calculatedAt, factWatermark, unknownReasons, items, nextBefore]
+      properties:
+        month: { type: string }
+        scopeRef: { type: string }
+        metric: { type: string, enum: [CONFIRMED_COMMISSION, COMPLETED_COUNT, SIGNED_AMOUNT, SIGNED_COUNT] }
+        ruleVersion: { type: integer }
+        calculatedAt: { type: string, format: date-time }
+        factWatermark: { type: string }
+        unknownReasons: { type: array, items: { type: string } }
+        items:
+          type: array
+          items:
+            type: object
+            required: [employeeRef, displayName, rank, metrics]
+            properties:
+              employeeRef: { type: string }
+              displayName: { type: string }
+              rank: { type: [integer, 'null'] }
+              metrics: { $ref: '#/components/schemas/SalesMetrics' }
+        nextBefore: { type: [string, 'null'] }
     ApiResponse:
       type: object
       required: [success, code, message, data]
@@ -654,6 +863,16 @@ components:
                 properties:
                   contentHash: { type: string, pattern: '^[a-f0-9]{64}$' }
   responses:
+    SalesReportSuccess:
+      description: 正式报告；未知指标显式 null，不读旧资料补齐
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/SalesSuccessEnvelope'
+              - type: object
+                properties:
+                  data: { $ref: '#/components/schemas/SalesReportSnapshot' }
     Success:
       description: 请求成功；业务结果位于统一 ApiResponse.data。
       content:

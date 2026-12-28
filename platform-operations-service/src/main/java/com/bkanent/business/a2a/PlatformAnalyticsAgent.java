@@ -47,7 +47,7 @@ public class PlatformAnalyticsAgent {
                 .name("platform-operations-analytics")
                 .description("经营指标查询、分析和排名")
                 .model(chatModel)
-                .systemPrompt(properties.getSystemPrompt())
+                .systemPrompt(properties.getSystemPrompt()+"\n现有经营工具只提供 LEGACY_HISTORY_ONLY 旧口径历史资料；不得用其推算或宣称新版签约、成交、佣金或正式排名。新版报告从已授权经营工作台查看，暂不由此入口代办；缺值为未知。")
                 .tools(tools)
                 .hooks(memoryHook)
                 .interceptors(new com.bkanent.common.a2a.A2aAuthenticationToolInterceptor(), new A2aSupervisorContextInterceptor(),

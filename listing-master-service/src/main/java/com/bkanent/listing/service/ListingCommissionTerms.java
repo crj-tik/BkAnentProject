@@ -96,6 +96,17 @@ public class ListingCommissionTerms {
                 ?Optional.of(f):Optional.empty();
     }
 
+    /** 经营读源复用真实冻结链：签约未审批时也能按当前有效提交事实统计，不回查现时费率。 */
+    Optional<Frozen> forReportedRegistration(long listing,String signing,String hold,long company,long factsRevision) {
+        var chain=rows(signing);
+        if(chain.isEmpty())return Optional.empty();
+        if(!validChain(chain))throw conflict();
+        var last=chain.get(chain.size()-1);var f=last.frozen();
+        if(!last.hold().equals(hold)||f.listingId()!=listing||f.companyId()!=company
+                ||f.factsRevision()!=factsRevision)throw conflict();
+        return Optional.of(f);
+    }
+
     private boolean matchesFacts(Row row) {
         var f=row.frozen();
         var values=jdbc.query("""

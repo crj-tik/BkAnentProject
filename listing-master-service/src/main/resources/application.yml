@@ -49,6 +49,9 @@ dubbo:
     protocol: dubbo
 
 listing:
+  sales-report:
+    projection-enabled: ${LISTING_SALES_REPORT_PROJECTION_ENABLED:false}
+    platform-public-key: ${PLATFORM_SALES_AUTH_PUBLIC_KEY:}
   commission:
     # 仅目标环境的真实单经纪/双经纪登记日店证据齐备时启用冻结。
     freeze-enabled: ${LISTING_COMMISSION_FREEZE_ENABLED:false}

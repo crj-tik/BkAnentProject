@@ -37,6 +37,14 @@ a2a:
     private-key-file: ${SERVICE_IDENTITY_PRIVATE_KEY_FILE:/run/secrets/service-identity.pem}
 
 platform-operations:
+  sales:
+    # 真实跨域权限/事实验签齐备后才启用；不退回旧通用业绩金额。
+    enabled: ${PLATFORM_SALES_REPORT_ENABLED:false}
+    refresh-delay-ms: ${PLATFORM_SALES_REPORT_REFRESH_DELAY_MS:30000}
+    auth-key-id: ${PLATFORM_SALES_AUTH_KEY_ID:platform-sales-report-current}
+    auth-private-key-file: ${PLATFORM_SALES_AUTH_PRIVATE_KEY_FILE:}
+    listing-key-id: ${PLATFORM_SALES_LISTING_KEY_ID:listing-master-service-current}
+    listing-public-key: ${PLATFORM_SALES_LISTING_PUBLIC_KEY:}
   analytics:
     authorization:
       enabled: false

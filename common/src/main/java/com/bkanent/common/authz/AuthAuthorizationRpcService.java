@@ -104,6 +104,12 @@ public interface AuthAuthorizationRpcService {
         throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
     }
 
+    /** 仅新销售月报的当前精确作用域；不签发其他业务域通用代办权限。 */
+    default SalesReportScopeReceipt checkSalesReportScope(SalesReportScopeReceipt.Target target,RequestBinding original,
+            String credentialDigest,AuthzResponse ingress,CallerProof proof) throws AuthzException {
+        throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+    }
+
     default ListingCommissionReviewStoreReceipt checkListingCommissionReviewStore(ListingCommissionReviewStoreReceipt.Target target,
             RequestBinding original,String credentialDigest,AuthzResponse ingress,CallerProof proof) throws AuthzException {
         throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);

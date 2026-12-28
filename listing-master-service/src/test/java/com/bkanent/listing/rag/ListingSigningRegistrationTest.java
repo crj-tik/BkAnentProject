@@ -1,6 +1,10 @@
 package com.bkanent.listing.rag;
 
-import com.bkanent.common.authz.AuthzErrorCode;
+import com.bkanent.common.authz.*;
+import com.bkanent.common.sales.SalesReportFacts;
+import com.bkanent.common.authz.SalesReportScopeReceipt.Scope;
+import com.bkanent.listing.service.ListingSalesFactsService;
+import com.bkanent.listing.rpc.ListingSalesFactsRpcServiceImpl;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzRestExceptionHandler;
 import com.bkanent.common.authz.ListingSigningDraftDayStoreReceipt;
@@ -46,6 +50,7 @@ import org.springframework.core.io.FileSystemResource;
 import org.springframework.http.HttpMethod;
 import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
@@ -387,6 +392,11 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         assertEquals(receipt.path("terminationId"),history.at("/termination/terminationId"));assertEquals("CANCELLED",history.path("registrationStatus").asText());
         assertEquals(0,history.path("materials").size());assertTrue(history.path("completion").isNull());assertEquals(0,count("primary_hold"));
         assertEquals(1,history.path("authorizationHistory").size());assertEquals("TERMINATE",history.at("/authorizationHistory/0/action").asText());
+        var terms=installOldReportTables();
+        var facts=reportFacts(terms,"2026-12",Scope.COMPANY,800,101,null,null,null,List.of());
+        assertEquals(1,facts.facts().size());assertEquals("TERMINATED",facts.facts().get(0).endKind());
+        assertEquals(receipt.path("terminationId").asText(),facts.facts().get(0).endRef());
+        assertNull(facts.facts().get(0).completionRef());assertTrue(facts.facts().get(0).completionFactKnown());
     }
 
     @Test
@@ -627,6 +637,34 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         assertEquals(2,value("SELECT COUNT(*) FROM listing_commission_action"));
         var otherMonth=accepted(fees.perform(signedAs(new byte[0],feeOps,ids,"/listings/commissions/mine/months/2026-12/v1",false,"123",HttpMethod.GET)).andExpect(status().isOk()).andReturn());
         assertEquals("0.00",otherMonth.path("confirmedAmountYuan").asText());
+        var report=reportFacts(terms,"2026-11",Scope.PERSONAL,123,101,41L,882L,1882L,List.of());
+        assertEquals(1,report.facts().size());assertTrue(report.unknownReasons().isEmpty());
+        var fact=report.facts().get(0);assertEquals(signingId,fact.dealId());assertEquals("375.01",fact.contractAmountYuan());
+        assertEquals(Instant.parse("2026-11-16T09:00:00Z").toEpochMilli(),fact.signedAtMs());
+        assertEquals(Instant.parse("2026-11-30T09:00:00Z").toEpochMilli(),fact.completedAtMs());
+        assertEquals(2,fact.sides().size());
+        for(var f:fact.sides()){assertEquals(123L,f.originalActor());assertEquals(1881L,f.storeBusinessId());assertEquals("5.63",f.confirmedAmountYuan());assertEquals(1,jdbc.queryForObject("SELECT COUNT(*) FROM listing_commission_action WHERE decision_id=? AND commission_id=?",Integer.class,f.confirmationRef(),f.commissionId()));}
+        assertTrue(reportFacts(terms,"2026-12",Scope.PERSONAL,123,101,41L,882L,1882L,List.of()).facts().isEmpty());
+        assertTrue(reportFacts(terms,"2026-11",Scope.STORE,700,101,null,882L,1882L,List.of()).facts().isEmpty());
+        assertEquals(1,reportFacts(terms,"2026-11",Scope.STORE,700,101,null,881L,1881L,List.of()).facts().size());
+        assertTrue(reportFacts(terms,"2026-11",Scope.COMPANY,700,102,null,null,null,List.of()).facts().isEmpty());
+        // 发起作废不移除原成交；独立确认后原签约/完成标记作废，但已确认佣金保持。
+        String root=decisionPath(original,"transfer-review")+"/completion/"+completed.path("completionId").asText()+"/void";
+        var reviewer=Map.of("COMPANY",101L);var initiate=List.of("listing.transfer.void.initiate");var review=List.of("listing.transfer.void.confirm");
+        var ready=accepted(signing.perform(signedAs(new byte[0],initiate,reviewer,root,false,"777",HttpMethod.GET)).andExpect(status().isOk()).andReturn());
+        var proposed=accepted(signing.perform(signedAs(json.writeValueAsBytes(Map.of("requestId","report-void","completionDigest",
+                ready.path("completionDigest").asText(),"reason","合成作废")),initiate,reviewer,root,false,"777",HttpMethod.POST)).andExpect(status().isOk()).andReturn());
+        var originalReport=reportFacts(terms,"2026-11",Scope.COMPANY,700,101,null,null,null,List.of());
+        var beforeVoid=originalReport.facts().get(0);
+        assertEquals("NONE",beforeVoid.endKind());
+        signing.perform(signedAs(json.writeValueAsBytes(Map.of("requestId","report-void-confirm","completionDigest",ready.path("completionDigest").asText(),
+                "proposalDigest",proposed.path("proposalDigest").asText())),review,reviewer,root+"/"+proposed.path("proposalId").asText()+"/confirm",false,"776",HttpMethod.POST))
+                .andExpect(status().isOk());
+        var afterVoid=reportFacts(terms,"2026-11",Scope.COMPANY,700,101,null,null,null,List.of());
+        assertEquals(1,afterVoid.facts().size());var ended=afterVoid.facts().get(0);assertEquals("VOIDED",ended.endKind());assertTrue(ended.completionVoided());
+        assertEquals(beforeVoid.completedAtMs(),ended.completedAtMs());assertEquals(beforeVoid.signedAtMs(),ended.signedAtMs());
+        assertEquals(beforeVoid.sides(),ended.sides());assertTrue(afterVoid.unknownReasons().isEmpty());
+        assertEquals(originalReport.projectionRef(),afterVoid.projectionRef());assertNotEquals(originalReport.sourceWatermark(),afterVoid.sourceWatermark());
         System.out.println("SIGNED_SINGLE_COMMISSION_TERMS_FREEZE_CORRECTION_APPROVED_TRANSFER_AND_TWO_CONFIRMATIONS_OK");
     }
 
@@ -671,7 +709,79 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
             assertEquals(buying?1:2,value("SELECT COUNT(*) FROM listing_commission_side WHERE status='CONFIRMED'"));
         }
         assertEquals(2,value("SELECT COUNT(*) FROM listing_commission_action"));
+        var report=reportFacts(terms,"2026-12",Scope.COMPANY,700,101,null,null,null,List.of());
+        assertEquals(1,report.facts().size());assertEquals(2,report.facts().get(0).sides().size());
+        assertTrue(report.unknownReasons().isEmpty());
+        var ownerSide=reportFacts(terms,"2026-12",Scope.PERSONAL,123,101,999L,882L,1882L,List.of()).facts().get(0).sides();
+        assertEquals(1,ownerSide.size());assertEquals("SELLER",ownerSide.get(0).feeSide());assertEquals(41L,ownerSide.get(0).originalBroker());
+        var branch=reportFacts(terms,"2026-12",Scope.STORE,700,101,null,983L,1983L,List.of()).facts().get(0);
+        assertEquals(1,branch.sides().size());assertEquals("BUYER",branch.sides().get(0).feeSide());
+        var rank=reportFacts(terms,"2026-12",Scope.RANKING_STORE,700,101,null,983L,1983L,
+                List.of(new SalesReportScopeReceipt.Member(456L,777L,"合成经纪人")));
+        assertEquals(1,rank.facts().size());assertEquals(456L,rank.facts().get(0).sides().get(0).originalActor());
         System.out.println("ACTUAL_SIGNED_DUAL_TRADE_COMPLETION_AND_INDEPENDENT_BUYER_SELLER_CONFIRMATIONS_OK");
+    }
+
+    private SalesReportFacts.Reply reportFacts(com.bkanent.listing.service.ListingCommissionTerms terms,String month,Scope scope,long actor,
+            long company,Long broker,Long org,Long store,List<SalesReportScopeReceipt.Member> members) throws Exception {
+        var target=new SalesReportScopeReceipt.Target(month,scope);
+        var identities=new java.util.HashMap<String,Long>();identities.put("COMPANY",company);
+        if(broker!=null)identities.put("BROKER",broker);
+        if(org!=null){identities.put("ORG_STORE",org);identities.put("STORE",store);}
+        var wire=signedFor("platform-operations-service",new byte[0],List.of(target.operation()),identities,
+                "/platform-operations/analytics/sales-reports/v1/months/"+month,false,Long.toString(actor),HttpMethod.GET)
+                .buildRequest(new org.springframework.mock.web.MockServletContext());
+        var original=AuthzWireCodec.decodeBinding(wire.getHeader(AuthzTransportHeaders.REQUEST_BINDING_HEADER));
+        var auth=AuthzWireCodec.decodeResponse(wire.getHeader(AuthzTransportHeaders.RESPONSE_HEADER));
+        var pair=java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var listingPair=java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var now=Instant.now();
+        String platformKey="platform-sales-report-current";
+        var proof=AuthzSignature.sign(new CallerProof("platform-operations-service","auth-service",AuthzRpcOperation.CHECK_SALES_REPORT_SCOPE,
+                UUID.randomUUID().toString(),SalesReportScopeReceipt.callerHash(target,auth,original),original.nonce(),
+                now.getEpochSecond(),now.plusSeconds(4).getEpochSecond(),AuthzContract.ALGORITHM,platformKey,null),pair.getPrivate());
+        var receipt=SalesReportScopeReceipt.issue(target,auth,original,proof,actor,company,broker,org,store,members,1,0,now,
+                proof.expiresAtEpochSecond(),KEY_ID,authority.getPrivate());
+        var sourceProof=AuthzSignature.sign(new CallerProof("platform-operations-service","listing-master-service",AuthzRpcOperation.READ_LISTING_SALES_FACTS,
+                UUID.randomUUID().toString(),receipt.digest(),original.nonce(),now.getEpochSecond(),receipt.expiresAtEpochSecond(),
+                AuthzContract.ALGORITHM,platformKey,null),pair.getPrivate());
+        var props=new ListingAuthorizationProperties();props.setAuthorityPublicKeys(Map.of(KEY_ID,ServiceIdentityCrypto.encodePublicKey(authority.getPublic())));
+        var keyFile=Files.createTempFile("sales-report-listing-test-", ".key");
+        try{
+            Files.writeString(keyFile,"-----BEGIN PRIVATE KEY-----\n"+java.util.Base64.getEncoder().encodeToString(listingPair.getPrivate().getEncoded())+"\n-----END PRIVATE KEY-----\n");
+            var factService=new ListingSalesFactsService(jdbc,tx.getTransactionManager(),terms);
+            var provider=new ListingSalesFactsRpcServiceImpl(factService,props,
+                    ServiceIdentityCrypto.encodePublicKey(pair.getPublic()),"listing-test",keyFile.toString());
+            new ResourceDatabasePopulator(new FileSystemResource(Path.of("../sql/migrations/20261228_listing_sales_report_projection.sql"))).execute(jdbc.getDataSource());
+            ReflectionTestUtils.setField(provider,"projectionEnabled",true);
+            var r=provider.read(receipt,sourceProof);
+            if(scope==Scope.RANKING_STORE)assertNull(r.projectionRef());
+            else{
+                assertNotNull(r.projectionRef());
+                assertEquals(r.projectionRef(),provider.read(receipt,sourceProof).projectionRef());
+                var at=Instant.now();
+                var machine=AuthzSignature.sign(new CallerProof("platform-operations-service","listing-master-service",AuthzRpcOperation.READ_LISTING_SALES_REPORT_PROJECTION,
+                        UUID.randomUUID().toString(),SalesReportFacts.projectionRequestHash(r.projectionRef()),original.nonce(),at.getEpochSecond(),at.plusSeconds(4).getEpochSecond(),
+                        AuthzContract.ALGORITHM,platformKey,null),pair.getPrivate());
+                var refreshed=provider.refreshRegistered(r.projectionRef(),machine);
+                SalesReportFacts.verifyRegistered(refreshed,r.projectionRef(),r.scopeKey(),month,machine,Map.of("listing-test",listingPair.getPublic()),Instant.now());
+                assertEquals(r.sourceWatermark(),refreshed.sourceWatermark());
+                assertThrows(com.bkanent.common.rag.RagException.class,()->provider.refreshRegistered(UUID.randomUUID().toString(),machine));
+                assertThrows(com.bkanent.common.rag.RagException.class,()->provider.refreshRegistered(r.projectionRef(),sourceProof));
+                String absent=UUID.randomUUID().toString();
+                var missing=AuthzSignature.sign(new CallerProof("platform-operations-service","listing-master-service",AuthzRpcOperation.READ_LISTING_SALES_REPORT_PROJECTION,
+                        UUID.randomUUID().toString(),SalesReportFacts.projectionRequestHash(absent),original.nonce(),at.getEpochSecond(),at.plusSeconds(4).getEpochSecond(),
+                        AuthzContract.ALGORITHM,platformKey,null),pair.getPrivate());
+                assertThrows(com.bkanent.common.rag.RagException.class,()->provider.refreshRegistered(absent,missing));
+                ReflectionTestUtils.setField(provider,"projectionEnabled",false);
+                assertThrows(com.bkanent.common.rag.RagException.class,()->provider.refreshRegistered(r.projectionRef(),machine));
+                ReflectionTestUtils.setField(provider,"projectionEnabled",true);
+            }
+            SalesReportFacts.verify(r,receipt,Map.of("listing-test",listingPair.getPublic()),Instant.now());
+            assertThrows(com.bkanent.common.rag.RagException.class,()->provider.read(receipt,proof));
+            assertThrows(RuntimeException.class,()->SalesReportFacts.verify(r,receipt,Map.of("listing-test",pair.getPublic()),Instant.now()));
+            return r;
+        }finally{Files.deleteIfExists(keyFile);}
     }
 
     @Test
@@ -690,6 +800,23 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         assertEquals(0, value("SELECT COUNT(*) FROM listing_signing_single_submission_day_store_origin"));
         assertEquals(1, count("registration"));
         assertEquals(1, count("primary_hold"));
+        new ResourceDatabasePopulator(new FileSystemResource(Path.of("../sql/migrations/20261228_listing_commission_terms.sql")),
+                new FileSystemResource(Path.of("../sql/migrations/20261228_listing_commission_ledger.sql"))).execute(jdbc.getDataSource());
+        var terms=new com.bkanent.listing.service.ListingCommissionTerms(jdbc);
+        var legacy=reportFacts(terms,"2026-12",Scope.PERSONAL,123,101,41L,882L,1882L,List.of());
+        assertEquals(1,legacy.facts().size());assertTrue(legacy.facts().get(0).signingFactKnown());
+        assertNull(legacy.facts().get(0).sides().get(0).feeSide());assertNull(legacy.facts().get(0).sides().get(0).storeBusinessId());
+        assertTrue(legacy.unknownReasons().contains("STORE_ATTRIBUTION_SOURCE_UNKNOWN"));
+        var byStore=reportFacts(terms,"2026-12",Scope.STORE,800,101,null,881L,1881L,List.of());
+        assertTrue(byStore.facts().isEmpty());assertTrue(byStore.unknownReasons().contains("SIGNED_COUNT_SOURCE_UNKNOWN"));
+        assertTrue(byStore.unknownReasons().contains("SIGNED_AMOUNT_SOURCE_UNKNOWN"));
+        var noCompany=reportFacts(terms,"2026-12",Scope.COMPANY,800,101,null,null,null,List.of());
+        assertEquals(1,noCompany.facts().size());assertEquals("320.25",noCompany.facts().get(0).contractAmountYuan());
+        // 合成无公司历史只能使覆盖未知，不能把明细重新推给今天的公司。
+        jdbc.update("UPDATE listing_signing_registration SET registered_company_id=NULL");
+        var unresolved=reportFacts(terms,"2026-12",Scope.COMPANY,800,101,null,null,null,List.of());
+        assertTrue(unresolved.facts().isEmpty());assertTrue(unresolved.unknownReasons().contains("SIGNED_COUNT_SOURCE_UNKNOWN"));
+        assertFalse(unresolved.unknownReasons().contains("COMPLETED_COUNT_SOURCE_UNKNOWN"));
     }
 
     private void installSingleSubmissionStore() throws Exception {
@@ -2573,6 +2700,20 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
                 .andExpect(status().isForbidden());
         assertEquals(next.path("holdId").asText(), jdbc.queryForObject("SELECT hold_id FROM listing_signing_primary_hold", String.class));
         assertEquals(1, count("cancellation"));
+        var terms=installOldReportTables();
+        var facts=reportFacts(terms,"2026-12",Scope.COMPANY,800,101,null,null,null,List.of());
+        assertEquals(2,facts.facts().size());
+        var cancelled=facts.facts().stream().filter(f->f.dealId().equals(original.path("signingId").asText())).findFirst().orElseThrow();
+        var current=facts.facts().stream().filter(f->f.dealId().equals(next.path("signingId").asText())).findFirst().orElseThrow();
+        assertEquals("CANCELLED",cancelled.endKind());assertEquals(receipt.path("cancellationId").asText(),cancelled.endRef());
+        assertEquals("NONE",current.endKind());assertTrue(current.signingFactKnown());assertTrue(current.completionFactKnown());
+    }
+
+    private com.bkanent.listing.service.ListingCommissionTerms installOldReportTables() throws Exception {
+        installSingleSubmissionStore();
+        new ResourceDatabasePopulator(new FileSystemResource(Path.of("../sql/migrations/20261228_listing_commission_terms.sql")),
+                new FileSystemResource(Path.of("../sql/migrations/20261228_listing_commission_ledger.sql"))).execute(jdbc.getDataSource());
+        return new com.bkanent.listing.service.ListingCommissionTerms(jdbc);
     }
 
     private JsonNode submitForCompany(String seed) throws Exception {

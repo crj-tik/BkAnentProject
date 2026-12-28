@@ -33,40 +33,40 @@ public class BusinessController {
 
     @GetMapping("/kpis/monthly")
     public ApiResponse<List<KpiSummaryDTO>> monthlyKpis(@RequestParam(name = "month") String month) {
-        return ApiResponse.ok(businessAnalyticsService.listMonthlyKpis(month));
+        return history(businessAnalyticsService.listMonthlyKpis(month));
     }
 
     @GetMapping("/workloads/daily")
     public ApiResponse<List<EmployeeDailyWorkloadResponse>> dailyWorkloads(@RequestParam(name = "statDate") String statDate) {
-        return ApiResponse.ok(businessAnalyticsService.listDailyWorkloads(statDate));
+        return history(businessAnalyticsService.listDailyWorkloads(statDate));
     }
 
     @GetMapping("/kpis/assessments")
     public ApiResponse<List<KpiAssessmentResponse>> assessments(@RequestParam(name = "month") String month) {
-        return ApiResponse.ok(businessAnalyticsService.calculateKpiAssessments(month));
+        return history(businessAnalyticsService.calculateKpiAssessments(month));
     }
 
     @GetMapping("/rankings")
     public ApiResponse<List<RankingItemResponse>> rankings(@RequestParam(name = "month") String month,
                                                            @RequestParam(name = "scope") String scope,
                                                            @RequestParam(name = "topN", defaultValue = "10") int topN) {
-        return ApiResponse.ok(businessAnalyticsService.listRankings(month, scope, topN));
+        return history(businessAnalyticsService.listRankings(month, scope, topN));
     }
 
     @PostMapping("/rankings/rebuild")
     public ApiResponse<Void> rebuildRankings(@RequestParam(name = "month") String month) {
         businessAnalyticsService.rebuildRanking(month);
-        return ApiResponse.ok(null);
+        throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.GONE,"LEGACY_HISTORY_READ_ONLY");
     }
 
     @GetMapping("/listing-turnover-report")
     public ApiResponse<List<ListingTurnoverReportResponse>> turnoverReports(@RequestParam(name = "month") String month) {
-        return ApiResponse.ok(businessAnalyticsService.listTurnoverReports(month));
+        return history(businessAnalyticsService.listTurnoverReports(month));
     }
 
     @GetMapping("/store-dashboard")
     public ApiResponse<StoreDashboardResponse> storeDashboard(@RequestParam(name = "storeName") String storeName) {
-        return ApiResponse.ok(businessAnalyticsService.getStoreDashboard(storeName));
+        return history(businessAnalyticsService.getStoreDashboard(storeName));
     }
 
     @GetMapping("/big-dashboard")
@@ -75,7 +75,12 @@ public class BusinessController {
                                                               @RequestParam(name = "endDate") String endDate,
                                                               @RequestParam(name = "regionName", required = false) String regionName,
                                                               @RequestParam(name = "topN", defaultValue = "5") int topN) {
-        return ApiResponse.ok(businessAnalyticsService.getBigDataDashboard(month, startDate, endDate, regionName, topN));
+        return history(businessAnalyticsService.getBigDataDashboard(month, startDate, endDate, regionName, topN));
+    }
+
+    // 即使旧资料为空，响应也必须明确来源；不得被展示为新版0套/0元。
+    private static <T> ApiResponse<T> history(T data){
+        return new ApiResponse<>(true,"0","LEGACY_HISTORY_ONLY",data);
     }
 
     @GetMapping("/health")

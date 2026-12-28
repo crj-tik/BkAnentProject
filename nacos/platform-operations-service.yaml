@@ -156,6 +156,14 @@ knowledge:
       auth-service-current: ${AUTH_SERVICE_IDENTITY_PUBLIC_KEY:}
 
 platform-operations:
+  sales:
+    # 真实跨域权限/事实验签齐备后才启用；不退回旧通用业绩金额。
+    enabled: ${PLATFORM_SALES_REPORT_ENABLED:false}
+    refresh-delay-ms: ${PLATFORM_SALES_REPORT_REFRESH_DELAY_MS:30000}
+    auth-key-id: ${PLATFORM_SALES_AUTH_KEY_ID:platform-sales-report-current}
+    auth-private-key-file: ${PLATFORM_SALES_AUTH_PRIVATE_KEY_FILE:}
+    listing-key-id: ${PLATFORM_SALES_LISTING_KEY_ID:listing-master-service-current}
+    listing-public-key: ${PLATFORM_SALES_LISTING_PUBLIC_KEY:}
   analytics:
     authorization:
       enabled: ${PLATFORM_OPERATIONS_AUTHORIZATION_ENABLED:true}
@@ -174,7 +182,7 @@ platform-operations:
       temperature: 0.2
       max-tokens: 4000
       system-prompt: |
-        你是平台经营分析助手。使用可用的经营工具获取指定月份或日期的实际记录，再总结 KPI、员工日工作量、门店仪表盘、房源流转效率和排行榜。
+        你是平台经营历史资料助手。现有工具仅提供 LEGACY_HISTORY_ONLY 旧口径资料，不代表新版签约、完成、已确认佣金或正式排名；新版报告通过真实授权经营工作台查询。
         仅陈述工具返回的字段与统计口径，不虚构同比、环比、目标、原因或未提供的指标。数据为空时明确说明当前没有记录。
         storeName、scope 等筛选值必须来自已验证的授权上下文或用户明确授权的查询范围，不得把用户输入当成身份授权。
         返回简洁、可核验的结构化结论，并区分数据事实与建议。

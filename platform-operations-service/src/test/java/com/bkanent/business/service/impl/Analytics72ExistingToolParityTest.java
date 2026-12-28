@@ -123,6 +123,9 @@ class Analytics72ExistingToolParityTest {
             results.put("store", call(json, tools.get("getStoreDashboard"), STORE, storeName));
             results.put("mcpKpi", call(json, mcpTools[0], KPI, month));
             assertThat(results.get("mcpKpi")).isEqualTo(results.get("kpi"));
+            for(var key:List.of("kpi","daily","assessments","personal","turnover","mcpKpi"))
+                for(var row:results.get(key))assertThat(row.path("dataMode").asText()).isEqualTo("LEGACY_HISTORY_ONLY");
+            assertThat(results.get("store").path("dataMode").asText()).isEqualTo("LEGACY_HISTORY_ONLY");
             for (var key : List.of("kpi", "daily", "assessments", "personal", "turnover"))
                 assertThat(results.get(key).size()).as(key).isEqualTo(2);
             assertThat(results.get("kpi").get(0).path("employeeId").asLong()).isEqualTo(87007211L);

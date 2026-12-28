@@ -4,6 +4,7 @@ import com.bkanent.auth.authorization.AuthorizationRepository;
 import com.bkanent.auth.authorization.EffectivePermissionService;
 import com.bkanent.auth.authorization.ListingRegistrationStoreAdmission;
 import com.bkanent.auth.authorization.ListingCommissionReviewStoreAdmission;
+import com.bkanent.auth.authorization.SalesReportScopeAdmission;
 import com.bkanent.auth.config.AuthAuthorizationProperties;
 import com.bkanent.auth.service.AuthTokenService;
 import com.bkanent.common.authz.*;
@@ -466,6 +467,24 @@ public class AuthAuthorizationRpcServiceImpl implements AuthAuthorizationRpcServ
         } catch (RuntimeException unavailable) {
             throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
         }
+    }
+
+    @Override
+    public SalesReportScopeReceipt checkSalesReportScope(SalesReportScopeReceipt.Target target,RequestBinding original,
+            String credentialDigest,AuthzResponse ingress,CallerProof proof) {
+        try {
+            require(target!=null&&proof!=null,AuthzErrorCode.AUTHENTICATION_REQUIRED);
+            var caller=properties.getTrustedCallers().get(proof.keyId());
+            require(caller!=null&&!caller.getPublicKey().isBlank()&&SalesReportScopeReceipt.CALLER.equals(caller.getService())
+                    &&caller.getAudiences().contains(SalesReportScopeReceipt.CALLER)
+                    &&caller.getOperations().contains(SalesReportScopeReceipt.RPC.name())
+                    &&caller.getPermissionCodes().contains(target.operation()),AuthzErrorCode.PERMISSION_DENIED);
+            var callerKey=ServiceIdentityCrypto.decodePublicKey(caller.getPublicKey());
+            require(!authorityKeys.containsValue(callerKey),AuthzErrorCode.PERMISSION_DENIED);
+            return new SalesReportScopeAdmission(repository,authorityKeys,Map.of(proof.keyId(),callerKey),clock)
+                    .verify(target,original,credentialDigest,ingress,proof,properties.getResponseKeyId(),signingKey);
+        } catch(AuthzException failure){throw failure;}
+        catch(RuntimeException unavailable){throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);}
     }
 
     @Override

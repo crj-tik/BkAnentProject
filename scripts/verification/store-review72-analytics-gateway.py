@@ -172,17 +172,16 @@ assert call("GET", url("kpis/monthly", month="2031-08"), reader) == []
 assert call("GET", url("workloads/daily", statDate=month + "-05"), reader)[0]["followUpCount"] == 3
 assert call("GET", url("rankings", month=month, scope="PERSONAL", topN=1), reader) == cold["personal"][:1]
 
-# 显式重建方可填充本轮 Redis，三种排名精确分数和 TTL 均可核对。
-call("POST", rebuild, analyst)
-for scope, label in (("PERSONAL", "personal"), ("STORE", "storeRanking"), ("REGION", "regionRanking")):
-    key = redis_key(scope)
-    assert redis("ZCARD", key) == 2
-    assert 0 < redis("TTL", key) <= 86400
-    exact = redis("ZREVRANGE", key, "0", "-1", "WITHSCORES")
-    actual = [(exact[i], float(exact[i + 1])) for i in range(0, len(exact), 2)]
-    assert actual == [(v["subjectName"], v["scoreValue"]) for v in cold[label]]
+# 新版经营报告生效后，旧榜只供历史资料读取；明确拒绝重新写入，旧数据不删除。
+call("POST", rebuild, analyst, status=410)
+for scope in ("PERSONAL", "STORE", "REGION"):
+    assert redis("EXISTS", redis_key(scope)) == 0
 assert collect(reader) == cold
 call("POST", rebuild, reader, status=403)
+for label in ("kpi", "daily", "assessments", "personal", "turnover"):
+    assert all(v["dataMode"] == "LEGACY_HISTORY_ONLY" for v in cold[label]), label
+assert cold["store"]["dataMode"] == "LEGACY_HISTORY_ONLY"
+assert cold["dashboard"]["dataMode"] == "LEGACY_HISTORY_ONLY"
 
 # 同一有权用户走既有复盘流程；仍明确 SIMULATED，分析指标不可被复盘写入改变。
 matter = call("POST", reviews, analyst, {"storeId": 87007301, "datasetId": "store-review-demo-v1"})

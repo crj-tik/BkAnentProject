@@ -1,6 +1,6 @@
 # 平台经营域前端功能清单
 
-**用途**：交给前端设计页面、菜单、交互和 API 接入。当前仓库没有平台经营前端；下文按现有 Controller、DTO 和授权守卫整理，表示后端已提供的能力，不代表所有账号都拥有权限或外部来源已齐备。
+**用途**：交给前端设计页面、菜单、交互和 API 接入。现行经营工作台已接新版销售月报和同店排行；下文按现行 Controller、DTO 和授权守卫整理，表示后端已提供的能力，不代表所有账号都拥有权限或外部来源已齐备。
 
 **域边界**：经营分析、门店经营复盘和知识运营合并到平台经营域。对外只有一个平台经营 Agent；页面通过业务 API 读取和写入，不直接调用 Agent 来代替状态变更。合同、结算与 Compare 独立服务不在当前功能范围内；房源比较仍由 Listing 提供。
 
@@ -10,12 +10,10 @@
 
 | 页面 | 主要功能 | 当前接口 | 设计要点 |
 | --- | --- | --- | --- |
-| 经营总览 | 按月查看 KPI、门店/区域汇总、业绩和房源流转摘要 | `GET /platform-operations/analytics/big-dashboard?month&startDate&endDate&regionName&topN` | 日期区间、月份和区域筛选；分别呈现门店数、在售房源、带看、新客、成交、业绩、满意度、流转天数；区分 0 与无数据 |
-| KPI 与考核 | 查看员工月度 KPI、完成率、转化率、满意度等 | `GET /analytics/kpis/monthly?month`、`GET /analytics/kpis/assessments?month` | 显示员工、成交、新增房源/客户和完成率；指标以服务返回为准 |
-| 员工工作量 | 查看指定日期的员工工作量 | `GET /analytics/workloads/daily?statDate` | 日期选择；展示员工、门店、区域、带看、新房源、新客户、跟进数 |
-| 排行榜 | 按月份和范围查看个人、门店或区域排名；有权限时重建 | `GET /analytics/rankings?month&scope&topN`、`POST /analytics/rankings/rebuild?month` | `scope` 为 `PERSONAL`、`STORE`、`REGION`；重建为有副作用的管理动作，应二次确认并显示完成/失败状态 |
-| 房源流转 | 查询房源从发布到带看到成交的天数与状态 | `GET /analytics/listing-turnover-report?month` | 展示房源、门店、区域、分阶段天数、总流转天数和流转状态 |
-| 门店看板 | 查看指定门店的经营概览 | `GET /analytics/store-dashboard?storeName` | `storeName` 是查询参数；授权仍由服务端上下文核验，页面不得据此建立用户门店身份 |
+| 新版经营月报 | 分列签约套数/总价、实际完成套数、原完成月已确认佣金 | `GET /platform-operations/analytics/sales-reports/v1/months/{month}?scope=PERSONAL\|STORE\|COMPANY` | 范围由当前真实授权确定；本人显示当前店/其他店归属，未知为 null，不能使用旧数据补齐 |
+| 报告刷新与版本历史 | 显式幂等刷新、按版本查旧报告、后台原月自动复核 | 同前缀 `POST /months/{month}/refresh` 及 `GET /months/{month}/versions`、`GET /months/{month}/versions/{version}`，均要求 scope | 刷新使用 requestId；旧统计时间、版本/水位、变化来源只读保留；自动复核只在服务端进行 |
+| 正式同店排行 | 按已确认佣金、完成套数、签约总价/套数四项独立排序 | `GET /platform-operations/analytics/sales-reports/v1/rankings?month&metric&before&limit` | 当前可信店完整人员集合计算后分页；同值并列、未知不排名；不可据榜单下钻他人业务 |
+| 旧口径历史资料 | 仅在获得原有独立查看权限后，独立读取旧汇总、KPI、原榜、工作量、流转及门店资料 | `GET /analytics/big-dashboard`、`/kpis/monthly`、`/kpis/assessments`、`/rankings`、`/workloads/daily`、`/listing-turnover-report`、`/store-dashboard` | 结果明确 `LEGACY_HISTORY_ONLY`，不进入正式报告/排行；旧 `POST /analytics/rankings/rebuild` 已关闭（原获权者返回410），不删除旧数据/缓存、不重建或补缺为零 |
 | 复盘列表 | 查看可信门店范围内的复盘事项，游标分页 | `GET /platform-operations/reviews?storeId&cursor&limit` | 返回下一游标与复盘事项；门店 ID 必须来自当前 Auth 身份允许的范围，不能通过任意输入绕过后端门店校验 |
 | 创建复盘 | 创建当前可信门店的复盘事项 | `POST /platform-operations/reviews`，当前正文 `{storeId, datasetId}` | `datasetId` 目前只是随部署数据源模式固定的后端适配器标识，不是用户可选数据集；当前 API 需后端提供固定值才能联调，不应伪造或让用户选择。长期应由服务端解析，只有存在真实业务选项时才增加授权数据集目录。`storeId` 必须等于 Auth 签名 STORE 身份，不建立授权 |
 | 复盘详情 | 查看诊断、来源事实、来源修订、模拟/真实模式、计划、动作和观察值 | `GET /reviews/{reviewId}`、`GET /reviews/{reviewId}/plans`、`GET /reviews/{reviewId}/actions`、`GET /reviews/{reviewId}/observations` | 对假设和证据缺口做视觉区分；来源修订过期时显示冲突并要求刷新，不呈现失效正文 |
@@ -26,7 +24,7 @@
 | 知识审核与发布 | 提交审核、审核通过/拒绝、发布、撤回 | `POST /{knowledgeId}/submit`、`/review`、`/publish`、`/withdraw` | 审核人不能是案例 owner；批准和发布是分开的动作；写操作携带 `requestId` 与 `expectedVersion`，展示状态变更回执 |
 | 已发布知识检索 | 按问题、场景和标签检索可见案例，或按精确 revision 检查/读取 | `POST /knowledge/v1/published/search`、`/batch-read`、`/check` | 常规知识运营页优先展示搜索结果；批量读取和 check 用于引用校验。每次返回都重新验证当前发布版本和访谈来源 |
 
-所有路径以 Gateway 根路径为准，域前缀是 `/platform-operations`。分析接口建议使用 `YYYY-MM` 和 `YYYY-MM-DD`；当前服务直接使用字符串查询，未统一验证格式。排行榜范围大小写不敏感；`topN` 建议使用正数，非正数的行为依读取路径而异。
+所有路径以 Gateway 根路径为准，域前缀是 `/platform-operations`。新版月报月参数为 YYYY-MM，官方排行仅明确四种指标；分页按签名当前范围、水位及版本处理，变更后从第一页重新读取。
 
 ## 关键状态与字段
 

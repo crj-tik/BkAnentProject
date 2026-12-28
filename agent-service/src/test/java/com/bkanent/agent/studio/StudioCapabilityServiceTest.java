@@ -108,6 +108,27 @@ class StudioCapabilityServiceTest {
     }
 
     @Test
+    void salesScopeRequiresRealSignedIdentitiesAndFourIndependentPermissionCodes() {
+        AgentRegistry registry=mock(AgentRegistry.class);
+        var card=new AgentCard("platform-operations-agent","经营","经营能力","1.0.0",List.of(),List.of("platform-operations"),true,true,
+                "http://platform-operations-service/a2a",List.of("text"),List.of("text"));
+        when(registry.listDescriptors()).thenReturn(List.of(new RegisteredAgentDescriptor("platform-operations-agent","http://platform-operations-service",
+                "/.well-known/agent.json","/a2a",AgentRuntimeType.ALIBABA_A2A,AgentDescriptorSource.STATIC_CONFIG,card,Map.of())));
+        var service=new StudioCapabilityService(registry);
+        var all=List.of("business.sales.report.read.own","business.sales.report.read.store","business.sales.report.read.all","business.sales.ranking.read.store");
+        assertThat(capability(service.list(true,501L,101L,41L,100L,List.of("business.kpi.read.all","business.ranking.read.all","business.review.read.store")),"business").get("directOperations")).isEqualTo(List.of());
+        assertThat(capability(service.list(true,501L,101L,41L,100L,all),"business").get("directOperations"))
+                .isEqualTo(List.of("SALES_REPORT_OWN","SALES_REPORT_STORE","SALES_REPORT_ALL","SALES_RANKING_STORE"));
+        assertThat(capability(service.list(false,501L,101L,null,100L,all),"business").get("directOperations"))
+                .isEqualTo(List.of("SALES_REPORT_STORE","SALES_REPORT_ALL","SALES_RANKING_STORE"));
+        assertThat(capability(service.list(false,null,null,null,100L,all),"business").get("directOperations")).isEqualTo(List.of("SALES_REPORT_ALL"));
+        assertThat(capability(service.list(true,501L,null,41L,100L,all),"business").get("directOperations")).isEqualTo(List.of("SALES_REPORT_ALL"));
+        assertThat(capability(service.list(true,501L,101L,41L,null,all),"business").get("directOperations")).isEqualTo(List.of());
+        assertThat(capability(service.list(false,501L,101L,41L,100L,List.of("business.sales.ranking.read.store")),"business").get("directOperations"))
+                .isEqualTo(List.of("SALES_RANKING_STORE"));
+    }
+
+    @Test
     void viewingHistoryUsesDistinctSignedOwnReadWriteReportAndStoreReviewOperations() {
         AgentRegistry registry=mock(AgentRegistry.class);
         var card=new AgentCard("customer-agent","客户","客户能力","1.0.0",List.of(),List.of("customer"),true,true,

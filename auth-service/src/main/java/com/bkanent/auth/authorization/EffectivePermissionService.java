@@ -33,7 +33,11 @@ public final class EffectivePermissionService {
             ListingSigningSellerRequest.OPERATION, SigningRegistrationQualification.OPERATION,
             SigningRegistrationQualification.REGISTER, SigningRegistrationQualification.PREPARE_CORRECTION,
             SigningRegistrationQualification.READ_CORRECTION, SigningRegistrationQualification.CONFIRM_CORRECTION,
-            SigningRegistrationQualification.RESUBMIT_CORRECTION);
+            SigningRegistrationQualification.RESUBMIT_CORRECTION,
+            com.bkanent.common.authz.SalesReportScopeReceipt.OWN,
+            com.bkanent.common.authz.SalesReportScopeReceipt.STORE,
+            com.bkanent.common.authz.SalesReportScopeReceipt.ALL,
+            com.bkanent.common.authz.SalesReportScopeReceipt.RANK);
 
     public static boolean requiresExplicitGrant(String operation) {
         return operation != null && (EXPLICIT_GRANT_OPERATIONS.contains(operation)

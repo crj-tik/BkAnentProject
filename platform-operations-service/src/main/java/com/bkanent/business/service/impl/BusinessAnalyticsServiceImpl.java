@@ -36,7 +36,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 /**
@@ -150,12 +149,11 @@ public class BusinessAnalyticsServiceImpl implements BusinessAnalyticsService {
                 endDate,
                 regionName,
                 storeAggregates.size(),
-                storeAggregates.stream().map(DashboardStoreAggregateResponse::activeListingCount).reduce(0, Integer::sum),
-                storeAggregates.stream().map(DashboardStoreAggregateResponse::viewingCount).reduce(0, Integer::sum),
-                storeAggregates.stream().map(DashboardStoreAggregateResponse::newCustomerCount).reduce(0, Integer::sum),
-                storeAggregates.stream().map(DashboardStoreAggregateResponse::dealCount).reduce(0, Integer::sum),
-                storeAggregates.stream().map(DashboardStoreAggregateResponse::performanceAmount)
-                        .reduce(BigDecimal.ZERO, BigDecimal::add),
+                sumCounts(storeAggregates.stream().map(DashboardStoreAggregateResponse::activeListingCount).toList()),
+                sumCounts(storeAggregates.stream().map(DashboardStoreAggregateResponse::viewingCount).toList()),
+                sumCounts(storeAggregates.stream().map(DashboardStoreAggregateResponse::newCustomerCount).toList()),
+                sumCounts(storeAggregates.stream().map(DashboardStoreAggregateResponse::dealCount).toList()),
+                sumMoney(storeAggregates.stream().map(DashboardStoreAggregateResponse::performanceAmount).toList()),
                 calculateAverageSatisfaction(snapshots),
                 calculateAverageTurnoverDays(turnoverHighlights),
                 storeAggregates,
@@ -168,17 +166,8 @@ public class BusinessAnalyticsServiceImpl implements BusinessAnalyticsService {
     @Override
     public void rebuildRanking(String month) {
         VerifiedDomainAuthorization.requireOperation("business.ranking.rebuild.all");
-        if (!businessRankingProperties.isUseRedis() || !businessRedisProperties.isEnabled() || stringRedisTemplate.isEmpty()) {
-            return;
-        }
-        StringRedisTemplate redisTemplate = stringRedisTemplate.get();
-        List<EmployeeKpiStatEntity> entities = kpiStatService.listByMonth(month).stream()
-                .map(this::normalizeAssessment)
-                .toList();
-        writePersonalRanking(redisTemplate, month, entities);
-        writeGroupRanking(redisTemplate, month, entities, RankingScopeEnum.STORE.name(), EmployeeKpiStatEntity::getStoreName);
-        writeGroupRanking(redisTemplate, month, entities, RankingScopeEnum.REGION.name(), EmployeeKpiStatEntity::getRegionName);
-        log.info("重建业务排行榜完成，month={}", month);
+        // 历史排行仅保留原有资料，不再删除、写入或重建旧 Redis 榜单。
+        throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.GONE,"LEGACY_HISTORY_READ_ONLY");
     }
 
     private EmployeeKpiStatEntity normalizeAssessment(EmployeeKpiStatEntity entity) {
@@ -186,15 +175,7 @@ public class BusinessAnalyticsServiceImpl implements BusinessAnalyticsService {
             entity.setConversionRate(BigDecimal.valueOf(entity.getClosedDeals())
                     .divide(BigDecimal.valueOf(entity.getViewingCount()), 4, RoundingMode.HALF_UP));
         }
-        if (entity.getCompletionRate() == null) {
-            entity.setCompletionRate(BigDecimal.ZERO);
-        }
-        if (entity.getSatisfactionScore() == null) {
-            entity.setSatisfactionScore(BigDecimal.ZERO);
-        }
-        if (entity.getPerformanceAmount() == null) {
-            entity.setPerformanceAmount(BigDecimal.ZERO);
-        }
+        // 缺历史来源保持未知，不将缺值改写为零。
         return entity;
     }
 
@@ -206,10 +187,7 @@ public class BusinessAnalyticsServiceImpl implements BusinessAnalyticsService {
             String key = buildRankingKey(month, scope);
             Set<org.springframework.data.redis.core.ZSetOperations.TypedTuple<String>> typedTuples =
                     stringRedisTemplate.get().opsForZSet().reverseRangeWithScores(key, 0, topN - 1);
-            if (typedTuples == null || typedTuples.isEmpty()) {
-                rebuildRanking(month);
-                typedTuples = stringRedisTemplate.get().opsForZSet().reverseRangeWithScores(key, 0, topN - 1);
-            }
+
             if (typedTuples == null) {
                 return List.of();
             }
@@ -217,7 +195,7 @@ public class BusinessAnalyticsServiceImpl implements BusinessAnalyticsService {
             List<RankingItemResponse> responses = new ArrayList<>();
             for (org.springframework.data.redis.core.ZSetOperations.TypedTuple<String> tuple : typedTuples) {
                 responses.add(new RankingItemResponse(rank++, scope.toUpperCase(), tuple.getValue(),
-                        BigDecimal.valueOf(tuple.getScore() == null ? 0 : tuple.getScore())));
+                        tuple.getScore()==null?null:BigDecimal.valueOf(tuple.getScore())));
             }
             return responses;
         } catch (Exception exception) {
@@ -241,8 +219,9 @@ public class BusinessAnalyticsServiceImpl implements BusinessAnalyticsService {
 
     private List<RankingItemResponse> buildPersonalRanking(List<EmployeeKpiStatEntity> entities, int topN) {
         List<EmployeeKpiStatEntity> sortedEntities = entities.stream()
+                .filter(entity->entity.getPerformanceAmount()!=null)
                 .sorted(Comparator.comparing(EmployeeKpiStatEntity::getPerformanceAmount).reversed()
-                        .thenComparing(EmployeeKpiStatEntity::getCompletionRate, Comparator.reverseOrder()))
+                        .thenComparing(EmployeeKpiStatEntity::getCompletionRate, Comparator.nullsLast(Comparator.reverseOrder())))
                 .toList();
         List<RankingItemResponse> responses = new ArrayList<>();
         for (int index = 0; index < sortedEntities.size() && index < topN; index++) {
@@ -257,10 +236,12 @@ public class BusinessAnalyticsServiceImpl implements BusinessAnalyticsService {
                                                         String scope,
                                                         int topN,
                                                         java.util.function.Function<EmployeeKpiStatEntity, String> groupFunction) {
-        Map<String, BigDecimal> scoreMap = entities.stream()
-                .collect(Collectors.groupingBy(groupFunction,
-                        Collectors.mapping(EmployeeKpiStatEntity::getPerformanceAmount,
-                                Collectors.reducing(BigDecimal.ZERO, BigDecimal::add))));
+        Map<String,BigDecimal> scoreMap=new java.util.HashMap<>();
+        entities.stream().filter(entity->StringUtils.hasText(groupFunction.apply(entity)))
+                .collect(Collectors.groupingBy(groupFunction)).forEach((name,group)->{
+                    var score=sumMoney(group.stream().map(EmployeeKpiStatEntity::getPerformanceAmount).toList());
+                    if(score!=null)scoreMap.put(name,score);
+                });
         List<Map.Entry<String, BigDecimal>> entries = scoreMap.entrySet().stream()
                 .sorted(Map.Entry.<String, BigDecimal>comparingByValue().reversed())
                 .limit(topN)
@@ -273,29 +254,6 @@ public class BusinessAnalyticsServiceImpl implements BusinessAnalyticsService {
         return responses;
     }
 
-    private void writePersonalRanking(StringRedisTemplate redisTemplate, String month, List<EmployeeKpiStatEntity> entities) {
-        String key = buildRankingKey(month, RankingScopeEnum.PERSONAL.name());
-        redisTemplate.delete(key);
-        entities.forEach(entity -> redisTemplate.opsForZSet().add(key, entity.getEmployeeName(), entity.getPerformanceAmount().doubleValue()));
-        redisTemplate.expire(key, businessRedisProperties.getRankingTtlHours(), TimeUnit.HOURS);
-    }
-
-    private void writeGroupRanking(StringRedisTemplate redisTemplate,
-                                   String month,
-                                   List<EmployeeKpiStatEntity> entities,
-                                   String scope,
-                                   java.util.function.Function<EmployeeKpiStatEntity, String> groupFunction) {
-        String key = buildRankingKey(month, scope);
-        redisTemplate.delete(key);
-        Map<String, BigDecimal> groupScoreMap = entities.stream()
-                .filter(entity -> StringUtils.hasText(groupFunction.apply(entity)))
-                .collect(Collectors.groupingBy(groupFunction,
-                        Collectors.mapping(EmployeeKpiStatEntity::getPerformanceAmount,
-                                Collectors.reducing(BigDecimal.ZERO, BigDecimal::add))));
-        groupScoreMap.forEach((name, score) -> redisTemplate.opsForZSet().add(key, name, score.doubleValue()));
-        redisTemplate.expire(key, businessRedisProperties.getRankingTtlHours(), TimeUnit.HOURS);
-    }
-
     private String buildRankingKey(String month, String scope) {
         return businessRedisProperties.getRankingKeyPrefix() + month + ":" + scope.toUpperCase();
     }
@@ -306,8 +264,8 @@ public class BusinessAnalyticsServiceImpl implements BusinessAnalyticsService {
                         LinkedHashMap::new, Collectors.toList()));
         return groupedStoreMap.values().stream()
                 .map(this::toStoreAggregate)
-                .sorted(Comparator.comparing(DashboardStoreAggregateResponse::performanceAmount).reversed()
-                        .thenComparing(DashboardStoreAggregateResponse::dealCount, Comparator.reverseOrder()))
+                .sorted(Comparator.comparing(DashboardStoreAggregateResponse::performanceAmount,Comparator.nullsLast(Comparator.reverseOrder()))
+                        .thenComparing(DashboardStoreAggregateResponse::dealCount,Comparator.nullsLast(Comparator.reverseOrder())))
                 .limit(topN)
                 .toList();
     }
@@ -319,34 +277,12 @@ public class BusinessAnalyticsServiceImpl implements BusinessAnalyticsService {
                 .orElse(null);
         String storeName = latestSnapshot == null ? null : latestSnapshot.getStoreName();
         String regionName = latestSnapshot == null ? null : latestSnapshot.getRegionName();
-        int activeListingCount = latestSnapshot == null || latestSnapshot.getActiveListingCount() == null
-                ? 0 : latestSnapshot.getActiveListingCount();
-        int viewingCount = snapshots.stream()
-                .map(StoreDashboardSnapshotEntity::getTodayViewingCount)
-                .filter(value -> value != null)
-                .reduce(0, Integer::sum);
-        int newCustomerCount = snapshots.stream()
-                .map(StoreDashboardSnapshotEntity::getTodayNewCustomerCount)
-                .filter(value -> value != null)
-                .reduce(0, Integer::sum);
-        int dealCount = snapshots.stream()
-                .map(StoreDashboardSnapshotEntity::getTodayDealCount)
-                .filter(value -> value != null)
-                .reduce(0, Integer::sum);
-        BigDecimal performanceAmount = snapshots.stream()
-                .map(StoreDashboardSnapshotEntity::getTodayPerformanceAmount)
-                .filter(value -> value != null)
-                .reduce(BigDecimal.ZERO, BigDecimal::add);
-        BigDecimal totalSatisfaction = snapshots.stream()
-                .map(StoreDashboardSnapshotEntity::getSatisfactionScore)
-                .filter(value -> value != null)
-                .reduce(BigDecimal.ZERO, BigDecimal::add);
-        long satisfactionCount = snapshots.stream()
-                .map(StoreDashboardSnapshotEntity::getSatisfactionScore)
-                .filter(value -> value != null)
-                .count();
-        BigDecimal satisfactionScore = satisfactionCount == 0 ? BigDecimal.ZERO
-                : totalSatisfaction.divide(BigDecimal.valueOf(satisfactionCount), 2, RoundingMode.HALF_UP);
+        Integer activeListingCount = latestSnapshot == null ? null : latestSnapshot.getActiveListingCount();
+        Integer viewingCount = sumCounts(snapshots.stream().map(StoreDashboardSnapshotEntity::getTodayViewingCount).toList());
+        Integer newCustomerCount = sumCounts(snapshots.stream().map(StoreDashboardSnapshotEntity::getTodayNewCustomerCount).toList());
+        Integer dealCount = sumCounts(snapshots.stream().map(StoreDashboardSnapshotEntity::getTodayDealCount).toList());
+        BigDecimal performanceAmount = sumMoney(snapshots.stream().map(StoreDashboardSnapshotEntity::getTodayPerformanceAmount).toList());
+        BigDecimal satisfactionScore=calculateAverageSatisfaction(snapshots);
         return new DashboardStoreAggregateResponse(
                 storeName,
                 regionName,
@@ -365,8 +301,8 @@ public class BusinessAnalyticsServiceImpl implements BusinessAnalyticsService {
                 .collect(Collectors.groupingBy(StoreDashboardSnapshotEntity::getRegionName, LinkedHashMap::new, Collectors.toList()))
                 .entrySet().stream()
                 .map(entry -> toRegionAggregate(entry.getKey(), entry.getValue()))
-                .sorted(Comparator.comparing(DashboardRegionAggregateResponse::performanceAmount).reversed()
-                        .thenComparing(DashboardRegionAggregateResponse::dealCount, Comparator.reverseOrder()))
+                .sorted(Comparator.comparing(DashboardRegionAggregateResponse::performanceAmount,Comparator.nullsLast(Comparator.reverseOrder()))
+                        .thenComparing(DashboardRegionAggregateResponse::dealCount,Comparator.nullsLast(Comparator.reverseOrder())))
                 .toList();
     }
 
@@ -376,29 +312,14 @@ public class BusinessAnalyticsServiceImpl implements BusinessAnalyticsService {
                 .filter(StringUtils::hasText)
                 .distinct()
                 .count();
-        int activeListingCount = snapshots.stream()
+        Integer activeListingCount = sumCounts(snapshots.stream()
                 .collect(Collectors.toMap(StoreDashboardSnapshotEntity::getStoreName, entity -> entity,
                         (left, right) -> left.getStatDate().compareTo(right.getStatDate()) >= 0 ? left : right))
-                .values().stream()
-                .map(StoreDashboardSnapshotEntity::getActiveListingCount)
-                .filter(value -> value != null)
-                .reduce(0, Integer::sum);
-        int viewingCount = snapshots.stream()
-                .map(StoreDashboardSnapshotEntity::getTodayViewingCount)
-                .filter(value -> value != null)
-                .reduce(0, Integer::sum);
-        int newCustomerCount = snapshots.stream()
-                .map(StoreDashboardSnapshotEntity::getTodayNewCustomerCount)
-                .filter(value -> value != null)
-                .reduce(0, Integer::sum);
-        int dealCount = snapshots.stream()
-                .map(StoreDashboardSnapshotEntity::getTodayDealCount)
-                .filter(value -> value != null)
-                .reduce(0, Integer::sum);
-        BigDecimal performanceAmount = snapshots.stream()
-                .map(StoreDashboardSnapshotEntity::getTodayPerformanceAmount)
-                .filter(value -> value != null)
-                .reduce(BigDecimal.ZERO, BigDecimal::add);
+                .values().stream().map(StoreDashboardSnapshotEntity::getActiveListingCount).toList());
+        Integer viewingCount = sumCounts(snapshots.stream().map(StoreDashboardSnapshotEntity::getTodayViewingCount).toList());
+        Integer newCustomerCount = sumCounts(snapshots.stream().map(StoreDashboardSnapshotEntity::getTodayNewCustomerCount).toList());
+        Integer dealCount = sumCounts(snapshots.stream().map(StoreDashboardSnapshotEntity::getTodayDealCount).toList());
+        BigDecimal performanceAmount = sumMoney(snapshots.stream().map(StoreDashboardSnapshotEntity::getTodayPerformanceAmount).toList());
         return new DashboardRegionAggregateResponse(
                 regionName,
                 storeCount,
@@ -411,29 +332,20 @@ public class BusinessAnalyticsServiceImpl implements BusinessAnalyticsService {
         );
     }
 
-    private BigDecimal calculateAverageSatisfaction(List<StoreDashboardSnapshotEntity> snapshots) {
-        BigDecimal totalScore = snapshots.stream()
-                .map(StoreDashboardSnapshotEntity::getSatisfactionScore)
-                .filter(value -> value != null)
-                .reduce(BigDecimal.ZERO, BigDecimal::add);
-        long count = snapshots.stream()
-                .map(StoreDashboardSnapshotEntity::getSatisfactionScore)
-                .filter(value -> value != null)
-                .count();
-        return count == 0 ? BigDecimal.ZERO
-                : totalScore.divide(BigDecimal.valueOf(count), 2, RoundingMode.HALF_UP);
+    private static Integer sumCounts(List<Integer> values){
+        return values.isEmpty()||values.contains(null)?null:values.stream().reduce(0,Integer::sum);
     }
-
-    private BigDecimal calculateAverageTurnoverDays(List<ListingTurnoverReportResponse> turnoverReports) {
-        List<Integer> turnoverDays = turnoverReports.stream()
-                .map(ListingTurnoverReportResponse::totalTurnoverDays)
-                .filter(value -> value != null)
-                .toList();
-        if (turnoverDays.isEmpty()) {
-            return BigDecimal.ZERO;
-        }
-        int totalDays = turnoverDays.stream().reduce(0, Integer::sum);
-        return BigDecimal.valueOf(totalDays)
-                .divide(BigDecimal.valueOf(turnoverDays.size()), 2, RoundingMode.HALF_UP);
+    private static BigDecimal sumMoney(List<BigDecimal> values){
+        return values.isEmpty()||values.contains(null)?null:values.stream().reduce(BigDecimal.ZERO,BigDecimal::add);
+    }
+    private BigDecimal calculateAverageSatisfaction(List<StoreDashboardSnapshotEntity> snapshots) {
+        var scores=snapshots.stream().map(StoreDashboardSnapshotEntity::getSatisfactionScore).toList();
+        var total=sumMoney(scores);
+        return total==null?null:total.divide(BigDecimal.valueOf(scores.size()),2,RoundingMode.HALF_UP);
+    }
+    private BigDecimal calculateAverageTurnoverDays(List<ListingTurnoverReportResponse> reports) {
+        var days=reports.stream().map(ListingTurnoverReportResponse::totalTurnoverDays).toList();
+        var total=sumCounts(days);
+        return total==null?null:BigDecimal.valueOf(total).divide(BigDecimal.valueOf(days.size()),2,RoundingMode.HALF_UP);
     }
 }

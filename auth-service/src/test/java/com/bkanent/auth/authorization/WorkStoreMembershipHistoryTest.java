@@ -1044,6 +1044,117 @@ class WorkStoreMembershipHistoryTest {
                 nonce(), now, now + 15, AuthzContract.ALGORITHM, "listing", null), listing.getPrivate());
     }
 
+    @Test void salesReportScopeUsesCurrentPureRoleRosterStableIdentityAndExactOrigin() throws Exception {
+        var actual=Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        clock.set(actual.minusSeconds(2));
+        jdbc.update("INSERT INTO auth_org_unit(id,org_code,org_name,org_type,parent_id,store_business_id) VALUES(105,'FIN','职能部','DEPARTMENT',100,NULL)");
+        jdbc.update("INSERT INTO user_account(id,username,password_hash,display_name,role_code,tenant_code,business_admin) VALUES(4,'sales-support-fixture','test-only','支持人员','UNKNOWN','test',0)");
+        jdbc.update("INSERT INTO auth_user_authorization_state(user_id,permission_revision,credential_epoch,status) VALUES(4,1,1,'ACTIVE')");
+        org.addPrimaryMember(admin,101,1);org.addPrimaryMember(admin,101,2);org.addPrimaryMember(admin,101,4);
+        org.addPrimaryMember(admin,105,3);
+        jdbc.update("UPDATE user_account SET display_name='同名经纪人' WHERE id IN (1,2)");
+        jdbc.update("INSERT INTO auth_user_business_identity(user_id,identity_type,identity_id) VALUES(1,'BROKER',901),(2,'BROKER',902)");
+        for(String permission:List.of(SalesReportScopeReceipt.OWN,SalesReportScopeReceipt.STORE,SalesReportScopeReceipt.ALL,SalesReportScopeReceipt.RANK))
+            jdbc.update("INSERT INTO auth_permission(permission_code,domain,operation,active,version) VALUES (?,'business','fixture',1,5)",permission);
+        jdbc.update("INSERT INTO auth_role(id,role_code,role_name,active,assignable,deleted) VALUES (51,'TEST_STORE','fixture',1,1,0),(52,'TEST_RANK','fixture',1,1,0)");
+        jdbc.update("INSERT INTO auth_role_permission VALUES(10,?),(10,?),(20,?),(51,?),(52,?),(52,?)",
+                SalesReportScopeReceipt.OWN,SalesReportScopeReceipt.RANK,SalesReportScopeReceipt.ALL,
+                SalesReportScopeReceipt.STORE,SalesReportScopeReceipt.RANK,SalesReportScopeReceipt.OWN);
+        jdbc.update("INSERT INTO auth_user_role(user_id,role_id,active) VALUES(1,10,1),(2,10,1),(2,51,1),(3,20,1),(4,52,1)");
+        jdbc.update("UPDATE auth_authorization_policy SET role_only_mode=1");
+        clock.set(actual);
+        var issuer=java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var platform=java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var tokenProps=new AuthTokenProperties();tokenProps.setSecret("isolated-sales-scope-test-secret");
+        var tokens=new AuthTokenService(tokenProps,new InMemoryTokenRevocationStore());tokens.initialize();
+        var config=new com.bkanent.auth.config.AuthAuthorizationProperties(){@Override public java.security.PrivateKey signingKey(){return issuer.getPrivate();}};
+        config.setResponseKeyId("sales-authority");config.setResponsePublicKey(com.bkanent.common.security.ServiceIdentityCrypto.encodePublicKey(issuer.getPublic()));
+        var trusted=new com.bkanent.auth.config.AuthAuthorizationProperties.TrustedCaller();
+        trusted.setService(SalesReportScopeReceipt.CALLER);
+        trusted.setPublicKey(com.bkanent.common.security.ServiceIdentityCrypto.encodePublicKey(platform.getPublic()));
+        trusted.setAudiences(java.util.Set.of(SalesReportScopeReceipt.CALLER));trusted.setOperations(java.util.Set.of(SalesReportScopeReceipt.RPC.name()));
+        trusted.setPermissionCodes(java.util.Set.of(SalesReportScopeReceipt.OWN,SalesReportScopeReceipt.STORE,SalesReportScopeReceipt.ALL,SalesReportScopeReceipt.RANK));
+        config.setTrustedCallers(Map.of("sales-platform",trusted));
+        var provider=new com.bkanent.auth.rpc.AuthAuthorizationRpcServiceImpl(tokens,repository,config,clock);
+        var keys=Map.of("sales-authority",issuer.getPublic());
+        String base="/platform-operations/analytics/sales-reports/v1",month="2026-11",monthPath=base+"/months/"+month;
+        var own=new SalesReportScopeReceipt.Target(month,SalesReportScopeReceipt.Scope.PERSONAL);
+        var store=new SalesReportScopeReceipt.Target(month,SalesReportScopeReceipt.Scope.STORE);
+        var all=new SalesReportScopeReceipt.Target(month,SalesReportScopeReceipt.Scope.COMPANY);
+        var rank=new SalesReportScopeReceipt.Target(month,SalesReportScopeReceipt.Scope.RANKING_STORE);
+        var ownRequest=salesRequest(1,own,"GET",monthPath,List.of(new RequestBinding.QueryParameter("scope","PERSONAL")),issuer,platform);
+        var personal=provider.checkSalesReportScope(own,ownRequest.binding(),ownRequest.credential(),ownRequest.ingress(),ownRequest.proof());
+        personal.verify(own,ownRequest.ingress(),ownRequest.binding(),ownRequest.credential(),ownRequest.proof(),keys,actual);
+        personal.verifyScope(own,keys,actual);
+        assertEquals(1,personal.actor());assertEquals(901L,personal.broker());assertEquals(101L,personal.storeOrg());assertEquals(501L,personal.storeBusiness());
+        assertEquals(100,personal.company());assertTrue(personal.members().isEmpty());
+        var storeRequest=salesRequest(2,store,"GET",monthPath+"/versions/3",List.of(new RequestBinding.QueryParameter("scope","STORE")),issuer,platform);
+        var scoped=provider.checkSalesReportScope(store,storeRequest.binding(),storeRequest.credential(),storeRequest.ingress(),storeRequest.proof());
+        assertEquals(101L,scoped.storeOrg());assertNull(scoped.broker());assertTrue(scoped.members().isEmpty());
+        var companyRequest=salesRequest(3,all,"POST",monthPath+"/refresh",List.of(new RequestBinding.QueryParameter("scope","COMPANY")),issuer,platform);
+        var company=provider.checkSalesReportScope(all,companyRequest.binding(),companyRequest.credential(),companyRequest.ingress(),companyRequest.proof());
+        assertEquals(100,company.company());assertNull(company.storeOrg());assertNull(company.broker());
+        var rankQuery=List.of(new RequestBinding.QueryParameter("month",month),new RequestBinding.QueryParameter("metric","SIGNED_COUNT"));
+        var rankRequest=salesRequest(1,rank,"GET",base+"/rankings",rankQuery,issuer,platform);
+        var roster=provider.checkSalesReportScope(rank,rankRequest.binding(),rankRequest.credential(),rankRequest.ingress(),rankRequest.proof());
+        assertEquals(List.of(new SalesReportScopeReceipt.Member(1,901L,"同名经纪人"),
+                new SalesReportScopeReceipt.Member(2,902L,"同名经纪人"),new SalesReportScopeReceipt.Member(4,null,"支持人员")),roster.members());
+        roster.verifyScope(rank,keys,actual);
+        assertNotEquals(personal.digest(),roster.digest());
+        var badRoster=new SalesReportScopeReceipt(roster.target(),roster.actor(),roster.company(),roster.broker(),roster.storeOrg(),roster.storeBusiness(),
+                List.of(new SalesReportScopeReceipt.Member(1,901L,"篡改姓名")),roster.permissionRevision(),roster.credentialEpoch(),
+                roster.requestHash(),roster.proofHash(),roster.keyId(),roster.issuedAtEpochSecond(),roster.expiresAtEpochSecond(),roster.signature());
+        assertThrows(AuthzException.class,()->badRoster.verifyScope(rank,keys,actual));
+        assertThrows(AuthzException.class,()->roster.verifyScope(own,keys,actual));
+        assertEquals(AuthzErrorCode.EXPIRED,assertThrows(AuthzException.class,()->roster.verifyScope(rank,keys,Instant.ofEpochSecond(roster.expiresAtEpochSecond()))).code());
+        assertThrows(AuthzException.class,()->provider.checkSalesReportScope(rank,rankRequest.binding(),rankRequest.credential(),rankRequest.ingress(),rankRequest.proof()));
+        // 普通排行权不产生报告范围；明细/部门/本人范围均按现行真实角色检查。
+        for(var attempt:List.of(
+                salesRequest(1,all,"GET",monthPath,List.of(new RequestBinding.QueryParameter("scope","COMPANY")),issuer,platform),
+                salesRequest(1,store,"GET",monthPath,List.of(new RequestBinding.QueryParameter("scope","STORE")),issuer,platform),
+                salesRequest(4,own,"GET",monthPath,List.of(new RequestBinding.QueryParameter("scope","PERSONAL")),issuer,platform),
+                salesRequest(2,store,"GET",monthPath,List.of(new RequestBinding.QueryParameter("scope","STORE"),new RequestBinding.QueryParameter("store","102")),issuer,platform),
+                salesRequest(2,store,"GET",monthPath,List.of(new RequestBinding.QueryParameter("scope","STORE"),new RequestBinding.QueryParameter("scope","COMPANY")),issuer,platform),
+                salesRequest(2,store,"GET",base+"/months/2026-10",List.of(new RequestBinding.QueryParameter("scope","STORE")),issuer,platform),
+                salesRequest(1,rank,"GET",base+"/rankings",List.of(new RequestBinding.QueryParameter("month",month),new RequestBinding.QueryParameter("employeeId","2")),issuer,platform)))
+            assertThrows(AuthzException.class,()->provider.checkSalesReportScope(attempt.target(),attempt.binding(),attempt.credential(),attempt.ingress(),attempt.proof()));
+        jdbc.update("UPDATE auth_user_role SET active=0 WHERE user_id=1 AND role_id=10");
+        var revoked=salesRequest(1,rank,"GET",base+"/rankings",rankQuery,issuer,platform);
+        assertThrows(AuthzException.class,()->provider.checkSalesReportScope(rank,revoked.binding(),revoked.credential(),revoked.ingress(),revoked.proof()));
+        jdbc.update("UPDATE auth_user_role SET active=1 WHERE user_id=1 AND role_id=10");
+        var stale=salesRequest(1,rank,"GET",base+"/rankings",rankQuery,issuer,platform);
+        jdbc.update("UPDATE auth_authorization_policy SET role_only_mode=0");
+        clock.set(actual.plusSeconds(1));org.movePrimaryMember(admin,101,1,102);jdbc.update("UPDATE auth_authorization_policy SET role_only_mode=1");
+        assertThrows(AuthzException.class,()->provider.checkSalesReportScope(rank,stale.binding(),stale.credential(),stale.ingress(),stale.proof()));
+        var moved=salesRequest(1,rank,"GET",base+"/rankings",rankQuery,issuer,platform);
+        var newRoster=provider.checkSalesReportScope(rank,moved.binding(),moved.credential(),moved.ingress(),moved.proof());
+        assertEquals(102L,newRoster.storeOrg());assertEquals(List.of(new SalesReportScopeReceipt.Member(1,901L,"同名经纪人")),newRoster.members());
+        System.out.println("SALES_SCOPE_REAL_AUTH_EXACT_ORIGIN_CURRENT_ROLE_AND_ROSTER_OK");
+    }
+
+    private record SalesRequest(SalesReportScopeReceipt.Target target,RequestBinding binding,String credential,AuthzResponse ingress,CallerProof proof){}
+    private SalesRequest salesRequest(long actor,SalesReportScopeReceipt.Target target,String method,String path,
+            List<RequestBinding.QueryParameter> query,java.security.KeyPair issuer,java.security.KeyPair platform){
+        var facts=repository.snapshot(actor,clock.instant()).orElseThrow();long now=clock.instant().getEpochSecond();
+        String body="GET".equals(method)?AuthzCanonicalHash.bodyHash(new byte[0]):"b".repeat(64),request=java.util.UUID.randomUUID().toString(),user=Long.toString(actor);
+        var binding=new RequestBinding("gateway",SalesReportScopeReceipt.CALLER,method,path,path,query,request,null,null,body,body,nonce(),now,now+30);
+        String credential=AuthzCanonicalHash.credentialDigest("isolated-sales-scope-fixture");
+        var snap=AuthzSignature.sign(new AuthorizationSnapshot(user,facts.permissionRevision(),facts.catalogVersion(),facts.businessAdmin(),
+                facts.permissions(),null,facts.businessIdentities(),AuthzContract.ALGORITHM,"sales-authority",null),issuer.getPrivate());
+        String digest=AuthzCanonicalHash.snapshotHash(snap);
+        var context=AuthzSignature.sign(new AuthorizationContext(user,facts.permissionRevision(),facts.credentialEpoch(),digest,
+                AuthzOperationPolicy.contextOperations(facts.permissions()),SalesReportScopeReceipt.CALLER,request,null,null,body,
+                AuthzCanonicalHash.resolveRequestHashFromDigest(credential,binding),binding.nonce(),now,now+30,now+30,
+                facts.businessIdentities(),AuthzContract.ALGORITHM,"sales-authority",null),issuer.getPrivate());
+        var fresh=AuthzSignature.sign(new AuthzFreshness(user,facts.permissionRevision(),facts.credentialEpoch(),AuthorizationStatus.ACTIVE,
+                digest,now,now+25,binding.nonce(),AuthzContract.ALGORITHM,"sales-authority",null),issuer.getPrivate());
+        var ingress=new AuthzResponse(snap,context,fresh);
+        var proof=AuthzSignature.sign(new CallerProof(SalesReportScopeReceipt.CALLER,"auth-service",SalesReportScopeReceipt.RPC,
+                java.util.UUID.randomUUID().toString(),SalesReportScopeReceipt.callerHash(target,ingress,binding),nonce(),now,now+5,
+                AuthzContract.ALGORITHM,"sales-platform",null),platform.getPrivate());
+        return new SalesRequest(target,binding,credential,ingress,proof);
+    }
+
     @Test void commissionManagerProofUsesExplicitRoleAndCurrentNotOriginalStore() throws Exception {
         Instant actual=Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
         var day=ListingRegistrationDayStoreReceipt.dayStart(ListingRegistrationDayStoreReceipt.businessDate(actual));

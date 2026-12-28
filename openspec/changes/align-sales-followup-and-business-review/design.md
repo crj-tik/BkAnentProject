@@ -151,6 +151,8 @@ flowchart LR
 
 **报告归期。** 签约套数/总价按合同实际签署月，完成套数及佣金按权威交易完成时间归月。跨月确认佣金、确认退款自动刷新原交易完成月报告，保留旧版；退款月不再扣一遍。所有报告包含 `reportId, revision, statisticalMonth, calculatedAt, ruleVersion, previousReportRef, changeRefs`，支持显式刷新，按最新生效事实及各自来源水位产生新版本。取消/终止从原签约月剔除，成功后作废另从原完成月剔除完成套数；佣金只随确认退款减少，不随作废自动减。例：11 月完成确认佣金 10,000 元，12 月退 2,000 元确认后，最新 11 月净额为 8,000 元，旧 10,000 元版可审计。
 
+**3.2 正式经营入口（2026-12-28 21:10–12 已确认）。** 工作台 `/platform-operations/analytics/sales-reports/v1/months/{month}`（scope=PERSONAL/STORE/COMPANY）、精确 `/refresh`（requestId）、`/versions`、`/versions/{version}` 和当前店 `/rankings`。Auth 核真实现权，Listing 窄服务接口只回精确实际签署/完成/确认侧事实及独立签名；Platform 在跨域锁外读源，提交点核同一报告版本。真实报告登记原月/原范围不透明后台引用，报告发布同事务登记本地复核；每轮最多4笔已生成报告，专用服务证明、5秒源请求和有界租约、同水位不增版，失效或并发迟到结果不能覆盖新报告。个人归店分类依据当前授权店及冻结发起店，旧版分类保留，后续实际调店需重新用户授权登记新分类。角色按显式四码配置（公司码初始无人获授），不将历史排行权当原件权。旧接口及工具只作 `LEGACY_HISTORY_ONLY` 历史资料，无旧榜重建及缺值填零，不用于新口径。3.3 新对话复盘和真实跨业务授权另验，保持现有门禁。
+
 **服务与契约。** Listing 持有交易费用、生成佣金、确认及退款决定；Customer 持有带看封存/审核；Platform Operations 只消费生效事实和版本生成报告。配置、表结构与受管迁移在实施任务中逐项落地，不恢复退役交易/结算服务。佣金输入仅用 [Schema](contracts/commission-facts.schema.json) 的独立命令定义，根 `oneOf` 为服务端输出；身份、时间、金额计算、授权、冻结和幂等由服务端校验。外部财务仅留扩展边界，本期不受理外部确认。旧 `performance_amount / today_performance_amount` 保留原语义和来源，不可自动改名为本轮已确认佣金。
 
 ### 3. 经营明细和同店排行使用不同投影

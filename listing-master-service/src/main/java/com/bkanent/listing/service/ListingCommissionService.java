@@ -201,6 +201,41 @@ public final class ListingCommissionService {
         if(rows.size()!=1||!rows.get(0).hash().equals(rows.get(0).expectedHash()))throw conflict();
         return rows.get(0).target();
     }
+    /** 经营事实仅取原冻结侧和实际独立确认账，不执行当前经办交接权，也不读取原件。 */
+    record ReportSide(String side,long actor,long broker,long storeOrg,long storeBusiness,long terms,long facts,
+                      String termsHash,String status,String id,long version,String dataHash,String confirmedAmount,Long confirmedAt,String confirmationRef) {}
+    private record ReportConfirmation(String decisionId,long decidedAt) {}
+    static List<ReportSide> confirmedReportSides(JdbcTemplate jdbc,String completion,String signing,long listing,long company,long completed,boolean voided) {
+        var outcome=jdbc.queryForList("SELECT outcome FROM listing_commission_generation WHERE completion_id=? AND signing_id=? AND listing_id=?",
+                String.class,completion,signing,listing);
+        var rows=jdbc.query(SELECT+" WHERE completion_id=? ORDER BY fee_side",ListingCommissionService::map,completion);
+        if(outcome.size()>1||rows.size()>2)throw conflict();
+        if(outcome.isEmpty()||UNKNOWN.equals(outcome.get(0))){
+            if(!rows.isEmpty())throw conflict();
+            return List.of();
+        }
+        if(!"GENERATED".equals(outcome.get(0))||rows.size()!=2||rows.stream().map(Row::side).distinct().count()!=2)throw conflict();
+        var result=new ArrayList<ReportSide>();
+        for(var r:rows) {
+            if(!r.hash().equals(r.expectedHash())||!r.signing().equals(signing)||r.listing()!=listing||r.company()!=company
+                    ||r.completed()!=completed)throw conflict();
+            String status=r.status();String amount=null;Long confirmedAt=null;String confirmationRef=null;
+            if(CONFIRMED.equals(r.status())){
+                var receipt=jdbc.query("""
+                    SELECT decision_id,decided_ms FROM listing_commission_action
+                    WHERE commission_id=? AND company_id=? AND kind='COMMISSION_CONFIRMED' AND reviewed_version=?
+                       AND resulting_version=? AND data_hash=? AND resulting_status='CONFIRMED' AND actor_user_id>0
+                    """,(rs,n)->new ReportConfirmation(rs.getString(1),rs.getLong(2)),r.id(),r.company(),r.version()-1,r.version(),r.hash());
+                if(receipt.size()!=1||receipt.get(0).decidedAt()<r.generated()||receipt.get(0).decidedAt()<r.completed())throw conflict();
+                confirmedAt=receipt.get(0).decidedAt();confirmationRef=receipt.get(0).decisionId();amount=r.amount().setScale(2).toPlainString();
+            }else if(!PENDING.equals(status)&&!DISPUTED.equals(status))throw conflict();
+            else if(voided)status=VOIDED_UNCONFIRMED;
+            result.add(new ReportSide(r.side(),r.actor(),r.broker(),r.storeOrg(),r.storeBusiness(),r.terms(),r.facts(),
+                    r.termsHash(),status,r.id(),r.version(),r.hash(),amount,confirmedAt,confirmationRef));
+        }
+        return List.copyOf(result);
+    }
+
     private static Scope scope(String operation,boolean brokerRequired) {
         AuthzRequestScope.requireOperation(operation);
         long actor=AuthzRequestScope.actorId();Long company=AuthzRequestScope.businessIdentity("COMPANY"),broker=AuthzRequestScope.businessIdentity("BROKER");

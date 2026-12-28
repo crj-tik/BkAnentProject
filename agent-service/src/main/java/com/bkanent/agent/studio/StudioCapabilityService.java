@@ -13,6 +13,9 @@ public class StudioCapabilityService {
     }
 
     List<Map<String, Object>> list(boolean administrator, Long signedStore, List<String> signedPermissions) {
+        return list(administrator,signedStore,null,null,null,signedPermissions);
+    }
+    List<Map<String,Object>> list(boolean administrator,Long signedStore,Long signedOrgStore,Long signedBroker,Long signedCompany,List<String> signedPermissions) {
         Set<String> domains = new HashSet<>();
         registry.listDescriptors().forEach(descriptor -> {
             if (descriptor.agentCard() != null && descriptor.agentCard().supportedDomains() != null)
@@ -49,7 +52,18 @@ public class StudioCapabilityService {
         result.add(capability("marketing", "营销内容", "基于真实房源创作、编辑和保存内容。", "内容与推广", "/tools/marketing", domains.contains("marketing"), "房源、平台与内容要求"));
         result.add(capability("media", "媒体与素材", "提交生成要求，跟踪真实任务和输出。", "内容与推广", "/tools/media", domains.contains("media"), "素材、生成类型与要求"));
         boolean platformOperationsDiscovered = domains.contains("platform-operations");
-        result.add(capability("business", "经营分析", "查看经营周期、门店指标和实际明细。", "经营与知识", "/platform-operations/analytics", platformOperationsDiscovered, "周期、组织与指标口径"));
+        var business=capability("business", "经营分析", "查看经营周期、门店指标和实际明细。", "经营与知识", "/platform-operations/analytics", platformOperationsDiscovered, "周期、组织与指标口径");
+        if(platformOperationsDiscovered){
+            var operations=new ArrayList<String>();
+            boolean company=signedCompany!=null&&signedCompany>0;
+            boolean store=company&&signedStore!=null&&signedStore>0&&signedOrgStore!=null&&signedOrgStore>0;
+            if(store&&signedBroker!=null&&signedBroker>0&&signedPermissions.contains("business.sales.report.read.own"))operations.add("SALES_REPORT_OWN");
+            if(store&&signedPermissions.contains("business.sales.report.read.store"))operations.add("SALES_REPORT_STORE");
+            if(company&&signedPermissions.contains("business.sales.report.read.all"))operations.add("SALES_REPORT_ALL");
+            if(store&&signedPermissions.contains("business.sales.ranking.read.store"))operations.add("SALES_RANKING_STORE");
+            business.put("directOperations",List.copyOf(operations));
+        }
+        result.add(business);
         var reviews = capability("reviews", "门店复盘", "整理经营事项、诊断与计划，核对行动反馈和观察。", "经营与知识", "/platform-operations/reviews", platformOperationsDiscovered, "门店、事项与计划");
         // 仅控制工作台可见操作；复盘服务仍对每次请求复核门店、权限和资源。
         if (platformOperationsDiscovered && signedStore != null && signedStore > 0

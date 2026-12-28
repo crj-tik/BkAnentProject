@@ -37,7 +37,9 @@ public class StudioController {
         var session = entry.session();
         var current = session.snapshot().permissions().stream()
                 .filter(session.context().allowedOperations()::contains).toList();
-        var result = capabilities.list(administrator, session.context().businessIdentities().get("STORE"), current);
+        var identities=session.context().businessIdentities();
+        var result = capabilities.list(administrator,identities.get("STORE"),identities.get("ORG_STORE"),
+                identities.get("BROKER"),identities.get("COMPANY"),current);
         entry.requireActor(owner);
         if (!actor.userId().equals(identity.authenticated().userId())) throw StudioException.missing();
         return ApiResponse.ok(result);

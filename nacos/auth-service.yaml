@@ -19,6 +19,13 @@ auth:
     response-public-key: ${AUTH_SERVICE_IDENTITY_PUBLIC_KEY:}
     trusted-callers:
       # 佣金异议管理，仅信任 Listing 专用证明。
+      # 新销售月报只信任Platform独立用途，拒绝其它业务域或通用代理越域。
+      platform-sales-report-current:
+        service: platform-operations-service
+        public-key: ${PLATFORM_SALES_AUTH_PUBLIC_KEY:}
+        operations: [CHECK_SALES_REPORT_SCOPE]
+        audiences: [platform-operations-service]
+        permission-codes: [business.sales.report.read.own, business.sales.report.read.store, business.sales.report.read.all, business.sales.ranking.read.store]
       listing-commission-review-current:
         service: listing-master-service
         public-key: ${LISTING_COMMISSION_REVIEW_AUTH_PUBLIC_KEY:}

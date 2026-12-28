@@ -75,6 +75,45 @@ class BusinessAuthorizationTest {
         verifyNoInteractions(kpiStatService);
     }
 
+    @Test
+    void legacyHistoryKeepsMissingValuesAndCannotRebuildOldRanking() throws Exception {
+        String assessment="business.assessment.calculate.all",rank="business.ranking.read.all",rebuild="business.ranking.rebuild.all";
+        var row=new com.bkanent.business.entity.EmployeeKpiStatEntity();
+        row.setEmployeeId(321L);row.setEmployeeName("合成历史经纪");
+        when(kpiStatService.listByMonth("2026-10")).thenReturn(List.of(row));
+        var redis=mock(org.springframework.data.redis.core.StringRedisTemplate.class);
+        var props=new AnalyticsRankingProperties();props.setUseRedis(false);
+        var history=new BusinessAnalyticsServiceImpl(kpiStatService,mock(EmployeeDailyWorkloadService.class),
+                mock(ListingTurnoverStatService.class),mock(StoreDashboardSnapshotService.class),new BusinessConverter(),
+                props,new AnalyticsRedisProperties(),Optional.of(redis));
+        try(var ignored=McpAuthorizationScope.open(verified(assessment,List.of(assessment)))){
+            var old=history.calculateKpiAssessments("2026-10").get(0);
+            assertThat(old.dataMode()).isEqualTo("LEGACY_HISTORY_ONLY");
+            assertThat(old.performanceAmount()).isNull();assertThat(old.closedDeals()).isNull();
+            assertThat(old.completionRate()).isNull();assertThat(old.satisfactionScore()).isNull();
+        }
+        try(var ignored=McpAuthorizationScope.open(verified(rank,List.of(rank)))){
+            assertThat(history.listRankings("2026-10","PERSONAL",20)).isEmpty();
+        }
+        try(var ignored=McpAuthorizationScope.open(verified(rebuild,List.of(rebuild)))){
+            assertThatThrownBy(()->history.rebuildRanking("2026-10"))
+                    .isInstanceOf(org.springframework.web.server.ResponseStatusException.class)
+                    .extracting(failure->((org.springframework.web.server.ResponseStatusException)failure).getStatusCode().value())
+                    .isEqualTo(410);
+        }
+        verifyNoInteractions(redis);
+    }
+
+    @Test
+    void emptyOldHttpResponseIsExplicitlyHistorical() throws Exception {
+        when(kpiStatService.listByMonth("2026-10")).thenReturn(List.of());
+        try(var ignored=McpAuthorizationScope.open(verified(KPI_READ,List.of(KPI_READ)))){
+            var response=new com.bkanent.business.controller.BusinessController(service).monthlyKpis("2026-10");
+            assertThat(response.success()).isTrue();assertThat(response.message()).isEqualTo("LEGACY_HISTORY_ONLY");
+            assertThat(response.data()).isEmpty();
+        }
+    }
+
     private static McpAuthorizationContract.Verified verified(String operation, List<String> permissions) {
         long now = Instant.now().getEpochSecond();
         String nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);

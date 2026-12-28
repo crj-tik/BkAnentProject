@@ -18,7 +18,7 @@ public class PlatformOperationsAnalyticsMcpTools implements McpTool {
         this.businessAnalyticsService = businessAnalyticsService;
     }
 
-    @Tool(description = "查询指定月份的门店经营 KPI 汇总，返回已登记的成交量、新增房源、新增客户和完成率。")
+    @Tool(description = "仅查指定月份旧口径历史KPI（LEGACY_HISTORY_ONLY），不可用于新版签约、完成、佣金或正式排名；缺记录为未知。")
     public List<KpiSummaryDTO> queryMonthlyKpis(
             @ToolParam(description = "月份，格式 yyyy-MM，例如 2026-01") String month) {
         return businessAnalyticsService.listMonthlyKpis(month);
