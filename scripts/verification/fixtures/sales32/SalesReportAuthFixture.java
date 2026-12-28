@@ -24,6 +24,9 @@ public final class SalesReportAuthFixture {
     public final KeyPair authority;
     public final AuthAuthorizationRpcServiceImpl provider;
     public SalesReportAuthFixture(KeyPair gateway,KeyPair platform,List<Actor> actors)throws Exception{
+        this(gateway,platform,null,actors);
+    }
+    public SalesReportAuthFixture(KeyPair gateway,KeyPair platform,KeyPair review,List<Actor> actors)throws Exception{
         var base=new AuthorizationRepositoryTest();base.setup();jdbc=base.jdbc;
         // 原仓库单测没有登出流水；实际网关 token 解析必须核同一真实持久表。
         String logout=java.nio.file.Files.readString(java.nio.file.Path.of("../sql/migrations/20261025_authorization_account_events.sql"));
@@ -34,8 +37,10 @@ public final class SalesReportAuthFixture {
         repository=new AuthorizationRepository(jdbc,new DataSourceTransactionManager(jdbc.getDataSource()),true);
         jdbc.update("UPDATE auth_authorization_policy SET role_only_mode=1 WHERE policy_id=1");
         var companies=new HashSet<Long>();var shops=new HashSet<Long>();var roleCodes=new HashMap<String,Long>();long nextRole=500;
-        for(var code:List.of(SalesReportScopeReceipt.OWN,SalesReportScopeReceipt.STORE,SalesReportScopeReceipt.ALL,SalesReportScopeReceipt.RANK,
-                "listing.commission.read.own","listing.commission.confirm.own")){
+        var codes=new LinkedHashSet<>(List.of(SalesReportScopeReceipt.OWN,SalesReportScopeReceipt.STORE,SalesReportScopeReceipt.ALL,SalesReportScopeReceipt.RANK,
+                "listing.commission.read.own","listing.commission.confirm.own"));
+        actors.forEach(a->codes.addAll(a.roles()));
+        for(var code:codes){
             long role=nextRole++;roleCodes.put(code,role);
             jdbc.update("INSERT INTO auth_role(id,role_code,role_name,role_type,active,assignable,deleted) VALUES(?,?,?,'MANAGEMENT',1,1,0)",role,"SYNTHETIC_"+role,code);
             jdbc.update("INSERT INTO auth_permission(permission_code,domain,operation,active,version) VALUES(?,?,?,1,1)",code,code.substring(0,code.indexOf('.')),code.substring(code.indexOf('.')+1));
@@ -59,7 +64,13 @@ public final class SalesReportAuthFixture {
         var gatewayCaller=caller("gateway",gateway,Set.of(AuthzRpcOperation.RESOLVE_REQUEST_AUTHORIZATION.name()),Set.of("platform-operations-service","listing-master-service"));
         var platformCaller=caller("platform-operations-service",platform,Set.of(SalesReportScopeReceipt.RPC.name()),Set.of("platform-operations-service"));
         platformCaller.setPermissionCodes(Set.of(SalesReportScopeReceipt.OWN,SalesReportScopeReceipt.STORE,SalesReportScopeReceipt.ALL,SalesReportScopeReceipt.RANK));
-        properties.setTrustedCallers(Map.of("sales32-gateway",gatewayCaller,"platform-sales-report-current",platformCaller));
+        var callers=new HashMap<>(Map.of("sales32-gateway",gatewayCaller,"platform-sales-report-current",platformCaller));
+        if(review!=null){
+            var rc=caller("platform-operations-service",review,Set.of("CHECK_REVIEW_ASSIGNEE_SCOPE"),Set.of("platform-operations-service"));
+            rc.setPermissionCodes(Set.of("business.review.plan.write.store","business.review.plan.confirm.store"));
+            callers.put("platform-review-assignees-current",rc);
+        }
+        properties.setTrustedCallers(callers);
         provider=new AuthAuthorizationRpcServiceImpl(tokens,repository,properties,Clock.systemUTC());
     }
     private static AuthAuthorizationProperties.TrustedCaller caller(String service,KeyPair keys,Set<String> operations,Set<String> audiences){

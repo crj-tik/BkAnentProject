@@ -22,7 +22,7 @@ import java.util.concurrent.TimeUnit;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-class JdbcReviewRepositoryTest {
+public class JdbcReviewRepositoryTest {
     private JdbcTemplate jdbc;
     private JdbcReviewRepository repository;
     private TransactionTemplate transaction;
@@ -35,7 +35,7 @@ class JdbcReviewRepositoryTest {
         jdbc = new JdbcTemplate(dataSource);
         transaction = new TransactionTemplate(new DataSourceTransactionManager(dataSource));
         repository = new JdbcReviewRepository(jdbc, new ObjectMapper().findAndRegisterModules());
-        createTables();
+        createTables(jdbc);
     }
 
     @Test
@@ -48,8 +48,7 @@ class JdbcReviewRepositoryTest {
         assertThat(loaded.diagnosis().evidenceGaps()).contains("反馈待核实");
 
         String hash = "a".repeat(64);
-        ReviewPlan plan = new ReviewPlan(matter.reviewId(), 1, 1, 17L, Instant.now().plusSeconds(3600),
-                List.of("补充带看反馈"), List.of("crm:show-1@r1"), hash, "PENDING", Instant.now());
+        ReviewPlan plan = new ReviewPlan(matter.reviewId(), 1, 1,List.of(new PlanAction("补充带看反馈",17L,Instant.now().plusSeconds(3600))),List.of("crm:show-1@r1"), hash, "PENDING", Instant.now(),17L,false);
         transaction.executeWithoutResult(status -> repository.appendPlan(plan, 1));
 
         ConfirmationReceipt receipt = transaction.execute(status ->
@@ -94,8 +93,7 @@ class JdbcReviewRepositoryTest {
         ReviewMatter matter = matter("review-2");
         transaction.executeWithoutResult(status -> repository.create(matter, observation(matter.reviewId())));
         String hash = "c".repeat(64);
-        ReviewPlan plan = new ReviewPlan(matter.reviewId(), 1, 1, 17L, Instant.now().plusSeconds(3600),
-                List.of("核验房源维护"), List.of("listing:L1@r1"), hash, "PENDING", Instant.now());
+        ReviewPlan plan = new ReviewPlan(matter.reviewId(), 1, 1,List.of(new PlanAction("核验房源维护",17L,Instant.now().plusSeconds(3600))),List.of("listing:L1@r1"), hash, "PENDING", Instant.now(),17L,false);
         transaction.executeWithoutResult(status -> repository.appendPlan(plan, 1));
         transaction.execute(status -> repository.confirm(plan, "request-2", hash, 17L));
         int actionsBefore = repository.listActions(matter.reviewId()).size();
@@ -116,8 +114,7 @@ class JdbcReviewRepositoryTest {
         ReviewMatter matter = matter("review-concurrent");
         transaction.executeWithoutResult(status -> repository.create(matter, observation(matter.reviewId())));
         String hash = "d".repeat(64);
-        ReviewPlan plan = new ReviewPlan(matter.reviewId(), 1, 1, 17L, Instant.now().plusSeconds(3600),
-                List.of("补充带看反馈"), List.of("crm:show-1@r1"), hash, "PENDING", Instant.now());
+        ReviewPlan plan = new ReviewPlan(matter.reviewId(), 1, 1,List.of(new PlanAction("补充带看反馈",17L,Instant.now().plusSeconds(3600))),List.of("crm:show-1@r1"), hash, "PENDING", Instant.now(),17L,false);
         transaction.executeWithoutResult(status -> repository.appendPlan(plan, 1));
 
         ExecutorService executor = Executors.newFixedThreadPool(2);
@@ -143,10 +140,8 @@ class JdbcReviewRepositoryTest {
         ReviewMatter matter = matter("review-fresh-plan-race");
         transaction.executeWithoutResult(status -> repository.create(matter, observation(matter.reviewId())));
         Instant due = Instant.now().plusSeconds(3600);
-        ReviewPlan original = new ReviewPlan(matter.reviewId(), 1, 1, 17L, due,
-                List.of("旧版安排"), List.of("crm:show-1@r1"), "1".repeat(64), "PENDING", Instant.now());
-        ReviewPlan replacement = new ReviewPlan(matter.reviewId(), 2, 1, 17L, due,
-                List.of("新版安排"), List.of("crm:show-1@r1"), "2".repeat(64), "PENDING", Instant.now());
+        ReviewPlan original = new ReviewPlan(matter.reviewId(), 1, 1,List.of(new PlanAction("旧版安排",17L,due)),List.of("crm:show-1@r1"), "1".repeat(64), "PENDING", Instant.now(),17L,false);
+        ReviewPlan replacement = new ReviewPlan(matter.reviewId(), 2, 1,List.of(new PlanAction("新版安排",17L,due)),List.of("crm:show-1@r1"), "2".repeat(64), "PENDING", Instant.now(),17L,false);
         transaction.executeWithoutResult(status -> repository.appendPlan(original, matter.version()));
 
         ExecutorService executor = Executors.newSingleThreadExecutor();
@@ -199,12 +194,12 @@ class JdbcReviewRepositoryTest {
         return transaction.execute(status -> repository.confirm(plan, requestId, plan.parameterHash(), 17L));
     }
 
-    private void createTables() {
-        jdbc.execute("CREATE TABLE store_review_matter (review_id VARCHAR(64) PRIMARY KEY, store_id BIGINT NOT NULL, actor_id BIGINT NOT NULL, dataset_id VARCHAR(128) NOT NULL, data_mode VARCHAR(16) NOT NULL, status VARCHAR(32) NOT NULL, version BIGINT NOT NULL, matter_json CLOB NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)");
-        jdbc.execute("CREATE TABLE store_review_evidence (evidence_id VARCHAR(64) PRIMARY KEY, review_id VARCHAR(64) NOT NULL, source_system VARCHAR(96) NOT NULL, source_id VARCHAR(192) NOT NULL, revision VARCHAR(128) NOT NULL, observed_at TIMESTAMP NOT NULL, event_time TIMESTAMP NULL, data_mode VARCHAR(16) NOT NULL, dataset_id VARCHAR(128) NOT NULL, source_status VARCHAR(32) NOT NULL, evidence_json CLOB NOT NULL)");
-        jdbc.execute("CREATE TABLE store_review_diagnosis_revision (review_id VARCHAR(64) NOT NULL, diagnosis_revision INT NOT NULL, diagnosis_json CLOB NOT NULL, PRIMARY KEY (review_id, diagnosis_revision))");
-        jdbc.execute("CREATE TABLE store_review_plan_revision (review_id VARCHAR(64) NOT NULL, plan_version INT NOT NULL, diagnosis_revision INT NOT NULL, owner_actor_id BIGINT NOT NULL, due_at TIMESTAMP NOT NULL, parameter_hash CHAR(64) NOT NULL, plan_status VARCHAR(24) NOT NULL, plan_json CLOB NOT NULL, PRIMARY KEY (review_id, plan_version))");
-        jdbc.execute("CREATE TABLE store_review_action (action_id VARCHAR(64) PRIMARY KEY, review_id VARCHAR(64) NOT NULL, plan_version INT NOT NULL, action_version BIGINT NOT NULL DEFAULT 1, action_status VARCHAR(24) NOT NULL, evidence_level VARCHAR(24) NULL, feedback_note CLOB NULL, action_json CLOB NOT NULL)");
+    public static void createTables(JdbcTemplate jdbc) {
+        jdbc.execute("CREATE TABLE store_review_matter (review_id VARCHAR(64) PRIMARY KEY, store_id BIGINT NOT NULL, actor_id BIGINT NOT NULL, dataset_id VARCHAR(128) NOT NULL, data_mode VARCHAR(16) NOT NULL, status VARCHAR(32) NOT NULL, version BIGINT NOT NULL, matter_json CLOB NOT NULL, company_id BIGINT, store_org_id BIGINT, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)");
+        jdbc.execute("CREATE TABLE store_review_evidence (evidence_id VARCHAR(64) PRIMARY KEY, review_id VARCHAR(64) NOT NULL, source_system VARCHAR(96) NOT NULL, source_id VARCHAR(192) NOT NULL, revision VARCHAR(128) NOT NULL, observed_at TIMESTAMP NOT NULL, event_time TIMESTAMP NULL, data_mode VARCHAR(16) NOT NULL, dataset_id VARCHAR(128) NOT NULL, source_status VARCHAR(32) NOT NULL, evidence_json CLOB NOT NULL, diagnosis_revision INT)");
+        jdbc.execute("CREATE TABLE store_review_diagnosis_revision (review_id VARCHAR(64) NOT NULL, diagnosis_revision INT NOT NULL, diagnosis_json CLOB NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (review_id, diagnosis_revision))");
+        jdbc.execute("CREATE TABLE store_review_plan_revision (review_id VARCHAR(64) NOT NULL, plan_version INT NOT NULL, diagnosis_revision INT NOT NULL, owner_actor_id BIGINT, due_at TIMESTAMP, parameter_hash CHAR(64) NOT NULL, plan_status VARCHAR(24) NOT NULL, plan_json CLOB NOT NULL, PRIMARY KEY (review_id, plan_version))");
+        jdbc.execute("CREATE TABLE store_review_action (action_id VARCHAR(64) PRIMARY KEY, review_id VARCHAR(64) NOT NULL, plan_version INT NOT NULL, action_version BIGINT NOT NULL DEFAULT 1, action_status VARCHAR(24) NOT NULL, evidence_level VARCHAR(24) NULL, feedback_note CLOB NULL, action_json CLOB NOT NULL, owner_actor_id BIGINT, due_at TIMESTAMP)");
         jdbc.execute("CREATE TABLE store_review_action_receipt (receipt_id VARCHAR(64) PRIMARY KEY, review_id VARCHAR(64) NOT NULL, request_id VARCHAR(128) NOT NULL, receipt_type VARCHAR(32) NOT NULL, receipt_json CLOB NOT NULL, UNIQUE (review_id, request_id, receipt_type))");
         jdbc.execute("CREATE TABLE store_review_idempotency (scope_key VARCHAR(128) NOT NULL, request_id VARCHAR(128) NOT NULL, payload_hash CHAR(64) NOT NULL, receipt_json CLOB NOT NULL, PRIMARY KEY (scope_key, request_id))");
         jdbc.execute("CREATE TABLE store_review_observation (observation_id VARCHAR(64) PRIMARY KEY, review_id VARCHAR(64) NOT NULL, data_mode VARCHAR(16) NOT NULL, observed_at TIMESTAMP NOT NULL, observation_json CLOB NOT NULL)");

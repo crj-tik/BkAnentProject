@@ -145,7 +145,7 @@ public final class SalesReportComposedAcceptance {
     }
     private static int port()throws Exception{try(var s=new ServerSocket(0,1,InetAddress.getByName("::1"))){return s.getLocalPort();}}
     /** 禁止 in-JVM 捷径或注册真实外部服务；核验实际 provider 导出地址仅环回。 */
-    private static final class Native<T> implements AutoCloseable{
+    static final class Native<T> implements AutoCloseable{
         private final ServiceConfig<T> service;
         private final ReferenceConfig<T> reference;
         final T proxy;

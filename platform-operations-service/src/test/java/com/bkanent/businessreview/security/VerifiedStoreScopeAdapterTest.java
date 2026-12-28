@@ -19,7 +19,7 @@ class VerifiedStoreScopeAdapterTest {
     @Test
     void signedPlatformAudienceWithMatchingStoreAllowsAccess() throws Exception {
         String operation = ReviewApplicationService.READ;
-        SignedRequest signed = signedRequest(Instant.now().getEpochSecond(), Map.of("STORE", 23L), List.of(operation));
+        SignedRequest signed = signedRequest(Instant.now().getEpochSecond(), Map.of("STORE",23L,AuthzContract.COMPANY_IDENTITY,11L,AuthzContract.ORG_STORE_IDENTITY,19L), List.of(operation));
         try (AuthzRequestScope.Scope ignored = verify(signed, Instant.now())) {
             assertThat(new VerifiedStoreScopeAdapter().requireStore(23L, operation).storeId()).isEqualTo(23L);
             assertThatThrownBy(() -> new VerifiedStoreScopeAdapter().requireStore(24L, operation))

@@ -15,7 +15,6 @@ import java.util.List;
 import java.util.UUID;
 
 /** Signs each domain-parallel REST request with the locally verified user context and this service identity. */
-@Component
 public class DomainParallelAuthorizationSigner implements DomainParallelRequestAuthenticator {
     public static final String HEADER = "X-Bkanent-Domain-Authorization";
     public static final int MAX_HEADER_CHARS = 64 * 1024;

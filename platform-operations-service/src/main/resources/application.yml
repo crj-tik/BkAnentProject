@@ -45,6 +45,15 @@ platform-operations:
     auth-private-key-file: ${PLATFORM_SALES_AUTH_PRIVATE_KEY_FILE:}
     listing-key-id: ${PLATFORM_SALES_LISTING_KEY_ID:listing-master-service-current}
     listing-public-key: ${PLATFORM_SALES_LISTING_PUBLIC_KEY:}
+  experience:
+    # 真实跨域来源/建议交付证明未接通前默认关闭，不使用模拟回退。
+    enabled: ${PLATFORM_REVIEW_EXPERIENCE_ENABLED:false}
+  review:
+    assignees:
+      # 启用须配真实独立Auth服务密钥；未配置不推断负责人或仿造名单。
+      enabled: ${PLATFORM_REVIEW_ASSIGNEE_ENABLED:false}
+      auth-key-id: ${PLATFORM_REVIEW_ASSIGNEE_AUTH_KEY_ID:platform-review-assignees-current}
+      auth-private-key-file: ${PLATFORM_REVIEW_ASSIGNEE_AUTH_PRIVATE_KEY_FILE:}
   analytics:
     authorization:
       enabled: false

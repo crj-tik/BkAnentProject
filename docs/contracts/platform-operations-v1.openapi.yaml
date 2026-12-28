@@ -244,11 +244,11 @@ paths:
     get:
       operationId: listReviews
       summary: 游标分页查询门店复盘
-      description: storeId 是筛选值，服务还会与 Auth 签发的可信门店身份核对。
+      description: 独立门店复盘读和正式本店月报读权限均须成立；可省略 storeId，由真实当前公司/组织/业务门店签名范围决定。旧来源只读、正式证据版本变化显示待复核。
       parameters:
         - name: storeId
           in: query
-          required: true
+          required: false
           schema: { type: integer, format: int64 }
         - name: cursor
           in: query
@@ -272,14 +272,166 @@ paths:
           application/json:
             schema:
               type: object
-              required: [storeId, datasetId]
+              required: [month, reportId, reportVersion, requestId]
               properties:
-                storeId: { type: integer, format: int64, description: 当前 Auth 签名 STORE 身份；服务端要求完全匹配，此字段本身不授予门店权限 }
-                datasetId: { type: string, description: 当前为后端固定来源适配器标识，不是用户可选数据集；HTTP 来源使用 domain-parallel-v1，fixture 来源使用 store-review-demo-v1。没有数据集目录，详见 KI-252 }
+                storeId: { type: [integer, 'null'], format: int64, description: 可选收窄当前真实业务门店 }
+                month: { type: string, pattern: '^[1-9][0-9]{3}-(0[1-9]|1[0-2])$' }
+                reportId: { type: string, format: uuid, description: 已获权生成的本店正式月报最新已发布版本 }
+                reportVersion: { type: integer, format: int64, minimum: 1 }
+                requestId: { type: string, pattern: '^[A-Za-z0-9._:-]{1,128}$' }
       responses:
         '200': { $ref: '#/components/responses/Success' }
         '400': { $ref: '#/components/responses/InvalidRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /platform-operations/reviews/assignees:
+    get:
+      operationId: listReviewAssignees
+      summary: 获取真实当前同店获权负责人名单
+      description: 需计划编制及正式本店月报权限；仅候选当前有效员工及本人行动读、反馈双权。独立签名短答，不返回排名、客户数据，未配置返回不可用。
+      responses:
+        '200': { $ref: '#/components/responses/Success' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /platform-operations/reviews/actions/mine:
+    get:
+      operationId: listOwnReviewActions
+      summary: 分页查询实际指定本人的行动
+      description: 独立本人行动读取权；不授予整店复盘来源、诊断或他人的行动。当前公司和原门店范围核验。
+      parameters:
+        - name: cursor
+          in: query
+          schema: { type: string }
+        - name: limit
+          in: query
+          schema: { type: integer, default: 20, minimum: 1, maximum: 100 }
+      responses:
+        '200': { $ref: '#/components/responses/Success' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /platform-operations/reviews/{reviewId}/refresh:
+    post:
+      operationId: refreshReviewSource
+      summary: 同一复盘案按当前正式原月报告重新复核
+      description: 既有本店编制和创建及正式月报读权限；追加诊断来源版本，旧待确认计划失效、已确认行动不变。原版保留，不新建复盘案。
+      parameters:
+        - $ref: '#/components/parameters/reviewId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [expectedMatterVersion, reportId, reportVersion, requestId]
+              properties:
+                expectedMatterVersion: { type: integer, format: int64, minimum: 1 }
+                reportId: { type: string, format: uuid }
+                reportVersion: { type: integer, format: int64, minimum: 1 }
+                requestId: { type: string, pattern: '^[A-Za-z0-9._:-]{1,128}$' }
+      responses:
+        '200': { $ref: '#/components/responses/Success' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /platform-operations/reviews/{reviewId}/diagnoses:
+    get:
+      operationId: listReviewDiagnoses
+      summary: 读取正式原月诊断及精确来源版本历史
+      description: 仅获权本店正式月报衍生诊断。历史报告仍标原统计时间，不返回已退役模拟或访谈原文、不赋当前源资格。
+      parameters:
+        - $ref: '#/components/parameters/reviewId'
+      responses:
+        '200': { $ref: '#/components/responses/Success' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /platform-operations/reviews/experiences/v1:
+    get:
+      operationId: searchCurrentDeidentifiedExperiences
+      summary: 搜索当前可用脱密经验主题修订
+      description: 内部员工明确经验读权及真实公司；返回公开主题、修订、做法、适用前提、反例与限制，不附内部来源。3.3真实跨域来源适配器未配置，默认明确503，不以空结果冒充经验已接通。
+      parameters:
+        - name: query
+          in: query
+          schema: { type: string, maxLength: 100 }
+        - name: before
+          in: query
+          schema: { type: string }
+        - name: limit
+          in: query
+          schema: { type: integer, default: 20, minimum: 1, maximum: 50 }
+      responses:
+        '200': { $ref: '#/components/responses/Success' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /platform-operations/reviews/experiences/v1/deliveries/{deliveryId}/feedback:
+    parameters:
+      - name: deliveryId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      operationId: getOwnExperienceFeedback
+      summary: 读取实际本人交付最新反馈修订
+      responses:
+        '200': { $ref: '#/components/responses/Success' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    post:
+      operationId: recordOwnExperienceFeedback
+      summary: 逐条实际建议本人反馈，追加修订
+      description: 必须来源端证明确切实际交付、本人、主题版及业务用途；初始expectedRevision=0，原因选填，重放原回执不覆盖新修订；返回反馈成功，不返回分析治理结果。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [requestId,expectedRevision,choice]
+              properties:
+                requestId: { type: string, pattern: '^[A-Za-z0-9._:-]{1,96}$' }
+                expectedRevision: { type: integer, format: int64, minimum: 0 }
+                choice: { type: string, enum: [HELPFUL,NOT_USEFUL] }
+                reason: { type: [string, 'null'], maxLength: 500 }
+      responses:
+        '200': { $ref: '#/components/responses/Success' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /platform-operations/reviews/experiences/v1/themes/{themeId}/revisions/{revision}/review:
+    post:
+      operationId: reviewSuspendedExperienceVersion
+      summary: 独立有权人员复核精准暂停的版本
+      description: 治理专权独立配置，无默认管理员授予，来源端必须核人审许可及同一请求、决定和版。Agent不能解禁。
+      parameters:
+        - name: themeId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: revision
+          in: path
+          required: true
+          schema: { type: integer, format: int64, minimum: 1 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [requestId,themeId,revision,decision,proofRef]
+              properties:
+                requestId: { type: string }
+                themeId: { type: string, format: uuid }
+                revision: { type: integer, format: int64, minimum: 1 }
+                decision: { type: string, enum: [RESTORE_FALSE_POSITIVE,CONFIRM_RISK,APPROVE_CORRECTION] }
+                correctedRevision: { type: [integer,'null'], format: int64 }
+                proofRef: { type: string, description: 来自确切独立实际受权人审的不可猜测引用；前端不自造 }
+      responses:
+        '200': { $ref: '#/components/responses/Success' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '409': { $ref: '#/components/responses/Conflict' }
         '503': { $ref: '#/components/responses/Unavailable' }
@@ -349,12 +501,17 @@ paths:
           application/json:
             schema:
               type: object
-              required: [expectedMatterVersion, expectedDiagnosisRevision, dueAt, actions]
+              required: [expectedMatterVersion, expectedDiagnosisRevision, requestId, actions]
               properties:
-                expectedMatterVersion: { type: integer, format: int64 }
+                expectedMatterVersion: { type: integer, format: int64, minimum: 1 }
                 expectedDiagnosisRevision: { type: integer, minimum: 1 }
-                dueAt: { type: string, format: date-time, description: 必须晚于当前时间且不超过未来 90 天 }
-                actions: { type: array, minItems: 1, maxItems: 12, items: { type: [string, 'null'], maxLength: 500 }, description: 去除空白及重复项后至少保留一项 }
+                requestId: { type: string, pattern: '^[A-Za-z0-9._:-]{1,128}$' }
+                actions:
+                  type: array
+                  minItems: 1
+                  maxItems: 12
+                  items: { $ref: '#/components/schemas/ReviewPlanActionInput' }
+                  description: 各行动独立真实当前获权负责人及期限，拒绝重复项；原诊断和本店报告版精确复核。
       responses:
         '200': { $ref: '#/components/responses/Success' }
         '400': { $ref: '#/components/responses/InvalidRequest' }
@@ -366,6 +523,7 @@ paths:
     post:
       operationId: confirmReviewPlan
       summary: 确认复盘计划并生成行动
+      description: 本店经理独立确认权和实际当前名单短票，确认人与负责人分开，原同键回执保留。
       parameters:
         - $ref: '#/components/parameters/reviewId'
       requestBody:
@@ -686,6 +844,32 @@ components:
       required: true
       schema: { type: string }
   schemas:
+    ReviewPlanActionInput:
+      type: object
+      required: [description, ownerActorId, dueAt]
+      properties:
+        description: { type: string, minLength: 1, maxLength: 500 }
+        ownerActorId: { type: integer, format: int64, minimum: 1, description: Auth 真实候选，不由展示名推断 }
+        dueAt: { type: string, format: date-time, description: 保存时晚于现在且不超过90天，逐项独立 }
+    ReviewActionView:
+      type: object
+      required: [actionId,reviewId,planVersion,version,description,status,actorId,updatedAt,canFeedback,legacyHistoryOnly]
+      properties:
+        actionId: { type: string }
+        reviewId: { type: string }
+        planVersion: { type: integer }
+        version: { type: integer, format: int64 }
+        description: { type: string }
+        status: { type: string, enum: [PROPOSED,CONFIRMED,IN_PROGRESS,DONE,CANCELLED] }
+        evidenceLevel: { type: [string, 'null'], enum: [USER_REPORTED,SOURCE_CONFIRMED,null] }
+        actorId: { type: integer, format: int64, description: 最近真实操作人，不代表负责人 }
+        ownerActorId: { type: [integer, 'null'], format: int64 }
+        dueAt: { type: [string, 'null'], format: date-time }
+        updatedAt: { type: string, format: date-time }
+        sourceReceiptId: { type: [string, 'null'] }
+        feedbackNote: { type: [string, 'null'] }
+        canFeedback: { type: boolean, description: 本人当前双权及行动可办理，终态原同键另可读取 }
+        legacyHistoryOnly: { type: boolean }
     SalesSuccessEnvelope:
       type: object
       required: [success, code, message, data]

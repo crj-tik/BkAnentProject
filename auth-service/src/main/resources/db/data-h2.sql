@@ -111,3 +111,20 @@ WHERE (r.role_code='BROKER' AND p.permission_code IN (
 'agent.workflow.artifact.read',
 'notification.message.read.own',
 'notification.message.mark-read.own'));
+
+
+-- 2026-12-28 复盘：显式角色配置；个人行动不可由旧全店反馈权限代办。
+INSERT INTO auth_permission(permission_code,domain,operation) VALUES
+('business.review.action.read.own','business','review.action.read.own'),
+('business.review.action.feedback.own','business','review.action.feedback.own'),
+('business.review.experience.read','business','review.experience.read'),
+('business.review.experience.feedback.own','business','review.experience.feedback.own'),
+('business.review.experience.governance.review','business','review.experience.governance.review');
+UPDATE auth_permission SET active=0,version=version+1 WHERE permission_code='business.review.action.feedback.store';
+INSERT INTO auth_role_permission(role_id,permission_code)
+SELECT r.id,p.permission_code FROM auth_role r CROSS JOIN auth_permission p
+WHERE (r.role_code IN ('BROKER','MANAGER') AND p.permission_code IN ('business.review.action.read.own','business.review.action.feedback.own'))
+   OR (r.role_code='MANAGER' AND p.permission_code IN ('business.review.create.store','business.review.read.store',
+       'business.review.plan.write.store','business.review.plan.confirm.store','business.review.observation.read.store'))
+   OR (r.role_code IN ('BROKER','MANAGER','ADMIN','PLATFORM_ADMIN')
+       AND p.permission_code IN ('business.review.experience.read','business.review.experience.feedback.own'));

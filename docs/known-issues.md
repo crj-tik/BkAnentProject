@@ -2263,6 +2263,8 @@ Auth、Gateway Docker readiness 均为健康；运行容器实际装载的 Auth/
 
 **关联**：复盘数据集输入问题、KI-248（来源检查请求与快照字段）。
 
+2026-12-28 21:46：用户确认销售 3.3 先收敛正式经营复盘，直接受权访谈及实际逐笔源/会话交付联验后置。Platform 同域已生成 STORE 正式报告精确原月/版/统计时点在双权限及真实公司/组织/业务门店下复用；不生成新的业务源授权，旧 HTTP/fixture 仅历史测试。三/四轮、独立反馈及治理已具持久机制，实际跨域源证明适配器/真实自动摄取及对话交付仍不具备，默认明示不可用，不以 PUBLISHED 知识、个人 Memory 或人工自报替代。此既有外部源门禁仍 OPEN，继续由对应跨服务授权专项及目标联验处理。
+
 ## KI-274 [FIXED·本提交·P1] 营销内容和发布计划对同一内容采用不同的负责人规则
 
 **发现日期与依据**：2026-11-18。`MarketingAssetServiceImpl.requireContent` 对有 `owner_user_id` 的内容按平台用户判断归属，仅对缺失该字段的历史记录使用 broker 兼容规则。`CampaignLifecycleService.requireContentOwner` 在本人准备和确认路径仍只比较 `owner_broker_id`，不读取 `owner_user_id`。拥有全量读取操作的路径另有显式授权。

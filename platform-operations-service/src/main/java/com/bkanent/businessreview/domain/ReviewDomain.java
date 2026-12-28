@@ -8,14 +8,15 @@ import java.util.Map;
 public final class ReviewDomain {
     private ReviewDomain() { }
     public enum DataMode { SIMULATED, REAL, MIXED, UNKNOWN }
-    public enum FactKind { SHOWING, FOLLOW_UP, NEGOTIATION, LISTING_MAINTENANCE, KNOWLEDGE }
+    public enum FactKind { SHOWING, FOLLOW_UP, NEGOTIATION, LISTING_MAINTENANCE, KNOWLEDGE, SALES_REPORT }
     public enum MatterStatus { OPEN, PLAN_PENDING_REVIEW, PLANNED, IN_PROGRESS, CLOSED }
     public enum ActionStatus { PROPOSED, CONFIRMED, IN_PROGRESS, DONE, CANCELLED }
     public enum EvidenceLevel { USER_REPORTED, SOURCE_CONFIRMED }
     public enum MetricStatus { KNOWN, UNKNOWN }
 
     public record SourceReference(String sourceSystem, String sourceId, String revision,
-                                  Instant observedAt, Instant eventTime, DataMode dataMode,
+                                  @com.fasterxml.jackson.annotation.JsonFormat(shape=com.fasterxml.jackson.annotation.JsonFormat.Shape.STRING) Instant observedAt,
+                                  @com.fasterxml.jackson.annotation.JsonFormat(shape=com.fasterxml.jackson.annotation.JsonFormat.Shape.STRING) Instant eventTime, DataMode dataMode,
                                   String datasetId, String sourceStatus, String contentHash) {
         public SourceReference {
             if (sourceSystem == null || sourceSystem.isBlank() || sourceId == null || sourceId.isBlank()
@@ -71,19 +72,49 @@ public final class ReviewDomain {
     }
     public record ReviewMatter(String reviewId, long storeId, long actorId, String datasetId,
                                DataMode dataMode, MatterStatus status, long version,
-                               Instant createdAt, ReviewDiagnosis diagnosis, List<ReviewFact> evidence) {
-        public ReviewMatter { evidence = List.copyOf(evidence); }
+                               @com.fasterxml.jackson.annotation.JsonFormat(shape=com.fasterxml.jackson.annotation.JsonFormat.Shape.STRING) Instant createdAt, ReviewDiagnosis diagnosis, List<ReviewFact> evidence,
+                               Long companyId, Long storeOrgId, String month, String reportId, Long reportVersion,
+                               boolean legacyHistoryOnly) {
+        public ReviewMatter { evidence = evidence == null ? List.of() : List.copyOf(evidence); }
+        public ReviewMatter(String id,long store,long actor,String dataset,DataMode mode,MatterStatus status,long version,
+                Instant created,ReviewDiagnosis diagnosis,List<ReviewFact> evidence) {
+            this(id,store,actor,dataset,mode,status,version,created,diagnosis,evidence,null,null,null,null,null,true);
+        }
+        public boolean formal() { return companyId != null && storeOrgId != null && reportId != null && reportVersion != null && month != null && !legacyHistoryOnly; }
+        public ReviewMatter withState(MatterStatus state,long nextVersion) {
+            return new ReviewMatter(reviewId,storeId,actorId,datasetId,dataMode,state,nextVersion,createdAt,diagnosis,evidence,
+                    companyId,storeOrgId,month,reportId,reportVersion,legacyHistoryOnly);
+        }
     }
-    public record ReviewPlan(String reviewId, int version, int diagnosisRevision, long ownerActorId, Instant dueAt,
-                             List<String> actions, List<String> sourceRevisions,
-                             String parameterHash, String status, Instant createdAt) {
+    public record DiagnosisHistory(int revision,ReviewDiagnosis diagnosis,List<ReviewFact> evidence,
+                                   @com.fasterxml.jackson.annotation.JsonFormat(shape=com.fasterxml.jackson.annotation.JsonFormat.Shape.STRING) Instant createdAt) {
+        public DiagnosisHistory { evidence=List.copyOf(evidence); }
+    }
+    public record PlanAction(String description, Long ownerActorId,
+                             @com.fasterxml.jackson.annotation.JsonFormat(shape=com.fasterxml.jackson.annotation.JsonFormat.Shape.STRING) Instant dueAt) {}
+    public record ReviewPlan(String reviewId, int version, int diagnosisRevision,
+                             List<PlanAction> actions, List<String> sourceRevisions,
+                             String parameterHash, String status,
+                             @com.fasterxml.jackson.annotation.JsonFormat(shape=com.fasterxml.jackson.annotation.JsonFormat.Shape.STRING) Instant createdAt,
+                             Long createdByActorId, boolean legacyHistoryOnly) {
         public ReviewPlan { actions = List.copyOf(actions); sourceRevisions = List.copyOf(sourceRevisions); }
+        public ReviewPlan withStatus(String next) { return new ReviewPlan(reviewId,version,diagnosisRevision,actions,sourceRevisions,parameterHash,next,createdAt,createdByActorId,legacyHistoryOnly); }
     }
     public record ReviewAction(String actionId, String reviewId, int planVersion, long version,
                                String description, ActionStatus status, EvidenceLevel evidenceLevel,
-                               long actorId, Instant updatedAt, String sourceReceiptId, String feedbackNote) { }
+                               long actorId, @com.fasterxml.jackson.annotation.JsonFormat(shape=com.fasterxml.jackson.annotation.JsonFormat.Shape.STRING) Instant updatedAt,
+                               String sourceReceiptId, String feedbackNote, Long ownerActorId,
+                               @com.fasterxml.jackson.annotation.JsonFormat(shape=com.fasterxml.jackson.annotation.JsonFormat.Shape.STRING) Instant dueAt,
+                               boolean canFeedback, boolean legacyHistoryOnly) {
+        public ReviewAction withGate(boolean allowed) {
+            return new ReviewAction(actionId,reviewId,planVersion,version,description,status,evidenceLevel,actorId,updatedAt,
+                    sourceReceiptId,feedbackNote,ownerActorId,dueAt,allowed,legacyHistoryOnly);
+        }
+    }
     public record ConfirmationReceipt(String requestId, String reviewId, int planVersion,
-                                      String parameterHash, List<ReviewAction> actions, Instant confirmedAt) {
+                                      String parameterHash, List<ReviewAction> actions,
+                                      @com.fasterxml.jackson.annotation.JsonFormat(shape=com.fasterxml.jackson.annotation.JsonFormat.Shape.STRING) Instant confirmedAt,
+                                      Long confirmedByActorId) {
         public ConfirmationReceipt { actions = List.copyOf(actions); }
     }
     public record ReviewObservation(String reviewId, DataMode dataMode,

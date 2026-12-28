@@ -1155,6 +1155,108 @@ class WorkStoreMembershipHistoryTest {
         return new SalesRequest(target,binding,credential,ingress,proof);
     }
 
+    @Test void reviewAssigneesUseRealCurrentMembershipAndExactReviewPermission() throws Exception {
+        Instant actual=Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        var day=ListingRegistrationDayStoreReceipt.dayStart(ListingRegistrationDayStoreReceipt.businessDate(actual));
+        Assumptions.assumeTrue(actual.isAfter(day.plusSeconds(3)));
+        clock.set(day.minusSeconds(60));
+        jdbc.update("INSERT INTO user_account(id,username,password_hash,display_name,role_code,tenant_code,business_admin) VALUES(4,'review-support-fixture','test-only','支持人员','UNKNOWN','test',0),(5,'review-stale-fixture','test-only','禁用人员','UNKNOWN','test',0)");
+        jdbc.update("INSERT INTO auth_user_authorization_state(user_id,permission_revision,credential_epoch,status) VALUES(4,1,1,'ACTIVE'),(5,1,1,'ACTIVE')");
+        org.addPrimaryMember(admin,101,1);org.addPrimaryMember(admin,102,2);org.addPrimaryMember(admin,101,4);org.addPrimaryMember(admin,101,5);
+        jdbc.update("UPDATE user_account SET account_status='DISABLED' WHERE id=5");
+        jdbc.update("UPDATE user_account SET display_name='同名员工' WHERE id IN (1,4)");
+        String write=ReviewAssigneeScopeReceipt.WRITE,confirm=ReviewAssigneeScopeReceipt.CONFIRM;
+        for(String permission:List.of(write,confirm,ReviewAssigneeScopeReceipt.ACTION_READ,ReviewAssigneeScopeReceipt.ACTION_FEEDBACK))
+            jdbc.update("INSERT INTO auth_permission(permission_code,domain,operation,active,version) VALUES (?,'business','fixture',1,5)",permission);
+        jdbc.update("INSERT INTO auth_role_permission VALUES(10,?),(10,?)",write,confirm);
+        jdbc.update("INSERT INTO auth_role(id,role_code,role_name) VALUES(61,'REVIEW_OWNER_TEST','本人行动')");
+        jdbc.update("INSERT INTO auth_role_permission VALUES(61,?),(61,?)",ReviewAssigneeScopeReceipt.ACTION_READ,ReviewAssigneeScopeReceipt.ACTION_FEEDBACK);
+        jdbc.update("INSERT INTO auth_user_role(user_id,role_id,active) VALUES(1,10,1),(2,10,1),(1,61,1),(4,61,1)");
+        jdbc.update("UPDATE auth_authorization_policy SET role_only_mode=1");
+        clock.set(actual);
+        var issuer=java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var platform=java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var tokenProps=new AuthTokenProperties();tokenProps.setSecret("isolated-review-assignee-test-secret");
+        var tokens=new AuthTokenService(tokenProps,new InMemoryTokenRevocationStore());tokens.initialize();
+        var config=new com.bkanent.auth.config.AuthAuthorizationProperties(){@Override public java.security.PrivateKey signingKey(){return issuer.getPrivate();}};
+        config.setResponseKeyId("review-authority");config.setResponsePublicKey(com.bkanent.common.security.ServiceIdentityCrypto.encodePublicKey(issuer.getPublic()));
+        var trusted=new com.bkanent.auth.config.AuthAuthorizationProperties.TrustedCaller();
+        trusted.setService(ReviewAssigneeScopeReceipt.CALLER);
+        trusted.setPublicKey(com.bkanent.common.security.ServiceIdentityCrypto.encodePublicKey(platform.getPublic()));
+        trusted.setAudiences(java.util.Set.of(ReviewAssigneeScopeReceipt.CALLER));trusted.setOperations(java.util.Set.of(ReviewAssigneeScopeReceipt.RPC.name()));
+        trusted.setPermissionCodes(java.util.Set.of(write,confirm));
+        config.setTrustedCallers(Map.of("review-platform",trusted));
+        var provider=new com.bkanent.auth.rpc.AuthAuthorizationRpcServiceImpl(tokens,repository,config,clock);
+        var keys=Map.of("review-authority",issuer.getPublic());
+        String root="/platform-operations/reviews",id="07baf138-5643-4d8c-8fdf-67b9b7b74653";
+        var attempt=reviewRequest(1,write,"GET",root+"/assignees",List.of(),issuer,platform);
+        var roster=provider.checkReviewAssigneeScope(write,attempt.binding(),attempt.credential(),attempt.ingress(),attempt.proof());
+        roster.verify(write,attempt.ingress(),attempt.binding(),attempt.credential(),attempt.proof(),keys,actual);
+        assertEquals(101L,roster.storeOrg());assertEquals(501L,roster.storeBusiness());assertEquals(100L,roster.company());
+        assertEquals(List.of(new ReviewAssigneeScopeReceipt.Member(1,"同名员工"),new ReviewAssigneeScopeReceipt.Member(4,"同名员工")),roster.members());
+        assertThrows(AuthzException.class,()->provider.checkReviewAssigneeScope(write,attempt.binding(),attempt.credential(),attempt.ingress(),attempt.proof()));
+        assertEquals(AuthzErrorCode.EXPIRED,assertThrows(AuthzException.class,()->roster.verify(write,attempt.ingress(),attempt.binding(),attempt.credential(),attempt.proof(),keys,Instant.ofEpochSecond(roster.expiresAtEpochSecond()))).code());
+        var other=reviewRequest(2,write,"POST",root+"/"+id+"/plans",List.of(),issuer,platform);
+        var otherStore=provider.checkReviewAssigneeScope(write,other.binding(),other.credential(),other.ingress(),other.proof());
+        assertEquals(102L,otherStore.storeOrg());assertTrue(otherStore.members().isEmpty());
+        var approved=reviewRequest(1,confirm,"POST",root+"/"+id+"/plans/confirm",List.of(),issuer,platform);
+        var confirming=provider.checkReviewAssigneeScope(confirm,approved.binding(),approved.credential(),approved.ingress(),approved.proof());
+        confirming.verify(confirm,approved.ingress(),approved.binding(),approved.credential(),approved.proof(),keys,actual);
+        assertThrows(AuthzException.class,()->confirming.verify(write,approved.ingress(),approved.binding(),approved.credential(),approved.proof(),keys,actual));
+        var queryAttack=reviewRequest(1,write,"GET",root+"/assignees",List.of(new RequestBinding.QueryParameter("storeId","502")),issuer,platform);
+        assertThrows(AuthzException.class,()->provider.checkReviewAssigneeScope(write,queryAttack.binding(),queryAttack.credential(),queryAttack.ingress(),queryAttack.proof()));
+        var wrongRoute=reviewRequest(1,write,"GET","/platform-operations/analytics/sales-reports/v1/rankings",List.of(),issuer,platform);
+        assertThrows(AuthzException.class,()->provider.checkReviewAssigneeScope(write,wrongRoute.binding(),wrongRoute.credential(),wrongRoute.ingress(),wrongRoute.proof()));
+        var stolen=reviewRequest(1,confirm,"POST",root+"/"+id+"/plans",List.of(),issuer,platform);
+        assertThrows(AuthzException.class,()->provider.checkReviewAssigneeScope(confirm,stolen.binding(),stolen.credential(),stolen.ingress(),stolen.proof()));
+        var denied=reviewRequest(4,write,"GET",root+"/assignees",List.of(),issuer,platform);
+        assertThrows(AuthzException.class,()->provider.checkReviewAssigneeScope(write,denied.binding(),denied.credential(),denied.ingress(),denied.proof()));
+        var stale=reviewRequest(1,write,"POST",root+"/"+id+"/plans",List.of(),issuer,platform);
+        jdbc.update("UPDATE auth_user_role SET active=0 WHERE user_id=1 AND role_id=10");
+        assertThrows(AuthzException.class,()->provider.checkReviewAssigneeScope(write,stale.binding(),stale.credential(),stale.ingress(),stale.proof()));
+        jdbc.update("UPDATE auth_user_role SET active=1 WHERE user_id=1 AND role_id=10");
+        jdbc.update("UPDATE auth_user_role SET active=0 WHERE user_id=1 AND role_id=61");
+        var managerOnly=reviewRequest(1,write,"GET",root+"/assignees",List.of(),issuer,platform);
+        assertEquals(List.of(4L),provider.checkReviewAssigneeScope(write,managerOnly.binding(),managerOnly.credential(),managerOnly.ingress(),managerOnly.proof())
+                .members().stream().map(ReviewAssigneeScopeReceipt.Member::actorId).toList());
+        jdbc.update("UPDATE auth_user_role SET active=1 WHERE user_id=1 AND role_id=61");
+        jdbc.update("DELETE FROM auth_role_permission WHERE role_id=61 AND permission_code=?",ReviewAssigneeScopeReceipt.ACTION_FEEDBACK);
+        var lacksFeedback=reviewRequest(1,write,"GET",root+"/assignees",List.of(),issuer,platform);
+        assertTrue(provider.checkReviewAssigneeScope(write,lacksFeedback.binding(),lacksFeedback.credential(),lacksFeedback.ingress(),lacksFeedback.proof()).members().isEmpty());
+        jdbc.update("INSERT INTO auth_role_permission VALUES(61,?)",ReviewAssigneeScopeReceipt.ACTION_FEEDBACK);
+        // 负责人调离后复用原计划确认入口重新取名单，旧名单不能凭角色或原店延续。
+        jdbc.update("UPDATE auth_authorization_policy SET role_only_mode=0");
+        clock.set(actual.plusSeconds(1));org.movePrimaryMember(admin,101,4,102);
+        jdbc.update("UPDATE auth_authorization_policy SET role_only_mode=1");
+        var afterMove=reviewRequest(1,confirm,"POST",root+"/"+id+"/plans/confirm",List.of(),issuer,platform);
+        assertEquals(List.of(1L),provider.checkReviewAssigneeScope(confirm,afterMove.binding(),afterMove.credential(),afterMove.ingress(),afterMove.proof())
+                .members().stream().map(ReviewAssigneeScopeReceipt.Member::actorId).toList());
+        System.out.println("SALES33_REVIEW_ASSIGNEE_REAL_CURRENT_AUTH_SCOPE_OK");
+    }
+
+    private record ReviewRequest(RequestBinding binding,String credential,AuthzResponse ingress,CallerProof proof){}
+    private ReviewRequest reviewRequest(long actor,String operation,String method,String path,List<RequestBinding.QueryParameter> query,
+            java.security.KeyPair issuer,java.security.KeyPair platform){
+        var facts=repository.snapshot(actor,clock.instant()).orElseThrow();long now=clock.instant().getEpochSecond();
+        String body="GET".equals(method)?AuthzCanonicalHash.bodyHash(new byte[0]):"b".repeat(64),request=java.util.UUID.randomUUID().toString(),user=Long.toString(actor);
+        var binding=new RequestBinding("gateway",ReviewAssigneeScopeReceipt.CALLER,method,path,path,query,request,null,null,body,body,nonce(),now,now+30);
+        String credential=AuthzCanonicalHash.credentialDigest("isolated-review-scope-fixture");
+        var snap=AuthzSignature.sign(new AuthorizationSnapshot(user,facts.permissionRevision(),facts.catalogVersion(),facts.businessAdmin(),
+                facts.permissions(),null,facts.businessIdentities(),AuthzContract.ALGORITHM,"review-authority",null),issuer.getPrivate());
+        String digest=AuthzCanonicalHash.snapshotHash(snap);
+        var context=AuthzSignature.sign(new AuthorizationContext(user,facts.permissionRevision(),facts.credentialEpoch(),digest,
+                AuthzOperationPolicy.contextOperations(facts.permissions()),ReviewAssigneeScopeReceipt.CALLER,request,null,null,body,
+                AuthzCanonicalHash.resolveRequestHashFromDigest(credential,binding),binding.nonce(),now,now+30,now+30,
+                facts.businessIdentities(),AuthzContract.ALGORITHM,"review-authority",null),issuer.getPrivate());
+        var fresh=AuthzSignature.sign(new AuthzFreshness(user,facts.permissionRevision(),facts.credentialEpoch(),AuthorizationStatus.ACTIVE,
+                digest,now,now+25,binding.nonce(),AuthzContract.ALGORITHM,"review-authority",null),issuer.getPrivate());
+        var ingress=new AuthzResponse(snap,context,fresh);
+        var proof=AuthzSignature.sign(new CallerProof(ReviewAssigneeScopeReceipt.CALLER,"auth-service",ReviewAssigneeScopeReceipt.RPC,
+                java.util.UUID.randomUUID().toString(),ReviewAssigneeScopeReceipt.callerHash(operation,ingress,binding),nonce(),now,now+5,
+                AuthzContract.ALGORITHM,"review-platform",null),platform.getPrivate());
+        return new ReviewRequest(binding,credential,ingress,proof);
+    }
+
     @Test void commissionManagerProofUsesExplicitRoleAndCurrentNotOriginalStore() throws Exception {
         Instant actual=Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
         var day=ListingRegistrationDayStoreReceipt.dayStart(ListingRegistrationDayStoreReceipt.businessDate(actual));

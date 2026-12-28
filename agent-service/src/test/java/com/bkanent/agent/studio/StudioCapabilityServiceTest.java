@@ -91,20 +91,47 @@ class StudioCapabilityServiceTest {
                 AgentRuntimeType.ALIBABA_A2A, AgentDescriptorSource.STATIC_CONFIG, card, Map.of())));
         var service = new StudioCapabilityService(registry);
         String read = "business.review.read.store", write = "business.review.plan.write.store",
-                confirm = "business.review.plan.confirm.store";
+                confirm = "business.review.plan.confirm.store", report="business.sales.report.read.store";
 
         assertThat(capability(service.list(true, null, List.of(read, write, confirm)), "reviews").get("directOperations"))
                 .isEqualTo(List.of());
-        assertThat(capability(service.list(true, 23L, List.of(write, confirm)), "reviews").get("directOperations"))
+        assertThat(capability(service.list(true, 23L, 101L, null, 100L, List.of(write, confirm)), "reviews").get("directOperations"))
                 .isEqualTo(List.of());
-        assertThat(capability(service.list(false, 23L, List.of(read)), "reviews").get("directOperations"))
+        assertThat(capability(service.list(false, 23L, 101L, null, 100L, List.of(read,report)), "reviews").get("directOperations"))
                 .isEqualTo(List.of("READ"));
-        assertThat(capability(service.list(false, 23L, List.of(read, write)), "reviews").get("directOperations"))
+        assertThat(capability(service.list(false, 23L, 101L, null, 100L, List.of(read, write,report)), "reviews").get("directOperations"))
                 .isEqualTo(List.of("READ", write));
-        var all = service.list(false, 23L, List.of(read, write, confirm, "business.review.action.feedback.store"));
+        var all = service.list(false, 23L, 101L, null, 100L, List.of(read, write, confirm, report,"business.review.action.feedback.store"));
         assertThat(capability(all, "reviews").get("directOperations")).isEqualTo(List.of("READ", write, confirm));
-        assertThat(capability(all, "business").get("directOperations")).isEqualTo(List.of());
+        String create="business.review.create.store", observation="business.review.observation.read.store";
+        assertThat(capability(service.list(false,23L,101L,null,100L,List.of(read,create,observation,report)),"reviews").get("directOperations"))
+                .isEqualTo(List.of("READ",create,observation));
+        assertThat(capability(service.list(true,23L,null,null,100L,List.of(read,create,write,confirm,observation,report)),"reviews").get("directOperations"))
+                .isEqualTo(List.of());
+        assertThat(capability(service.list(true,23L,101L,null,null,List.of(read,create,write,confirm,observation,report)),"reviews").get("directOperations"))
+                .isEqualTo(List.of());
+        assertThat(capability(all, "business").get("directOperations")).isEqualTo(List.of("SALES_REPORT_STORE"));
+        assertThat(capability(service.list(false,23L,101L,null,100L,List.of(read,write,confirm)),"reviews").get("directOperations")).isEqualTo(List.of());
         assertThat(capability(all, "knowledge").get("directOperations")).isEqualTo(List.of());
+    }
+
+    @Test
+    void reviewOwnActionAndExperienceDoNotInheritStoreReadOrAdminGovernance(){
+        AgentRegistry registry=mock(AgentRegistry.class);
+        var card=new AgentCard("platform-operations-agent","经营","经营能力","1.0.0",List.of(),List.of("platform-operations"),true,true,"http://platform-operations-service/a2a",List.of("text"),List.of("text"));
+        when(registry.listDescriptors()).thenReturn(List.of(new RegisteredAgentDescriptor("platform-operations-agent",
+                "http://platform-operations-service","/.well-known/agent.json","/a2a",AgentRuntimeType.ALIBABA_A2A,AgentDescriptorSource.STATIC_CONFIG,card,Map.of())));
+        var service=new StudioCapabilityService(registry);
+        String own="business.review.action.read.own",feedback="business.review.action.feedback.own",
+                oldFeedback="business.review.action.feedback.store",experience="business.review.experience.read",
+                rating="business.review.experience.feedback.own",governance="business.review.experience.governance.review";
+        assertThat(capability(service.list(false,501L,101L,null,100L,List.of(own,feedback,experience,rating,oldFeedback)),"reviews").get("directOperations"))
+                .isEqualTo(List.of("ACTION_READ_OWN","ACTION_FEEDBACK_OWN","EXPERIENCE_READ","EXPERIENCE_FEEDBACK_OWN"));
+        assertThat(capability(service.list(true,null,null,null,100L,List.of(own,feedback,experience,rating,oldFeedback)),"reviews").get("directOperations"))
+                .isEqualTo(List.of("EXPERIENCE_READ","EXPERIENCE_FEEDBACK_OWN"));
+        assertThat(capability(service.list(true,501L,101L,null,100L,List.of(feedback,rating,oldFeedback)),"reviews").get("directOperations")).isEqualTo(List.of());
+        assertThat(capability(service.list(false,null,null,null,100L,List.of(governance)),"reviews").get("directOperations")).isEqualTo(List.of("EXPERIENCE_GOVERNANCE_REVIEW"));
+        assertThat(capability(service.list(true,501L,101L,41L,null,List.of(own,feedback,experience,rating,governance)),"reviews").get("directOperations")).isEqualTo(List.of());
     }
 
     @Test

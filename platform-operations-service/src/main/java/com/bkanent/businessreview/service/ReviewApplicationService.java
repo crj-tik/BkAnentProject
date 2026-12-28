@@ -5,298 +5,362 @@ import com.bkanent.businessreview.domain.ReviewDomain.*;
 import com.bkanent.businessreview.persistence.JdbcReviewRepository.ReviewConflictException;
 import com.bkanent.businessreview.persistence.JdbcReviewRepository.ReviewNotFoundException;
 import com.bkanent.businessreview.persistence.ReviewRepository;
+import com.bkanent.businessreview.security.ReviewAssigneePort;
 import com.bkanent.businessreview.security.TrustedStoreScopePort;
+import com.bkanent.businessreview.security.TrustedStoreScopePort.StoreScope;
+import com.bkanent.common.authz.AuthzErrorCode;
+import com.bkanent.common.authz.AuthzException;
+import com.bkanent.common.authz.SalesReportScopeReceipt;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
-import java.util.HexFormat;
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Map;
-import java.util.UUID;
+import java.util.*;
+import java.util.function.Supplier;
 
+/** 正式复盘复用本域月报和原计划账；历史模拟/旧来源只读，不恢复旧跨域授权。 */
 @Service
 public class ReviewApplicationService {
     public static final String CREATE = "business.review.create.store";
     public static final String READ = "business.review.read.store";
     public static final String PLAN_WRITE = "business.review.plan.write.store";
     public static final String PLAN_CONFIRM = "business.review.plan.confirm.store";
-    public static final String ACTION_FEEDBACK = "business.review.action.feedback.store";
+    public static final String ACTION_READ_OWN = "business.review.action.read.own";
+    public static final String ACTION_FEEDBACK_OWN = "business.review.action.feedback.own";
     public static final String OBSERVATION_READ = "business.review.observation.read.store";
 
     private final ReviewRepository repository;
-    private final ReviewDatasetPort datasets;
+    private final FormalReviewSource sources;
     private final TrustedStoreScopePort scopes;
+    private final ReviewAssigneePort assignees;
     private final ObservationCalculator calculator;
-    private final com.fasterxml.jackson.databind.ObjectMapper mapper;
+    private final ObjectMapper mapper;
 
-    public ReviewApplicationService(ReviewRepository repository, ReviewDatasetPort datasets,
-                                    TrustedStoreScopePort scopes, ObservationCalculator calculator,
-                                    com.fasterxml.jackson.databind.ObjectMapper mapper) {
-        this.repository = repository;
-        this.datasets = datasets;
-        this.scopes = scopes;
-        this.calculator = calculator;
-        this.mapper = mapper;
+    @Autowired
+    public ReviewApplicationService(ReviewRepository repository,FormalReviewSource sources,TrustedStoreScopePort scopes,
+            ObjectProvider<ReviewAssigneePort> assignees,ObservationCalculator calculator,ObjectMapper mapper) {
+        this(repository,sources,scopes,assignees.getIfAvailable(),calculator,mapper);
+    }
+    public ReviewApplicationService(ReviewRepository repository,FormalReviewSource sources,TrustedStoreScopePort scopes,
+            ReviewAssigneePort assignees,ObservationCalculator calculator,ObjectMapper mapper) {
+        this.repository=repository;this.sources=sources;this.scopes=scopes;this.assignees=assignees;
+        this.calculator=calculator;this.mapper=mapper;
     }
 
-    @Transactional
-    public ReviewMatter create(Long requestedStoreId, String datasetId) {
-        TrustedStoreScopePort.StoreScope scope = requireStore(requestedStoreId, CREATE);
-        ReviewDataset dataset = datasets.read(datasetId, scope.storeId(), CREATE);
-        ReviewDiagnosis diagnosis = diagnose(dataset);
-        ReviewMatter matter = new ReviewMatter(UUID.randomUUID().toString(), scope.storeId(), scope.actorId(),
-                dataset.datasetId(), dataset.effectiveMode(), MatterStatus.OPEN, 1, Instant.now(),
-                diagnosis, dataset.facts());
-        repository.create(matter, calculator.calculate(matter.reviewId(), dataset));
-        return matter;
+    public record Assignees(long storeId,List<ReviewAssigneePort.Member> items) {
+        public Assignees { items=List.copyOf(items); }
     }
-
+    public Assignees assignees() {
+        StoreScope scope=requireStore(null,PLAN_WRITE,true);
+        return new Assignees(scope.storeId(),requireAssignees().candidates(scope,PLAN_WRITE));
+    }
+    public ReviewMatter create(Long requestedStoreId,String month,String reportId,long reportVersion,String requestId) {
+        StoreScope scope=requireStore(requestedStoreId,CREATE,true);
+        request(requestId);
+        if(month==null||reportId==null||reportVersion<1)throw invalid();
+        String key="create:"+scope.companyId()+":"+scope.storeOrgId()+":"+scope.actorId();
+        String payload=hash(List.of("create-v1",scope.companyId(),scope.storeOrgId(),scope.storeId(),scope.actorId(),month,reportId,reportVersion));
+        var previous=prior(key,requestId,payload,ReviewMatter.class);
+        if(previous.isPresent()){
+            ReviewMatter original=previous.get();requireMatter(original,scope);
+            return replayVisible(original,scope);
+        }
+        return sources.withExact(scope,month,reportId,reportVersion,dataset->{
+            recheck(scope,CREATE,true,Long.MAX_VALUE);
+            ReviewMatter matter=new ReviewMatter(UUID.randomUUID().toString(),scope.storeId(),scope.actorId(),
+                    dataset.datasetId(),DataMode.REAL,MatterStatus.OPEN,1,Instant.now(),
+                    diagnose(dataset),dataset.facts(),scope.companyId(),scope.storeOrgId(),month,reportId,reportVersion,false);
+            var result=repository.createWithReceipt(matter,calculator.calculate(matter.reviewId(),dataset),key,requestId,payload);
+            recheck(scope,CREATE,true,Long.MAX_VALUE);return result;
+        });
+    }
     public ReviewMatter get(String reviewId) {
-        ReviewMatter matter = repository.findMatter(reviewId).orElseThrow(ReviewNotFoundException::new);
-        requireStore(matter.storeId(), READ);
-        if (matter.status() == MatterStatus.PLAN_PENDING_REVIEW) return maskedPending(matter);
-        ReviewDataset snapshot = snapshot(matter);
-        if (!datasets.sourcesCurrent(snapshot, READ)) {
-            repository.markPendingReview(reviewId);
-            return maskedPending(matter);
+        ReviewMatter matter=matter(reviewId);
+        StoreScope scope=requireStore(matter.storeId(),READ,true);
+        requireMatter(matter,scope);
+        return visible(matter,scope);
+    }
+    private ReviewMatter visible(ReviewMatter matter,StoreScope scope) {
+        if(!matter.formal())return legacy(matter);
+        if(matter.status()==MatterStatus.PLAN_PENDING_REVIEW)return maskedPending(matter);
+        if(!sources.current(scope,matter)){
+            repository.markPendingReview(matter.reviewId(),matter.version());
+            var latest=matter(matter.reviewId());
+            if(latest.status()==MatterStatus.PLAN_PENDING_REVIEW)return maskedPending(latest);
+            if(sources.current(scope,latest))return latest; // 并发刷新已完成，不能因迟到旧读覆盖新诊断。
+            repository.markPendingReview(latest.reviewId(),latest.version());return maskedPending(matter(latest.reviewId()));
         }
         return matter;
     }
-
+    private ReviewMatter replayVisible(ReviewMatter original,StoreScope scope){
+        // 只回原同键事实，不用旧回执的来源版本把已经复核的新案写回待审核。
+        return sources.current(scope,original)?original:maskedPending(original);
+    }
+    public ReviewMatter refresh(String reviewId,long expectedMatterVersion,String reportId,long reportVersion,String requestId){
+        var row=matter(reviewId);var scope=requireStore(row.storeId(),PLAN_WRITE,true);requireMatter(row,scope);requireFormal(row);
+        if(!scope.operations().contains(CREATE))throw denied();
+        request(requestId);if(expectedMatterVersion<1||reportId==null||reportVersion<1)throw invalid();
+        String key="refresh:"+reviewId+":"+scope.actorId();
+        String payload=hash(List.of("review-refresh-v1",reviewId,scope.actorId(),expectedMatterVersion,row.month(),reportId,reportVersion));
+        var replay=prior(key,requestId,payload,ReviewMatter.class);
+        if(replay.isPresent())return replayVisible(replay.get(),scope);
+        if(row.version()!=expectedMatterVersion)throw new ReviewConflictException("REVIEW_VERSION_CONFLICT");
+        if(row.reportId().equals(reportId))throw new ReviewConflictException("REVIEW_SOURCE_UNCHANGED");
+        return sources.withExact(scope,row.month(),reportId,reportVersion,dataset->{
+            recheck(scope,PLAN_WRITE,true,Long.MAX_VALUE);recheck(scope,CREATE,true,Long.MAX_VALUE);
+            var replacement=new ReviewMatter(row.reviewId(),row.storeId(),row.actorId(),dataset.datasetId(),DataMode.REAL,MatterStatus.OPEN,
+                    expectedMatterVersion+1,row.createdAt(),diagnose(dataset),dataset.facts(),row.companyId(),row.storeOrgId(),
+                    row.month(),reportId,reportVersion,false);
+            var result=repository.refreshWithReceipt(replacement,calculator.calculate(reviewId,dataset),expectedMatterVersion,key,requestId,payload);
+            recheck(scope,PLAN_WRITE,true,Long.MAX_VALUE);recheck(scope,CREATE,true,Long.MAX_VALUE);
+            return result;
+        });
+    }
+    public List<DiagnosisHistory> diagnoses(String reviewId){
+        var row=matter(reviewId);var scope=requireStore(row.storeId(),READ,true);requireMatter(row,scope);requireFormal(row);
+        // 仅本店正式历史月报产生的诊断可被读回，旧模拟/已退役来源及原始资料从不附到此入口。
+        return repository.diagnosisHistory(reviewId).stream()
+                .filter(d->!d.evidence().isEmpty()&&d.evidence().stream().allMatch(f->f.kind()==FactKind.SALES_REPORT)).toList();
+    }
+    public record DiagnosisVersion(String reviewId,long matterVersion,int diagnosisRevision) {}
     public DiagnosisVersion diagnosisVersion(String reviewId) {
-        ReviewMatter matter = get(reviewId);
-        if (matter.status() == MatterStatus.PLAN_PENDING_REVIEW)
-            throw new ReviewConflictException("REVIEW_REQUIRES_REFRESH");
-        int revision = repository.latestDiagnosisRevision(reviewId);
-        if (revision < 1) throw new ReviewConflictException("DIAGNOSIS_REVISION_UNAVAILABLE");
-        return new DiagnosisVersion(matter.reviewId(), matter.version(), revision);
+        ReviewMatter result=get(reviewId);
+        requireFormal(result);
+        if(result.status()==MatterStatus.PLAN_PENDING_REVIEW)throw new ReviewConflictException("REVIEW_REQUIRES_REFRESH");
+        int rev=repository.latestDiagnosisRevision(reviewId);
+        if(rev<1)throw new ReviewConflictException("DIAGNOSIS_REVISION_UNAVAILABLE");
+        return new DiagnosisVersion(reviewId,result.version(),rev);
     }
-
-    public record DiagnosisVersion(String reviewId, long matterVersion, int diagnosisRevision) { }
-
-    public CursorPage<ReviewMatter> list(Long requestedStoreId, String cursor, int limit) {
-        if (limit < 1 || limit > 100) throw new ReviewConflictException("INVALID_ARGUMENT");
-        TrustedStoreScopePort.StoreScope scope = requireStore(requestedStoreId, READ);
-        int offset = decodeCursor(cursor, scope.actorId(), scope.storeId());
-        List<ReviewMatter> stored = repository.listMatters(scope.storeId(), limit + 1, offset);
-        List<ReviewMatter> items = stored.stream().map(matter -> {
-            if (matter.status() == MatterStatus.PLAN_PENDING_REVIEW) return maskedPending(matter);
-            if (datasets.sourcesCurrent(snapshot(matter), READ)) return matter;
-            repository.markPendingReview(matter.reviewId());
-            return maskedPending(matter);
-        }).toList();
-        boolean hasNext = items.size() > limit;
-        List<ReviewMatter> page = hasNext ? items.subList(0, limit) : items;
-        String next = hasNext ? encodeCursor(offset + limit, scope.actorId(), scope.storeId()) : null;
-        return new CursorPage<>(page, next);
+    public CursorPage<ReviewMatter> list(Long requestedStoreId,String cursor,int limit) {
+        checkLimit(limit);
+        StoreScope scope=requireStore(requestedStoreId,READ,true);
+        int offset=decodeCursor(cursor,scope,"reviews");
+        // 同一实际门店历史可保留元数据；新记录须严格同公司/组织门店。
+        var stored=repository.listMatters(scope.storeId(),limit+1,offset);
+        var result=new ArrayList<ReviewMatter>();
+        for(var row:stored.subList(0,Math.min(limit,stored.size()))){
+            if(row.formal()&&(!Objects.equals(row.companyId(),scope.companyId())||!Objects.equals(row.storeOrgId(),scope.storeOrgId())))continue;
+            result.add(visible(row,scope));
+        }
+        return new CursorPage<>(result,stored.size()>limit?encodeCursor(offset+limit,scope,"reviews"):null);
     }
-
     public List<ReviewPlan> listPlans(String reviewId) {
-        ReviewMatter matter = repository.findMatter(reviewId).orElseThrow(ReviewNotFoundException::new);
-        requireStore(matter.storeId(), READ);
-        if (matter.status() != MatterStatus.PLAN_PENDING_REVIEW && !datasets.sourcesCurrent(snapshot(matter), READ))
-            repository.markPendingReview(reviewId);
-        return repository.listPlans(reviewId).stream().map(plan -> "STALE".equals(plan.status())
-                ? new ReviewPlan(plan.reviewId(), plan.version(), plan.diagnosisRevision(), plan.ownerActorId(),
-                plan.dueAt(), List.of(), List.of(), plan.parameterHash(), plan.status(), plan.createdAt())
-                : plan).toList();
+        var row=matter(reviewId);var scope=requireStore(row.storeId(),READ,true);requireMatter(row,scope);
+        var view=visible(row,scope);
+        return repository.listPlans(reviewId).stream().map(plan->{
+            if(!row.formal()||plan.legacyHistoryOnly())return new ReviewPlan(plan.reviewId(),plan.version(),plan.diagnosisRevision(),
+                    plan.actions(),List.of(),plan.parameterHash(),plan.status(),plan.createdAt(),plan.createdByActorId(),true);
+            if("STALE".equals(plan.status())||view.status()==MatterStatus.PLAN_PENDING_REVIEW&&"PENDING".equals(plan.status()))
+                return new ReviewPlan(plan.reviewId(),plan.version(),plan.diagnosisRevision(),List.of(),List.of(),plan.parameterHash(),"STALE",plan.createdAt(),plan.createdByActorId(),false);
+            return plan;
+        }).toList();
     }
-
     public List<ReviewAction> listActions(String reviewId) {
-        ReviewMatter matter = repository.findMatter(reviewId).orElseThrow(ReviewNotFoundException::new);
-        requireStore(matter.storeId(), READ);
-        if (matter.status() != MatterStatus.PLAN_PENDING_REVIEW && !datasets.sourcesCurrent(snapshot(matter), READ))
-            repository.markPendingReview(reviewId);
-        return repository.listActions(reviewId);
+        var row=matter(reviewId);var scope=requireStore(row.storeId(),READ,true);requireMatter(row,scope);
+        visible(row,scope);
+        return repository.listActions(reviewId).stream().map(action->row.formal()?gate(action,scope):historicalAction(action)).toList();
     }
-
-    @Transactional
-    public ReviewPlan writePlan(String reviewId, long expectedMatterVersion, int expectedDiagnosisRevision, Instant dueAt,
-                               List<String> actions) {
-        ReviewMatter matter = repository.findMatter(reviewId).orElseThrow(ReviewNotFoundException::new);
-        TrustedStoreScopePort.StoreScope scope = requireStore(matter.storeId(), PLAN_WRITE);
-        if (matter.status() == MatterStatus.PLAN_PENDING_REVIEW)
-            throw new ReviewConflictException("REVIEW_REQUIRES_REFRESH");
-        if (matter.version() != expectedMatterVersion) throw new ReviewConflictException("REVIEW_VERSION_CONFLICT");
-        if (expectedDiagnosisRevision < 1 || repository.latestDiagnosisRevision(reviewId) != expectedDiagnosisRevision)
-            throw new ReviewConflictException("DIAGNOSIS_REVISION_CONFLICT");
-        if (dueAt == null || !dueAt.isAfter(Instant.now()) || dueAt.isAfter(Instant.now().plus(90, ChronoUnit.DAYS)))
-            throw new ReviewConflictException("INVALID_PLAN_DEADLINE");
-        if (actions == null || actions.size() > 12 || actions.stream().anyMatch(value -> value != null && value.length() > 500))
-            throw new ReviewConflictException("INVALID_ARGUMENT");
-        List<String> boundedActions = actions.stream()
-                .map(value -> value == null ? "" : value.trim()).filter(value -> !value.isBlank()).distinct().toList();
-        if (boundedActions.isEmpty()) throw new ReviewConflictException("PLAN_ACTIONS_REQUIRED");
-        ReviewDataset latest = datasets.read(matter.datasetId(), matter.storeId(), PLAN_WRITE);
-        if (!sameSourceRevisions(matter.evidence(), latest.facts()) || !datasets.sourcesCurrent(latest, PLAN_WRITE)) {
-            repository.markPendingReview(reviewId);
-            throw new ReviewConflictException("SOURCE_VERSION_CONFLICT");
+    public CursorPage<ReviewAction> ownActions(String cursor,int limit) {
+        checkLimit(limit);
+        var scope=requireStore(null,ACTION_READ_OWN,false);
+        int offset=decodeCursor(cursor,scope,"own-actions");
+        var items=repository.listOwnActions(scope.companyId(),scope.storeOrgId(),scope.storeId(),scope.actorId(),limit+1,offset);
+        return new CursorPage<>(items.subList(0,Math.min(limit,items.size())).stream().map(a->gate(a,scope)).toList(),
+                items.size()>limit?encodeCursor(offset+limit,scope,"own-actions"):null);
+    }
+    public ReviewPlan writePlan(String reviewId,long expectedMatterVersion,int expectedDiagnosisRevision,String requestId,List<PlanAction> actions) {
+        var row=matter(reviewId);var scope=requireStore(row.storeId(),PLAN_WRITE,true);requireMatter(row,scope);requireFormal(row);
+        request(requestId);
+        List<PlanAction> normalized=normalize(actions,false);
+        if(expectedMatterVersion<1||expectedDiagnosisRevision<1)throw invalid();
+        String key="plan:"+reviewId+":"+scope.actorId();
+        String payload=hash(List.of("plan-v1",reviewId,scope.actorId(),expectedMatterVersion,expectedDiagnosisRevision,normalized));
+        var previous=prior(key,requestId,payload,ReviewPlan.class);
+        if(previous.isPresent())return previous.get();
+        normalize(normalized,true);
+        requireOpenVersion(row,expectedMatterVersion,expectedDiagnosisRevision);
+        // 负责人名单是独立Auth当前事实，远程核验先于平台本地事务；提交处检查同短票未过期。
+        long deadline=requireAssignees().requireMembersUntil(scope,PLAN_WRITE,owners(normalized));
+        return refreshOrPending(row,()->sources.withCurrent(scope,row,dataset->{
+            var original=prior(key,requestId,payload,ReviewPlan.class); if(original.isPresent())return original.get();
+            requireOpenVersion(matter(reviewId),expectedMatterVersion,expectedDiagnosisRevision);
+            recheck(scope,PLAN_WRITE,true,deadline);
+            int version=repository.findLatestPlan(reviewId).map(p->p.version()+1).orElse(1);
+            List<String> revisions=dataset.facts().stream().map(f->sourceKey(f.source())).sorted().toList();
+            String planHash=hash(List.of("review-plan-v2",reviewId,version,expectedMatterVersion,expectedDiagnosisRevision,
+                    scope.actorId(),normalized,revisions));
+            var plan=new ReviewPlan(reviewId,version,expectedDiagnosisRevision,normalized,revisions,planHash,"PENDING",Instant.now(),scope.actorId(),false);
+            var result=repository.appendPlanWithReceipt(plan,expectedMatterVersion,key,requestId,payload);
+            recheck(scope,PLAN_WRITE,true,deadline);return result;
+        }));
+    }
+    public ConfirmationReceipt confirm(String reviewId,int version,String requestId,String parameterHash) {
+        var row=matter(reviewId);var scope=requireStore(row.storeId(),PLAN_CONFIRM,true);requireMatter(row,scope);requireFormal(row);
+        request(requestId);if(version<1||parameterHash==null||!parameterHash.matches("[a-f0-9]{64}"))throw invalid();
+        var plan=repository.findPlan(reviewId,version).orElseThrow(ReviewNotFoundException::new);
+        if(!parameterHash.equals(plan.parameterHash()))throw new ReviewConflictException("PLAN_PARAMETER_HASH_MISMATCH");
+        var replay=prior("confirm:"+reviewId,requestId,parameterHash,ConfirmationReceipt.class);
+        if(replay.isPresent()){
+            if(!Objects.equals(replay.get().confirmedByActorId(),scope.actorId()))throw denied();
+            return replay.get();
         }
-        int version = repository.findLatestPlan(reviewId).map(p -> p.version() + 1).orElse(1);
-        List<String> revisions = latest.facts().stream().map(f -> sourceKey(f.source())).sorted().toList();
-        String hash = hash(Map.of("reviewId", reviewId, "version", version, "expectedMatterVersion", expectedMatterVersion,
-                "expectedDiagnosisRevision", expectedDiagnosisRevision, "diagnosisRevision", expectedDiagnosisRevision,
-                "ownerActorId", scope.actorId(),
-                "dueAt", dueAt.toString(), "actions", boundedActions, "sourceRevisions", revisions));
-        ReviewPlan plan = new ReviewPlan(reviewId, version, expectedDiagnosisRevision, scope.actorId(), dueAt, boundedActions,
-                revisions, hash, "PENDING", Instant.now());
-        repository.appendPlan(plan, expectedMatterVersion);
-        return plan;
-    }
-
-    @Transactional
-    public ConfirmationReceipt confirm(String reviewId, int version, String requestId, String parameterHash) {
-        ReviewMatter matter = repository.findMatter(reviewId).orElseThrow(ReviewNotFoundException::new);
-        TrustedStoreScopePort.StoreScope scope = requireStore(matter.storeId(), PLAN_CONFIRM);
-        if (version < 1 || requestId == null || !requestId.matches("[A-Za-z0-9._:-]{1,128}")
-                || parameterHash == null || !parameterHash.matches("[a-f0-9]{64}"))
-            throw new ReviewConflictException("INVALID_ARGUMENT");
-        ReviewPlan plan = repository.findPlan(reviewId, version).orElseThrow(ReviewNotFoundException::new);
-        if (version != repository.findLatestPlan(reviewId).map(ReviewPlan::version).orElse(-1))
+        if(plan.legacyHistoryOnly()||!"PENDING".equals(plan.status())||row.status()==MatterStatus.PLAN_PENDING_REVIEW)
+            throw new ReviewConflictException("PLAN_NOT_CONFIRMABLE");
+        if(version!=repository.findLatestPlan(reviewId).map(ReviewPlan::version).orElse(-1))
             throw new ReviewConflictException("PLAN_VERSION_NOT_CURRENT");
-        if (!plan.parameterHash().equals(parameterHash))
-            throw new ReviewConflictException("PLAN_PARAMETER_HASH_MISMATCH");
-        if ("PENDING".equals(plan.status())) {
-            ReviewDataset latest = datasets.read(matter.datasetId(), matter.storeId(), PLAN_CONFIRM);
-            if (!sameSourceRevisions(matter.evidence(), latest.facts()) || !datasets.sourcesCurrent(latest, PLAN_CONFIRM)) {
-                repository.markPendingReview(reviewId);
-                throw new ReviewConflictException("SOURCE_VERSION_CONFLICT");
+        // 确认锁定已保存的逐项期限，不在确认时擅自改写或另设迟到审批规则。
+        normalize(plan.actions(),false);
+        long deadline=requireAssignees().requireMembersUntil(scope,PLAN_CONFIRM,owners(plan.actions()));
+        return refreshOrPending(row,()->sources.withCurrent(scope,row,dataset->{
+            recheck(scope,PLAN_CONFIRM,true,deadline);
+            var original=prior("confirm:"+reviewId,requestId,parameterHash,ConfirmationReceipt.class);
+            if(original.isPresent()){
+                if(!Objects.equals(original.get().confirmedByActorId(),scope.actorId()))throw denied();
+                return original.get();
             }
-        }
-        return repository.confirm(plan, requestId, parameterHash, scope.actorId());
+            if(!plan.sourceRevisions().equals(dataset.facts().stream().map(f->sourceKey(f.source())).sorted().toList()))
+                throw new ReviewDependencyException("SOURCE_VERSION_CONFLICT","Plan source changed");
+            var receipt=repository.confirm(plan,requestId,parameterHash,scope.actorId());
+            recheck(scope,PLAN_CONFIRM,true,deadline);return receipt;
+        }));
     }
-
-    @Transactional
-    public ReviewAction feedback(String reviewId, String actionId, ActionStatus status,
-                                 EvidenceLevel evidenceLevel, String note, long expectedActionVersion, String requestId) {
-        ReviewAction action = repository.findAction(actionId).orElseThrow(ReviewNotFoundException::new);
-        if (!action.reviewId().equals(reviewId)) throw new ReviewNotFoundException();
-        ReviewMatter matter = repository.findMatter(action.reviewId()).orElseThrow(ReviewNotFoundException::new);
-        TrustedStoreScopePort.StoreScope scope = requireStore(matter.storeId(), ACTION_FEEDBACK);
-        if (evidenceLevel != EvidenceLevel.USER_REPORTED)
-            throw new ReviewConflictException("SOURCE_RECEIPT_REQUIRED");
-        if (status == null || expectedActionVersion < 1 || requestId == null
-                || !requestId.matches("[A-Za-z0-9._:-]{1,128}") || note != null && note.length() > 2000)
-            throw new ReviewConflictException("INVALID_ARGUMENT");
-        String payloadHash = hash(Map.of("reviewId", reviewId, "actionId", actionId,
-                "expectedActionVersion", expectedActionVersion, "status", status.name(),
-                "evidenceLevel", EvidenceLevel.USER_REPORTED.name(), "note", note == null ? "" : note,
-                "actorId", scope.actorId()));
-        return repository.recordUserFeedback(reviewId, actionId, status, note, scope.actorId(),
-                expectedActionVersion, requestId, payloadHash);
+    @org.springframework.transaction.annotation.Transactional
+    public ReviewAction feedback(String reviewId,String actionId,ActionStatus status,EvidenceLevel evidenceLevel,String note,
+            long expectedActionVersion,String requestId) {
+        var row=matter(reviewId);var scope=requireStore(row.storeId(),ACTION_FEEDBACK_OWN,false);
+        if(!scope.operations().contains(ACTION_READ_OWN))throw denied();
+        requireMatter(row,scope);requireFormal(row);
+        var action=repository.findAction(actionId).orElseThrow(ReviewNotFoundException::new);
+        if(!action.reviewId().equals(reviewId))throw new ReviewNotFoundException();
+        if(action.ownerActorId()==null||action.ownerActorId()!=scope.actorId()||action.legacyHistoryOnly())throw denied();
+        if(evidenceLevel!=EvidenceLevel.USER_REPORTED)throw new ReviewConflictException("SOURCE_RECEIPT_REQUIRED");
+        request(requestId);if(status==null||expectedActionVersion<1||note!=null&&note.length()>2000)throw invalid();
+        String payload=hash(List.of("action-feedback-v1",reviewId,actionId,expectedActionVersion,status.name(),
+                EvidenceLevel.USER_REPORTED.name(),note==null?"":note,scope.actorId()));
+        recheck(scope,ACTION_FEEDBACK_OWN,false,Long.MAX_VALUE);
+        var receipt=repository.recordUserFeedback(reviewId,actionId,status,note,scope.actorId(),expectedActionVersion,requestId,payload);
+        recheck(scope,ACTION_FEEDBACK_OWN,false,Long.MAX_VALUE);return receipt;
     }
-
-    @Transactional
     public ReviewObservation observe(String reviewId) {
-        ReviewMatter matter = repository.findMatter(reviewId).orElseThrow(ReviewNotFoundException::new);
-        requireStore(matter.storeId(), OBSERVATION_READ);
-        if (matter.status() == MatterStatus.PLAN_PENDING_REVIEW
-                || !datasets.sourcesCurrent(snapshot(matter), OBSERVATION_READ)) {
-            repository.markPendingReview(reviewId);
-            throw new ReviewConflictException("SOURCE_VERSION_CONFLICT");
-        }
-        ReviewDataset current = datasets.read(matter.datasetId(), matter.storeId(), OBSERVATION_READ);
-        if (!sameSourceRevisions(matter.evidence(), current.facts()) || !datasets.sourcesCurrent(current, OBSERVATION_READ)) {
-            repository.markPendingReview(reviewId);
-            throw new ReviewConflictException("SOURCE_VERSION_CONFLICT");
-        }
-        return repository.saveObservation(calculator.calculate(reviewId, current));
+        var row=matter(reviewId);var scope=requireStore(row.storeId(),OBSERVATION_READ,true);requireMatter(row,scope);requireFormal(row);
+        if(row.status()==MatterStatus.PLAN_PENDING_REVIEW)throw new ReviewConflictException("REVIEW_REQUIRES_REFRESH");
+        return refreshOrPending(row,()->sources.withCurrent(scope,row,dataset->{
+            recheck(scope,OBSERVATION_READ,true,Long.MAX_VALUE);
+            var observation=repository.saveObservation(calculator.calculate(reviewId,dataset));
+            recheck(scope,OBSERVATION_READ,true,Long.MAX_VALUE);return observation;
+        }));
     }
 
-    private TrustedStoreScopePort.StoreScope requireStore(Long requestedStoreId, String operation) {
-        TrustedStoreScopePort.StoreScope scope = scopes.requireStore(requestedStoreId, operation);
-        if (scope == null || !scope.operations().contains(operation))
-            throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.PERMISSION_DENIED);
-        if (requestedStoreId != null && requestedStoreId.longValue() != scope.storeId())
-            throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.PERMISSION_DENIED);
+    private StoreScope requireStore(Long storeId,String operation,boolean reportRead){
+        var scope=scopes.requireStore(storeId,operation);
+        if(scope==null||scope.companyId()==null||scope.storeOrgId()==null||scope.companyId()<=0||scope.storeOrgId()<=0
+                ||scope.storeId()<=0||scope.actorId()<=0||!scope.operations().contains(operation)
+                ||(storeId!=null&&storeId!=scope.storeId())||(reportRead&&!scope.operations().contains(SalesReportScopeReceipt.STORE)))throw denied();
         return scope;
     }
-
-    private ReviewDiagnosis diagnose(ReviewDataset dataset) {
-        List<String> facts = dataset.facts().stream().map(f -> f.summary()).toList();
-        java.util.ArrayList<String> hypotheses = new java.util.ArrayList<>();
-        java.util.ArrayList<String> gaps = new java.util.ArrayList<>();
-        java.util.ArrayList<String> actions = new java.util.ArrayList<>();
-        boolean missingShowingFeedback = dataset.facts().stream().anyMatch(f -> f.kind() == FactKind.SHOWING
-                && (f.feedback() == null || f.feedback().isBlank()));
-        if (missingShowingFeedback) {
-            gaps.add("带看后的客户反馈缺失，无法确认未推进原因。");
-            hypotheses.add("反馈收集缺口可能影响后续判断，需向负责人核实；这不是客户意向结论。");
-            actions.add("补录带看后的客户反馈及下一步安排。");
+    private void recheck(StoreScope original,String operation,boolean reportRead,long deadline){
+        // 入口签名及独立名单短票每次提交均仍须有效，不缓存或续用过期身份。
+        var current=requireStore(original.storeId(),operation,reportRead);
+        if(!Objects.equals(original.companyId(),current.companyId())||!Objects.equals(original.storeOrgId(),current.storeOrgId())
+                ||original.actorId()!=current.actorId()||original.permissionRevision()!=current.permissionRevision())throw denied();
+        if(Instant.now().getEpochSecond()>=deadline)throw new AuthzException(AuthzErrorCode.EXPIRED);
+    }
+    private void requireMatter(ReviewMatter row,StoreScope scope){
+        if(row.storeId()!=scope.storeId()||row.companyId()!=null&&!row.companyId().equals(scope.companyId())
+                ||row.storeOrgId()!=null&&!row.storeOrgId().equals(scope.storeOrgId()))throw denied();
+    }
+    private ReviewMatter matter(String id){return repository.findMatter(id).orElseThrow(ReviewNotFoundException::new);}
+    private static void requireFormal(ReviewMatter row){if(!row.formal())throw new ReviewConflictException("LEGACY_REVIEW_HISTORY_ONLY");}
+    private void requireOpenVersion(ReviewMatter row,long expected,int diagnosis){
+        if(row.status()==MatterStatus.PLAN_PENDING_REVIEW)throw new ReviewConflictException("REVIEW_REQUIRES_REFRESH");
+        if(row.version()!=expected)throw new ReviewConflictException("REVIEW_VERSION_CONFLICT");
+        if(repository.latestDiagnosisRevision(row.reviewId())!=diagnosis)throw new ReviewConflictException("DIAGNOSIS_REVISION_CONFLICT");
+    }
+    private ReviewAssigneePort requireAssignees(){
+        if(assignees==null)throw new ReviewDependencyException("REVIEW_ASSIGNEE_UNAVAILABLE","Current role-assignee directory unavailable");
+        return assignees;
+    }
+    private <T> T refreshOrPending(ReviewMatter matter,Supplier<T> call){
+        try{return call.get();}
+        catch(ReviewDependencyException e){if("SOURCE_VERSION_CONFLICT".equals(e.code()))repository.markPendingReview(matter.reviewId(),matter.version());throw e;}
+    }
+    private static Set<Long> owners(List<PlanAction> actions){
+        var set=new TreeSet<Long>();for(var item:actions)set.add(item.ownerActorId());return set;
+    }
+    private static List<PlanAction> normalize(List<PlanAction> actions,boolean checkDeadline){
+        if(actions==null||actions.isEmpty()||actions.size()>12)throw new ReviewConflictException("PLAN_ACTIONS_REQUIRED");
+        var normalized=new ArrayList<PlanAction>();var unique=new HashSet<PlanAction>();
+        Instant now=Instant.now(),last=now.plus(90,ChronoUnit.DAYS);
+        for(var action:actions){
+            if(action==null||action.description()==null||action.description().strip().isBlank()
+                    ||action.description().strip().length()>500||action.ownerActorId()==null||action.ownerActorId()<=0)throw invalid();
+            if(action.dueAt()==null||(checkDeadline&&(!action.dueAt().isAfter(now)||action.dueAt().isAfter(last))))
+                throw new ReviewConflictException("INVALID_PLAN_DEADLINE");
+            var item=new PlanAction(action.description().strip(),action.ownerActorId(),action.dueAt().truncatedTo(ChronoUnit.MILLIS));
+            if(!unique.add(item))throw new ReviewConflictException("DUPLICATE_PLAN_ACTION");
+            normalized.add(item);
         }
-        if (dataset.facts().stream().anyMatch(f -> f.kind() == FactKind.NEGOTIATION
-                && !"true".equals(f.attributes().get("priceBasisPresent")))) {
-            gaps.add("当前议价记录没有可核验的价格依据。");
-            hypotheses.add("议价是否受价格影响尚无证据，需核对来源价格及适用条件。");
-            actions.add("核验当前价格来源与议价记录的对应版本。");
+        return List.copyOf(normalized);
+    }
+    private static ReviewAction gate(ReviewAction action,StoreScope scope){
+        boolean can=scope.operations().contains(ACTION_FEEDBACK_OWN)&&scope.operations().contains(ACTION_READ_OWN)&&!action.legacyHistoryOnly()
+                &&Objects.equals(action.ownerActorId(),scope.actorId())&&(action.status()==ActionStatus.CONFIRMED||action.status()==ActionStatus.IN_PROGRESS);
+        return action.withGate(can);
+    }
+    private static ReviewAction historicalAction(ReviewAction a){
+        return new ReviewAction(a.actionId(),a.reviewId(),a.planVersion(),a.version(),a.description(),a.status(),a.evidenceLevel(),
+                a.actorId(),a.updatedAt(),a.sourceReceiptId(),a.feedbackNote(),a.ownerActorId(),a.dueAt(),false,true);
+    }
+    private static ReviewDiagnosis diagnose(ReviewDataset dataset){
+        var facts=dataset.facts().stream().map(ReviewFact::summary).toList();var gaps=new ArrayList<String>();var actions=new ArrayList<String>();
+        gaps.add("本版依据已发布正式月报汇总，不是逐笔交易、实际带看或直接访谈取证。");
+        gaps.add("直接受权访谈、自动分析及业务Agent建议交付尚待独立跨域授权联验；不以访谈次数增加成交。");
+        if(dataset.facts().stream().anyMatch(f->f.attributes().containsValue("UNKNOWN"))){
+            gaps.add("至少一项正式指标缺少确切证据，未知不当成零。");actions.add("逐项核对月报缺失的业务依据，并记录可核实来源。");
         }
-        if (dataset.facts().stream().anyMatch(f -> f.kind() == FactKind.LISTING_MAINTENANCE
-                && "true".equals(f.attributes().get("maintenanceGap")))) {
-            gaps.add("房源维护检查项尚未完成来源核验。");
-            actions.add("核对待维护项并记录可复核的房源来源回执。");
-        }
-        if (dataset.effectiveMode() == DataMode.UNKNOWN)
-            gaps.add("至少一项来源性质未知，派生结论标记 UNKNOWN。");
-        return new ReviewDiagnosis(facts, hypotheses, gaps, actions);
+        actions.add("核对本店该月已确认业务事实与月报来源版本，明确下一步责任人。");
+        return new ReviewDiagnosis(facts,List.of(),gaps,actions);
     }
-
-    private boolean sameSourceRevisions(List<ReviewFact> original, List<ReviewFact> current) {
-        return original.stream().map(f -> sourceKey(f.source())).sorted().toList()
-                .equals(current.stream().map(f -> sourceKey(f.source())).sorted().toList());
+    private static ReviewMatter legacy(ReviewMatter row){
+        return new ReviewMatter(row.reviewId(),row.storeId(),row.actorId(),row.datasetId(),row.dataMode(),row.status(),row.version(),
+                row.createdAt(),new ReviewDiagnosis(List.of(),List.of(),List.of("旧来源复盘历史，只读保留；不是正式月报或直接访谈依据。"),List.of()),
+                List.of(),row.companyId(),row.storeOrgId(),null,null,null,true);
     }
-    private ReviewDataset snapshot(ReviewMatter matter) {
-        Instant observed = Instant.now();
-        return new ReviewDataset(matter.datasetId(), matter.dataMode(), observed,
-                observed.minus(30, ChronoUnit.DAYS), observed, java.time.ZoneId.of("Asia/Shanghai"),
-                matter.evidence());
+    private static ReviewMatter maskedPending(ReviewMatter row){
+        return new ReviewMatter(row.reviewId(),row.storeId(),row.actorId(),row.datasetId(),row.dataMode(),MatterStatus.PLAN_PENDING_REVIEW,
+            row.version(),row.createdAt(),new ReviewDiagnosis(List.of(),List.of(),List.of("来源版本已变化或撤回，原始建议正文待重新复核。"),List.of()),
+            List.of(),row.companyId(),row.storeOrgId(),row.month(),row.reportId(),row.reportVersion(),row.legacyHistoryOnly());
     }
-    private String sourceKey(SourceReference source) {
-        return source.sourceSystem() + ":" + source.sourceId() + "@" + source.revision() + ":"
-                + source.sourceStatus() + ":" + source.datasetId() + ":" + source.dataMode() + ":" + source.contentHash();
+    private static String sourceKey(SourceReference source){
+        return source.sourceSystem()+":"+source.sourceId()+"@"+source.revision()+":"+source.sourceStatus()+":"+source.contentHash();
     }
-
-    private ReviewMatter maskedPending(ReviewMatter matter) {
-        long visibleVersion = matter.version() + (matter.status() == MatterStatus.PLAN_PENDING_REVIEW ? 0 : 1);
-        return new ReviewMatter(matter.reviewId(), matter.storeId(), matter.actorId(), matter.datasetId(),
-                matter.dataMode(), MatterStatus.PLAN_PENDING_REVIEW, visibleVersion, matter.createdAt(),
-                new ReviewDiagnosis(List.of(), List.of(),
-                        List.of("来源版本已变化或撤回，原始建议正文待重新复核。"), List.of()), List.of());
+    private <T> Optional<T> prior(String key,String request,String payload,Class<T> type){
+        return repository.priorReceipt(key,request,payload).map(value->{try{return mapper.readValue(value,type);}
+            catch(Exception e){throw new IllegalStateException("Invalid stored review receipt",e);}});
     }
-    private String hash(Object value) {
-        try {
-            byte[] bytes = mapper.writeValueAsString(value).getBytes(StandardCharsets.UTF_8);
-            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
-        } catch (Exception failure) {
-            throw new IllegalStateException("Could not compute plan parameter hash", failure);
-        }
+    private String hash(Object value){
+        try{return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(mapper.writeValueAsBytes(value)));}
+        catch(Exception e){throw new IllegalStateException("Could not hash review operation",e);}
     }
-
-    private int decodeCursor(String cursor, long actorId, long storeId) {
-        if (cursor == null || cursor.isBlank()) return 0;
-        try {
-            String decoded = new String(java.util.Base64.getUrlDecoder().decode(cursor), StandardCharsets.UTF_8);
-            String[] parts = decoded.split(":", -1);
-            if (parts.length != 3 || Long.parseLong(parts[0]) != actorId || Long.parseLong(parts[1]) != storeId)
-                throw new IllegalArgumentException();
-            int offset = Integer.parseInt(parts[2]);
-            if (offset < 0 || offset > 100_000) throw new IllegalArgumentException();
-            return offset;
-        } catch (RuntimeException failure) {
-            throw new ReviewConflictException("INVALID_CURSOR");
-        }
+    private static void request(String id){if(id==null||!id.matches("[A-Za-z0-9._:-]{1,128}"))throw invalid();}
+    private static void checkLimit(int limit){if(limit<1||limit>100)throw invalid();}
+    private static ReviewConflictException invalid(){return new ReviewConflictException("INVALID_ARGUMENT");}
+    private static AuthzException denied(){return new AuthzException(AuthzErrorCode.PERMISSION_DENIED);}
+    private static String binding(StoreScope s,String kind){return kind+":"+s.companyId()+":"+s.storeOrgId()+":"+s.storeId()+":"+s.actorId()+":";}
+    private static String encodeCursor(int offset,StoreScope s,String kind){
+        return Base64.getUrlEncoder().withoutPadding().encodeToString((binding(s,kind)+offset).getBytes(StandardCharsets.UTF_8));
     }
-
-    private String encodeCursor(int offset, long actorId, long storeId) {
-        return java.util.Base64.getUrlEncoder().withoutPadding()
-                .encodeToString((actorId + ":" + storeId + ":" + offset).getBytes(StandardCharsets.UTF_8));
+    private static int decodeCursor(String cursor,StoreScope s,String kind){
+        if(cursor==null||cursor.isBlank())return 0;
+        try{String decoded=new String(Base64.getUrlDecoder().decode(cursor),StandardCharsets.UTF_8),prefix=binding(s,kind);
+            if(!decoded.startsWith(prefix))throw new IllegalArgumentException();int offset=Integer.parseInt(decoded.substring(prefix.length()));
+            if(offset<0||offset>100_000)throw new IllegalArgumentException();return offset;
+        }catch(RuntimeException e){throw new ReviewConflictException("INVALID_CURSOR");}
     }
-
-    public record CursorPage<T>(List<T> items, String nextCursor) {
-        public CursorPage { items = List.copyOf(items); }
-    }
+    public record CursorPage<T>(List<T> items,String nextCursor){public CursorPage{items=List.copyOf(items);}}
 }

@@ -5,6 +5,7 @@ import com.bkanent.auth.authorization.EffectivePermissionService;
 import com.bkanent.auth.authorization.ListingRegistrationStoreAdmission;
 import com.bkanent.auth.authorization.ListingCommissionReviewStoreAdmission;
 import com.bkanent.auth.authorization.SalesReportScopeAdmission;
+import com.bkanent.auth.authorization.ReviewAssigneeScopeAdmission;
 import com.bkanent.auth.config.AuthAuthorizationProperties;
 import com.bkanent.auth.service.AuthTokenService;
 import com.bkanent.common.authz.*;
@@ -483,6 +484,24 @@ public class AuthAuthorizationRpcServiceImpl implements AuthAuthorizationRpcServ
             require(!authorityKeys.containsValue(callerKey),AuthzErrorCode.PERMISSION_DENIED);
             return new SalesReportScopeAdmission(repository,authorityKeys,Map.of(proof.keyId(),callerKey),clock)
                     .verify(target,original,credentialDigest,ingress,proof,properties.getResponseKeyId(),signingKey);
+        } catch(AuthzException failure){throw failure;}
+        catch(RuntimeException unavailable){throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);}
+    }
+
+    @Override
+    public ReviewAssigneeScopeReceipt checkReviewAssigneeScope(String operation,RequestBinding original,
+            String credentialDigest,AuthzResponse ingress,CallerProof proof) {
+        try {
+            require(ReviewAssigneeScopeReceipt.validOperation(operation)&&proof!=null,AuthzErrorCode.AUTHENTICATION_REQUIRED);
+            var caller=properties.getTrustedCallers().get(proof.keyId());
+            require(caller!=null&&!caller.getPublicKey().isBlank()&&ReviewAssigneeScopeReceipt.CALLER.equals(caller.getService())
+                    &&caller.getAudiences().contains(ReviewAssigneeScopeReceipt.CALLER)
+                    &&caller.getOperations().contains(ReviewAssigneeScopeReceipt.RPC.name())
+                    &&caller.getPermissionCodes().contains(operation),AuthzErrorCode.PERMISSION_DENIED);
+            var callerKey=ServiceIdentityCrypto.decodePublicKey(caller.getPublicKey());
+            require(!authorityKeys.containsValue(callerKey),AuthzErrorCode.PERMISSION_DENIED);
+            return new ReviewAssigneeScopeAdmission(repository,authorityKeys,Map.of(proof.keyId(),callerKey),clock)
+                    .verify(operation,original,credentialDigest,ingress,proof,properties.getResponseKeyId(),signingKey);
         } catch(AuthzException failure){throw failure;}
         catch(RuntimeException unavailable){throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);}
     }

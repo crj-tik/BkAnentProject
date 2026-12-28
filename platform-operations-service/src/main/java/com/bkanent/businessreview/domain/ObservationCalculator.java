@@ -47,6 +47,9 @@ public class ObservationCalculator {
             efficiency = unknown("SOURCE_REVISION_CONFLICT", observedAt, dataset, denominator, late, crossWindow);
         } else if (missingEventTime) {
             efficiency = unknown("EVENT_TIME_MISSING", observedAt, dataset, denominator, late, crossWindow);
+        } else if (dataset.facts().stream().anyMatch(f->f.kind()==FactKind.SALES_REPORT)) {
+            // 正式月报汇总不能推断逐套带看反馈完整率，缺直接来源时保留未知。
+            efficiency = unknown("DIRECT_VIEWING_SOURCE_NOT_CONNECTED",observedAt,dataset,0,late,crossWindow);
         } else if (denominator == 0) {
             efficiency = unknown("NO_ELIGIBLE_OPPORTUNITIES", observedAt, dataset, 0, late, crossWindow);
         } else if (missingFeedback) {

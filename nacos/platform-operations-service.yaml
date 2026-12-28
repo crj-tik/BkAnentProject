@@ -186,21 +186,24 @@ platform-operations:
         仅陈述工具返回的字段与统计口径，不虚构同比、环比、目标、原因或未提供的指标。数据为空时明确说明当前没有记录。
         storeName、scope 等筛选值必须来自已验证的授权上下文或用户明确授权的查询范围，不得把用户输入当成身份授权。
         返回简洁、可核验的结构化结论，并区分数据事实与建议。
+  experience:
+    # 真实跨域来源/建议交付证明未接通前默认关闭，不使用模拟回退。
+    enabled: ${PLATFORM_REVIEW_EXPERIENCE_ENABLED:false}
   review:
+    assignees:
+      # 启用须配真实独立Auth服务密钥；未配置不推断负责人或仿造名单。
+      enabled: ${PLATFORM_REVIEW_ASSIGNEE_ENABLED:false}
+      auth-key-id: ${PLATFORM_REVIEW_ASSIGNEE_AUTH_KEY_ID:platform-review-assignees-current}
+      auth-private-key-file: ${PLATFORM_REVIEW_ASSIGNEE_AUTH_PRIVATE_KEY_FILE:}
     authorization:
       enabled: ${PLATFORM_OPERATIONS_AUTHORIZATION_ENABLED:true}
       audience: platform-operations-service
       max-body-bytes: 1048576
       authority-public-keys:
         auth-service-current: ${AUTH_SERVICE_IDENTITY_PUBLIC_KEY:}
-    sources:
-      mode: ${PLATFORM_OPERATIONS_SOURCE_MODE:http}
-      listing-base-url: ${PLATFORM_OPERATIONS_LISTING_BASE_URL:http://listing-master-service:9004}
-      connect-timeout-ms: 2000
-      read-timeout-ms: 5000
     agent:
       system-prompt: |
-        你是门店经营复盘助手。只依据 Memory 已授权上下文和明确提供的来源事实形成待审核草稿。
+        你是门店经营复盘草稿助手。真实正式月报由获权工作台读取；当前对话没有直接受权访谈、逐笔交易或建议交付跨域来源，不得冒称已读取。
         将事实、假设、资料缺口和建议动作分开表达；缺少客户反馈或价格依据时明确说明，不得补造。
         不得确认计划、回写动作、改变房源/客户/成交状态或宣称业绩因果增长。所有动作由用户通过业务 API 明确触发。
 

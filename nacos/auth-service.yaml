@@ -20,6 +20,13 @@ auth:
     trusted-callers:
       # 佣金异议管理，仅信任 Listing 专用证明。
       # 新销售月报只信任Platform独立用途，拒绝其它业务域或通用代理越域。
+      # 只提供当前真实同店计划负责人名单，不能签发复盘外的用户代办权限。
+      platform-review-assignees-current:
+        service: platform-operations-service
+        public-key: ${PLATFORM_REVIEW_ASSIGNEE_AUTH_PUBLIC_KEY:}
+        operations: [CHECK_REVIEW_ASSIGNEE_SCOPE]
+        audiences: [platform-operations-service]
+        permission-codes: [business.review.plan.write.store, business.review.plan.confirm.store]
       platform-sales-report-current:
         service: platform-operations-service
         public-key: ${PLATFORM_SALES_AUTH_PUBLIC_KEY:}
@@ -75,7 +82,12 @@ auth:
           - business.kpi.read.all
           - business.ranking.read.all
           - business.ranking.rebuild.all
-          - business.review.action.feedback.store
+          # 仅 Agent 本地签名执行上下文可携带已有真实用户权限；不签目标业务域代理权限。
+          - business.review.action.read.own
+          - business.review.action.feedback.own
+          - business.review.experience.read
+          - business.review.experience.feedback.own
+          - business.review.experience.governance.review
           - business.review.create.store
           - business.review.observation.read.store
           - business.review.plan.confirm.store

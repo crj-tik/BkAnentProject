@@ -14,10 +14,10 @@
 | 报告刷新与版本历史 | 显式幂等刷新、按版本查旧报告、后台原月自动复核 | 同前缀 `POST /months/{month}/refresh` 及 `GET /months/{month}/versions`、`GET /months/{month}/versions/{version}`，均要求 scope | 刷新使用 requestId；旧统计时间、版本/水位、变化来源只读保留；自动复核只在服务端进行 |
 | 正式同店排行 | 按已确认佣金、完成套数、签约总价/套数四项独立排序 | `GET /platform-operations/analytics/sales-reports/v1/rankings?month&metric&before&limit` | 当前可信店完整人员集合计算后分页；同值并列、未知不排名；不可据榜单下钻他人业务 |
 | 旧口径历史资料 | 仅在获得原有独立查看权限后，独立读取旧汇总、KPI、原榜、工作量、流转及门店资料 | `GET /analytics/big-dashboard`、`/kpis/monthly`、`/kpis/assessments`、`/rankings`、`/workloads/daily`、`/listing-turnover-report`、`/store-dashboard` | 结果明确 `LEGACY_HISTORY_ONLY`，不进入正式报告/排行；旧 `POST /analytics/rankings/rebuild` 已关闭（原获权者返回410），不删除旧数据/缓存、不重建或补缺为零 |
-| 复盘列表 | 查看可信门店范围内的复盘事项，游标分页 | `GET /platform-operations/reviews?storeId&cursor&limit` | 返回下一游标与复盘事项；门店 ID 必须来自当前 Auth 身份允许的范围，不能通过任意输入绕过后端门店校验 |
-| 创建复盘 | 创建当前可信门店的复盘事项 | `POST /platform-operations/reviews`，当前正文 `{storeId, datasetId}` | `datasetId` 目前只是随部署数据源模式固定的后端适配器标识，不是用户可选数据集；当前 API 需后端提供固定值才能联调，不应伪造或让用户选择。长期应由服务端解析，只有存在真实业务选项时才增加授权数据集目录。`storeId` 必须等于 Auth 签名 STORE 身份，不建立授权 |
-| 复盘详情 | 查看诊断、来源事实、来源修订、模拟/真实模式、计划、动作和观察值 | `GET /reviews/{reviewId}`、`GET /reviews/{reviewId}/plans`、`GET /reviews/{reviewId}/actions`、`GET /reviews/{reviewId}/observations` | 对假设和证据缺口做视觉区分；来源修订过期时显示冲突并要求刷新，不呈现失效正文 |
-| 复盘计划 | 创建或更新计划，确认计划并生成行动项 | `GET /reviews/{reviewId}/diagnosis-version`、`POST /reviews/{reviewId}/plans`、`POST /reviews/{reviewId}/plans/confirm` | 先获取可信事项版本与诊断修订，写入仍会复核版本和来源；确认操作显示动作清单和到期时间，使用 `requestId` 幂等提交 |
+| 复盘列表 | 当前真实本店复盘，正式月报读与复盘读双权 | `GET /platform-operations/reviews?cursor&limit`，storeId可选 | 旧来源仅历史；正式来源为确切本店已发布报告版及统计时点，变更待重核 |
+| 创建复盘 | 同域正式已发布本店报告 | `POST /platform-operations/reviews`，正文 `{month,reportId,reportVersion,requestId,storeId?}` | 真实当前公司、组织与业务门店；拒绝旧fixture/datasetId、他店或过期报告；直接带看与访谈未接 |
+| 复盘详情与复核 | 精确诊断、报告来源与旧历史版本 | `GET /reviews/{reviewId}`、`GET /reviews/{reviewId}/diagnoses`、`POST /reviews/{reviewId}/refresh` | 同原案重核真实新报告、追加诊断历史，不改原已确认行动、旧计划失效 |
+| 复盘计划 | 逐项指定负责人及完成期限 | `GET /reviews/assignees`、`GET /reviews/{reviewId}/diagnosis-version`、`POST /reviews/{reviewId}/plans`、`POST /reviews/{reviewId}/plans/confirm` | 实际当前同店/本人行动双权候选、短签精确核验；保存及确认同键幂等、各执行人与确认人独立 |
 | 行动反馈 | 更新行动执行状态并记录证据等级和说明 | `POST /reviews/{reviewId}/actions/{actionId}/feedback` | 状态为 `IN_PROGRESS`、`DONE`、`CANCELLED`；当前用户反馈只接受 `USER_REPORTED`，`SOURCE_CONFIRMED` 缺少来源回执会被拒绝；不能把人工反馈自动展示成已验证业绩 |
 | 知识案例 | 创建、查看和编辑案例修订 | `POST /knowledge/v1/cases`、`GET /knowledge/v1/cases/{knowledgeId}`、`POST /{knowledgeId}/edit` | 正文包含问题、场景、前提、动作、观察结果、适用条件、未验证项和证据等级；提交编辑时传 `expectedVersion` |
 | 知识候选生成 | 提供访谈资产 ID 和规则版本，生成异步候选并查看任务状态 | `POST /{knowledgeId}/generate`、`GET /{knowledgeId}/generation/{taskId}` | Agent 只接触获准的来源 ID、修订和任务状态；界面不展示逐字稿原文。来源撤回、版本过期或服务不可用时显示可识别状态 |
@@ -62,6 +62,6 @@
 ## 当前前端接入缺口
 
 1. 知识案例目前只有按 ID 查询，没有案例列表、我的草稿/待审筛选、服务端分页或标签字典接口；页面列表需要新增后端 API 后才能完整实现。
-2. 复盘创建当前要求的 `datasetId` 是后端固定数据源适配器标识，没有目录或用户选择语义；`storeId` 又与 Auth 签名 STORE 身份重复。当前创建契约需要后端给出部署对应固定值才能联调，长期应由服务端解析数据源和门店范围；仅当产品确实支持多数据集选择时才新增可信门店范围内的数据集目录。事项响应目前还直接包含 `actorId` 和内部 `datasetId`，应评估用公开响应 DTO 收敛字段。详见 KI-252。
+2. 正式复盘已改为可信本店确切正式报告版本；原固定 datasetId 试点旧合同已退役。直接受权访谈、逐笔业务及对话自动交付跨域联验后置（KI-273及独立跨服务授权专项），不得冒称接通。
 3. 分析 API 的授权角色/范围由 Auth 当前 operation catalog 决定，页面路由守卫需接入 Auth 的实际权限查询，不得按姓名、角色名或门店输入推断。
 4. 页面无前端实现，因此交互稿仍需联调后端校验、错误码和目标环境实际数据源；成功的空列表不代表数据源故障。

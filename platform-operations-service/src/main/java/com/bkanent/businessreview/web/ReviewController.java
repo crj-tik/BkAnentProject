@@ -18,19 +18,37 @@ public class ReviewController {
 
     @PostMapping
     public ApiResponse<ReviewMatter> create(@RequestBody CreateReviewRequest request) {
-        return ApiResponse.ok(service.create(request.storeId(), request.datasetId()));
+        return ApiResponse.ok(service.create(request.storeId(),request.month(),request.reportId(),request.reportVersion(),request.requestId()));
     }
 
     @GetMapping
-    public ApiResponse<CursorPage<ReviewMatter>> list(@RequestParam(name = "storeId") Long storeId,
+    public ApiResponse<CursorPage<ReviewMatter>> list(@RequestParam(name = "storeId", required=false) Long storeId,
                                                        @RequestParam(name = "cursor", required = false) String cursor,
                                                        @RequestParam(name = "limit", defaultValue = "20") int limit) {
         return ApiResponse.ok(service.list(storeId, cursor, limit));
     }
 
+    @GetMapping("/assignees")
+    public ApiResponse<ReviewApplicationService.Assignees> assignees(){return ApiResponse.ok(service.assignees());}
+
+    @GetMapping("/actions/mine")
+    public ApiResponse<CursorPage<ReviewAction>> ownActions(@RequestParam(name="cursor",required=false)String cursor,
+                                                         @RequestParam(name="limit",defaultValue="20")int limit) {
+        return ApiResponse.ok(service.ownActions(cursor,limit));
+    }
+
     @GetMapping("/{reviewId}")
     public ApiResponse<ReviewMatter> get(@PathVariable(name = "reviewId") String reviewId) {
         return ApiResponse.ok(service.get(reviewId));
+    }
+
+    @PostMapping("/{reviewId}/refresh")
+    public ApiResponse<ReviewMatter> refresh(@PathVariable(name="reviewId")String reviewId,@RequestBody RefreshReviewRequest request){
+        return ApiResponse.ok(service.refresh(reviewId,request.expectedMatterVersion(),request.reportId(),request.reportVersion(),request.requestId()));
+    }
+    @GetMapping("/{reviewId}/diagnoses")
+    public ApiResponse<List<DiagnosisHistory>> diagnoses(@PathVariable(name="reviewId")String reviewId){
+        return ApiResponse.ok(service.diagnoses(reviewId));
     }
 
     @GetMapping("/{reviewId}/diagnosis-version")
@@ -47,7 +65,7 @@ public class ReviewController {
     public ApiResponse<ReviewPlan> writePlan(@PathVariable(name = "reviewId") String reviewId,
                                              @RequestBody WritePlanRequest request) {
         return ApiResponse.ok(service.writePlan(reviewId, request.expectedMatterVersion(),
-                request.expectedDiagnosisRevision(), request.dueAt(), request.actions()));
+                request.expectedDiagnosisRevision(),request.requestId(),request.actions()));
     }
 
     @PostMapping("/{reviewId}/plans/confirm")
@@ -75,9 +93,10 @@ public class ReviewController {
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)
-    public record CreateReviewRequest(Long storeId, String datasetId) { }
+    public record CreateReviewRequest(Long storeId,String month,String reportId,long reportVersion,String requestId) { }
+    public record RefreshReviewRequest(long expectedMatterVersion,String reportId,long reportVersion,String requestId) {}
     public record WritePlanRequest(long expectedMatterVersion, int expectedDiagnosisRevision,
-                                   Instant dueAt, List<String> actions) { }
+                                   String requestId,List<PlanAction> actions) { }
     public record ConfirmPlanRequest(int expectedPlanVersion, String requestId, String parameterHash) { }
     public record ActionFeedbackRequest(String requestId, long expectedActionVersion, ActionStatus status,
                                        EvidenceLevel evidenceLevel, String note) { }

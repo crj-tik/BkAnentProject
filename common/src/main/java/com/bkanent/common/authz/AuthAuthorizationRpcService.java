@@ -110,6 +110,12 @@ public interface AuthAuthorizationRpcService {
         throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
     }
 
+    /** 复盘负责人名单只用于现行计划拟订和确认，不能替代其他域的业务授权。 */
+    default ReviewAssigneeScopeReceipt checkReviewAssigneeScope(String operation, RequestBinding original,
+            String credentialDigest, AuthzResponse ingress, CallerProof proof) throws AuthzException {
+        throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+    }
+
     default ListingCommissionReviewStoreReceipt checkListingCommissionReviewStore(ListingCommissionReviewStoreReceipt.Target target,
             RequestBinding original,String credentialDigest,AuthzResponse ingress,CallerProof proof) throws AuthzException {
         throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);

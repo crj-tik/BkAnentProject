@@ -65,15 +65,27 @@ public class StudioCapabilityService {
         }
         result.add(business);
         var reviews = capability("reviews", "门店复盘", "整理经营事项、诊断与计划，核对行动反馈和观察。", "经营与知识", "/platform-operations/reviews", platformOperationsDiscovered, "门店、事项与计划");
-        // 仅控制工作台可见操作；复盘服务仍对每次请求复核门店、权限和资源。
-        if (platformOperationsDiscovered && signedStore != null && signedStore > 0
-                && signedPermissions.contains("business.review.read.store")) {
-            List<String> operations = new ArrayList<>();
-            operations.add("READ");
-            for (String operation : List.of("business.review.plan.write.store", "business.review.plan.confirm.store")) {
-                if (signedPermissions.contains(operation)) operations.add(operation);
+        // 只投影实际签名授权。本人行动不需全店明细；脱密经验不需店身份；治理也不从管理员标记推断。
+        if(platformOperationsDiscovered&&signedCompany!=null&&signedCompany>0){
+            var ops=new ArrayList<String>();
+            boolean actualStore=signedStore!=null&&signedStore>0&&signedOrgStore!=null&&signedOrgStore>0;
+            if(actualStore&&signedPermissions.containsAll(List.of("business.review.read.store","business.sales.report.read.store"))){
+                ops.add("READ");
+                for(String operation:List.of("business.review.create.store","business.review.plan.write.store",
+                        "business.review.plan.confirm.store","business.review.observation.read.store")){
+                    if(signedPermissions.contains(operation))ops.add(operation);
+                }
             }
-            reviews.put("directOperations", List.copyOf(operations));
+            if(actualStore&&signedPermissions.contains("business.review.action.read.own")){
+                ops.add("ACTION_READ_OWN");
+                if(signedPermissions.contains("business.review.action.feedback.own"))ops.add("ACTION_FEEDBACK_OWN");
+            }
+            if(signedPermissions.contains("business.review.experience.read")){
+                ops.add("EXPERIENCE_READ");
+                if(signedPermissions.contains("business.review.experience.feedback.own"))ops.add("EXPERIENCE_FEEDBACK_OWN");
+            }
+            if(signedPermissions.contains("business.review.experience.governance.review"))ops.add("EXPERIENCE_GOVERNANCE_REVIEW");
+            reviews.put("directOperations",List.copyOf(ops));
         }
         result.add(reviews);
         result.add(capability("interviews", "访谈", "准备访谈提纲、确认问题并整理访谈资产。", "经营与知识", "/interviews", domains.contains("interview"), "场景、角色与目标"));

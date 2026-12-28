@@ -237,6 +237,10 @@ def main() -> None:
                 LEGACY_RETIREMENT_MIGRATION: (
                     "auth_role_permission", "@legacy_domain_retirement", {"compare.report.share.public"},
                 ),
+                # 用户确认独立本人行动、拒绝经理代反馈；只退役这个原全店操作码。
+                "sql/migrations/20261228_review_action_authorization.sql": (
+                    "auth_role_permission", "@review_action_migration", {"business.review.action.feedback.store"},
+                ),
             }
             if relative not in permitted_deletes or len(delete_statements) != 1:
                 fail(f"unreviewed destructive data migration: {relative}")
@@ -246,6 +250,11 @@ def main() -> None:
             expected_table, marker, expected_codes = permitted_deletes[relative]
             if table != expected_table or marker not in predicate:
                 fail(f"permission retirement must be marker-guarded and limited to {expected_table}")
+            if relative == "sql/migrations/20261228_review_action_authorization.sql":
+                if migration.find("FOR UPDATE") < 0 or migration.find("FOR UPDATE") >= migration.find("SET @review_action_migration"):
+                    fail("review action retirement must check marker behind writer lock")
+                if not re.fullmatch(r"(?is)\s*WHERE\s+@review_action_migration\s+AND\s+BINARY\s+permission_code\s+IN\s*\(\s*'business\.review\.action\.feedback\.store'\s*\)\s*",predicate):
+                    fail("review action retirement predicate must contain only the reviewed exact old code")
             if set(codes) != expected_codes or len(codes) != len(expected_codes):
                 fail(f"permission retirement list differs from the reviewed exact set: {relative}")
 

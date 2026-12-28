@@ -13,11 +13,11 @@ class ReviewControllerTest {
         ReviewApplicationService service = mock(ReviewApplicationService.class);
         ReviewController controller = new ReviewController(service);
         ReviewController.CreateReviewRequest request = new ObjectMapper().readValue("""
-                {"storeId":23,"datasetId":"store-review-demo-v1","employeeId":"spoofed-employee"}
+                {"storeId":23,"month":"2026-11","reportId":"report-id","reportVersion":2,"requestId":"request-id","employeeId":"spoofed-employee"}
                 """, ReviewController.CreateReviewRequest.class);
 
         controller.create(request);
 
-        verify(service).create(23L, "store-review-demo-v1");
+        verify(service).create(23L,"2026-11","report-id",2L,"request-id");
     }
 }

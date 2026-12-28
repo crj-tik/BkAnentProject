@@ -24,8 +24,6 @@ import java.util.Map;
 /**
  * Consumer-local wire adapter for domain-parallel-v1. It never turns a remote error into a fixture.
  */
-@Component
-@ConditionalOnProperty(prefix = "platform-operations.review.sources", name = "mode", havingValue = "http")
 public class DomainParallelHttpReadAdapter implements ReviewDatasetPort {
     public static final String CONTRACT_VERSION = "domain-parallel-v1";
     private final RestClient listing;

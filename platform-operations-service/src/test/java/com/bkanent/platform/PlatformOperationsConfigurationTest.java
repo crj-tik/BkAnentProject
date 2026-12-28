@@ -52,9 +52,8 @@ class PlatformOperationsConfigurationTest {
         assertThat(knowledge.getAuthorityPublicKeys()).containsEntry("auth-service-current", "test-public-key");
         assertThat(environment.getProperty("spring.ai.alibaba.a2a.server.card.name")).isEqualTo("platform-operations-agent");
         assertThat(environment.getProperty("spring.ai.mcp.server.enabled")).isEqualTo("false");
-        assertThat(environment.getProperty("platform-operations.review.sources.mode")).isEqualTo("http");
-        assertThat(environment.getProperty("platform-operations.review.sources.listing-base-url"))
-                .isEqualTo("http://listing-master-service:9004");
+        assertThat(environment.getProperty("platform-operations.review.sources.mode")).isNull();
+        assertThat(environment.getProperty("platform-operations.review.sources.listing-base-url")).isNull();
         assertThat(environment.getProperty("business-review.sources.mode")).isNull();
         assertThat(environment.getProperty("platform-operations.review.sources.knowledge-base-url")).isNull();
         assertThat(environment.getProperty("service.readiness.endpoints.memory")).isEqualTo("http://memory-service:9011");

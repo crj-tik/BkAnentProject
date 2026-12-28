@@ -41,7 +41,8 @@ def main() -> None:
     for key in (
         "MYSQL_DB_PLATFORM_OPERATIONS", "PLATFORM_OPERATIONS_DB_USER", "PLATFORM_OPERATIONS_DB_PASSWORD",
         "PLATFORM_OPERATIONS_SOURCE_DB_USER", "PLATFORM_OPERATIONS_SOURCE_DB_PASSWORD",
-        "PLATFORM_OPERATIONS_SOURCE_MODE", "PLATFORM_OPERATIONS_LISTING_BASE_URL",
+        "PLATFORM_REVIEW_ASSIGNEE_ENABLED", "PLATFORM_REVIEW_ASSIGNEE_AUTH_KEY_ID",
+        "PLATFORM_REVIEW_ASSIGNEE_AUTH_PRIVATE_KEY_FILE", "PLATFORM_REVIEW_EXPERIENCE_ENABLED",
         "PLATFORM_OPERATIONS_MEMORY_V2_COMPRESSION_ENABLED",
         "NACOS_ADMIN_USERNAME", "NACOS_ADMIN_PASSWORD", "NACOS_USERNAME", "NACOS_PASSWORD",
         "NACOS_AUTH_ADMIN_ENABLE", "NACOS_AUTH_CONSOLE_ENABLE",
@@ -99,7 +100,8 @@ def main() -> None:
         "profiles: [full, platform-preview]",
         "SERVICE_ARTIFACT: platform-operations-service-1.0.0-SNAPSHOT.jar",
         "source: ./.secrets/service-identities/platform-operations-service/private-key.pem",
-        "PLATFORM_OPERATIONS_SOURCE_MODE:", "PLATFORM_OPERATIONS_LISTING_BASE_URL:",
+        "PLATFORM_REVIEW_ASSIGNEE_ENABLED:", "PLATFORM_REVIEW_ASSIGNEE_AUTH_KEY_ID:",
+        "PLATFORM_REVIEW_ASSIGNEE_AUTH_PRIVATE_KEY_FILE:", "PLATFORM_REVIEW_EXPERIENCE_ENABLED:",
         "SERVICE_READINESS_REQUIRED_DEPENDENCIES: nacos,database,redis,memory",
     ):
         require(block, value, "docker-compose.yml platform-operations-service")
@@ -118,7 +120,8 @@ def main() -> None:
     for value in (
         "PLATFORM_OPERATIONS_DB_USER", "PLATFORM_OPERATIONS_DB_PASSWORD",
         "PLATFORM_OPERATIONS_SOURCE_DB_USER", "PLATFORM_OPERATIONS_SOURCE_DB_PASSWORD",
-        "PLATFORM_OPERATIONS_SOURCE_MODE", "PLATFORM_OPERATIONS_LISTING_BASE_URL",
+        "PLATFORM_REVIEW_ASSIGNEE_ENABLED", "PLATFORM_REVIEW_ASSIGNEE_AUTH_KEY_ID",
+        "PLATFORM_REVIEW_ASSIGNEE_AUTH_PRIVATE_KEY_FILE", "PLATFORM_REVIEW_EXPERIENCE_ENABLED",
     ):
         require(nacos, value, "platform-operations-service.yaml")
     require(app, "PLATFORM_OPERATIONS_MEMORY_V2_COMPRESSION_ENABLED", "platform-operations application.yml")
@@ -129,8 +132,20 @@ def main() -> None:
     ):
         require(nacos, value, "platform-operations datasource template")
     require(nacos, "  review:\n", "Platform Operations review configuration")
-    require(nacos, "    sources:\n      mode:", "Platform Operations review source configuration")
-    require(nacos, "  review:\n    authorization:", "Platform Operations review authorization")
+    # 正式复盘只读同域正式报告；旧HTTP/fixture运行源已退役，独立负责人签名和经验真实源未配置必须关闭。
+    for retired_source_key in ("PLATFORM_OPERATIONS_SOURCE_MODE", "PLATFORM_OPERATIONS_LISTING_BASE_URL"):
+        if retired_source_key in env or retired_source_key in block or retired_source_key in nacos or retired_source_key in app:
+            raise SystemExit(f"Platform Operations retains retired review source: {retired_source_key}")
+    for value in ("PLATFORM_REVIEW_ASSIGNEE_ENABLED=false", "PLATFORM_REVIEW_EXPERIENCE_ENABLED=false",
+                  "PLATFORM_REVIEW_ASSIGNEE_AUTH_PUBLIC_KEY=", "PLATFORM_REVIEW_ASSIGNEE_AUTH_PRIVATE_KEY_FILE="):
+        require(env,value,"Platform review secure default")
+    for value in ("${PLATFORM_REVIEW_ASSIGNEE_ENABLED:false}", "${PLATFORM_REVIEW_EXPERIENCE_ENABLED:false}",
+                  "${PLATFORM_REVIEW_ASSIGNEE_AUTH_PRIVATE_KEY_FILE:}", "platform-review-assignees-current"):
+        require(nacos,value,"Platform review actual signed setup")
+        require(app,value,"Platform local review actual signed setup")
+    require(compose,"PLATFORM_REVIEW_ASSIGNEE_AUTH_PUBLIC_KEY: ${PLATFORM_REVIEW_ASSIGNEE_AUTH_PUBLIC_KEY:-}","Dedicated Auth receipt key")
+    require(read("nacos/auth-service.yaml"),"public-key: ${PLATFORM_REVIEW_ASSIGNEE_AUTH_PUBLIC_KEY:}","Dedicated Auth receipt key")
+    require(nacos, "    authorization:\n      enabled: ${PLATFORM_OPERATIONS_AUTHORIZATION_ENABLED:true}", "Platform Operations review authorization")
     if "business-review:" in nacos or "BUSINESS_REVIEW_" in nacos or "knowledge-base-url:" in nacos:
         raise SystemExit("Platform Operations Nacos template retains a retired service config key")
     for line in nacos.splitlines():
@@ -152,7 +167,12 @@ def main() -> None:
                     "business_review_platform_operations_review"):
         if retired in rag:
             raise SystemExit(f"RAG config retains a pre-consolidation platform memory namespace: {retired}")
-    require(agent, '"[a2a:platform-operations-agent]": agent.chat.use', "Agent platform entry permission")
+    # 当前纯角色版本不在静态Nacos配置自动开放平台Agent；明确部署能力目录只映射真实授予的操作。
+    require(agent, "baseline-capabilities: ${AGENT_AUTHORIZATION_BASELINE_CAPABILITIES:}", "Agent opt-in capability catalog")
+    require(read("agent-service/src/main/java/com/bkanent/agent/config/AgentAuthorizationProperties.java"),
+            'case "a2a:platform-operations-agent" -> "agent.chat.use";', "Agent reviewed actual operation mapping")
+    if '"[a2a:platform-operations-agent]": agent.chat.use' in agent:
+        raise SystemExit("Platform Agent must not restore retired static automatic entry")
     require(agent, "service-id: platform-operations-service", "Agent platform endpoint identity")
     require(gateway, "- Path=/platform-operations/**", "Gateway platform route")
     require(gateway, "platform-operations-service: platform-operations-service", "Gateway trusted audience")
@@ -201,6 +221,31 @@ def main() -> None:
     require(schema, "GRANT SELECT ON bk_platform_operations.knowledge_interview_public_source_v1 TO 'platform_operations_source_ro'@'%';",
             "restricted source account grant")
     require(schema_check, "'a2a_task_execution_reservation'))=21", "Platform Operations schema check")
+
+    # 运行账号只补确切业务表最小权限，绝不使用全库或跨域授权。
+    grant_sql = read("sql/migrations/20261228_platform_sales_review_runtime_privileges.sql")
+    append_only = {
+        "business_sales_report_version", "business_sales_report_request", "business_experience_governance",
+        "business_experience_turn", "business_experience_question", "business_experience_delivery",
+        "business_experience_feedback", "business_experience_feedback_request"
+    }
+    mutable = {
+        "business_sales_report_head", "business_sales_report_refresh", "business_experience_theme",
+        "business_experience_revision", "business_experience_session", "business_experience_window",
+        "business_experience_analysis_job"
+    }
+    actual_grants = re.findall(
+        r"(?im)^GRANT ([A-Z, ]+) ON bk_platform_operations\.([a-z0-9_]+) TO 'platform_operations_app'@'%';$",
+        grant_sql,
+    )
+    if len(actual_grants) != 15 or {table for _,table in actual_grants} != append_only | mutable:
+        raise SystemExit("Platform sales and review runtime table grant matrix is incomplete or contains an unrelated table")
+    for perms,table in actual_grants:
+        expected = "SELECT, INSERT, UPDATE" if table in mutable else "SELECT, INSERT"
+        if perms != expected:
+            raise SystemExit(f"Unexpected application privilege {perms} on {table}")
+    if len(re.findall(r"(?im)^\s*GRANT\b",grant_sql)) != len(actual_grants):
+        raise SystemExit("Unexpected broad grant in runtime privileges migration")
 
     view = read("sql/migrations/20261029_platform_operations_view_owner.sql")
     source = read("platform-operations-service/src/main/java/com/bkanent/knowledge/source/InterviewTranscriptSource.java")
