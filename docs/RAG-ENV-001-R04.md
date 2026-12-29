@@ -59,6 +59,8 @@
 
 ## 制品重新核对
 
+本轮适配与验证工具提交为 `dfc214319fb2d031b9acafdd0f688243e06e69b6`。该提交用于追溯现场操作，未部署到运行中的五服务。
+
 起点为干净分支 `codex/t05-live-listing-candidate` 的 `ad6b5a11ecca9799c52516076d14a8c8680fd2b5`。候选业务修复来自 `1a07eb3bb191b1ef6bdc4f0f26fd6c2d0c4c53b9`。本轮改动限开发约定、迁移、探针、验证与记录。A 固定为 `b2b838bb7adfc2950cf6f6fca618a9c596b05bc8`，候选源码指纹为 `8b33df642717ed262875615c191de2a4d93e6160926fca7283e2a50f2cb467a2`，本轮候选清单 SHA-256 为 `56893e8f6361463ac83f180bfcc17dc14ad21fec33f8491291f6d5e14b917b62`。
 
 | 服务 | A 本次构建 SHA-256 | 候选本次构建 SHA-256 |
