@@ -29,7 +29,7 @@ fi
     '-Dtest=com.bkanent.gateway.filter.LocalTradeGatewayClasspathTest,com.bkanent.listing.a2a.LocalDraftProviderClasspathTest,com.bkanent.marketing.campaign.TradeMarketingDraftHttpTest#actualListingApprovalAndTransferDriveTheSameMarketingDraftAcrossProcesses' \
     -Dsurefire.failIfNoSpecifiedTests=false "-DlocalDraftRehearsalId=$id" -DtradeMarketingRehearsal=true -DtradeGatewayRehearsal=true \
     "${case_mq[@]}" | tee "$work/maven.log"
-if [ ! -s "$classpath" ] || [ ! -s "$gateway_classpath" ] || ! grep -qx 'TRADE_GATEWAY_REHEARSAL_OK' "$work/maven.log" || ! grep -qx 'TRADE_MARKETING_REHEARSAL_OK' "$work/maven.log"; then
+if [ ! -s "$classpath" ] || [ ! -s "$gateway_classpath" ] || ! grep -qx 'TRADE_GATEWAY_REHEARSAL_OK' "$work/maven.log" || ! grep -qx 'TRADE_MARKETING_REHEARSAL_OK' "$work/maven.log" || ! grep -qx 'TRADE_REAL_INDEPENDENT_VOID_CURRENT_CASE_CLOSED_OK' "$work/maven.log"; then
     echo 'Trade Marketing rehearsal did not execute or did not reach its assertions' >&2
     exit 1
 fi

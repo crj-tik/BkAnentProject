@@ -4629,16 +4629,45 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         assertEquals(1, jdbc.update("UPDATE listing_info SET owner_user_id=999 WHERE id=11"));
     }
 
+    void restoreMarketingOwnerForRehearsal() {
+        // 仅恢复上一条隔离权属反例的合成数据，不能代替正式成交作废。
+        assertEquals(1, jdbc.update("UPDATE listing_info SET owner_user_id=123 WHERE id=11 AND owner_user_id=999"));
+    }
+
     JsonNode startViewingTradeRehearsal(long buyer, long listing, Instant viewedAt) throws Exception {
         assertEquals(11, listing, "The signing fixture must refer to the listing actually viewed");
         assertEquals(0, count("registration"));
         assertEquals(0, count("primary_hold"));
         Instant signedAt = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
         assertTrue(signedAt.isAfter(viewedAt));
+        // 同一真实带看来源先完成一笔待审签约并正常取消，再重新登记；不是用 SQL 伪造取消。
+        String firstDraft = draft("viewing-trade-first-draft", buyer);
+        var original = accepted(signing.perform(signedSubmission(firstDraft,
+                declaration("viewing-trade-first-submit", "320.25", signedAt)))
+                .andExpect(status().isOk()).andReturn());
+        var cancelled = accepted(signing.perform(cancellationRequest(listing, original, "viewing-trade-cancel",
+                1, "合成原带看后签约取消", true, "777", CANCEL))
+                .andExpect(status().isOk()).andReturn());
+        assertEquals("CANCELLED", cancelled.path("status").asText());
+        assertEquals(original.path("holdId"), cancelled.path("releasedHoldId"));
+        assertEquals(0, count("primary_hold"));
+        var cancelledHistory = current(original, OPS, false, "123");
+        assertEquals("CANCELLED", cancelledHistory.path("status").asText());
+        assertEquals(cancelled.path("cancellationId"), cancelledHistory.at("/cancellation/cancellationId"));
+        signing.perform(currentRequest(original, OPS, false, "999", listing, 41)).andExpect(status().isForbidden());
         String draft = draft("viewing-trade-draft", buyer);
         var registration = accepted(signing.perform(signedSubmission(draft,
-                declaration("viewing-trade-submit", "320.25", signedAt)))
+                declaration("viewing-trade-submit", "320.25", Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS))))
                 .andExpect(status().isOk()).andReturn());
+        assertNotEquals(original.path("signingId"), registration.path("signingId"));
+        assertEquals(cancelled, accepted(signing.perform(cancellationRequest(listing, original, "viewing-trade-cancel",
+                1, "合成原带看后签约取消", true, "777", CANCEL))
+                .andExpect(status().isOk()).andReturn()));
+        assertEquals(cancelledHistory, current(original, OPS, false, "123"));
+        assertEquals(registration.path("holdId").asText(),
+                jdbc.queryForObject("SELECT hold_id FROM listing_signing_primary_hold WHERE listing_id=?", String.class, listing));
+        assertEquals(2, count("registration"));
+        assertEquals(1, count("cancellation"));
         assertEquals(listing, registration.path("listingId").asLong());
         assertEquals("PENDING_REVIEW", registration.path("originalStatus").asText());
         assertEquals(buyer, jdbc.queryForObject("""

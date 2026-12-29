@@ -17,6 +17,7 @@ import java.net.InetSocketAddress;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 
 /** Loopback transport for test DTOs; the provider and signed business writes use the actual Listing code. */
@@ -105,6 +106,7 @@ public final class LocalTradeMarketingAuthority {
                                 throw new IllegalStateException("completion requires submitted supplement");
                             }
                             var completion = fixture.completeSupplementForTradeRehearsal(registration, state.supplement);
+                            state.completion = completion;
                             fixture.assertTradeProspectClosed(history, "transferred");
                             state.completed = true;
                             yield completion;
@@ -117,6 +119,17 @@ public final class LocalTradeMarketingAuthority {
                         case "/remove-current-owner" -> {
                             if (!state.completed) throw new IllegalStateException("owner scenario requires a completed case");
                             fixture.removeMarketingOwnerForRehearsal();
+                            yield Map.of("accepted", true);
+                        }
+                        case "/restore-test-owner" -> {
+                            if (!state.completed) throw new IllegalStateException("owner scenario requires a completed case");
+                            fixture.restoreMarketingOwnerForRehearsal();
+                            yield Map.of("accepted", true);
+                        }
+                        case "/void-completion" -> {
+                            if (!state.completed || state.completion == null) throw new IllegalStateException("void requires real completion");
+                            fixture.voidOwnerTradeBridge(UUID.fromString(registration.path("signingId").asText()),
+                                    UUID.fromString(state.completion.path("completionId").asText()));
                             yield Map.of("accepted", true);
                         }
                         case "/candidates" -> provider.marketingCandidates(fixture.json.treeToValue(body.path("request"),
@@ -162,6 +175,7 @@ public final class LocalTradeMarketingAuthority {
         private JsonNode firstEvidence;
         private JsonNode supplement;
         private boolean completed;
+        private JsonNode completion;
         private boolean paging;
     }
 }

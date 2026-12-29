@@ -11,6 +11,12 @@ import com.bkanent.common.security.ServiceIdentityCrypto;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import java.nio.file.*;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import org.springframework.http.HttpMethod;
+import org.springframework.http.MediaType;
+import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.request;
 import java.security.*;
 import java.time.*;
 import java.util.*;
@@ -34,17 +40,20 @@ public final class SalesRateAuthFixture {
     private final OrganizationManagementService organization;
     public final KeyPair authority;
     public final AuthAuthorizationRpcServiceImpl provider;
-    public final KeyPair dayKey,rateKey,pairKey,gateway,refundKey;
+    public final KeyPair dayKey,rateKey,pairKey,gateway,refundKey,reportKey;
+    public static final String REPORT_CALLER="platform-sales-report-current";
+    public static final long COMPANY_READER=706;
     public static final String REFUND_KEY="listing-commission-refund-current";
     public static final String REFUND_PREFIX="listing.commission.refund.";
     public static final long VOID_INIT=777;
     private record Actor(long user,Long broker,long org,List<String> permissions) {}
     private static List<String> union(List<String> a,String...b){return Stream.concat(a.stream(),Arrays.stream(b)).distinct().toList();}
     public SalesRateAuthFixture()throws Exception {this(false);}
-    public SalesRateAuthFixture(boolean refunds)throws Exception {
+    public SalesRateAuthFixture(boolean refunds)throws Exception {this(refunds,false);}
+    public SalesRateAuthFixture(boolean refunds,boolean reports)throws Exception {
         var gen=KeyPairGenerator.getInstance("Ed25519");
         authority=gen.generateKeyPair(); gateway=gen.generateKeyPair(); dayKey=gen.generateKeyPair();
-        rateKey=gen.generateKeyPair(); pairKey=gen.generateKeyPair(); refundKey=gen.generateKeyPair();
+        rateKey=gen.generateKeyPair(); pairKey=gen.generateKeyPair(); refundKey=gen.generateKeyPair(); reportKey=gen.generateKeyPair();
         var base=new AuthorizationRepositoryTest();base.setup(); jdbc=base.jdbc;
         jdbc.update("UPDATE auth_authorization_policy SET role_only_mode=1 WHERE policy_id=1");
         var logout=Files.readString(Path.of("../sql/migrations/20261025_authorization_account_events.sql"));
@@ -100,6 +109,19 @@ public final class SalesRateAuthFixture {
             });
             actors.add(new Actor(VOID_INIT,null,DEPARTMENT,List.of("listing.transfer.void.initiate")));
         }
+        // 4.1 只在合成同一交易链启用真实经营角色；旧3.4/3.5构造不增加任何能力。
+        if(reports){
+            actors.replaceAll(a->{
+                var codes=new ArrayList<>(a.permissions);
+                if(Set.of(SELLER,BUYER,OTHER,OUTSIDE).contains(a.user))codes.add(SalesReportScopeReceipt.OWN);
+                if(Set.of(SELLER,BUYER,OTHER,OUTSIDE,MANAGER_A,MANAGER_B,SAME_STORE_OTHER_MANAGER).contains(a.user))
+                    codes.add(SalesReportScopeReceipt.RANK);
+                if(Set.of(MANAGER_A,MANAGER_B,SAME_STORE_OTHER_MANAGER,OUTSIDE).contains(a.user))codes.add(SalesReportScopeReceipt.STORE);
+                return new Actor(a.user,a.broker,a.org,List.copyOf(codes));
+            });
+            // 公司级读者具明确独立权限及真实同公司职能组织，不依赖平台管理员名称。
+            actors.add(new Actor(COMPANY_READER,null,DEPARTMENT,List.of(SalesReportScopeReceipt.ALL)));
+        }
         var policy=new TreeMap<String,Long>();long next=500;
         for(var a:actors){
             seed(a.user,a.broker);
@@ -126,7 +148,8 @@ public final class SalesRateAuthFixture {
         p.setListingSigningDraftDayStoreEnabled(true);p.setListingSingleSigningSubmissionDayStoreEnabled(true);p.setListingSingleSigningResubmissionDayStoreEnabled(true);
         p.setListingCollaborationRegistrationDayStoreEnabled(true);
         var callers=new HashMap<>(Map.of(
-            GATEWAY,caller("gateway",gateway,Set.of("RESOLVE_REQUEST_AUTHORIZATION"),Set.of("listing-master-service"),Set.of()),
+            GATEWAY,caller("gateway",gateway,Set.of("RESOLVE_REQUEST_AUTHORIZATION"),
+                reports?Set.of("listing-master-service","platform-operations-service"):Set.of("listing-master-service"),Set.of()),
             RATE,caller("listing-master-service",rateKey,Set.of("CHECK_LISTING_COMMISSION_RATE_STORE"),Set.of("listing-master-service"),Set.of(OWN_READ,OWN_REQUEST,STORE_READ,STORE_REVIEW,UPPER_READ,UPPER_REVIEW,
                 ListingSingleSigningSubmissionDayStoreReceipt.OPERATION,ListingCollaborationRegistrationDayStoreReceipt.OPERATION)),
             DAY,caller("listing-master-service",dayKey,Set.of("CHECK_LISTING_SIGNING_DRAFT_DAY_STORE","CHECK_LISTING_SINGLE_SIGNING_SUBMISSION_DAY_STORE","CHECK_LISTING_SINGLE_SIGNING_RESUBMISSION_DAY_STORE","CHECK_LISTING_COLLABORATION_REGISTRATION_DAY_STORE"),Set.of("listing-master-service"),Set.of()),
@@ -137,6 +160,9 @@ public final class SalesRateAuthFixture {
             for(String code:List.of("read.own","request.own","register.own","read.store","review.store"))operations.add(REFUND_PREFIX+code);
             callers.put(REFUND_KEY,caller("listing-master-service",refundKey,Set.of("CHECK_LISTING_COMMISSION_REFUND_SCOPE"),Set.of("listing-master-service"),operations));
         }
+        if(reports)callers.put(REPORT_CALLER,caller("platform-operations-service",reportKey,
+                Set.of(SalesReportScopeReceipt.RPC.name()),Set.of("platform-operations-service"),
+                Set.of(SalesReportScopeReceipt.OWN,SalesReportScopeReceipt.STORE,SalesReportScopeReceipt.ALL,SalesReportScopeReceipt.RANK)));
         p.setTrustedCallers(Map.copyOf(callers));
         provider=new AuthAuthorizationRpcServiceImpl(tokens,repository,p,Clock.systemUTC());
     }
@@ -153,6 +179,23 @@ public final class SalesRateAuthFixture {
                 new CommissionRateSupervisorController(new CommissionRateSupervisorManagement(tokens,repository))).build();
     }
     public String token(long actor){var a=new UserAccountEntity();a.setId(actor);a.setUsername("sales34_synthetic_"+actor);a.setRoleCode("UNKNOWN");a.setTenantCode("test");return tokens.issueAccessToken(a);}
+    /** 与原Listing入口共享真实用户、Gateway signer与Auth provider，精确绑定报告HTTP目标和请求体。 */
+    public MockHttpServletRequestBuilder reportSigned(AuthAuthorizationRpcService auth,long actor,String method,String path,String content){
+        URI uri=URI.create(path);String token=token(actor);byte[] body=content.getBytes(StandardCharsets.UTF_8);
+        long now=Instant.now().getEpochSecond();String hash=AuthzCanonicalHash.bodyHash(body);
+        byte[] nonceBytes=new byte[32];new SecureRandom().nextBytes(nonceBytes);
+        String nonce=Base64.getUrlEncoder().withoutPadding().encodeToString(nonceBytes);
+        var b=new RequestBinding("gateway","platform-operations-service",method,uri.getPath(),uri.getPath(),
+                AuthzWireCodec.parseQuery(uri.getRawQuery()),UUID.randomUUID().toString(),null,null,hash,hash,nonce,now,now+60);
+        var proof=AuthzSignature.sign(new CallerProof("gateway","auth-service",AuthzRpcOperation.RESOLVE_REQUEST_AUTHORIZATION,
+                b.requestId(),AuthzCanonicalHash.resolveRequestHash(token,b),b.nonce(),now,now+60,AuthzContract.ALGORITHM,GATEWAY,null),gateway.getPrivate());
+        var a=auth.resolveRequestAuthorization(token,b,proof);
+        var builder=request(HttpMethod.valueOf(method),uri).header("Authorization","Bearer "+token)
+                .header(AuthzTransportHeaders.REQUEST_BINDING_HEADER,AuthzWireCodec.encodeBinding(b))
+                .header(AuthzTransportHeaders.RESPONSE_HEADER,AuthzWireCodec.encodeResponse(a));
+        if(body.length!=0)builder.contentType(MediaType.APPLICATION_JSON).content(body);
+        return builder;
+    }
     public void grant(long actor,String operation){repository.mutateUsers(List.of(actor),"SALES34_COMPOSED_ASSIGN",false,tx->{
         long role=tx.queryForObject("SELECT role_id FROM auth_role_permission WHERE permission_code=?",Long.class,operation);
         if(tx.update("UPDATE auth_user_role SET active=1 WHERE user_id=? AND role_id=?",actor,role)==0)

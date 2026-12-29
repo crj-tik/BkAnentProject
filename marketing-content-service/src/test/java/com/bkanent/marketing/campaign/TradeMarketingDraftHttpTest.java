@@ -5527,6 +5527,25 @@ class TradeMarketingDraftHttpTest {
                     "", "123", REVIEW_OPS)));
             assertEquals(8, count("marketing_trade_draft_revision"));
             assertTradeReviewWrites(4, 2);
+            // 恢复合成权属反例后，正式作废必须从同笔真实完成记录独立双人确认。
+            loopback(client, fixture, "/restore-test-owner", fence, Map.of(), JsonNode.class);
+            assertEquals(exactJson(refreshed), exactJson(candidatePage("COMPLETED_CASE", "123").at("/items/0")));
+            loopback(client, fixture, "/void-completion", fence, Map.of(), JsonNode.class);
+            assertTrue(candidatePage("COMPLETED_CASE", "123").path("items").isEmpty());
+            assertTrue(candidatePage("FOR_SALE", "123").path("items").isEmpty());
+            assertTrue(candidatePage("SHOWCASE", "123").path("items").isEmpty());
+            mvc.perform(signed(HttpMethod.POST, "/marketing/draft-listing-candidates/check",
+                    exactJson(refreshed).toString(), "123", OPS)).andExpect(status().isForbidden());
+            var voided = saved(continuation(newDraft, "123", OPS));
+            assertEquals("SOURCE_UNAVAILABLE", voided.path("status").asText());
+            assertFalse(voided.has("candidate"));
+            if (gateway != null) {
+                gateway.expect("POST", "/marketing/draft-listing-candidates/check", exactJson(refreshed).toString(), "owner", 403);
+                assertEquals(decision, gateway.ok("GET", PATH + "/" + id + "/revisions/3/review/decision", "", "owner-review"));
+            }
+            assertEquals(8, count("marketing_trade_draft_revision"));
+            assertTradeReviewWrites(4, 2);
+            System.out.println("TRADE_REAL_INDEPENDENT_VOID_CURRENT_CASE_CLOSED_OK");
             if (gateway != null) System.out.println("TRADE_GATEWAY_REHEARSAL_OK");
             System.out.println("TRADE_MARKETING_REHEARSAL_OK");
         } finally {

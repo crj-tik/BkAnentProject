@@ -1,20 +1,21 @@
 #!/usr/bin/env bash
-# 销售2.4真实签名HTTP及三域隔离JVM/Dubbo验收，仅合成数据、无需实际模型。
+# 销售2.4/3.6与4.1授权下游：真实签名HTTP、三域隔离JVM/Dubbo、真实受限场次运行，仅合成数据及可控模型。
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 root="$PWD"
 work="$(mktemp -d "${TMPDIR:-/tmp}/bk-owner-trade.XXXXXXXX")"
-cleanup() { rm -f -- "$work/classpath" "$work/rehearsal.log"; rmdir -- "$work"; }
+cleanup() { rm -f -- "$work/classpath" "$work/rehearsal.log" "$work/test-start"; rmdir -- "$work"; }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+touch "$work/test-start"
 
 "${MAVEN_BIN:-mvn}" -B -ntp "$@" -pl listing-master-service,customer-service,interview-service -am test \
- '-Dtest=ListingSigningRegistrationTest#ownerTradeInterviewUsesOnlyTheExactRealCompletedAndIndependentlyVoidedSource,CustomerPersonRegistrationTest#signedOwnerTradeProviderUsesRealFormalCurrentOwnerSourceAndRejectsBuyerAndDrift,OwnerTradeInterviewWireTest,OwnerTradeInterviewHttpTest' \
+ '-Dtest=ListingSigningRegistrationTest#ownerTradeInterviewUsesOnlyTheExactRealCompletedAndIndependentlyVoidedSource,CustomerPersonRegistrationTest#signedOwnerTradeProviderUsesRealFormalCurrentOwnerSourceAndRejectsBuyerAndDrift,OwnerTradeInterviewWireTest,OwnerTradeInterviewHttpTest,OwnerTradeInvitationHttpTest,OwnerTradeRespondRuntimeTest,InterviewOwnerGuestAuthorizationFilterTest' \
  -Dsurefire.failIfNoSpecifiedTests=false
 
 # 使用同一轮 Surefire 的实际编译/依赖类路径，不任意载入外部程序。
-python3 - "$work/classpath" <<'PYTHON'
+python3 - "$work/classpath" "$work/test-start" <<'PYTHON'
 from pathlib import Path
 import xml.etree.ElementTree as ET
 import os,sys
@@ -22,6 +23,16 @@ reports=[
  "interview-service/target/surefire-reports/TEST-com.bkanent.interview.service.OwnerTradeInterviewHttpTest.xml",
  "listing-master-service/target/surefire-reports/TEST-com.bkanent.listing.rag.ListingSigningRegistrationTest.xml",
  "customer-service/target/surefire-reports/TEST-com.bkanent.customer.service.CustomerPersonRegistrationTest.xml"]
+# 实际当前轮必须执行新受访、外部运行和直接入口权限正反例，而非沿用以前的报告文件。
+expected={
+ "interview-service/target/surefire-reports/TEST-com.bkanent.interview.service.OwnerTradeInvitationHttpTest.xml":2,
+ "interview-service/target/surefire-reports/TEST-com.bkanent.interview.runtime.OwnerTradeRespondRuntimeTest.xml":2,
+ "interview-service/target/surefire-reports/TEST-com.bkanent.interview.security.InterviewOwnerGuestAuthorizationFilterTest.xml":3}
+for file,minimum in expected.items():
+ path=Path(file)
+ assert path.stat().st_mtime>=Path(sys.argv[2]).stat().st_mtime,file
+ root=ET.parse(path).getroot()
+ assert int(root.attrib['tests'])>=minimum and all(int(root.attrib.get(k,'0'))==0 for k in ('failures','errors','skipped')),file
 entries=[]
 for file in reports:
  root=ET.parse(file).getroot()

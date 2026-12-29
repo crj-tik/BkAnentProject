@@ -34,7 +34,7 @@ def main() -> None:
     require(caller is not None, "Auth Nacos template must trust the Agent service identity")
     caller_text = caller.group(1)
     for value in ("service: agent-service", "${AGENT_SERVICE_IDENTITY_PUBLIC_KEY:}",
-                  "operations: [BIND_EXECUTION]", "audiences: [agent-service]", "permission-codes:"):
+                  "operations: [BIND_EXECUTION, REFRESH_AUTHORIZATION]", "audiences: [agent-service]", "permission-codes:"):
         require(value in caller_text, f"Auth Agent trusted caller is missing {value}")
     codes = re.findall(r"(?m)^          - ([a-z][a-z0-9_-]*(?:\.[a-z][a-z0-9_-]*)+)$", caller_text)
     require(len(codes) >= 100 and len(codes) == len(set(codes)),
@@ -48,9 +48,13 @@ def main() -> None:
              "agent.workflow.invoke.platform-operations.knowledge"}.issubset(codes),
             "Agent trusted caller omits a platform capability operation")
 
+    # 当前授权能力必须显式登记，不从平台Agent名称自动扩大；各业务能力仍在上面核精确独立权限。
+    require(re.search(r"(?m)^AGENT_AUTHORIZATION_BASELINE_CAPABILITIES=$", read(".env.example")) is not None,
+            "Agent baseline capabilities must default to empty")
     for config in (agent, app):
-        require('"[a2a:platform-operations-agent]": agent.chat.use' in config,
-                "Unified platform Agent transport must use the baseline invocation operation")
+        require("baseline-capabilities: ${AGENT_AUTHORIZATION_BASELINE_CAPABILITIES:}" in config
+                and '"[a2a:platform-operations-agent]": agent.chat.use' not in config,
+                "Unified platform Agent transport must be explicitly registered, not a default invocation grant")
         require('"[a2a:knowledge-agent]"' not in config and '"[a2a:business-review-agent]"' not in config,
                 "Removed Knowledge and Business Review Agent mappings remain active")
     require("max-http-request-header-size: 64KB" in platform_app
