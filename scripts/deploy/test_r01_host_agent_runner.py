@@ -38,6 +38,8 @@ class R01HostAgentRunnerTest(unittest.TestCase):
             ('upgrade', 'prior-agent-v1', 'bk_agent', 'sql/ordinary.sql'),
             ('upgrade', 'other-domain-v1', 'bk_rag', 'sql/ordinary.sql'),
             ('r01-host-agent', VERSION, 'bk_agent', 'sql/account.sql'),
+            ('upgrade', 'rag-listing-binding-20261224-v1', 'bk_rag', 'sql/ordinary.sql'),
+            ('r01-t05', 'r01-t05-listing-20261228-v1', 'bk_listing', 'sql/ordinary.sql'),
         ], 1):
             check = 'docker/mysql/checks/r01.sql'
             rows.append('\t'.join((f'{number:03d}', phase, version, db, sql, digest(sql), check, digest(check))))
@@ -82,6 +84,18 @@ esac
             self.assertEqual(64, self.call(mode).returncode)
         self.assertEqual(64, self.call(OWNER='bk-anent-dev:mysql').returncode)
         self.assertEqual(64, self.call(BINDING='another-volume').returncode)
+
+    def test_t05_reuses_only_the_existing_r01_and_requires_both_pinned_inputs(self):
+        scoped = self.call('r01-t05', dry=True)
+        self.assertEqual(0, scoped.returncode, scoped.stderr)
+        self.assertEqual(['005 rag-listing-binding-20261224-v1 -> bk_rag [upgrade]',
+                          '006 r01-t05-listing-20261228-v1 -> bk_listing [r01-t05]'], scoped.stdout.splitlines())
+        for mode in ('fresh', 'upgrade', 'r01-host-agent'):
+            self.assertNotIn('r01-t05-listing-', self.call(mode, dry=True).stdout)
+        bad = self.root / 'listing'
+        bad.mkdir()
+        (bad / 'source.json').write_bytes(b'[]')
+        self.assertEqual(65, self.call('r01-t05', R01_T05_INPUT=str(self.root)).returncode)
 
     def test_probe_tracks_project_driver_and_agent_jdbc_defaults(self):
         import re

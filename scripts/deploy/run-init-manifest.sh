@@ -9,7 +9,7 @@ CONTAINER=""
 DRY_RUN=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --mode) [ "$#" -ge 2 ] || { printf '%s\n' '--mode requires fresh|upgrade|r01-host-agent' >&2; exit 64; }; MODE="$2"; shift 2 ;;
+    --mode) [ "$#" -ge 2 ] || { printf '%s\n' '--mode requires fresh|upgrade|r01-host-agent|r01-t05' >&2; exit 64; }; MODE="$2"; shift 2 ;;
     --container) [ "$#" -ge 2 ] || { printf '%s\n' '--container requires a name' >&2; exit 64; }; CONTAINER="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     *) printf 'Unknown option: %s\n' "$1" >&2; exit 64 ;;
@@ -18,10 +18,12 @@ done
 agent_version=r01-host-agent-runtime-20261221-v1
 case "$MODE" in
   fresh|upgrade) ;;
-  r01-host-agent) [ "$CONTAINER" = bk-rag-dev-r01-mysql-1 ] || { printf '%s\n' 'Expected existing r01 MySQL container' >&2; exit 64; } ;;
+  r01-host-agent|r01-t05) [ "$CONTAINER" = bk-rag-dev-r01-mysql-1 ] || { printf '%s\n' 'Expected existing r01 MySQL container' >&2; exit 64; } ;;
   *) printf '%s\n' 'Invalid initialization mode' >&2; exit 64 ;;
 esac
 agent_entries=0
+t05_entries=0
+binding_entries=0
 agent_history=()
 [ -f "$MANIFEST" ] || { printf '%s\n' 'Initialization manifest missing' >&2; exit 66; }
 command -v sha256sum >/dev/null || { printf '%s\n' 'sha256sum is required' >&2; exit 69; }
@@ -44,6 +46,9 @@ while IFS=$'\t' read -r order phase version db file checksum check check_checksu
   [ "$((10#$order))" -gt "$last" ] || { printf '%s\n' 'Manifest order must be unique and increasing' >&2; exit 65; }
   last="$((10#$order))"
   case "$phase:$db" in
+    r01-t05:bk_listing)
+      [ "$version" = r01-t05-listing-20261228-v1 ] || exit 65
+      t05_entries=$((t05_entries+1)) ;;
     r01-host-agent:bk_agent)
       [ "$version" = "$agent_version" ] || exit 65
       agent_entries=$((agent_entries + 1)) ;;
@@ -61,14 +66,27 @@ while IFS=$'\t' read -r order phase version db file checksum check check_checksu
   check_actual="$(tr -d '\r' < "$ROOT/$check" | sha256sum)"; check_actual="${check_actual%% *}"
   [ "$actual" = "$checksum" ] && [ "$check_actual" = "$check_checksum" ] || { printf 'Checksum mismatch: %s\n' "$version" >&2; exit 65; }
   if [ "$phase:$db" = upgrade:bk_agent ]; then agent_history+=("$version:$checksum:$check_checksum"); fi
+  if [ "$phase:$db:$version" = upgrade:bk_rag:rag-listing-binding-20261224-v1 ]; then
+    binding_entries=$((binding_entries+1))
+  fi
 done < "$MANIFEST"
+if [ "$MODE" = r01-t05 ]; then
+  [ "$t05_entries:$binding_entries" = 1:1 ] || exit 65
+  if [ "$DRY_RUN" = 0 ]; then
+    # 先核定两个独立的生成器输出，不能读取查询、答案、模型或任意数据目录。
+    t05_source="${R01_T05_INPUT:?Missing verified T05 directory}/listing/source.json"
+    t05_history="$R01_T05_INPUT/evaluation/dev/listings.json"
+    [ "$(sha256sum < "$t05_source" | cut -d' ' -f1)" = c22fe38f0fcd7a75428cf33854e504fb45d226f454294ec8f9f0561c24677ebc ] || exit 65
+    [ "$(sha256sum < "$t05_history" | cut -d' ' -f1)" = 99a7ffdb81bf9058a9af347bee7ca1b01a97abbd5b5c23ac88a0187b6b1e2c86 ] || exit 65
+  fi
+fi
 if [ "$MODE" = r01-host-agent ]; then
   [ "$agent_entries" = 1 ] && [ "${#agent_history[@]}" -gt 0 ] || { printf '%s\n' 'Agent migration or history missing' >&2; exit 65; }
 fi
 if [ "$DRY_RUN" -eq 0 ] && [ -n "$CONTAINER" ]; then
   owner="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}:{{index .Config.Labels "com.docker.compose.service"}}' "$CONTAINER")"
-  if [ "$MODE" = r01-host-agent ]; then
-    # 只有这个模式接受 r01 标签；再核对现有卷、宿主绑定与固定来源，普通升级仍拒绝 r01。
+  if [ "$MODE" = r01-host-agent ] || [ "$MODE" = r01-t05 ]; then
+    # 仅具名开发迁移可接管 r01，不能借此执行普通整库升级。
     [ "$owner" = bk-rag-dev-r01:mysql ] || { printf '%s\n' 'Refusing non-r01 MySQL container' >&2; exit 64; }
     binding="$(docker inspect --format '{{(index .NetworkSettings.Networks "bk-rag-dev-r01_bk").Gateway}}:{{range .Mounts}}{{if eq .Destination "/var/lib/mysql"}}{{.Name}}{{end}}{{end}}:{{json (index .NetworkSettings.Ports "3306/tcp")}}' "$CONTAINER")"
     [ "$binding" = '172.24.0.1:bk-rag-dev-r01_mysql-data:[{"HostIp":"127.0.0.1","HostPort":"3306"}]' ] || { printf '%s\n' 'Unexpected r01 MySQL volume or endpoint' >&2; exit 64; }
@@ -77,7 +95,7 @@ if [ "$DRY_RUN" -eq 0 ] && [ -n "$CONTAINER" ]; then
   fi
 fi
 mysql_sql() {
-  if [ "$MODE" = r01-host-agent ]; then
+  if [ "$MODE" = r01-host-agent ] || [ "$MODE" = r01-t05 ]; then
     # 此单项不用平台凭据；管理员口令只从已核对容器的环境取，不经宿主转发。
     MSYS_NO_PATHCONV=1 docker exec -i "$CONTAINER" sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql --no-defaults -uroot --protocol=socket --batch --skip-column-names --default-character-set=utf8mb4'
   elif [ -n "$CONTAINER" ]; then
@@ -113,7 +131,7 @@ mysql_sql() {
   fi
 }
 retirement_ledger_exists=0
-if [ "$DRY_RUN" -eq 0 ] && [ "$MODE" != r01-host-agent ]; then
+if [ "$DRY_RUN" -eq 0 ] && [ "$MODE" != r01-host-agent ] && [ "$MODE" != r01-t05 ]; then
   retirement_ledger_exists="$(printf "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='bk_auth' AND table_name='retired_schema_migration';\n" | mysql_sql)"
 fi
 while IFS=$'\t' read -r order phase version db file checksum check check_checksum extra; do
@@ -130,6 +148,14 @@ while IFS=$'\t' read -r order phase version db file checksum check check_checksu
     continue
   fi
   [ "$phase" != r01-host-agent ] || continue
+  if [ "$MODE" = r01-t05 ]; then
+    case "$phase:$db:$version" in
+      upgrade:bk_rag:rag-listing-binding-20261224-v1|r01-t05:bk_listing:r01-t05-listing-20261228-v1) ;;
+      *) continue ;;
+    esac
+  elif [ "$phase" = r01-t05 ]; then
+    continue
+  fi
   if [ "$MODE" = upgrade ] && [ "$phase" = fresh ]; then continue; fi
   if [ "$phase" = rag-dev ] && [ "$rag_dev" != 1 ]; then continue; fi
   printf '%s %s -> %s [%s]\n' "$order" "$version" "$db" "$phase"
@@ -160,6 +186,32 @@ while IFS=$'\t' read -r order phase version db file checksum check check_checksu
   if [ "$exists" = 1 ]; then
     previous="$(printf "SELECT CONCAT(file_sha256, ':', check_sha256) FROM %s.bk_schema_migration WHERE migration_id='%s';\n" "$db" "$version" | mysql_sql)"
     [ -z "$previous" ] || [ "$previous" = "$checksum:$check_checksum" ] || { printf 'Applied migration checksum changed: %s\n' "$version" >&2; exit 65; }
+  fi
+  if [ "$phase" = r01-t05 ]; then
+    [ "$exists" = 1 ] || exit 65
+    apply=1
+    if [ -n "${previous:-}" ]; then apply=0; fi
+    # 源、修订、回读检查和迁移登记同一事务。仅补已核对旧账本的缺行，不触发出站。
+    {
+      printf 'SET @t05_apply=%s;\nSET @t05_source=CONVERT(0x' "$apply"
+      od -An -v -tx1 "$t05_source" | tr -d ' \r\n'
+      printf ' USING utf8mb4);\nSET @t05_history=CONVERT(0x'
+      od -An -v -tx1 "$t05_history" | tr -d ' \r\n'
+      printf ' USING utf8mb4);\n'
+      cat "$ROOT/$file"
+      printf '\nINSERT INTO t05_guard\n'
+      cat "$ROOT/$check"
+      if [ "$apply" = 1 ]; then
+        printf "\nINSERT INTO bk_schema_migration(migration_id,file_sha256,check_sha256) VALUES ('%s','%s','%s');\n" "$version" "$checksum" "$check_checksum"
+      fi
+      printf '\nCOMMIT;\n'
+    } | mysql_sql >/dev/null
+    printf 'Verified %s apply=%s\n' "$version" "$apply"
+    unset previous
+    continue
+  fi
+  if [ "$MODE" = r01-t05 ] && [ -n "${previous:-}" ]; then
+    [ "$(mysql_sql < "$ROOT/$check")" = 1 ] || exit 65
   fi
   # A later migration may deliberately supersede an earlier migration's postcondition.
   # Once the exact files are recorded, do not replay them or re-check that historical state.

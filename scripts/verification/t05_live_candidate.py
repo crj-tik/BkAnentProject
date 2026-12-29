@@ -42,6 +42,7 @@ FILES = [RAG + name + ".java" for name in ADAPTERS] + [
     "docker/mysql/init-manifest.tsv", "scripts/deploy/run-init-manifest.sh",
     "scripts/deploy/publish-nacos.py", "docker-compose.yml",
     "docker/mysql/checks/rag-listing-binding.sql", "sql/migrations/20261224_rag_listing_binding.sql",
+    "docker/mysql/checks/r01-t05-listing.sql", "sql/migrations/20261228_r01_t05_listing.sql",
     "docker/mysql/checks/rag-dev-runtime.sql", "sql/migrations/20261221_rag_dev_runtime.sql",
     "docker/mysql/checks/r01-host-agent-runtime.sql", "sql/migrations/20261221_r01_host_agent_runtime.sql",
     "nacos/mysql-common.yaml", *("nacos/" + name + ".yaml" for name in APPS)]

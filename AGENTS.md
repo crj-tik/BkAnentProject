@@ -47,4 +47,9 @@ The repository has no commit history yet, so adopt short imperative commit messa
 两份清单与代码同仓同提交维护，是项目设计决策与已知问题的唯一权威来源；条目编号稳定不复用，代码注释与 commit message 中引用时写 `LR-N` / `KI-N`。
 
 ## Security & Configuration Tips
+### 个人开发阶段的服务与数据复用（全仓适用）
+- 开发、联调、预检与回归默认使用已有非生产数据库和服务。优先核实现有实例、卷、端口和数据范围。本机 RAG 优先复用 r01。不要为了模拟生产或切换任务、分支、模型而另建整套 Docker 数据库、网络或卷。
+- 数据标准更新时，先核对实际版本和来源，使用受管清单及执行器就地升级旧数据，保留业务主键、历史修订、删除和重试语义。迁移前留可核验的恢复依据，迁移后逐项回读，重复执行应无副作用。无法无损转换或来源冲突时保留原数据，列出具体缺口。不得清库重灌、猜测业务字段或把旧向量改标为新模型。
+- 用数据范围、访问权限、时间窗口和回退点满足隔离与可比性。只有已有资源确有不可消除的冲突时，先说明影响和最小替代方案。复用资源不降低验收门槛，不授予生产操作、模型外发、故障注入或覆盖冻结基线的权限。
+
 Do not hardcode secrets. Supply MySQL, Nacos, DeepSeek, DashScope, token, and Milvus values through environment variables or a secret manager. Apply database changes only through the checksummed initialization manifest; existing plaintext auth rows require a BCrypt migration.
