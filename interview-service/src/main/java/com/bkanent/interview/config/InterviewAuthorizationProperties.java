@@ -13,11 +13,13 @@ import java.util.Map;
 @ConfigurationProperties(prefix = "interview.authorization")
 public class InterviewAuthorizationProperties {
     private boolean enabled;
+    private boolean ownerGuestEnabled;
     private Map<String, String> authorityPublicKeys = new HashMap<>();
     private int maxBodyBytes = AuthzContract.MAX_BODY_BYTES;
     private int participantTicketTtlMinutes = 15;
 
     public void validate() {
+        if (ownerGuestEnabled && !enabled) throw new IllegalStateException("外部访谈必须启用版本化授权");
         if (!enabled) return;
         if (maxBodyBytes <= 0 || maxBodyBytes > AuthzContract.MAX_BODY_BYTES
                 || authorityPublicKeys == null || authorityPublicKeys.isEmpty()) {
@@ -42,6 +44,8 @@ public class InterviewAuthorizationProperties {
     }
 
     public boolean isEnabled() { return enabled; }
+    public boolean isOwnerGuestEnabled() { return enabled && ownerGuestEnabled; }
+    public void setOwnerGuestEnabled(boolean value) { this.ownerGuestEnabled = value; }
     public void setEnabled(boolean enabled) { this.enabled = enabled; }
     public Map<String, String> getAuthorityPublicKeys() { return authorityPublicKeys; }
     public void setAuthorityPublicKeys(Map<String, String> value) { this.authorityPublicKeys = value; }

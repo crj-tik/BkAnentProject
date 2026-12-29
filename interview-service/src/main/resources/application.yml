@@ -40,6 +40,7 @@ interview:
     customer-secret: ${INTERVIEW_CUSTOMER_TRADE_SECRET:}
   authorization:
     enabled: ${INTERVIEW_AUTHORIZATION_ENABLED:false}
+    owner-guest-enabled: ${INTERVIEW_OWNER_GUEST_ENABLED:false}
     participant-ticket-ttl-minutes: ${INTERVIEW_TICKET_TTL_MINUTES:15}
     authority-public-keys:
       auth-service-current: ${AUTH_SERVICE_IDENTITY_PUBLIC_KEY:}

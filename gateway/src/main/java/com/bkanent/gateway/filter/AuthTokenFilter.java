@@ -1,6 +1,7 @@
 package com.bkanent.gateway.filter;
 
 import com.bkanent.common.rpc.AuthPermissionRpcService;
+import com.bkanent.common.authz.InterviewOwnerGuestIngress;
 import com.bkanent.common.rpc.AuthPrincipalContext;
 import com.bkanent.common.rpc.AuthenticatedPrincipal;
 import com.bkanent.gateway.config.GatewayAccessProperties;
@@ -54,6 +55,20 @@ public class AuthTokenFilter implements GlobalFilter, Ordered {
 
     @Override
     public Mono<Void> filter(ServerWebExchange exchange, GatewayFilterChain chain) {
+        var req=exchange.getRequest();
+        if(InterviewOwnerGuestIngress.credentialInUrl(req.getURI().getRawPath(),req.getURI().getRawQuery()))
+            return GatewayOwnerGuestIngress.reject(exchange,403,"PERMISSION_DENIED");
+        boolean guestNamespace=InterviewOwnerGuestIngress.externalNamespace(req.getURI().getRawPath())
+                ||InterviewOwnerGuestIngress.externalNamespace(req.getURI().getPath());
+        if(req.getURI().getPath().startsWith("/interviews/")&&InterviewOwnerGuestIngress.credentialQuery(req.getURI().getRawQuery()))
+            return GatewayOwnerGuestIngress.reject(exchange,403,"PERMISSION_DENIED");
+        if(guestNamespace||req.getHeaders().containsKey(InterviewOwnerGuestIngress.RESPOND_CREDENTIAL)){
+            // 不加入通用白名单，不调用Auth签发系统用户身份。
+            if(!guestNamespace)return GatewayOwnerGuestIngress.reject(exchange,403,"PERMISSION_DENIED");
+            if(!gatewayAccessProperties.isOwnerGuestEnabled())return GatewayOwnerGuestIngress.reject(exchange,404,"OWNER_GUEST_NOT_ENABLED");
+            if(authorizationFilter==null)return GatewayOwnerGuestIngress.reject(exchange,503,"AUTHORIZATION_UNAVAILABLE");
+            return GatewayOwnerGuestIngress.filter(exchange,chain,gatewayAccessProperties.ownerGuestMaxBodyBytes());
+        }
         if (com.bkanent.common.authz.HrHandoffIngress.PATH.equals(exchange.getRequest().getURI().getRawPath())) {
             // 仅精确的独立服务入口；不能加入公共白名单或借普通登录转入。
             if(hrHandoff==null) return GatewayHrHandoffIngress.error(exchange,404,"HANDOFF_HR_NOT_ENABLED");

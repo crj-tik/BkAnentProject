@@ -2,6 +2,7 @@
 gateway:
   authorization:
     enabled: false
+    owner-guest-enabled: ${INTERVIEW_OWNER_GUEST_ENABLED:false}
     max-body-bytes: 1048576
 
 server:

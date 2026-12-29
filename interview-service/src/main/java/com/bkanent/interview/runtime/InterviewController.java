@@ -388,19 +388,28 @@ public class InterviewController {
         String authFailure = sessionAuthorizationFailure(sessionId, ticket, SessionPolicy.INITIATE);
         if (authFailure != null) return ApiResponse.fail(authFailure, "当前身份不能启动此访谈");
         try {
-            InterviewSessionEntity session = stateMachine.transition(sessionId,
-                    InterviewSessionStateMachine.IN_PROGRESS,
-                    InterviewSessionStateMachine.Actor.GOVERNANCE);
+            InterviewSessionEntity source=sessionMapper.selectById(sessionId);
+            boolean ownerTrade=source!=null&&"OWNER_TRADE".equals(source.getEntrySource());
+            InterviewSessionEntity session=ownerTrade?stateMachine.startOwnerTrade(sessionId,()->{
+                if(sessionAuthorizationFailure(sessionId,ticket,SessionPolicy.INITIATE)!=null)
+                    throw new AuthzException(com.bkanent.common.authz.AuthzErrorCode.PERMISSION_DENIED);
+            }):stateMachine.transition(sessionId,
+                    InterviewSessionStateMachine.IN_PROGRESS,InterviewSessionStateMachine.Actor.GOVERNANCE);
             Map<String, Object> result = new java.util.LinkedHashMap<>();
-            result.put("sessionId", sessionId);
+            result.put("sessionId", ownerTrade?Long.toString(sessionId):sessionId);
             result.put("status", session.getStatus());
             result.put("mode", session.getMode());
-            result.put("turnsPath", "/interviews/" + sessionId + "/turns");
-            result.put("streamPath", "/interviews/" + sessionId + "/stream");
+            if(ownerTrade)result.put("ownerTrade",true);
+            else {
+                result.put("turnsPath", "/interviews/" + sessionId + "/turns");
+                result.put("streamPath", "/interviews/" + sessionId + "/stream");
+            }
             result.put("credentialClaimPath", "/interviews/" + sessionId + "/credentials");
             return ApiResponse.ok(result);
         } catch (InterviewSessionStateMachine.IllegalTransitionException e) {
             return ApiResponse.fail("INTERVIEW_START_INVALID", e.getMessage());
+        } catch (AuthzException denied) {
+            return ApiResponse.fail("INTERVIEW_START_INVALID", "未满足本场合法开始条件");
         }
     }
 

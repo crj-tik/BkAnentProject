@@ -37,3 +37,4 @@ java_bin="${JAVA_HOME:+$JAVA_HOME/bin/}java"
 (cd "$root/listing-master-service" && DUBBO_IP_TO_BIND=::1 DUBBO_IP_TO_REGISTRY=::1 timeout 120s "$java_bin" "-Dmaven.multiModuleProjectDirectory=$root" \
  -Ddubbo.service.shutdown.wait=500 -cp "$classpath" com.bkanent.interview.service.OwnerTradeInterviewHttpTest) | tee "$work/rehearsal.log"
 grep -qx OWNER_TRADE_REAL_SIGNED_HTTP_NATIVE_DUBBO_THREE_DOMAINS_OK "$work/rehearsal.log"
+grep -qx SALES36_REAL_FORMAL_OWNER_TRADE_INVITATION_NATIVE_DUBBO_EXCHANGE_VOID_REVOKE_EXPIRY_OK "$work/rehearsal.log"

@@ -14,6 +14,7 @@ import java.util.Map;
 @ConfigurationProperties(prefix = "gateway.authorization")
 public class GatewayAuthorizationProperties {
     private boolean enabled;
+    private boolean ownerGuestEnabled;
     private int maxBodyBytes = AuthzContract.MAX_BODY_BYTES;
     private String callerService = "gateway";
     private String keyId;
@@ -29,6 +30,7 @@ public class GatewayAuthorizationProperties {
 
     @PostConstruct
     public void validate() {
+        if (ownerGuestEnabled && !enabled) throw new IllegalStateException("外部访谈必须启用版本化授权");
         if (!enabled) return;
         if (maxBodyBytes <= 0 || maxBodyBytes > AuthzContract.MAX_BODY_BYTES
                 || !"gateway".equals(callerService) || keyId == null
@@ -51,6 +53,7 @@ public class GatewayAuthorizationProperties {
         if (publicRoutes == null || publicRoutes.stream().anyMatch(rule -> rule == null
                 || rule.method() == null || !rule.method().matches("[A-Z]{1,16}")
                 || rule.path() == null || !rule.path().startsWith("/")
+                || com.bkanent.common.authz.InterviewOwnerGuestIngress.externalNamespace(rule.path())
                 || rule.path().contains("*") || rule.path().startsWith("/actuator")
                 || rule.path().contains("%") || rule.path().contains("?"))) {
             throw new IllegalStateException("Public authorization routes must be exact non-management paths");
@@ -66,6 +69,8 @@ public class GatewayAuthorizationProperties {
     }
 
     public boolean isEnabled() { return enabled; }
+    public boolean isOwnerGuestEnabled() { return enabled && ownerGuestEnabled; }
+    public void setOwnerGuestEnabled(boolean value) { this.ownerGuestEnabled = value; }
     public void setEnabled(boolean enabled) { this.enabled = enabled; }
     public int getMaxBodyBytes() { return maxBodyBytes; }
     public void setMaxBodyBytes(int maxBodyBytes) { this.maxBodyBytes = maxBodyBytes; }

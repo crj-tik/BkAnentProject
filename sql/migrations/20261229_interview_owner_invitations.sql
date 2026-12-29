@@ -1,0 +1,47 @@
+-- 正式卖方外部参与独立于员工用户及旧运行票；只保存秘密摘要。
+CREATE TABLE IF NOT EXISTS interview_owner_invitation (
+    invitation_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
+    session_id BIGINT NOT NULL,
+    participant_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    relation_revision BIGINT NOT NULL,
+    creator_user_id BIGINT NOT NULL,
+    company_id BIGINT NOT NULL,
+    subject_type VARCHAR(24) NOT NULL,
+    subject_ref BIGINT NOT NULL,
+    deal_ref CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    completion_ref CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    identity_revision BIGINT NOT NULL,
+    original_source_ref VARCHAR(76) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    request_id VARCHAR(96) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    request_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    secret_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    issued_ms BIGINT NOT NULL,
+    expires_ms BIGINT NOT NULL,
+    revoked_ms BIGINT NULL,
+    revoked_by_user_id BIGINT NULL,
+    permission_revision BIGINT NOT NULL,
+    credential_epoch BIGINT NOT NULL,
+    delivery_status VARCHAR(24) NOT NULL,
+    CONSTRAINT uq_owner_invite_request UNIQUE (session_id,request_id),
+    CONSTRAINT uq_owner_invite_revision UNIQUE (session_id,relation_revision),
+    CONSTRAINT uq_owner_invite_secret UNIQUE (secret_hash),
+    CONSTRAINT fk_owner_invite_binding FOREIGN KEY (session_id) REFERENCES interview_owner_trade_binding(session_id),
+    CONSTRAINT chk_owner_invite_purpose CHECK (subject_type='CUSTOMER_PROFILE'),
+    CONSTRAINT chk_owner_invite_period CHECK (relation_revision>0 AND expires_ms>issued_ms),
+    CONSTRAINT chk_owner_invite_revocation CHECK ((revoked_ms IS NULL AND revoked_by_user_id IS NULL) OR
+      (revoked_ms IS NOT NULL AND revoked_by_user_id IS NOT NULL)),
+    CONSTRAINT chk_owner_invite_delivery CHECK (delivery_status IN ('NOT_REQUESTED','UNAVAILABLE','ISOLATED_SIMULATED'))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+CREATE TABLE IF NOT EXISTS interview_owner_respond_lease (
+    credential_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
+    invitation_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    session_id BIGINT NOT NULL,
+    participant_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    relation_revision BIGINT NOT NULL,
+    purpose VARCHAR(12) NOT NULL,
+    issued_ms BIGINT NOT NULL,
+    expires_ms BIGINT NOT NULL,
+    CONSTRAINT fk_owner_lease_invite FOREIGN KEY (invitation_id) REFERENCES interview_owner_invitation(invitation_id),
+    CONSTRAINT chk_owner_lease_purpose CHECK (purpose='RESPOND'),
+    CONSTRAINT chk_owner_lease_period CHECK (expires_ms>issued_ms)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

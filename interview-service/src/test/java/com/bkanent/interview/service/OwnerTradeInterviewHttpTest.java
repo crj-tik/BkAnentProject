@@ -47,6 +47,8 @@ public class OwnerTradeInterviewHttpTest {
     JdbcTemplate jdbc;
     MockMvc mvc;
     InterviewAuthorizationService auth;
+    InterviewAuthorizationProperties authorizationProperties;
+    OwnerTradeInvitationService invitations;
     InterviewSessionStateMachine state;
     InterviewParticipantService participants;
     InterviewPrepService prep;
@@ -83,6 +85,9 @@ public class OwnerTradeInterviewHttpTest {
         jdbc.execute("ALTER TABLE interview_participant_ticket ADD COLUMN revoked_by_permission_revision BIGINT");
         jdbc.execute("ALTER TABLE interview_participant_ticket ADD COLUMN revoked_operation VARCHAR(80)");
         table(Files.readString(root.resolve("sql/migrations/20261228_interview_owner_trade_binding.sql")),"interview_owner_trade_binding");
+        String invitationSchema=Files.readString(root.resolve("sql/migrations/20261229_interview_owner_invitations.sql"));
+        table(invitationSchema,"interview_owner_invitation");
+        table(invitationSchema,"interview_owner_respond_lease");
         var config=new MybatisConfiguration();config.setMapUnderscoreToCamelCase(true);
         var factory=new MybatisSqlSessionFactoryBean();factory.setConfiguration(config);factory.setDataSource(ds);
         var global=new com.baomidou.mybatisplus.core.config.GlobalConfig();
@@ -100,6 +105,7 @@ public class OwnerTradeInterviewHttpTest {
         ReflectionTestUtils.setField(participants,"sessionMapper",sessionMapper);
         ReflectionTestUtils.setField(participants,"tradeBoundary",boundary);
         var properties=new InterviewAuthorizationProperties();properties.setEnabled(true);
+        properties.setOwnerGuestEnabled(true);authorizationProperties=properties;
         properties.setAuthorityPublicKeys(Map.of(keyId,ServiceIdentityCrypto.encodePublicKey(keys.getPublic())));
         auth=new InterviewAuthorizationService(properties,sessionMapper,participants);
         state=new InterviewSessionStateMachine(sessionMapper);
@@ -128,13 +134,19 @@ public class OwnerTradeInterviewHttpTest {
             assertEquals(5,req.expectedIdentityRevision());assertEquals(facts.sourceRef(),req.sourceRef());
             return new OwnerTradeInterview.OwnerReply(ownerVerified,reply(proof,"customer-service",OwnerTradeInterview.ownerProofHash(req.hash(),ownerVerified),customerKey));
         });
-        var service=new OwnerTradeInterviewService(source,new OwnerTradeInterviewBindingStore(jdbc),prep,auth,sessionMapper,runtime,new JdbcTransactionManager(ds));
+        var bindingStore=new OwnerTradeInterviewBindingStore(jdbc);
+        var transactions=new JdbcTransactionManager(ds);
+        var service=new OwnerTradeInterviewService(source,bindingStore,prep,auth,sessionMapper,runtime,properties,transactions);
+        // 合成测试严格使用隔离投递模拟，不发送短信或访问外部网络。
+        @SuppressWarnings("unchecked") org.springframework.beans.factory.ObjectProvider<OwnerTradeInvitationDelivery> delivery=mock(org.springframework.beans.factory.ObjectProvider.class);
+        when(delivery.getIfAvailable()).thenReturn(new OwnerTradeInvitationSimulation());
+        invitations=new OwnerTradeInvitationService(jdbc,bindingStore,source,auth,transactions,delivery,true);
         var controller=new InterviewController(mock(InterviewRuntimeService.class),state,sessionMapper,prep,
                 mock(InterviewDirectorCommandMapper.class),mock(InterviewReportService.class),participants,properties,auth,
                 new InterviewParticipantTicketService(mapper.getMapper(InterviewParticipantTicketMapper.class),properties,auth));
         var assetsController=new InterviewAssetController(new InterviewAssetService(mapper.getMapper(InterviewAssetMapper.class),
                 caseMapper,sessionMapper,auth));
-        mvc=MockMvcBuilders.standaloneSetup(new OwnerTradeInterviewController(service),controller,assetsController)
+        mvc=MockMvcBuilders.standaloneSetup(new OwnerTradeInterviewController(service),new OwnerTradeInvitationController(invitations),controller,assetsController)
                 .addFilters(new InterviewAuthorizationFilter(properties)).build();
     }
     private OwnerTradeInterview.Facts original(UUID voidId){
@@ -200,7 +212,10 @@ public class OwnerTradeInterviewHttpTest {
         var body=open("one-owner-opening",initial.path("sourceRef").asText());
         var created=ok("POST",o,body,"123",ops);
         long id=created.path("sessionId").asLong();
-        assertEquals("DEFERRED_3_6",created.at("/ownerTradeBinding/externalParticipation").asText());
+        assertEquals("INVITATION_REQUIRED",created.at("/ownerTradeBinding/externalParticipation").asText());
+        authorizationProperties.setOwnerGuestEnabled(false);
+        assertEquals("UNAVAILABLE",ok("GET","/interviews/"+id+"/owner-trade",null,"123",ops).path("externalParticipation").asText());
+        authorizationProperties.setOwnerGuestEnabled(true);
         assertEquals("DRAFT",jdbc.queryForObject("SELECT status FROM interview_session WHERE id=?",String.class,id));
         assertEquals(1,jdbc.queryForObject("SELECT COUNT(*) FROM interview_participant WHERE relation='CREATE'",Integer.class));
         assertEquals(0,jdbc.queryForObject("SELECT COUNT(*) FROM interview_participant WHERE relation='RESPOND'",Integer.class));
@@ -297,6 +312,51 @@ public class OwnerTradeInterviewHttpTest {
         assertFalse(newMonitor.path("legacyUnboundOwnerTrade").asBoolean());assertFalse(newMonitor.path("ownerTrade").asBoolean());
         assertEquals(0,jdbc.queryForObject("SELECT COUNT(*) FROM interview_owner_trade_binding",Integer.class));
     }
+    private JsonNode exchange(long session,String secret) throws Exception {
+        var answer=mvc.perform(post("/interviews/external/owner-invitations/exchange")
+                .contentType("application/json").content(json.writeValueAsBytes(Map.of("sessionId",Long.toString(session),"exchangeRef",secret))))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control",org.hamcrest.Matchers.containsString("no-store")))
+                .andReturn().getResponse();
+        var receipt=json.readTree(answer.getContentAsString(StandardCharsets.UTF_8));
+        assertTrue(receipt.path("success").asBoolean());return receipt.path("data");
+    }
+    private void denyExchange(long session,String secret) throws Exception {
+        mvc.perform(post("/interviews/external/owner-invitations/exchange")
+                .contentType("application/json").content(json.writeValueAsBytes(Map.of("sessionId",Long.toString(session),"exchangeRef",secret))))
+                .andExpect(status().is4xxClientError());
+    }
+    private JsonNode invite(long session,String key) throws Exception {
+        String path="/interviews/"+session+"/owner-invitations";
+        // 同号仅作为模拟投递目标，不进入已正式核实的主体身份。
+        var first=ok("POST",path,Map.of("requestId",key,"phone","13800000000"),"123",ops);
+        String secret=first.path("exchangeRef").asText();
+        assertTrue(secret.matches("oi1_[A-Za-z0-9_-]{43}"));
+        assertEquals("ACTIVE",first.path("status").asText());
+        assertEquals("ISOLATED_SIMULATED",first.path("deliveryStatus").asText());
+        assertTrue(first.has("independentIdentityVerified")&&!first.path("independentIdentityVerified").asBoolean());
+        assertEquals(Long.toString(session),first.path("sessionId").asText());
+        Instant.parse(first.path("expiresAt").asText());
+        assertEquals(1,jdbc.queryForObject("SELECT COUNT(*) FROM interview_owner_invitation WHERE session_id=? AND secret_hash=? AND subject_type='CUSTOMER_PROFILE'",Integer.class,session,AuthzCanonicalHash.bodyHash(secret.getBytes(StandardCharsets.UTF_8))));
+        var history=ok("GET",path,null,"123",ops);
+        assertTrue(history.isArray());assertEquals(1,history.size());
+        assertFalse(history.toString().contains(secret));assertFalse(history.toString().contains("13800000000"));
+        var replay=ok("POST",path,Map.of("requestId",key,"phone","13800000000"),"123",ops);
+        assertEquals(first.path("invitationId"),replay.path("invitationId"));
+        assertTrue(replay.path("exchangeRef").isMissingNode()||replay.path("exchangeRef").isNull());
+        mvc.perform(signed("GET",path,null,"124",ops)).andExpect(status().isForbidden());
+        return first;
+    }
+    private OwnerTradeInvitationService.RespondLease checkLease(long session,JsonNode invitation,JsonNode exchange){
+        String credential=exchange.path("credential").asText();
+        assertTrue(credential.matches("or1_[A-Za-z0-9_-]{43}"));
+        assertEquals("RESPOND",exchange.path("purpose").asText());
+        assertTrue(exchange.has("independentIdentityVerified")&&!exchange.path("independentIdentityVerified").asBoolean());
+        assertEquals(invitation.path("participantId"),exchange.path("participantId"));
+        Instant.parse(exchange.path("expiresAt").asText());
+        var lease=invitations.validate(session,credential);assertTrue(invitations.isCurrent(lease));
+        assertEquals(1,jdbc.queryForObject("SELECT COUNT(*) FROM interview_owner_respond_lease WHERE session_id=? AND credential_hash=? AND purpose='RESPOND'",Integer.class,session,AuthzCanonicalHash.bodyHash(credential.getBytes(StandardCharsets.UTF_8))));
+        return lease;
+    }
     /**
      * 独立脚本启动，加载真实 Listing 与 Customer 隔离 H2 原服务夹具，用实际 Dubbo TCP 连接。
      * 常规单元测试不依赖两个模块的 test-classes，更不要求目标环境或模型。
@@ -330,15 +390,45 @@ public class OwnerTradeInterviewHttpTest {
                     var original=test.ok("POST",o,input,"123",test.ops);
                     long session=original.path("sessionId").asLong();
                     assertTrue(test.monitor(session).path("ownerTrade").asBoolean());
-                    assertEquals("DEFERRED_3_6",original.at("/ownerTradeBinding/externalParticipation").asText());
+                    assertEquals("INVITATION_REQUIRED",original.at("/ownerTradeBinding/externalParticipation").asText());
                     test.mvc.perform(test.signed("POST",e,test.exact(),"124",test.ops)).andExpect(status().isForbidden());
+                    var issued=test.invite(session,"native-owner-invite-one");
+                    String ref=issued.path("exchangeRef").asText();
+                    var originalGuest=test.exchange(session,ref);
+                    var originalLease=test.checkLease(session,issued,originalGuest);
+                    test.denyExchange(session+999,ref);
+                    test.denyExchange(session,originalGuest.path("credential").asText());
+                    assertThrows(AuthzException.class,()->test.invitations.validate(session,ref));
                     listingBridge.getMethod("voidCompletion").invoke(listing);
                     var after=test.ok("POST",o,input,"123",test.ops);
                     assertEquals(session,after.path("sessionId").asLong());
                     assertEquals("SUCCESS",after.at("/ownerTradeBinding/tradeOutcome").asText());
                     assertEquals("FAILURE",after.at("/ownerTradeBinding/currentTradeOutcome").asText());
                     var failed=test.ok("POST",e,test.exact(),"123",test.ops);
-                    assertTrue(test.ok("POST",o,test.open("native-actual-failure",failed.path("sourceRef").asText()),"123",test.ops).path("noSuccessPreset").asBoolean());
+                    var failureCase=test.ok("POST",o,test.open("native-actual-failure",failed.path("sourceRef").asText()),"123",test.ops);
+                    assertTrue(failureCase.path("noSuccessPreset").asBoolean());
+                    long second=failureCase.path("sessionId").asLong();
+                    // 作废不撤掉原场能力；同一实际卖方及原交易的另一场独立。
+                    assertTrue(test.invitations.isCurrent(originalLease));
+                    test.checkLease(session,issued,test.exchange(session,ref));
+                    var secondInvite=test.invite(second,"native-owner-invite-two");
+                    String secondRef=secondInvite.path("exchangeRef").asText();
+                    assertNotEquals(issued.path("participantId"),secondInvite.path("participantId"));
+                    var secondGuest=test.exchange(second,secondRef);
+                    var secondLease=test.checkLease(second,secondInvite,secondGuest);
+                    test.denyExchange(second,ref);test.denyExchange(session,secondRef);
+                    assertThrows(AuthzException.class,()->test.invitations.validate(second,originalGuest.path("credential").asText()));
+                    String revokePath="/interviews/"+session+"/owner-invitations/"+issued.path("invitationId").asText()+"/revoke";
+                    test.mvc.perform(test.signed("POST",revokePath,null,"124",test.ops)).andExpect(status().isForbidden());
+                    assertEquals("REVOKED",test.ok("POST",revokePath,null,"123",test.ops).path("status").asText());
+                    assertFalse(test.invitations.isCurrent(originalLease));test.denyExchange(session,ref);
+                    assertTrue(test.invitations.isCurrent(secondLease));
+                    // 合成H2推进有效期，不修改真实数据或系统时间。
+                    test.jdbc.update("UPDATE interview_owner_invitation SET issued_ms=?,expires_ms=? WHERE session_id=?",1L,2L,second);
+                    assertFalse(test.invitations.isCurrent(secondLease));test.denyExchange(second,secondRef);
+                    assertEquals(2,test.jdbc.queryForObject("SELECT COUNT(*) FROM interview_owner_invitation WHERE subject_ref=901 AND subject_type='CUSTOMER_PROFILE' AND deal_ref=?",Integer.class,test.signing.toString()));
+                    assertEquals(2,test.jdbc.queryForObject("SELECT COUNT(DISTINCT participant_id) FROM interview_owner_invitation",Integer.class));
+                    System.out.println("SALES36_REAL_FORMAL_OWNER_TRADE_INVITATION_NATIVE_DUBBO_EXCHANGE_VOID_REVOKE_EXPIRY_OK");
                     test.mvc.perform(test.signed("POST",o,input,"123",List.of("interview.initiate","customer.read"))).andExpect(status().isForbidden());
                     customerBridge.getMethod("invalidate").invoke(customer);
                     test.mvc.perform(test.signed("POST",e,test.exact(),"123",test.ops)).andExpect(status().isForbidden());

@@ -59,6 +59,11 @@ public class GatewayAuthorizationFilter {
     }
 
     public Mono<Void> filter(ServerWebExchange exchange, GatewayFilterChain chain) {
+        if(InterviewOwnerGuestIngress.credentialInUrl(exchange.getRequest().getURI().getRawPath(),exchange.getRequest().getURI().getRawQuery())
+                ||InterviewOwnerGuestIngress.externalNamespace(exchange.getRequest().getURI().getRawPath())
+                ||InterviewOwnerGuestIngress.externalNamespace(exchange.getRequest().getURI().getPath())
+                ||exchange.getRequest().getHeaders().containsKey(InterviewOwnerGuestIngress.RESPOND_CREDENTIAL))
+            return GatewayOwnerGuestIngress.reject(exchange,403,"PERMISSION_DENIED");
         ServerHttpRequest request = stripTrustedHeaders(exchange.getRequest());
         ServerWebExchange clean = exchange.mutate().request(request).build();
         return Mono.defer(() -> {

@@ -47,7 +47,7 @@ class InterviewTurnReceiptServiceTest {
             CREATE TABLE interview_turn_receipt(session_id bigint, request_key VARCHAR_IGNORECASE(61), actor_id bigint,
                 input_hash varchar(64), receipt_status varchar(24), reply varchar(8000), closed boolean,
                 error_code varchar(48), accepted_at_ms bigint, receipt_origin varchar(24) default 'NATIVE' not null,
-                source_input_turn_id bigint, source_reply_turn_id bigint, source_reply_hash varchar(64), primary key(session_id, request_key))
+                source_input_turn_id bigint, source_reply_turn_id bigint, source_reply_hash varchar(64), external_participant_id varchar(36), primary key(session_id, request_key))
             """);
         jdbc.execute("INSERT INTO interview_session VALUES (1,0),(2,0)");
         runtime = mock(InterviewRuntimeService.class);

@@ -3,6 +3,7 @@ package com.bkanent.interview.service;
 import com.bkanent.common.authz.*;
 import com.bkanent.common.interview.OwnerTradeInterview;
 import com.bkanent.interview.config.InterviewRuntimeProperties;
+import com.bkanent.interview.config.InterviewAuthorizationProperties;
 import com.bkanent.interview.engine.OutlineRouter;
 import com.bkanent.interview.engine.Sanitizer;
 import com.bkanent.interview.mapper.InterviewSessionMapper;
@@ -32,12 +33,13 @@ public class OwnerTradeInterviewService {
     private final InterviewAuthorizationService authorization;
     private final InterviewSessionMapper sessions;
     private final InterviewRuntimeProperties properties;
+    private final InterviewAuthorizationProperties guestAuthorization;
     private final TransactionTemplate tx;
     public OwnerTradeInterviewService(InterviewOwnerTradeSourceClient source,OwnerTradeInterviewBindingStore bindings,
              InterviewPrepService prep,InterviewAuthorizationService authorization,InterviewSessionMapper sessions,
-             InterviewRuntimeProperties properties,PlatformTransactionManager transactions){
+             InterviewRuntimeProperties properties,InterviewAuthorizationProperties guestAuthorization,PlatformTransactionManager transactions){
         this.source=source;this.bindings=bindings;this.prep=prep;this.authorization=authorization;this.sessions=sessions;
-        this.properties=properties;this.tx=new TransactionTemplate(transactions);
+        this.properties=properties;this.guestAuthorization=guestAuthorization;this.tx=new TransactionTemplate(transactions);
     }
 
     public Eligibility eligibility(TradeInput input) {
@@ -134,9 +136,10 @@ public class OwnerTradeInterviewService {
                 &&(old.outcome()==now.outcome()?old.equals(now):
                      old.outcome()==OwnerTradeInterview.Outcome.SUCCESS&&now.outcome()==OwnerTradeInterview.Outcome.FAILURE);
     }
-    private static BindingView view(OwnerTradeInterview.Facts old,OwnerTradeInterview.Facts now){
+    private BindingView view(OwnerTradeInterview.Facts old,OwnerTradeInterview.Facts now){
+        // 只投影真实外部参与入口开关，邀请与作答状态以专属场次事实为准。
         return new BindingView(Long.toString(old.listingId()),old.signingId(),old.completionId(),Long.toString(old.sellerProfileId()),
-                old.outcome().name(),old.sourceRef(),"DEFERRED_3_6",now==null?"UNKNOWN":now.outcome().name(),now==null?null:now.sourceRef());
+                old.outcome().name(),old.sourceRef(),guestAuthorization.isOwnerGuestEnabled()?"INVITATION_REQUIRED":"UNAVAILABLE",now==null?"UNKNOWN":now.outcome().name(),now==null?null:now.sourceRef());
     }
     private static String hash(OpenInput in,String objective,int minutes){
         var value=in.listingId()+":"+in.signingId()+":"+in.completionId()+":"+in.expectedSourceRef()+":"+minutes+":"

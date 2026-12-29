@@ -6,6 +6,10 @@ import com.bkanent.common.authz.AuthzResponse;
 import com.bkanent.common.authz.AuthzTransportHeaders;
 import com.bkanent.common.authz.AuthzWireCodec;
 import com.bkanent.common.authz.RequestBinding;
+import com.bkanent.common.authz.InterviewOwnerGuestIngress;
+import com.bkanent.common.a2a.A2aCredentialContext;
+import com.bkanent.common.mcp.authz.McpAuthorizationScope;
+import org.springframework.http.MediaType;
 import com.bkanent.interview.config.InterviewAuthorizationProperties;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ReadListener;
@@ -26,6 +30,7 @@ import java.security.PublicKey;
 import java.time.Instant;
 import java.net.URLDecoder;
 import java.util.Enumeration;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -49,13 +54,24 @@ public class InterviewAuthorizationFilter extends OncePerRequestFilter {
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
         String path = request.getRequestURI().substring(request.getContextPath().length());
-        return !(path.equals("/interviews") || path.startsWith("/interviews/"));
+        return !(InterviewOwnerGuestIngress.credentialInUrl(request.getRequestURI(),request.getQueryString())
+                ||path.equals("/interviews")||path.startsWith("/interviews/")
+                ||request.getHeader(InterviewOwnerGuestIngress.RESPOND_CREDENTIAL)!=null||isGuestNamespace(path));
     }
 
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response,
                                     FilterChain chain) throws ServletException, IOException {
-        if (containsCredentialQueryKey(request.getQueryString())) {
+        String rawPath=request.getRequestURI().substring(request.getContextPath().length());
+        if(InterviewOwnerGuestIngress.credentialInUrl(request.getRequestURI(),request.getQueryString())){
+            rejectGuest(response,403);return;
+        }
+        if(isGuestNamespace(rawPath)||request.getHeader(InterviewOwnerGuestIngress.RESPOND_CREDENTIAL)!=null){
+            if(!isGuestNamespace(rawPath)){rejectGuest(response,403);return;}
+            if(!properties.isOwnerGuestEnabled()){rejectGuest(response,404);return;}
+            guest(request,response,chain,rawPath);return;
+        }
+        if (InterviewOwnerGuestIngress.credentialQuery(request.getQueryString()) || containsCredentialQueryKey(request.getQueryString())) {
             reject(response, AuthzErrorCode.INVALID_ARGUMENT.httpStatus());
             return;
         }
@@ -85,6 +101,60 @@ public class InterviewAuthorizationFilter extends OncePerRequestFilter {
         try (InterviewAuthorizationScope.Scope ignored = InterviewAuthorizationScope.open(signed)) {
             chain.doFilter(replayable, response);
         }
+    }
+
+    private static boolean isGuestNamespace(String path){
+        if(InterviewOwnerGuestIngress.externalNamespace(path))return true;
+        try{return InterviewOwnerGuestIngress.externalNamespace(URLDecoder.decode(path,StandardCharsets.UTF_8));}
+        catch(IllegalArgumentException invalid){return false;}
+    }
+    /** 服务直连亦需匹配精确入口，清除平台用户身份，独立核心再权威验真实凭证。 */
+    private void guest(HttpServletRequest request,HttpServletResponse response,FilterChain chain,String rawPath)
+            throws IOException,ServletException{
+        noGuestCache(response);
+        var entry=InterviewOwnerGuestIngress.match(request.getMethod(),rawPath);
+        if(entry==null||request.getQueryString()!=null
+                ||Collections.list(request.getHeaderNames()).stream().anyMatch(InterviewOwnerGuestIngress::conflictingHeader)
+                ||request.getHeader("Content-Encoding")!=null||request.getUserPrincipal()!=null
+                ||A2aCredentialContext.snapshot()!=null||McpAuthorizationScope.current()!=null){
+            rejectGuest(response,403);return;
+        }
+        var creds=Collections.list(request.getHeaders(InterviewOwnerGuestIngress.RESPOND_CREDENTIAL));
+        if(InterviewOwnerGuestIngress.requiresCredential(entry)){
+            if(creds.size()!=1||!InterviewOwnerGuestIngress.validCredential(creds.get(0))){rejectGuest(response,401);return;}
+        }else if(!creds.isEmpty()){rejectGuest(response,403);return;}
+        var ids=Collections.list(request.getHeaders("X-Req-Id"));
+        if(!ids.isEmpty()&&(entry!=InterviewOwnerGuestIngress.Entry.TURN||ids.size()!=1
+                ||!InterviewOwnerGuestIngress.canonicalRequestId(ids.get(0)))){rejectGuest(response,400);return;}
+        boolean write=entry==InterviewOwnerGuestIngress.Entry.EXCHANGE||entry==InterviewOwnerGuestIngress.Entry.TURN;
+        try{
+            var ct=request.getContentType()==null?null:MediaType.parseMediaType(request.getContentType());
+            if(write&&(ct==null||!MediaType.APPLICATION_JSON.equalsTypeAndSubtype(ct)
+                    ||ct.getCharset()!=null&&!StandardCharsets.UTF_8.equals(ct.getCharset())
+                    ||Collections.list(request.getHeaders("Content-Type")).size()!=1)
+                    ||!write&&request.getContentLengthLong()>0){rejectGuest(response,415);return;}
+        }catch(IllegalArgumentException invalid){rejectGuest(response,415);return;}
+        int limit=Math.min(properties.getMaxBodyBytes(),InterviewOwnerGuestIngress.MAX_BODY_BYTES);
+        if(request.getContentLengthLong()>limit){rejectGuest(response,413);return;}
+        byte[] bytes=request.getInputStream().readNBytes(limit+1);
+        if(bytes.length>limit){rejectGuest(response,413);return;}
+        if(!InterviewOwnerGuestIngress.validBody(entry,bytes,ids.isEmpty()?null:ids.get(0))){rejectGuest(response,400);return;}
+        try(InterviewAuthorizationScope.Scope ignored=InterviewAuthorizationScope.open(null)){
+            chain.doFilter(new ReplayableBodyRequest(request,bytes,true),response);
+        }catch(IOException|ServletException|RuntimeException failed){
+            // 只记录异常类型，禁止外部凭证进入默认错误响应或堆栈日志；已提交流保持原回执恢复。
+            org.slf4j.LoggerFactory.getLogger(InterviewAuthorizationFilter.class)
+                    .warn("外部访谈受限入口异常 type={}",failed.getClass().getSimpleName());
+            if(!response.isCommitted())rejectGuest(response,503);
+        }
+    }
+    private static void noGuestCache(HttpServletResponse response){
+        response.setHeader("Cache-Control","no-store");response.setHeader("Referrer-Policy","no-referrer");
+    }
+    private static void rejectGuest(HttpServletResponse response,int status)throws IOException{
+        noGuestCache(response);response.setStatus(status);response.setCharacterEncoding(StandardCharsets.UTF_8.name());
+        response.setContentType("application/json");
+        response.getWriter().write("{\"success\":false,\"code\":\"OWNER_GUEST_INGRESS_INVALID\"}");
     }
 
     private static boolean containsCredentialQueryKey(String queryString) {
@@ -137,10 +207,20 @@ public class InterviewAuthorizationFilter extends OncePerRequestFilter {
 
     private static final class ReplayableBodyRequest extends HttpServletRequestWrapper {
         private final byte[] body;
-
-        private ReplayableBodyRequest(HttpServletRequest request, byte[] body) {
-            super(request);
-            this.body = body.clone();
+        private final boolean guest;
+        private ReplayableBodyRequest(HttpServletRequest request,byte[] body){this(request,body,false);}
+        private ReplayableBodyRequest(HttpServletRequest request,byte[] body,boolean guest){
+            super(request);this.body=body.clone();this.guest=guest;
+        }
+        @Override public String getHeader(String name){
+            return guest&&!InterviewOwnerGuestIngress.forwardHeader(name)?null:super.getHeader(name);
+        }
+        @Override public Enumeration<String> getHeaders(String name){
+            return guest&&!InterviewOwnerGuestIngress.forwardHeader(name)?Collections.emptyEnumeration():super.getHeaders(name);
+        }
+        @Override public Enumeration<String> getHeaderNames(){
+            if(!guest)return super.getHeaderNames();
+            return Collections.enumeration(Collections.list(super.getHeaderNames()).stream().filter(InterviewOwnerGuestIngress::forwardHeader).toList());
         }
 
         @Override public ServletInputStream getInputStream() {

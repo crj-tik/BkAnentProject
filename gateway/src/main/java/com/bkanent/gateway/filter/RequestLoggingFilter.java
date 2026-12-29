@@ -1,6 +1,7 @@
 package com.bkanent.gateway.filter;
 
 import org.slf4j.Logger;
+import com.bkanent.common.authz.InterviewOwnerGuestIngress;
 import org.slf4j.LoggerFactory;
 import org.springframework.cloud.gateway.filter.GatewayFilterChain;
 import org.springframework.cloud.gateway.filter.GlobalFilter;
@@ -29,19 +30,26 @@ public class RequestLoggingFilter implements GlobalFilter, Ordered {
         long startTime = System.currentTimeMillis();
 
         exchange.getResponse().getHeaders().add(TRACE_ID_HEADER, traceId);
+        boolean guest=InterviewOwnerGuestIngress.credentialInUrl(request.getURI().getRawPath(),request.getURI().getRawQuery())
+                ||InterviewOwnerGuestIngress.externalNamespace(request.getURI().getRawPath())
+                ||InterviewOwnerGuestIngress.externalNamespace(request.getURI().getPath())
+                ||request.getHeaders().containsKey(InterviewOwnerGuestIngress.RESPOND_CREDENTIAL);
+        // 外部请求和异常只记录固定类别与耗时，不记录地址、秘密或异常原文。
         log.info("网关收到请求 traceId={} method={} path={} clientIp={}",
-                traceId, request.getMethod(), request.getURI().getPath(), resolveClientIp(request));
+                traceId,request.getMethod(),guest?"/interviews/external/[受限]":request.getURI().getPath(),
+                guest?"[受限]":resolveClientIp(request));
 
         return chain.filter(exchange)
                 .doOnSuccess(unused -> log.info("网关请求完成 traceId={} status={} costMs={}",
                         traceId,
                         exchange.getResponse().getStatusCode(),
                         System.currentTimeMillis() - startTime))
-                .doOnError(ex -> log.error("网关请求异常 traceId={} costMs={} message={}",
-                        traceId,
-                        System.currentTimeMillis() - startTime,
-                        ex.getMessage(),
-                        ex));
+                .doOnError(ex -> {
+                    if(guest)log.warn("外部访谈网关请求异常 traceId={} costMs={} type={}",
+                            traceId,System.currentTimeMillis()-startTime,ex.getClass().getSimpleName());
+                    else log.error("网关请求异常 traceId={} costMs={} message={}",
+                            traceId,System.currentTimeMillis()-startTime,ex.getMessage(),ex);
+                });
     }
 
     @Override

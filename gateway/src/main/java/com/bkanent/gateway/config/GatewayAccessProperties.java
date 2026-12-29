@@ -21,6 +21,10 @@ public class GatewayAccessProperties {
     }
 
     public boolean isAuthorizationEnabled() { return authorization != null && authorization.isEnabled(); }
+    public boolean isOwnerGuestEnabled() { return authorization != null && authorization.isOwnerGuestEnabled(); }
+    public int ownerGuestMaxBodyBytes() {
+        return authorization == null ? 0 : Math.min(authorization.getMaxBodyBytes(), com.bkanent.common.authz.InterviewOwnerGuestIngress.MAX_BODY_BYTES);
+    }
 
     public boolean isWhitelisted(String path, String method) {
         if (!isAuthorizationEnabled()) return isWhitelisted(path);

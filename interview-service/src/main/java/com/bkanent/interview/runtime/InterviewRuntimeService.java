@@ -22,6 +22,9 @@ import com.bkanent.interview.mapper.InterviewTurnMapper;
 import com.bkanent.interview.service.InterviewPrepService;
 import com.bkanent.interview.service.InterviewParticipantService;
 import com.bkanent.interview.service.InterviewAuthorizationService;
+import com.bkanent.interview.service.OwnerTradeInvitationService;
+import com.bkanent.common.authz.AuthzErrorCode;
+import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.skill.core.SkillRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -100,10 +103,31 @@ public class InterviewRuntimeService {
      * 处理一个受访者话轮（完整管线）。
      */
     TurnResult handleRespondentTurn(Long sessionId, String respondentText, String idempotencyKey) {
+        return handleTurn(sessionId,respondentText,idempotencyKey,null,null);
+    }
+
+    /** 外部正式业主只有本场RESPOND能力，不进入旧USER流程、导演指令或任意原文读取。 */
+    TurnResult handleExternalRespondentTurn(Long sessionId,String text,String key,
+            OwnerTradeInvitationService invitations,OwnerTradeInvitationService.RespondLease lease) {
+        if (lease==null||invitations==null||lease.sessionId()!=sessionId||!InterviewTurnReceiptService.canonicalUuid(key)
+                ||text==null||text.isBlank()||text.length()>4000||Sanitizer.containsCredentialShape(text))
+            throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        invitations.requireCurrent(lease);
+        return handleTurn(sessionId,text,key,invitations,lease);
+    }
+
+    private TurnResult handleTurn(Long sessionId,String respondentText,String idempotencyKey,
+             OwnerTradeInvitationService invitations,OwnerTradeInvitationService.RespondLease lease) {
         InterviewSessionEntity session = sessionMapper.selectById(sessionId);
         if (session == null) {
             throw new IllegalArgumentException("session not found: " + sessionId);
         }
+
+        boolean ownerTrade="OWNER_TRADE".equals(session.getEntrySource());
+        boolean external=lease!=null;
+        if(ownerTrade!=external||(external&&(!InterviewSessionStateMachine.IN_PROGRESS.equals(session.getStatus())
+                   ||Integer.valueOf(1).equals(session.getClosingLocked()))))
+            throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
 
         // 收尾持久锁：首次收尾后本场强制极短对等道别，不再产生新问题
         if (session.getClosingLocked() != null && session.getClosingLocked() == 1) {
@@ -163,7 +187,8 @@ public class InterviewRuntimeService {
 
         // ⑤' 导演指令覆盖：消费本会话待处理指令（人工干预优先于引擎决策，
         // 但不越过收尾信号——已收尾锁定的会话在入口就被拦截）
-        InterviewDirectorCommandEntity directorCommand = consumeDirectorCommand(sessionId);
+        // 正式外部受访本版不开放旧内部导演/END，也不消费可能误存的旧导演指令。
+        InterviewDirectorCommandEntity directorCommand = external ? null : consumeDirectorCommand(sessionId);
         String pinnedQuestionText = null;
         if (directorCommand != null && !shouldClose) {
             switch (directorCommand.getCommand()) {
@@ -214,8 +239,7 @@ public class InterviewRuntimeService {
                 sessionClosed = true;
                 markAnswered(current);
                 // 运行面推进 IN_PROGRESS → CLOSING_LOCKED（收尾锁生效）
-                stateMachine.transition(sessionId, InterviewSessionStateMachine.CLOSING_LOCKED,
-                        InterviewSessionStateMachine.Actor.RUNTIME);
+                close(sessionId,invitations,lease);
             }
             case ACK_AND_SWITCH -> {
                 // 重复抗议换向：当前题视为已答（受访者抗议说明此前已答过），否则下轮仍指向旧题
@@ -230,8 +254,7 @@ public class InterviewRuntimeService {
                 if (next == null) {
                     reply = ClosingDetector.lockedReplyText();
                     sessionClosed = true;
-                    stateMachine.transition(sessionId, InterviewSessionStateMachine.CLOSING_LOCKED,
-                            InterviewSessionStateMachine.Actor.RUNTIME);
+                    close(sessionId,invitations,lease);
                 } else {
                     reply = synthesize(session, sanitized, decision, next,
                             "自然收束当前话题后，提出下一题：" + next.getContent());
@@ -260,9 +283,15 @@ public class InterviewRuntimeService {
 
         // ⑦ 出模质量门（播出前，可拦截可改写）+ ⑧ 空返回兜底
         String finalReply = applyOutputGate(reply, session, current);
+        if(external)finalReply=Sanitizer.sanitize(finalReply,prepService.knownPrivateTranscriptValues(session.getCaseId())).sanitizedText();
         persistTurn(sessionId, nextTurnSeq(sessionId), "INTERVIEWER", finalReply, finalReply,
                 decision.move().name(), current == null ? null : current.getId(), idempotencyKey);
         return new TurnResult(finalReply, decision.move().name(), sessionClosed);
+    }
+
+    private void close(Long sessionId,OwnerTradeInvitationService invitations,OwnerTradeInvitationService.RespondLease lease) {
+        if(lease==null)stateMachine.transition(sessionId,InterviewSessionStateMachine.CLOSING_LOCKED,InterviewSessionStateMachine.Actor.RUNTIME);
+        else stateMachine.closeOwnerTrade(sessionId,invitations,lease);
     }
 
     /**
@@ -321,11 +350,16 @@ public class InterviewRuntimeService {
                               String decisionInstruction) {
         String systemBase = liveProbeSystemPrompt();
         List<Message> messages = new ArrayList<>();
+        boolean external="OWNER_TRADE".equals(session.getEntrySource());
+        // 外部场次准备题和历史投影也必须在入模前按本案已知私密值脱敏。
+        java.util.function.UnaryOperator<String> safe=text->external?
+                Sanitizer.sanitize(Sanitizer.redactCredentials(text),prepService.knownPrivateTranscriptValues(session.getCaseId())).sanitizedText()
+                :Sanitizer.redactCredentials(text);
         messages.add(new SystemMessage(systemBase
                 + "\n\n[当前决策]（代码已定，必须遵守）" + decision.move()
                 + (decision.angleLevel() > 0 ? " 第" + decision.angleLevel() + "角度" : "")
-                + "\n[决策指令] " + decisionInstruction
-                + (question != null ? "\n[当前问题] " + Sanitizer.redactCredentials(question.getContent()) : "")
+                + "\n[决策指令] " + safe.apply(decisionInstruction)
+                + (question != null ? "\n[当前问题] " + safe.apply(question.getContent()) : "")
                 + "\n[输出约束] 一句话（≤4小句、≤160字），口语自然，不提问清单外的新话题。"));
 
         // 三段记忆：>12 轮拆「已问问题台账 + 事实摘要 + 近期对话」
@@ -345,7 +379,7 @@ public class InterviewRuntimeService {
         // 取最近 6 条后反转为时间正序——对话模型要求历史从旧到新
         java.util.Collections.reverse(recentTurns);
         for (InterviewTurnEntity t : recentTurns) {
-            String content = Sanitizer.redactCredentials(t.getSanitizedContent());
+            String content = t.getSanitizedContent()==null?null:safe.apply(t.getSanitizedContent());
             if (content == null || content.isBlank()) continue;
             if ("RESPONDENT".equals(t.getRole())) {
                 messages.add(new UserMessage(content));

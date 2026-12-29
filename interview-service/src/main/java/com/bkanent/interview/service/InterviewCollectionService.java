@@ -56,7 +56,8 @@ public class InterviewCollectionService {
         if (InterviewSessionStateMachine.ARCHIVED.equals(session.getStatus())) {
             return existingAutoAsset(session.getId());
         }
-        if (stateMachine.isHistoricalOnly(session)) throw new IllegalStateException("旧无原交易绑定的二手访谈仅保留历史");
+        if (stateMachine.isHistoricalOnly(session)||("OWNER_TRADE".equals(session.getEntrySource())&&!stateMachine.canCollect(session)))
+            throw new IllegalStateException("本场缺少合法归集事实");
         if (InterviewSessionStateMachine.CLOSING_LOCKED.equals(session.getStatus())) {
             session = stateMachine.transition(session.getId(), InterviewSessionStateMachine.COLLECT_PENDING,
                     InterviewSessionStateMachine.Actor.COMPENSATOR);
@@ -134,7 +135,7 @@ public class InterviewCollectionService {
         return sessionMapper.selectList(new LambdaQueryWrapper<InterviewSessionEntity>()
                 .in(InterviewSessionEntity::getStatus, InterviewSessionStateMachine.CLOSING_LOCKED,
                         InterviewSessionStateMachine.COLLECT_PENDING)).stream()
-                .filter(session->!stateMachine.isHistoricalOnly(session)).toList();
+                .filter(session->!stateMachine.isHistoricalOnly(session)&&(!"OWNER_TRADE".equals(session.getEntrySource())||stateMachine.canCollect(session))).toList();
     }
 
     private InterviewAssetEntity findAutoAsset(Long sessionId) {
