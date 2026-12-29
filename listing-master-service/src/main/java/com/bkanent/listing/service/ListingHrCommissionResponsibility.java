@@ -58,10 +58,25 @@ final class ListingHrCommissionResponsibility implements ListingCommissionAuthor
             return names.size()==4;
         }));
     }
-    record Side(ListingCommissionAuthority.Target t,String state){
+    private boolean refundStorageInstalled(){
+        return Boolean.TRUE.equals(jdbc.execute((org.springframework.jdbc.core.ConnectionCallback<Boolean>)c->{
+            var names=new HashSet<String>();
+            try(var tables=c.getMetaData().getTables(c.getCatalog(),null,"%",new String[]{"TABLE","BASE TABLE"})){
+                while(tables.next()){
+                    String name=tables.getString("TABLE_NAME").toLowerCase(Locale.ROOT);
+                    if(Set.of("listing_commission_refund_request","listing_commission_refund_actual","listing_commission_refund_action").contains(name))names.add(name);
+                }
+            }
+            // 尚未安装退款可保留旧已确认历史不列交接；部分安装绝不是已核实零项。
+            if(!names.isEmpty()&&names.size()!=3)throw reject();
+            return names.size()==3;
+        }));
+    }
+    record Side(ListingCommissionAuthority.Target t,String state,String pendingRefundDigest){
         String id(){return t.commissionId();}
         long listing(){return t.listingId();}
-        boolean pending(){return "PENDING_BROKER_CONFIRMATION".equals(state)||"PENDING_ISSUE_REVIEW".equals(state);}
+        boolean refundPending(){return "CONFIRMED".equals(state)&&pendingRefundDigest!=null;}
+        boolean pending(){return "PENDING_BROKER_CONFIRMATION".equals(state)||"PENDING_ISSUE_REVIEW".equals(state)||refundPending();}
         String seed(){ return stamp("佣金原侧责任",id(),t.listingId(),t.signingId(),t.completionRef(),t.feeSide(),
                 t.companyId(),t.originalActor(),t.originalBroker(),t.originalStoreOrg(),t.commissionDataHash()); }
     }
@@ -75,7 +90,7 @@ final class ListingHrCommissionResponsibility implements ListingCommissionAuthor
         if(!Set.of("BUYER","SELLER").contains(t.feeSide()) || t.version()<=0 || t.originalStoreOrg()<=0 ||
                 !ListingHrEffectMembership.hash(t.commissionDataHash()) ||
                 !UUID.fromString(t.commissionId()).toString().equals(t.commissionId()))throw reject();
-        return new Side(t,r.getString(12));
+        return new Side(t,r.getString(12),null);
     }
     private Side exact(String id,boolean lock){
         var rows=jdbc.query(SELECT+" WHERE s.commission_id=?"+(lock?" FOR UPDATE":""),ListingHrCommissionResponsibility::side,id);
@@ -85,6 +100,13 @@ final class ListingHrCommissionResponsibility implements ListingCommissionAuthor
         // 复用实际佣金账的完整哈希核对；不把格式正确但已漂移的金额或冻结归属列为已核。
         if(!ListingCommissionService.verifyHandoffTarget(jdbc,UUID.fromString(row.id())).equals(row.t()))throw reject();
         return row;
+    }
+    private Side withRefundEvidence(Side row,boolean lock){
+        verified(row);if(!"CONFIRMED".equals(row.state()))return row;
+        if(!refundStorageInstalled())throw reject();
+        var digest=ListingCommissionRefundService.pendingHandoffDigest(jdbc,row.id(),lock);
+        if(digest!=null&&!ListingHrEffectMembership.hash(digest))throw reject();
+        return new Side(row.t(),row.state(),digest);
     }
     // 与真实作废共用房源行锁，必须先锁房源、再锁佣金侧，不能以盘点时的旧快照判断仍可办。
     private void lockListing(long id){
@@ -102,7 +124,30 @@ final class ListingHrCommissionResponsibility implements ListingCommissionAuthor
         if(write&&chain.pending()!=null)release(row,chain.pending());
         return chain.holder();
     }
-    void requireOldMutationOpen(String id){currentHandler(exact(id,false).t(),true);}
+    @Override public Handler currentRefundHandler(ListingCommissionAuthority.Target t,boolean write){
+        return currentRefundHandler(t,write,true);
+    }
+    private Handler currentRefundHandler(ListingCommissionAuthority.Target t,boolean write,boolean actualCommand){
+        if(!refundStorageInstalled())throw reject();
+        if(write)lockListing(t.listingId());
+        var row=withRefundEvidence(exact(t.commissionId(),write),write);
+        if(!row.t().equals(t)||!"CONFIRMED".equals(row.state()))throw reject();
+        // 原已确认侧即使正式作废也只开放退款责任；不改变任何原确认状态/金额及原业务写门禁。
+        var chain=chain(row,write);
+        if(write){
+            // 新退款在未结账出现之前也要受原当前经办同一交接范围围栏，不能错过正在准备的正式交接。
+            if(actualCommand&&scope!=null)scope.allowCommissionCreation(t.companyId(),chain.holder().actor(),chain.holder().actor());
+            if(partial!=null)partial.allowResource(new HrHandoffLocalPartialPreparation.Resource("COMMISSION_SIDE",row.id()));
+            if(chain.pending()!=null)release(row,chain.pending());
+            return chain(row,true).holder();
+        }
+        return chain.holder();
+    }
+    void requireOldMutationOpen(String id){
+        var row=withRefundEvidence(exact(id,false),false);
+        if(row.refundPending())currentRefundHandler(row.t(),true,false);
+        else currentHandler(row.t(),true);
+    }
     private Chain chain(Side side,boolean lock){
         var rows=jdbc.query("""
             SELECT case_ref,version_no,target_digest,previous_actor,previous_broker,next_actor,next_broker,original_store,
@@ -150,18 +195,24 @@ final class ListingHrCommissionResponsibility implements ListingCommissionAuthor
         var args=new ArrayList<Object>(List.of(t.source().outgoing(),t.source().outgoing(),t.source().outgoing()));
         var filter=ids==null?"":" AND s.commission_id IN ("+String.join(",",Collections.nCopies(ids.size(),"?"))+")";
         if(ids!=null)args.addAll(ids);
-        var rows=HrHandoffJdbcPages.query(jdbc,SELECT+"""
-            WHERE s.status IN ('PENDING_BROKER_CONFIRMATION','PENDING_ISSUE_REVIEW') AND
+        boolean refundInstalled=refundStorageInstalled();
+        if(!refundInstalled)requireNoUnverifiedRefundInventory(t);
+        String refundClause=refundInstalled?"""
+            OR (s.status='CONFIRMED' AND EXISTS(SELECT 1 FROM listing_commission_refund_request r
+                WHERE r.commission_id=s.commission_id AND (r.status NOT IN ('CONFIRMED','REJECTED') OR r.status IS NULL)))
+            """:"";
+        var rows=HrHandoffJdbcPages.query(jdbc,SELECT+
+            " WHERE (s.status IN ('PENDING_BROKER_CONFIRMATION','PENDING_ISSUE_REVIEW') "+refundClause+") AND "+"""
             (s.actor_user_id=? OR EXISTS(SELECT 1 FROM listing_hr_commission_handler h
               WHERE h.commission_id=s.commission_id AND h.next_actor=?) OR EXISTS(SELECT 1 FROM listing_hr_commission_origin_handler o
               WHERE o.commission_id=s.commission_id AND o.next_actor=?))
             """+filter+" ORDER BY s.commission_id /* HR_PAGE */",ListingHrCommissionResponsibility::side,args.toArray());
         var out=new ArrayList<Candidate>();
-        for(var row:rows){
-            verified(row);
+        for(var raw:rows){
+            var row=withRefundEvidence(raw,false);
             if(row.t().companyId()!=t.source().company())throw reject();
-            // 已正式确认作废的未结侧不再进入新案；原未结状态和已交接回执作为历史原件保留。
-            if(ListingCommissionService.completionVoided(jdbc,row.t().completionRef()))continue;
+            // 已作废且原未确认侧仍不纳入；已确认侧仅真实存在未结退款责任才纳入，历史本身不进入新交接。
+            if("CONFIRMED".equals(row.state())?!row.refundPending():ListingCommissionService.completionVoided(jdbc,row.t().completionRef()))continue;
             var ch=chain(row,false);if(ch.holder().actor()!=t.source().outgoing())continue;
             // 责任跟随当前经办；冻结归属店只用于业绩，不能用它排除经纪人调店日的待办。
             var item=item(t,row,ch);
@@ -180,6 +231,22 @@ final class ListingHrCommissionResponsibility implements ListingCommissionAuthor
         if(ids!=null&&!out.stream().map(x->x.side().id()).sorted().toList().equals(ids))throw reject();
         return List.copyOf(out);
     }
+    private void requireNoUnverifiedRefundInventory(HrHandoffCompletionEvidence.Target target){
+        // 确认佣金存在且归当前交出经办时，缺整个退款账也无法证明未结为零；分页也必须守同一原域门禁。
+        // 只核该经办可能持有的确切佣金侧，不能阻断无关经纪人或把已完成旧侧自动迁移。
+        long actor=target.source().outgoing();
+        var candidates=HrHandoffJdbcPages.query(jdbc,SELECT+"""
+            WHERE s.status='CONFIRMED' AND
+            (s.actor_user_id=? OR EXISTS(SELECT 1 FROM listing_hr_commission_handler h
+              WHERE h.commission_id=s.commission_id AND h.next_actor=?) OR EXISTS(SELECT 1 FROM listing_hr_commission_origin_handler o
+              WHERE o.commission_id=s.commission_id AND o.next_actor=?))
+            ORDER BY s.commission_id /* HR_PAGE */
+            """,ListingHrCommissionResponsibility::side,actor,actor,actor);
+        for(var raw:candidates){
+            var row=verified(raw);
+            if(row.t().companyId()!=target.source().company()||chain(row,false).holder().actor()==actor)throw reject();
+        }
+    }
     Set<String> consumedHandlers(long actor,Set<String> exactClosed,String kind){
         if(exactClosed.isEmpty())return Set.of();var checked=new HashSet<String>();
         var rows=HrHandoffJdbcPages.query(jdbc,"""
@@ -196,6 +263,9 @@ final class ListingHrCommissionResponsibility implements ListingCommissionAuthor
     }
     static Item item(HrHandoffCompletionEvidence.Target t,Side side,Chain ch){
         var ref=stamp("本案佣金侧引用",HrHandoffCompletionEvidence.caseKey(t.source(),t.originalStore()),side.id());
+        if(side.refundPending())return new Item(ref,stamp("本案退款未结佣金侧清单",ref,side.seed(),side.state(),side.t().version(),
+            ch.holder().actor(),ch.holder().broker(),ch.proof(),side.pendingRefundDigest()));
+        // 已有待确认佣金的旧清单签名保持不变，不能让历史交接事实漂移。
         return new Item(ref,stamp("本案佣金侧清单",ref,side.seed(),side.state(),side.t().version(),ch.holder().actor(),
                 ch.holder().broker(),ch.proof()));
     }
@@ -210,8 +280,8 @@ final class ListingHrCommissionResponsibility implements ListingCommissionAuthor
         ListingHrEffectMembership.writable();
         if((mode==Effect.EFFECTIVE)!=(activation!=null)||broker<=0)throw reject();
         lockListing(expected.side().listing());
-        var row=exact(expected.side().id(),true);
-        if(ListingCommissionService.completionVoidedLocked(jdbc,row.t().completionRef()))throw reject();
+        var row=withRefundEvidence(exact(expected.side().id(),true),true);
+        if(!row.refundPending()&&ListingCommissionService.completionVoidedLocked(jdbc,row.t().completionRef()))throw reject();
         var c=chain(row,true);
         if(!row.pending()||!row.equals(expected.side())||!item(t,row,c).equals(expected.item())||!c.proof().equals(expected.predecessor())
                 ||!c.holder().equals(expected.holder())||c.holder().actor()!=t.source().outgoing()||c.holder().broker()==broker)throw reject();

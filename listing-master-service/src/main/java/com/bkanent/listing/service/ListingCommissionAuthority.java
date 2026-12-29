@@ -14,5 +14,10 @@ public interface ListingCommissionAuthority {
     default void afterGeneration(Target target){}
     Handler currentHandler(Target target);
     default Handler currentHandler(Target target,boolean write){return currentHandler(target);}
+    /** 仅原已确认侧的真实退款责任，不能复用作废后禁止旧确认的写入口。无真实专用权威暂拒写。 */
+    default Handler currentRefundHandler(Target target,boolean write){
+        if(write)throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        return currentHandler(target);
+    }
 
 }

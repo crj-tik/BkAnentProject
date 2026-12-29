@@ -11,12 +11,14 @@ import java.util.List;
 
 /** 经营报告只保留实际源的指标及版本，不保存身份凭证或客户资料。 */
 public final class SalesReportModel {
-    public static final int RULE_VERSION=1;
+    public static final int RULE_VERSION=2;
     private SalesReportModel() {}
 
     public enum Metric { CONFIRMED_COMMISSION, COMPLETED_COUNT, SIGNED_AMOUNT, SIGNED_COUNT }
 
-    public record Metrics(Long signedCount,String signedAmountYuan,Long completedCount,String confirmedCommissionYuan) {
+    /** 当前规则2的 confirmedCommissionYuan 是净额；旧规则1历史只读，原记录拆分未知明确null。 */
+    public record Metrics(Long signedCount,String signedAmountYuan,Long completedCount,String confirmedCommissionYuan,
+                          String grossConfirmedCommissionYuan,String confirmedRefundYuan,String netConfirmedCommissionYuan) {
         BigDecimal value(Metric metric) {
             return switch(metric) {
                 case SIGNED_COUNT -> signedCount==null?null:BigDecimal.valueOf(signedCount);
@@ -27,13 +29,16 @@ public final class SalesReportModel {
         }
     }
     public record CommissionRef(String feeSide,String commissionId,Long version,String confirmationRef,@com.fasterxml.jackson.annotation.JsonFormat(shape=com.fasterxml.jackson.annotation.JsonFormat.Shape.STRING) Instant confirmedAt){}
+    public record ConfirmedRefundRef(String feeSide,String commissionId,String refundId,String confirmationRef,long refundVersion,
+                                     @com.fasterxml.jackson.annotation.JsonFormat(shape=com.fasterxml.jackson.annotation.JsonFormat.Shape.STRING) Instant confirmedAt){}
     public record SourceRef(String dealId,String factHash,String endKind,String endRef,String completionRef,
-                            long registrationRevision,long factsRevision,List<CommissionRef> confirmedCommissionRefs) {
-        public SourceRef{confirmedCommissionRefs=List.copyOf(confirmedCommissionRefs);}
+                            long registrationRevision,long factsRevision,List<CommissionRef> confirmedCommissionRefs,List<ConfirmedRefundRef> confirmedRefundRefs) {
+        // 只为读取持久旧报告来源；不重写历史或把缺失字段当作旧期金额已核实。
+        public SourceRef{confirmedCommissionRefs=List.copyOf(confirmedCommissionRefs);confirmedRefundRefs=confirmedRefundRefs==null?List.of():List.copyOf(confirmedRefundRefs);}
     }
     public record ChangeRef(String dealRef,String beforeHash,String afterHash,String endKind,String endRef,String completionRef,
-                            long registrationRevision,long factsRevision,List<CommissionRef> confirmedCommissionRefs) {
-        public ChangeRef{confirmedCommissionRefs=List.copyOf(confirmedCommissionRefs);}
+                            long registrationRevision,long factsRevision,List<CommissionRef> confirmedCommissionRefs,List<ConfirmedRefundRef> confirmedRefundRefs) {
+        public ChangeRef{confirmedCommissionRefs=List.copyOf(confirmedCommissionRefs);confirmedRefundRefs=confirmedRefundRefs==null?List.of():List.copyOf(confirmedRefundRefs);}
     }
     public record Snapshot(String reportId,String previousReportRef,String month,String scope,String scopeRef,
                            String currentStoreRef,long version,int ruleVersion,@com.fasterxml.jackson.annotation.JsonFormat(shape=com.fasterxml.jackson.annotation.JsonFormat.Shape.STRING) Instant calculatedAt,String factWatermark,

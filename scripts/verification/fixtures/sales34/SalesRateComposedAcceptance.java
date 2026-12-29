@@ -40,9 +40,9 @@ import static org.mockito.Mockito.*;
 
 /** 实际授权提供方、签名HTTP、真实签约/冻结/审核/过户事务；客户身份仅现有合成依赖替身。 */
 public final class SalesRateComposedAcceptance {
-    private static final ObjectMapper JSON=new ObjectMapper().findAndRegisterModules();
+    static final ObjectMapper JSON=new ObjectMapper().findAndRegisterModules();
     private static String nonce(){byte[] b=new byte[32];new SecureRandom().nextBytes(b);return Base64.getUrlEncoder().withoutPadding().encodeToString(b);}
-    private static String id(String prefix){return prefix+"-"+UUID.randomUUID();}
+    static String id(String prefix){return prefix+"-"+UUID.randomUUID();}
     private static MockHttpServletRequestBuilder signed(AuthAuthorizationRpcService auth,SalesRateAuthFixture fx,long actor,String method,String path,String content){
         URI uri=URI.create(path);String token=fx.token(actor);byte[] body=content.getBytes(StandardCharsets.UTF_8);
         long now=Instant.now().getEpochSecond();String hash=AuthzCanonicalHash.bodyHash(body);
@@ -58,7 +58,7 @@ public final class SalesRateComposedAcceptance {
         return builder;
     }
     private static int port()throws Exception{try(var s=new ServerSocket(0,1,InetAddress.getByName("::1"))){return s.getLocalPort();}}
-    private static final class NativeAuth implements AutoCloseable{
+    static final class NativeAuth implements AutoCloseable{
         final ServiceConfig<AuthAuthorizationRpcService> service;
         final ReferenceConfig<AuthAuthorizationRpcService> reference;
         final AuthAuthorizationRpcService auth;
@@ -88,7 +88,7 @@ public final class SalesRateComposedAcceptance {
         var response=mvc.perform(call).andReturn().getResponse();
         assertEquals(expected,response.getStatus(),response.getContentAsString());
     }
-    private static class Registration extends ListingSigningRegistrationTest {
+    static class Registration extends ListingSigningRegistrationTest {
         final SalesRateAuthFixture fx;final AuthAuthorizationRpcService auth;
         Registration(SalesRateAuthFixture f,AuthAuthorizationRpcService a){fx=f;auth=a;}
         @Override MockHttpServletRequestBuilder signedFor(String audience,byte[] body,List<String> ignoredPermissions,Map<String,Long> ignoredIds,
@@ -98,7 +98,7 @@ public final class SalesRateComposedAcceptance {
             return SalesRateComposedAcceptance.signed(auth,fx,Long.parseLong(actor),method.name(),path+extra,new String(body,StandardCharsets.UTF_8));
         }
     }
-    private static final class Flow implements AutoCloseable {
+    static final class Flow implements AutoCloseable {
         final SalesRateAuthFixture fx;final AuthAuthorizationRpcService auth; final Registration base;
         final JdbcTemplate j;final ListingCommissionRateService rates;final ListingCommissionTerms terms;
         final ListingCommissionService ledger;final ListingSalesEventOutbox outbox;
@@ -115,6 +115,7 @@ public final class SalesRateComposedAcceptance {
             install("20261215_listing_signing_collab_registration_day_store_origin");
             install("20261215_listing_signing_single_resubmission_day_store_origin");
             install("20261228_listing_commission_terms");install("20261228_listing_commission_ledger");
+            install("20261229_listing_commission_refunds"); // 当前新版净额投影依赖真实受管退款账。
             install("20261225_hr_local_partial_prepare");install("20261228_listing_hr_commission_handler");
             install("20261210_listing_signing_buyer_confirmation");install("20261210_listing_signing_seller_confirmation");
             installTable("20261222_listing_hr_case_storage","listing_hr_unsigned_signing_handler");
@@ -142,7 +143,11 @@ public final class SalesRateComposedAcceptance {
             reg.setSingleSigningResubmissionDayStore(new ListingSingleSigningResubmissionDayStoreProvenance(j,
                 auth::checkListingSingleSigningResubmissionDayStore,DAY,fx.dayKey.getPrivate(),keys,Clock.systemUTC()));
             // 这里无HR交接，使用既有佣金实际原侧来源的受控替身，不把此测试宣称为HR跨域验收。
-            ListingCommissionAuthority original=t->new ListingCommissionAuthority.Handler(t.originalActor(),t.originalBroker());
+            ListingCommissionAuthority original=new ListingCommissionAuthority(){
+                @Override public Handler currentHandler(Target t){return new Handler(t.originalActor(),t.originalBroker());}
+                // 仅本合成无HR前件的场景；实际中央HR另用独立真链验收。
+                @Override public Handler currentRefundHandler(Target t,boolean write){return currentHandler(t);}
+            };
             var commissionBeans=new StaticListableBeanFactory(Map.of("originalHandler",original));
             ledger=new ListingCommissionService(j,base.tx.getTransactionManager(),terms,
                 commissionBeans.getBeanProvider(ListingCommissionAuthority.class),commissionBeans.getBeanProvider(ListingCommissionManagerAuthority.class));
@@ -170,8 +175,8 @@ public final class SalesRateComposedAcceptance {
             dualHttp=controller(new ListingSigningCollaborationController(collab,null));
         }
         private ListingAuthorizationProperties props(){var p=new ListingAuthorizationProperties();p.setEnabled(true);p.setAuthorityPublicKeys(Map.of(KEY_ID,ServiceIdentityCrypto.encodePublicKey(fx.authority.getPublic())));return p;}
-        private MockMvc controller(Object... controllers){return MockMvcBuilders.standaloneSetup(controllers).setControllerAdvice(new AuthzRestExceptionHandler()).addFilters(new ListingAuthorizationIngressFilter(props())).build();}
-        private void install(String name)throws Exception{
+        MockMvc controller(Object... controllers){return MockMvcBuilders.standaloneSetup(controllers).setControllerAdvice(new AuthzRestExceptionHandler()).addFilters(new ListingAuthorizationIngressFilter(props())).build();}
+        void install(String name)throws Exception{
             String ddl=Files.readString(Path.of("../sql/migrations/"+name+".sql"));
             executeDdl(ddl);
         }
@@ -224,13 +229,16 @@ public final class SalesRateComposedAcceptance {
             assertEquals(1,count("listing_commission_rate_frozen"));assertEquals(1,count("listing_signing_registration"));assertEquals(1,count("listing_signing_primary_hold"));
         }
         void confirmComplete(JsonNode r,int buyer,int seller,String amount)throws Exception {
+            completeAt(r,buyer,seller,amount,"2026-12-02T09:00:00Z");
+        }
+        JsonNode completeAt(JsonNode r,int buyer,int seller,String amount,String actualTransferredAt)throws Exception {
             String signing=r.path("signingId").asText();var approve=base.approveTradeRehearsal(r);
             // 走当前公司待审材料及正式办结，不能用旧管理员测试夹具读取退回后/办结后已出队的当前视图。
             var scope=(com.bkanent.listing.config.ListingTransferReviewScopeProperties)ReflectionTestUtils.getField(base,"transferScope");
             scope.setCompletionEnabled(true);
             String reviewRoot="/listings/11/signing/registrations/"+signing;
             var submitEvidence=(MockHttpServletRequestBuilder)ReflectionTestUtils.invokeMethod(base,"transfer",r,approve,id("actual-evidence"),0L,
-                "合成真实过户依据","","2026-12-02T09:00:00Z",Long.toString(SELLER),List.of("listing.transfer.evidence.write.own"));
+                "合成真实过户依据","",actualTransferredAt,Long.toString(SELLER),List.of("listing.transfer.evidence.write.own"));
             accepted(signHttp,submitEvidence);
             var pending=get(signHttp,TRANSFER_REVIEW,reviewRoot+"/transfer-review/current");assertEquals("SUBMITTED",pending.path("status").asText());
             var complete=(MockHttpServletRequestBuilder)ReflectionTestUtils.invokeMethod(base,"completeTransfer",r,pending,id("actual-complete"),
@@ -245,7 +253,7 @@ public final class SalesRateComposedAcceptance {
                 assertEquals(0,expected.compareTo((BigDecimal)fee.get("amount_yuan")));
             }
             assertEquals(1,j.queryForObject("SELECT COUNT(*) FROM listing_sales_event_outbox WHERE event_kind='SIGNED' AND fact_ref=?",Integer.class,signing));
-            assertEquals(1,countEvent("TRANSFER_COMPLETED"));
+            assertEquals(1,countEvent("TRANSFER_COMPLETED"));return done;
         }
         int countEvent(String kind){return j.queryForObject("SELECT COUNT(*) FROM listing_sales_event_outbox WHERE event_kind=?",Integer.class,kind);}
         @Override public void close(){base.close();}

@@ -21,13 +21,17 @@ public final class ListingSalesEventOutbox {
     }
     public void append(Kind kind,String signing,String factRef,long recordedMs){
         if(!TransactionSynchronizationManager.isActualTransactionActive())throw new IllegalStateException("经营事件必须在原业务事务内");
-        var basis=facts.eventBasis(signing,kind==Kind.SIGNING_CORRECTED,kind==Kind.COMMISSION_CONFIRMED?factRef:null,kind==Kind.SOURCE_RECOVERED);
+        boolean refund=kind==Kind.COMMISSION_REFUNDED;
+        var basis=facts.eventBasis(signing,kind==Kind.SIGNING_CORRECTED,kind==Kind.COMMISSION_CONFIRMED?factRef:null,
+                kind==Kind.SOURCE_RECOVERED,refund?factRef:null);
         var months=new TreeSet<String>();
         if(basis!=null){
-            if(kind!=Kind.COMMISSION_CONFIRMED)addMonth(months,basis.signedAt());
+            if(kind!=Kind.COMMISSION_CONFIRMED&&!refund)addMonth(months,basis.signedAt());
             if(kind==Kind.SIGNING_CORRECTED)addMonth(months,basis.previousSignedAt());
-            if(Set.of(Kind.TRANSFER_COMPLETED,Kind.TRANSFER_VOIDED,Kind.COMMISSION_CONFIRMED,Kind.SOURCE_RECOVERED).contains(kind))addMonth(months,basis.completedAt());
+            if(Set.of(Kind.TRANSFER_COMPLETED,Kind.TRANSFER_VOIDED,Kind.COMMISSION_CONFIRMED,Kind.COMMISSION_REFUNDED,Kind.SOURCE_RECOVERED).contains(kind))addMonth(months,basis.completedAt());
         }
+        // 新退款确认必须具有原月份及原侧真实来源，否则整笔回滚；不接受确认成功却漏发回算待办。
+        if(refund&&(basis==null||months.size()!=1))throw new IllegalStateException("退款确认缺少原完成月来源");
         String eventId=SalesBusinessEvent.deterministicId(kind,factRef);
         // 旧资料缺公司或实际发生月时，保存明确阻塞记录，不用当前经办的公司或登记时间代替。
         if(basis==null||months.isEmpty()){

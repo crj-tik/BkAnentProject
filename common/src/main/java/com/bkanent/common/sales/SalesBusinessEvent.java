@@ -14,7 +14,7 @@ public final class SalesBusinessEvent {
     public static final int VERSION=1;
     public static final String TOPIC="bk-sales-business-events-v1";
     public static final String DOMAIN="listing-sales-business-event-v1";
-    public enum Kind { SIGNED,SIGNING_CORRECTED,CANCELLED,TERMINATED,TRANSFER_COMPLETED,TRANSFER_VOIDED,COMMISSION_CONFIRMED,SOURCE_RECOVERED }
+    public enum Kind { SIGNED,SIGNING_CORRECTED,CANCELLED,TERMINATED,TRANSFER_COMPLETED,TRANSFER_VOIDED,COMMISSION_CONFIRMED,COMMISSION_REFUNDED,SOURCE_RECOVERED }
     public record Event(int contractVersion,String eventId,Kind kind,long companyId,String factRef,
                         List<String> months,List<String> routingKeys,long recordedAtMs,String keyId,String signature) implements Serializable {
         public Event {
@@ -25,6 +25,8 @@ public final class SalesBusinessEvent {
             if(months.isEmpty()||months.size()>2||!months.equals(months.stream().distinct().sorted().toList())
                     ||routingKeys.isEmpty()||routingKeys.size()>8||!routingKeys.equals(routingKeys.stream().distinct().sorted().toList())
                     ||!routingKeys.contains(companyRoute(companyId)))throw invalid();
+            // 退款只能唤起单侧原完成月，不能沿旧资料覆盖未知路由广播整个公司各店。
+            if(kind==Kind.COMMISSION_REFUNDED&&(months.size()!=1||routingKeys.size()!=3||routingKeys.contains(allStoresRoute(companyId))))throw invalid();
             for(var month:months){
                 if(month==null||!month.matches("[1-9][0-9]{3}-(0[1-9]|1[0-2])"))throw invalid();
                 try{YearMonth.parse(month);}catch(RuntimeException bad){throw invalid();}

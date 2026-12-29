@@ -24,7 +24,7 @@ class SalesReportRefreshOrderTest {
     private static String uuid(String ref){return java.util.UUID.nameUUIDFromBytes(ref.getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();}
     private static SalesReportFacts.Reply facts(boolean cancelled,long observed) {
         String deal=uuid("deal");
-        var s=new SalesReportFacts.Side("BUYER",101L,701L,11L,21L,"NOT_COMPLETED",null,null,null,null,null,null,true);
+        var s=new SalesReportFacts.Side("BUYER",101L,701L,11L,21L,"NOT_COMPLETED",null,null,null,null,null,null,true,List.of());
         var f=new SalesReportFacts.Fact(deal,1L,cancelled?2L:1L,1L,
                 Instant.parse("2026-11-01T00:00:00Z").toEpochMilli(),"3200000.00",
                 cancelled?"CANCELLED":"PENDING_REVIEW",cancelled?"CANCELLED":"NONE",cancelled?uuid("cancel"):null,

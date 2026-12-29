@@ -64,7 +64,7 @@ class ReviewApplicationServiceTest {
     }
     void use(long id,long store,long org,long co,Set<String> perms){actor.set(new TrustedStoreScopePort.StoreScope(id,store,perms,3,co,org));}
     Snapshot publish(Key key,String watermark,Long count){
-        var values=new Calculated(new Metrics(count,count==null?null:"3000000.00",1L,"123.45"),null,null,
+        var values=new Calculated(new Metrics(count,count==null?null:"3000000.00",1L,"123.45","123.45","0.00","123.45"),null,null,
                 count==null?List.of("SOURCE_UNKNOWN"):List.of(),List.of());
         return reports.lock(key,()->reports.publish(key,null,watermark.repeat(64),Instant.now(),values));
     }
@@ -163,5 +163,41 @@ class ReviewApplicationServiceTest {
         var page=service.list(null,null,1);assertThat(page.nextCursor()).isNotBlank();
         use(99,23,11,4,management);
         assertThatThrownBy(()->service.list(null,page.nextCursor(),1)).hasMessage("INVALID_CURSOR");
+    }
+    @Test void oldGrossRuleReviewHistoryReadableButCurrentNeedsAuthorizedNetRuleReport()throws Exception{
+        var base=publish(key,"a",1L);
+        // 模拟系统升级前已经真实持久的旧金额口径，不调用当前源为旧数据补出净额。
+        var legacyJson=(com.fasterxml.jackson.databind.node.ObjectNode)mapper.valueToTree(base);
+        legacyJson.put("ruleVersion",1);
+        ((com.fasterxml.jackson.databind.node.ObjectNode)legacyJson.get("metrics"))
+                .remove(List.of("grossConfirmedCommissionYuan","confirmedRefundYuan","netConfirmedCommissionYuan"));
+        String raw=mapper.writeValueAsString(legacyJson);
+        jdbc.update("UPDATE business_sales_report_version SET rule_version=1,report_json=? WHERE scope_key=? AND version_no=1",raw,key.value());
+        var old=reports.version(key,1);assertThat(old.ruleVersion()).isEqualTo(1);assertThat(old.metrics().confirmedCommissionYuan()).isEqualTo("123.45");
+        assertThat(old.metrics().netConfirmedCommissionYuan()).isNull();
+        String datasetId="sales-report-v1:"+month+":"+old.reportId()+":1";
+        var oldFact=new ReviewFact(FactKind.SALES_REPORT,new SourceReference("platform-sales-report",old.reportId(),"1",old.calculatedAt(),
+                null,DataMode.REAL,datasetId,"CURRENT",old.factWatermark()),"旧规则已确认佣金 123.45 元",null,false,
+                Map.of("ruleVersion","1","confirmedCommissionYuan","123.45"));
+        var dataset=new ReviewDataset(datasetId,DataMode.REAL,old.calculatedAt(),Instant.parse("2026-10-31T16:00:00Z"),
+                Instant.parse("2026-11-30T16:00:00Z"),ZoneId.of("Asia/Shanghai"),List.of(oldFact));
+        var oldMatter=new ReviewMatter(UUID.randomUUID().toString(),23,17,datasetId,DataMode.REAL,MatterStatus.OPEN,1,Instant.now(),
+                new ReviewDiagnosis(List.of(oldFact.summary()),List.of(),List.of(),List.of()),List.of(oldFact),4L,11L,month,old.reportId(),1L,false);
+        new TransactionTemplate(tx).executeWithoutResult(st->repository.create(oldMatter,new ObservationCalculator().calculate(oldMatter.reviewId(),dataset)));
+        var source=new FormalReviewSource(reports);
+        assertThatThrownBy(()->source.latest(actor.get(),month)).isInstanceOf(ReviewDependencyException.class).hasMessage("Current report rule requires authorized refresh");
+        assertThatThrownBy(()->create(old,"old-rule-new-work")).isInstanceOf(ReviewDependencyException.class);
+        var pending=service.get(oldMatter.reviewId());assertThat(pending.status()).isEqualTo(MatterStatus.PLAN_PENDING_REVIEW);
+        assertThat(pending.evidence()).isEmpty();assertThat(service.diagnoses(oldMatter.reviewId())).hasSize(1);
+        assertThat(service.diagnoses(oldMatter.reviewId()).get(0).evidence()).containsExactly(oldFact);
+        var nextValues=new Calculated(new Metrics(1L,"3000000.00",1L,"100.00","123.45","23.45","100.00"),null,null,List.of(),List.of());
+        var latest=reports.lock(key,()->reports.publish(key,null,"c".repeat(64),Instant.now(),nextValues));
+        assertThat(latest.ruleVersion()).isEqualTo(2);
+        var revisited=service.refresh(oldMatter.reviewId(),pending.version(),latest.reportId(),latest.version(),"net-rule-refresh");
+        assertThat(revisited.evidence().get(0).attributes()).containsEntry("ruleVersion","2")
+                .containsEntry("grossConfirmedCommissionYuan","123.45").containsEntry("confirmedRefundYuan","23.45").containsEntry("netConfirmedCommissionYuan","100.00");
+        assertThat(revisited.evidence().get(0).summary()).contains("确认净佣金（元） 100.00");
+        assertThat(service.diagnoses(oldMatter.reviewId()).get(1).evidence()).containsExactly(oldFact);
+        assertThat(jdbc.queryForObject("SELECT report_json FROM business_sales_report_version WHERE scope_key=? AND version_no=1",String.class,key.value())).isEqualTo(raw);
     }
 }

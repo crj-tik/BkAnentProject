@@ -57,9 +57,9 @@ public final class ListingCommissionRateStoreAdmission {
                         ||!Long.valueOf(target.handlerBroker()).equals(handler.businessIdentities().get("BROKER"))
                         ||target.mode().own()&&(actor!=target.handlerActor()
                             ||!Long.valueOf(target.handlerBroker()).equals(c.businessIdentities().get("BROKER"))))throw denied();
-                var handlerStore=currentStore(target.handlerActor(),company,handler,at);
+                var handlerStore=currentStore(repository,target.handlerActor(),company,handler,at);
                 // 实际审批权限或已生效主管关系均触发直属上级审核；不以角色名臆测岗位。
-                var relation=activeRelation(target.handlerActor(),company,handlerStore.store(),at);
+                var relation=activeRelation(repository,target.handlerActor(),company,handlerStore.store(),at);
                 boolean special=handler.permissions().contains(REVIEW_STORE)||relation.active();
                 var mode=target.mode();
                 Store operatorProof=null;SupervisorBinding binding=null;
@@ -67,7 +67,7 @@ public final class ListingCommissionRateStoreAdmission {
                 long until=handlerStore.deadline();
                 if(mode.supervisor()){
                     if(!special||relation.exact()==null||relation.exact().supervisor()!=actor||actor==target.handlerActor())throw denied();
-                    var upper=currentOrg(actor,company,operator,at);
+                    var upper=currentOrg(repository,actor,company,operator,at);
                     requireOperatorOrg(c,upper);operatorProof=upper.store();
                     binding=supervisorBinding(target,handlerStore.store(),relation.exact(),upper);
                     reviewEligible=operator.permissions().contains(REVIEW_SUPERVISOR)&&signed(c,ingress,REVIEW_SUPERVISOR);
@@ -75,7 +75,7 @@ public final class ListingCommissionRateStoreAdmission {
                     until=Math.min(until,Math.min(relation.deadline(),upper.deadline()));
                 }else if(mode==Mode.FREEZE_CHECK){
                     // 原签约入口的真实操作人不一定是协作买侧经纪；原实际签约资格仍独立校验。
-                    var submitter=currentStore(actor,company,operator,at);
+                    var submitter=currentStore(repository,actor,company,operator,at);
                     requireOperatorStore(c,submitter.store());operatorProof=submitter.store();
                     Long submitterBroker=operator.businessIdentities().get("BROKER");
                     if(submitterBroker==null||submitterBroker<=0||!submitterBroker.equals(c.businessIdentities().get("BROKER")))throw denied();
@@ -89,18 +89,18 @@ public final class ListingCommissionRateStoreAdmission {
                         if(!special||relation.exact()==null||!approval.relationId().equals(relation.exact().id())
                                 ||approval.relationVersion()!=relation.exact().version()||approval.approverActor()!=relation.exact().supervisor()
                                 ||!approver.permissions().contains(REVIEW_SUPERVISOR))throw denied();
-                        var upper=currentOrg(approval.approverActor(),company,approver,at);
+                        var upper=currentOrg(repository,approval.approverActor(),company,approver,at);
                         binding=supervisorBinding(target,handlerStore.store(),relation.exact(),upper);
                         until=Math.min(until,Math.min(relation.deadline(),upper.deadline()));
                     }else{
                         if(special||!approver.permissions().contains(REVIEW_STORE))throw denied();
-                        var reviewer=currentStore(approval.approverActor(),company,approver,at);
+                        var reviewer=currentStore(repository,approval.approverActor(),company,approver,at);
                         if(!sameStore(reviewer.store(),handlerStore.store()))throw denied();
                         until=Math.min(until,reviewer.deadline());
                     }
                     reviewEligible=true;until=Math.min(until,submitter.deadline());
                 }else{
-                    var current=actor==target.handlerActor()?handlerStore:currentStore(actor,company,operator,at);
+                    var current=actor==target.handlerActor()?handlerStore:currentStore(repository,actor,company,operator,at);
                     operatorProof=current.store();requireOperatorStore(c,operatorProof);
                     if(!sameStore(operatorProof,handlerStore.store()))throw denied();
                     if(!mode.own()){
@@ -115,25 +115,25 @@ public final class ListingCommissionRateStoreAdmission {
         }
     }
 
-    private static boolean signed(AuthorizationContext context,AuthzResponse ingress,String code){
+    static boolean signed(AuthorizationContext context,AuthzResponse ingress,String code){
         return AuthzOperationPolicy.allows(code,context.allowedOperations(),ingress.snapshot().permissions());
     }
-    private static boolean sameStore(Store a,Store b){
+    static boolean sameStore(Store a,Store b){
         return a.organization()==b.organization()&&a.business()==b.business()&&a.mappingVersion()==b.mappingVersion();
     }
-    private static void requireOperatorStore(AuthorizationContext c,Store store){
+    static void requireOperatorStore(AuthorizationContext c,Store store){
         if(!Long.valueOf(store.organization()).equals(c.businessIdentities().get(AuthzContract.ORG_STORE_IDENTITY))
                 ||!Long.valueOf(store.business()).equals(c.businessIdentities().get("STORE")))throw denied();
     }
-    private static void requireOperatorOrg(AuthorizationContext c,CurrentOrg org){
+    static void requireOperatorOrg(AuthorizationContext c,CurrentOrg org){
         if(org.store()!=null)requireOperatorStore(c,org.store());
         else if(!Long.valueOf(org.organization()).equals(c.businessIdentities().get(AuthzContract.DEPARTMENT_IDENTITY)))throw denied();
     }
-    private record Relation(String id,long version,long supervisor,long org,long business,long membership,long mapping,
+    record Relation(String id,long version,long supervisor,long org,long business,long membership,long mapping,
             long validUntil,String kind,long configured,Long reviewed,Long reviewedAt,Boolean reviewApproved,
             long configRevision,Long reviewRevision,String configEvent,String reviewEvent,String proposalHash,boolean configAudited,boolean reviewAudited){}
-    private record RelationState(boolean active,Relation exact,long deadline){}
-    private RelationState activeRelation(long manager,long company,Store store,Instant now){
+    record RelationState(boolean active,Relation exact,long deadline){}
+    static RelationState activeRelation(AuthorizationRepository repository,long manager,long company,Store store,Instant now){
         var rows=repository.jdbc().query("""
             SELECT relation_id,relation_version,supervisor_user_id,store_org_id,store_business_id,
                 store_membership_id,store_mapping_version,valid_until_ms,operation_kind,configured_by,reviewed_by,reviewed_ms,
@@ -175,10 +175,10 @@ public final class ListingCommissionRateStoreAdmission {
         return new SupervisorBinding(relation.id(),relation.version(),target.handlerActor(),relation.supervisor(),
                 target.companyId(),store.organization(),upper.membership(),upper.organization(),upper.revision(),upper.type());
     }
-    private record CurrentOrg(long membership,long organization,long revision,String type,Store store,long deadline){}
+    record CurrentOrg(long membership,long organization,long revision,String type,Store store,long deadline){}
     private record Primary(long membership,long org,long revision,String type,long company,String status,String companyStatus,String companyType,
             Long rootParent,Instant until){}
-    private CurrentOrg currentOrg(long user,long company,EffectivePermissionService.Snapshot snapshot,Instant now){
+    static CurrentOrg currentOrg(AuthorizationRepository repository,long user,long company,EffectivePermissionService.Snapshot snapshot,Instant now){
         var at=Timestamp.from(now);var ids=snapshot.businessIdentities();
         var rows=repository.jdbc().query("""
             SELECT m.id,o.id AS org_id,o.revision,o.org_type,o.parent_id,o.status,c.status AS company_status,
@@ -198,7 +198,7 @@ public final class ListingCommissionRateStoreAdmission {
                 ||!"ACTIVE".equals(p.companyStatus())||!"COMPANY".equals(p.companyType())||p.rootParent()!=null
                 ||!"ACTIVE".equals(snapshot.status())||!Long.valueOf(company).equals(ids.get(AuthzContract.COMPANY_IDENTITY)))throw denied();
         if("STORE".equals(p.type())){
-            var store=currentStore(user,company,snapshot,now);
+            var store=currentStore(repository,user,company,snapshot,now);
             if(p.membership()!=store.store().membership()||p.org()!=store.store().organization()||p.revision()!=store.store().mappingVersion())throw denied();
             return new CurrentOrg(p.membership(),p.org(),p.revision(),p.type(),store.store(),store.deadline());
         }
@@ -222,10 +222,10 @@ public final class ListingCommissionRateStoreAdmission {
         if(next!=null)deadline=Math.min(deadline,next.toInstant().getEpochSecond());
         return new CurrentOrg(p.membership(),p.org(),p.revision(),p.type(),null,deadline);
     }
-    private record Current(Store store,long deadline){}
+    record Current(Store store,long deadline){}
     private record Member(long id,boolean primary,long org,long business,long revision,long company,String status,
             String companyStatus,String companyType,Long rootParent,Instant until){}
-    private Current currentStore(long user,long company,EffectivePermissionService.Snapshot snapshot,Instant now){
+    static Current currentStore(AuthorizationRepository repository,long user,long company,EffectivePermissionService.Snapshot snapshot,Instant now){
         var ids=snapshot.businessIdentities();
         Long org=ids.get(AuthzContract.ORG_STORE_IDENTITY),business=ids.get("STORE");
         if(org==null||org<=0||business==null||business<=0||!repository.hasUniqueCurrentStore(user,company,org,now))throw denied();

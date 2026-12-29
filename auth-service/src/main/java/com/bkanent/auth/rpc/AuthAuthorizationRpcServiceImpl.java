@@ -5,6 +5,7 @@ import com.bkanent.auth.authorization.EffectivePermissionService;
 import com.bkanent.auth.authorization.ListingRegistrationStoreAdmission;
 import com.bkanent.auth.authorization.ListingCommissionReviewStoreAdmission;
 import com.bkanent.auth.authorization.ListingCommissionRateStoreAdmission;
+import com.bkanent.auth.authorization.ListingCommissionRefundScopeAdmission;
 import com.bkanent.auth.authorization.SalesReportScopeAdmission;
 import com.bkanent.auth.authorization.ReviewAssigneeScopeAdmission;
 import com.bkanent.auth.config.AuthAuthorizationProperties;
@@ -504,6 +505,25 @@ public class AuthAuthorizationRpcServiceImpl implements AuthAuthorizationRpcServ
             return new ReviewAssigneeScopeAdmission(repository,authorityKeys,Map.of(proof.keyId(),callerKey),clock)
                     .verify(operation,original,credentialDigest,ingress,proof,properties.getResponseKeyId(),signingKey);
         } catch(AuthzException failure){throw failure;}
+        catch(RuntimeException unavailable){throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);}
+    }
+
+    @Override
+    public ListingCommissionRefundScopeReceipt checkListingCommissionRefundScope(ListingCommissionRefundScopeReceipt.Target target,
+            RequestBinding original,String credentialDigest,AuthzResponse ingress,CallerProof proof){
+        try{
+            require(target!=null&&proof!=null,AuthzErrorCode.AUTHENTICATION_REQUIRED);
+            var caller=properties.getTrustedCallers().get(proof.keyId());
+            // 退款只接受独立可信Listing用途；费率/旧异议能力不能替代任何退款权。
+            require(caller!=null&&!caller.getPublicKey().isBlank()&&ListingCommissionRefundScopeReceipt.CALLER.equals(caller.getService())
+                    &&caller.getAudiences().contains(ListingCommissionRefundScopeReceipt.CALLER)
+                    &&caller.getOperations().contains(ListingCommissionRefundScopeReceipt.RPC.name())
+                    &&caller.getPermissionCodes().contains(target.operation()),AuthzErrorCode.PERMISSION_DENIED);
+            var callerKey=ServiceIdentityCrypto.decodePublicKey(caller.getPublicKey());
+            require(!authorityKeys.containsValue(callerKey),AuthzErrorCode.PERMISSION_DENIED);
+            return new ListingCommissionRefundScopeAdmission(repository,authorityKeys,Map.of(proof.keyId(),callerKey),clock)
+                    .verify(target,original,credentialDigest,ingress,proof,properties.getResponseKeyId(),signingKey);
+        }catch(AuthzException failure){throw failure;}
         catch(RuntimeException unavailable){throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);}
     }
 

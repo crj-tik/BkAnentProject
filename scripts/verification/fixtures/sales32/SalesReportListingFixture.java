@@ -10,6 +10,7 @@ import org.apache.rocketmq.common.message.Message;
 import java.util.function.Function;
 import com.bkanent.listing.config.ListingAuthorizationProperties;
 import com.bkanent.listing.controller.ListingCommissionController;
+import com.bkanent.listing.controller.ListingCommissionRefundController;
 import com.bkanent.listing.rpc.ListingSalesFactsRpcServiceImpl;
 import com.bkanent.listing.rag.ListingAuthorizationIngressFilter;
 import org.springframework.beans.factory.support.StaticListableBeanFactory;
@@ -37,6 +38,8 @@ public final class SalesReportListingFixture implements AutoCloseable{
     public final KeyPair keys;
     public final ListingSalesFactsRpcServiceImpl provider;
     public final MockMvc feeHttp;
+    public final MockMvc refundHttp;
+    public static final long REFUND_REVIEWER=121;
     private final ListingCommissionTerms terms;
     private final ListingCommissionService ledger;
     private final ListingSalesEventOutbox outbox;
@@ -103,7 +106,7 @@ public final class SalesReportListingFixture implements AutoCloseable{
         j.execute(Files.readString(Path.of("../sql/migrations/20261215_listing_signing_collab_registration_day_store_origin.sql"))
             .replace(" CHARACTER SET ascii COLLATE ascii_bin","").replaceAll(" ENGINE=InnoDB[^;]*","")
             .replaceAll("(?m)^\\s*CONSTRAINT fk_collab_register_day_.*?,\\s*$",""));
-        for(String file:List.of("20261228_listing_commission_terms","20261228_listing_commission_ledger","20261216_listing_completed_transfer_void","20261228_listing_sales_report_projection","20261228_listing_sales_event_outbox","20261228_listing_sales_company_recovery")){
+        for(String file:List.of("20261228_listing_commission_terms","20261228_listing_commission_ledger","20261229_listing_commission_refunds","20261216_listing_completed_transfer_void","20261228_listing_sales_report_projection","20261228_listing_sales_event_outbox","20261228_listing_sales_company_recovery")){
             var ddl=Files.readString(Path.of("../sql/migrations/"+file+".sql")).replace(" CHARACTER SET ascii COLLATE ascii_bin","").replaceAll(" ENGINE=InnoDB[^;]*","");
             for(String statement:ddl.split(";(?=\\n|$)"))if(!statement.isBlank())j.execute(statement);
         }
@@ -123,6 +126,28 @@ public final class SalesReportListingFixture implements AutoCloseable{
         provider=new ListingSalesFactsRpcServiceImpl(facts,authProps,ServiceIdentityCrypto.encodePublicKey(platform.getPublic()),"sales32-listing",keyFile.toString());
         ReflectionTestUtils.setField(provider,"projectionEnabled",true);
         feeHttp=MockMvcBuilders.standaloneSetup(new ListingCommissionController(ledger))
+            .setControllerAdvice(new AuthzRestExceptionHandler()).addFilters(new ListingAuthorizationIngressFilter(authProps)).build();
+        // 退款额外资格使用受控短签源：实际 Auth 网关仍解析真实 H2 明确角色；真实新 Auth RPC 单独组合验收。
+        var caller=KeyPairGenerator.getInstance("Ed25519").generateKeyPair();var clock=Clock.systemUTC();
+        var refundAdapter=new ListingCommissionRefundAuthClient((target,original,credential,authorization,proof)->{
+            long actor=Long.parseLong(authorization.context().actorId());
+            if(target.handlerActor()!=BUYER||target.handlerBroker()!=BUYER_BROKER||target.companyId()!=COMPANY
+                    ||target.mode().own()&&actor!=BUYER||!target.mode().own()&&actor!=REFUND_REVIEWER)
+                throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+            var ids=authorization.context().businessIdentities();
+            if(!Objects.equals(ids.get(AuthzContract.ORG_STORE_IDENTITY),STORE_C)||!Objects.equals(ids.get("STORE"),BUSINESS_C))
+                throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+            var handlerStore=new ListingRegistrationDayStoreReceipt.Store(301,STORE_C,BUSINESS_C,1);
+            var operatorStore=target.mode().own()?handlerStore:new ListingRegistrationDayStoreReceipt.Store(actor,STORE_C,BUSINESS_C,1);
+            return ListingCommissionRefundScopeReceipt.issue(target,authorization,original,proof,actor,COMPANY,handlerStore,operatorStore,
+                    !target.mode().own(),clock.instant(),proof.expiresAtEpochSecond(),"sales32-auth",auth.getPrivate());
+        },"sales35-controlled-refund-caller",caller.getPrivate(),Map.of("sales32-auth",auth.getPublic()),clock);
+        beans.addBean("controlledRefundAuthority",refundAdapter);
+        // 明确隔离模拟外部只读核实，真实退款服务登记入口在核实后自动确认；测试不执行真实付款。
+        beans.addBean("isolatedRefundVerification",new ListingCommissionRefundVerification.IsolatedSimulation(clock));
+        var refunds=new ListingCommissionRefundService(j,manager,ledger,beans.getBeanProvider(ListingCommissionRefundAuthority.class),outbox,
+                beans.getBeanProvider(ListingCommissionRefundVerification.class));
+        refundHttp=MockMvcBuilders.standaloneSetup(new ListingCommissionRefundController(refunds))
             .setControllerAdvice(new AuthzRestExceptionHandler()).addFilters(new ListingAuthorizationIngressFilter(authProps)).build();
     }
     private static String id(){return UUID.randomUUID().toString();}

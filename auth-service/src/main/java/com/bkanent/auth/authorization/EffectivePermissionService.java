@@ -42,7 +42,11 @@ public final class EffectivePermissionService {
             "listing.commission.rate.read.own","listing.commission.rate.request.own",
             "listing.commission.rate.read.store","listing.commission.rate.review.store",
             "listing.commission.rate.read.supervisor","listing.commission.rate.review.supervisor",
-            "auth.commission.rate.supervisor.configure","auth.commission.rate.supervisor.review");
+            "auth.commission.rate.supervisor.configure","auth.commission.rate.supervisor.review",
+            // 退款五权仅按独立角色显式授予，自动外验不是用户操作权限。
+            "listing.commission.refund.read.own","listing.commission.refund.request.own",
+            "listing.commission.refund.register.own","listing.commission.refund.read.store",
+            "listing.commission.refund.review.store");
 
     public static boolean requiresExplicitGrant(String operation) {
         return operation != null && (EXPLICIT_GRANT_OPERATIONS.contains(operation)

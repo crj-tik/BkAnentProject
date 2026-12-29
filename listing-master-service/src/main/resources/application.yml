@@ -59,6 +59,9 @@ listing:
     projection-enabled: ${LISTING_SALES_REPORT_PROJECTION_ENABLED:false}
     platform-public-key: ${PLATFORM_SALES_AUTH_PUBLIC_KEY:}
   commission:
+    refund:
+      auth-key-id: ${LISTING_COMMISSION_REFUND_AUTH_KEY_ID:listing-commission-refund-current}
+      auth-private-key-file: ${LISTING_COMMISSION_REFUND_AUTH_PRIVATE_KEY_FILE:}
     rate:
       auth-key-id: ${LISTING_COMMISSION_RATE_AUTH_KEY_ID:listing-commission-rate-current}
       auth-private-key-file: ${LISTING_COMMISSION_RATE_AUTH_PRIVATE_KEY_FILE:}

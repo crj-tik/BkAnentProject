@@ -1,0 +1,13 @@
+# 仅目标环境真实退款授权、受管迁移及原佣金证据验齐后显式叠加。
+# 不自动生成凭据、不调用外部财务或支付；独立私钥仅只读挂载给 Listing。
+services:
+  listing-master-service:
+    volumes:
+      - type: bind
+        source: ${LISTING_COMMISSION_REFUND_AUTH_HOST_PRIVATE_KEY_FILE:?Explicit commission refund signing key file required}
+        target: /run/secrets/listing-commission-refund.pem
+        read_only: true
+        bind:
+          create_host_path: false
+    environment:
+      LISTING_COMMISSION_REFUND_AUTH_PRIVATE_KEY_FILE: /run/secrets/listing-commission-refund.pem

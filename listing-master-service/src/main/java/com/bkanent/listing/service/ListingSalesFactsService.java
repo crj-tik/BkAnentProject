@@ -272,7 +272,7 @@ public final class ListingSalesFactsService {
 
     /** 事件与报告共用同一个原归属证据读取；不能把当前办理人当历史贡献者。 */
     record EventBasis(long company,Long signedAt,Long previousSignedAt,Long completedAt,List<String> routingKeys){}
-    EventBasis eventBasis(String signing,boolean correction,String commissionConfirmation,boolean recovery){
+    EventBasis eventBasis(String signing,boolean correction,String commissionConfirmation,boolean recovery,String refundConfirmation){
         var companies=jdbc.query("SELECT registered_company_id FROM listing_signing_registration WHERE signing_id=?", (rs,n)->rs.getObject(1,Long.class),signing);
         if(companies.size()!=1)throw inconsistent();
         Long company=companies.get(0);
@@ -291,6 +291,13 @@ public final class ListingSalesFactsService {
                 AND a.company_id=s.company_id AND a.data_hash=s.data_hash AND a.resulting_version=s.version_no AND s.status='CONFIRMED'
                 """,String.class,commissionConfirmation,signing,company);
             if(sides.size()!=1)throw inconsistent();commissionSide=sides.get(0);
+        }
+        if(refundConfirmation!=null){
+            if(commissionConfirmation!=null||correction||recovery||!r.completionExact())throw inconsistent();
+            commissionSide=ListingCommissionRefundService.confirmedRefundFeeSide(jdbc,signing,refundConfirmation);
+            String exactSide=commissionSide;
+            // 确认退款只允许可信原侧路由，禁止缺归属时广播未证实店范围。
+            if(!a.complete()||exactSide==null||a.parties().stream().filter(p->exactSide.equals(p.side())&&p.known()).count()!=1)throw inconsistent();
         }
         for(var party:a.parties()){
             if(commissionSide!=null&&!commissionSide.equals(party.side()))continue;
@@ -370,9 +377,13 @@ public final class ListingSalesFactsService {
             if(!visible.contains(side))continue;
             String commission=c!=null?c.status():r.completion()==null?NOT_COMPLETED:UNKNOWN;
             if(completedRelevant&&UNKNOWN.equals(commission))reasons.add("CONFIRMED_COMMISSION_SOURCE_UNKNOWN");
+            // 退款引用只投影至归属的原完成月，其他月份禁止因退款改变实际签约贡献。
+            var refunds=completedRelevant&&"CONFIRMED".equals(commission)
+                    ?ListingCommissionService.reportRefundRefs(jdbc,c.id(),c.dataHash(),c.version(),new BigDecimal(c.confirmedAmount()),c.confirmedAt())
+                    :List.<SalesReportFacts.RefundRef>of();
             out.add(new Side(side.side(),side.actor(),side.broker(),side.storeOrg(),side.storeBusiness(),commission,
                     c==null?null:c.id(),c==null?null:c.version(),c==null?null:c.confirmedAmount(),
-                    c==null?null:c.confirmedAt(),c==null?null:c.confirmationRef(),c==null?null:c.dataHash(),side.known()));
+                    c==null?null:c.confirmedAt(),c==null?null:c.confirmationRef(),c==null?null:c.dataHash(),side.known(),refunds));
         }
         if(completedRelevant&&(source.parties().isEmpty()||!completionKnown))reasons.add("CONFIRMED_COMMISSION_SOURCE_UNKNOWN");
         return new Fact(r.signing(),r.listing(),r.revision(),r.factsRevision(),signedKnown?r.signedAt():null,

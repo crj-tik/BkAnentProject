@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:bkanent:domain:commission-facts:2.0",
   "title": "交易完成生成佣金与经纪人确认契约草案",
-  "description": "2026-12-12 问答修订，2026-12-14 整理；LR-452、KI-404。2026-12-28 销售3.4费率四定义已替换为现行HTTP命令及回执；其余未实施定义仍属规划。替代1.0逐笔到账草案；根oneOf只校验服务端输出，写入须选择独立命令定义。使用现有共同A2A信封，身份/归属/当前状态/版本/计算/余额和幂等均由服务端核验。",
+  "description": "2026-12-12 问答修订，2026-12-14 整理；LR-452、KI-404。2026-12-28 销售3.4费率四定义已替换为现行HTTP命令及回执；其余未实施定义仍属规划。替代1.0逐笔到账草案；根oneOf只校验服务端输出，写入须选择独立命令定义。使用现有共同A2A信封，身份/归属/当前状态/版本/计算/余额和幂等均由服务端核验。 2026-12-29销售3.5退款定义按现行最小HTTP替换，取消第二人工确认。",
   "oneOf": [
     {
       "$ref": "#/$defs/CommissionTerms"
@@ -27,9 +27,6 @@
     },
     {
       "$ref": "#/$defs/RefundDecisionReceipt"
-    },
-    {
-      "$ref": "#/$defs/PendingActualRefund"
     },
     {
       "$ref": "#/$defs/ConfirmedActualRefund"
@@ -634,34 +631,52 @@
       "type": "object",
       "additionalProperties": false,
       "required": [
-        "dealId",
-        "commissionId",
+        "requestId",
         "expectedCommissionVersion",
+        "commissionDataHash",
+        "dealId",
         "feeSide",
         "requestedAmountYuan",
         "reason"
       ],
       "properties": {
-        "dealId": {
-          "$ref": "#/$defs/Id"
-        },
-        "commissionId": {
-          "$ref": "#/$defs/Id"
+        "requestId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$"
         },
         "expectedCommissionVersion": {
-          "$ref": "#/$defs/Version"
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9223372036854775806
+        },
+        "commissionDataHash": {
+          "$ref": "#/$defs/Hash"
+        },
+        "dealId": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
         },
         "feeSide": {
           "$ref": "#/$defs/FeeSide"
         },
         "requestedAmountYuan": {
-          "$ref": "#/$defs/PositiveAmountYuan"
+          "allOf": [
+            {
+              "$ref": "#/$defs/PositiveAmountYuan"
+            },
+            {
+              "pattern": "^(0|[1-9][0-9]{0,17})\\.[0-9]{2}$"
+            }
+          ]
         },
         "reason": {
-          "$ref": "#/$defs/Reason"
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500,
+          "pattern": "\\S"
         }
       },
-      "description": "对应侧经纪人申请例外退款，关联原已确认佣金；本申请不代表审批、实退或业绩扣减。"
+      "description": "现行正式作废后本人退款申请HTTP，commissionId由路径确定。"
     },
     "SubmittedVoidRefundRequest": {
       "type": "object",
@@ -669,66 +684,73 @@
       "required": [
         "kind",
         "refundRequestId",
-        "version",
-        "dealId",
-        "commissionId",
-        "feeSide",
-        "requestedAmountYuan",
-        "reason",
-        "requestedByUserId",
-        "requestedAt",
-        "status"
+        "refundId",
+        "decisionId",
+        "reviewedVersion",
+        "resultingVersion",
+        "factHash",
+        "status",
+        "operatorUserId",
+        "decidedAt"
       ],
       "properties": {
         "kind": {
-          "const": "VOID_REFUND_REQUEST_SUBMITTED"
+          "const": "REFUND_REQUESTED"
         },
         "refundRequestId": {
-          "$ref": "#/$defs/Id"
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
         },
-        "version": {
-          "$ref": "#/$defs/Version"
+        "refundId": {
+          "type": "null"
         },
-        "dealId": {
-          "$ref": "#/$defs/Id"
+        "decisionId": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
         },
-        "commissionId": {
-          "$ref": "#/$defs/Id"
+        "reviewedVersion": {
+          "const": 0
         },
-        "feeSide": {
-          "$ref": "#/$defs/FeeSide"
+        "resultingVersion": {
+          "const": 1
         },
-        "requestedAmountYuan": {
-          "$ref": "#/$defs/PositiveAmountYuan"
-        },
-        "reason": {
-          "$ref": "#/$defs/Reason"
-        },
-        "requestedByUserId": {
-          "$ref": "#/$defs/UserId"
-        },
-        "requestedAt": {
-          "$ref": "#/$defs/Timestamp"
+        "factHash": {
+          "$ref": "#/$defs/Hash"
         },
         "status": {
           "const": "PENDING_STORE_MANAGER"
+        },
+        "operatorUserId": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*$"
+        },
+        "decidedAt": {
+          "$ref": "#/$defs/Timestamp"
         }
-      }
+      },
+      "description": "现行原退款申请动作回执。"
     },
     "RefundDecisionInput": {
       "type": "object",
       "additionalProperties": false,
       "required": [
-        "refundRequestId",
+        "requestId",
         "expectedVersion",
+        "refundRequestHash",
         "decision"
       ],
       "properties": {
-        "refundRequestId": {
-          "$ref": "#/$defs/Id"
+        "requestId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$"
         },
         "expectedVersion": {
-          "$ref": "#/$defs/Version"
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9223372036854775806
+        },
+        "refundRequestHash": {
+          "$ref": "#/$defs/Hash"
         },
         "decision": {
           "enum": [
@@ -737,9 +759,20 @@
           ]
         },
         "reason": {
-          "$ref": "#/$defs/Reason"
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 500,
+              "pattern": "\\S"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
+      "description": "实际店经理仅初审，refundRequestId由路径确定；拒绝原因必填。",
       "allOf": [
         {
           "if": {
@@ -747,15 +780,20 @@
               "decision": {
                 "const": "REJECT"
               }
-            },
-            "required": [
-              "decision"
-            ]
+            }
           },
           "then": {
             "required": [
               "reason"
-            ]
+            ],
+            "properties": {
+              "reason": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 500,
+                "pattern": "\\S"
+              }
+            }
           }
         }
       ]
@@ -765,58 +803,80 @@
       "additionalProperties": false,
       "required": [
         "kind",
-        "decisionId",
         "refundRequestId",
+        "refundId",
+        "decisionId",
         "reviewedVersion",
-        "decision",
-        "decidedByUserId",
+        "resultingVersion",
+        "factHash",
+        "status",
+        "operatorUserId",
         "decidedAt"
       ],
       "properties": {
         "kind": {
-          "const": "VOID_REFUND_REQUEST_DECIDED"
-        },
-        "decisionId": {
-          "$ref": "#/$defs/Id"
-        },
-        "refundRequestId": {
-          "$ref": "#/$defs/Id"
-        },
-        "reviewedVersion": {
-          "$ref": "#/$defs/Version"
-        },
-        "decision": {
           "enum": [
-            "APPROVE",
-            "REJECT"
+            "REFUND_APPROVED",
+            "REFUND_REJECTED"
           ]
         },
-        "decidedByUserId": {
-          "$ref": "#/$defs/UserId"
+        "refundRequestId": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "refundId": {
+          "type": "null"
+        },
+        "decisionId": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "reviewedVersion": {
+          "const": 1
+        },
+        "resultingVersion": {
+          "const": 2
+        },
+        "factHash": {
+          "$ref": "#/$defs/Hash"
+        },
+        "status": {
+          "enum": [
+            "APPROVED",
+            "REJECTED"
+          ]
+        },
+        "operatorUserId": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*$"
         },
         "decidedAt": {
           "$ref": "#/$defs/Timestamp"
-        },
-        "reason": {
-          "$ref": "#/$defs/Reason"
         }
       },
+      "description": "原经理初审回执，不代表实退确认。",
       "allOf": [
         {
           "if": {
             "properties": {
-              "decision": {
-                "const": "REJECT"
+              "kind": {
+                "const": "REFUND_APPROVED"
               }
-            },
-            "required": [
-              "decision"
-            ]
+            }
           },
           "then": {
-            "required": [
-              "reason"
-            ]
+            "properties": {
+              "status": {
+                "const": "APPROVED"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "status": {
+                "const": "REJECTED"
+              }
+            }
           }
         }
       ]
@@ -825,181 +885,112 @@
       "type": "object",
       "additionalProperties": false,
       "required": [
-        "refundRequestId",
+        "requestId",
+        "expectedVersion",
         "refundApprovalId",
-        "commissionId",
         "expectedCommissionVersion",
         "amountYuan",
         "refundedAt",
         "evidenceRef"
       ],
       "properties": {
-        "refundRequestId": {
-          "$ref": "#/$defs/Id"
+        "requestId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$"
+        },
+        "expectedVersion": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9223372036854775806
         },
         "refundApprovalId": {
-          "$ref": "#/$defs/Id"
-        },
-        "commissionId": {
-          "$ref": "#/$defs/Id"
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
         },
         "expectedCommissionVersion": {
-          "$ref": "#/$defs/Version"
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9223372036854775806
         },
         "amountYuan": {
-          "$ref": "#/$defs/PositiveAmountYuan"
+          "allOf": [
+            {
+              "$ref": "#/$defs/PositiveAmountYuan"
+            },
+            {
+              "pattern": "^(0|[1-9][0-9]{0,17})\\.[0-9]{2}$"
+            }
+          ]
         },
         "refundedAt": {
-          "$ref": "#/$defs/Timestamp"
+          "allOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-9]{2})$"
+            }
+          ]
         },
         "evidenceRef": {
-          "$ref": "#/$defs/Id"
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
         }
       },
-      "description": "只登记已实际退回的一笔金额；经理确认后才生效。不得用于逐笔收款、费率修改或自行确认。"
+      "description": "获批本人现行actual HTTP；同一次登记在合法只读核实通过时直接原事务确认，不接受客户端自称已确认或人工确认字段。"
     },
-    "ActualRefundData": {
-      "type": "object",
-      "required": [
-        "refundId",
-        "version",
-        "refundRequestId",
-        "refundApprovalId",
-        "dealId",
-        "commissionId",
-        "feeSide",
-        "amountYuan",
-        "refundedAt",
-        "registeredAt",
-        "registeredByUserId",
-        "evidenceRef",
-        "refundDataHash",
-        "performanceMonth"
-      ],
-      "properties": {
-        "refundId": {
-          "$ref": "#/$defs/Id"
-        },
-        "version": {
-          "$ref": "#/$defs/Version"
-        },
-        "refundRequestId": {
-          "$ref": "#/$defs/Id"
-        },
-        "refundApprovalId": {
-          "$ref": "#/$defs/Id"
-        },
-        "dealId": {
-          "$ref": "#/$defs/Id"
-        },
-        "commissionId": {
-          "$ref": "#/$defs/Id"
-        },
-        "feeSide": {
-          "$ref": "#/$defs/FeeSide"
-        },
-        "amountYuan": {
-          "$ref": "#/$defs/PositiveAmountYuan"
-        },
-        "refundedAt": {
-          "$ref": "#/$defs/Timestamp"
-        },
-        "registeredAt": {
-          "$ref": "#/$defs/Timestamp"
-        },
-        "registeredByUserId": {
-          "$ref": "#/$defs/UserId"
-        },
-        "evidenceRef": {
-          "$ref": "#/$defs/Id"
-        },
-        "refundDataHash": {
-          "$ref": "#/$defs/Hash"
-        },
-        "performanceMonth": {
-          "$ref": "#/$defs/Month"
-        }
-      },
-      "description": "实退事实与登记时间分离，业绩月份解析自原佣金完成月，不是实退月。"
-    },
-    "PendingActualRefund": {
-      "allOf": [
-        {
-          "$ref": "#/$defs/ActualRefundData"
-        }
-      ],
-      "type": "object",
-      "unevaluatedProperties": false,
-      "required": [
-        "kind",
-        "status"
-      ],
-      "properties": {
-        "kind": {
-          "const": "ACTUAL_REFUND_REGISTERED"
-        },
-        "status": {
-          "const": "PENDING_STORE_MANAGER_CONFIRMATION"
-        }
-      }
-    },
-    "ActualRefundConfirmationInput": {
+    "ConfirmedActualRefund": {
       "type": "object",
       "additionalProperties": false,
       "required": [
-        "refundId",
-        "expectedVersion",
-        "refundDataHash",
-        "confirmDecision"
-      ],
-      "properties": {
-        "refundId": {
-          "$ref": "#/$defs/Id"
-        },
-        "expectedVersion": {
-          "$ref": "#/$defs/Version"
-        },
-        "refundDataHash": {
-          "$ref": "#/$defs/Hash"
-        },
-        "confirmDecision": {
-          "const": true
-        }
-      }
-    },
-    "ConfirmedActualRefund": {
-      "allOf": [
-        {
-          "$ref": "#/$defs/ActualRefundData"
-        }
-      ],
-      "type": "object",
-      "unevaluatedProperties": false,
-      "required": [
         "kind",
+        "refundRequestId",
+        "refundId",
+        "decisionId",
+        "reviewedVersion",
+        "resultingVersion",
+        "factHash",
         "status",
-        "confirmationId",
-        "confirmedByUserId",
-        "confirmedAt"
+        "operatorUserId",
+        "decidedAt"
       ],
       "properties": {
         "kind": {
           "const": "ACTUAL_REFUND_CONFIRMED"
         },
+        "refundRequestId": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "refundId": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "decisionId": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "reviewedVersion": {
+          "const": 2
+        },
+        "resultingVersion": {
+          "const": 3
+        },
+        "factHash": {
+          "$ref": "#/$defs/Hash"
+        },
         "status": {
           "const": "CONFIRMED"
         },
-        "confirmationId": {
-          "$ref": "#/$defs/Id"
+        "operatorUserId": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*$"
         },
-        "confirmedByUserId": {
-          "$ref": "#/$defs/UserId"
-        },
-        "confirmedAt": {
+        "decidedAt": {
           "$ref": "#/$defs/Timestamp"
         }
       },
-      "description": "同侧门店经理确认并在锁内核累计余额；生成原完成月刷新事件，不在实退月重复扣减。"
+      "description": "现行一次实际登记和独立外部核实站内确认动作回执。operator为查询触发经纪而非人工实退审核者；独立核实来源/摘要在服务端原记录。"
     },
     "PerformanceReportMetadata": {
       "type": "object",

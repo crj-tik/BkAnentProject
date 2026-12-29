@@ -19,8 +19,7 @@
 | `CommissionIssueInput` / `CommissionIssueReceipt` | 对生成金额有异议时保持待确认，经理核查原事实，不能借异议改签约后费率 |
 | `VoidRefundRequestInput` / `SubmittedVoidRefundRequest` | 对应侧经纪人说明原因、原确认佣金及拟退金额；申请不代表批准、退款或扣业绩 |
 | `RefundDecisionInput` / `RefundDecisionReceipt` | 该侧所属门店经理审批精确退款申请；拒绝必须给非空理由，批准本身不扣业绩 |
-| `ActualRefundRegistrationInput` / `PendingActualRefund` | 实际退回后登记金额、真实退回时间及依据，与登记时间分开，等待经理确认 |
-| `ActualRefundConfirmationInput` / `ConfirmedActualRefund` | 经理确认所审版本/摘要，锁内核累计退款余额；成功后刷新原完成月净佣金，不在退款月重复扣 |
+| `ActualRefundRegistrationInput` / `ConfirmedActualRefund` | 本人获批后同一实际登记接口附原审批、精确版本、退款独立编号、金额及实际退回时间；只读外部核实合法响应直接生成版本3确认，失败保持批准不扣并可同键重试，已确认原键重放不再查询；无第二人工确认或支付指令 |
 | `PerformanceReportMetadata` | 报告标识/版本、业务月份、统计时间、规则/事实水位和前版引用；刷新保留旧版本 |
 | `ExternalFinanceConfirmationCandidate` | 仅扩展预留，不在根输出或本期命令分支；不能凭自报财务确认入账 |
 
@@ -45,11 +44,15 @@ Schema 只校验结构；下列条件须在服务端事务及当前授权下核�
 - 只读 Plan 逐侧包含 DEFAULT/PENDING/APPROVED/REJECTED/STALE/FROZEN、精确 proposalId/hash/version、实际本人历史及动作门禁。已批准本地计划可准备提交，不替代最后签约事务中实时短签验证；关系/授权/门店变化可导致最终拒绝。默认从未提报两侧时旧资格的 `commissionRateReady=true`、`commissionRatePlanHash=null`；已提报仅以服务端当前准确摘要发起原签约，保存原提交摘要供同键重放。禁止新调用将前端自算或最新版本代入已落库的旧原键。
 - Auth 沿现行管理端 raw DTO：`GET /auth/authorization/commission-rate-supervisors/v1`、`GET .../candidates/v1`、`GET .../{relationId}/v1`、`POST .../v1`、`POST .../{relationId}/review/v1`。明确原请求 ID/预期关系版本/摘要，独立有权配置与第二人复核，ASSIGN或REVOKE；仅实际有效生效关系授予本次审阅范围，独立角色码不默认授予。具体治理历史与门槛见本轮验收文档，未部署也不新增五层组织模型。
 
+### 当前 3.5 最小退款 HTTP 边界
+
+只接受已正式作废、原侧真实已确认佣金。本人真实现行经纪通过 `GET /listings/commissions/{commissionId}/refunds/v1`、`POST .../refunds/requests/v1`、`GET /listings/commission-refunds/mine/v1`、`GET /listings/commission-refunds/{refundRequestId}/v1`；实际店经理独立 `GET .../store/v1`、`GET .../{refundRequestId}/store/v1`、`POST .../{refundRequestId}/decision/v1` 仅初审；获准本人 `POST .../{refundRequestId}/actual/v1` 同一请求触发只读外部核实，成功直接原事务确认版本3。服务端以真实身份、原佣金/原侧版本摘要、独立实际凭证、余额及核实响应为准，客户端不得自称核实/确认人或写金额以外的业绩字段。只有五个独立角色许可：本人read/request/register和实际店read/review，不添加主管或人工确认。当前无外部系统，隔离模拟合法查询统一核实；正式无适配器拒新确认，不接支付、不上传强制原件。报告规则2当前净额、旧版本1历史保留；当前Agent跨域退款缺真实签入桥，按既有独立授权门禁，不能伪造Gateway。
+
 ### 状态、归期与可靠事件
 
 - 正式发起签约先锁当前费用及两侧关系，费率审批与发起竞争同一版本；发起后拒绝迟到审批修改费用。仅从未提报一侧默认免额外审批，不等于免签约审核；已有调费恢复默认亦必须精确新版本获批。
 - 权威完成事件按 `(dealId, feeSide)` 唯一生成佣金；经纪人确认后发出原完成月报告刷新事件。重复事件或写成功回执丢失按原事实恢复，不再生成一笔。
-- 佣金异议保持未确认，退款申请为 `PENDING_STORE_MANAGER → APPROVE/REJECT`；实际退款另为 `PENDING_STORE_MANAGER_CONFIRMATION → CONFIRMED`。申请/批准不扣，确认实退才扣。拒绝、冲突和依赖失败不当成已确认。
+- 佣金异议保持未确认，退款申请为 `PENDING_STORE_MANAGER → APPROVED/REJECTED`；获批同一实际登记＋独立外部核实成功直接成为 `CONFIRMED`，无额外人工确认。申请/批准不扣，合法核实后站内确认才扣。拒绝、冲突和依赖失败不当成已确认。
 - 报告分列签约套数/总价、完成套数和已确认净佣金，按签约月、完成月分别归期。所有报告带统计时间、可刷新、原版本保留。11月完成佣金1万元在12月确认或退款，均刷新11月，12月不重复增减。
 - 取消/终止刷新原签约期，完成后作废还刷新原完成期，不自动扣佣金、不删除交易历史。带看原封存记录不可改，但经理获批历史新增会刷新原月报告。
 

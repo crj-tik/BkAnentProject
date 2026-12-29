@@ -35,4 +35,17 @@ class SalesBusinessEventTest {
         assertThrows(IllegalArgumentException.class,()->unsigned(Kind.CANCELLED,0,fact,List.of("2026-11"),routes,1));
         assertThrows(IllegalArgumentException.class,()->unsigned(Kind.CANCELLED,4,fact,List.of("2026-11"),List.of(personalRoute(4,17)),1));
     }
+    @Test void confirmedRefundRouteShapeIsExactlyOneOriginalMonthAndOneSide()throws Exception {
+        String ref=UUID.randomUUID().toString();long at=1730000000000L;
+        var routes=List.of(companyRoute(4),personalRoute(4,17),storeRoute(4,21,23));
+        assertThrows(IllegalArgumentException.class,()->unsigned(Kind.COMMISSION_REFUNDED,4,ref,List.of("2026-11","2026-12"),routes,at));
+        assertThrows(IllegalArgumentException.class,()->unsigned(Kind.COMMISSION_REFUNDED,4,ref,List.of("2026-11"),
+                List.of(companyRoute(4),personalRoute(4,17),allStoresRoute(4)),at));
+        assertThrows(IllegalArgumentException.class,()->unsigned(Kind.COMMISSION_REFUNDED,4,ref,List.of("2026-11"),
+                List.of(companyRoute(4),personalRoute(4,17)),at));
+        var pair=KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var event=sign(unsigned(Kind.COMMISSION_REFUNDED,4,ref,List.of("2026-11"),routes,at),"listing",pair.getPrivate());
+        var mapper=new ObjectMapper();verify(mapper.readValue(mapper.writeValueAsBytes(event),Event.class),Map.of("listing",pair.getPublic()));
+        assertEquals(deterministicId(Kind.COMMISSION_REFUNDED,ref),event.eventId());
+    }
 }

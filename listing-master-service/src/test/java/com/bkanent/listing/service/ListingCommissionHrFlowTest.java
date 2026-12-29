@@ -22,11 +22,17 @@ import static org.junit.jupiter.api.Assertions.*;
 
 /** 从真实冻结、双侧办结、整域盘点到两次中央受控签名生效，不使用匿名注入的经办结果。 */
 class ListingCommissionHrFlowTest {
-    @Test void sameSideTransfersFromAtoBtoCOnlyAfterEachCentralCompletion() throws Exception {
+    @Test void sameSideTransfersFromAtoBtoCOnlyAfterEachCentralCompletion() throws Exception {runCentralTwice(false);}
+    @Test void confirmedVoidedSideHasOpenRefundOnlyAndUsesSameCentralTwoHandoffChain() throws Exception {runCentralTwice(true);}
+    private void runCentralTwice(boolean refund) throws Exception{
         var ds=new DriverManagerDataSource("jdbc:h2:mem:commission-hr-"+UUID.randomUUID()+";MODE=MySQL;DB_CLOSE_DELAY=-1","sa","");
         var j=new JdbcTemplate(ds);
         install(j);
         var real=ListingCommissionHrSourceFixture.generate(j);var signing=real.signing();var order=real.buyer();var other=real.seller();
+        if(refund){
+            confirmFeeFixture(j,order);confirmFeeFixture(j,other);
+            confirmVoid(j,real.completion(),proposeVoid(j,real.completion()));
+        }
         var originalRows=j.queryForList("SELECT * FROM listing_commission_side ORDER BY commission_id");
         var keys=KeyPairGenerator.getInstance("Ed25519");var marketKey=keys.generateKeyPair();var localKey=keys.generateKeyPair();var authKey=keys.generateKeyPair();
         var market=new Pin("commission-market",marketKey.getPublic());var local=new Pin("commission-listing",localKey.getPublic());var auth=new Pin("commission-auth",authKey.getPublic());
@@ -34,10 +40,20 @@ class ListingCommissionHrFlowTest {
         HrHandoffEffectiveVisibilityRpc visibility=q->{q.verify(local,clock.instant());
             if(q.use()!=HrHandoffEffectiveVisibilityRpc.Purpose.VISIBLE_AFTER_COMPLETE||!q.receipt().equals(visible.get(q.caseRef()))) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
             return HrHandoffEffectiveVisibilityRpc.Proof.sign(q,clock.instant(),market.id(),marketKey.getPrivate());};
+        String pendingRefund=null;List<Map<String,Object>> originalRefundRows=List.of();
+        if(refund){
+            var before=new ListingHrCommissionResponsibility(j,visibility,market,local,localKey.getPrivate(),clock);
+            var firstTarget=new Target(new CaseSource(UUID.randomUUID(),50,103,105,"a".repeat(64)),881,1,"b".repeat(64));
+            // 无未结退款的已确认历史不进入交接，即使原交易已正式作废。
+            assertTrue(before.bounded(firstTarget,false).isEmpty());
+            pendingRefund=seedPendingRefund(j,order);
+            originalRefundRows=j.queryForList("SELECT * FROM listing_commission_refund_request ORDER BY refund_request_id");
+        }
         for(int round=0;round<2;round++){
         long outgoing=103+2*round,receiver=outgoing+2,nextBroker=receiver+100;
         var scope=new ListingHrScopeAdmission(j,50,clock,visibility,market,local,localKey.getPrivate());
         var fees=new ListingHrCommissionResponsibility(j,visibility,market,local,localKey.getPrivate(),clock);
+        if(refund)fees.bindScope(scope);
         var domain=new ListingHrVacantDomain(j,scope,50,market,auth,clock,()->true);domain.bindCommissions(fees);
         assertTrue(fees.installed());
         var target=new Target(new CaseSource(UUID.randomUUID(),50,outgoing,receiver,"a".repeat(64)),881,1,"b".repeat(64));
@@ -52,9 +68,15 @@ class ListingCommissionHrFlowTest {
             j.update("UPDATE listing_commission_side SET amount_yuan=11.00 WHERE commission_id=?",order.toString());
             assertThrows(AuthzException.class,()->domain.source(target));
             j.update("UPDATE listing_commission_side SET amount_yuan=10.50 WHERE commission_id=?",order.toString());
+            if(refund){
+                var before=j.queryForObject("SELECT request_data_hash FROM listing_commission_refund_request WHERE refund_request_id=?",String.class,pendingRefund);
+                j.update("UPDATE listing_commission_refund_request SET request_data_hash=? WHERE refund_request_id=?","0".repeat(64),pendingRefund);
+                assertThrows(AuthzException.class,()->domain.source(target));
+                j.update("UPDATE listing_commission_refund_request SET request_data_hash=? WHERE refund_request_id=?",before,pendingRefund);
+            }
         }
         var immutable=fees.boundedPage(target,List.of(order.toString())).get(0).side().t();
-        assertEquals(new ListingCommissionAuthority.Handler(outgoing,outgoing+100),fees.currentHandler(immutable));
+        assertEquals(new ListingCommissionAuthority.Handler(outgoing,outgoing+100),refund?fees.currentRefundHandler(immutable,false):fees.currentHandler(immutable));
         assertThrows(AuthzException.class,()->fees.boundedPage(target,List.of(other.toString())));
         var family=Family.LISTING_APPOINTMENTS_AND_OTHER_WORK;
         java.util.function.Supplier<HrHandoffLocalSourcePublication.LocalCut> actual=()->{
@@ -119,12 +141,15 @@ class ListingCommissionHrFlowTest {
         assertNotNull(last);assertNotNull(last.effectReceipt());assertEquals(before,j.queryForList("SELECT * FROM listing_commission_side ORDER BY commission_id"));
         assertEquals(1,j.queryForObject("SELECT COUNT(*) FROM listing_hr_commission_handler WHERE next_actor=? AND next_broker=? AND effect_id IS NOT NULL",Integer.class,receiver,nextBroker));
         assertEquals(round+1,j.queryForObject("SELECT COUNT(*) FROM listing_hr_commission_page_member WHERE effect_id IS NOT NULL",Integer.class));
-        assertThrows(AuthzException.class,()->fees.currentHandler(immutable));
+        assertThrows(AuthzException.class,()->{if(refund)fees.currentRefundHandler(immutable,false);else fees.currentHandler(immutable);});
         visible.put(target.source().caseRef(),last.effectReceipt());
-        assertEquals(new ListingCommissionAuthority.Handler(receiver,nextBroker),incomingTx.execute(st->fees.currentHandler(immutable,true)));
+        assertEquals(new ListingCommissionAuthority.Handler(receiver,nextBroker),
+                incomingTx.execute(st->refund?fees.currentRefundHandler(immutable,true):fees.currentHandler(immutable,true)));
+        if(refund)assertThrows(AuthzException.class,()->incomingTx.execute(st->fees.currentHandler(immutable,true))); // 禁止旧原确认写入口仍有效。
         assertTrue(fees.bounded(target,false).isEmpty());
         incomingTx.executeWithoutResult(st->domain.lockPartialScope(nextCase));
         assertEquals(originalRows,j.queryForList("SELECT * FROM listing_commission_side ORDER BY commission_id"));
+        if(refund)assertEquals(originalRefundRows,j.queryForList("SELECT * FROM listing_commission_refund_request ORDER BY refund_request_id"));
         }
         assertEquals(2,j.queryForObject("SELECT COUNT(*) FROM listing_hr_commission_handler WHERE commission_id=? AND effect_id IS NOT NULL",Integer.class,order.toString()));
         assertEquals(0,j.queryForObject("SELECT COUNT(*) FROM listing_hr_commission_handler WHERE commission_id<>?",Integer.class,order.toString()));
@@ -132,14 +157,101 @@ class ListingCommissionHrFlowTest {
         var authority=new ListingHrCommissionResponsibility(j,visibility,market,local,localKey.getPrivate(),clock);
         var previous=j.queryForList("SELECT * FROM listing_hr_commission_handler");
         assertEquals(1,authority.bounded(lastOwner,false).size());
-        String proposal=proposeVoid(j,real.completion());
-        assertEquals(1,authority.bounded(lastOwner,false).size());
-        confirmVoid(j,real.completion(),proposal);
-        assertTrue(authority.bounded(lastOwner,false).isEmpty());
+        if(refund){
+            // 原笔已正式作废；精确退款终态使本侧退出新交接，但原责任链和原确认事实均保留。
+            rejectRefundFixture(j,pendingRefund);
+            assertTrue(authority.bounded(lastOwner,false).isEmpty());
+            assertEquals(new ListingCommissionAuthority.Handler(107,207),authority.currentRefundHandler(ListingCommissionService.verifyHandoffTarget(j,order),false));
+            System.out.println("SALES35_REFUND_PENDING_CONFIRMED_VOID_SIDE_CENTRAL_A_B_C_AND_TERMINAL_EXCLUDED_OK");
+        }else{
+            String proposal=proposeVoid(j,real.completion());
+            assertEquals(1,authority.bounded(lastOwner,false).size());
+            confirmVoid(j,real.completion(),proposal);
+            assertTrue(authority.bounded(lastOwner,false).isEmpty());
+            assertEquals(new ListingCommissionAuthority.Handler(107,207),authority.currentHandler(ListingCommissionService.verifyHandoffTarget(j,order)));
+            System.out.println("HR_COMMISSION_SIDE_CENTRAL_TWO_SUCCESSIVE_HANDOFFS_KEEP_FROZEN_ATTRIBUTION_OK");
+        }
         assertEquals(originalRows,j.queryForList("SELECT * FROM listing_commission_side ORDER BY commission_id"));
         assertEquals(previous,j.queryForList("SELECT * FROM listing_hr_commission_handler"));
-        assertEquals(new ListingCommissionAuthority.Handler(107,207),authority.currentHandler(ListingCommissionService.verifyHandoffTarget(j,order)));
-        System.out.println("HR_COMMISSION_SIDE_CENTRAL_TWO_SUCCESSIVE_HANDOFFS_KEEP_FROZEN_ATTRIBUTION_OK");
+    }
+
+    @Test void confirmedSideMissingRefundStorageIsUnknownNotZeroAndUnrelatedActorStillExact()throws Exception{
+        var ds=new DriverManagerDataSource("jdbc:h2:mem:refund-storage-gate-"+UUID.randomUUID()+";MODE=MySQL;DB_CLOSE_DELAY=-1","sa","");
+        var j=new JdbcTemplate(ds);install(j);var real=ListingCommissionHrSourceFixture.generate(j);
+        confirmFeeFixture(j,real.buyer());
+        var gen=KeyPairGenerator.getInstance("Ed25519");var mk=gen.generateKeyPair();var lk=gen.generateKeyPair();
+        var market=new Pin("market-refund-storage",mk.getPublic());var local=new Pin("listing-refund-storage",lk.getPublic());
+        var authority=new ListingHrCommissionResponsibility(j,q->{throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);},
+                market,local,lk.getPrivate(),Clock.systemUTC());
+        var owner=new Target(new CaseSource(UUID.randomUUID(),50,103,105,"a".repeat(64)),881,1,"b".repeat(64));
+        var unrelated=new Target(new CaseSource(UUID.randomUUID(),50,109,111,"c".repeat(64)),881,1,"d".repeat(64));
+        assertTrue(authority.bounded(owner,false).isEmpty()); // 表完整且精确核实无未结才是零。
+        j.execute("DROP TABLE listing_commission_refund_action");
+        assertThrows(AuthzException.class,()->authority.bounded(owner,false)); // 部分迁移缺表。
+        j.execute("DROP TABLE listing_commission_refund_actual");
+        j.execute("DROP TABLE listing_commission_refund_request");
+        assertThrows(AuthzException.class,()->authority.bounded(owner,false)); // 全缺也不是无未结。
+        assertEquals(List.of(real.seller().toString()),authority.bounded(unrelated,false).stream().map(c->c.side().id()).toList());
+        installRefund(j);
+        assertTrue(authority.bounded(owner,false).isEmpty());
+        assertEquals(List.of(real.seller().toString()),authority.bounded(unrelated,false).stream().map(c->c.side().id()).toList());
+        System.out.println("SALES35_REFUND_FULL_OR_PARTIAL_STORAGE_MISSING_NOT_ZERO_UNRELATED_SCOPE_OK");
+    }
+
+    private static void installRefund(JdbcTemplate j)throws Exception{
+        String ddl=Files.readString(Path.of("../sql/migrations/20261229_listing_commission_refunds.sql"))
+                .replace(" CHARACTER SET ascii COLLATE ascii_bin","").replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4","");
+        for(String sql:ddl.split(";(?=\n|$)"))if(!sql.isBlank())j.execute(sql);
+    }
+    // 隔离HR夹具从真实佣金冻结/生成建立合成历史确认与准确退款请求/回执；实际退款HTTP由独立专项验收。
+    private static void confirmFeeFixture(JdbcTemplate j,UUID id){
+        var target=ListingCommissionService.verifyHandoffTarget(j,id);
+        long now=System.currentTimeMillis()+5;
+        j.update("UPDATE listing_commission_side SET status='CONFIRMED',version_no=version_no+1 WHERE commission_id=?",id.toString());
+        j.update("""
+            INSERT INTO listing_commission_action(decision_id,commission_id,actor_user_id,company_id,request_id,request_hash,
+                kind,reviewed_version,resulting_version,data_hash,resulting_status,reason,decided_ms)
+            VALUES(?,?,?,?,?,?,'COMMISSION_CONFIRMED',?,? ,?,'CONFIRMED',NULL,?)
+            """,UUID.randomUUID().toString(),id.toString(),target.originalActor(),target.companyId(),UUID.randomUUID().toString(),
+                "b".repeat(64),target.version(),target.version()+1,target.commissionDataHash(),now);
+    }
+    private static String syntheticDigest(Object... parts){
+        return AuthzCanonicalHash.bodyHash(Arrays.stream(parts).map(x->Objects.toString(x,"")).map(x->x.length()+":"+x)
+                .collect(java.util.stream.Collectors.joining()).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+    private static String seedPendingRefund(JdbcTemplate j,UUID id){
+        var t=ListingCommissionService.verifyHandoffTarget(j,id);String request=UUID.randomUUID().toString();
+        long requested=System.currentTimeMillis()+10;String amount="2.00",reason="合成退款交接";
+        String hash=syntheticDigest("listing-refund-request:v1",request,t.commissionId(),t.version(),t.commissionDataHash(),t.signingId(),
+                t.listingId(),t.companyId(),t.feeSide(),amount,reason,t.originalActor(),t.originalBroker(),requested);
+        j.update("""
+            INSERT INTO listing_commission_refund_request(refund_request_id,commission_id,commission_version,commission_data_hash,deal_id,
+                listing_id,company_id,fee_side,requested_amount_yuan,reason,requested_by,requested_broker,requested_ms,request_data_hash,version_no,status)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,'PENDING_STORE_MANAGER')
+            """,request,t.commissionId(),t.version(),t.commissionDataHash(),t.signingId(),t.listingId(),t.companyId(),t.feeSide(),
+                new java.math.BigDecimal(amount),reason,t.originalActor(),t.originalBroker(),requested,hash);
+        j.update("""
+            INSERT INTO listing_commission_refund_action(decision_id,operator_user_id,request_id,command_hash,kind,refund_request_id,
+                refund_id,reviewed_version,resulting_version,fact_hash,result_status,decided_ms)
+            VALUES(?,?,?,?,'REFUND_REQUESTED',?,NULL,0,1,?,'PENDING_STORE_MANAGER',?)
+            """,UUID.randomUUID().toString(),t.originalActor(),UUID.randomUUID().toString(),syntheticDigest("refund-request-command:v1",
+                t.commissionId(),t.version(),t.commissionDataHash(),t.signingId(),t.feeSide(),amount,reason),request,hash,requested);
+        return request;
+    }
+    private static void rejectRefundFixture(JdbcTemplate j,String request){
+        String hash=j.queryForObject("SELECT request_data_hash FROM listing_commission_refund_request WHERE refund_request_id=?",String.class,request);
+        long reviewed=j.queryForObject("SELECT requested_ms FROM listing_commission_refund_request WHERE refund_request_id=?",Long.class,request)+1;
+        String decision=UUID.randomUUID().toString(),reason="合成未退款关闭";
+        j.update("""
+            UPDATE listing_commission_refund_request SET approval_id=?,approved_by=113,approved_ms=?,decision_reason=?,decision_scope='STORE',
+                approval_proof_hash=?,status='REJECTED',version_no=2 WHERE refund_request_id=? AND version_no=1
+            """,decision,reviewed,reason,"b".repeat(64),request);
+        j.update("""
+            INSERT INTO listing_commission_refund_action(decision_id,operator_user_id,request_id,command_hash,kind,refund_request_id,
+                refund_id,reviewed_version,resulting_version,fact_hash,result_status,decided_ms)
+            VALUES(?,113,?,?,'REFUND_REJECTED',?,NULL,1,2,?,'REJECTED',?)
+            """,decision,UUID.randomUUID().toString(),syntheticDigest("refund-decision-command:v1",false,request,1,hash,"REJECT",reason),
+                request,hash,reviewed);
     }
 
     private static String proposeVoid(JdbcTemplate j,String completed){
@@ -222,6 +334,7 @@ class ListingCommissionHrFlowTest {
         j.execute("CREATE TABLE listing_hr_domain_prepare_item(domain_prepared CHAR(64),member_key VARCHAR(180))");
         j.execute("CREATE TABLE listing_hr_domain_effect(domain_effect CHAR(64),case_ref CHAR(36),version_no BIGINT,target_digest CHAR(64))");
         j.execute("CREATE TABLE listing_hr_domain_effect_item(domain_effect CHAR(64),member_key VARCHAR(180))");
+        installRefund(j);
     }
     @Test void inheritedWorkAtCompletionUsesOnlyTheExactFormalSideAndRechecksCentralVisibility() throws Exception{
         for(String kind:List.of("PENDING_SIGNING","RETURNED_TRANSFER","RETURNED_SIGNING","UNSIGNED_SIGNING")){

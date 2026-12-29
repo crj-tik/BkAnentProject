@@ -51,7 +51,8 @@ class ListingCommissionHttpTest extends ListingRegistrationHttpFixture {
 
     @BeforeEach void setupCommission(){
         var root=java.nio.file.Files.isDirectory(java.nio.file.Path.of("sql/migrations"))?java.nio.file.Path.of("."):java.nio.file.Path.of("..");
-        new ResourceDatabasePopulator(new FileSystemResource(root.resolve("sql/migrations/20261228_listing_commission_ledger.sql"))).execute(jdbc.getDataSource());
+        new ResourceDatabasePopulator(new FileSystemResource(root.resolve("sql/migrations/20261228_listing_commission_ledger.sql")),
+                new FileSystemResource(root.resolve("sql/migrations/20261229_listing_commission_refunds.sql"))).execute(jdbc.getDataSource());
         for(String name:List.of("20261210_listing_signing_collaboration","20261210_listing_signing_collaboration_registration","20261215_listing_signing_single_submission_day_store_origin"))
             new ResourceDatabasePopulator(new FileSystemResource(root.resolve("sql/migrations/"+name+".sql"))).execute(jdbc.getDataSource());
         jdbc.execute("ALTER TABLE listing_signing_registration ADD COLUMN IF NOT EXISTS registered_company_id BIGINT");

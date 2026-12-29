@@ -31,12 +31,18 @@ public class FormalReviewSource {
         var key=key(scope,month);
         var stored=reports.latest(key);
         if(stored==null)throw new ReviewDependencyException("REVIEW_REPORT_REQUIRED","No published authorized store report");
-        return validate(scope,month,stored.snapshot());
+        var report=validate(scope,month,stored.snapshot());
+        if(report.ruleVersion()!=SalesReportModel.RULE_VERSION)
+            throw new ReviewDependencyException("REVIEW_REPORT_REQUIRED","Current report rule requires authorized refresh");
+        return report;
     }
     public boolean current(StoreScope scope, ReviewMatter matter) {
         var key=key(scope,matter.month());
         var head=reports.latest(key);
-        return head!=null&&matches(matter,validate(scope,matter.month(),head.snapshot()));
+        if(head==null)return false;
+        var report=validate(scope,matter.month(),head.snapshot());
+        // 旧报告与复盘诊断留存原事实，当前有效方案不得再使用未刷新旧毛额。
+        return report.ruleVersion()==SalesReportModel.RULE_VERSION&&matches(matter,report);
     }
     public <T> T withExact(StoreScope scope,String month,String reportId,long version,Function<ReviewDataset,T> work) {
         if(reportId==null||!reportId.matches("[a-f0-9-]{36}")||version<1)
@@ -48,7 +54,7 @@ public class FormalReviewSource {
             var stored=reports.latest(key);
             if(stored==null)throw conflict();
             var report=validate(scope,month,stored.snapshot());
-            if(!reportId.equals(report.reportId())||version!=report.version())throw conflict();
+            if(report.ruleVersion()!=SalesReportModel.RULE_VERSION||!reportId.equals(report.reportId())||version!=report.version())throw conflict();
             return work.apply(dataset(report));
         });
     }
@@ -71,6 +77,7 @@ public class FormalReviewSource {
                 &&matter.evidence().size()==1&&report.factWatermark().equals(matter.evidence().get(0).source().contentHash());
     }
     public ReviewDataset dataset(SalesReportModel.Snapshot report) {
+        if(report.ruleVersion()!=SalesReportModel.RULE_VERSION)throw conflict();
         ZoneId zone=ZoneId.of("Asia/Shanghai");YearMonth month=YearMonth.parse(report.month());
         var start=month.atDay(1).atStartOfDay(zone).toInstant(); var end=month.plusMonths(1).atDay(1).atStartOfDay(zone).toInstant();
         String dataset="sales-report-v1:"+report.month()+":"+report.reportId()+":"+report.version();
@@ -78,13 +85,18 @@ public class FormalReviewSource {
         var attrs=new LinkedHashMap<String,String>();
         attrs.put("signedCount",known(metrics.signedCount())); attrs.put("signedAmountYuan",known(metrics.signedAmountYuan()));
         attrs.put("completedCount",known(metrics.completedCount()));attrs.put("confirmedCommissionYuan",known(metrics.confirmedCommissionYuan()));
+        attrs.put("grossConfirmedCommissionYuan",known(metrics.grossConfirmedCommissionYuan()));
+        attrs.put("confirmedRefundYuan",known(metrics.confirmedRefundYuan()));
+        attrs.put("netConfirmedCommissionYuan",known(metrics.netConfirmedCommissionYuan()));
         attrs.put("ruleVersion",Integer.toString(report.ruleVersion()));attrs.put("month",report.month());
         attrs.put("unknownReasons",String.join(";",report.unknownReasons()));attrs.put("directViewingSource","NOT_CONNECTED");
         attrs.put("directInterviewSource","NOT_CONNECTED");attrs.put("sourceKind","PUBLISHED_AUTHORIZED_STORE_REPORT");
         var ref=new SourceReference("platform-sales-report",report.reportId(),Long.toString(report.version()),report.calculatedAt(),
                 null,DataMode.REAL,dataset,"CURRENT",report.factWatermark());
         String summary="本店正式月报 "+report.month()+"：签约套数 "+attrs.get("signedCount")+"，签约总价（元） "+attrs.get("signedAmountYuan")
-                +"，完成套数 "+attrs.get("completedCount")+"，已确认佣金（元） "+attrs.get("confirmedCommissionYuan")+"；统计时间 "+report.calculatedAt()+"。";
+                +"，完成套数 "+attrs.get("completedCount")+"，原已确认佣金（元） "+attrs.get("grossConfirmedCommissionYuan")
+                +"，已确认实际退款（元） "+attrs.get("confirmedRefundYuan")+"，确认净佣金（元） "+attrs.get("netConfirmedCommissionYuan")
+                +"；统计时间 "+report.calculatedAt()+"。";
         return new ReviewDataset(dataset,DataMode.REAL,report.calculatedAt(),start,end,zone,
                 List.of(new ReviewFact(FactKind.SALES_REPORT,ref,summary,null,false,attrs)));
     }

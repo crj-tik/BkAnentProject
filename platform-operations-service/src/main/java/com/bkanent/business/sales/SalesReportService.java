@@ -109,7 +109,7 @@ public class SalesReportService {
             rows.set(i,new RankItem(it.employeeRef(),it.displayName(),rank,it.metrics()));
         }
         // 水位包含现时名单、源事实、当前指标；续页源变化显式冲突而非拼接不同排行榜。
-        var rankBinding=new ArrayList<Object>(List.of("sales-ranking-v1",facts.scopeKey(),facts.sourceWatermark(),metric));
+        var rankBinding=new ArrayList<Object>(List.of("sales-ranking-v2",facts.scopeKey(),facts.sourceWatermark(),RULE_VERSION,metric));
         for(var member:scope.members()){rankBinding.add(member.userId());rankBinding.add(member.brokerId());rankBinding.add(member.displayName());}
         String watermark=SalesReportFacts.digest(rankBinding);
         int offset=0;

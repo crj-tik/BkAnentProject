@@ -46,6 +46,14 @@ public class StudioCapabilityService {
                     (actualRateStore||signedDepartment!=null&&signedDepartment>0);
             if(actualRateSupervisor&&signedPermissions.contains(com.bkanent.common.authz.ListingCommissionRateStoreReceipt.READ_SUPERVISOR))operations.add("COMMISSION_RATE_SUPERVISOR_READ");
             if(actualRateSupervisor&&signedPermissions.contains(com.bkanent.common.authz.ListingCommissionRateStoreReceipt.REVIEW_SUPERVISOR))operations.add("COMMISSION_RATE_SUPERVISOR_REVIEW");
+            // 退款申请、实退登记、店级批准分别按当前签名业务身份和独立权限展示。
+            boolean refundStore=signedCompany!=null&&signedCompany>0&&signedOrgStore!=null&&signedOrgStore>0&&signedStore!=null&&signedStore>0;
+            boolean refundBroker=refundStore&&signedBroker!=null&&signedBroker>0;
+            if(refundBroker&&signedPermissions.contains(com.bkanent.common.authz.ListingCommissionRefundScopeReceipt.READ_OWN))operations.add("COMMISSION_REFUND_READ");
+            if(refundBroker&&signedPermissions.contains(com.bkanent.common.authz.ListingCommissionRefundScopeReceipt.REQUEST_OWN))operations.add("COMMISSION_REFUND_REQUEST");
+            if(refundBroker&&signedPermissions.contains(com.bkanent.common.authz.ListingCommissionRefundScopeReceipt.REGISTER_OWN))operations.add("COMMISSION_REFUND_REGISTER");
+            if(refundStore&&signedPermissions.contains(com.bkanent.common.authz.ListingCommissionRefundScopeReceipt.READ_STORE))operations.add("COMMISSION_REFUND_STORE_READ");
+            if(refundStore&&signedPermissions.contains(com.bkanent.common.authz.ListingCommissionRefundScopeReceipt.REVIEW_STORE))operations.add("COMMISSION_REFUND_STORE_REVIEW");
             listings.put("directOperations",List.copyOf(operations));
         }
         result.add(listings);

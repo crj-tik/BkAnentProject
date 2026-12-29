@@ -220,7 +220,9 @@ public final class SalesReportComposedAcceptance {
     public static void main(String[] args)throws Exception {
         var kpg=KeyPairGenerator.getInstance("Ed25519");var gateway=kpg.generateKeyPair();var platform=kpg.generateKeyPair();
         var authFixture=new SalesReportAuthFixture(gateway,platform,List.of(
-            new Actor(BUYER,BUYER_BROKER,COMPANY,STORE_A,BUSINESS_A,List.of(OWN,RANK,"listing.commission.read.own","listing.commission.confirm.own")),
+            new Actor(BUYER,BUYER_BROKER,COMPANY,STORE_A,BUSINESS_A,List.of(OWN,RANK,"listing.commission.read.own","listing.commission.confirm.own",
+                    ListingCommissionRefundScopeReceipt.READ_OWN,ListingCommissionRefundScopeReceipt.REQUEST_OWN,ListingCommissionRefundScopeReceipt.REGISTER_OWN)),
+            new Actor(REFUND_REVIEWER,null,COMPANY,STORE_C,BUSINESS_C,List.of(ListingCommissionRefundScopeReceipt.READ_STORE,ListingCommissionRefundScopeReceipt.REVIEW_STORE)),
             new Actor(SELLER,SELLER_BROKER,COMPANY,STORE_B,BUSINESS_B,List.of(OWN,RANK,"listing.commission.read.own","listing.commission.confirm.own")),
             new Actor(MANAGER,null,COMPANY,STORE_A,BUSINESS_A,List.of(STORE,RANK)),
             new Actor(ADMIN,null,COMPANY,STORE_C,BUSINESS_C,List.of(ALL)),
@@ -464,6 +466,75 @@ public final class SalesReportComposedAcceptance {
                     String oldDec=BASE+"/months/"+COMP+"/versions/"+dec.path("version").asLong()+"?scope=COMPANY";
                     assertEquals(nov,ok(http,signed(auth,authFixture,gateway,ADMIN,PLATFORM,"GET",oldNov,"")));
                     assertEquals(dec,ok(http,signed(auth,authFixture,gateway,ADMIN,PLATFORM,"GET",oldDec,"")));
+                    // 前案10月签约、11月完成、12月确认；当前经办已调店，退款仍回算原11月原店。
+                    long refundVoidAt=System.currentTimeMillis();
+                    String earlierVoid=listing.confirmVoid(earlier,listing.proposeVoid(earlier,refundVoidAt),refundVoidAt);
+                    dispatcher.dispatch();
+                    assertEquals(ConsumeConcurrentlyStatus.CONSUME_SUCCESS,wire.deliver(recoveredConsumer,event(Kind.TRANSFER_VOIDED,earlierVoid)));drained(jdbc);
+                    var beforeRefund=stored(jdbc,on);var refundPeriod=stored(jdbc,cn);
+                    long beforeRefundVersion=beforeRefund.path("version").asLong();
+                    String originalMonthPath="/listings/commissions/mine/months/"+SIGN+"/v1";
+                    var mineBefore=ok(listing.feeHttp,signed(auth,authFixture,gateway,BUYER,LISTING,"GET",originalMonthPath,""));
+                    assertEquals("1.50",mineBefore.path("grossConfirmedAmountYuan").asText());assertEquals("0.00",mineBefore.path("confirmedRefundAmountYuan").asText());
+                    String requestPath="/listings/commissions/"+earlier.buyerFee()+"/refunds/requests/v1";
+                    int outboxBeforeRefund=listing.outboxCount();
+                    String requestBody=JSON.writeValueAsString(Map.of("requestId","composed-refund-request","expectedCommissionVersion",2,
+                         "commissionDataHash",listing.feeHash(earlier.buyerFee()),"dealId",earlier.signing(),"feeSide","BUYER",
+                         "requestedAmountYuan","0.60","reason","合成已作废退款"));
+                    var requested=ok(listing.refundHttp,signed(auth,authFixture,gateway,BUYER,LISTING,"POST",requestPath,requestBody));
+                    String refundRoot="/listings/commission-refunds/"+requested.path("refundRequestId").asText();
+                    var approved=ok(listing.refundHttp,signed(auth,authFixture,gateway,REFUND_REVIEWER,LISTING,"POST",refundRoot+"/decision/v1",
+                          JSON.writeValueAsString(Map.of("requestId","composed-refund-approval","expectedVersion",1,"refundRequestHash",requested.path("factHash").asText(),"decision","APPROVE"))));
+                    // 仅经理批准还未发生实际退款，不得扣减、出箱或改原月历史。
+                    dispatcher.dispatch();assertEquals(outboxBeforeRefund,listing.outboxCount());
+                    assertEquals(beforeRefund,stored(jdbc,on));assertEquals(refundPeriod,stored(jdbc,cn));
+                    var minePending=ok(listing.feeHttp,signed(auth,authFixture,gateway,BUYER,LISTING,"GET",originalMonthPath,""));
+                    assertEquals("1.50",minePending.path("netConfirmedAmountYuan").asText());
+                    // 经纪人登记实际退回，隔离只读核实后同一业务事务自动确认。
+                    String actualBody=JSON.writeValueAsString(Map.of("requestId","composed-refund-actual","expectedVersion",2,
+                             "refundApprovalId",approved.path("decisionId").asText(),"expectedCommissionVersion",2,"amountYuan","0.60",
+                             "refundedAt",Instant.now().toString(),"evidenceRef","synthetic-proof-35"));
+                    var refunded=ok(listing.refundHttp,signed(auth,authFixture,gateway,BUYER,LISTING,"POST",refundRoot+"/actual/v1",actualBody));
+                    assertEquals("ACTUAL_REFUND_CONFIRMED",refunded.path("kind").asText());assertEquals("CONFIRMED",refunded.path("status").asText());
+                    assertEquals(3,refunded.path("resultingVersion").asInt());
+                    var verified=ok(listing.refundHttp,signed(auth,authFixture,gateway,BUYER,LISTING,"GET",refundRoot+"/v1",""));
+                    assertEquals("VERIFIED",verified.path("verificationStatus").asText());
+                    assertEquals("ISOLATED_SIMULATION",verified.path("verificationSourceKind").asText());
+                    assertEquals(3,verified.path("actions").size());
+                    String refundEvent=event(Kind.COMMISSION_REFUNDED,refunded.path("decisionId").asText());
+                    assertEquals(outboxBeforeRefund+1,listing.outboxCount());
+                    assertEquals("PENDING",listing.eventState(refundEvent));assertEquals(beforeRefund,stored(jdbc,on));
+                    dispatcher.dispatch();var refundMessage=wire.payload(refundEvent);
+                    assertEquals(List.of(SIGN),refundMessage.months());
+                    assertEquals(Set.of(SalesBusinessEvent.companyRoute(COMPANY),SalesBusinessEvent.personalRoute(COMPANY,BUYER),
+                            SalesBusinessEvent.storeRoute(COMPANY,STORE_A,BUSINESS_A)),Set.copyOf(refundMessage.routingKeys()));
+                    assertEquals(ConsumeConcurrentlyStatus.CONSUME_SUCCESS,wire.deliver(recoveredConsumer,refundEvent));drained(jdbc);
+                    var net=stored(jdbc,on);assertEquals(beforeRefundVersion+1,net.path("version").asLong());assertEquals(2,net.path("ruleVersion").asInt());
+                    assertEquals("1.50",net.at("/metrics/grossConfirmedCommissionYuan").asText());
+                    assertEquals("0.60",net.at("/metrics/confirmedRefundYuan").asText());assertEquals("0.90",net.at("/metrics/netConfirmedCommissionYuan").asText());
+                    assertEquals("0.90",net.at("/metrics/confirmedCommissionYuan").asText());
+                    var refundRef=change(net,earlier.signing()).at("/confirmedRefundRefs/0");
+                    assertEquals(refunded.path("decisionId").asText(),refundRef.path("confirmationRef").asText());
+                    assertEquals(refunded.path("refundId").asText(),refundRef.path("refundId").asText());
+                    assertEquals(3,refundRef.path("refundVersion").asInt());
+                    assertEquals(earlier.buyerFee().toString(),refundRef.path("commissionId").asText());
+                    assertTrue(refundRef.path("confirmedAt").isTextual());assertFalse(refundRef.has("evidenceRef"));
+                    assertFalse(refundRef.has("verificationReceiptHash"));assertFalse(refundRef.has("verificationSource"));
+                    assertEquals(net,ok(http,signed(auth,authFixture,gateway,ADMIN,PLATFORM,"GET",month(SIGN,"COMPANY"),"")));
+                    var newMine=ok(listing.feeHttp,signed(auth,authFixture,gateway,BUYER,LISTING,"GET",originalMonthPath,""));
+                    assertEquals("1.50",newMine.path("grossConfirmedAmountYuan").asText());assertEquals("0.60",newMine.path("confirmedRefundAmountYuan").asText());
+                    assertEquals("0.90",newMine.path("netConfirmedAmountYuan").asText());
+                    var originalStore=stored(jdbc,managerReg);assertEquals("0.90",originalStore.at("/metrics/netConfirmedCommissionYuan").asText());
+                    var personalNet=stored(jdbc,person);assertEquals("0.90",personalNet.at("/otherStoreMetrics/netConfirmedCommissionYuan").asText());
+                    assertEquals("0.00",personalNet.at("/currentStoreMetrics/confirmedRefundYuan").asText());
+                    assertEquals(refundPeriod,stored(jdbc,cn));assertEquals(other,stored(jdbc,outsider));
+                    assertEquals(beforeRefund,ok(http,signed(auth,authFixture,gateway,ADMIN,PLATFORM,"GET",
+                           BASE+"/months/"+SIGN+"/versions/"+beforeRefundVersion+"?scope=COMPANY","")));
+                    assertEquals(refunded,ok(listing.refundHttp,signed(auth,authFixture,gateway,BUYER,LISTING,"POST",refundRoot+"/actual/v1",actualBody)));
+                    dispatcher.dispatch();assertEquals(outboxBeforeRefund+1,listing.outboxCount());
+                    assertEquals(ConsumeConcurrentlyStatus.CONSUME_SUCCESS,wire.deliver(recoveredConsumer,refundEvent));drained(jdbc);
+                    assertEquals(net,stored(jdbc,on));
+                    System.out.println("SALES35_REFUND_REAL_HTTP_SIGNED_NATIVE_PROJECTION_OUTBOX_ORIGINAL_MONTH_HISTORY_OK");
                     var stale=signed(auth,authFixture,gateway,ADMIN,PLATFORM,"GET",oldNov,"");authFixture.revoke(ADMIN,ALL);
                     assertTrue(http.perform(stale).andReturn().getResponse().getStatus()>=400);
                     long now=Instant.now().getEpochSecond();

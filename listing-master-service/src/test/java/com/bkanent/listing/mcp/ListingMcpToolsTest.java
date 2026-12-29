@@ -81,6 +81,28 @@ class ListingMcpToolsTest {
     }
 
     @Test
+    void delegatedMcpCannotSubstituteForRefundBusinessIngress() throws Exception {
+        var tools=tools(mock(ListingManagementService.class),mock(ListingBusinessSourceService.class),mock(ListingComparisonService.class));
+        var callbacks=MethodToolCallbackProvider.builder().toolObjects(tools).build().getToolCallbacks();
+        assertEquals(6,callbacks.length);
+        assertTrue(java.util.Arrays.stream(callbacks).noneMatch(c->c.getToolDefinition().name().toLowerCase(java.util.Locale.ROOT).contains("refund")));
+        var keys=java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var calls=new java.util.concurrent.atomic.AtomicInteger();
+        var client=new com.bkanent.listing.service.ListingCommissionRefundAuthClient((target,original,digest,authorization,proof)->{
+            calls.incrementAndGet();throw new AssertionError("不得以MCP委托假造退款原HTTP请求");
+        },"synthetic-refund-key",keys.getPrivate(),java.util.Map.of("synthetic-auth",keys.getPublic()),java.time.Clock.systemUTC());
+        var target=new com.bkanent.common.authz.ListingCommissionRefundScopeReceipt.Target(
+                com.bkanent.common.authz.ListingCommissionRefundScopeReceipt.Mode.REQUEST_OWN,11L,
+                java.util.UUID.randomUUID().toString(),2L,"a".repeat(64),101L,"SELLER",123L,1L,
+                null,0L,null,null,null);
+        // 有会话授权也不等于真实原Gateway退款请求，不能查外部或写业务。
+        try(var scope=com.bkanent.common.mcp.authz.McpAuthorizationScope.open(verified("listing.commission.refund.request.own","listing.commission.refund.request.own"))){
+            assertEquals(AuthzErrorCode.AUTHENTICATION_REQUIRED,assertThrows(AuthzException.class,()->client.prepare(target)).code());
+        }
+        assertEquals(0,calls.get());
+    }
+
+    @Test
     void publicToolsWorkWithoutAuthorizationContext() {
         ListingManagementService listings = mock(ListingManagementService.class);
         when(listings.searchListingSummaries("朝阳")).thenReturn(List.of(mock(ListingDTO.class)));

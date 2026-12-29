@@ -34,13 +34,17 @@ public final class SalesRateAuthFixture {
     private final OrganizationManagementService organization;
     public final KeyPair authority;
     public final AuthAuthorizationRpcServiceImpl provider;
-    public final KeyPair dayKey,rateKey,pairKey,gateway;
+    public final KeyPair dayKey,rateKey,pairKey,gateway,refundKey;
+    public static final String REFUND_KEY="listing-commission-refund-current";
+    public static final String REFUND_PREFIX="listing.commission.refund.";
+    public static final long VOID_INIT=777;
     private record Actor(long user,Long broker,long org,List<String> permissions) {}
     private static List<String> union(List<String> a,String...b){return Stream.concat(a.stream(),Arrays.stream(b)).distinct().toList();}
-    public SalesRateAuthFixture()throws Exception {
+    public SalesRateAuthFixture()throws Exception {this(false);}
+    public SalesRateAuthFixture(boolean refunds)throws Exception {
         var gen=KeyPairGenerator.getInstance("Ed25519");
         authority=gen.generateKeyPair(); gateway=gen.generateKeyPair(); dayKey=gen.generateKeyPair();
-        rateKey=gen.generateKeyPair(); pairKey=gen.generateKeyPair();
+        rateKey=gen.generateKeyPair(); pairKey=gen.generateKeyPair(); refundKey=gen.generateKeyPair();
         var base=new AuthorizationRepositoryTest();base.setup(); jdbc=base.jdbc;
         jdbc.update("UPDATE auth_authorization_policy SET role_only_mode=1 WHERE policy_id=1");
         var logout=Files.readString(Path.of("../sql/migrations/20261025_authorization_account_events.sql"));
@@ -74,7 +78,7 @@ public final class SalesRateAuthFixture {
             SigningBrokerPair.RECEIVE,com.bkanent.common.rag.ListingSigningBuyerRequest.OPERATION,
             com.bkanent.common.rag.ListingSigningBuyerRequest.CUSTOMER_OPERATION,
             "listing.commission.read.own","listing.commission.confirm.own",OWN_READ,OWN_REQUEST);
-        var actors=List.of(new Actor(SELLER,SELLER_BROKER,STORE_A,seller),
+        var actors=new ArrayList<>(List.of(new Actor(SELLER,SELLER_BROKER,STORE_A,seller),
             new Actor(BUYER,BUYER_BROKER,STORE_B,buyer),new Actor(MANAGER_A,null,STORE_A,List.of(STORE_READ,STORE_REVIEW)),
             new Actor(MANAGER_B,null,STORE_B,List.of(STORE_READ,STORE_REVIEW)),new Actor(OTHER,43L,STORE_C,List.of(OWN_READ,OWN_REQUEST,STORE_READ,STORE_REVIEW)),
             new Actor(OUTSIDE,44L,884,List.of(OWN_READ,OWN_REQUEST,STORE_READ,STORE_REVIEW)),new Actor(UNPRIVILEGED,45L,STORE_A,List.of()),
@@ -82,7 +86,20 @@ public final class SalesRateAuthFixture {
             new Actor(UNRELATED_UPPER,null,DEPARTMENT,List.of(UPPER_READ,UPPER_REVIEW)),new Actor(SAME_STORE_OTHER_MANAGER,null,STORE_A,List.of(STORE_READ,STORE_REVIEW)),
             new Actor(SIGN_REVIEW,null,STORE_C,List.of("listing.signing.review.read","listing.signing.review.approve")),
             new Actor(SIGN_RETURN,null,STORE_C,List.of("listing.signing.return","listing.signing.review.read")),
-            new Actor(TRANSFER_REVIEW,null,STORE_C,List.of("listing.transfer.evidence.review.read","listing.transfer.complete","listing.transfer.evidence.return")));
+            new Actor(TRANSFER_REVIEW,null,STORE_C,List.of("listing.transfer.evidence.review.read","listing.transfer.complete","listing.transfer.evidence.return"))));
+        // 仅新退款合成组合显式授予测试角色，不修改之前3.4的真实受限夹具或生产授权。
+        if(refunds){
+            var own=List.of("read.own","request.own","register.own");
+            var store=List.of("read.store","review.store");
+            actors.replaceAll(a->{
+                var codes=new ArrayList<>(a.permissions);
+                if(Set.of(SELLER,BUYER,OTHER,OUTSIDE).contains(a.user))own.forEach(x->codes.add(REFUND_PREFIX+x));
+                if(Set.of(MANAGER_A,MANAGER_B,OTHER,OUTSIDE,SAME_STORE_OTHER_MANAGER).contains(a.user))store.forEach(x->codes.add(REFUND_PREFIX+x));
+                if(a.user==SIGN_RETURN)codes.add("listing.transfer.void.confirm");
+                return new Actor(a.user,a.broker,a.org,List.copyOf(codes));
+            });
+            actors.add(new Actor(VOID_INIT,null,DEPARTMENT,List.of("listing.transfer.void.initiate")));
+        }
         var policy=new TreeMap<String,Long>();long next=500;
         for(var a:actors){
             seed(a.user,a.broker);
@@ -108,13 +125,19 @@ public final class SalesRateAuthFixture {
         p.setLibraryOrgIdentitiesEnabled(true);p.setResponseKeyId(KEY_ID);p.setResponsePublicKey(ServiceIdentityCrypto.encodePublicKey(authority.getPublic()));
         p.setListingSigningDraftDayStoreEnabled(true);p.setListingSingleSigningSubmissionDayStoreEnabled(true);p.setListingSingleSigningResubmissionDayStoreEnabled(true);
         p.setListingCollaborationRegistrationDayStoreEnabled(true);
-        p.setTrustedCallers(Map.of(
+        var callers=new HashMap<>(Map.of(
             GATEWAY,caller("gateway",gateway,Set.of("RESOLVE_REQUEST_AUTHORIZATION"),Set.of("listing-master-service"),Set.of()),
             RATE,caller("listing-master-service",rateKey,Set.of("CHECK_LISTING_COMMISSION_RATE_STORE"),Set.of("listing-master-service"),Set.of(OWN_READ,OWN_REQUEST,STORE_READ,STORE_REVIEW,UPPER_READ,UPPER_REVIEW,
                 ListingSingleSigningSubmissionDayStoreReceipt.OPERATION,ListingCollaborationRegistrationDayStoreReceipt.OPERATION)),
             DAY,caller("listing-master-service",dayKey,Set.of("CHECK_LISTING_SIGNING_DRAFT_DAY_STORE","CHECK_LISTING_SINGLE_SIGNING_SUBMISSION_DAY_STORE","CHECK_LISTING_SINGLE_SIGNING_RESUBMISSION_DAY_STORE","CHECK_LISTING_COLLABORATION_REGISTRATION_DAY_STORE"),Set.of("listing-master-service"),Set.of()),
             PAIR,caller("listing-master-service",pairKey,Set.of("CHECK_SIGNING_BROKER_PAIR","CHECK_SIGNING_REGISTRATION_PAIR"),Set.of("listing-master-service"),Set.of())
         ));
+        if(refunds) {
+            var operations=new HashSet<String>();
+            for(String code:List.of("read.own","request.own","register.own","read.store","review.store"))operations.add(REFUND_PREFIX+code);
+            callers.put(REFUND_KEY,caller("listing-master-service",refundKey,Set.of("CHECK_LISTING_COMMISSION_REFUND_SCOPE"),Set.of("listing-master-service"),operations));
+        }
+        p.setTrustedCallers(Map.copyOf(callers));
         provider=new AuthAuthorizationRpcServiceImpl(tokens,repository,p,Clock.systemUTC());
     }
     private void seed(long actor,Long broker){

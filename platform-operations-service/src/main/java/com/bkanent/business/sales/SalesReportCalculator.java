@@ -23,13 +23,15 @@ public final class SalesReportCalculator {
 
     private static class Accumulator {
         long signed,completed;
-        BigDecimal amount=BigDecimal.ZERO.setScale(2),commission=BigDecimal.ZERO.setScale(2);
+        BigDecimal amount=BigDecimal.ZERO.setScale(2),commission=BigDecimal.ZERO.setScale(2),refund=BigDecimal.ZERO.setScale(2);
         final Set<String> unknown=new TreeSet<>();
         Metrics metrics(){
+            boolean complete=!unknown.contains(COMMISSION_UNKNOWN);
+            String net=complete?commission.subtract(refund).setScale(2).toPlainString():null;
             return new Metrics(unknown.contains(SIGNED_COUNT_UNKNOWN)?null:signed,
                     unknown.contains(SIGNED_AMOUNT_UNKNOWN)?null:amount.toPlainString(),
-                    unknown.contains(COMPLETED_COUNT_UNKNOWN)?null:completed,
-                    unknown.contains(COMMISSION_UNKNOWN)?null:commission.toPlainString());
+                    unknown.contains(COMPLETED_COUNT_UNKNOWN)?null:completed,net,
+                    complete?commission.toPlainString():null,complete?refund.toPlainString():null,net);
         }
     }
 
@@ -62,10 +64,14 @@ public final class SalesReportCalculator {
                     .map(side->new CommissionRef(side.feeSide(),side.commissionId(),side.commissionVersion(),
                             side.confirmationRef(),Instant.ofEpochMilli(side.confirmedAtMs())))
                     .sorted(Comparator.comparing(CommissionRef::feeSide)).toList();
+            var refunds=sides.stream().filter(side->completionMonth&&"CONFIRMED".equals(side.commissionStatus()))
+                    .flatMap(side->side.confirmedRefundRefs().stream().map(r->new ConfirmedRefundRef(side.feeSide(),side.commissionId(),
+                            r.refundId(),r.confirmationRef(),r.refundVersion(),Instant.ofEpochMilli(r.confirmedAtMs()))))
+                    .sorted(Comparator.comparing(ConfirmedRefundRef::feeSide).thenComparing(ConfirmedRefundRef::confirmationRef)).toList();
             String periodHash=periodFactHash(fact,sides,signingMonth,completionMonth);
             sourceRefs.add(new SourceRef(fact.dealId(),periodHash,fact.endKind(),fact.endRef(),
                     completionMonth||fact.completionVoided()?fact.completionRef():null,
-                    fact.registrationRevision(),fact.factsRevision(),confirmed));
+                    fact.registrationRevision(),fact.factsRevision(),confirmed,refunds));
             Accumulator split=null;
             if(personal) {
                 boolean allKnown=sides.stream().allMatch(s->s.storeOrgId()!=null&&s.storeBusinessId()!=null);
@@ -110,8 +116,16 @@ public final class SalesReportCalculator {
         if(completed)fields.addAll(Arrays.asList(fact.completionRef(),fact.completedAtMs(),fact.completionVoided(),fact.completionFactKnown()));
         for(var side:sides.stream().sorted(Comparator.comparing(s->Objects.toString(s.feeSide(),"UNKNOWN"))).toList()){
             fields.addAll(Arrays.asList(side.feeSide(),side.originalActor(),side.originalBroker(),side.storeOrgId(),side.storeBusinessId(),side.provenanceKnown()));
-            if(completed)fields.addAll(Arrays.asList(side.commissionStatus(),side.commissionId(),side.commissionVersion(),
-                    side.confirmedAmountYuan(),side.confirmedAtMs(),side.confirmationRef(),side.commissionDataHash()));
+            if(completed){
+                fields.addAll(Arrays.asList(side.commissionStatus(),side.commissionId(),side.commissionVersion(),
+                        side.confirmedAmountYuan(),side.confirmedAtMs(),side.confirmationRef(),side.commissionDataHash()));
+                // 无退款的旧原期贡献摘要保持不变，规则升级本身不造业务事实；真实新确认才改变本侧原月水位。
+                if(!side.confirmedRefundRefs().isEmpty()){
+                    fields.add("confirmed-refunds:v2");fields.add(side.confirmedRefundRefs().size());
+                    for(var refund:side.confirmedRefundRefs())fields.addAll(List.of(refund.refundId(),refund.confirmationRef(),
+                            refund.refundVersion(),refund.amountYuan(),refund.confirmedAtMs()));
+                }
+            }
         }
         return SalesReportFacts.digest(fields);
     }
@@ -146,7 +160,9 @@ public final class SalesReportCalculator {
             case "CONFIRMED" -> {
                 if(side.confirmedAmountYuan()==null||side.confirmedAtMs()==null||side.commissionId()==null||
                         side.commissionVersion()==null||side.commissionVersion()<2||side.commissionDataHash()==null||side.confirmationRef()==null)throw invalid();
-                a.commission=a.commission.add(money(side.confirmedAmountYuan()));
+                var gross=money(side.confirmedAmountYuan());var refunded=side.confirmedRefundAmount();
+                if(refunded.signum()<0||refunded.compareTo(gross)>0)throw invalid();
+                a.commission=a.commission.add(gross);a.refund=a.refund.add(refunded);
             }
             case "SOURCE_UNKNOWN","NOT_COMPLETED" -> a.unknown.add(COMMISSION_UNKNOWN);
             case "PENDING_BROKER_CONFIRMATION","PENDING_ISSUE_REVIEW","VOIDED_UNCONFIRMED" -> { }
@@ -167,7 +183,7 @@ public final class SalesReportCalculator {
             var evidence=after==null?before:after;
             answer.add(new ChangeRef(key,before==null?null:before.factHash(),after==null?null:after.factHash(),
                     evidence.endKind(),evidence.endRef(),evidence.completionRef(),evidence.registrationRevision(),
-                    evidence.factsRevision(),evidence.confirmedCommissionRefs()));
+                    evidence.factsRevision(),evidence.confirmedCommissionRefs(),evidence.confirmedRefundRefs()));
         }
         return List.copyOf(answer);
     }

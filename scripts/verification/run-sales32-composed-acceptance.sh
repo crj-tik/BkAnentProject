@@ -36,6 +36,7 @@ DUBBO_IP_TO_BIND=::1 DUBBO_IP_TO_REGISTRY=::1 timeout 150s "${JAVA_HOME:+$JAVA_H
     | tee "$work/result.log"
 if ! grep -qx 'SALES32_EVENT_NATIVE_AUTH_LISTING_PLATFORM_ORIGINAL_MONTH_RECOVERY_SCOPE_OK' "$work/result.log" ||
     ! grep -qx 'SALES32_EVENT_CONTROLLED_TRANSPORT_ACK_REDELIVERY_OUT_OF_ORDER_NO_IDLE_SCAN_OK' "$work/result.log" ||
-    ! grep -qx 'SALES32_SOURCE_RECOVERED_REAL_SIGNED_LEGACY_AND_ORIGINAL_MONTH_EVENT_OK' "$work/result.log"; then
+    ! grep -qx 'SALES32_SOURCE_RECOVERED_REAL_SIGNED_LEGACY_AND_ORIGINAL_MONTH_EVENT_OK' "$work/result.log" ||
+    ! grep -qx 'SALES35_REFUND_REAL_HTTP_SIGNED_NATIVE_PROJECTION_OUTBOX_ORIGINAL_MONTH_HISTORY_OK' "$work/result.log"; then
     echo 'Actual composed acceptance did not finish every assertion' >&2; exit 1
 fi

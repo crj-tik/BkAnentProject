@@ -3,10 +3,12 @@ package com.bkanent.listing.service;
 import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzRequestScope;
+import com.bkanent.common.sales.SalesReportFacts.RefundRef;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -66,6 +68,7 @@ public final class ListingCommissionService {
     private static final ZoneId BEIJING=ZoneId.of("Asia/Shanghai");
     private final JdbcTemplate jdbc;
     private final TransactionTemplate tx;
+    private final TransactionTemplate monthlySnapshot;
     private final ListingCommissionTerms terms;
     private final ObjectProvider<ListingCommissionAuthority> authority;
     private final ObjectProvider<ListingCommissionManagerAuthority> managerAuthority;
@@ -82,6 +85,9 @@ public final class ListingCommissionService {
     public ListingCommissionService(JdbcTemplate jdbc,PlatformTransactionManager manager,ListingCommissionTerms terms,
                                     ObjectProvider<ListingCommissionAuthority> authority,ObjectProvider<ListingCommissionManagerAuthority> managerAuthority) {
         this.jdbc=jdbc;this.tx=new TransactionTemplate(manager);this.terms=terms;this.authority=authority;this.managerAuthority=managerAuthority;
+        monthlySnapshot=new TransactionTemplate(manager);
+        monthlySnapshot.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        monthlySnapshot.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);monthlySnapshot.setReadOnly(true);
     }
 
     private static final String COMPLETION_JOIN="""
@@ -170,7 +176,9 @@ public final class ListingCommissionService {
                        String status,boolean completionVoided,String currentHandlerUserId,String currentHandlerBrokerId,boolean canConfirm,boolean canIssue,
                        boolean canReviewIssue,List<Receipt> actions) {}
     public record Page(List<Item> items,String nextBefore) {}
-    public record Month(String performanceMonth,String confirmedAmountYuan,long confirmedSideCount,long pendingSideCount,
+    /** 旧本人月汇总字段表示已知侧小计，当前改为确认净额；未知侧仍单独标识，不能冒充全量。 */
+    public record Month(String performanceMonth,String confirmedAmountYuan,String grossConfirmedAmountYuan,
+                        String confirmedRefundAmountYuan,String netConfirmedAmountYuan,long confirmedSideCount,long pendingSideCount,
                         long issueSideCount,long unknownSideCount,long voidedUnconfirmedSideCount,@com.fasterxml.jackson.annotation.JsonFormat(shape=com.fasterxml.jackson.annotation.JsonFormat.Shape.STRING) Instant asOf) {}
     private record Scope(long actor,long broker,long company) {}
     private record Row(String id,String completion,String signing,long listing,String side,long company,long actor,long broker,long storeOrg,long storeBusiness,
@@ -201,6 +209,61 @@ public final class ListingCommissionService {
         if(rows.size()!=1||!rows.get(0).hash().equals(rows.get(0).expectedHash()))throw conflict();
         return rows.get(0).target();
     }
+    /** 退款只能关联已经实际正式过户且由侧经纪独立确认的原佣金；原归属、费率、金额只读。 */
+    public record RefundOrigin(ListingCommissionAuthority.Target target,long storeBusiness,BigDecimal amountYuan,long completedMs,
+                               String performanceMonth,String commissionConfirmationId,long confirmedMs,boolean voided) {}
+    RefundOrigin refundOrigin(UUID id,boolean locked){
+        var row=load(id,locked);
+        if(!CONFIRMED.equals(row.status()))throw conflict();
+        var source=jdbc.query("""
+            SELECT c.completion_id,c.signing_id,c.listing_id,c.approval_id,c.hold_id,c.signing_revision,a.facts_revision,
+                   r.registered_company_id,c.transferred_ms,c.confirmed_ms
+            """+COMPLETION_JOIN+"""
+            WHERE c.listing_id=? AND c.signing_id=? AND c.completion_id=?
+            """,(r,n)->new Completion(r.getString(1),r.getString(2),r.getLong(3),r.getString(4),r.getString(5),
+                r.getLong(6),r.getLong(7),r.getObject(8,Long.class),r.getLong(9),r.getLong(10)),row.listing(),row.signing(),row.completion());
+        if(source.size()!=1||!Objects.equals(source.get(0).company(),row.company())||source.get(0).completed()!=row.completed())throw conflict();
+        var c=source.get(0);
+        var f=terms.forCompletion(c.listing(),c.signing(),c.approval(),c.hold(),c.revision()).filter(t->valid(c,t)).orElseThrow(ListingCommissionService::conflict);
+        boolean buyer="BUYER".equals(row.side());
+        if(row.terms()!=f.termsVersion()||row.facts()!=f.factsRevision()||!row.termsHash().equals(f.termsHash())
+          ||row.actor()!=(buyer?f.buyerActor():f.sellerActor())||row.broker()!=(buyer?f.buyerBroker():f.sellerBroker())
+          ||row.storeOrg()!=(buyer?f.buyerStoreOrg():f.sellerStoreOrg())||row.storeBusiness()!=(buyer?f.buyerStoreBusiness():f.sellerStoreBusiness())
+          ||row.rate()!=(buyer?f.buyerRateBps():f.sellerRateBps())||row.base().compareTo(f.baseAmountYuan())!=0
+          ||row.amount().compareTo(row.base().multiply(BigDecimal.valueOf(row.rate())).movePointLeft(4).setScale(2,RoundingMode.HALF_UP))!=0
+          ||!row.month().equals(month(row.completed())))throw conflict();
+        var proof=jdbc.query("""
+            SELECT decision_id,decided_ms FROM listing_commission_action WHERE commission_id=? AND company_id=?
+              AND kind='COMMISSION_CONFIRMED' AND reviewed_version=? AND resulting_version=? AND data_hash=?
+              AND resulting_status='CONFIRMED' AND actor_user_id>0
+            """,(r,n)->new ReportConfirmation(r.getString(1),r.getLong(2)),row.id(),row.company(),row.version()-1,row.version(),row.hash());
+        var generation=jdbc.queryForList("SELECT outcome FROM listing_commission_generation WHERE completion_id=? AND signing_id=? AND listing_id=?",String.class,row.completion(),row.signing(),row.listing());
+        if(proof.size()!=1||proof.get(0).decidedAt()<row.generated()||proof.get(0).decidedAt()<row.completed()||!generation.equals(List.of("GENERATED")))throw conflict();
+        return new RefundOrigin(row.target(),row.storeBusiness(),row.amount().setScale(2),row.completed(),row.month(),
+            proof.get(0).decisionId(),proof.get(0).decidedAt(),locked?completionVoidedLocked(jdbc,row.completion()):completionVoided(jdbc,row.completion()));
+    }
+    /** 报告/事件读取同一原侧的不可变金额、归属及原确认动作；不触发当前经办授权。 */
+    static RefundOrigin refundReportOrigin(JdbcTemplate jdbc,String commissionId){
+        var rows=jdbc.query(SELECT+" WHERE commission_id=?",ListingCommissionService::map,commissionId);
+        if(rows.size()!=1)throw conflict();var row=rows.get(0);
+        if(!CONFIRMED.equals(row.status())||!row.hash().equals(row.expectedHash())||!row.month().equals(month(row.completed()))
+           ||row.amount().compareTo(row.base().multiply(BigDecimal.valueOf(row.rate())).movePointLeft(4).setScale(2,RoundingMode.HALF_UP))!=0)throw conflict();
+        if(jdbc.queryForObject("SELECT COUNT(*) "+COMPLETION_JOIN+" WHERE c.listing_id=? AND c.signing_id=? AND c.completion_id=? AND r.registered_company_id=? AND c.transferred_ms=?",
+                Integer.class,row.listing(),row.signing(),row.completion(),row.company(),row.completed())!=1)throw conflict();
+        var proof=jdbc.query("""
+            SELECT decision_id,decided_ms FROM listing_commission_action WHERE commission_id=? AND company_id=?
+              AND kind='COMMISSION_CONFIRMED' AND reviewed_version=? AND resulting_version=? AND data_hash=? AND resulting_status='CONFIRMED' AND actor_user_id>0
+            """,(r,n)->new ReportConfirmation(r.getString(1),r.getLong(2)),row.id(),row.company(),row.version()-1,row.version(),row.hash());
+        if(proof.size()!=1||proof.get(0).decidedAt()<row.generated()||proof.get(0).decidedAt()<row.completed())throw conflict();
+        return new RefundOrigin(row.target(),row.storeBusiness(),row.amount().setScale(2),row.completed(),row.month(),proof.get(0).decisionId(),proof.get(0).decidedAt(),
+            completionVoided(jdbc,row.completion()));
+    }
+    ListingCommissionAuthority.Handler refundHandler(RefundOrigin origin,boolean write){
+        var row=load(UUID.fromString(origin.target().commissionId()),write);
+        if(!row.target().equals(origin.target())||!CONFIRMED.equals(row.status()))throw conflict();
+        var bridge=authority.getIfAvailable();
+        return bridge==null?current(row,false):bridge.currentRefundHandler(row.target(),write);
+    }
     /** 经营事实仅取原冻结侧和实际独立确认账，不执行当前经办交接权，也不读取原件。 */
     record ReportSide(String side,long actor,long broker,long storeOrg,long storeBusiness,long terms,long facts,
                       String termsHash,String status,String id,long version,String dataHash,String confirmedAmount,Long confirmedAt,String confirmationRef) {}
@@ -221,19 +284,39 @@ public final class ListingCommissionService {
                     ||r.completed()!=completed)throw conflict();
             String status=r.status();String amount=null;Long confirmedAt=null;String confirmationRef=null;
             if(CONFIRMED.equals(r.status())){
-                var receipt=jdbc.query("""
-                    SELECT decision_id,decided_ms FROM listing_commission_action
-                    WHERE commission_id=? AND company_id=? AND kind='COMMISSION_CONFIRMED' AND reviewed_version=?
-                       AND resulting_version=? AND data_hash=? AND resulting_status='CONFIRMED' AND actor_user_id>0
-                    """,(rs,n)->new ReportConfirmation(rs.getString(1),rs.getLong(2)),r.id(),r.company(),r.version()-1,r.version(),r.hash());
-                if(receipt.size()!=1||receipt.get(0).decidedAt()<r.generated()||receipt.get(0).decidedAt()<r.completed())throw conflict();
-                confirmedAt=receipt.get(0).decidedAt();confirmationRef=receipt.get(0).decisionId();amount=r.amount().setScale(2).toPlainString();
+                var receipt=confirmedReceipt(jdbc,r);
+                confirmedAt=receipt.decidedAt();confirmationRef=receipt.decisionId();amount=r.amount().setScale(2).toPlainString();
             }else if(!PENDING.equals(status)&&!DISPUTED.equals(status))throw conflict();
             else if(voided)status=VOIDED_UNCONFIRMED;
             result.add(new ReportSide(r.side(),r.actor(),r.broker(),r.storeOrg(),r.storeBusiness(),r.terms(),r.facts(),
                     r.termsHash(),status,r.id(),r.version(),r.hash(),amount,confirmedAt,confirmationRef));
         }
         return List.copyOf(result);
+    }
+
+    private static ReportConfirmation confirmedReceipt(JdbcTemplate jdbc,Row r) {
+        var receipt=jdbc.query("""
+            SELECT decision_id,decided_ms FROM listing_commission_action
+            WHERE commission_id=? AND company_id=? AND kind='COMMISSION_CONFIRMED' AND reviewed_version=?
+               AND resulting_version=? AND data_hash=? AND resulting_status='CONFIRMED' AND actor_user_id>0
+            """,(rs,n)->new ReportConfirmation(rs.getString(1),rs.getLong(2)),r.id(),r.company(),r.version()-1,r.version(),r.hash());
+        if(receipt.size()!=1||receipt.get(0).decidedAt()<r.generated()||receipt.get(0).decidedAt()<r.completed())throw conflict();
+        return receipt.get(0);
+    }
+
+    /** 经营投影/本人小计同一真实退款账源：仅原已确认侧的最终确认动作，不读取退款原件。 */
+    static List<RefundRef> reportRefundRefs(JdbcTemplate jdbc,String id,String dataHash,long version,BigDecimal gross,long confirmedAt) {
+        var refunds=ListingCommissionRefundService.confirmedRefunds(jdbc,id,dataHash,version).stream()
+                .map(r->new RefundRef(r.refundId(),r.confirmationId(),r.refundVersion(),r.amountYuan().setScale(2).toPlainString(),r.confirmedMs()))
+                .sorted(Comparator.comparing(RefundRef::confirmationRef)).toList();
+        if(refunds.stream().anyMatch(r->r.confirmedAtMs()<confirmedAt)
+                ||refunds.stream().map(RefundRef::refundId).distinct().count()!=refunds.size()
+                ||refunds.stream().map(RefundRef::confirmationRef).distinct().count()!=refunds.size()
+                ||refundTotal(refunds).compareTo(gross)>0)throw conflict();
+        return refunds;
+    }
+    private static BigDecimal refundTotal(List<RefundRef> refunds){
+        return refunds.stream().map(r->new BigDecimal(r.amountYuan())).reduce(BigDecimal.ZERO.setScale(2),BigDecimal::add);
     }
 
     private static Scope scope(String operation,boolean brokerRequired) {
@@ -532,10 +615,10 @@ public final class ListingCommissionService {
     }
     public Month month(String raw) {
         var s=scope(READ,true);if(raw==null)throw invalid();var b=bounds(raw);
-        return Objects.requireNonNull(tx.execute(st->{
+        return Objects.requireNonNull(monthlySnapshot.execute(st->{
             var rows=jdbc.query(SELECT+" WHERE company_id=? AND actor_user_id=? AND broker_id=? AND performance_month=?",
                     ListingCommissionService::map,s.company(),s.actor(),s.broker(),raw);
-            BigDecimal total=BigDecimal.ZERO.setScale(2);long confirmed=0,pending=0,issues=0,voidedUnconfirmed=0;
+            BigDecimal gross=BigDecimal.ZERO.setScale(2),refund=BigDecimal.ZERO.setScale(2);long confirmed=0,pending=0,issues=0,voidedUnconfirmed=0;
             var voidedRefs=new HashSet<>(jdbc.queryForList("""
                     SELECT DISTINCT cs.completion_id FROM listing_commission_side cs
                     JOIN listing_transfer_void_confirmation v ON v.completion_id=cs.completion_id
@@ -544,7 +627,10 @@ public final class ListingCommissionService {
             for(var r:rows) {
                 if(!r.hash().equals(r.expectedHash()))throw conflict();
                 switch(r.status()) {
-                    case CONFIRMED -> {total=total.add(r.amount());confirmed++;}
+                    case CONFIRMED -> {
+                        var receipt=confirmedReceipt(jdbc,r);
+                        gross=gross.add(r.amount());refund=refund.add(refundTotal(reportRefundRefs(jdbc,r.id(),r.hash(),r.version(),r.amount(),receipt.decidedAt())));confirmed++;
+                    }
                     case PENDING -> {if(voidedRefs.contains(r.completion()))voidedUnconfirmed++;else pending++;}
                     case DISPUTED -> {if(voidedRefs.contains(r.completion()))voidedUnconfirmed++;else issues++;}
                     default -> throw conflict();
@@ -552,7 +638,9 @@ public final class ListingCommissionService {
             }
             long unknown=unknowns(s,b.start(),b.end(),null,null).size();
             scope(READ,true);
-            return new Month(raw,total.toPlainString(),confirmed,pending,issues,unknown,voidedUnconfirmed,Instant.now());
+            String net=gross.subtract(refund).setScale(2).toPlainString();
+            return new Month(raw,net,gross.setScale(2).toPlainString(),refund.setScale(2).toPlainString(),net,
+                    confirmed,pending,issues,unknown,voidedUnconfirmed,Instant.now());
         }));
     }
 

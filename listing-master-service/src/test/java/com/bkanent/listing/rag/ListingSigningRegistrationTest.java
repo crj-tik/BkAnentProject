@@ -600,6 +600,7 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         assertEquals(frozen,terms.forCompletion(11,signingId,approvalId,hold,4).orElseThrow());
         // 真过户办理与审核入口；本案没有交接，当前经办替身仅提供原本已核的同侧身份。
         new ResourceDatabasePopulator(new FileSystemResource(Path.of("../sql/migrations/20261228_listing_commission_ledger.sql")),
+                new FileSystemResource(Path.of("../sql/migrations/20261229_listing_commission_refunds.sql")),
                 new FileSystemResource(Path.of("../sql/migrations/20261225_hr_local_partial_prepare.sql")),
                 new FileSystemResource(Path.of("../sql/migrations/20261228_listing_hr_commission_handler.sql"))).execute(jdbc.getDataSource());
         var sameHandler=(com.bkanent.listing.service.ListingCommissionAuthority)t->
@@ -691,6 +692,7 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         installSingleSubmissionStore();
         new ResourceDatabasePopulator(new FileSystemResource(Path.of("../sql/migrations/20261228_listing_commission_terms.sql")),
                 new FileSystemResource(Path.of("../sql/migrations/20261228_listing_commission_ledger.sql")),
+                new FileSystemResource(Path.of("../sql/migrations/20261229_listing_commission_refunds.sql")),
                 new FileSystemResource(Path.of("../sql/migrations/20261225_hr_local_partial_prepare.sql")),
                 new FileSystemResource(Path.of("../sql/migrations/20261228_listing_hr_commission_handler.sql"))).execute(jdbc.getDataSource());
         var terms=new com.bkanent.listing.service.ListingCommissionTerms(jdbc);
@@ -942,7 +944,8 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
         assertEquals(1, count("registration"));
         assertEquals(1, count("primary_hold"));
         new ResourceDatabasePopulator(new FileSystemResource(Path.of("../sql/migrations/20261228_listing_commission_terms.sql")),
-                new FileSystemResource(Path.of("../sql/migrations/20261228_listing_commission_ledger.sql"))).execute(jdbc.getDataSource());
+                new FileSystemResource(Path.of("../sql/migrations/20261228_listing_commission_ledger.sql")),
+                new FileSystemResource(Path.of("../sql/migrations/20261229_listing_commission_refunds.sql"))).execute(jdbc.getDataSource());
         var terms=new com.bkanent.listing.service.ListingCommissionTerms(jdbc);
         var legacy=reportFacts(terms,"2026-12",Scope.PERSONAL,123,101,41L,882L,1882L,List.of());
         assertEquals(1,legacy.facts().size());assertTrue(legacy.facts().get(0).signingFactKnown());
@@ -2854,7 +2857,8 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
     private com.bkanent.listing.service.ListingCommissionTerms installOldReportTables() throws Exception {
         installSingleSubmissionStore();
         new ResourceDatabasePopulator(new FileSystemResource(Path.of("../sql/migrations/20261228_listing_commission_terms.sql")),
-                new FileSystemResource(Path.of("../sql/migrations/20261228_listing_commission_ledger.sql"))).execute(jdbc.getDataSource());
+                new FileSystemResource(Path.of("../sql/migrations/20261228_listing_commission_ledger.sql")),
+                new FileSystemResource(Path.of("../sql/migrations/20261229_listing_commission_refunds.sql"))).execute(jdbc.getDataSource());
         return new com.bkanent.listing.service.ListingCommissionTerms(jdbc);
     }
 

@@ -79,6 +79,34 @@ class StudioCapabilityServiceTest {
         assertThat(capability(service.list(true,501L,101L,901L,100L,all),"listings").get("directOperations")).isEqualTo(List.of());
     }
 
+    @Test void separateRefundActionsRequireActualScopeAndExplicitPermission(){
+        var registry=mock(AgentRegistry.class);
+        var card=new AgentCard("listing-agent","房源","测试","1",List.of(),List.of("listing"),true,true,"http://localhost/a2a",List.of("text"),List.of("text"));
+        when(registry.listDescriptors()).thenReturn(List.of(new RegisteredAgentDescriptor("listing-agent","http://localhost","/.well-known/agent.json",
+                "/a2a",AgentRuntimeType.ALIBABA_A2A,AgentDescriptorSource.STATIC_CONFIG,card,Map.of())));
+        var service=new StudioCapabilityService(registry);
+        var ownRead=com.bkanent.common.authz.ListingCommissionRefundScopeReceipt.READ_OWN;
+        var request=com.bkanent.common.authz.ListingCommissionRefundScopeReceipt.REQUEST_OWN;
+        var register=com.bkanent.common.authz.ListingCommissionRefundScopeReceipt.REGISTER_OWN;
+        var storeRead=com.bkanent.common.authz.ListingCommissionRefundScopeReceipt.READ_STORE;
+        var review=com.bkanent.common.authz.ListingCommissionRefundScopeReceipt.REVIEW_STORE;
+        var removedConfirm="listing.commission.refund.confirm.store";
+        var all=List.of(ownRead,request,register,storeRead,review,removedConfirm);
+        assertThat(capability(service.list(false,501L,101L,901L,100L,List.of(ownRead,request,register)),"listings").get("directOperations"))
+                .isEqualTo(List.of("COMMISSION_REFUND_READ","COMMISSION_REFUND_REQUEST","COMMISSION_REFUND_REGISTER"));
+        assertThat(capability(service.list(true,501L,101L,null,100L,all),"listings").get("directOperations"))
+                .isEqualTo(List.of("COMMISSION_REFUND_STORE_READ","COMMISSION_REFUND_STORE_REVIEW"));
+        assertThat(capability(service.list(false,501L,101L,null,100L,List.of(removedConfirm,"listing.commission.refund.review.supervisor","listing.commission.refund.confirm.supervisor")),"listings").get("directOperations"))
+                .isEqualTo(List.of());
+        assertThat(capability(service.list(true,501L,null,901L,100L,all),"listings").get("directOperations")).isEqualTo(List.of());
+        assertThat(capability(service.list(true,501L,101L,901L,null,all),"listings").get("directOperations")).isEqualTo(List.of());
+        assertThat(capability(service.list(true,501L,101L,901L,100L,List.of()),"listings").get("directOperations")).isEqualTo(List.of());
+        assertThat(capability(service.list(false,501L,101L,901L,100L,List.of("listing.commission.issue.review.store","listing.commission.rate.review.store")),"listings").get("directOperations"))
+                .isEqualTo(List.of("COMMISSION_ISSUE_REVIEW","COMMISSION_RATE_STORE_REVIEW"));
+        when(registry.listDescriptors()).thenReturn(List.of());
+        assertThat(capability(service.list(true,501L,101L,901L,100L,all),"listings").get("directOperations")).isEqualTo(List.of());
+    }
+
     @Test
     void retiredDomainsAreAbsentAndDiscoveryDoesNotGrantDirectOperations() {
         AgentRegistry registry = mock(AgentRegistry.class);
