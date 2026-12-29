@@ -55,6 +55,8 @@ public final class ListingSnapshotWorkflowHandler implements A2aTerminalAction {
         }
 
         JsonNode request = mapper.valueToTree(data.getData());
+        String action = request.path("action").textValue();
+        if (contracts.isComparisonAction(action)) return comparisonRequest(request, action);
         // 新动作单独路由；旧在售请求不接受交易用途字段，也不回交易证据。
         if (TRADE_CHECK.equals(request.path("action").textValue())) return checkTradeSource(request, false);
         if (CASE_ALTERNATIVES.equals(request.path("action").textValue())) return checkTradeSource(request, true);
@@ -91,6 +93,28 @@ public final class ListingSnapshotWorkflowHandler implements A2aTerminalAction {
             fail(result, "DEPENDENCY_UNAVAILABLE", "Current listing facts could not be verified", "SAFE_RETRY");
         }
         contracts.validateResponse(AGENT, ACTION, VERSION, request, result);
+        return result;
+    }
+
+    private JsonNode comparisonRequest(JsonNode request, String action) {
+        try {
+            contracts.validateRequest(AGENT, action, VERSION, request);
+        } catch (IllegalArgumentException invalid) {
+            throw invalidRequest();
+        }
+        var result = mapper.createObjectNode().put("schemaVersion", VERSION).put("kind", "RESULT")
+                .put("messageId", UUID.randomUUID().toString()).put("workflowId", request.path("workflowId").textValue())
+                .put("inReplyTo", request.path("messageId").textValue()).put("sourceAgent", AGENT)
+                .put("targetAgent", "supervisor").put("action", action).put("contractVersion", VERSION)
+                .put("sentAt", Instant.now().toString());
+        // 已登记不代表已接通事实；不得转到通用模型生成伪报告或空推荐。
+        var lease = A2aCredentialContext.required();
+        if (!lease.versioned() || !request.path("workflowId").textValue().equals(lease.authorizationContext().runId())) {
+            fail(result, "CONTEXT_CONFLICT", "工作流与委托上下文不一致", "NONE");
+        } else {
+            fail(result, "COMPARISON_ACTION_NOT_READY", "动作契约已登记，业务办理尚未开放", "NONE");
+        }
+        contracts.validateResponse(AGENT, action, VERSION, request, result);
         return result;
     }
 
@@ -175,8 +199,8 @@ public final class ListingSnapshotWorkflowHandler implements A2aTerminalAction {
         return result;
     }
 
-    private static boolean workflowData(Map<String, Object> data) {
-        return data != null && (ACTION.equals(data.get("action")) || TRADE_CHECK.equals(data.get("action")) || CASE_ALTERNATIVES.equals(data.get("action")) || data.containsKey("workflowId")
+    private boolean workflowData(Map<String, Object> data) {
+        return data != null && ((data.get("action") instanceof String action && contracts.isComparisonAction(action)) || ACTION.equals(data.get("action")) || TRADE_CHECK.equals(data.get("action")) || CASE_ALTERNATIVES.equals(data.get("action")) || data.containsKey("workflowId")
                 || data.containsKey("contractVersion") && (data.containsKey("action") || data.containsKey("kind")));
     }
 

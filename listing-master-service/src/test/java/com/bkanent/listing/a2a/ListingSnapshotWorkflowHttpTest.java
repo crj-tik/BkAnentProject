@@ -139,6 +139,32 @@ class ListingSnapshotWorkflowHttpTest {
     }
 
     @Test
+    void signedComparisonContractsRefuseFakeBusinessResultsAndMalformedInputs() {
+        withHttp(http -> {
+            for (String action : List.of("listing.recommendation.prepare", "listing.comparison.create-pair",
+                    "listing.comparison.read", "listing.comparison.regenerate")) {
+                var wire = request(11, CREATE).put("action", action);
+                var body = wire.putObject("payload");
+                if (!action.endsWith(".read")) {
+                    body.putObject("criteria").put("budgetUpperYuan", "3500000").putArray("regionRefs").add("440106");
+                }
+                if (action.endsWith(".read") || action.endsWith(".regenerate")) body.put("reportId", "original");
+                if (action.endsWith(".create-pair")) {
+                    body.putObject("recommendationRef").put("artifactId","rec").put("version",1);
+                    var selection = body.putArray("selection");
+                    for (String id : List.of("11","13")) selection.addObject().put("expectedRevision","v1")
+                            .putObject("listingRef").put("sourceSystem","legacy-local").put("sourceId",id);
+                }
+                assertWorkflowFailure(http, wire, READ, "COMPARISON_ACTION_NOT_READY");
+                assertWorkflowFailure(http, wire.deepCopy().put("workflowId","other-run"), READ, "CONTEXT_CONFLICT");
+                assertInvalid(http, dataPart(wire.deepCopy().set("payload",json.createObjectNode().put("extra",true))));
+                assertInvalid(http, dataPart(json.createObjectNode().put("action", action)));
+            }
+            System.out.println("COMPARISON11_SIGNED_LISTING_SDK_FOUR_TYPED_REQUESTS_FAIL_CLOSED_NO_MODEL");
+        });
+    }
+
+    @Test
     void bothPurposesReturnCanonicalYuanCentsAndConfirmReadsCurrentSourceVersion() {
         withHttp(http -> {
             var created = assertAvailable(http, request(11, CREATE), READ, "11", "3202500.17");

@@ -1,0 +1,245 @@
+{
+  "listing.recommendation.prepare": [
+    {
+      "criteria": {
+        "regionRefs": [
+          "440106"
+        ],
+        "budgetUpperYuan": "3500000"
+      },
+      "customerId": "101"
+    },
+    {
+      "outcome": "READY",
+      "recommendationRef": {
+        "artifactId": "rec-1",
+        "version": 1
+      },
+      "criteria": {
+        "regionRefs": [
+          "440106"
+        ],
+        "budgetUpperYuan": "3500000"
+      },
+      "criteriaHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "candidates": [
+        {
+          "listingRef": {
+            "sourceSystem": "legacy-local",
+            "sourceId": "11"
+          },
+          "listingVersion": "v1",
+          "observedAt": "2026-12-29T03:00:00Z",
+          "listingStatus": "ON_SALE",
+          "summary": {
+            "title": "合成房源",
+            "address": null,
+            "layout": null,
+            "areaSquareMetres": null,
+            "askingPriceYuan": "3000000"
+          },
+          "matchReason": "位于指定区且在预算内",
+          "regionRef": "440106",
+          "matchTier": "EXACT_PREFERENCES",
+          "preferenceDifferences": []
+        }
+      ]
+    }
+  ],
+  "listing.comparison.create-pair": [
+    {
+      "criteria": {
+        "regionRefs": [
+          "440106"
+        ],
+        "budgetUpperYuan": "3500000"
+      },
+      "recommendationRef": {
+        "artifactId": "rec-1",
+        "version": 1
+      },
+      "selection": [
+        {
+          "listingRef": {
+            "sourceSystem": "legacy-local",
+            "sourceId": "11"
+          },
+          "expectedRevision": "v1"
+        },
+        {
+          "listingRef": {
+            "sourceSystem": "legacy-local",
+            "sourceId": "13"
+          },
+          "expectedRevision": "v1"
+        }
+      ]
+    },
+    {
+      "outcome": "CREATED",
+      "report": {
+        "reportId": "new",
+        "rulesVersion": "1.0",
+        "createdAt": "2026-12-29T03:00:00Z",
+        "cards": [
+          {
+            "listingRef": {
+              "sourceSystem": "legacy-local",
+              "sourceId": "11"
+            },
+            "revision": "v1",
+            "contentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "title": "合成房源",
+            "totalPrice": null,
+            "areaSquareMetres": null,
+            "unitPriceCnyPerSquareMetre": null,
+            "attributes": {},
+            "unknownFields": [],
+            "highlights": []
+          },
+          {
+            "listingRef": {
+              "sourceSystem": "legacy-local",
+              "sourceId": "13"
+            },
+            "revision": "v1",
+            "contentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "title": "合成房源",
+            "totalPrice": null,
+            "areaSquareMetres": null,
+            "unitPriceCnyPerSquareMetre": null,
+            "attributes": {},
+            "unknownFields": [],
+            "highlights": []
+          }
+        ],
+        "metrics": [],
+        "metricWinners": [],
+        "freshness": {
+          "state": "CURRENT",
+          "checkedAt": "2026-12-29T03:00:00Z"
+        },
+        "criteria": {
+          "regionRefs": [
+            "440106"
+          ],
+          "budgetUpperYuan": "3500000"
+        },
+        "criteriaHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      }
+    }
+  ],
+  "listing.comparison.read": [
+    {
+      "reportId": "old"
+    },
+    {
+      "reportId": "old",
+      "rulesVersion": "1.0",
+      "createdAt": "2026-12-29T03:00:00Z",
+      "cards": [
+        {
+          "listingRef": {
+            "sourceSystem": "legacy-local",
+            "sourceId": "11"
+          },
+          "revision": "v1",
+          "contentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "title": "合成房源",
+          "totalPrice": null,
+          "areaSquareMetres": null,
+          "unitPriceCnyPerSquareMetre": null,
+          "attributes": {},
+          "unknownFields": [],
+          "highlights": []
+        },
+        {
+          "listingRef": {
+            "sourceSystem": "legacy-local",
+            "sourceId": "13"
+          },
+          "revision": "v1",
+          "contentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "title": "合成房源",
+          "totalPrice": null,
+          "areaSquareMetres": null,
+          "unitPriceCnyPerSquareMetre": null,
+          "attributes": {},
+          "unknownFields": [],
+          "highlights": []
+        }
+      ],
+      "metrics": [],
+      "metricWinners": [],
+      "freshness": {
+        "state": "CURRENT",
+        "checkedAt": "2026-12-29T03:00:00Z"
+      }
+    }
+  ],
+  "listing.comparison.regenerate": [
+    {
+      "reportId": "old",
+      "criteria": {
+        "regionRefs": [
+          "440106"
+        ],
+        "budgetUpperYuan": "3500000"
+      }
+    },
+    {
+      "outcome": "REGENERATED",
+      "report": {
+        "reportId": "new",
+        "rulesVersion": "1.0",
+        "createdAt": "2026-12-29T03:00:00Z",
+        "cards": [
+          {
+            "listingRef": {
+              "sourceSystem": "legacy-local",
+              "sourceId": "11"
+            },
+            "revision": "v1",
+            "contentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "title": "合成房源",
+            "totalPrice": null,
+            "areaSquareMetres": null,
+            "unitPriceCnyPerSquareMetre": null,
+            "attributes": {},
+            "unknownFields": [],
+            "highlights": []
+          },
+          {
+            "listingRef": {
+              "sourceSystem": "legacy-local",
+              "sourceId": "13"
+            },
+            "revision": "v1",
+            "contentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "title": "合成房源",
+            "totalPrice": null,
+            "areaSquareMetres": null,
+            "unitPriceCnyPerSquareMetre": null,
+            "attributes": {},
+            "unknownFields": [],
+            "highlights": []
+          }
+        ],
+        "metrics": [],
+        "metricWinners": [],
+        "freshness": {
+          "state": "CURRENT",
+          "checkedAt": "2026-12-29T03:00:00Z"
+        },
+        "criteria": {
+          "regionRefs": [
+            "440106"
+          ],
+          "budgetUpperYuan": "3500000"
+        },
+        "criteriaHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "previousReportId": "old"
+      }
+    }
+  ]
+}

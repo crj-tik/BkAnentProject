@@ -57,6 +57,16 @@ class ExplicitSkillAgentWiringTest {
                 .invoke(component, new com.alibaba.cloud.ai.a2a.autoconfigure.A2aServerProperties(), new com.alibaba.cloud.ai.a2a.autoconfigure.A2aServerAgentCardProperties());
         assertThat(card.capabilities().extensions()).anySatisfy(extension -> assertThat(extension.uri()).isEqualTo(SkillPublication.EXTENSION_URI));
         assertThat(card.skills()).anySatisfy(skill -> assertThat(skill.name()).isEqualTo(selected.name()));
+        var contracts = new com.bkanent.common.a2a.workflow.WorkflowContractRegistry();
+        var roundTrip = com.bkanent.common.a2a.NacosSkillCardMapper.toOfficial(com.bkanent.common.a2a.NacosSkillCardMapper.toNacos(card));
+        var extension = roundTrip.capabilities().extensions().stream().filter(e ->
+                com.bkanent.common.a2a.workflow.WorkflowContractRegistry.COMPARISON_EXTENSION.equals(e.uri())).findFirst().orElseThrow();
+        var metadata = new ObjectMapper().valueToTree(extension.params());
+        assertThat(metadata.path("schema")).isEqualTo(contracts.comparisonCatalog());
+        assertThat(metadata.path("availability").asText()).isEqualTo("CONTRACT_ONLY");
+        assertThat(metadata.path("fingerprints").size()).isEqualTo(4);
+        metadata.path("fingerprints").fields().forEachRemaining(entry -> assertThat(entry.getValue().asText())
+                .isEqualTo(contracts.fingerprint("listing-agent",entry.getKey(),"1.0")));
         var executor = (AgentExecutor) ListingOfficialA2aAgent.class.getMethod("listingA2aAgentExecutor", ObjectMapper.class, com.bkanent.common.a2a.A2aExecutionProperties.class, ListingSnapshotWorkflowHandler.class)
                 .invoke(component, new ObjectMapper(), new com.bkanent.common.a2a.A2aExecutionProperties(),
                         new ListingSnapshotWorkflowHandler(mock(com.bkanent.listing.source.ListingBusinessSourceService.class),

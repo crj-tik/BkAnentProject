@@ -100,6 +100,15 @@
                                 <fail message="Expected exactly one active or archived customer matching contract directory">
                                     <condition><not><resourcecount refid="customer.workflow.sources" count="1"/></not></condition>
                                 </fail>
+                                <dirset id="comparison.workflow.sources" dir="${project.basedir}/../openspec/changes">
+                                    <include name="align-recommendation-comparison-flow/contracts"/>
+                                    <include name="archive/????-??-??-align-recommendation-comparison-flow/contracts"/>
+                                </dirset>
+                                <fail message="Expected one active or archived comparison contract source">
+                                    <condition><not><resourcecount refid="comparison.workflow.sources" count="1"/></not></condition>
+                                </fail>
+                                <pathconvert property="comparison.workflow.source" refid="comparison.workflow.sources"/>
+                                <copy file="${comparison.workflow.source}/comparison-actions.schema.json" todir="${workflow.output}" overwrite="true"/>
                                 <pathconvert property="customer.workflow.source" refid="customer.workflow.sources"/>
                                 <copy file="${customer.workflow.source}/matching-actions.schema.json" todir="${workflow.output}" overwrite="true"/>
                                 <copy file="${customer.workflow.source}/demand-actions.schema.json" todir="${workflow.output}" overwrite="true"/>

@@ -73,9 +73,10 @@ public class ListingOfficialA2aAgent {
     public io.a2a.spec.AgentCard listingPublishedAgentCard(
             com.alibaba.cloud.ai.a2a.autoconfigure.A2aServerProperties server,
             com.alibaba.cloud.ai.a2a.autoconfigure.A2aServerAgentCardProperties card) {
-        return com.bkanent.common.a2a.SkillAgentCardPublisher.publish(
+        var original = com.bkanent.common.a2a.SkillAgentCardPublisher.publish(
                 new com.alibaba.cloud.ai.a2a.autoconfigure.server.A2aServerAgentCardAutoConfiguration()
                         .agentCard(reactAgent, server, card), skillRegistry, "listing");
+        return ListingComparisonContractPublication.publish(original);
     }
 
     @Bean

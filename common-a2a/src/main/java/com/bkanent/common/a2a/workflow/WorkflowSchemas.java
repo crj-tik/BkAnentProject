@@ -29,6 +29,7 @@ final class WorkflowSchemas {
     static final String LISTING = "urn:bkanent:a2a:listing-actions:1.0";
     static final String MARKETING = "urn:bkanent:a2a:marketing-actions:1.0";
     static final String CUSTOMER = "urn:bkanent:a2a:customer-matching:1.0";
+    static final String COMPARISON = "urn:bkanent:a2a:recommendation-comparison:1.0";
     static final String CUSTOMER_DEMAND = "urn:bkanent:a2a:customer-demand:1.0";
     private static final String DIALECT = "https://json-schema.org/draft/2020-12/schema";
     private static final ObjectMapper JSON = new ObjectMapper().enable(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY);
@@ -42,8 +43,13 @@ final class WorkflowSchemas {
     }
 
     WorkflowSchemas(JsonNode envelope, JsonNode listing, JsonNode marketing, JsonNode customer) {
+        this(envelope, listing, marketing, customer, readResource("comparison-actions.schema.json"));
+    }
+
+    WorkflowSchemas(JsonNode envelope, JsonNode listing, JsonNode marketing, JsonNode customer, JsonNode comparison) {
         documents = Map.of(ENVELOPE, document(ENVELOPE, envelope), LISTING, document(LISTING, listing),
                 MARKETING, document(MARKETING, marketing), CUSTOMER, document(CUSTOMER, customer),
+                COMPARISON, document(COMPARISON, comparison),
                 CUSTOMER_DEMAND, document(CUSTOMER_DEMAND, readResource("demand-actions.schema.json")));
         Map<String, String> sources = new HashMap<>();
         documents.forEach((id, node) -> {
@@ -106,6 +112,49 @@ final class WorkflowSchemas {
             throw new IllegalArgumentException("Unresolved workflow schema pointer: " + location);
         }
         return node;
+    }
+
+    /** 合并本专项可达的共享定义；对外只保留本地引用，不要求模型或消费者到网络取 Schema。 */
+    ObjectNode comparisonCatalog() {
+        ObjectNode result = ((ObjectNode) at(COMPARISON)).deepCopy();
+        result.put("$id", COMPARISON + ":bundled");
+        var definitions = result.putObject("$defs");
+        bindComparisonRefs(COMPARISON, result.get("x-actions"), definitions);
+        bindComparisonRefs(COMPARISON, result.get("oneOf"), definitions);
+        return result;
+    }
+
+    ObjectNode comparisonActionSchema(String action, String direction) {
+        String root = COMPARISON + "#/x-actions/" + action + "/" + direction;
+        ObjectNode schema = ((ObjectNode) at(root)).deepCopy();
+        var definitions = JSON.createObjectNode();
+        bindComparisonRefs(COMPARISON, schema, definitions);
+        schema.put("$schema", DIALECT);
+        schema.set("$defs", definitions);
+        return schema;
+    }
+
+    private void bindComparisonRefs(String origin, JsonNode node, ObjectNode definitions) {
+        if (node.isObject() && node.has("$ref")) {
+            String location = resolve(origin, node.get("$ref"));
+            int split = location.indexOf("#/$defs/");
+            if (split < 0) throw new IllegalArgumentException("Unsupported comparison definition");
+            String document = location.substring(0, split);
+            String name = location.substring(split + "#/$defs/".length());
+            if (!name.matches("[A-Za-z][A-Za-z0-9]*")) throw new IllegalArgumentException("Unsupported definition name");
+            String local = (switch (document) {
+                case COMPARISON -> "comparison.";
+                case CUSTOMER -> "matching.";
+                default -> throw new IllegalArgumentException("Unsupported comparison dependency");
+            }) + name;
+            ((ObjectNode) node).put("$ref", "#/$defs/" + local);
+            if (!definitions.has(local)) {
+                JsonNode source = at(location).deepCopy();
+                definitions.set(local, source);
+                bindComparisonRefs(document, source, definitions);
+            }
+        }
+        node.forEach(child -> bindComparisonRefs(origin, child, definitions));
     }
 
     JsonSchema compile(String location) {

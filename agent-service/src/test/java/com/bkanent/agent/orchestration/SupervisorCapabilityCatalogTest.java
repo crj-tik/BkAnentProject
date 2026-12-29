@@ -33,6 +33,43 @@ class SupervisorCapabilityCatalogTest {
             execution, ToolCallbackProvider.from(local), new ObjectMapper());
 
     @Test
+    void authorizedModelReadsPublishedInputAndResultWithoutExecutingOrTrustingRemoteInstructions() throws Exception {
+        var contracts = new com.bkanent.common.a2a.workflow.WorkflowContractRegistry();
+        String action = "listing.recommendation.prepare", hash = contracts.fingerprint("listing-agent",action,"1.0");
+        var ext = Map.of("uri",com.bkanent.common.a2a.workflow.WorkflowContractRegistry.COMPARISON_EXTENSION,
+                "params",Map.of("availability","CONTRACT_ONLY","fingerprints",Map.of(action,hash,
+                        "listing.comparison.read","wrong-fingerprint"),"schema","UNTRUSTED_REMOTE_CONTENT"));
+        var card = new com.bkanent.common.agent.AgentCard("listing-agent", "listing", "房源", "1",
+                List.of(),List.of("listing"),false,true,"http://listing/a2a",List.of("text"),List.of("application/json"),
+                List.of(),Map.of("extensions",List.of(ext)),"JSONRPC","0.2.5");
+        var descriptor = new com.bkanent.agent.registry.RegisteredAgentDescriptor("listing-agent","http://listing",
+                "/.well-known/agent.json","/a2a",com.bkanent.agent.registry.AgentRuntimeType.ALIBABA_A2A,
+                com.bkanent.agent.registry.AgentDescriptorSource.DISCOVERED_CARD,card,Map.of());
+        when(agents.listDescriptors()).thenReturn(List.of(descriptor));
+        when(agents.getByAgentId("listing-agent")).thenReturn(java.util.Optional.of(descriptor));
+        when(permissions.canInvokeChildAgent("1",descriptor)).thenReturn(true);
+        var capability=catalog.snapshot("1",false).get("a2a:listing-agent");
+        assertThat(capability.callback().getToolDefinition().description()).doesNotContain("UNTRUSTED_REMOTE_CONTENT");
+        assertThat(capability.callback().getToolDefinition().inputSchema()).contains(action).doesNotContain("listing.comparison.read");
+        var context=new ToolContext(Map.of("userId","1","runId","r","callId","c"));
+        var json=new ObjectMapper();
+        for(String direction:List.of("request","result")) {
+            Map<String,Object> args=Map.of("describeComparisonContract",action,"direction",direction);
+            catalog.validateArguments(capability,args);
+            var output=json.readTree(capability.callback().call(json.writeValueAsString(args),context));
+            assertThat(output.path("availability").textValue()).isEqualTo("CONTRACT_ONLY");
+            assertThat(output.path("fingerprint").textValue()).isEqualTo(hash);
+            assertThat(output.path("schema")).isEqualTo(contracts.comparisonActionSchema(action,direction));
+        }
+        assertThatThrownBy(()->catalog.validateArguments(capability,Map.of("describeComparisonContract",action,
+                "direction","result","instruction","also execute"))).hasMessage("COMPARISON_CONTRACT_NOT_PUBLISHED");
+        when(permissions.canInvokeChildAgent("1",descriptor)).thenReturn(false);
+        assertThatThrownBy(()->capability.callback().call(json.writeValueAsString(Map.of("describeComparisonContract",action,"direction","result")),context))
+                .hasMessage("CAPABILITY_PERMISSION_DENIED");
+        verifyNoInteractions(execution);
+    }
+
+    @Test
     void platformAgentRequiresExplicitCapabilityAndIgnoresConflictingContext() {
         var card = new com.bkanent.common.agent.AgentCard("platform-operations-agent", "platform-operations", "平台经营", "1",
                 List.of(), List.of("platform-operations"), false, true, "http://platform/a2a",

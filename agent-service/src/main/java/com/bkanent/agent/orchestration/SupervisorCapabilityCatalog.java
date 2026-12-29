@@ -55,6 +55,10 @@ public class SupervisorCapabilityCatalog {
             .replace("\"context\":{\"type\":\"object\"}",
                     "\"platformCapability\":{\"type\":\"string\",\"enum\":[\"analytics\",\"review\",\"knowledge\"]},\"context\":{\"type\":\"object\"}")
             .replace("\"required\":[\"instruction\"]", "\"required\":[\"instruction\",\"platformCapability\"]");
+    private static final class ComparisonContracts {
+        static final com.bkanent.common.a2a.workflow.WorkflowContractRegistry REGISTRY =
+                new com.bkanent.common.a2a.workflow.WorkflowContractRegistry();
+    }
     private final AgentRegistry agents;
     private final AgentMcpClient mcp;
     private final AgentPermissionService permissions;
@@ -76,9 +80,11 @@ public class SupervisorCapabilityCatalog {
             String id = CapabilityId.a2a(descriptor.agentId()).value();
             var card = descriptor.agentCard();
             String description = card.description() + "\nTarget: " + descriptor.agentId() + "\nSkills: " + card.skillDescriptors()
-                    + "\nExplicit skill publication: " + card.capabilities().getOrDefault("extensions", List.of());
+                    + "\nExplicit skill publication: " + modelExtensions(card.capabilities().getOrDefault("extensions", List.of()));
+            var comparison = comparisonBindings(descriptor);
+            if (!comparison.isEmpty()) description += "\n可按 describeComparisonContract 单独查看已登记动作的请求或结果结构，不执行业务。";
             var callback = callback(id, description, com.bkanent.common.agent.PlatformCapability.AGENT_ID.equals(descriptor.agentId())
-                    ? PLATFORM_A2A_SCHEMA : A2A_SCHEMA, (arguments, context) ->
+                    ? PLATFORM_A2A_SCHEMA : listingSchema(comparison), (arguments, context) ->
                     invokeAgent(descriptor.agentId(), arguments, context));
             add(result, new SupervisorCapability(id, "a2a", descriptor.agentId(), card.version(), callback));
         }
@@ -150,6 +156,65 @@ public class SupervisorCapabilityCatalog {
         return Map.copyOf(result);
     }
 
+    private Map<String, String> comparisonBindings(RegisteredAgentDescriptor descriptor) {
+        if (!"listing-agent".equals(descriptor.agentId()) || descriptor.agentCard() == null) return Map.of();
+        var extensions = descriptor.agentCard().capabilities().get("extensions");
+        if (!(extensions instanceof List<?> list)) return Map.of();
+        Map<String, String> matched = new java.util.TreeMap<>();
+        boolean seen = false;
+        for (var value : list) {
+            if (!(value instanceof Map<?,?> item)
+                    || !com.bkanent.common.a2a.workflow.WorkflowContractRegistry.COMPARISON_EXTENSION.equals(item.get("uri"))) continue;
+            if (seen || !(item.get("params") instanceof Map<?,?> params)
+                    || !"CONTRACT_ONLY".equals(params.get("availability")) || !(params.get("fingerprints") instanceof Map<?,?> bindings))
+                return Map.of();
+            seen = true;
+            for (var row : bindings.entrySet()) {
+                if (!(row.getKey() instanceof String action) || !ComparisonContracts.REGISTRY.isComparisonAction(action)) continue;
+                String digest = ComparisonContracts.REGISTRY.fingerprint("listing-agent", action, "1.0");
+                if (digest.equals(row.getValue())) matched.put(action, digest);
+            }
+        }
+        return matched;
+    }
+
+    private String listingSchema(Map<String, String> bindings) {
+        if (bindings.isEmpty()) return A2A_SCHEMA;
+        var schema = mapper.createObjectNode().put("type", "object");
+        var variants = schema.putArray("oneOf").add(uncheckedSchema());
+        var describe = variants.addObject().put("type", "object").put("additionalProperties", false);
+        describe.putArray("required").add("describeComparisonContract").add("direction");
+        var props = describe.putObject("properties");
+        props.putObject("describeComparisonContract").put("type", "string").set("enum", mapper.valueToTree(bindings.keySet()));
+        props.putObject("direction").putArray("enum").add("request").add("result");
+        return schema.toString();
+    }
+
+    private JsonNode uncheckedSchema() {
+        try { return mapper.readTree(A2A_SCHEMA); }
+        catch (JsonProcessingException invalid) { throw new IllegalStateException(invalid); }
+    }
+
+    private String describeComparison(Map<String, Object> args, RegisteredAgentDescriptor descriptor) {
+        var bindings = comparisonBindings(descriptor);
+        if (!args.keySet().equals(java.util.Set.of("describeComparisonContract", "direction"))
+                || !(args.get("describeComparisonContract") instanceof String action) || !bindings.containsKey(action)
+                || !(args.get("direction") instanceof String direction))
+            throw new IllegalArgumentException("COMPARISON_CONTRACT_NOT_PUBLISHED");
+        return json(Map.of("action", action, "contractVersion", "1.0", "availability", "CONTRACT_ONLY",
+                "fingerprint", bindings.get(action), "direction", direction,
+                "envelopeSchemaId", com.bkanent.common.a2a.workflow.WorkflowContractRegistry.SUPERVISED_ENVELOPE_SCHEMA_ID,
+                "schema", ComparisonContracts.REGISTRY.comparisonActionSchema(action, direction)));
+    }
+
+    private static Object modelExtensions(Object extensions) {
+        if (!(extensions instanceof List<?> items)) return extensions;
+        // 只读契约不是可调用的技能，不把完整结构契约注入每次无关的对话。
+        return items.stream().filter(item -> !(item instanceof Map<?, ?> entry)
+                || !com.bkanent.common.a2a.workflow.WorkflowContractRegistry.COMPARISON_EXTENSION.equals(entry.get("uri")))
+                .toList();
+    }
+
     private static String mcpVersion(AgentMcpToolDescriptor tool) {
         try {
             // Fixed tuple [input, output]; only an absent SDK output becomes JSON null, never {}.
@@ -174,6 +239,8 @@ public class SupervisorCapabilityCatalog {
         String actor = required(context, "userId");
         if (!permissions.canInvokeChildAgent(actor, descriptor)) throw new IllegalStateException("CAPABILITY_PERMISSION_DENIED");
         String runId = required(context, "runId"), callId = required(context, "callId");
+        // 读取契约只用本地受管副本，确认当前 Agent Card 同版后返回，不形成领域调用。
+        if (arguments.containsKey("describeComparisonContract")) return describeComparison(arguments, descriptor);
         Object exportValue = context.get("durableMemoryExport");
         if (exportValue != null && !(exportValue instanceof com.bkanent.common.agent.DurableMemoryExportDirective)) {
             throw new IllegalStateException("MEMORY_EXPORT_DIRECTIVE_INVALID");
@@ -207,6 +274,10 @@ public class SupervisorCapabilityCatalog {
         var descriptor = agents.getByAgentId(capability.target()).orElseThrow(() -> new IllegalStateException("CAPABILITY_UNAVAILABLE"));
         if (com.bkanent.common.agent.PlatformCapability.AGENT_ID.equals(descriptor.agentId())) {
             com.bkanent.common.agent.PlatformCapability.require(arguments.get(com.bkanent.common.agent.PlatformCapability.KEY));
+        }
+        if (arguments.containsKey("describeComparisonContract")) {
+            describeComparison(arguments, descriptor);
+            return;
         }
         resolveChildSkill(descriptor, arguments.get("skill"));
     }

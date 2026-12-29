@@ -1918,6 +1918,8 @@
 
 **设计位置**：[推荐、选择与历史对比设计](../openspec/changes/align-recommendation-comparison-flow/design.md)。原通用 2–6 套入口兼容，新互动入口固定两套。报告实例按明确生成操作形成，并保留前版关联及去重回执，计算可复用现有缓存。
 
+**1.1 契约边界**：新版四动作从同一 Schema 登记，模型按需读取有相同指纹的结构；发布契约不等于授予执行权限或接通业务。见[入口与回归说明](../openspec/changes/align-recommendation-comparison-flow/evidence/1.1-action-contracts.md)。
+
 **关联**：LR-54、LR-99、LR-179、LR-196、LR-199、KI-289、KI-305、KI-306。
 
 ## LR-205 匹配与对比的完成不截断多轮带看及成交业务

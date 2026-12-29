@@ -17,6 +17,8 @@ import java.util.Map;
  */
 public final class WorkflowContractRegistry {
 
+    public static final String SUPERVISED_ENVELOPE_SCHEMA_ID = WorkflowSchemas.ENVELOPE;
+    public static final String COMPARISON_EXTENSION = "urn:bkanent:a2a:recommendation-comparison:publication:1.0";
     private static final String SUPERVISOR = "supervisor";
     private static final String VERSION = "1.0";
     public static final String PUBLICATION_CONTRACT_VERSION = "2.0";
@@ -62,6 +64,8 @@ public final class WorkflowContractRegistry {
             SUBMIT_DRAFT, SNAPSHOT, SUBMIT_IMAGE_DRAFT, SNAPSHOT, SUBMIT_LICENSED_IMAGE_DRAFT, SNAPSHOT,
             PUBLICATION_APPLICATION, SNAPSHOT, PUBLICATION_APPLICATION_2, SNAPSHOT);
 
+    private final WorkflowSchemas schemas;
+    private final JsonNode comparisonCatalog;
     private final JsonSchema envelope;
     private final Map<Key, Action> actions;
     private final Map<Key, String> fingerprints;
@@ -72,13 +76,19 @@ public final class WorkflowContractRegistry {
     }
 
     WorkflowContractRegistry(JsonNode envelopeSchema, JsonNode listingSchema, JsonNode marketingSchema) {
-        WorkflowSchemas schemas = new WorkflowSchemas(envelopeSchema, listingSchema, marketingSchema);
+        this(new WorkflowSchemas(envelopeSchema, listingSchema, marketingSchema));
+    }
+
+    WorkflowContractRegistry(WorkflowSchemas schemas) {
+        this.schemas = schemas;
+        comparisonCatalog = schemas.comparisonCatalog();
         envelope = schemas.compile(WorkflowSchemas.ENVELOPE);
         Map<Key, Action> registered = new HashMap<>();
         register(schemas, WorkflowSchemas.LISTING, "listing", registered);
         register(schemas, WorkflowSchemas.MARKETING, "marketing", registered);
         // 只登记客户动作；旧动作仍按自己的契约根计算原指纹。
         register(schemas, WorkflowSchemas.CUSTOMER, "customer", registered);
+        register(schemas, WorkflowSchemas.COMPARISON, "listing", registered);
         register(schemas, WorkflowSchemas.CUSTOMER_DEMAND, "customer", registered);
         // 分开登记，绝不改变现有动作注册位置或 1.0 已封存的指纹。
         String newer = WorkflowSchemas.MARKETING + "#/x-actions-v2/" + PUBLICATION_APPLICATION_ACTION;
@@ -104,6 +114,21 @@ public final class WorkflowContractRegistry {
         fingerprints = Map.copyOf(digests);
     }
 
+    /** 仅发布动作契约，不表示已经接入业务事实或授予当前用户执行权。 */
+    public JsonNode comparisonCatalog() {
+        return comparisonCatalog.deepCopy();
+    }
+
+    public JsonNode comparisonActionSchema(String action, String direction) {
+        if (!isComparisonAction(action) || !("request".equals(direction) || "result".equals(direction)))
+            throw new IllegalArgumentException("Unknown comparison schema");
+        return schemas.comparisonActionSchema(action, direction);
+    }
+
+    public boolean isComparisonAction(String action) {
+        return action != null && comparisonCatalog.path("x-actions").has(action);
+    }
+
     /** Lowercase SHA-256 of the bound action's canonical schema graph, including waits and dependency I/O. */
     public String fingerprint(String agentId, String action, String contractVersion) {
         Key key = new Key(agentId, action, contractVersion);
@@ -118,6 +143,7 @@ public final class WorkflowContractRegistry {
         checkEnvelope(key, request, false);
         expect(request, "kind", "REQUEST");
         validate(registered.request(), request.get("payload"), "request payload");
+        distinctPair(action, request.path("payload"));
     }
 
     /**
@@ -129,7 +155,10 @@ public final class WorkflowContractRegistry {
         Action registered = lookup(key);
         checkEnvelope(key, message, false);
         switch (message.path("kind").asText()) {
-            case "REQUEST" -> validate(registered.request(), message.get("payload"), "request payload");
+            case "REQUEST" -> {
+                validate(registered.request(), message.get("payload"), "request payload");
+                distinctPair(action, message.path("payload"));
+            }
             case "RESUME_HUMAN" -> {
                 JsonNode payload = message.get("payload");
                 validate(registered.human(payload).answer(payload.path("decision").textValue()),
@@ -184,6 +213,10 @@ public final class WorkflowContractRegistry {
                     match(expected, "marketingUse", source, "marketingUse");
                     match(expected, "expectedListingVersion", source, "listingVersion");
                     match(expected, "expectedBasisRef", source, "basisRef");
+                }
+                if (isComparisonAction(action) && "SUCCEEDED".equals(result.path("status").textValue())) {
+                    // 成功回执应答原条件或原报告；字段结构正确仍不能串用另一笔业务。
+                    comparisonCorrelation(action, sentRequestOrResume.path("payload"), result.path("payload"));
                 }
                 var responseKey = new Key(agentId, action, contractVersion);
                 if(CUSTOMER_FINALIZE.equals(responseKey)){
@@ -413,6 +446,40 @@ public final class WorkflowContractRegistry {
         }
     }
 
+    private static void distinctPair(String action, JsonNode input) {
+        // 同一房源的两个版本不是两套房。
+        if ("listing.comparison.create-pair".equals(action) && input.at("/selection/0/listingRef").equals(input.at("/selection/1/listingRef")))
+            throw new IllegalArgumentException("Duplicate comparison listing");
+    }
+
+    private static void comparisonCorrelation(String action, JsonNode input, JsonNode output) {
+        var report = output.path("report");
+        switch (action) {
+            case "listing.recommendation.prepare" -> match(input,"criteria",output,"criteria");
+            case "listing.comparison.read" -> match(input,"reportId",output,"reportId");
+            case "listing.comparison.create-pair" -> {
+                match(input,"criteria",report,"criteria");
+                if (report.has("recommendationRef")) match(input,"recommendationRef",report,"recommendationRef");
+                for (var selected : input.path("selection")) {
+                    boolean found = false;
+                    for (var card : report.path("cards"))
+                        if (selected.path("listingRef").equals(card.path("listingRef"))
+                                && selected.path("expectedRevision").equals(card.path("revision"))) found = true;
+                    if (!found) throw new IllegalArgumentException("Mismatched selected listing");
+                }
+            }
+            case "listing.comparison.regenerate" -> {
+                if ("REGENERATED".equals(output.path("outcome").asText())) {
+                    match(input,"reportId",report,"previousReportId");
+                    match(input,"criteria",report,"criteria");
+                    if (input.path("reportId").equals(report.path("reportId")))
+                        throw new IllegalArgumentException("Regeneration cannot replace the previous report");
+                } else match(input,"reportId",output,"reportId");
+            }
+            default -> throw new IllegalArgumentException("Unknown comparison action");
+        }
+    }
+
     private void checkEnvelope(Key key, JsonNode message, boolean response) {
         validate(envelope, message, "workflow envelope");
         expect(message, "action", key.action());
@@ -496,8 +563,11 @@ public final class WorkflowContractRegistry {
             viewOverrides.fieldNames().forEachRemaining(id -> {
                 if (!humans.containsKey(id)) throw new IllegalArgumentException("View override requires a registered human action");
             });
-            registered.put(new Key(domain + "-agent", name, VERSION), new Action(schemas.compile(root + "/request"),
-                    schemas.compile(root + "/result"), Map.copyOf(humans), List.copyOf(roots)));
+            Key key = new Key(domain + "-agent", name, VERSION);
+            Action binding = new Action(schemas.compile(root + "/request"), schemas.compile(root + "/result"),
+                    Map.copyOf(humans), List.copyOf(roots));
+            // 不允许另一份文档静默覆盖同一领域、动作及版本。
+            if (registered.putIfAbsent(key, binding) != null) throw new IllegalArgumentException("Duplicate workflow action");
         });
     }
 
