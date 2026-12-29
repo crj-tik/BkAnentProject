@@ -600,14 +600,56 @@ public class SupervisorToolLoopGraphTest {
                             java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation13-real-studio-command-receipt.json"),receipt.toString());
                             if(Boolean.getBoolean("recommendation21.composed")){
                                 assertThat(report.path("historyReadAuthorized").asBoolean()).isTrue();
+                                var currentFresh=report.at("/content/report/freshness");
+                                assertThat(currentFresh.path("state").asText()).isEqualTo("CURRENT");
+                                assertThat(currentFresh.has("notice")).isFalse();
+                                var currentChecked=java.time.Instant.parse(currentFresh.path("checkedAt").textValue());
+                                String storedComparison=jdbc.queryForObject("SELECT content_json FROM studio_artifact_revision WHERE series_id=? AND version_no=1",String.class,reportSeries);
+                                var originalFacts=(com.fasterxml.jackson.databind.node.ObjectNode)report.path("content").deepCopy();
+                                ((com.fasterxml.jackson.databind.node.ObjectNode)originalFacts.path("report")).remove("freshness");
+                                java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation22-real-studio-current.json"),report.toString());
                                 pairProbe.getClass().getMethod("changePriceAndTakeOffline").invoke(pairProbe);
                                 var changed=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/agent/studio/v1/artifact-series/"+reportSeries))
                                     .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
                                 var history=mapper.readTree(changed.getContentAsByteArray()).path("data");
                                 assertThat(history.path("historyReadAuthorized").asBoolean()).isTrue();
                                 assertThat(history.at("/freshness/status").asText()).isEqualTo("STALE");
-                                assertThat(history.path("content")).isEqualTo(report.path("content"));
+                                var changedFresh=history.at("/content/report/freshness");
+                                assertThat(changedFresh.path("state").asText()).isEqualTo("CHANGED");
+                                assertThat(changedFresh.path("notice").asText()).isEqualTo(com.bkanent.common.listing.ComparisonFreshness.CHANGED_NOTICE);
+                                assertThat(java.time.Instant.parse(changedFresh.path("checkedAt").textValue())).isAfterOrEqualTo(currentChecked);
+                                assertThat(history.at("/freshness/reasons").isEmpty()).isTrue();
+                                var changedFacts=(com.fasterxml.jackson.databind.node.ObjectNode)history.path("content").deepCopy();
+                                ((com.fasterxml.jackson.databind.node.ObjectNode)changedFacts.path("report")).remove("freshness");
+                                assertThat(changedFacts).isEqualTo(originalFacts);
                                 java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation21-real-studio-history.json"),history.toString());
+                                java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation22-real-studio-changed.json"),history.toString());
+                                if(Boolean.getBoolean("recommendation22.composed")){
+                                    pairProbe.getClass().getMethod("historyFailure",String.class).invoke(pairProbe,"OBSERVATION");
+                                    var rereadUnknown=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/agent/studio/v1/artifact-series/"+reportSeries))
+                                        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
+                                    var unknown=mapper.readTree(rereadUnknown.getContentAsByteArray()).path("data");
+                                    assertThat(unknown.path("historyReadAuthorized").asBoolean()).isTrue();
+                                    var unknownFresh=unknown.at("/content/report/freshness");
+                                    assertThat(unknownFresh.path("state").asText()).isEqualTo("UNVERIFIED");
+                                    assertThat(unknownFresh.path("notice").asText()).isEqualTo(com.bkanent.common.listing.ComparisonFreshness.UNVERIFIED_NOTICE);
+                                    assertThat(java.time.Instant.parse(unknownFresh.path("checkedAt").textValue()))
+                                        .isAfterOrEqualTo(java.time.Instant.parse(changedFresh.path("checkedAt").textValue()));
+                                    assertThat(unknown.at("/freshness/reasons").isEmpty()).isTrue();
+                                    var unknownFacts=(com.fasterxml.jackson.databind.node.ObjectNode)unknown.path("content").deepCopy();
+                                    ((com.fasterxml.jackson.databind.node.ObjectNode)unknownFacts.path("report")).remove("freshness");
+                                    assertThat(unknownFacts).isEqualTo(originalFacts);
+                                    java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation22-real-studio-unverified.json"),unknown.toString());
+                                    pairProbe.getClass().getMethod("historyFailure",String.class).invoke(pairProbe,"AUTHORIZATION");
+                                    var unavailable=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/agent/studio/v1/artifact-series/"+reportSeries))
+                                        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isServiceUnavailable()).andReturn().getResponse();
+                                    var deniedBody=mapper.readTree(unavailable.getContentAsByteArray());
+                                    assertThat(deniedBody.path("code").asText()).isEqualTo("AUTHORIZATION_UNAVAILABLE");
+                                    assertThat(deniedBody.path("data").isNull()).isTrue();
+                                    assertThat(unavailable.getContentAsString()).doesNotContain("950000","合成房源","historyReadAuthorized");
+                                    java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation22-real-studio-auth-unavailable.json"),unavailable.getContentAsString());
+                                    pairProbe.getClass().getMethod("historyFailure",String.class).invoke(pairProbe,"NONE");
+                                }
                                 var reselect=command.deepCopy().put("requestId","recheck-new-selection-21");
                                 mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path+"/"+work+"/commands")
                                   .contentType("application/json").content(reselect.toString()))
@@ -623,7 +665,10 @@ public class SupervisorToolLoopGraphTest {
                                     .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isForbidden()).andReturn().getResponse();
                                 assertThat(revoked.getContentAsString()).doesNotContain("950000","合成房源");
                                 java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation21-real-studio-denied.json"),revoked.getContentAsString());
+                                java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation22-real-studio-denied.json"),revoked.getContentAsString());
+                                assertThat(jdbc.queryForObject("SELECT content_json FROM studio_artifact_revision WHERE series_id=? AND version_no=1",String.class,reportSeries)).isEqualTo(storedComparison);
                                 assertThat(pairProbe.getClass().getMethod("stored").invoke(pairProbe)).isEqualTo(1L);
+                                if(Boolean.getBoolean("recommendation22.composed"))System.out.println("COMPARISON22_REAL_STUDIO_CURRENT_CHANGED_UNVERIFIED_AUTH_UNAVAILABLE_REVOKED_ORIGINAL_FACTS_NO_WRITE_OK");
                                 System.out.println("COMPARISON21_REAL_STUDIO_HISTORY_CHANGED_ORIGINAL_AND_REVOKED_DENIED_OK");
                             }
                             System.out.println("COMPARISON13_REAL_STUDIO_PROJECT_SIGNED_CUSTOMER_SOURCE_REAL_LISTING_PAGE_PAIR_REPORT_PERSISTENCE_AND_REPLAY_OK");

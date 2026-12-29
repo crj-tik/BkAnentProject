@@ -54,7 +54,8 @@ public final class ListingComparisonPairService {
         var result=json.createObjectNode().put("outcome","CREATED");var view=result.putObject("report");
         view.put("reportId",report.reportId()).put("rulesVersion",report.rulesVersion()).put("createdAt",report.createdAt().toString());
         view.set("cards",json.valueToTree(report.cards()));view.set("metrics",json.valueToTree(report.metrics()));
-        view.set("metricWinners",json.valueToTree(report.metricWinners()));view.putObject("freshness").put("state","CURRENT").put("checkedAt",java.time.Instant.now().toString());
+        view.set("metricWinners",json.valueToTree(report.metricWinners()));view.set("freshness",json.valueToTree(
+            ComparisonFreshness.now(RecommendationSelectionSource.HistoryObservation.CURRENT).wire()));
         view.set("criteria",report.criteria());view.set("recommendationRef",report.recommendationRef());
         view.put("criteriaHash",MatchingCandidateProjection.criteriaHash(report.criteria()));
         view.put("pdfDownloadPath",report.pdfDownloadPath());

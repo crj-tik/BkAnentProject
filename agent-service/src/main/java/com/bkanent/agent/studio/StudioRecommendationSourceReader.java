@@ -91,7 +91,7 @@ public final class StudioRecommendationSourceReader {
         catch(RuntimeException unavailable){throw StudioException.unavailable("历史买方授权暂不可核实");}
         require(owner,true,false);
     }
-    HistoryObservation history(String owner,String reportId,List<HistorySource> expected){
+    ComparisonFreshness history(String owner,String reportId,List<HistorySource> expected){
         var entry=AgentAuthorizationScope.current();
         if(entry==null)throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
         entry.requireActor(owner);
@@ -109,7 +109,7 @@ public final class StudioRecommendationSourceReader {
             entry.requireActor(owner);entry.session().requirePermission("compare.report.read.own");
             entry.session().requirePermission("agent.workflow.artifact.read");
             entry.session().requirePermission(entry.session().context().allowedOperations().contains("listing.read.all")?"listing.read.all":"listing.read");
-            return result.observation();
+            return result.freshness();
         }catch(AuthzException e){throw e;}catch(StudioException e){throw e;}
         catch(RuntimeException unavailable){throw StudioException.unavailable("历史报告授权暂不可核实");}
     }

@@ -179,6 +179,7 @@ class ListingComparisonCardProjectionTest {
         ((ObjectNode) tree.get("report")).remove("cards");
         ((ObjectNode) tree.get("report")).remove("metricWinners");
         mapper.writeValue(file.toFile(), tree);
+        byte[] originalBytes=java.nio.file.Files.readAllBytes(file);
 
         var reloadedStore = new ListingComparisonReportStore(mapper, properties, new ListingComparisonPdfService());
         reloadedStore.initialize();
@@ -187,6 +188,10 @@ class ListingComparisonCardProjectionTest {
         try (AuthzRequestScope.Scope ignored = scope()) {
             ListingComparisonReportResponse read = reloadedService.getOwned(legacyReportId);
             assertEquals(2, read.cards().size());
+            assertEquals(com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation.CURRENT,read.freshness().state());
+            assertNull(read.freshness().notice());
+            assertArrayEquals(originalBytes,java.nio.file.Files.readAllBytes(file));
+            assertFalse(mapper.readTree(file.toFile()).path("report").has("freshness"));
             var lowest = read.metricWinners().stream()
                     .filter(item -> "lowestTotalPriceCny".equals(item.metric())).findFirst().orElseThrow();
             assertEquals(new ListingRef("legacy-local", "102"), lowest.listingRef());

@@ -158,6 +158,9 @@ class ListingComparisonServiceTest {
 
             assertEquals(first.reportId(), retry.reportId());
             assertEquals(ListingDataMode.SIMULATED, history.dataMode());
+            assertEquals(com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation.CURRENT,history.freshness().state());
+            assertNull(history.freshness().notice());
+            assertDoesNotThrow(()->Instant.parse(history.freshness().checkedAt()));
             assertTrue(history.sources().stream().allMatch(item -> item.dataMode() == ListingDataMode.SIMULATED));
             assertEquals(snapshots.stream().map(ListingSourceSnapshot::listingRef).toList(),
                     history.sources().stream().map(ListingSourceSnapshot::listingRef).toList());
@@ -175,8 +178,12 @@ class ListingComparisonServiceTest {
 
         try (AuthzRequestScope.Scope ignored = scope(ALL_OPERATIONS)) {
             sourceStatus.set(ListingSourceStatus.STALE);
-            assertEquals(reportId,service.getOwned(reportId).reportId());
-            assertEquals("3200000",service.getOwned(reportId).rows().get(0).values().get("totalPriceCny"));
+            var history=service.getOwned(reportId);
+            assertEquals(reportId,history.reportId());
+            assertEquals("3200000",history.rows().get(0).values().get("totalPriceCny"));
+            assertEquals(com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation.CHANGED,history.freshness().state());
+            assertEquals(com.bkanent.common.listing.ComparisonFreshness.CHANGED_NOTICE,history.freshness().notice());
+            assertDoesNotThrow(()->Instant.parse(history.freshness().checkedAt()));
             assertTrue(service.loadPdf(reportId).exists());
             // 同一个过时来源仍不能创建新报告。
             assertEquals("SOURCE_VERSION_CONFLICT",assertThrows(ListingComparisonException.class,()->service.create(request())).code());
@@ -233,7 +240,10 @@ class ListingComparisonServiceTest {
         byte[] empty = new byte[0];
         mvc.perform(signed(get(reportPath), authority, "123", "GET", reportPath, empty, ALL_OPERATIONS))
                 .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
-                .andExpect(jsonPath("$.data.reportId").value(reportId));
+                .andExpect(jsonPath("$.data.reportId").value(reportId))
+                .andExpect(jsonPath("$.data.freshness.state").value("CURRENT"))
+                .andExpect(jsonPath("$.data.freshness.checkedAt").isString())
+                .andExpect(jsonPath("$.data.freshness.notice").doesNotExist());
         mvc.perform(signed(get(reportPath + "/pdf"), authority, "123", "GET", reportPath + "/pdf", empty, ALL_OPERATIONS))
                 .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
                 .andExpect(content().contentType(MediaType.APPLICATION_PDF));
@@ -250,12 +260,20 @@ class ListingComparisonServiceTest {
         var readOnly=List.of("listing.read","compare.report.read.own");
         mvc.perform(signed(get(reportPath), authority, "123", "GET", reportPath, empty, readOnly))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.data.reportId").value(reportId))
-                .andExpect(jsonPath("$.data.rows[0].values.totalPriceCny").value("3200000"));
+                .andExpect(jsonPath("$.data.rows[0].values.totalPriceCny").value("3200000"))
+                .andExpect(jsonPath("$.data.freshness.state").value("CHANGED"))
+                .andExpect(jsonPath("$.data.freshness.checkedAt").isString())
+                .andExpect(jsonPath("$.data.freshness.notice").value(com.bkanent.common.listing.ComparisonFreshness.CHANGED_NOTICE));
         mvc.perform(signed(get(reportPath + "/pdf"), authority, "123", "GET", reportPath + "/pdf", empty, readOnly))
                 .andExpect(status().isOk());
         sourceStatus.set(ListingSourceStatus.NOT_ACCESSIBLE);
         mvc.perform(signed(get(reportPath), authority, "123", "GET", reportPath, empty, readOnly)).andExpect(status().isForbidden());
         mvc.perform(signed(get(reportPath + "/pdf"), authority, "123", "GET", reportPath + "/pdf", empty, readOnly)).andExpect(status().isForbidden());
+        sourceStatus.set(ListingSourceStatus.UNAVAILABLE);
+        mvc.perform(signed(get(reportPath), authority, "123", "GET", reportPath, empty, readOnly))
+            .andExpect(status().isServiceUnavailable()).andExpect(jsonPath("$.data").doesNotExist());
+        mvc.perform(signed(get(reportPath + "/pdf"), authority, "123", "GET", reportPath + "/pdf", empty, readOnly))
+            .andExpect(status().isServiceUnavailable());
     }
 
     private MockHttpServletRequestBuilder signed(MockHttpServletRequestBuilder request, KeyPair authority,

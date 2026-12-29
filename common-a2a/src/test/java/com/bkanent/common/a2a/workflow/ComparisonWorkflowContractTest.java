@@ -71,6 +71,27 @@ class ComparisonWorkflowContractTest {
         body.remove("customerId");
         assertThrows(IllegalArgumentException.class,()->contracts.validateRequest(A,C,V,pair));
     }
+    @Test void actualReadMetadataMatchesTheThreePublishedStatesAndSingleNotice(){
+        var parsed=java.time.Instant.parse("2026-12-29T06:30:00Z");
+        var factory=JsonSchemaFactory.getInstance(SpecVersion.VersionFlag.V202012);
+        var schema=factory.getSchema(contracts.comparisonActionSchema(R,"result"),SchemaValidatorsConfig.builder().formatAssertionsEnabled(true).build());
+        for(var state:com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation.values()){
+            var response=envelope(R,true);var view=(ObjectNode)response.path("payload");
+            var metadata=com.bkanent.common.listing.ComparisonFreshness.at(state,parsed.toString());
+            view.set("freshness",json.valueToTree(metadata.wire()));
+            assertTrue(schema.validate(view).isEmpty());
+            contracts.validateResponse(A,R,V,envelope(R,false),response);
+            var actual=json.valueToTree(metadata);
+            assertEquals(view.get("freshness"),actual);
+            var invalid=(ObjectNode)view.deepCopy();
+            ((ObjectNode)invalid.get("freshness")).put("checkedAt","not-a-date");
+            assertFalse(schema.validate(invalid).isEmpty());
+            var malformed=(ObjectNode)view.deepCopy();var m=(ObjectNode)malformed.get("freshness");
+            if(state==com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation.CURRENT)m.put("notice","重复提醒");
+            else m.remove("notice");
+            assertFalse(schema.validate(malformed).isEmpty());
+        }
+    }
     @Test void fingerprintsTrackSharedCandidatesWithoutChangingUnrelatedActions(){
         var e=WorkflowSchemas.readResource("a2a-workflow.schema.json");var l=WorkflowSchemas.readResource("listing-actions.schema.json");
         var m=WorkflowSchemas.readResource("marketing-actions.schema.json");var c=WorkflowSchemas.readResource("matching-actions.schema.json");

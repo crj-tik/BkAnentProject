@@ -109,14 +109,15 @@ public class ListingComparisonService {
     public ListingComparisonReportResponse getOwned(String reportId) {
         String actor = requireReportReader();
         ListingComparisonReportResponse report = store.findOwned(reportId, actor);
-        authorizeHistory(report);
+        var observation=authorizeHistory(report);
         requireSameReader(actor);
+        var freshness=com.bkanent.common.listing.ComparisonFreshness.now(observation);
         var view=ListingComparisonCardProjection.fill(report);
         // 此域只授予房源历史内容；正式买方私有运行态条件由原 Customer 源另核，原存储条件不改写。
         if(view.criteria()!=null&&view.criteria().has("provenanceRefs"))return new ListingComparisonReportResponse(
             view.reportId(),view.contractVersion(),view.rulesVersion(),view.createdAt(),view.dataMode(),view.sources(),view.rows(),view.metrics(),
-            view.comparisonTableMarkdown(),view.conclusion(),view.pdfDownloadPath(),view.cards(),view.metricWinners(),null,view.recommendationRef());
-        return view;
+            view.comparisonTableMarkdown(),view.conclusion(),view.pdfDownloadPath(),view.cards(),view.metricWinners(),null,view.recommendationRef(),freshness);
+        return view.withFreshness(freshness);
     }
 
     public Resource loadPdf(String reportId) {
@@ -127,7 +128,7 @@ public class ListingComparisonService {
         return store.loadPdf(reportId, actor);
     }
 
-    /** 历史访问只返回原快照；来源观察结果独立供工作区和后续提醒使用。 */
+    /** 历史授权与来源观察独立；报告读取时附上当次观察元数据，不改写原快照。 */
     public com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation history(
             String reportId,List<com.bkanent.common.listing.RecommendationSelectionSource.HistorySource> expected){
         String actor=requireReportReader();

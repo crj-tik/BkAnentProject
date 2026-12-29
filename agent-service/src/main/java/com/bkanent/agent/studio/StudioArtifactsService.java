@@ -189,8 +189,11 @@ public class StudioArtifactsService {
                 }
                 var observed=pairSourceReader.history(owner,json.text(content.get("reportId")),expected);
                 if(formal)pairSourceReader.authorizeCustomerHistory(owner,original,originalRun,session);
-                historyAuthorized=true;historyUnknown=observed==com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation.UNVERIFIED;
-                staleSource=observed==com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation.CHANGED;
+                // 只替换返回视图中的生成时观察元数据，保存的原报告事实、原版本和工件 JSON 不变。
+                storedReport.put("freshness",observed.wire());
+                content.put("report",storedReport);
+                historyAuthorized=true;historyUnknown=observed.state()==com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation.UNVERIFIED;
+                staleSource=observed.state()==com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation.CHANGED;
             }else if(comparison){
                 // 无可信历史引用时，即使是本人旧工件也不能只靠前端隐藏来保护内容。
                 if(listingSources.size()<2||listingSources.size()>6||pairSourceReader==null)
@@ -198,8 +201,10 @@ public class StudioArtifactsService {
                 var expected=listingSources.stream().map(ref->new com.bkanent.common.listing.RecommendationSelectionSource.HistorySource(
                     StudioListingReader.reference(ref),json.text(ref.get("sourceRevision")),json.text(ref.get("contentHash")))).toList();
                 var observed=pairSourceReader.history(owner,null,expected);
-                historyAuthorized=true;historyUnknown=observed==com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation.UNVERIFIED;
-                staleSource=observed==com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation.CHANGED;
+                // 存量 2–6 工件无嵌套领域报告，按同一三态合约在内容视图附加元数据。
+                content.put("freshness",observed.wire());
+                historyAuthorized=true;historyUnknown=observed.state()==com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation.UNVERIFIED;
+                staleSource=observed.state()==com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation.CHANGED;
             }
         }catch(com.bkanent.common.authz.AuthzException denied){
             // 已证实撤权按实际403返回；不能被通用依赖异常处理误报成暂不可用。
@@ -220,7 +225,9 @@ public class StudioArtifactsService {
         Map<String, Object> result = new LinkedHashMap<>(); result.put("seriesId", seriesId); result.put("revisionId", revision.get("revision_id")); result.put("version", version); result.put("sourceArtifactId", series.get("source_artifact_id")); result.put("workId", series.get("work_id")); result.put("taskId", revision.get("task_id")); result.put("type", media ? MEDIA_HISTORY_TYPE : type); result.put("schemaVersion", series.get("schema_version")); result.put("title", media ? MEDIA_HISTORY_TITLE : series.get("title")); result.put("content", media ? mediaHistory(legacyMedia.isEmpty() ? content : legacyMedia) : content); result.put("contextRevision", revision.get("context_revision")); result.put("origin", revision.get("origin")); result.put("sourceRefs", sources); result.put("createdAt", json.instant(json.number(revision.get("created_at_ms"))));
         if(historyAuthorized)result.put("historyReadAuthorized",true);
         result.put("freshness", media ? Map.of("status", "UNKNOWN", "reasons", List.of())
-                : Map.of("status", historyUnknown ? "UNKNOWN" : stale ? "STALE" : sources.isEmpty()&&!recommended ? "UNKNOWN" : "CURRENT", "reasons", stale ? List.of(staleSource ? "引用房源已更新" : staleDependency ? "引用成果已有新版本" : "工作条件已有新版本") : List.of()));
+                : Map.of("status", historyUnknown ? "UNKNOWN" : stale ? "STALE" : sources.isEmpty()&&!recommended ? "UNKNOWN" : "CURRENT",
+                    // 保留通用工作状态兼容，但对比仅报告视图的一条必要提醒，不重复展示来源文案。
+                    "reasons", !comparison&&stale ? List.of(staleSource ? "引用房源已更新" : staleDependency ? "引用成果已有新版本" : "工作条件已有新版本") : List.of()));
         List<Map<String, Object>> actions = new ArrayList<>();
         if ("listing.candidates".equals(series.get("artifact_type"))) actions.add(Map.of("actionId", "compare:" + seriesId, "kind", "COMPARE_LISTINGS", "label", "比较差异", "availability", "AVAILABLE"));
         if(recommended&&!stale&&pairSourceReader!=null&&pairTransport!=null&&pairTransport.recommendationConfigured()

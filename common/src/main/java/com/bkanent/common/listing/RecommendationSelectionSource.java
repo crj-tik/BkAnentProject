@@ -49,8 +49,15 @@ public final class RecommendationSelectionSource {
         }
     }
     public enum HistoryObservation { CURRENT, CHANGED, UNVERIFIED }
-    public record HistoryReply(String requestId,HistoryObservation observation) implements Serializable {
-        public HistoryReply { if(requestId==null||requestId.isBlank()||observation==null)throw invalid(); }
+    public record HistoryReply(String requestId,HistoryObservation observation,String checkedAt) implements Serializable {
+        public HistoryReply {
+            if(requestId==null||requestId.isBlank()||observation==null)throw invalid();
+            ComparisonFreshness.at(observation,checkedAt);
+        }
+        public HistoryReply(String requestId,HistoryObservation observation){
+            this(requestId,observation,Instant.now().toString());
+        }
+        public ComparisonFreshness freshness(){return ComparisonFreshness.at(observation,checkedAt);}
     }
     public static CallerProof sign(String audience,AuthzRpcOperation operation,String hash,String keyId,PrivateKey key){
         long now=Instant.now().getEpochSecond();String id=UUID.randomUUID().toString();

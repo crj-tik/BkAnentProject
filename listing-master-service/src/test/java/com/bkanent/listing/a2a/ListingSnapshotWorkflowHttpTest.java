@@ -227,12 +227,27 @@ public class ListingSnapshotWorkflowHttpTest {
                 com.bkanent.common.listing.RecommendationSelectionSource.CandidatesQuery query,CallerProof proof){
             return new com.bkanent.listing.rpc.ListingRecommendationSourceRpcServiceImpl(source(),identity(),keys,fixture.json).candidates(query,proof);
         }
+        private String historyFailure="NONE";
+        public void historyFailure(String mode){historyFailure=mode;}
         @Override public com.bkanent.common.listing.RecommendationSelectionSource.HistoryReply history(
                 com.bkanent.common.listing.RecommendationSelectionSource.HistoryQuery query,CallerProof proof){
             var rpc=new com.bkanent.listing.rpc.ListingRecommendationSourceRpcServiceImpl(source(),identity(),keys,fixture.json);
             org.springframework.test.util.ReflectionTestUtils.setField(rpc,"reports",fixture.pairReports);
             org.springframework.test.util.ReflectionTestUtils.setField(rpc,"businessSources",fixture.pairBusinessSource);
-            return rpc.history(query,proof);
+            // 仅切断本次独立观察或授信查询；其余 H2、签名、报告与原源均真实运行。
+            if("NONE".equals(historyFailure))return rpc.history(query,proof);
+            var original=fixture.pairBuyerSource;
+            var domain=(com.bkanent.listing.service.ListingDomainService)org.springframework.test.util.ReflectionTestUtils.getField(original,"domain");
+            var failed=org.mockito.Mockito.spy(domain);
+            if("OBSERVATION".equals(historyFailure))
+                org.mockito.Mockito.doThrow(new IllegalStateException("controlled observation unavailable")).when(failed).findProspectListing(org.mockito.ArgumentMatchers.anyLong());
+            else if("AUTHORIZATION".equals(historyFailure))
+                org.mockito.Mockito.doThrow(new IllegalStateException("controlled authorization unavailable")).when(failed).getById(org.mockito.ArgumentMatchers.any(java.io.Serializable.class));
+            else throw new IllegalArgumentException();
+            var source=new com.bkanent.listing.source.ListingBuyerMatchSource(failed,fixture.db.jdbc,new ListingSourceProperties(),fixture.json);
+            org.springframework.test.util.ReflectionTestUtils.setField(fixture.pairReports,"buyerSource",source);
+            try{return rpc.history(query,proof);}
+            finally{org.springframework.test.util.ReflectionTestUtils.setField(fixture.pairReports,"buyerSource",original);}
         }
         public void changePriceAndTakeOffline(){
             fixture.db.jdbc.update("UPDATE listing_info SET version=6,asking_price_yuan=980000 WHERE id=93");
@@ -393,7 +408,10 @@ public class ListingSnapshotWorkflowHttpTest {
             var requestHistory=new com.bkanent.common.listing.RecommendationSelectionSource.HistoryQuery(reportId,expected,response);
             var proofHistory=com.bkanent.common.listing.RecommendationSelectionSource.sign(AUDIENCE,AuthzRpcOperation.CHECK_LISTING_COMPARISON_HISTORY,
                 requestHistory.digest(),CALLER_KEY_ID,caller.getPrivate());
-            assertThat(rpc.history(requestHistory,proofHistory).observation()).isEqualTo(com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation.CHANGED);
+            var freshReply=rpc.history(requestHistory,proofHistory);
+            assertThat(freshReply.observation()).isEqualTo(com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation.CHANGED);
+            assertThat(freshReply.freshness().notice()).isEqualTo(com.bkanent.common.listing.ComparisonFreshness.CHANGED_NOTICE);
+            assertThat(Instant.parse(freshReply.checkedAt())).isNotNull();
             var wrongSource=new java.util.ArrayList<>(expected);java.util.Collections.reverse(wrongSource);
             var wrong=new com.bkanent.common.listing.RecommendationSelectionSource.HistoryQuery(reportId,wrongSource,response);
             org.junit.jupiter.api.Assertions.assertThrows(com.bkanent.common.authz.AuthzException.class,()->rpc.history(wrong,proofHistory));
@@ -418,6 +436,8 @@ public class ListingSnapshotWorkflowHttpTest {
                 db.jdbc.update("UPDATE listing_info SET version=7,asking_price_yuan=3900000 WHERE id=?",Long.parseLong(outside));
                 db.jdbc.update("UPDATE listing_info SET status='OFFLINE',version=6 WHERE id=?",Long.parseLong(first));
                 var changed=pairReports.getOwned(reportId);
+                assertThat(changed.freshness().state()).isEqualTo(com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation.CHANGED);
+                assertThat(changed.freshness().notice()).isEqualTo(com.bkanent.common.listing.ComparisonFreshness.CHANGED_NOTICE);
                 assertThat(changed.sources()).isEqualTo(stored.sources());
                 assertThat(changed.rows()).isEqualTo(old.rows());
                 assertThat(pairReports.loadPdf(reportId).getContentAsByteArray()).isEqualTo(pdf);
@@ -429,8 +449,23 @@ public class ListingSnapshotWorkflowHttpTest {
                 var controlled=new com.bkanent.listing.source.ListingBuyerMatchSource(observationUnavailable,db.jdbc,new ListingSourceProperties(),json);
                 org.springframework.test.util.ReflectionTestUtils.setField(pairReports,"buyerSource",controlled);
                 assertThat(pairReports.history(reportId,expected)).isEqualTo(com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation.UNVERIFIED);
-                assertThat(pairReports.getOwned(reportId).sources()).isEqualTo(stored.sources());
+                var uncertain=pairReports.getOwned(reportId);
+                assertThat(uncertain.sources()).isEqualTo(stored.sources());
+                assertThat(uncertain.rows()).isEqualTo(old.rows());
+                assertThat(uncertain.cards()).isEqualTo(old.cards());
+                assertThat(uncertain.freshness().state()).isEqualTo(com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation.UNVERIFIED);
+                assertThat(uncertain.freshness().notice()).isEqualTo(com.bkanent.common.listing.ComparisonFreshness.UNVERIFIED_NOTICE);
+                assertThat(pairReports.loadPdf(reportId).getContentAsByteArray()).isEqualTo(pdf);
+                assertThat(pairStore.findOwned(reportId,ACTOR).freshness()).isNull();
+                var authUnavailable=org.mockito.Mockito.spy(domain);
+                org.mockito.Mockito.doThrow(new IllegalStateException("controlled authorization unavailable")).when(authUnavailable).getById(org.mockito.ArgumentMatchers.any(java.io.Serializable.class));
+                var deniedSource=new com.bkanent.listing.source.ListingBuyerMatchSource(authUnavailable,db.jdbc,new ListingSourceProperties(),json);
+                org.springframework.test.util.ReflectionTestUtils.setField(pairReports,"buyerSource",deniedSource);
+                assertThat(org.junit.jupiter.api.Assertions.assertThrows(com.bkanent.common.authz.AuthzException.class,
+                    ()->pairReports.getOwned(reportId)).code()).isEqualTo(com.bkanent.common.authz.AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+                org.junit.jupiter.api.Assertions.assertThrows(com.bkanent.common.authz.AuthzException.class,()->pairReports.loadPdf(reportId));
                 org.springframework.test.util.ReflectionTestUtils.setField(pairReports,"buyerSource",pairBuyerSource);
+                System.out.println("COMPARISON22_DOMAIN_FRESHNESS_CHANGED_UNVERIFIED_AUTH_UNAVAILABLE_NO_MUTATION_PDF_OK");
                 db.jdbc.update("UPDATE listing_info SET deleted=1 WHERE id=?",Long.parseLong(first));
                 assertThat(org.junit.jupiter.api.Assertions.assertThrows(com.bkanent.common.authz.AuthzException.class,
                     ()->pairReports.getOwned(reportId)).code()).isEqualTo(com.bkanent.common.authz.AuthzErrorCode.PERMISSION_DENIED);
@@ -470,7 +505,10 @@ public class ListingSnapshotWorkflowHttpTest {
                 original=pairReports.create(new com.bkanent.common.listing.ListingComparisonCreateRequest("domain-parallel-v1",all,true));
                 reportId=original.reportId();assertThat(original.sources()).hasSize(6);
                 expected=original.sources().stream().map(x->new com.bkanent.common.listing.RecommendationSelectionSource.HistorySource(x.listingRef(),x.revision(),x.contentHash())).toList();
-                assertThat(pairReports.getOwned(reportId).sources()).isEqualTo(original.sources());
+                var current=pairReports.getOwned(reportId);
+                assertThat(current.sources()).isEqualTo(original.sources());
+                assertThat(current.freshness().state()).isEqualTo(com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation.CURRENT);
+                assertThat(current.freshness().notice()).isNull();
                 db.jdbc.update("UPDATE listing_info SET version=6,total_price=199,asking_price_yuan=1990000 WHERE id=21");
                 db.jdbc.update("UPDATE listing_info SET status='OFFLINE',version=6 WHERE id=22");
                 var priceCorrected=pairBusinessSource.search(new com.bkanent.common.listing.ListingBusinessSearchRequest(
@@ -482,7 +520,10 @@ public class ListingSnapshotWorkflowHttpTest {
             }
             try(var scope=com.bkanent.common.authz.AuthzRequestScope.verifyAndOpenForwarded(historyResponse("123",readOnly,50L),"agent-service",keys,Instant.now())){
                 assertThat(pairReports.history(reportId,expected)).isEqualTo(com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation.CHANGED);
-                assertThat(pairReports.getOwned(reportId).sources()).isEqualTo(original.sources());
+                var historical=pairReports.getOwned(reportId);
+                assertThat(historical.sources()).isEqualTo(original.sources());
+                assertThat(historical.freshness().state()).isEqualTo(com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation.CHANGED);
+                assertThat(historical.freshness().notice()).isEqualTo(com.bkanent.common.listing.ComparisonFreshness.CHANGED_NOTICE);
                 assertThat(pairReports.loadPdf(reportId).exists()).isTrue();
                 db.jdbc.update("UPDATE listing_info SET owner_user_id=456 WHERE id=22");
                 org.junit.jupiter.api.Assertions.assertThrows(com.bkanent.common.authz.AuthzException.class,()->pairReports.getOwned(reportId));
