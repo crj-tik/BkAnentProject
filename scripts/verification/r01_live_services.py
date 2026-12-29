@@ -294,14 +294,25 @@ def stop(cid, name):
     raise ValueError("DEREGISTRATION_PENDING")
 
 
-def snapshot():
+def snapshot(*, starts=None):
     cid, ip = target()
     check_accounts(ip)
     K["reader"](cid)
     inv = artifacts()
     old = LIVE["pinned"](ARCHIVE, K["ACK"])
     onsite = LIVE["TOOLS"]["CHECK"]["collect"](LIVE["PROJECT"], old["original"]["jars"])
-    require(onsite["services"] == old["original"]["services"], "EXISTING_SERVICES_CHANGED")
+    expected = old["original"]["services"]
+    epoch = ROOT / "runtime-logs/diagnostics/2026-12-29/live-recovery/recovery.json"
+    if starts is None and epoch.exists():
+        # 仅信任已经校验完数据、订阅及受保护进程的复启回执，不自动接受任意新启动时间。
+        receipt = LIVE["pinned"](epoch, "98aef433af275d392a507374be5ebbcdb6cb67d2d98965cb0aa7ea89e455bd4c")
+        starts = {k: v["startedAt"] for k, v in receipt["snapshot"]["existing"].items()}
+    if starts is not None:
+        # 引擎恢复后仍逐项核定原容器、镜像、制品和状态。启动时刻必须与本轮独立快照一致。
+        require(set(starts) == set(expected), "BOOT_SCOPE")
+        for name, when in starts.items():
+            expected[name]["startedAt"] = when
+    require(onsite["services"] == expected, "EXISTING_SERVICES_CHANGED")
     require(all(v["equal"] for v in LIVE["health"](cid).values()), "CONFIG_DRIFT")
     expected = LIVE["fixtures"](BASE / "verified")
     require(LIVE["database"](expected) == old["db"], "SNAPSHOT_DRIFT")

@@ -3,15 +3,21 @@ USE bk_memory;
 SET @run=JSON_UNQUOTE(JSON_EXTRACT(@f,'$.run')), @ctx=JSON_UNQUOTE(JSON_EXTRACT(@f,'$.contextId')),
     @message=JSON_EXTRACT(@f,'$.message'), @dep=JSON_EXTRACT(@f,'$.source'), @block=JSON_EXTRACT(@f,'$.block'),
     @tr=JSON_EXTRACT(@f,'$.transition'), @pr=JSON_EXTRACT(@f,'$.projection');
+SET @domain=JSON_UNQUOTE(JSON_EXTRACT(@message,'$.contextKey.domainId'));
+SET @agent=CONCAT(@domain,'-agent');
 SET @owner=CONCAT('t05-',@run), @cid=CONCAT('c-',@run), @msg=CONCAT('m-',@run), @e=CONCAT('e-',@run),
     @mid=JSON_UNQUOTE(JSON_EXTRACT(@message,'$.source.version.contentHash')),
     @id=JSON_UNQUOTE(JSON_EXTRACT(@block,'$.blockId')), @bh=JSON_UNQUOTE(JSON_EXTRACT(@block,'$.version.contentHash')),
     @tid=JSON_UNQUOTE(JSON_EXTRACT(@tr,'$.transitionId')), @ch=JSON_UNQUOTE(JSON_EXTRACT(@f,'$.candidateHash')),
-    @th=JSON_UNQUOTE(JSON_EXTRACT(@f,'$.transitionHash')), @space='memory.v2.preference-history.listing.listing-agent',
+    @th=JSON_UNQUOTE(JSON_EXTRACT(@f,'$.transitionHash')), @space=CONCAT('memory.v2.preference-history.',@domain,'.',@agent),
     @doc=JSON_UNQUOTE(JSON_EXTRACT(@pr,'$.documentId'));
 CREATE TEMPORARY TABLE t05_guard (ok TINYINT NOT NULL CHECK(ok=1));
 START TRANSACTION;
-INSERT INTO t05_guard SELECT IS_UUID(@run) AND @ctx REGEXP '^[a-f0-9]{64}$' AND @id REGEXP '^p-[a-f0-9]{64}$'
+INSERT INTO t05_guard SELECT BINARY @domain IN ('listing','marketing')
+    AND JSON_UNQUOTE(JSON_EXTRACT(@message,'$.contextKey.agentId'))=@agent
+    AND JSON_UNQUOTE(JSON_EXTRACT(@block,'$.key.scope.domainId'))=@domain
+    AND JSON_UNQUOTE(JSON_EXTRACT(@block,'$.key.scope.agentId'))=@agent
+    AND IS_UUID(@run) AND @ctx REGEXP '^[a-f0-9]{64}$' AND @id REGEXP '^p-[a-f0-9]{64}$'
     AND @doc REGEXP '^mph-[a-f0-9]{64}-000$' AND @tid REGEXP '^t-[a-f0-9]{64}$'
     AND JSON_UNQUOTE(JSON_EXTRACT(@pr,'$.eventId'))=@run AND JSON_UNQUOTE(JSON_EXTRACT(@pr,'$.spaceId'))=@space
     AND JSON_UNQUOTE(JSON_EXTRACT(@pr,'$.document.sourceId'))=@id
@@ -28,11 +34,11 @@ INSERT INTO t05_guard SELECT NOT EXISTS(SELECT 1 FROM memory_rag_outbox)
     AND NOT EXISTS(SELECT 1 FROM memory_preference_transition WHERE block_id=@id)
     AND NOT EXISTS(SELECT 1 FROM memory_source_dependency WHERE target_context_id=@ctx OR source_context_id=@ctx);
 INSERT INTO memory_conversation(context_id,owner_id,domain_id,agent_id,conversation_id,revision,last_sequence)
-VALUES(@ctx,@owner,'listing','listing-agent',@cid,1,1);
+VALUES(@ctx,@owner,@domain,@agent,@cid,1,1);
 INSERT INTO memory_message(context_id,sequence_no,message_id,source_event_id,content_hash,content_revision,schema_version,source_caller,state,payload_json)
 VALUES(@ctx,1,@msg,@e,@mid,1,'message.v2','agent-service','ACTIVE',@message);
 INSERT INTO memory_preference_block(block_id,key_hash,owner_id,domain_id,agent_id,subject_ref,dimension_id,revision,authorization_revision,last_ordinal,state)
-VALUES(@id,SUBSTRING(@id,3),@owner,'listing','listing-agent',@owner,'budget',1,1,1,'ACTIVE');
+VALUES(@id,SUBSTRING(@id,3),@owner,@domain,@agent,@owner,'budget',1,1,1,'ACTIVE');
 INSERT INTO memory_preference_transition(block_id,transition_id,history_ordinal,introduced_revision,source_context_id,source_event_id,candidate_hash,transition_hash,source_json,payload_json)
 VALUES(@id,@tid,1,1,@ctx,@e,@ch,@th,@dep,@tr);
 INSERT INTO memory_preference_revision(block_id,revision,content_hash,snapshot_json) VALUES(@id,1,@bh,@block);
@@ -51,12 +57,12 @@ INSERT INTO t05_guard VALUES(ROW_COUNT()=1);
 DELETE FROM memory_preference_transition WHERE block_id=@id AND transition_id=@tid AND history_ordinal=1 AND introduced_revision=1
     AND source_context_id=@ctx AND source_event_id=@e AND candidate_hash=@ch AND transition_hash=@th AND BINARY source_json=BINARY @dep AND BINARY payload_json=BINARY @tr;
 INSERT INTO t05_guard VALUES(ROW_COUNT()=1);
-DELETE FROM memory_preference_block WHERE block_id=@id AND key_hash=SUBSTRING(@id,3) AND owner_id=@owner AND domain_id='listing'
-    AND agent_id='listing-agent' AND subject_ref=@owner AND dimension_id='budget' AND revision=1 AND authorization_revision=1 AND last_ordinal=1 AND state='ACTIVE';
+DELETE FROM memory_preference_block WHERE block_id=@id AND key_hash=SUBSTRING(@id,3) AND owner_id=@owner AND domain_id=@domain
+    AND agent_id=@agent AND subject_ref=@owner AND dimension_id='budget' AND revision=1 AND authorization_revision=1 AND last_ordinal=1 AND state='ACTIVE';
 INSERT INTO t05_guard VALUES(ROW_COUNT()=1);
 DELETE FROM memory_message WHERE context_id=@ctx AND sequence_no=1 AND message_id=@msg AND source_event_id=@e AND content_hash=@mid
     AND content_revision=1 AND schema_version='message.v2' AND source_caller='agent-service' AND state='ACTIVE' AND BINARY payload_json=BINARY @message;
 INSERT INTO t05_guard VALUES(ROW_COUNT()=1);
-DELETE FROM memory_conversation WHERE context_id=@ctx AND owner_id=@owner AND domain_id='listing' AND agent_id='listing-agent'
+DELETE FROM memory_conversation WHERE context_id=@ctx AND owner_id=@owner AND domain_id=@domain AND agent_id=@agent
     AND conversation_id=@cid AND revision=1 AND last_sequence=1;
 INSERT INTO t05_guard VALUES(ROW_COUNT()=1);

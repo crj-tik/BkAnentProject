@@ -152,7 +152,7 @@ def main() -> None:
             ('r01-t05-reader', 'r01-t05-reader-20261229-v1', 'bk_listing', 'sql/migrations/20261229_r01_t05_reader.sql'),
             ('r01-t05-services', 'r01-t05-services-20261229-v1', 'bk_memory', 'sql/migrations/20261229_r01_t05_services.sql'),
             ('r01-t05-permission', 'r01-t05-lock-20261229-v1', 'bk_memory', 'sql/migrations/20261229_r01_t05_lock.sql'),
-            ('r01-t05-permission', 'r01-t05-sample-20261229-v1', 'bk_memory', 'sql/migrations/20261229_r01_t05_sample.sql')]:
+            ('r01-t05-permission', 'r01-t05-sample-20261229-v2', 'bk_memory', 'sql/migrations/20261229_r01_t05_sample.sql')]:
         fail('r01 synthetic Listing reconciliation must be opt-in')
     local_only = [(phase, database, path) for _, phase, _, database, path, *_ in rows
                   if phase == "rag-dev" or path.endswith("_rag_dev_runtime.sql")]
@@ -242,7 +242,7 @@ def main() -> None:
         if relative == "sql/migrations/20261229_r01_t05_sample.sql":
             # 仅允许逐行核对原值的七条合成样本清理，改动任何谓词都要重新复核。
             if (hashlib.sha256(migration.encode()).hexdigest() !=
-                    "71073d69fb44f3e19ca88cb9084ccc6a4ce5658c6f4fcee8761c4d70080eea38"
+                    "3e18b61fba87e05ba7650e57eea63eb6d91d04e0f6c375a37016a862f600cfea"
                     or len(delete_statements) != 7 or migration.count("ROW_COUNT()=1") != 7):
                 fail("unreviewed r01 synthetic sample cleanup")
         elif delete_statements:

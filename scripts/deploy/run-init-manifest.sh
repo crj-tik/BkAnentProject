@@ -82,7 +82,7 @@ while IFS=$'\t' read -r order phase version db file checksum check check_checksu
   fi
 done < "$MANIFEST"
 if [ "$MODE" = r01-t05-permission ]; then
-  [ "$permission_entries" = 'r01-t05-lock-20261229-v1 r01-t05-sample-20261229-v1 ' ] || exit 65
+  [ "$permission_entries" = 'r01-t05-lock-20261229-v1 r01-t05-sample-20261229-v2 ' ] || exit 65
 elif [ "$MODE" = r01-t05-services ]; then
   [ "$service_entries" = 1 ] || exit 65
 elif [ "$MODE" = r01-t05-reader ]; then

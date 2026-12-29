@@ -5127,3 +5127,19 @@
 **根因**　最终核验必须与写方使用同一把锁，去掉 FOR UPDATE 会让已撤回的来源出现并发窗口。授权变更独立提交，不能依赖样本事务同时撤权。私有投影进入发件箱可能触发索引和模型外发，因此本轮只接收真实生成器产生的单片段并在本地 Memory 核验。
 
 **位置与关联**　`scripts/deploy/run-init-manifest.sh`、`r01-t05-reader.sh`、`scripts/verification/r01_private.py`、`live-services/R01ReadOnlyScheduling.java`、`sql/migrations/20261229_r01_t05_{services,lock,sample}.sql`。关联 LR-591、KI-446。
+
+## LR-594 业务订阅按 Nacos 客户端关联，复启按单独窗口判定
+
+**结论**　同一客户端在 BK-AGENT、DEFAULT_GROUP 发布的接口与端口确定消费方身份，再核对四组 RAG 订阅。提供者自己的监听不计入消费方。开发档只初始化 Memory 的三个延迟引用。工作台恢复和单服务重启分开采证，单次复启窗口只允许 RAG 的启动时间变化。
+
+**根因**　工作台内多 JVM 同址，订阅端口不能区分业务进程。服务健康和接口导出无法证明订阅已经建立。引擎恢复会同时改变多个容器的启动时间，不能用这段时间证明其他服务未受影响。后续检查绑定已复核的重启回执，拒绝其他未核定的启动时间。
+
+**位置与关联**　`scripts/verification/r01_live_recovery.py`、`r01_live_services.py`、`live-services/R01ReadOnlyScheduling.java`。关联 KI-443、KI-447、LR-592。
+
+## LR-595 私有记忆自动许可须关联真实命中、远程回执和最终返回
+
+**结论**　独立千问候选沿用现有 Memory、ES 和 Milvus，以临时空账本及模型专用目标验证。先按事件核对双路实存，再仅移除本轮 Memory 来源及关联行，保留索引命中以触发第二次许可。按请求号、文档、来源、修订、模式和摘要关联真实回调。检查拒绝后未发起重排，回收前再核对物理身份及数据归属。
+
+**根因**　手工调用许可接口、召回前过滤和空池均无法验证非空检索会自动请求许可。先清空索引会把撤回误判为无命中。常驻账本和旧集合没有千问绑定，独立候选只证明该调用路径。回执中的候选、运行制品和临时账本分别核对，不能代替正式部署、持久化恢复或质量验收。
+
+**位置与关联**　`scripts/verification/r01_qwen_callback.py`、`live-services/R01Candidate.java`、`r01_private.py`、`sql/migrations/20261229_r01_t05_sample.sql`、`r01_live_recovery.py`。关联 LR-593、KI-413、KI-443、KI-446。

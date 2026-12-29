@@ -42,7 +42,7 @@ def client(cid, jar_sha):
         if re.fullmatch(rb"ERROR_[A-Za-z0-9_]{1,100}", raw):
             raise ValueError(raw.decode())
         result = json.loads(raw)
-        if action == "fixture":
+        if action in ("fixture", "marketing"):
             require(result["run"] == settings["run"], "RUN")
         else:
             require(set(result) == (CASE_NAMES if action == "present" else {"ABSENT"})
@@ -59,8 +59,9 @@ def plan():
             continue
         _, _, version, db, path, sha, check, check_sha = line.split("\t")
         name = version.split("-")[2]
-        require(name in ("lock", "sample") and name not in rows and db == "bk_memory"
-                and version == f"r01-t05-{name}-20261229-v1" and path == f"sql/migrations/20261229_r01_t05_{name}.sql"
+        versions = {"lock": "r01-t05-lock-20261229-v1", "sample": "r01-t05-sample-20261229-v2"}
+        require(name in versions and name not in rows and db == "bk_memory"
+                and version == versions[name] and path == f"sql/migrations/20261229_r01_t05_{name}.sql"
                 and check == f"docker/mysql/checks/r01-t05-{name}.sql", "PLAN")
         sql, verify = [(ROOT / f).read_bytes().replace(b"\r", b"") for f in (path, check)]
         require((P["fingerprint"](sql), P["fingerprint"](verify)) == (sha, check_sha), "DIGEST")
@@ -140,7 +141,7 @@ def exercise(rows, target, data, invoke, login):
 def main():
     import sys
     action = os.environ.get("R01_T05_ACTION")
-    require(sys.argv == [sys.argv[0], "--managed"] and action in ("private", "private-and-login", "recover"), "OPT_IN")
+    require(sys.argv == [sys.argv[0], "--managed"] and action in ("private", "private-and-login", "recover", "qwen-callback"), "OPT_IN")
     rows = plan()
     target = P["target"]()
     if action == "recover":
@@ -149,6 +150,10 @@ def main():
         print("TEMPORARY_ACCESS_REVOKED SAMPLE_ABSENT")
         return
     require(not RECOVERY.exists(), "RECOVER_FIRST")
+    if action == "qwen-callback":
+        probe = runpy.run_path(str(Path(__file__).with_name("r01_qwen_callback.py")))
+        probe["execute"](rows, target)
+        return
     out = Path(os.environ["R01_T05_REPORT"]).resolve()
     require(out.is_relative_to(ROOT / "runtime-logs") and out.parent.is_dir() and not out.exists()
             and out.suffix == ".json", "NEW_OUTPUT")

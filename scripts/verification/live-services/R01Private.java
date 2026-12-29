@@ -37,7 +37,8 @@ public final class R01Private {
         this.input = input;
         run = UUID.fromString(input.required("run").asText()).toString();
         time = Instant.parse(input.required("time").asText()).truncatedTo(ChronoUnit.MICROS);
-        context = new MemoryContextKey("t05-" + run, "listing", "listing-agent", "c-" + run);
+        String domain = "marketing".equals(input.required("action").asText()) ? "marketing" : "listing";
+        context = new MemoryContextKey("t05-" + run, domain, domain + "-agent", "c-" + run);
     }
 
     private MemoryMessage message(String hash) {
@@ -162,7 +163,7 @@ public final class R01Private {
             var job = new R01Private(JSON.readTree(System.in));
             var data = job.fixture();
             Object result = switch (job.input.required("action").asText()) {
-                case "fixture" -> data;
+                case "fixture", "marketing" -> data;
                 case "absent" -> job.probe(false);
                 case "present" -> job.probe(true);
                 default -> throw new IllegalArgumentException();
