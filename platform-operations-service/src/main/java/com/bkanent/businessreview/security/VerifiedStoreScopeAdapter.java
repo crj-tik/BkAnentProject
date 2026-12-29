@@ -12,6 +12,8 @@ import java.util.Set;
 public class VerifiedStoreScopeAdapter implements TrustedStoreScopePort {
     @Override
     public StoreScope requireStore(Long requestedStoreId, String operation) {
+        if(ScopedReviewExecutionScope.active())return ScopedReviewExecutionScope.store(requestedStoreId,operation);
+
         VerifiedDomainAuthorization.requireOperation(operation);
         VerifiedDomainAuthorization.VerifiedContext verified = VerifiedDomainAuthorization.requireVerifiedContext();
         AuthorizationContext context = verified.context();

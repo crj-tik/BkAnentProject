@@ -4,7 +4,7 @@
 
 ## Why
 
-[门店复盘替代归档](../archive/2026-12-23-implement-store-business-review/archive-disposition.md)保留了尚未满足的来源门禁。已确认本人在工作台与对话复用同一平台经营流程；真实 Listing HTTP 只验证了拒绝（`SOURCE_ACCESS_DENIED`、不回退模拟、不新增事项），并未验证有权取到门店真实来源。根据 2026-12-23 的用户决定，正向来源接入单独规划，不并入 [对话受限委托](../implement-store-review-scoped-delegation/proposal.md)，不以归档替代验收。相关问题见 [KI-273](../../../docs/known-issues.md)。
+[门店复盘替代归档](../archive/2026-12-23-implement-store-business-review/archive-disposition.md)保留了尚未满足的来源门禁。已确认本人在工作台与对话复用同一平台经营流程；真实 Listing HTTP 只验证了拒绝（`SOURCE_ACCESS_DENIED`、不回退模拟、不新增事项），并未验证有权取到门店真实来源。根据 2026-12-23 的用户决定，正向来源接入单独规划，不并入 [对话受限委托](../archive/2026-12-29-implement-store-review-scoped-delegation/proposal.md)，不以归档替代验收。相关问题见 [KI-273](../../../docs/known-issues.md)。
 
 ## What Changes
 

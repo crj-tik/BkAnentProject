@@ -39,6 +39,10 @@ public class AgentRpcReferenceConfiguration {
     private com.bkanent.common.rpc.ListingRecommendationSourceRpcService listingRecommendationSource;
     @Bean public com.bkanent.common.rpc.CustomerRecommendationSourceRpcService customerRecommendationSourceBridge(){return customerRecommendationSource;}
     @Bean public com.bkanent.common.rpc.ListingRecommendationSourceRpcService listingRecommendationSourceBridge(){return listingRecommendationSource;}
+    @DubboReference(check=false, protocol="dubbo", retries=0,timeout=10000,parameters={"serialization=fastjson2ctor"})
+    private com.bkanent.common.rpc.ReviewScopedDelegationRpcService scopedReviewDelegation;
+    @Bean public com.bkanent.common.rpc.ReviewScopedDelegationRpcService scopedReviewDelegationBridge(){return scopedReviewDelegation;}
+
 
     @Bean
     public ListingBusinessSourceRpcService listingBusinessSourceRpcServiceBridge() {

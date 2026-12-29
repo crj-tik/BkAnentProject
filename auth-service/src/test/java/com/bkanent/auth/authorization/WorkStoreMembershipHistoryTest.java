@@ -1234,6 +1234,120 @@ class WorkStoreMembershipHistoryTest {
         System.out.println("SALES33_REVIEW_ASSIGNEE_REAL_CURRENT_AUTH_SCOPE_OK");
     }
 
+    @Test void scopedReviewDelegationUsesSignedOriginalWorkCurrentRoleAndSameStoreOnly() throws Exception {
+        // 真实Gateway验签及执行绑定依赖的原Auth受管账；仅适配H2的MySQL DDL语法。
+        for(String migration:List.of("20261025_authorization_account_events.sql","20261026_authorization_execution_binding.sql")){
+            var ddl=Files.readString(Path.of("../sql/migrations/"+migration));
+            var tables=java.util.regex.Pattern.compile("CREATE TABLE IF NOT EXISTS [\\s\\S]+?;").matcher(ddl);
+            while(tables.find())jdbc.execute(tables.group().replace(" CHARACTER SET ascii COLLATE ascii_bin","")
+                    .replace(" CHARACTER SET utf8mb4 COLLATE utf8mb4_bin","").replace(" ON UPDATE CURRENT_TIMESTAMP(6)","")
+                    .replace(" ENGINE=InnoDB",""));
+        }
+        var actual=Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        clock.set(actual.minusSeconds(60));
+        org.addPrimaryMember(admin,101,1);org.addPrimaryMember(admin,102,2);
+        String write=ReviewScopedDelegation.WRITE,confirm=ReviewScopedDelegation.CONFIRM;
+        var grants=new java.util.HashSet<String>(ReviewScopedDelegation.requiredPermissions(write));grants.add(confirm);
+        grants.add(ReviewAssigneeScopeReceipt.ACTION_READ);grants.add(ReviewAssigneeScopeReceipt.ACTION_FEEDBACK);
+        for(String permission:grants){
+            if(jdbc.queryForObject("SELECT COUNT(*) FROM auth_permission WHERE permission_code=?",Integer.class,permission)==0)
+                jdbc.update("INSERT INTO auth_permission(permission_code,domain,operation,active,version) VALUES (?,'business','fixture',1,5)",permission);
+            if(jdbc.queryForObject("SELECT COUNT(*) FROM auth_role_permission WHERE role_id=10 AND permission_code=?",Integer.class,permission)==0)
+                jdbc.update("INSERT INTO auth_role_permission VALUES(10,?)",permission);
+        }
+        jdbc.update("INSERT INTO auth_user_role(user_id,role_id,active) VALUES(1,10,1),(2,10,1)");
+        jdbc.update("UPDATE auth_authorization_policy SET role_only_mode=1");clock.set(actual);
+        var generator=java.security.KeyPairGenerator.getInstance("Ed25519");
+        var issuer=generator.generateKeyPair();var gateway=generator.generateKeyPair();var agent=generator.generateKeyPair();var platform=generator.generateKeyPair();
+        var tokenProps=new AuthTokenProperties();tokenProps.setSecret("isolated-scoped-review-real-authority");
+        var tokens=new AuthTokenService(tokenProps,new InMemoryTokenRevocationStore());tokens.initialize();
+        var account=new UserAccountEntity();account.setId(1L);String token=tokens.issueAccessToken(account);
+        var config=new com.bkanent.auth.config.AuthAuthorizationProperties(){@Override public java.security.PrivateKey signingKey(){return issuer.getPrivate();}};
+        config.setResponseKeyId("review-authority");config.setResponsePublicKey(com.bkanent.common.security.ServiceIdentityCrypto.encodePublicKey(issuer.getPublic()));
+        config.setTrustedCallers(Map.of(
+                "review-gateway",scopedCaller("gateway",gateway,java.util.Set.of("RESOLVE_REQUEST_AUTHORIZATION"),java.util.Set.of("agent-service"),java.util.Set.of()),
+                "review-agent",scopedCaller(ReviewScopedDelegation.AGENT,agent,java.util.Set.of("BIND_EXECUTION",ReviewScopedDelegation.RPC.name()),
+                        java.util.Set.of(ReviewScopedDelegation.AGENT,ReviewScopedDelegation.TARGET),java.util.Set.of(write,confirm)),
+                "review-platform",scopedCaller(ReviewScopedDelegation.TARGET,platform,java.util.Set.of(ReviewScopedDelegation.RPC.name()),
+                        java.util.Set.of(ReviewScopedDelegation.TARGET),java.util.Set.of(write,confirm))));
+        var provider=new com.bkanent.auth.rpc.AuthAuthorizationRpcServiceImpl(tokens,repository,config,clock);
+        var keys=Map.of("review-authority",issuer.getPublic());
+        var prepare=scopedReviewRequest(provider,token,write,gateway,agent,platform,actual,
+                "{\"requestId\":\"original-prepare\",\"expectedContextRevision\":1}".getBytes(java.nio.charset.StandardCharsets.UTF_8),"original-prepare");
+        assertEquals(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE,assertThrows(AuthzException.class,()->provider.checkScopedReviewDelegation(prepare.admission(),prepare.platform())).code());
+        config.setScopedReviewDelegationEnabled(true);
+        var receipt=provider.checkScopedReviewDelegation(prepare.admission(),prepare.platform());
+        receipt.verify(prepare.admission(),prepare.platform(),keys,actual);
+        assertEquals(1L,receipt.actor());assertEquals(501L,receipt.storeBusiness());assertEquals(101L,receipt.storeOrg());
+        assertEquals(List.of(1L),receipt.members().stream().map(ReviewAssigneeScopeReceipt.Member::actorId).toList());
+        assertEquals(List.of(write),prepare.admission().bound().context().allowedOperations());
+        // 同业务原键、同一秒、新入口及新执行nonce：旧平台成功签名不能替代本次独立验权。
+        var fresh=scopedReviewRequest(provider,token,write,gateway,agent,platform,actual,
+                "{\"requestId\":\"original-prepare\",\"expectedContextRevision\":1}".getBytes(java.nio.charset.StandardCharsets.UTF_8),"original-prepare");
+        assertEquals(prepare.admission().intent(),fresh.admission().intent());
+        assertEquals(prepare.admission().bound().context().issuedAtEpochSecond(),fresh.admission().bound().context().issuedAtEpochSecond());
+        assertNotEquals(prepare.admission().platformHash(),fresh.admission().platformHash());
+        var reply=com.bkanent.common.rpc.ReviewScopedDelegationRpcService.Reply.issue(prepare.admission(),"{}","review-platform",platform.getPrivate(),actual);
+        reply.verify(prepare.admission(),Map.of("review-platform",platform.getPublic()),actual);
+        assertEquals(AuthzErrorCode.CONTEXT_CONFLICT,assertThrows(AuthzException.class,
+                ()->reply.verify(fresh.admission(),Map.of("review-platform",platform.getPublic()),actual)).code());
+        assertThrows(AuthzException.class,()->prepare.admission().intent().requireBody("changed".getBytes()));
+        assertEquals(AuthzErrorCode.REPLAY_DETECTED,assertThrows(AuthzException.class,()->provider.checkScopedReviewDelegation(prepare.admission(),prepare.platform())).code());
+        assertEquals(AuthzErrorCode.EXPIRED,assertThrows(AuthzException.class,()->receipt.requireLive(Instant.ofEpochSecond(receipt.expiresAtEpochSecond()))).code());
+        var approval=scopedReviewRequest(provider,token,confirm,gateway,agent,platform,actual,
+                "{\"requestId\":\"original-confirm\",\"approved\":true}".getBytes(java.nio.charset.StandardCharsets.UTF_8),"original-confirm");
+        var confirmed=provider.checkScopedReviewDelegation(approval.admission(),approval.platform());
+        confirmed.verify(approval.admission(),approval.platform(),keys,actual);
+        assertEquals(List.of(confirm),approval.admission().bound().context().allowedOperations());
+        assertThrows(AuthzException.class,()->confirmed.verify(prepare.admission(),prepare.platform(),keys,actual));
+        var incoming=approval.admission();var i=incoming.intent();
+        var otherStore=new ReviewScopedDelegation.Intent(i.operation(),i.actor(),i.company(),102,502,i.workId(),i.runId(),i.sessionId(),i.reviewId(),i.requestId(),i.bodyHash());
+        var changed=new ReviewScopedDelegation.Admission(otherStore,incoming.original(),incoming.credentialDigest(),incoming.ingress(),incoming.execution(),incoming.bound(),incoming.agentProof());
+        assertThrows(AuthzException.class,()->provider.checkScopedReviewDelegation(changed,approval.platform()));
+        // 旧直达名册接口仍明确拒绝新Agent原HTTP，不能伪造平台Gateway入口。
+        assertThrows(AuthzException.class,()->ReviewAssigneeScopeReceipt.requireOriginal(write,prepare.admission().ingress(),
+                prepare.admission().original(),prepare.admission().credentialDigest(),actual));
+        var revoked=scopedReviewRequest(provider,token,confirm,gateway,agent,platform,actual,
+                "{\"requestId\":\"revoke-confirm\",\"approved\":true}".getBytes(java.nio.charset.StandardCharsets.UTF_8),"revoke-confirm");
+        jdbc.update("DELETE FROM auth_role_permission WHERE role_id=10 AND permission_code=?",ReviewScopedDelegation.REPORT);
+        assertThrows(AuthzException.class,()->provider.checkScopedReviewDelegation(revoked.admission(),revoked.platform()));
+        jdbc.update("INSERT INTO auth_role_permission VALUES(10,?)",ReviewScopedDelegation.REPORT);
+        jdbc.update("DELETE FROM auth_role_permission WHERE role_id=10 AND permission_code=?",confirm);
+        assertThrows(AuthzException.class,()->provider.checkScopedReviewDelegation(revoked.admission(),revoked.platform()));
+        System.out.println("REVIEW_SCOPE11_REAL_GATEWAY_AUTH_BIND_SINGLE_COMMAND_ROLE_STORE_ROSTER_REVOKE_AND_ORIGINAL_CLOSED_OK");
+    }
+    private static com.bkanent.auth.config.AuthAuthorizationProperties.TrustedCaller scopedCaller(String service,java.security.KeyPair key,
+            java.util.Set<String> operations,java.util.Set<String> audiences,java.util.Set<String> permissions){
+        var caller=new com.bkanent.auth.config.AuthAuthorizationProperties.TrustedCaller();
+        caller.setService(service);caller.setPublicKey(com.bkanent.common.security.ServiceIdentityCrypto.encodePublicKey(key.getPublic()));
+        caller.setOperations(operations);caller.setAudiences(audiences);caller.setPermissionCodes(permissions);return caller;
+    }
+    private record ScopedReviewAttempt(ReviewScopedDelegation.Admission admission,CallerProof platform){}
+    private ScopedReviewAttempt scopedReviewRequest(com.bkanent.auth.rpc.AuthAuthorizationRpcServiceImpl provider,String token,String operation,
+            java.security.KeyPair gateway,java.security.KeyPair agent,java.security.KeyPair platform,Instant at,byte[] body,String commandId){
+        long now=at.getEpochSecond();
+        var intent=new ReviewScopedDelegation.Intent(operation,"1",100,101,501,"ac04601e-f070-492b-b5bf-3d09d549ccb9",
+                "82d558c3-94c8-4342-9370-001c73fedbd2","f5d55a8a-2b15-4380-b1c7-46f042e09b00","07baf138-5643-4d8c-8fdf-67b9b7b74653",
+                commandId,AuthzCanonicalHash.bodyHash(body));
+        var original=new RequestBinding("gateway","agent-service","POST",intent.path(),intent.path(),List.of(),java.util.UUID.randomUUID().toString(),
+                null,null,intent.bodyHash(),"c".repeat(64),nonce(),now,now+20);
+        var originProof=AuthzSignature.sign(new CallerProof("gateway","auth-service",AuthzRpcOperation.RESOLVE_REQUEST_AUTHORIZATION,
+                original.requestId(),AuthzCanonicalHash.resolveRequestHash(token,original),original.nonce(),now,now+20,
+                AuthzContract.ALGORITHM,"review-gateway",null),gateway.getPrivate());
+        var ingress=provider.resolveRequestAuthorization(token,original,originProof);
+        var execution=new ExecutionBinding("agent-service",intent.actor(),intent.runId(),intent.sessionId(),List.of(operation),
+                ingress.context().requestHash(),intent.executionHash(),ingress.context().policyDigest(),java.util.UUID.randomUUID().toString(),
+                nonce(),now,now+20,AuthzContract.ALGORITHM);
+        var execProof=AuthzSignature.sign(new CallerProof("agent-service","auth-service",AuthzRpcOperation.BIND_EXECUTION,execution.requestId(),
+                AuthzCanonicalHash.executionBindingRequestHash(ingress,execution),execution.nonce(),now,now+20,AuthzContract.ALGORITHM,"review-agent",null),agent.getPrivate());
+        var bound=provider.bindExecution(ingress,execution,execProof);
+        var proof=ReviewScopedDelegation.sign("agent-service","platform-operations-service",
+                ReviewScopedDelegation.requestDigest(intent,original,ingress,execution,bound),now+10,"review-agent",agent.getPrivate(),at);
+        var admission=new ReviewScopedDelegation.Admission(intent,original,AuthzCanonicalHash.credentialDigest(token),ingress,execution,bound,proof);
+        return new ScopedReviewAttempt(admission,ReviewScopedDelegation.sign("platform-operations-service","auth-service",
+                admission.platformHash(),now+10,"review-platform",platform.getPrivate(),at));
+    }
+
     private record ReviewRequest(RequestBinding binding,String credential,AuthzResponse ingress,CallerProof proof){}
     private ReviewRequest reviewRequest(long actor,String operation,String method,String path,List<RequestBinding.QueryParameter> query,
             java.security.KeyPair issuer,java.security.KeyPair platform){

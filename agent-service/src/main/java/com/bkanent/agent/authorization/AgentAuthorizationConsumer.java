@@ -46,7 +46,11 @@ public final class AgentAuthorizationConsumer {
         var session = AuthorizationSession.fromEntry(response, properties.getAudience(), correlation, cache,
                 properties.authorityKeys(), clock);
         monitor.registry().register(session);
-        var entry = new AgentAuthorizationScope.Entry(response, binding, session);
+        // 仅此两条显式委托入口保留不可用于登录的摘要，不改变其他执行的凭证处理。
+        String scopedReviewDigest = "POST".equals(method) && path != null
+                && path.matches("/agent/studio/v1/works/[^/]+/review-plans/[^/]+/(prepare|confirm)")
+                ? AuthzCanonicalHash.credentialDigest(token) : null;
+        var entry = new AgentAuthorizationScope.Entry(response,binding,session,scopedReviewDigest);
         entry.registrationRelease(monitor.registry()::unregister);
         return entry;
     }

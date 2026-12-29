@@ -17,6 +17,7 @@ public final class AgentAuthorizationScope {
     public static final class Entry {
         private final AuthzResponse response;
         private final RequestBinding binding;
+        private final String verifiedCredentialDigest;
         private volatile AuthorizationSession session;
         private String executionTupleHash;
         private ExecutionBinding executionBinding;
@@ -49,9 +50,15 @@ public final class AgentAuthorizationScope {
             executionTupleHash = tupleHash;
         }
         Entry(AuthzResponse response, RequestBinding binding, AuthorizationSession session) {
-            this.response = response;
-            this.binding = binding;
-            this.session = session;
+            this(response,binding,session,null);
+        }
+        Entry(AuthzResponse response,RequestBinding binding,AuthorizationSession session,String verifiedCredentialDigest){
+            this.response=response;this.binding=binding;this.session=session;this.verifiedCredentialDigest=verifiedCredentialDigest;
+        }
+        // 只存当前已验的请求凭据摘要；不保存或发往下游用户令牌。
+        public String requireVerifiedCredentialDigest(){
+            if(verifiedCredentialDigest==null)throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
+            return verifiedCredentialDigest;
         }
         public AuthzResponse response() { return response; }
         public RequestBinding binding() { return binding; }

@@ -1,0 +1,280 @@
+package com.bkanent.agent.studio;
+
+import com.bkanent.agent.authorization.*;
+import com.bkanent.agent.config.*;
+import com.bkanent.agent.model.distributed.SupervisorTaskRequest;
+import com.bkanent.agent.orchestration.OrchestrationStore;
+import com.bkanent.agent.security.*;
+import com.bkanent.auth.authorization.SalesReportAuthFixture;
+import com.bkanent.auth.authorization.SalesReportAuthFixture.Actor;
+import com.bkanent.business.sales.SalesReportModel;
+import com.bkanent.business.sales.SalesReportModel.*;
+import com.bkanent.business.sales.SalesReportRepository;
+import com.bkanent.businessreview.persistence.*;
+import com.bkanent.businessreview.domain.*;
+import com.bkanent.businessreview.security.*;
+import com.bkanent.businessreview.service.*;
+import com.bkanent.businessreview.web.*;
+import com.bkanent.common.authz.*;
+import com.bkanent.common.rpc.*;
+import com.bkanent.common.security.ServiceIdentityCrypto;
+import com.fasterxml.jackson.databind.*;
+import org.springframework.aop.framework.ProxyFactory;
+import org.springframework.beans.factory.support.DefaultListableBeanFactory;
+import org.springframework.http.*;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.*;
+import org.springframework.test.web.servlet.*;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import org.springframework.transaction.interceptor.TransactionInterceptor;
+import org.springframework.web.context.request.*;
+import java.nio.file.*;
+import java.net.URI;
+import java.security.*;
+import java.time.*;
+import java.util.*;
+import java.util.concurrent.atomic.AtomicBoolean;
+import static org.junit.jupiter.api.Assertions.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.request;
+import static com.bkanent.businessreview.service.ReviewApplicationService.*;
+
+/** 真实原网关签入、Auth、原工作存储、平台复盘领域及HTTP。仅合成数据，服务传输进程内不伪造身份或月报。 */
+public final class ReviewScopedComposedAcceptance {
+    static final ObjectMapper JSON=new ObjectMapper().findAndRegisterModules().disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
+    static final String BASE="/platform-operations/reviews",AG="/agent/studio/v1/works";
+    static final long CO=300, ORG=310, STORE=510, MANAGER=113, MANAGER2=114, OWNER=117, OUTSIDE=119;
+    static final String PREPARE="10000000-0000-4000-8000-000000000001",CONFIRM="10000000-0000-4000-8000-000000000002";
+    static final Clock CLOCK=Clock.systemUTC();
+    static final Path OUTPUT=Path.of(System.getProperty("review.scoped.output","target/review-scoped-composed"));
+    static void output(String name,JsonNode value)throws Exception{
+        Files.createDirectories(OUTPUT);Files.writeString(OUTPUT.resolve(name+".json"),JSON.writeValueAsString(value));
+    }
+    // 真RPC构造器序列化逐层往返；本联验不用外部网络、注册中心或目标部署。
+    static <T>T wire(T value,Class<T> type){
+        try{
+            var serializer=new com.bkanent.common.serialize.Fastjson2ConstructorSerialization();
+            var buffer=new java.io.ByteArrayOutputStream();
+            var out=serializer.serialize(null,buffer);out.writeObject(value);out.flushBuffer();
+            return serializer.deserialize(null,new java.io.ByteArrayInputStream(buffer.toByteArray())).readObject(type);
+        }catch(Exception failure){throw new IllegalStateException("ISOLATED_RPC_WIRE_CONTRACT",failure);}
+    }
+    static String nonce(){byte[] bytes=new byte[32];new SecureRandom().nextBytes(bytes);return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);}
+    @SuppressWarnings("unchecked") static <T>T tx(T target,DataSourceTransactionManager tm){
+        var pf=new ProxyFactory(target);pf.setProxyTargetClass(true);
+        pf.addAdvice(new TransactionInterceptor(tm,new org.springframework.transaction.annotation.AnnotationTransactionAttributeSource()));
+        return (T)pf.getProxy();
+    }
+    static final class Http {
+        final MockMvc mvc;final SalesReportAuthFixture fx;final KeyPair gateway;final String audience;
+        Http(MockMvc mvc,SalesReportAuthFixture fx,KeyPair gateway,String audience){this.mvc=mvc;this.fx=fx;this.gateway=gateway;this.audience=audience;}
+        JsonNode call(long actor,String method,String path,Object body,int status)throws Exception{
+            byte[] raw=body==null?new byte[0]:JSON.writeValueAsBytes(body);URI uri=URI.create(path);
+            long now=CLOCK.instant().getEpochSecond();String token=fx.token(actor),hash=AuthzCanonicalHash.bodyHash(raw);
+            var binding=new RequestBinding("gateway",audience,method,uri.getPath(),uri.getPath(),AuthzWireCodec.parseQuery(uri.getRawQuery()),
+                    UUID.randomUUID().toString(),null,null,hash,"c".repeat(64),nonce(),now,now+30);
+            var proof=AuthzSignature.sign(new CallerProof("gateway","auth-service",AuthzRpcOperation.RESOLVE_REQUEST_AUTHORIZATION,
+                    binding.requestId(),AuthzCanonicalHash.resolveRequestHash(token,binding),binding.nonce(),now,now+30,
+                    AuthzContract.ALGORITHM,"sales32-gateway",null),gateway.getPrivate());
+            var signed=fx.provider.resolveRequestAuthorization(token,binding,proof);
+            var http=request(HttpMethod.valueOf(method),uri).header("Authorization","Bearer "+token)
+                    .header(AuthzTransportHeaders.REQUEST_BINDING_HEADER,AuthzWireCodec.encodeBinding(binding))
+                    .header(AuthzTransportHeaders.RESPONSE_HEADER,AuthzWireCodec.encodeResponse(signed));
+            if(raw.length>0)http.contentType(MediaType.APPLICATION_JSON).content(raw);
+            var response=mvc.perform(http).andReturn().getResponse();
+            assertEquals(status,response.getStatus(),response.getContentAsString());
+            var json=JSON.readTree(response.getContentAsString());
+            assertEquals(status==200,json.path("success").asBoolean(),json.toString());
+            if(status!=200)assertTrue(json.path("data").isNull()||json.path("data").isMissingNode());
+            return status==200?json.path("data"):json;
+        }
+        JsonNode get(long actor,String path)throws Exception{return call(actor,"GET",path,null,200);}
+        JsonNode post(long actor,String path,Object body)throws Exception{return call(actor,"POST",path,body,200);}
+    }
+    static final class StudioIdentityPerRequest extends StudioIdentity {
+        final AuthPermissionRpcService identity;final AgentAuthorizationProperties auth;
+        StudioIdentityPerRequest(AuthPermissionRpcService identity,AgentAuthorizationProperties auth){super(null,null,null);this.identity=identity;this.auth=auth;}
+        private StudioIdentity currentIdentity(){
+            var request=((ServletRequestAttributes)RequestContextHolder.currentRequestAttributes()).getRequest();
+            return new StudioIdentity(new AgentPrincipalContext(request,identity,auth),identity,request);
+        }
+        @Override public String owner(){return currentIdentity().owner();}
+        @Override public AuthenticatedPrincipal authenticated(){return currentIdentity().authenticated();}
+    }
+    static OrchestrationStore orchestration()throws Exception{
+        // 复用现行生产编排DDL的原H2适配，实际持久工作而非mock原会话。
+        var m=Class.forName("com.bkanent.agent.orchestration.OrchestrationStoreTest").getDeclaredMethod("database",ObjectMapper.class);
+        m.setAccessible(true);return (OrchestrationStore)m.invoke(null,JSON);
+    }
+    static String work(StudioWorkspaceService works,StudioRepository repo,OrchestrationStore original,long owner,String review)throws Exception{
+        var w=works.create(Long.toString(owner),Map.of("requestId",UUID.randomUUID().toString(),"goal","合成经营复盘","context",Map.of()));
+        String id=w.get("workId").toString(),session=w.get("sessionId").toString(),run=UUID.randomUUID().toString();
+        if(owner==MANAGER&&!Files.exists(OUTPUT.resolve("dialogue-work.json")))output("dialogue-work",JSON.valueToTree(w));
+        long context=((Number)w.get("contextRevision")).longValue();
+        original.register(run,new SupervisorTaskRequest(session,Long.toString(owner),run,run,"对话明确复盘计划",Map.of(
+                "workId",id,"contextRevision",context,"reviewId",review),"studio",true));
+        repo.update("INSERT INTO studio_run(work_id,request_id,owner_id,run_id,async_workflow_id,context_revision,input_json,created_at_ms) VALUES(?,?,?,?,?,?,?,?)",
+                id,UUID.randomUUID().toString(),Long.toString(owner),run,UUID.randomUUID().toString(),context,"{}",System.currentTimeMillis());
+        return id;
+    }
+    static Map<String,Object> prepare(long version,int diagnosis,String key,long actor){
+        var a=new LinkedHashMap<String,Object>();a.put("description","核对合成签约来源");a.put("ownerActorId",actor);
+        a.put("dueAt",new java.time.format.DateTimeFormatterBuilder().appendInstant(3).toFormatter().format(
+                Instant.now().plusSeconds(7200).truncatedTo(java.time.temporal.ChronoUnit.MINUTES)));
+        var m=new LinkedHashMap<String,Object>();m.put("expectedMatterVersion",version);m.put("expectedDiagnosisRevision",diagnosis);
+        m.put("expectedContextRevision",1);m.put("requestId",key);m.put("actions",List.of(a));return m;
+    }
+    static Map<String,Object> confirm(String id,String from,JsonNode plan,boolean approved){
+        var m=new LinkedHashMap<String,Object>();m.put("expectedPlanVersion",plan.path("version").asInt());m.put("requestId",id);
+        m.put("parameterHash",plan.path("parameterHash").asText());m.put("expectedContextRevision",1);m.put("prepareRequestId",from);
+        m.put("approved",approved);return m;
+    }
+    public static void main(String[] args)throws Exception{
+        var k=KeyPairGenerator.getInstance("Ed25519");var gateway=k.generateKeyPair();var sales=k.generateKeyPair();var direct=k.generateKeyPair();var scoped=k.generateKeyPair();var agent=k.generateKeyPair();
+        var manager=new ArrayList<>(List.of(CREATE,READ,PLAN_WRITE,PLAN_CONFIRM,OBSERVATION_READ,SalesReportScopeReceipt.STORE,ReviewScopedDelegation.WORK_READ));
+        var actionRole=List.of(ACTION_READ_OWN,ACTION_FEEDBACK_OWN);
+        var fx=new SalesReportAuthFixture(gateway,sales,direct,agent,scoped,List.of(
+                new Actor(MANAGER,null,CO,ORG,STORE,manager),new Actor(MANAGER2,null,CO,ORG,STORE,manager),
+                new Actor(OWNER,217L,CO,ORG,STORE,actionRole),new Actor(OUTSIDE,null,CO,ORG+1,STORE+1,manager)));
+        var auth=fx.provider;var identity=fx.identity();var keys=Map.of("sales32-auth",fx.authority.getPublic());
+        var encoded=Map.of("sales32-auth",ServiceIdentityCrypto.encodePublicKey(fx.authority.getPublic()));
+        var ds=new DriverManagerDataSource("jdbc:h2:mem:review-scoped-platform-"+UUID.randomUUID()+";MODE=MySQL;DB_CLOSE_DELAY=-1","sa","");
+        var j=new JdbcTemplate(ds);var tm=new DataSourceTransactionManager(ds);
+        JdbcReviewRepositoryTest.createTables(j);
+        String ddl=Files.readString(Path.of("../sql/migrations/20261228_platform_sales_report_versions.sql"))
+                .replaceAll("(?i) CHARACTER SET ascii COLLATE ascii_bin","").replaceAll("(?i) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4","");
+        for(String sql:ddl.split(";"))if(!sql.isBlank())j.execute(sql);
+        var reports=new SalesReportRepository(j,JSON,tm);
+        String month="2026-11",scope=SalesReportModel.hash(String.join("|","sales-report-v1",month,"STORE",Long.toString(CO),
+                        Long.toString(ORG),Long.toString(ORG),Long.toString(STORE)));
+        var reportKey=new SalesReportModel.Key(scope,month,"STORE",CO,ORG,ORG,STORE);
+        // 真实当前月报账内的合成事实；不调用或冒充未接入的Listing真实外部数据。
+        var report=reports.lock(reportKey,()->reports.publish(reportKey,null,"a".repeat(64),Instant.now(),
+                new Calculated(new Metrics(2L,"3000000.00",1L,"123.45","123.45","0.00","123.45"),null,null,List.of(),List.of())));
+        var repo=tx(new JdbcReviewRepository(j,JSON),tm);
+        var rosters=new ReviewAssigneeAccessClient(auth::checkReviewAssigneeScope,"platform-review-assignees-current",direct.getPrivate(),keys,CLOCK);
+        var domain=tx(new ReviewApplicationService(repo,new FormalReviewSource(reports),new VerifiedStoreScopeAdapter(),rosters,new ObservationCalculator(),JSON),tm);
+        var props=new BusinessReviewAuthorizationProperties();props.setEnabled(true);props.setAuthorityPublicKeys(encoded);
+        var platform=new Http(MockMvcBuilders.standaloneSetup(new ReviewController(domain)).setControllerAdvice(new ReviewExceptionHandler(),new AuthzRestExceptionHandler())
+                .addFilters(new BusinessReviewAuthorizationIngressFilter(props)).build(),fx,gateway,ReviewScopedDelegation.TARGET);
+        var matter=platform.post(MANAGER,BASE,Map.of("storeId",STORE,"month",month,"reportId",report.reportId(),"reportVersion",report.version(),"requestId","review-create-isolated"));
+        String review=matter.path("reviewId").asText(),path=BASE+"/"+review;
+        assertEquals("REAL",matter.path("dataMode").asText());
+        assertEquals("NOT_CONNECTED",matter.at("/evidence/0/attributes/directInterviewSource").asText());
+        output("workbench-matter",matter);output("workbench-list",platform.get(MANAGER,BASE));
+        output("workbench-report",JSON.valueToTree(report));output("workbench-assignees",platform.get(MANAGER,BASE+"/assignees"));
+        output("workbench-diagnosis",platform.get(MANAGER,path+"/diagnosis-version"));output("workbench-plans-empty",platform.get(MANAGER,path+"/plans"));
+        output("workbench-actions-empty",platform.get(MANAGER,path+"/actions"));
+        var studioDb=new DriverManagerDataSource("jdbc:h2:mem:review-scoped-studio-"+UUID.randomUUID()+";MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1","sa","");
+        var sj=new JdbcTemplate(studioDb);
+        for(String sql:Files.readString(Path.of("../sql/migrations/20261015_studio_workspace.sql")).split(";"))
+            if(!sql.isBlank()&&!sql.stripLeading().startsWith("USE "))sj.execute(sql);
+        var sr=new StudioRepository(sj,new DataSourceTransactionManager(studioDb));var json=new StudioJson(JSON);var original=orchestration();
+        var works=new StudioWorkspaceService(sr,json,null,null,original,null);
+        String work=work(works,sr,original,MANAGER,review),otherWork=work(works,sr,original,MANAGER,review),
+                outsiderWork=work(works,sr,original,OUTSIDE,review),manager2Work=work(works,sr,original,MANAGER2,review);
+        String pathAgent=AG+"/"+work+"/review-plans/"+review;
+        var ap=new AgentAuthorizationProperties(){@Override public PrivateKey signingKey(){return agent.getPrivate();}};
+        ap.setEnabled(true);ap.setKeyId("review-scoped-agent");ap.setAuthorityPublicKeys(encoded);
+        var consumer=new AgentAuthorizationConsumer(ap,new AuthorizationCache(20,1_000_000,Duration.ofMinutes(5),4),
+                new AuthorizationVersionMonitor(users->Map.of(),keys,CLOCK),CLOCK,auth);
+        var beans=new DefaultListableBeanFactory();beans.registerSingleton("auth-rpc",auth);beans.registerSingleton("auth-consumer",consumer);beans.registerSingleton("principal-rpc",identity);
+        var binding=new AgentExecutionBindingCoordinator(ap,beans.getBeanProvider(AuthAuthorizationRpcService.class),
+                beans.getBeanProvider(AgentAuthorizationConsumer.class),original,CLOCK,agent.getPrivate());
+        var fail=new AtomicBoolean();var loseReply=new AtomicBoolean();var replayProof=new AtomicBoolean();
+        var lastReply=new java.util.concurrent.atomic.AtomicReference<ReviewScopedDelegationRpcService.Reply>();
+        var executor=new ScopedReviewDelegationExecutor((a,p)->{if(fail.get())throw new IllegalStateException("ISOLATED_AUTH_UNAVAILABLE");return wire(auth.checkScopedReviewDelegation(wire(a,ReviewScopedDelegation.Admission.class),wire(p,CallerProof.class)),ReviewScopedDelegation.ScopeReceipt.class);},
+                keys,Map.of("review-scoped-agent",agent.getPublic()),"review-scoped-platform",scoped.getPrivate(),domain,JSON,CLOCK);
+        ReviewScopedDelegationRpcService target=new ReviewScopedDelegationRpcService(){
+            public Reply prepare(ReviewScopedDelegation.Admission a,byte[] bytes){
+                if(replayProof.getAndSet(false))return lastReply.get();
+                var r=wire(executor.prepare(wire(a,ReviewScopedDelegation.Admission.class),wire(bytes,byte[].class)),Reply.class);lastReply.set(r);if(loseReply.getAndSet(false))throw new IllegalStateException("ISOLATED_REPLY_LOST");return r;}
+            public Reply confirm(ReviewScopedDelegation.Admission a,byte[] bytes){var r=wire(executor.confirm(wire(a,ReviewScopedDelegation.Admission.class),wire(bytes,byte[].class)),Reply.class);if(loseReply.getAndSet(false))throw new IllegalStateException("ISOLATED_REPLY_LOST");return r;}
+        };beans.registerSingleton("target-rpc",target);
+        var proxyIdentity=new StudioIdentityPerRequest(identity,ap);
+        var config=new AgentRagConsumerProperties();
+        var service=new StudioReviewDelegationService(sr,works,json,JSON,original,binding,
+                beans.getBeanProvider(ReviewScopedDelegationRpcService.class),ap,true,"review-scoped-platform",ServiceIdentityCrypto.encodePublicKey(scoped.getPublic()));
+        var closed=new StudioReviewDelegationService(sr,works,json,JSON,original,binding,beans.getBeanProvider(ReviewScopedDelegationRpcService.class),ap,false,"","");
+        var filter=new AgentRagCredentialFilter(new AgentRagCredentialLeaseStore(config,beans.getBeanProvider(AuthPermissionRpcService.class),CLOCK),ap,
+                beans.getBeanProvider(AgentAuthorizationConsumer.class),beans.getBeanProvider(AuthAuthorizationRpcService.class),CLOCK);
+        var studio=new Http(MockMvcBuilders.standaloneSetup(new StudioReviewDelegationController(proxyIdentity,service)).setControllerAdvice(new StudioExceptionHandler(),new AuthzRestExceptionHandler()).addFilters(filter).build(),fx,gateway,ReviewScopedDelegation.AGENT);
+        var disabled=new Http(MockMvcBuilders.standaloneSetup(new StudioReviewDelegationController(proxyIdentity,closed)).setControllerAdvice(new StudioExceptionHandler(),new AuthzRestExceptionHandler()).addFilters(filter).build(),fx,gateway,ReviewScopedDelegation.AGENT);
+        var opening=studio.get(MANAGER,pathAgent+"/delegation");assertTrue(opening.path("enabled").asBoolean());assertTrue(opening.path("canPrepare").asBoolean());
+        assertTrue(opening.path("canConfirm").asBoolean());assertTrue(opening.path("prepared").isNull());assertEquals(1,opening.path("contextRevision").asInt());
+        output("dialogue-before",opening);output("dialogue-disabled",disabled.get(MANAGER,pathAgent+"/delegation"));
+        var body=prepare(1,1,PREPARE,OWNER);
+        assertEquals("CAPABILITY_UNAVAILABLE",disabled.call(MANAGER,"POST",pathAgent+"/prepare",body,503).path("code").asText());
+        output("dialogue-prepare-command",JSON.valueToTree(body));
+        studio.call(MANAGER2,"POST",pathAgent+"/prepare",body,404);
+        studio.call(OUTSIDE,"POST",pathAgent+"/prepare",body,404);
+        output("dialogue-other-store",studio.call(OUTSIDE,"POST",AG+"/"+outsiderWork+"/review-plans/"+review+"/prepare",body,403));
+        studio.call(MANAGER,"POST",pathAgent+"/prepare",prepare(1,1,"invalid-owner",OUTSIDE),403);
+        var foreign=new LinkedHashMap<>(body);foreign.put("actorId",OUTSIDE);studio.call(MANAGER,"POST",pathAgent+"/prepare",foreign,400);
+        assertTrue(platform.get(MANAGER,path+"/plans").isEmpty());assertTrue(platform.get(MANAGER,path+"/actions").isEmpty());
+        fail.set(true);output("dialogue-unavailable",studio.call(MANAGER,"POST",pathAgent+"/prepare",body,503));fail.set(false);
+        assertTrue(platform.get(MANAGER,path+"/plans").isEmpty());
+        System.out.println("REVIEW_SCOPE11_REAL_HTTP_SIGNATURE_WORK_ACTOR_TARGET_BODY_SINGLE_OPERATION_ROSTER_FAIL_CLOSED_OK");
+        // 实际领域先提交但回复丢失，用户明确以原键再次提交，不能产生新计划。
+        loseReply.set(true);output("dialogue-prepare-unknown",studio.call(MANAGER,"POST",pathAgent+"/prepare",body,503));
+        assertEquals(1,platform.get(MANAGER,path+"/plans").size());assertTrue(platform.get(MANAGER,path+"/actions").isEmpty());
+        var prepared=studio.post(MANAGER,pathAgent+"/prepare",body);var plan=prepared.path("plan");
+        assertEquals("PENDING",plan.path("status").asText());assertEquals(MANAGER,plan.path("createdByActorId").asLong());
+        assertEquals(OWNER,plan.at("/actions/0/ownerActorId").asLong());assertEquals(1,plan.path("version").asInt());
+        assertEquals(1,plan.path("sourceRevisions").size());assertTrue(plan.at("/sourceRevisions/0").asText().contains(report.reportId()));
+        replayProof.set(true);output("dialogue-old-proof-denied",studio.call(MANAGER,"POST",pathAgent+"/prepare",body,409));
+        assertEquals(prepared,studio.post(MANAGER,pathAgent+"/prepare",body));assertEquals(plan,platform.get(MANAGER,path+"/plans").get(0));
+        System.out.println("REVIEW_SCOPE11_FRESH_ADMISSION_REPLY_REJECTS_OLD_SIGNED_REPLAY_SAME_KEY_RECOVERS_OK");
+        var conflicting=new LinkedHashMap<>(body);conflicting.put("actions",List.of(Map.of("description","另一份内容","ownerActorId",OWNER,
+                "dueAt",plan.at("/actions/0/dueAt").asText())));
+        studio.call(MANAGER,"POST",pathAgent+"/prepare",conflicting,409);
+        output("dialogue-prepared",prepared);output("workbench-pending",platform.get(MANAGER,path+"/plans"));
+        output("workbench-pending-matter",platform.get(MANAGER,path));output("workbench-pending-actions",platform.get(MANAGER,path+"/actions"));
+        output("workbench-pending-diagnosis",platform.get(MANAGER,path+"/diagnosis-version"));
+        output("dialogue-after-prepare",studio.get(MANAGER,pathAgent+"/delegation"));
+        var privateReceipt=sr.command(Long.toString(MANAGER),work,PREPARE);assertTrue(StudioReviewDelegationService.privateReceiptKind(privateReceipt.get("kind").toString()));
+        String stored=privateReceipt.get("receipt_json").toString();assertFalse(stored.contains("核对合成签约来源"));assertFalse(stored.contains("Bearer"));
+        assertTrue(platform.get(MANAGER,path+"/actions").isEmpty());
+        System.out.println("REVIEW_SCOPE21_PREPARE_REAL_ORIGINAL_PLAN_PENDING_RECEIPT_REPORT_OWNER_DEADLINE_HASH_RECOVER_SAME_KEY_OK");
+        var approval=confirm(CONFIRM,PREPARE,plan,true);
+        output("dialogue-confirm-command",JSON.valueToTree(approval));
+        output("dialogue-not-approved",studio.call(MANAGER,"POST",pathAgent+"/confirm",confirm("not-approved",PREPARE,plan,false),403));
+        studio.call(MANAGER2,"POST",pathAgent+"/confirm",approval,404);
+        studio.call(MANAGER,"POST",AG+"/"+otherWork+"/review-plans/"+review+"/confirm",approval,403);
+        var wrong=new LinkedHashMap<>(approval);wrong.put("parameterHash","b".repeat(64));
+        output("dialogue-version-conflict",studio.call(MANAGER,"POST",pathAgent+"/confirm",wrong,409));
+        assertTrue(platform.get(MANAGER,path+"/actions").isEmpty());
+        loseReply.set(true);output("dialogue-confirm-unknown",studio.call(MANAGER,"POST",pathAgent+"/confirm",approval,503));
+        assertEquals(1,platform.get(MANAGER,path+"/actions").size());
+        var confirmed=studio.post(MANAGER,pathAgent+"/confirm",approval);var receipt=confirmed.path("receipt");
+        assertEquals(confirmed,studio.post(MANAGER,pathAgent+"/confirm",approval));assertEquals(CONFIRM,confirmed.path("requestId").asText());
+        assertNotEquals(CONFIRM,receipt.path("requestId").asText());assertEquals(MANAGER,receipt.path("confirmedByActorId").asLong());
+        assertEquals(plan.path("parameterHash"),receipt.path("parameterHash"));assertEquals(1,receipt.path("actions").size());
+        assertEquals("CONFIRMED",platform.get(MANAGER,path+"/plans").get(0).path("status").asText());
+        assertEquals(receipt.at("/actions/0/actionId"),platform.get(MANAGER,path+"/actions").get(0).path("actionId"));
+        output("dialogue-confirmed",confirmed);output("dialogue-after-confirm",studio.get(MANAGER,pathAgent+"/delegation"));
+        output("workbench-confirmed-plans",platform.get(MANAGER,path+"/plans"));output("workbench-actions",platform.get(MANAGER,path+"/actions"));
+        output("workbench-confirmed-matter",platform.get(MANAGER,path));
+        studio.call(MANAGER,"POST",pathAgent+"/confirm",confirm("duplicate-new-key",PREPARE,plan,true),409);
+        fx.revoke(MANAGER,PLAN_CONFIRM);
+        output("dialogue-revoked",studio.call(MANAGER,"POST",pathAgent+"/confirm",approval,403));
+        output("dialogue-revoked-state",studio.get(MANAGER,pathAgent+"/delegation"));
+        assertEquals(1,platform.get(MANAGER,path+"/actions").size());
+        assertEquals(report, reports.version(reportKey,1));
+        // 第二位同店经理由自己原工作准备，实际月报发布新版本后，原待确认计划不能被确认。
+        var diag=platform.get(MANAGER2,path+"/diagnosis-version");
+        String nextPath=AG+"/"+manager2Work+"/review-plans/"+review;
+        var staleBody=prepare(diag.path("matterVersion").asLong(),diag.path("diagnosisRevision").asInt(),"real-stale-plan",OWNER);
+        var stalePlan=studio.post(MANAGER2,nextPath+"/prepare",staleBody).path("plan");
+        var replacement=reports.lock(reportKey,()->reports.publish(reportKey,null,"b".repeat(64),Instant.now(),
+                new Calculated(new Metrics(3L,"3200000.00",1L,"125.45","125.45","0.00","125.45"),null,null,List.of(),List.of())));
+        assertEquals(2,replacement.version());
+        output("dialogue-source-stale",studio.call(MANAGER2,"POST",nextPath+"/confirm",
+                confirm("stale-source-confirm","real-stale-plan",stalePlan,true),409));
+        assertEquals(1,platform.get(MANAGER2,path+"/actions").size());
+        assertEquals("STALE",platform.get(MANAGER2,path+"/plans").get(0).path("status").asText());
+        assertEquals(report,reports.version(reportKey,1));
+        System.out.println("REVIEW_SCOPE22_EXPLICIT_SAME_ACTOR_PLAN_HASH_ORIGINAL_RECEIPT_LOST_REPLY_REPLAY_REVOKE_NO_DUPLICATE_OK");
+        assertFalse(ScopedReviewExecutionScope.active());assertNull(AgentAuthorizationScope.current());
+        System.out.println("REVIEW_SCOPE31_ISOLATED_SHARED_WORKBENCH_DIALOGUE_DOMAIN_REAL_AUTH_AND_STUDIO_OK");
+    }
+}

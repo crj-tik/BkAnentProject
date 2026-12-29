@@ -6,6 +6,7 @@ import com.bkanent.businessreview.persistence.JdbcReviewRepository.ReviewConflic
 import com.bkanent.businessreview.persistence.JdbcReviewRepository.ReviewNotFoundException;
 import com.bkanent.businessreview.persistence.ReviewRepository;
 import com.bkanent.businessreview.security.ReviewAssigneePort;
+import com.bkanent.businessreview.security.ScopedReviewExecutionScope;
 import com.bkanent.businessreview.security.TrustedStoreScopePort;
 import com.bkanent.businessreview.security.TrustedStoreScopePort.StoreScope;
 import com.bkanent.common.authz.AuthzErrorCode;
@@ -185,7 +186,7 @@ public class ReviewApplicationService {
         normalize(normalized,true);
         requireOpenVersion(row,expectedMatterVersion,expectedDiagnosisRevision);
         // 负责人名单是独立Auth当前事实，远程核验先于平台本地事务；提交处检查同短票未过期。
-        long deadline=requireAssignees().requireMembersUntil(scope,PLAN_WRITE,owners(normalized));
+        long deadline=currentPlanMembers(scope,PLAN_WRITE,owners(normalized));
         return refreshOrPending(row,()->sources.withCurrent(scope,row,dataset->{
             var original=prior(key,requestId,payload,ReviewPlan.class); if(original.isPresent())return original.get();
             requireOpenVersion(matter(reviewId),expectedMatterVersion,expectedDiagnosisRevision);
@@ -203,6 +204,9 @@ public class ReviewApplicationService {
         var row=matter(reviewId);var scope=requireStore(row.storeId(),PLAN_CONFIRM,true);requireMatter(row,scope);requireFormal(row);
         request(requestId);if(version<1||parameterHash==null||!parameterHash.matches("[a-f0-9]{64}"))throw invalid();
         var plan=repository.findPlan(reviewId,version).orElseThrow(ReviewNotFoundException::new);
+        // 只对受限对话委托额外要求同一真人确认本人已准备的确切计划；原工作台规则不变。
+        if(ScopedReviewExecutionScope.active())ScopedReviewExecutionScope.requirePlanOwner(reviewId,plan.createdByActorId());
+
         if(!parameterHash.equals(plan.parameterHash()))throw new ReviewConflictException("PLAN_PARAMETER_HASH_MISMATCH");
         var replay=prior("confirm:"+reviewId,requestId,parameterHash,ConfirmationReceipt.class);
         if(replay.isPresent()){
@@ -215,7 +219,7 @@ public class ReviewApplicationService {
             throw new ReviewConflictException("PLAN_VERSION_NOT_CURRENT");
         // 确认锁定已保存的逐项期限，不在确认时擅自改写或另设迟到审批规则。
         normalize(plan.actions(),false);
-        long deadline=requireAssignees().requireMembersUntil(scope,PLAN_CONFIRM,owners(plan.actions()));
+        long deadline=currentPlanMembers(scope,PLAN_CONFIRM,owners(plan.actions()));
         return refreshOrPending(row,()->sources.withCurrent(scope,row,dataset->{
             recheck(scope,PLAN_CONFIRM,true,deadline);
             var original=prior("confirm:"+reviewId,requestId,parameterHash,ConfirmationReceipt.class);
@@ -280,6 +284,10 @@ public class ReviewApplicationService {
         if(row.status()==MatterStatus.PLAN_PENDING_REVIEW)throw new ReviewConflictException("REVIEW_REQUIRES_REFRESH");
         if(row.version()!=expected)throw new ReviewConflictException("REVIEW_VERSION_CONFLICT");
         if(repository.latestDiagnosisRevision(row.reviewId())!=diagnosis)throw new ReviewConflictException("DIAGNOSIS_REVISION_CONFLICT");
+    }
+    private long currentPlanMembers(StoreScope scope,String operation,Set<Long> members){
+        if(ScopedReviewExecutionScope.active())return ScopedReviewExecutionScope.members(scope,operation,members);
+        return requireAssignees().requireMembersUntil(scope,operation,members);
     }
     private ReviewAssigneePort requireAssignees(){
         if(assignees==null)throw new ReviewDependencyException("REVIEW_ASSIGNEE_UNAVAILABLE","Current role-assignee directory unavailable");

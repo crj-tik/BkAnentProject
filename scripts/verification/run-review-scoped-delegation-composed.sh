@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# 独立合成验收：真实签入、Auth角色/单操作签名、原Work持久层和平台原复盘HTTP/领域。无目标部署、无真实外部Listing或客户数据。
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+if [ "${REVIEW_SCOPED_SKIP_BUILD:-0}" != 1 ]; then
+  "${MAVEN_BIN:-mvn}" -B -ntp "$@" -pl auth-service,agent-service,platform-operations-service -am test \
+    '-Dtest=WorkStoreMembershipHistoryTest,OrchestrationStoreTest,ReviewApplicationServiceTest,StudioExceptionHandlerTest,AgentExecutionBindingMvcTest,StudioRepositoryProxyHttpTest,BusinessAuthorizationTest' -Dsurefire.failIfNoSpecifiedTests=false
+fi
+work="$(mktemp -d "${TMPDIR:-/tmp}/bk-review-scoped.XXXXXXXX")"
+trap 'rm -rf -- "$work"' EXIT
+cp_value="$(python3 - <<'PY'
+import os
+from pathlib import Path
+import xml.etree.ElementTree as ET
+reports=['auth-service/target/surefire-reports/TEST-com.bkanent.auth.authorization.WorkStoreMembershipHistoryTest.xml',
+         'agent-service/target/surefire-reports/TEST-com.bkanent.agent.orchestration.OrchestrationStoreTest.xml',
+         'platform-operations-service/target/surefire-reports/TEST-com.bkanent.businessreview.service.ReviewApplicationServiceTest.xml']
+paths={}
+for path in reports:
+    root=ET.parse(path).getroot()
+    if any(int(root.attrib.get(n,'0')) for n in ('errors','failures')):
+        raise SystemExit('基础回归未通过: '+path)
+    val=next(x.attrib['value'] for x in root.iter('property') if x.attrib.get('name')=='java.class.path')
+    for item in val.split(os.pathsep):
+        if item and Path(item).exists(): paths[item]=True
+print(os.pathsep.join(paths))
+PY
+)"
+"${JAVA_HOME:+$JAVA_HOME/bin/}javac" -encoding UTF-8 -parameters -cp "$cp_value" -d "$work" \
+  scripts/verification/fixtures/sales32/SalesReportAuthFixture.java scripts/verification/fixtures/reviewdelegation/ReviewScopedComposedAcceptance.java
+cd auth-service
+timeout 100s "${JAVA_HOME:+$JAVA_HOME/bin/}java" -XX:ActiveProcessorCount=2 -Xmx1400m "-Dreview.scoped.output=${REVIEW_SCOPED_OUTPUT:-target/review-scoped-composed}" -cp "$work:$cp_value" \
+  com.bkanent.agent.studio.ReviewScopedComposedAcceptance | tee "$work/result.log"
+grep -qx 'REVIEW_SCOPE31_ISOLATED_SHARED_WORKBENCH_DIALOGUE_DOMAIN_REAL_AUTH_AND_STUDIO_OK' "$work/result.log"

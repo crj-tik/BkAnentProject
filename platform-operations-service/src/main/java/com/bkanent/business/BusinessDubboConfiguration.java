@@ -6,6 +6,6 @@ import org.springframework.context.annotation.Profile;
 
 @Configuration
 @Profile("!local")
-@EnableDubbo
+@EnableDubbo(scanBasePackages = {"com.bkanent.business", "com.bkanent.businessreview.security"})
 public class BusinessDubboConfiguration {
 }

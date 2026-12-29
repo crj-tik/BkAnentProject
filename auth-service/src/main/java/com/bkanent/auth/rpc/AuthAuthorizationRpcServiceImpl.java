@@ -491,6 +491,29 @@ public class AuthAuthorizationRpcServiceImpl implements AuthAuthorizationRpcServ
     }
 
     @Override
+    public ReviewScopedDelegation.ScopeReceipt checkScopedReviewDelegation(ReviewScopedDelegation.Admission admission,CallerProof platformProof){
+        try{
+            require(properties.isScopedReviewDelegationEnabled(),AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+            require(admission!=null&&platformProof!=null,AuthzErrorCode.AUTHENTICATION_REQUIRED);
+            var now=clock.instant();var agentProof=admission.agentProof();
+            var agent=verifyProof(agentProof,ReviewScopedDelegation.AGENT,ReviewScopedDelegation.TARGET,ReviewScopedDelegation.RPC,
+                    agentProof.requestId(),admission.agentHash(),agentProof.nonce(),now);
+            var platform=verifyProof(platformProof,ReviewScopedDelegation.TARGET,AUTH_AUDIENCE,ReviewScopedDelegation.RPC,
+                    platformProof.requestId(),admission.platformHash(),platformProof.nonce(),now);
+            String op=admission.intent().operation();
+            require(agent.getAudiences().contains(ReviewScopedDelegation.TARGET)&&platform.getAudiences().contains(ReviewScopedDelegation.TARGET)
+                    &&agent.getPermissionCodes().contains(op)&&platform.getPermissionCodes().contains(op),AuthzErrorCode.PERMISSION_DENIED);
+            var agentKey=ServiceIdentityCrypto.decodePublicKey(agent.getPublicKey());
+            var platformKey=ServiceIdentityCrypto.decodePublicKey(platform.getPublicKey());
+            require(!authorityKeys.containsValue(agentKey)&&!authorityKeys.containsValue(platformKey)&&!agentKey.equals(platformKey),AuthzErrorCode.PERMISSION_DENIED);
+            return new com.bkanent.auth.authorization.ReviewScopedDelegationAdmission(repository,authorityKeys,
+                    Map.of(agentProof.keyId(),agentKey),Map.of(platformProof.keyId(),platformKey),clock)
+                    .verify(admission,platformProof,properties.getResponseKeyId(),signingKey);
+        }catch(AuthzException failure){throw failure;}
+        catch(RuntimeException unavailable){throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);}
+    }
+
+    @Override
     public ReviewAssigneeScopeReceipt checkReviewAssigneeScope(String operation,RequestBinding original,
             String credentialDigest,AuthzResponse ingress,CallerProof proof) {
         try {

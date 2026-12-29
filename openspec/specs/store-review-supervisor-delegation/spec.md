@@ -1,8 +1,12 @@
-## ADDED Requirements
+## Purpose
+
+在不改变原平台经营与工作台授权的前提下，让当前真实用户在既有 Studio 对话 Work 内明确准备并确认同一复盘计划；授权失效、目标或原回执不可核实均不代用户执行或扩大权限。
+
+## Requirements
 
 ### Requirement: 复盘对话调用保留原真人授权
 
-系统 SHALL 只在已受认证的真人明确操作下，绑定其真实 UCID、当前可信门店、既有工作及复盘事项、精确请求、目标 `platform-operations-service` 和单个既有操作：`business.review.plan.write.store` 或 `business.review.plan.confirm.store`。系统 MUST 在调用时核对当前授权及请求有效期，并保持现行工作台和本人对话入口的原授权。模型、客户端自报用户 ID 和服务自身身份 MUST NOT 代替原操作人，也不得新增权限或授予范围。
+系统 SHALL 只在已受认证的真人明确操作下，绑定其真实 UCID、当前可信门店、既有工作及复盘事项、精确请求、目标 `platform-operations-service` 和单个既有操作：`business.review.plan.write.store` 或 `business.review.plan.confirm.store`。系统 MUST 在调用时核对当前授权及请求有效期，并保持现行工作台和本人对话入口的原授权。目标返回 MUST 绑定本次确切新签入和执行准入证明；旧成功签名不得替代当前授权。模型、客户端自报用户 ID 和服务自身身份 MUST NOT 代替原操作人，也不得新增权限或授予范围。
 
 #### Scenario: 身份或范围不能核实
 

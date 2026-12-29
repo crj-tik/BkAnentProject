@@ -27,6 +27,10 @@ public final class SalesReportAuthFixture {
         this(gateway,platform,null,actors);
     }
     public SalesReportAuthFixture(KeyPair gateway,KeyPair platform,KeyPair review,List<Actor> actors)throws Exception{
+        this(gateway,platform,review,null,null,actors);
+    }
+    // 独立合成工作委托验收沿用真实Auth角色、令牌和原短票，不改变原销售验收的ACL。
+    public SalesReportAuthFixture(KeyPair gateway,KeyPair platform,KeyPair review,KeyPair agent,KeyPair scopedPlatform,List<Actor> actors)throws Exception{
         var base=new AuthorizationRepositoryTest();base.setup();jdbc=base.jdbc;
         // 原仓库单测没有登出流水；实际网关 token 解析必须核同一真实持久表。
         String logout=java.nio.file.Files.readString(java.nio.file.Path.of("../sql/migrations/20261025_authorization_account_events.sql"));
@@ -70,6 +74,20 @@ public final class SalesReportAuthFixture {
             rc.setPermissionCodes(Set.of("business.review.plan.write.store","business.review.plan.confirm.store"));
             callers.put("platform-review-assignees-current",rc);
         }
+        if(agent!=null&&scopedPlatform!=null){
+            var statements=java.util.regex.Pattern.compile("CREATE TABLE IF NOT EXISTS [\\s\\S]+?;").matcher(
+                    java.nio.file.Files.readString(java.nio.file.Path.of("../sql/migrations/20261026_authorization_execution_binding.sql")));
+            while(statements.find())jdbc.execute(statements.group().replace(" CHARACTER SET ascii COLLATE ascii_bin","")
+                    .replace(" CHARACTER SET utf8mb4 COLLATE utf8mb4_bin","").replace(" ON UPDATE CURRENT_TIMESTAMP(6)","").replace(" ENGINE=InnoDB",""));
+            gatewayCaller.setAudiences(Set.of("platform-operations-service","listing-master-service","agent-service"));
+            var a=caller(ReviewScopedDelegation.AGENT,agent,Set.of("BIND_EXECUTION",ReviewScopedDelegation.RPC.name()),
+                    Set.of(ReviewScopedDelegation.AGENT,ReviewScopedDelegation.TARGET));
+            a.setPermissionCodes(Set.of(ReviewScopedDelegation.WRITE,ReviewScopedDelegation.CONFIRM));
+            var p=caller(ReviewScopedDelegation.TARGET,scopedPlatform,Set.of(ReviewScopedDelegation.RPC.name()),Set.of(ReviewScopedDelegation.TARGET));
+            p.setPermissionCodes(Set.of(ReviewScopedDelegation.WRITE,ReviewScopedDelegation.CONFIRM));
+            callers.put("review-scoped-agent",a);callers.put("review-scoped-platform",p);
+            properties.setScopedReviewDelegationEnabled(true);
+        }
         properties.setTrustedCallers(callers);
         provider=new AuthAuthorizationRpcServiceImpl(tokens,repository,properties,Clock.systemUTC());
     }
@@ -79,6 +97,23 @@ public final class SalesReportAuthFixture {
     public String token(long actor){
         var account=new UserAccountEntity();account.setId(actor);account.setUsername("synthetic_"+actor);account.setRoleCode("UNKNOWN");account.setTenantCode("test");
         return tokens.issueAccessToken(account);
+    }
+    /** 合成测试仅用真实token和真实当前角色仓库作同步 RPC 传输替身。 */
+    public com.bkanent.common.rpc.AuthPermissionRpcService identity(){
+        return new com.bkanent.common.rpc.AuthPermissionRpcService(){
+            public boolean validateToken(String token){return resolvePrincipal(token)!=null;}
+            public com.bkanent.common.rpc.AuthenticatedPrincipal resolvePrincipal(String token){
+                var parsed=tokens.parse(token);
+                if(parsed==null||!"access".equals(parsed.tokenType()))return null;
+                var s=repository.snapshot(parsed.userId(),Instant.now()).orElse(null);
+                if(s==null||!"ACTIVE".equals(s.status()))return null;
+                return new com.bkanent.common.rpc.AuthenticatedPrincipal(parsed.userId());
+            }
+            public boolean hasPermission(Long id,String permission){
+                var s=repository.snapshot(id,Instant.now()).orElse(null);
+                return s!=null&&"ACTIVE".equals(s.status())&&s.permissions().contains(permission);
+            }
+        };
     }
     public void changeStore(long actor,long org){
         repository.mutateUsers(List.of(actor),"SALES32_COMPOSED_STORE_CHANGE",false,tx->{

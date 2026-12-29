@@ -141,6 +141,26 @@ public final class AgentExecutionBindingCoordinator {
                 "requestId",requestId,"originalExecutionHash",store.executionHash(original),"command",command))));
     }
 
+    /** 真人明确复盘专用入口，精确原工作、原body和单一现有操作；不得由模型或其它域调用。 */
+    public void bindScopedReview(ReviewScopedDelegation.Intent intent){
+        if(!properties.isEnabled()||intent==null)throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
+        var entry=AgentAuthorizationScope.current();
+        if(entry==null)throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
+        entry.requireActor(intent.actor());entry.requireVerifiedCredentialDigest();
+        for(var permission:ReviewScopedDelegation.requiredPermissions(intent.operation()))entry.session().requirePermission(permission);
+        var c=entry.session().context();var b=entry.binding();
+        if(b==null||!"gateway".equals(b.callerService())||!"POST".equals(b.method())||!b.query().isEmpty()
+                ||!intent.path().equals(b.targetPath())||!intent.path().equals(b.originalPath())||!intent.bodyHash().equals(b.bodyHash())
+                ||!Objects.equals(c.businessIdentities().get(AuthzContract.COMPANY_IDENTITY),intent.company())
+                ||!Objects.equals(c.businessIdentities().get(AuthzContract.ORG_STORE_IDENTITY),intent.storeOrg())
+                ||!Objects.equals(c.businessIdentities().get("STORE"),intent.storeBusiness()))
+            throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        store.assertOwner(intent.runId(),intent.actor());var original=store.originalRequest(intent.runId());
+        if(!intent.actor().equals(original.userId())||!intent.sessionId().equals(original.sessionId())
+                ||!intent.workId().equals(original.context().get("workId")))throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        bindTuple(intent.actor(),intent.runId(),intent.sessionId(),intent.executionHash(),java.util.List.of(intent.operation()));
+    }
+
     /** Caller must have checked the actual fixed approval/checkpoint before using this boundary. */
     public void bindApproval(String actor, String runId, String sessionId, Object validatedDecision) {
         if (!properties.isEnabled()) return;

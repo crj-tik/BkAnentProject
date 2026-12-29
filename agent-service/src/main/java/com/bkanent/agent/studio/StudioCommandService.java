@@ -41,6 +41,9 @@ public class StudioCommandService {
 
     public Map<String, Object> receipt(String owner, String workId, String requestId) {
         repository.work(owner, workId, false);
+        var row=repository.command(owner,workId,requestId);
+        // 受限复盘原工作元数据只能经当前角色/门店精确核验的专用入口读回。
+        if(row!=null&&StudioReviewDelegationService.privateReceiptKind(json.text(row.get("kind"))))throw StudioException.missing();
         var receipt = works.receipt(owner, workId, requestId, null);
         if (receipt == null || !workId.equals(receipt.get("workId")) || !requestId.equals(receipt.get("requestId")))
             throw StudioException.missing();
