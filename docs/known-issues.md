@@ -3425,3 +3425,9 @@ Auth、Gateway Docker readiness 均为健康；运行容器实际装载的 Auth/
 **范围**：销售 2.3 已按用户确认的首版私有 MySQL 原件、独立过户审核、双人作废并回 OFFLINE 的方案接入；不自动赋予 ADMIN、MANAGER 或 BROKER 任何新业务权限。实际组织需显式授予现有过户材料/审核、作废发起/确认权限及正确公司范围，启用已有转让相关开关。目标部署须验证大请求限制、真实私有 MySQL 备份/恢复、历史有效授权、真实 Gateway/Listing/营销读取、已有候补封存及提醒不重复。
 
 **不能宣称通过的事项**：真实 MySQL fresh/upgrade/repeat、目标环境未执行。旧历史仅有作废确认且没有效果证据时保留原历史、不自动释放或恢复旧房；旧理由缺失的待确认提案不擅自补写、不得冒充当前正式决策；如确有此类历史，由有权人员核实并单独制定恢复方案。旧系统中具备门店经理经营明细权的目标交易全流程读模型属于后续交易经营明细专项；现行 2.3 的实际经办/独立审核历史已显示材料清单，普通明细权不会开放原件/正文。后续经理真实明细源只接入清单/状态/审核结论，原件仍须独立权限，不以经理称谓授予。已有 HR 实际承接的终态原件/作废来源继续保留严格现时有效证明、目标跨服务联验；不新增交接流程或推测历史。文件只作私有附件下载，未承诺完整文件内容解析、恶意代码检测或服务端渲染，目标安全运维按实际部署要求验收。关联 LR-556、销售 2.3/3.2，不关闭 KI-307/403。
+
+## KI-417 [FIXED·本提交·P2] OpenSpec 严格校验因需求缺少 RFC 2119 关键字失败
+
+**发现日期与依据**：2026-12-29，Repository Quality Gates 的 `openspec validate --all --strict --no-interactive` 在 `spec/interview-authorization` 失败。新增需求 `Formal seller guest uses only a bound session participation capability` 仅使用中文“不得/仅”，未出现 `SHALL` 或 `MUST`，严格模式将 WARNING 判为失败；本地 OpenSpec 1.13.1 与 CI 原固定的 1.8.0 复现一致，非 Maven 依赖下载或版本差异导致。
+
+**修复**：在该需求正文补充 `SHALL` 明确约束；CI 的 OpenSpec CLI 固定版本由 1.8.0 对齐为本地使用的 1.13.1，避免校验环境漂移。`openspec validate --all --strict --no-interactive` 在 1.8.0 与 1.13.1 下均通过 49/49 项。

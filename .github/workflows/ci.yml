@@ -27,7 +27,7 @@ jobs:
           node-version: '20'
 
       - name: Install OpenSpec CLI
-        run: npm install --global @fission-ai/openspec@1.8.0
+        run: npm install --global @fission-ai/openspec@1.13.1
 
       - name: Validate OpenSpec artifacts
         run: openspec validate --all --strict --no-interactive

@@ -87,7 +87,7 @@
 
 ### Requirement: Formal seller guest uses only a bound session participation capability
 
-正式二手客户侧仅从实际曾完成交易、正式卖方身份和当前获权经纪的精确业务引用创建新场次，仍使用既有内部授权和业务状态机。原旧无绑定场次只保留获权历史以及原权撤票/撤回，不新增正式业务结果；新房和内部访谈保持原平台路径。正式卖方独立邀请、交换、作答详见 interview-informed-improvement。经纪人核签本场邀请，受邀卖方是明确档案主体而非 USER；手机号只用于投递。仅 `POST /interviews/external/owner-invitations/exchange` 可接收不透明邀请，交换后仅通过专用凭据头访问确切场次的 `GET /interviews/external/owner-sessions/{sessionId}/current`、`GET /interviews/external/owner-sessions/{sessionId}/replies/{reqId}`、`POST /interviews/external/owner-sessions/{sessionId}/turns`。新凭据只存摘要、不得混用旧平台票据/登录身份，不授予 READ、MANAGE、原文、其它场次或其它业务权限。实际内部运行关场、撤销、到期及同键恢复仍受场次、当前凭据和状态限制；外部投递仅显式隔离模拟，不冒称真实短信或独立身份认证。
+正式二手客户侧 SHALL 仅从实际曾完成交易、正式卖方身份和当前获权经纪的精确业务引用创建新场次，并仍使用既有内部授权和业务状态机。原旧无绑定场次只保留获权历史以及原权撤票/撤回，不新增正式业务结果；新房和内部访谈保持原平台路径。正式卖方独立邀请、交换、作答详见 interview-informed-improvement。经纪人核签本场邀请，受邀卖方是明确档案主体而非 USER；手机号只用于投递。仅 `POST /interviews/external/owner-invitations/exchange` 可接收不透明邀请，交换后仅通过专用凭据头访问确切场次的 `GET /interviews/external/owner-sessions/{sessionId}/current`、`GET /interviews/external/owner-sessions/{sessionId}/replies/{reqId}`、`POST /interviews/external/owner-sessions/{sessionId}/turns`。新凭据只存摘要、不得混用旧平台票据/登录身份，不授予 READ、MANAGE、原文、其它场次或其它业务权限。实际内部运行关场、撤销、到期及同键恢复仍受场次、当前凭据和状态限制；外部投递仅显式隔离模拟，不冒称真实短信或独立身份认证。
 
 #### Scenario: A bound external seller responds using a separate capability
 - **WHEN** 已获权发起人创建真实成交与正式卖方绑定场次并签发不透明邀请，持有人在确切外部入口成功交换
