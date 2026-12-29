@@ -6,6 +6,8 @@
 
 ## 进程和注册
 
+候选分支 `codex/t05-live-listing-candidate` 的联调工具与清单提交为 `d75ecf282712347cb421d84f19d3b644e8eb08d4`。调用回执生成后补入了提供者及导出方法核对，最后一次只读预检结果见 exports.json。
+
 在 r01 工作台的临时文件系统运行三个完整候选 Spring Boot 进程。三者均加载 distributed 和 t05-live-candidate，Agent 与 Memory 额外启用 t05-r01-readonly。原 JAR 单独验摘要，开发扩展通过 PropertiesLauncher 装载。Agent 入口只监听受限目录中的本机套接字，调用 Agent 进程已注入的权限、凭据和 RPC 组件。Memory 的开发扩展停用周期写任务。分发器、模型调用与异步写入不在本轮范围内。
 
 | 服务 | HTTP / Dubbo | 本轮运行 JAR SHA-256 |
