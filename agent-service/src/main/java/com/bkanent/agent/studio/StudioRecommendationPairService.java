@@ -198,8 +198,18 @@ public final class StudioRecommendationPairService {
                 default -> throw StudioException.unavailable("实际重新生成暂未完成，原报告保留");
             }
         }
-        if("REGENERATION_UNAVAILABLE".equals(response.at("/payload/outcome").asText()))
-            throw StudioException.conflict("REGENERATION_UNAVAILABLE",response.at("/payload/notice").asText("原房源无法重新生成，原报告保留"));
+        if("REGENERATION_UNAVAILABLE".equals(response.at("/payload/outcome").asText())){
+            // 共同契约已校验失败属于本次原报告；只按明确原因显示短提示，不透传不可信文本或创建成功回执。
+            String notice=switch(response.at("/payload/reason").asText()){
+                case "SOURCE_OFF_SALE" -> "原房源已不在售，无法重新生成；请另起对比。";
+                case "CONDITIONS_NOT_MET" -> "原房源不符合本次有效硬条件，无法重新生成；请另起对比。";
+                case "NEW_COMPARISON_REQUIRED" -> "原房源无法重新生成；请另起对比。";
+                default -> throw StudioRecommendationSourceReader.changed();
+            };
+            // 返回失败说明前重核原报告历史权，真实失权及授权无法核实仍不能返回受限内容。
+            if(!Boolean.TRUE.equals(artifacts.get(owner,series,version).get("historyReadAuthorized")))throw StudioException.missing();
+            throw StudioException.conflict("REGENERATION_UNAVAILABLE",notice);
+        }
         var report=response.at("/payload/report");var oldCards=previous.at("/report/cards");var cards=report.path("cards");
         if(!"REGENERATED".equals(response.at("/payload/outcome").asText())||!previousId.equals(report.path("previousReportId").asText())
                 ||previousId.equals(report.path("reportId").asText())||!base.criteria().hash().equals(report.path("criteriaHash").asText())

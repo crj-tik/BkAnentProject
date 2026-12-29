@@ -259,6 +259,13 @@ public class ListingSnapshotWorkflowHttpTest {
         public void revokeSource(){
             fixture.db.jdbc.update("UPDATE listing_info SET deleted=1 WHERE id=91");
         }
+        public void prepareExplicitNewComparison(){
+            // 仅用于经纪人另起一次明确选择；下架不触发任何自动替换。
+            fixture.recRow(95,"ON_SALE",50,"440106","三房两厅","990000","100");
+            var address=new com.bkanent.listing.model.ListingPhysicalAddress("440106","合成甲","一号路","一栋","一单元","95");
+            fixture.db.jdbc.update("UPDATE listing_info SET project_name=?,project_address=?,building_no=?,unit_no=?,room_no=?,physical_identity_key=?,physical_address_guard_key=? WHERE id=95",
+                address.projectName(),address.projectAddress(),address.buildingNo(),address.unitNo(),address.roomNo(),address.key(),address.addressGuardKey());
+        }
         public boolean check(com.bkanent.common.authz.AuthzResponse auth,List<com.bkanent.common.listing.ListingSourceVersionRef> refs){
             try(var scope=com.bkanent.common.authz.AuthzRequestScope.verifyAndOpenForwarded(auth,"agent-service",keys.authorityKeys(),Instant.now())){
                 return source().recommendationVersionsCurrent(new com.bkanent.common.listing.ListingSnapshotCheckRequest(
@@ -426,15 +433,44 @@ public class ListingSnapshotWorkflowHttpTest {
             assertThat(rejected.at("/payload/reason").asText()).isEqualTo("CONDITIONS_NOT_MET");
             db.jdbc.update("UPDATE listing_info SET status='OFFLINE',version=8 WHERE id=102");
             var off=invalid.deepCopy().put("messageId",UUID.randomUUID().toString()).put("idempotencyKey",UUID.randomUUID().toString());
-            assertThat(workflowResult(send(http,"compare.report.create",dataPart(off)),off).at("/payload/reason").asText()).isEqualTo("SOURCE_OFF_SALE");
+            var unavailable=workflowResult(send(http,"compare.report.create",dataPart(off)),off).path("payload");
+            assertThat(unavailable.path("reason").asText()).isEqualTo("SOURCE_OFF_SALE");
+            assertThat(unavailable.path("outcome").asText()).isEqualTo("REGENERATION_UNAVAILABLE");
+            assertThat(unavailable.path("reportId").asText()).isEqualTo(oldId);
+            assertThat(unavailable.path("notice").asText()).isEqualTo("原房源已不在售，无法重新生成；请另起对比。");
+            assertThat(unavailable.has("report")).isFalse();
+            var repeatUnavailable=workflowResult(send(http,"compare.report.create",dataPart(off)),off).path("payload");
+            assertThat(repeatUnavailable).isEqualTo(unavailable);
+            java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation32-temporary-off-sale.json"),unavailable.toString());
             try(var scope=com.bkanent.common.authz.AuthzRequestScope.verifyAndOpenForwarded(historyResponse(ACTOR,List.of("listing.read","compare.report.read.own"),50L),"agent-service",keys,Instant.now())){
                 assertThat(pairReports.getOwned(oldId).cards()).isEqualTo(pairReports.getOwned(firstId).cards());
                 assertThat(pairReports.loadPdf(oldId).getContentAsByteArray()).isEqualTo(pdf);
             }
             assertThat(java.nio.file.Files.readAllBytes(oldFile)).isEqualTo(oldBytes);
             try(var files=java.nio.file.Files.list(reportsDir)){assertThat(files.filter(p->p.toString().endsWith(".listing.json")).count()).isEqualTo(4);}
+            // 仍存原选择及原PDF，只有用户另起明确的 CREATE_PAIR 操作才生成新选择。
+            recRow(103,"ON_SALE",50,"440106","三房两厅","3300000","100");
+            var newRecommendationRequest=recommend.deepCopy().put("messageId",UUID.randomUUID().toString()).put("idempotencyKey",UUID.randomUUID().toString());
+            var freshRecommendation=workflowResult(send(http,READ,dataPart(newRecommendationRequest)),newRecommendationRequest).path("payload");
+            var explicitNew=pair.deepCopy().put("messageId",UUID.randomUUID().toString()).put("idempotencyKey",UUID.randomUUID().toString());
+            explicitNew.withObject("/payload").set("recommendationRef",freshRecommendation.path("recommendationRef"));
+            explicitNew.withObject("/payload/selection/1/listingRef").put("sourceId","103");
+            var explicitReport=workflowResult(send(http,"compare.report.create",dataPart(explicitNew)),explicitNew).at("/payload/report");
+            assertThat(explicitReport.path("reportId").asText()).isNotIn(oldId,firstId,second.path("reportId").asText(),current.path("reportId").asText());
+            assertThat(explicitReport.has("previousReportId")).isFalse();
+            assertThat(explicitReport.at("/cards/0/listingRef/sourceId").asText()).isEqualTo("101");
+            assertThat(explicitReport.at("/cards/1/listingRef/sourceId").asText()).isEqualTo("103");
+            assertThat(java.nio.file.Files.readAllBytes(oldFile)).isEqualTo(oldBytes);
+            try(var files=java.nio.file.Files.list(reportsDir)){assertThat(files.filter(p->p.toString().endsWith(".listing.json")).count()).isEqualTo(5);}
+            java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation32-temporary-explicit-new.json"),explicitReport.toString());
             db.jdbc.update("UPDATE listing_info SET deleted=1 WHERE id=102");
             assertWorkflowFailure(http,regenerate,"compare.report.create","PERMISSION_DENIED");
+            assertWorkflowFailure(http,off,"compare.report.create","PERMISSION_DENIED");
+            try(var scope=com.bkanent.common.authz.AuthzRequestScope.verifyAndOpenForwarded(historyResponse(ACTOR,List.of("listing.read","compare.report.read.own"),50L),"agent-service",keys,Instant.now())){
+                org.junit.jupiter.api.Assertions.assertThrows(com.bkanent.common.authz.AuthzException.class,()->pairReports.getOwned(oldId));
+                org.junit.jupiter.api.Assertions.assertThrows(com.bkanent.common.authz.AuthzException.class,()->pairReports.loadPdf(oldId));
+            }
+            System.out.println("COMPARISON32_SIGNED_TEMP_OFF_SALE_NO_NEW_REPORT_OR_REPLACEMENT_EXPLICIT_NEW_PAIR_ORIGINAL_PDF_REVOKE_OK");
             java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation31-temporary-original.json"),initial.toString());
             java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation31-temporary-current.json"),current.toString());
             System.out.println("COMPARISON31_SIGNED_TEMPORARY_SAME_IDS_ORIGINAL_CRITERIA_FRESH_INSTANCE_REPLAY_OLD_PDF_FAIL_CLOSED_OK");

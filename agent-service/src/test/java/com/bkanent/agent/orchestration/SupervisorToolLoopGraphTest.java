@@ -334,6 +334,7 @@ public class SupervisorToolLoopGraphTest {
             java.util.function.BiFunction<String,String,com.fasterxml.jackson.databind.JsonNode> runtimeDetail,
             java.util.function.BiFunction<String,String,com.fasterxml.jackson.databind.JsonNode> historyDetail,String projectBinding) throws Exception {
         var transport=mock(com.bkanent.agent.client.SupervisedWorkflowTransport.class);
+        var regenerationResponseFault=new java.util.concurrent.atomic.AtomicReference<String>("NONE");
         var matchProjection=new CustomerMatchRunProjection(transport,store,mapper);
         if(Boolean.getBoolean("customer44.composed")){
             var historicalMemory=mock(com.bkanent.agent.memory.SupervisorMemoryLifecycle.class);
@@ -550,9 +551,20 @@ public class SupervisorToolLoopGraphTest {
                         when(transport.exchangeListingComparisonPair(anyString(),anyString(),any())).thenAnswer(inv->
                             pairProbe.getClass().getMethod("exchange",com.fasterxml.jackson.databind.JsonNode.class,String.class)
                                 .invoke(pairProbe,inv.getArgument(2),"compare.report.create"));
-                        when(transport.exchangeListingComparisonRegeneration(anyString(),anyString(),any())).thenAnswer(inv->
-                            pairProbe.getClass().getMethod("exchange",com.fasterxml.jackson.databind.JsonNode.class,String.class)
-                                .invoke(pairProbe,inv.getArgument(2),"compare.report.create"));
+                        when(transport.exchangeListingComparisonRegeneration(anyString(),anyString(),any())).thenAnswer(inv->{
+                            var actual=(com.fasterxml.jackson.databind.JsonNode)pairProbe.getClass().getMethod("exchange",com.fasterxml.jackson.databind.JsonNode.class,String.class)
+                                .invoke(pairProbe,inv.getArgument(2),"compare.report.create");
+                            // 只在实际下架响应之后注入一次受控错误，核实请求边界不会把别单或任意文本视作本单失败。
+                            if(!"NONE".equals(regenerationResponseFault.get())){
+                                assertThat(actual.at("/payload/outcome").asText()).isEqualTo("REGENERATION_UNAVAILABLE");
+                                var altered=(com.fasterxml.jackson.databind.node.ObjectNode)actual.deepCopy();
+                                if("WRONG_REPORT".equals(regenerationResponseFault.get()))altered.withObject("/payload").put("reportId","ffffffffffffffffffffffffffffffff");
+                                else if("NOTICE".equals(regenerationResponseFault.get()))altered.withObject("/payload").put("notice","不可信返回文本");
+                                else if("AUTH_RECHECK".equals(regenerationResponseFault.get()))pairProbe.getClass().getMethod("historyFailure",String.class).invoke(pairProbe,"AUTHORIZATION");
+                                return altered;
+                            }
+                            return actual;
+                        });
                         when(listingReader.recommendationVersionsCurrent(eq("123"),anyList())).thenAnswer(inv->
                             pairProbe.getClass().getMethod("check",AuthzResponse.class,List.class).invoke(pairProbe,signed,inv.getArgument(1)));
                     }
@@ -708,6 +720,45 @@ public class SupervisorToolLoopGraphTest {
                                     assertThat(mapper.readTree(off.getContentAsByteArray()).path("code").asText()).isEqualTo("REGENERATION_UNAVAILABLE");
                                     assertThat(pairProbe.getClass().getMethod("stored").invoke(pairProbe)).isEqualTo(expectedDomainReports);
                                     java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation31-real-studio-off-sale.json"),off.getContentAsString());
+                                    if(Boolean.getBoolean("recommendation32.composed")){
+                                        var unavailableBody=mapper.readTree(off.getContentAsByteArray());
+                                        assertThat(unavailableBody.path("message").asText()).isEqualTo("原房源已不在售，无法重新生成；请另起对比。");
+                                        assertThat(unavailableBody.path("data").isNull()).isTrue();
+                                        String failedRequest="regeneration-31000000-0000-4000-8000-000000000003";
+                                        var noReceipt=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(path+"/"+work+"/commands/"+failedRequest))
+                                            .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isNotFound()).andReturn().getResponse();
+                                        var repeatedOff=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path+"/"+work+"/commands")
+                                            .contentType("application/json").content(regenerateCommand.deepCopy().put("requestId",failedRequest).toString()))
+                                            .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isConflict()).andReturn().getResponse();
+                                        assertThat(mapper.readTree(repeatedOff.getContentAsByteArray())).isEqualTo(unavailableBody);
+                                        regenerationResponseFault.set("WRONG_REPORT");
+                                        var wrongReport=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path+"/"+work+"/commands")
+                                            .contentType("application/json").content(regenerateCommand.deepCopy().put("requestId","regeneration-32000000-0000-4000-8000-000000000001").toString()))
+                                            .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isServiceUnavailable()).andReturn().getResponse();
+                                        assertThat(mapper.readTree(wrongReport.getContentAsByteArray()).path("code").asText()).isEqualTo("STUDIO_DEPENDENCY_UNAVAILABLE");
+                                        assertThat(wrongReport.getContentAsString()).doesNotContain("原房源已不在售","请另起对比","reportId");
+                                        regenerationResponseFault.set("NOTICE");
+                                        var alteredNotice=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path+"/"+work+"/commands")
+                                            .contentType("application/json").content(regenerateCommand.deepCopy().put("requestId","regeneration-32000000-0000-4000-8000-000000000002").toString()))
+                                            .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isConflict()).andReturn().getResponse();
+                                        assertThat(mapper.readTree(alteredNotice.getContentAsByteArray())).isEqualTo(unavailableBody);
+                                        regenerationResponseFault.set("AUTH_RECHECK");
+                                        var authRecheck=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path+"/"+work+"/commands")
+                                            .contentType("application/json").content(regenerateCommand.deepCopy().put("requestId","regeneration-32000000-0000-4000-8000-000000000004").toString()))
+                                            .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isServiceUnavailable()).andReturn().getResponse();
+                                        regenerationResponseFault.set("NONE");
+                                        pairProbe.getClass().getMethod("historyFailure",String.class).invoke(pairProbe,"NONE");
+                                        assertThat(mapper.readTree(authRecheck.getContentAsByteArray()).path("code").asText()).isEqualTo("AUTHORIZATION_UNAVAILABLE");
+                                        assertThat(authRecheck.getContentAsString()).doesNotContain("原房源已不在售","请另起对比","reportId");
+                                        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM studio_artifact_series WHERE artifact_type='listing.comparison'",Long.class)).isEqualTo(expectedDomainReports);
+                                        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM studio_command WHERE work_id=? AND request_id IN (?,?,?,?)",Long.class,work,failedRequest,"regeneration-32000000-0000-4000-8000-000000000001","regeneration-32000000-0000-4000-8000-000000000002","regeneration-32000000-0000-4000-8000-000000000004")).isZero();
+                                        java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation32-real-studio-auth-unavailable-command.json"),authRecheck.getContentAsString());
+                                        assertThat(pairProbe.getClass().getMethod("stored").invoke(pairProbe)).isEqualTo(expectedDomainReports);
+                                        java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation32-real-studio-off-sale.json"),off.getContentAsString());
+                                        java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation32-real-studio-no-receipt.json"),noReceipt.getContentAsString());
+                                        java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation32-real-studio-wrong-report.json"),wrongReport.getContentAsString());
+                                        System.out.println("COMPARISON32_REAL_STUDIO_OFF_SALE_EXACT_ERROR_NO_RECEIPT_NO_NEW_REPORT_WRONG_RESPONSE_DENIED_OK");
+                                    }
                                 }
                                 var changed=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/agent/studio/v1/artifact-series/"+reportSeries))
                                     .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
@@ -724,6 +775,43 @@ public class SupervisorToolLoopGraphTest {
                                 assertThat(changedFacts).isEqualTo(originalFacts);
                                 java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation21-real-studio-history.json"),history.toString());
                                 java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation22-real-studio-changed.json"),history.toString());
+                                if(Boolean.getBoolean("recommendation32.composed")){
+                                    assertThat(history.path("seriesId")).isEqualTo(report.path("seriesId"));
+                                    assertThat(history.path("revisionId")).isEqualTo(report.path("revisionId"));
+                                    assertThat(history.path("version")).isEqualTo(report.path("version"));
+                                    assertThat(history.at("/content/reportId")).isEqualTo(report.at("/content/reportId"));
+                                    java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation32-real-studio-old-history.json"),history.toString());
+                                    // 独立现行 CREATE_PAIR 只接受经纪人重新明确的在售选项；此前失败不会替换原报告。
+                                    pairProbe.getClass().getMethod("prepareExplicitNewComparison").invoke(pairProbe);
+                                    var availableSelection=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(resource))
+                                        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
+                                    var availableSelectionView=mapper.readTree(availableSelection.getContentAsByteArray()).path("data");
+                                    assertThat(availableSelectionView.path("actions").toString()).contains("CREATE_COMPARISON_PAIR","AVAILABLE");
+                                    java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation32-real-studio-explicit-new-source.json"),availableSelectionView.toString());
+                                    var freshCandidatesResponse=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(resource+"/recommendation-candidates").param("version","1"))
+                                        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
+                                    var freshItems=mapper.readTree(freshCandidatesResponse.getContentAsByteArray()).path("data");
+                                    assertThat(freshItems.path("items").size()).isEqualTo(2);
+                                    assertThat(freshItems.toString()).contains("\"93\"","\"95\"").doesNotContain("\"91\"");
+                                    var explicitChoice=command.deepCopy().put("requestId","explicit-new-pair-32");
+                                    var picks=explicitChoice.withObject("/input").putArray("selection");
+                                    for(var item:freshItems.path("items"))picks.addObject().put("expectedRevision",item.path("listingVersion").asText()).set("listingRef",item.path("listingRef"));
+                                    var explicitResponse=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path+"/"+work+"/commands")
+                                        .contentType("application/json").content(explicitChoice.toString())).andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
+                                    var explicitReceipt=mapper.readTree(explicitResponse.getContentAsByteArray()).path("data");
+                                    var explicitView=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/agent/studio/v1/artifact-series/"+explicitReceipt.at("/artifactRefs/0/seriesId").asText()))
+                                        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
+                                    var explicitReport=mapper.readTree(explicitView.getContentAsByteArray()).path("data");
+                                    assertThat(explicitReport.at("/content/reportId")).isNotEqualTo(report.at("/content/reportId"));
+                                    assertThat(explicitReport.path("content").has("previousReportId")).isFalse();
+                                    assertThat(explicitReport.at("/content/selection")).isEqualTo(picks);
+                                    expectedDomainReports++;
+                                    assertThat(pairProbe.getClass().getMethod("stored").invoke(pairProbe)).isEqualTo(expectedDomainReports);
+                                    java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation32-real-studio-explicit-new.json"),explicitReport.toString());
+                                    java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation32-real-studio-explicit-new-candidates.json"),freshItems.toString());
+                                    java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation32-real-studio-explicit-new-receipt.json"),explicitReceipt.toString());
+                                    System.out.println("COMPARISON32_REAL_STUDIO_OLD_REPORT_ID_REVISION_UNCHANGED_EXPLICIT_NEW_PAIR_ONLY_OK");
+                                }
                                 if(Boolean.getBoolean("recommendation22.composed")){
                                     pairProbe.getClass().getMethod("historyFailure",String.class).invoke(pairProbe,"OBSERVATION");
                                     var rereadUnknown=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/agent/studio/v1/artifact-series/"+reportSeries))
@@ -761,6 +849,16 @@ public class SupervisorToolLoopGraphTest {
                                   .contentType("application/json").content(reselect.toString()))
                                   .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isForbidden());
                                 pairProbe.getClass().getMethod("revokeSource").invoke(pairProbe);
+                                if(Boolean.getBoolean("recommendation32.composed")){
+                                    var noLongerAuthorized=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path+"/"+work+"/commands")
+                                        .contentType("application/json").content(regenerateCommand.deepCopy().put("requestId","regeneration-32000000-0000-4000-8000-000000000003").toString()))
+                                        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isForbidden()).andReturn().getResponse();
+                                    assertThat(mapper.readTree(noLongerAuthorized.getContentAsByteArray()).path("code").asText()).isNotEqualTo("REGENERATION_UNAVAILABLE");
+                                    assertThat(noLongerAuthorized.getContentAsString()).doesNotContain("reportId","原房源已不在售","请另起对比");
+                                    assertThat(pairProbe.getClass().getMethod("stored").invoke(pairProbe)).isEqualTo(expectedDomainReports);
+                                    java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation32-real-studio-revoked-command.json"),noLongerAuthorized.getContentAsString());
+                                    System.out.println("COMPARISON32_REAL_STUDIO_TRUE_REVOKE_NOT_BUSINESS_UNAVAILABLE_NO_NEW_REPORT_OK");
+                                }
                                 var revoked=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/agent/studio/v1/artifact-series/"+reportSeries))
                                     .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isForbidden()).andReturn().getResponse();
                                 assertThat(revoked.getContentAsString()).doesNotContain("950000","合成房源");
