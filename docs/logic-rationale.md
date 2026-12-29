@@ -1916,9 +1916,11 @@
 
 **根因**：推荐表达的是当次需求下的选择依据，对比卡片表达已保存的房源事实。来源变更会影响新对比资格，但获准的历史报告仍应能按当时快照回看。报告归属及历史内容使用权与新生成时的在售资格需按用途检查。
 
-**设计位置**：[推荐、选择与历史对比设计](../openspec/changes/align-recommendation-comparison-flow/design.md)。原通用 2–6 套入口兼容，新互动入口固定两套。报告实例按明确生成操作形成，并保留前版关联及去重回执，计算可复用现有缓存。
+**设计位置**：[推荐、选择与历史对比设计](../openspec/changes/archive/2026-12-29-align-recommendation-comparison-flow/design.md)。原通用 2–6 套入口兼容，新互动入口固定两套。报告实例按明确生成操作形成，并保留前版关联及去重回执，计算可复用现有缓存。 临时重新生成沿原条件；正式买方重新生成只使用当前获准且可核属于原精确楼盘关系的最新正式需求，原两套身份不变，不合格或下架时不自动换房。
 
-**1.1 契约边界**：新版四动作从同一 Schema 登记，模型按需读取有相同指纹的结构；发布契约不等于授予执行权限或接通业务。见[入口与回归说明](../openspec/changes/align-recommendation-comparison-flow/evidence/1.1-action-contracts.md)。
+**1.1 契约边界**：新版四动作从同一 Schema 登记，模型按需读取有相同指纹的结构；发布契约不等于授予执行权限或接通业务。见[入口与回归说明](../openspec/changes/archive/2026-12-29-align-recommendation-comparison-flow/evidence/1.1-action-contracts.md)。
+
+**实施状态（2026-12-29）**：推荐对比专项 12/12 完成并归档，同源码 Schema、实际签名 A2A/MCP 与各自来源授权、临时会话和正式楼盘关系业务原账、Studio 原报与新报、源码及前端实际样例回放共同验收。本人历史和原 PDF 与新建权限分离、原来源变更提醒与真失权拒绝分离；旧无可信领域编号的工件保留原授权，不补造报告。原通用 2–6 入口继续兼容，不恢复退役服务或分享。见[最终验收](../openspec/changes/archive/2026-12-29-align-recommendation-comparison-flow/evidence/4.3-final-same-request-acceptance.md)。目标真实 MySQL、部署网络、报告卷及在用消费者/历史配置盘点仍是上线门禁，不以本地组合取代。
 
 **关联**：LR-54、LR-99、LR-179、LR-196、LR-199、KI-289、KI-305、KI-306。
 

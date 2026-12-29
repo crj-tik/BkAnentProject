@@ -209,8 +209,36 @@ public class ListingSnapshotWorkflowHttpTest {
         }
         public JsonNode exchange(JsonNode request,String operation) {
             var result=new java.util.concurrent.atomic.AtomicReference<JsonNode>();
-            fixture.withHttp(http->result.set(fixture.workflowResult(fixture.send(http,operation,fixture.dataPart((ObjectNode)request)),(ObjectNode)request)));
-            return result.get();
+            var prior=fixture.comparisonAuthOps;
+            if(Boolean.getBoolean("recommendation43.composed")&&!request.path("payload").has("customerId")
+                    &&java.util.Set.of(ListingRecommendationService.ACTION,ListingComparisonPairService.ACTION,ListingComparisonPairService.REGENERATE).contains(request.path("action").asText())){
+                // 本轮临时对话的实际SDK签名也不带Customer权限，不能借测试角色的宽授权冒充独立临时推荐。
+                fixture.comparisonAuthOps=List.of(READ,"compare.report.create","compare.report.read.own");
+            }
+            try{fixture.withHttp(http->result.set(fixture.workflowResult(fixture.send(http,operation,fixture.dataPart((ObjectNode)request)),(ObjectNode)request)));}
+            finally{fixture.comparisonAuthOps=prior;}
+            var actual=result.get();
+            if(Boolean.getBoolean("recommendation43.composed")&&"SUCCEEDED".equals(actual.path("status").asText())){
+                String action=request.path("action").asText(),kind=request.path("payload").has("customerId")?"formal":"temporary";
+                String stage=switch(action){
+                    case "listing.recommendation.prepare" -> "prepare";
+                    case "listing.comparison.create-pair" -> "pair";
+                    case "listing.comparison.regenerate" -> "REGENERATED".equals(actual.at("/payload/outcome").asText())?"regen":null;
+                    default -> null;
+                };
+                if(stage!=null){
+                    // 从实际签名SDK应答保存同一首个成功请求；重放、失败和后续操作不覆盖原样本。
+                    var input=java.nio.file.Path.of("target/recommendation43-"+kind+"-"+stage+"-request.json");
+                    var output=java.nio.file.Path.of("target/recommendation43-"+kind+"-"+stage+"-result.json");
+                    try{
+                        if(!java.nio.file.Files.exists(input)&&!java.nio.file.Files.exists(output)){
+                            java.nio.file.Files.writeString(input,request.toString());
+                            java.nio.file.Files.writeString(output,actual.toString());
+                        }
+                    }catch(java.io.IOException failure){throw new IllegalStateException(failure);}
+                }
+            }
+            return actual;
         }
         private com.bkanent.listing.source.ListingBuyerMatchSource source(){
             var config=new MybatisConfiguration();
@@ -282,6 +310,9 @@ public class ListingSnapshotWorkflowHttpTest {
         }
         public void changePriceForRegeneration(){
             fixture.db.jdbc.update("UPDATE listing_info SET version=6,asking_price_yuan=1100000 WHERE id=93");
+        }
+        public void takeTemporaryOffline(){
+            fixture.db.jdbc.update("UPDATE listing_info SET version=version+1,status='OFFLINE' WHERE id=91");
         }
         public void changePriceAndTakeOffline(){
             fixture.db.jdbc.update("UPDATE listing_info SET version=6,asking_price_yuan=980000 WHERE id=93");

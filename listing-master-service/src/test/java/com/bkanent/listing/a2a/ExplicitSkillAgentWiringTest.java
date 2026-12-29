@@ -64,10 +64,10 @@ class ExplicitSkillAgentWiringTest {
         var metadata = new ObjectMapper().valueToTree(extension.params());
         assertThat(metadata.path("schema")).isEqualTo(contracts.comparisonCatalog());
         assertThat(metadata.path("availability").asText()).isEqualTo("PARTIAL");
-        assertThat(metadata.path("readyActions").size()).isEqualTo(3);
-        assertThat(metadata.path("readyActions").get(0).asText()).isEqualTo("listing.recommendation.prepare");
-        assertThat(metadata.path("readyActions").get(1).asText()).isEqualTo("listing.comparison.create-pair");
-        assertThat(metadata.path("readyActions").get(2).asText()).isEqualTo("listing.comparison.regenerate");
+        // 4.2 已接通有本人历史权的固定读取动作；保持精确动作集合及其顺序和指纹。
+        assertThat(metadata.path("readyActions").valueStream().map(com.fasterxml.jackson.databind.JsonNode::asText).toList())
+                .containsExactly("listing.recommendation.prepare","listing.comparison.create-pair",
+                        "listing.comparison.read","listing.comparison.regenerate");
         assertThat(metadata.path("fingerprints").size()).isEqualTo(4);
         metadata.path("fingerprints").fields().forEachRemaining(entry -> assertThat(entry.getValue().asText())
                 .isEqualTo(contracts.fingerprint("listing-agent",entry.getKey(),"1.0")));

@@ -638,6 +638,14 @@ public class SupervisorToolLoopGraphTest {
                             assertThat(view.at("/actions/0/kind").asText()).isEqualTo("CREATE_COMPARISON_PAIR");
                             String series=view.path("seriesId").asText(),revision=view.path("revisionId").asText();
                             String resource="/agent/studio/v1/artifact-series/"+series;
+                            if(Boolean.getBoolean("recommendation43.composed")){
+                                var detailResponse=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(resource).param("version","1"))
+                                    .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
+                                var actualDetail=mapper.readTree(detailResponse.getContentAsByteArray()).path("data");
+                                for(String field:List.of("seriesId","revisionId","version","content","actions"))
+                                    assertThat(actualDetail.path(field)).isEqualTo(view.path(field));
+                                java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation43-formal-studio-source.json"),actualDetail.toString());
+                            }
                             var candidatesResp=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(resource+"/recommendation-candidates").param("version","1"))
                                 .andReturn().getResponse();
                             assertThat(candidatesResp.getStatus()).as(candidatesResp.getContentAsString()).isEqualTo(200);
@@ -1209,7 +1217,10 @@ public class SupervisorToolLoopGraphTest {
                         System.out.println("COMPARISON12_REAL_STUDIO_GRAPH_FORMAL_POINTER_PERSISTENCE_READ_OK");
                     }
                 }
-                System.out.println("CUSTOMER45_REAL_STUDIO_NEW_APPROVAL_GRAPH_PROJECT_SELECTED_CUSTOMER_SDK_H2_BOUND_RECORD_OK");return;
+                System.out.println("CUSTOMER45_REAL_STUDIO_NEW_APPROVAL_GRAPH_PROJECT_SELECTED_CUSTOMER_SDK_H2_BOUND_RECORD_OK");
+                if(pairComposition!=null&&Boolean.getBoolean("recommendation43.composed"))
+                    verifyTemporaryComparison43(mvc,path,jdbc,repository,works,artifacts,commands,listingReader,async,transport,credentials);
+                return;
             }
             var expected=Map.of("match","MATCHED","zero","NO_MATCH","wait","WAITING_HUMAN","failure","FAILED","denied","FAILED");
             var runOutcomes=new LinkedHashMap<String,String>();
@@ -2398,8 +2409,186 @@ public class SupervisorToolLoopGraphTest {
     }
     private AssistantMessage.ToolCall call(String id, String name, String arguments) { return new AssistantMessage.ToolCall(id, "function", name, arguments); }
     private AssistantMessage calls(AssistantMessage.ToolCall... calls) { return AssistantMessage.builder().content("").toolCalls(List.of(calls)).build(); }
+    /** 最终同一样例：真实临时对话推荐到实际Studio选择/域报告，不绑定客户档案、不新增业务服务。 */
+    private void verifyTemporaryComparison43(org.springframework.test.web.servlet.MockMvc mvc,String path,
+            org.springframework.jdbc.core.JdbcTemplate jdbc,com.bkanent.agent.studio.StudioRepository repository,
+            com.bkanent.agent.studio.StudioWorkspaceService works,com.bkanent.agent.studio.StudioArtifactsService artifacts,
+            com.bkanent.agent.studio.StudioCommandService commands,com.bkanent.agent.studio.StudioListingReader listingReader,
+            com.bkanent.agent.service.SupervisorAsyncWorkflowService async,com.bkanent.agent.client.SupervisedWorkflowTransport transport,
+            AgentRagCredentialLeaseStore credentials)throws Exception{
+        if(pairProbe!=null){pairProbe.close();pairProbe=null;}
+        var create=mapper.createObjectNode().put("requestId","temporary-work-43").put("goal","临时三房推荐与对比");
+        create.putObject("context").putArray("refs");create.withObject("/context").putObject("criteria");
+        var made=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path)
+            .contentType("application/json").content(create.toString())).andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
+        var actualWork=mapper.readTree(made.getContentAsByteArray()).path("data");
+        String work=actualWork.path("workId").asText(),sessionId=actualWork.path("sessionId").asText();
+        String requestId="temporary-run-43";
+        String run=UUID.nameUUIDFromBytes(("123:"+work+":"+requestId).getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
+        assertThat(work).isNotBlank();assertThat(sessionId).isNotBlank();
+        var signed=pairComposition.signed().get();
+        var operations=signed.context().allowedOperations().stream().filter(op->!op.startsWith("customer.")).toList();
+        var entry=verifiedComparisonEntry(signed,operations,pairComposition.authority(),false,run,sessionId);
+        var auth=entry.response();
+        doAnswer(inv->AgentAuthorizationScope.open(entry)).when(credentials).openLease(anyString(),anyString());
+        pairProbe=(AutoCloseable)Class.forName("com.bkanent.listing.a2a.ListingSnapshotWorkflowHttpTest$PairProbe")
+            .getConstructor(java.security.KeyPair.class,java.security.KeyPair.class,String.class,String.class)
+            .newInstance(pairComposition.authority(),pairComposition.caller(),run,sessionId);
+        var provider=new org.springframework.beans.factory.support.StaticListableBeanFactory();
+        // 临时推荐不依靠Customer服务或任何建档客户权。
+        provider.addBean("listingSource",pairProbe);
+        var authorization=mock(AgentAuthorizationProperties.class);when(authorization.isEnabled()).thenReturn(true);
+        when(authorization.getKeyId()).thenReturn("fixture-agent");when(authorization.signingKey()).thenReturn(pairComposition.caller().getPrivate());
+        var source=new com.bkanent.agent.studio.StudioRecommendationSourceReader(provider.getBeanProvider(com.bkanent.common.rpc.CustomerRecommendationSourceRpcService.class),
+            provider.getBeanProvider(com.bkanent.common.rpc.ListingRecommendationSourceRpcService.class),authorization,mapper);
+        org.springframework.test.util.ReflectionTestUtils.setField(artifacts,"pairSourceReader",source);
+        // 手工组装测试中的实际查询服务也接通生产的推荐源核对依赖，而非绕过临时成果的当前源权限门。
+        var workflowQuery=org.springframework.test.util.ReflectionTestUtils.getField(artifacts,"queries");
+        org.springframework.test.util.ReflectionTestUtils.setField(workflowQuery,"recommendationSources",listingReader);
+        org.springframework.test.util.ReflectionTestUtils.setField(commands,"pairs",new com.bkanent.agent.studio.StudioRecommendationPairService(repository,
+            new com.bkanent.agent.studio.StudioJson(mapper),artifacts,works,source,mock(com.bkanent.agent.authorization.AgentExecutionBindingCoordinator.class),transport,mapper));
+        doAnswer(inv->
+            pairProbe.getClass().getMethod("check",AuthzResponse.class,List.class).invoke(pairProbe,auth,inv.getArgument(1)))
+            .when(listingReader).recommendationVersionsCurrent(eq("123"),anyList());
+        doAnswer(inv->{
+            assertThat(inv.<String>getArgument(1)).isEqualTo(sessionId);
+            return pairProbe.getClass().getMethod("exchange",com.fasterxml.jackson.databind.JsonNode.class,String.class)
+                .invoke(pairProbe,inv.getArgument(2),"listing.read");
+        }).when(transport).exchangeListingRecommendation(anyString(),anyString(),any());
+        var contracts=new com.bkanent.common.a2a.workflow.WorkflowContractRegistry();
+        String action=SupervisorRecommendationService.ACTION;
+        var ext=Map.of("uri",com.bkanent.common.a2a.workflow.WorkflowContractRegistry.COMPARISON_EXTENSION,
+            "params",Map.of("availability","PARTIAL","readyActions",List.of(action),
+                "fingerprints",Map.of(action,contracts.fingerprint("listing-agent",action,"1.0"))));
+        var card=new com.bkanent.common.agent.AgentCard("listing-agent","listing","房源","1",
+            List.of(),List.of("listing"),false,true,"http://listing/a2a",List.of("text"),List.of("application/json"),
+            List.of(),Map.of("extensions",List.of(ext)),"JSONRPC","0.2.5");
+        var descriptor=new com.bkanent.agent.registry.RegisteredAgentDescriptor("listing-agent","http://listing",
+            "/.well-known/agent.json","/a2a",com.bkanent.agent.registry.AgentRuntimeType.ALIBABA_A2A,
+            com.bkanent.agent.registry.AgentDescriptorSource.DISCOVERED_CARD,card,Map.of());
+        var registry=mock(AgentRegistry.class);when(registry.listDescriptors()).thenReturn(List.of(descriptor));
+        when(registry.getByAgentId("listing-agent")).thenReturn(Optional.of(descriptor));
+        var permission=mock(AgentPermissionService.class);when(permission.canInvokeChildAgent("123",descriptor)).thenReturn(true);
+        var realCatalog=new SupervisorCapabilityCatalog(registry,mock(AgentMcpClient.class),permission,mock(A2aExecutionService.class),
+            ToolCallbackProvider.from(new ToolCallback[0]),mapper);
+        org.springframework.test.util.ReflectionTestUtils.setField(realCatalog,"recommendations",new SupervisorRecommendationService(transport,mapper));
+        doAnswer(inv->realCatalog.snapshot("123",inv.getArgument(1))).when(catalog).snapshot(eq("123"),anyBoolean());
+        doAnswer(inv->{realCatalog.validateArguments(inv.getArgument(0),inv.getArgument(1));return null;}).when(catalog).validateArguments(any(),anyMap());
+        // 仅受控提供用户明确的工具参数；生产Catalog、Graph、持久结果、领域求值均实际执行。
+        var args=mapper.createObjectNode();var criteria=args.putObject("prepareRecommendation").put("budgetUpperYuan","1200000.00");
+        criteria.putArray("regionRefs").add("440106");criteria.putObject("exactLayout").put("bedrooms",3).put("livingRooms",2);
+        criteria.put("preferredLayout","南北通透");
+        doReturn(calls(call("temporary-recommendation-43",SupervisorCapabilityCatalog.alias("a2a:listing-agent"),args.toString())),
+            new AssistantMessage("已完成本轮临时推荐。")).when(model).call(anyList(),anyList());
+        doAnswer(inv->{
+            SupervisorTaskRequest admitted=inv.getArgument(0);
+            assertThat(admitted.requestId()).isEqualTo(run);assertThat(admitted.sessionId()).isEqualTo(sessionId);
+            assertThat(admitted.context()).doesNotContainKey("customerMatch").doesNotContainKey("customerId");
+            var result=runner.execute(admitted);
+            return new com.bkanent.agent.model.distributed.SupervisorAsyncWorkflowCreateResponse(result.sessionId(),result.taskId(),"controlled-temporary-"+run,result.status(),result.traceId());
+        }).when(async).submitWorkflow(any());
+        var runInput=mapper.createObjectNode().put("requestId",requestId).put("mode","NEW").put("expectedContextRevision",1)
+            .put("message","临时按440106，预算120万元，三房两厅，偏好南北通透，暂不建立客户档案");
+        runInput.putArray("baseArtifactRefs");
+        var admitted=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path+"/"+work+"/runs")
+            .contentType("application/json").content(runInput.toString())).andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
+        var actualRun=mapper.readTree(admitted.getContentAsByteArray()).path("data");
+        assertThat(actualRun.path("runId").asText()).isEqualTo(run);
+        assertThat(actualRun.path("rawStatus").asText()).isEqualTo("WAITING_USER_APPROVAL");
+        var approval=state(run).pendingApproval;
+        var completed=runner.resume(new com.bkanent.common.agent.ApprovalCallbackRequest(approval.approvalId(),run,sessionId,
+            com.bkanent.common.agent.ApprovalStatus.APPROVED,"123",null,"trace",approval.subjectVersion()));
+        assertThat(completed.status()).isEqualTo("COMPLETED");
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_task_artifact WHERE artifact_type='listing.recommendation' AND task_id=?",Long.class,run)).isEqualTo(1L);
+        assertThat(store.find(run,"temporary-recommendation-43").status()).isEqualTo("COMPLETED");
+        try(var scope=AgentAuthorizationScope.open(entry)){
+            var sourceResponse=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(path+"/"+work+"/artifacts"))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
+            var sourceItems=mapper.readTree(sourceResponse.getContentAsByteArray()).at("/data/items");
+            assertThat(sourceItems.size()).as("实际源权限核对后的临时推荐列表").isEqualTo(1);
+            var listSource=sourceItems.get(0);
+            var actualDetail=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(
+                "/agent/studio/v1/artifact-series/"+listSource.path("seriesId").asText()).param("version","1"))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
+            var original=mapper.readTree(actualDetail.getContentAsByteArray()).path("data");
+            for(String field:List.of("seriesId","revisionId","version","content","actions"))assertThat(original.path(field)).isEqualTo(listSource.path(field));
+            assertThat(original.path("type").asText()).isEqualTo("listing.recommendation");
+            assertThat(original.at("/content/criteria/budgetUpperYuan").asText()).isEqualTo("1200000");
+            assertThat(original.path("content").has("customerMatchSource")).isFalse();
+            assertThat(original.at("/content/candidates").size()).isEqualTo(3);
+            assertThat(original.at("/actions/0/kind").asText()).isEqualTo("CREATE_COMPARISON_PAIR");
+            String series=original.path("seriesId").asText(),resource="/agent/studio/v1/artifact-series/"+series;
+            var pageResponse=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(resource+"/recommendation-candidates").param("version","1"))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
+            var page=mapper.readTree(pageResponse.getContentAsByteArray()).path("data");
+            assertThat(page.path("criteriaHash")).isEqualTo(original.at("/content/criteriaHash"));
+            var command=mapper.createObjectNode().put("requestId","comparison-create-43000000-0000-4000-8000-000000000001").put("expectedContextRevision",1)
+                .put("actionId",original.at("/actions/0/actionId").asText());
+            command.putArray("artifactRefs").addObject().put("seriesId",series).put("revisionId",original.path("revisionId").asText()).put("version",1);
+            var selection=command.putObject("input").putArray("selection");
+            for(String id:List.of("93","91")){
+                var candidate=page.path("items").valueStream().filter(row->id.equals(row.at("/listingRef/sourceId").asText())).findFirst().orElseThrow();
+                selection.addObject().put("expectedRevision",candidate.path("listingVersion").asText()).set("listingRef",candidate.path("listingRef"));
+            }
+            String endpoint=path+"/"+work+"/commands";
+            var madeReport=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(endpoint)
+                .contentType("application/json").content(command.toString())).andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
+            var receipt=mapper.readTree(madeReport.getContentAsByteArray()).path("data");
+            String reportSeries=receipt.at("/artifactRefs/0/seriesId").asText();
+            var report=mapper.readTree(mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/agent/studio/v1/artifact-series/"+reportSeries))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse().getContentAsByteArray()).path("data");
+            assertThat(report.at("/content/selection")).isEqualTo(selection);
+            String reportId=report.at("/content/reportId").asText();
+            assertThat(reportId).matches("[a-f0-9]{32}");
+            var replay=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(endpoint).contentType("application/json").content(command.toString()))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
+            assertThat(mapper.readTree(replay.getContentAsByteArray()).path("data")).isEqualTo(receipt);
+            assertThat(pairProbe.getClass().getMethod("stored").invoke(pairProbe)).isEqualTo(1L);
+            String seal=(String)pairProbe.getClass().getMethod("metadataDigest",String.class).invoke(pairProbe,reportId);
+            String pdf=(String)pairProbe.getClass().getMethod("pdfDigest",AuthzResponse.class,String.class).invoke(pairProbe,auth,reportId);
+            pairProbe.getClass().getMethod("changePriceForRegeneration").invoke(pairProbe);
+            var changed=readRecoveryOriginal(mvc,report);
+            assertThat(changed.at("/content/report/freshness/state").asText()).isEqualTo("CHANGED");
+            var regeneration=mapper.createObjectNode().put("requestId","regeneration-43000000-0000-4000-8000-000000000001")
+                .put("actionId","regenerate-comparison:"+reportSeries).put("expectedContextRevision",1);
+            regeneration.putArray("artifactRefs").addObject().put("seriesId",reportSeries).put("revisionId",report.path("revisionId").asText()).put("version",1);
+            regeneration.putObject("input");
+            var regenResponse=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(endpoint)
+                .contentType("application/json").content(regeneration.toString())).andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
+            var regenReceipt=mapper.readTree(regenResponse.getContentAsByteArray()).path("data");
+            var current=mapper.readTree(mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/agent/studio/v1/artifact-series/"+regenReceipt.at("/artifactRefs/0/seriesId").asText()))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse().getContentAsByteArray()).path("data");
+            String currentId=current.at("/content/reportId").asText();
+            assertThat(currentId).isNotEqualTo(reportId);
+            assertThat(current.at("/content/report/previousReportId").asText()).isEqualTo(reportId);
+            assertThat(current.at("/content/criteriaHash")).isEqualTo(original.at("/content/criteriaHash"));
+            assertThat(current.at("/content/selection/0/listingRef")).isEqualTo(report.at("/content/selection/0/listingRef"));
+            assertThat(current.at("/content/selection/1/listingRef")).isEqualTo(report.at("/content/selection/1/listingRef"));
+            assertThat(current.at("/content/selection/0/expectedRevision").asText()).isEqualTo("listing-v6");
+            var domain=(com.fasterxml.jackson.databind.JsonNode)pairProbe.getClass().getMethod("genericReport",AuthzResponse.class,String.class).invoke(pairProbe,auth,currentId);
+            assertThat(domain.path("criteria")).isEqualTo(original.at("/content/criteria"));
+            pairProbe.getClass().getMethod("takeTemporaryOffline").invoke(pairProbe);
+            var rejected=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(endpoint).contentType("application/json")
+                .content(regeneration.deepCopy().put("requestId","regeneration-43000000-0000-4000-8000-000000000002").toString())).andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isConflict()).andReturn().getResponse();
+            assertThat(mapper.readTree(rejected.getContentAsByteArray()).path("code").asText()).isEqualTo("REGENERATION_UNAVAILABLE");
+            var finalHistory=readRecoveryOriginal(mvc,report);
+            assertThat(pairProbe.getClass().getMethod("stored").invoke(pairProbe)).isEqualTo(2L);
+            assertThat(pairProbe.getClass().getMethod("metadataDigest",String.class).invoke(pairProbe,reportId)).isEqualTo(seal);
+            assertThat(pairProbe.getClass().getMethod("pdfDigest",AuthzResponse.class,String.class).invoke(pairProbe,auth,reportId)).isEqualTo(pdf);
+            var actual=Map.ofEntries(Map.entry("source",original),Map.entry("candidates",page),Map.entry("command",command),Map.entry("receipt",receipt),
+                Map.entry("report",report),Map.entry("history",changed),Map.entry("regen-command",regeneration),Map.entry("regen-receipt",regenReceipt),
+                Map.entry("regen-report",current),Map.entry("off-sale",mapper.readTree(rejected.getContentAsByteArray())),Map.entry("final-history",finalHistory),
+                Map.entry("regen-domain",domain),Map.entry("run-input",runInput));
+            for(var item:actual.entrySet())java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation43-temporary-studio-"+item.getKey()+".json"),item.getValue().toString());
+            System.out.println("COMPARISON43_REAL_TEMPORARY_DIALOGUE_GRAPH_STUDIO_SAME_SCHEMA_DOMAIN_PAIR_REGEN_HISTORY_PDF_OFFSALE_NO_CUSTOMER_OK");
+        }
+    }
     private static AgentAuthorizationScope.Entry verifiedComparisonEntry(AuthzResponse original,List<String> operations,
             java.security.KeyPair authority,boolean legacyAdmin)throws Exception{
+        return verifiedComparisonEntry(original,operations,authority,legacyAdmin,original.context().runId(),original.context().sessionId());
+    }
+    private static AgentAuthorizationScope.Entry verifiedComparisonEntry(AuthzResponse original,List<String> operations,
+            java.security.KeyPair authority,boolean legacyAdmin,String run,String workSession)throws Exception{
         long now=Instant.now().getEpochSecond();var prior=original.context();var oldSnapshot=original.snapshot();
         String nonce=Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
         long revision=prior.permissionRevision()+1;
@@ -2407,7 +2596,7 @@ public class SupervisorToolLoopGraphTest {
             legacyAdmin,operations,null,prior.businessIdentities(),AuthzContract.ALGORITHM,prior.keyId(),null),authority.getPrivate());
         String hash=AuthzCanonicalHash.snapshotHash(snapshot);
         var ctx=AuthzSignature.sign(new AuthorizationContext(prior.actorId(),revision,prior.credentialEpoch(),hash,operations,
-            prior.audience(),prior.requestId(),prior.runId(),prior.sessionId(),prior.policyDigest(),prior.requestHash(),nonce,
+            prior.audience(),prior.requestId(),run,workSession,prior.policyDigest(),prior.requestHash(),nonce,
             now,now+60,now+60,prior.businessIdentities(),AuthzContract.ALGORITHM,prior.keyId(),null),authority.getPrivate());
         var fresh=AuthzSignature.sign(new AuthzFreshness(ctx.actorId(),revision,ctx.credentialEpoch(),AuthorizationStatus.ACTIVE,
             hash,now,now+30,nonce,AuthzContract.ALGORITHM,ctx.keyId(),null),authority.getPrivate());

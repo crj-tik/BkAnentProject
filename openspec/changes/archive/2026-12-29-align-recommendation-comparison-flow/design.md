@@ -96,7 +96,7 @@ sequenceDiagram
 | 卡片 | `listingRef, revision, contentHash, title, totalPrice, areaSquareMetres, unitPriceCnyPerSquareMetre, attributes, unknownFields, highlights` | 保留单位、未知和指标含义，旧报告继续从存储来源投影 |
 | 会话历史 | Supervisor checkpoint、产物和已接入 Memory 的来源引用 | 用版本化报告引用回看与继续对话，补齐共同方案中的历史跨域交接 |
 
-代码真源为[比较服务](../../../listing-master-service/src/main/java/com/bkanent/listing/comparison/ListingComparisonService.java#L48)、[报告存储](../../../listing-master-service/src/main/java/com/bkanent/listing/comparison/ListingComparisonReportStore.java#L51)及[卡片模型](../../../listing-master-service/src/main/java/com/bkanent/listing/comparison/model/ListingComparisonCard.java)。报告当前使用文件存储，数据库表及字段列用于房源和客户来源。
+代码真源为[比较服务](../../../../listing-master-service/src/main/java/com/bkanent/listing/comparison/ListingComparisonService.java#L48)、[报告存储](../../../../listing-master-service/src/main/java/com/bkanent/listing/comparison/ListingComparisonReportStore.java#L51)及[卡片模型](../../../../listing-master-service/src/main/java/com/bkanent/listing/comparison/model/ListingComparisonCard.java)。报告当前使用文件存储，数据库表及字段列用于房源和客户来源。
 
 ## Risks / Trade-offs
 

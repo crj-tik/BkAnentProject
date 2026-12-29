@@ -2397,13 +2397,17 @@ Auth、Gateway Docker readiness 均为健康；运行容器实际装载的 Auth/
 
 **维护和核验已修（2026-12-02）**：日常校正与真实性核验都使用私有加密写入，核验结果为失败时也保护已有输入。加密不可用则拒绝本次敏感写入。主表实体禁止常规 INSERT/UPDATE 映射证号，读取仍支持有权查看历史明文。校正流水只留受保护标记。存量明文核查及回填仍需按受管流程执行，本轮未访问开发库。见 LR-234。
 
-## KI-289 [OPEN·P1] 房源对比的 A2A 与 MCP 入口未覆盖完整授权动作
+## KI-289 [FIXED·本提交·P1] 房源对比的 A2A 与 MCP 入口未覆盖完整授权动作
 
 **发现日期与依据**：2026-11-24。`ListingComparisonService` 创建报告时要求 `compare.report.create`，读取报告时要求 `compare.report.read.own`，两者均经 `ListingBusinessSourceService` 检查房源来源权限。A2A 的 `AgentAuthorizationProperties` 把基线 `a2a:listing-agent` 固定映射为 `listing.read`，`OfficialA2aAgentClient` 和 `BeaconA2aHttpClient` 只委托该动作，Auth 按委托操作集签发子上下文。MCP 的创建及读取工具分别绑定报告动作，来源读取通过 `VerifiedDomainAuthorization.requireOperation` 走 `McpAuthorizationScope.requireOperation`，后者要求来源操作码等于当前工具操作码。
 
 **影响**：版本化 A2A 使用仓库基线映射时，创建或读取对比报告缺少对应的签名动作。MCP 开启工具授权时，报告动作通过后仍会在来源读取检查被拒绝。两处阻断均与业务角色无关。本轮为源码核对，未执行运行态对比请求。KI-266 跟踪的是查询基线被误当作角色权限。
 
-**待处理**：按 A2A 技能和用途限定报告动作及所需来源读取动作。MCP 保留工具自身的精确校验，以可信上下文独立检查来源读取权限。对两条路径分别验收创建、读取本人报告和来源超范围拒绝。
+**原待处理**：按 A2A 技能和用途限定报告动作及所需来源读取动作。MCP 保留工具自身的精确校验，以可信上下文独立检查来源读取权限。对两条路径分别验收创建、读取本人报告和来源超范围拒绝。
+
+**修复（2026-12-29，推荐对比 4.2/4.3）**：旧明确比较技能按可信两种输入用途选择报告创建/历史读取的精确签名委托，官方 A2A 历史读取及现行四动作接通。MCP 工具本身的操作码与附带当前房源来源使用权独立核实；直接窄来源委托不会因同一人另有全量权限而扩大。本人历史/PDF 不要求创建权；错操作、错 Work、缺来源角色、跨用户和真撤权均失败关闭。按纯角色配置，不新增默认授权，不复活旧服务。
+
+**验证**：真实签名 A2A 入口及通用工具、MCP Filter 与实际 Listing H2/存储/HTTP 原 PDF、当前实际签名角色 Studio 矩阵与浏览器真实响应验收通过，见[4.2](../openspec/changes/archive/2026-12-29-align-recommendation-comparison-flow/evidence/4.2-comparison-entry-authorization.md)及[4.3 最终验收](../openspec/changes/archive/2026-12-29-align-recommendation-comparison-flow/evidence/4.3-final-same-request-acceptance.md)。此条代码及隔离验收已解决；真实目标角色配置、跨服务物理网络及上线消费者盘点另验。
 
 ## KI-290 [FIXED·本提交·P1] 房源管理查看与下游选用的状态门槛混用
 
@@ -2581,21 +2585,29 @@ Auth、Gateway Docker readiness 均为健康；运行容器实际装载的 Auth/
 
 **4.4 客户匹配分层收敛**：已完成[原匹配/正式需求的真实持久业务来源交接](../openspec/changes/archive/2026-12-28-align-customer-matching-boundaries/evidence/4.4-authorized-history-domain-export.md)，原入口独立批准后，通过现行 Memory 签名与持久 grant/export、Customer 真实业务源以及官方 SDK/H2 组合实测错目标、过期、撤回、原键、角色变版和个人偏好保护。客户匹配的本项开发闭环；本记录仍保留通用外部历史保护与其他领域无已验持久来源链的待处理事实，不代表开放任意历史外发、4.5 转交或通过真实部署门禁。
 
-## KI-305 [OPEN·P1] 对比历史读取被价格或在售状态变化阻断
+## KI-305 [FIXED·本提交·P1] 对比历史读取被价格或在售状态变化阻断
 
 **发现日期与依据**：2026-11-27 源码复核。`ListingComparisonService.getOwned`、`loadPdf` 调用 `verifyCurrent`，`STALE` 返回版本冲突。`LegacyLocalListingSourceAdapter` 在来源读取中要求在售，下架记录成为 `NOT_ACCESSIBLE`，历史查看因此被拒绝。
 
 **影响**：已经保存的旧报告虽然保有原快照，调价或下架后仍无法按已确认的“保留旧版、查看时简短提醒”规则回看。
 
-**待处理**：依 LR-204 区分历史快照使用权、来源变化及新比较资格，返回旧版与简短提醒，保留真实权限撤销的拒绝。
+**原待处理**：依 LR-204 区分历史快照使用权、来源变化及新比较资格，返回旧版与简短提醒，保留真实权限撤销的拒绝。
 
-## KI-306 [OPEN·P1] Studio 对比工件与领域报告未形成统一历史及再生成引用
+**修复（2026-12-29，推荐对比 2.1–2.3/4.3）**：本人报告及历史来源的当前使用权限独立于当前在售资格和来源观察。获准原报告的价格/状态变化返回 CHANGED，只保留原事实与一条提醒；来源观察未知返回 UNVERIFIED，真实授权拒绝或不可核则不输出受限正文。原卡片/表格/确定性指标与原 PDF 同一快照，旧文件保持原身份、版本和已知币种。
+
+**验证**：真实领域/签名 HTTP 与 RPC、原报告和原 PDF、实际 Studio 三态及角色/来源拒绝、旧 2–6 原数据和前端回放通过，见[最终验收](../openspec/changes/archive/2026-12-29-align-recommendation-comparison-flow/evidence/4.3-final-same-request-acceptance.md)。此条本地开发验收已解决；真实目标报告卷、历史来源凭证与授权配置仍须核对，不以测试合成记录替代目标历史。
+
+## KI-306 [FIXED·本提交·P1] Studio 对比工件与领域报告未形成统一历史及再生成引用
 
 **发现日期与依据**：2026-11-27 源码复核。`StudioCommandService` 的 `compare:*` 分支从候选工件取得当前快照并生成 `listing.comparison` 及回执，没有调用 `ListingComparisonService` 形成领域 `reportId`。领域存储另按来源与规则指纹复用报告，当前没有前版引用及专门的重新生成操作。
 
 **影响**：只改领域报告读取仍无法使实际 Studio 流程按同一报告引用完成历史提醒和重新生成。相同来源的重复生成也不能表明是操作重试还是用户要求的新报告实例。
 
-**待处理**：保留 Studio 工作区事务、候选版本和回执，关联真实领域报告及其生成关系，补齐操作幂等与前版追溯。见 LR-99、LR-204。
+**原待处理**：保留 Studio 工作区事务、候选版本和回执，关联真实领域报告及其生成关系，补齐操作幂等与前版追溯。见 LR-99、LR-204。
+
+**修复（2026-12-29，推荐对比 3.x/4.1/4.3）**：新通用 2–6 与推荐后的明确两套均经过实际 Listing 服务保存领域报告，Studio 记录真实 reportId、来源版本、原成果/工作与请求回执；历史缺可信领域关联的旧工件保留原受权表，不补造领域原件。显式重新生成只校验原两套当前有效条件与身份，以新 reportId 和 previousReportId 关联，在相同请求重试中复用已存持久结果、不同操作生成独立实例。下架不自动替换、新报告失败不会覆盖旧版。实际本地报告目录要求可恢复原子发布，不以普通非原子覆盖降级。
+
+**验证**：实际原工作/领域报告的创建与同键回执、发布前后中断/重启恢复、原 PDF 和旧报告、正式精确楼盘最新需求与临时原条件、历史/源资格独立、源撤权和浏览器同原响应回放通过，见[最终验收](../openspec/changes/archive/2026-12-29-align-recommendation-comparison-flow/evidence/4.3-final-same-request-acceptance.md)。本地开发验收已解决；目标共享存储、实际历史盘点、网络和部署门禁不随此条关闭，不宣称硬件断电或多节点原子保证。
 
 ## KI-307 [OPEN·P1] 通用带看跟进和房源成交状态不足以承载多轮带看成交事实
 
