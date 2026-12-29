@@ -23,6 +23,12 @@ public class ListingComparisonException extends RuntimeException {
         return new ListingComparisonException(HttpStatus.CONFLICT, "SOURCE_VERSION_CONFLICT");
     }
 
+    public static ListingComparisonException regenerationOffSale(){
+        return new ListingComparisonException(HttpStatus.CONFLICT,"SOURCE_OFF_SALE");
+    }
+    public static ListingComparisonException regenerationConditions(){
+        return new ListingComparisonException(HttpStatus.CONFLICT,"CONDITIONS_NOT_MET");
+    }
     public static ListingComparisonException sourceUnavailable() {
         return new ListingComparisonException(HttpStatus.SERVICE_UNAVAILABLE, "DEPENDENCY_UNAVAILABLE");
     }

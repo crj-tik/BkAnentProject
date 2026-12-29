@@ -32,6 +32,8 @@ public class ListingComparisonReportStore {
     private final ListingComparisonProperties properties;
     private final ListingComparisonPdfService pdfService;
     private final Map<String, ListingComparisonStoredReport> byOwnerAndKey = new ConcurrentHashMap<>();
+    private final Map<String, ListingComparisonStoredReport> byGeneration = new ConcurrentHashMap<>();
+    private final java.util.Set<String> conflictingGenerations=ConcurrentHashMap.newKeySet();
     private final Map<String, ListingComparisonStoredReport> byReportId = new ConcurrentHashMap<>();
     public ListingComparisonReportStore(ObjectMapper objectMapper, ListingComparisonProperties properties,
                                         ListingComparisonPdfService pdfService) {
@@ -55,7 +57,7 @@ public class ListingComparisonReportStore {
             String ownerActorId, String cacheKey, String sourceVersionHash,
             ListingComparisonReportResponse candidate) {
         if (!validActor(ownerActorId) || !hash(cacheKey) || !hash(sourceVersionHash)
-                || candidate == null || !validReportId(candidate.reportId())
+                || candidate == null || candidate.previousReportId()!=null || !validReportId(candidate.reportId())
                 || !sourceVersionHash.equals(ListingComparisonFingerprint.sourceVersionHash(candidate.sources()))) {
             throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
         }
@@ -68,6 +70,33 @@ public class ListingComparisonReportStore {
         writeMetadata(stored);
         byOwnerAndKey.put(ownerKey, stored);
         byReportId.put(candidate.reportId(), stored);
+        return candidate;
+    }
+
+    /** 生成操作按本人和固定请求号去重，事实缓存键不能吞掉另一次明确操作。 */
+    public ListingComparisonReportResponse findGeneration(String owner,String requestId,String inputHash){
+        if(!validActor(owner)||!validGeneration(requestId)||!hash(inputHash))throw conflict();
+        if(conflictingGenerations.contains(owner+":"+requestId))throw conflict();
+        var existing=byGeneration.get(owner+":"+requestId);
+        if(existing==null)return null;
+        if(!validStored(existing)||!inputHash.equals(existing.generationInputHash()))throw conflict();
+        return existing.report();
+    }
+
+    public synchronized ListingComparisonReportResponse createGeneration(String owner,String requestId,String inputHash,
+            String cacheKey,String sourceHash,ListingComparisonReportResponse candidate){
+        var existing=findGeneration(owner,requestId,inputHash);
+        if(existing!=null)return existing;
+        var stored=new ListingComparisonStoredReport(owner,cacheKey,sourceHash,candidate,
+            candidate==null?null:candidate.createdAt(),requestId,inputHash);
+        if(!validStored(stored)||byReportId.containsKey(candidate.reportId()))throw conflict();
+        var previous=findOwned(candidate.previousReportId(),owner);
+        if(!previous.sources().stream().map(com.bkanent.common.listing.ListingSourceSnapshot::listingRef).toList()
+                .equals(candidate.sources().stream().map(com.bkanent.common.listing.ListingSourceSnapshot::listingRef).toList()))throw conflict();
+        // 复用原原子写入，先持久化独立实例，再建立操作回执索引；不覆盖事实缓存对应的首次报告。
+        writeMetadata(stored);
+        byReportId.put(candidate.reportId(),stored);
+        byGeneration.put(owner+":"+requestId,stored);
         return candidate;
     }
 
@@ -116,7 +145,15 @@ public class ListingComparisonReportStore {
                         log.warn("忽略无效房源比较元数据，file={}", file.getFileName());
                         continue;
                     }
-                    byOwnerAndKey.putIfAbsent(stored.ownerActorId() + ":" + stored.cacheKey(), stored);
+                    if(stored.generationRequestId()==null)byOwnerAndKey.putIfAbsent(stored.ownerActorId()+":"+stored.cacheKey(),stored);
+                    else{
+                        String key=stored.ownerActorId()+":"+stored.generationRequestId();
+                        var duplicate=byGeneration.putIfAbsent(key,stored);
+                        if(duplicate!=null&&!duplicate.report().reportId().equals(stored.report().reportId())){
+                            conflictingGenerations.add(key);
+                            throw new IllegalStateException("重复的生成操作元数据");
+                        }
+                    }
                     byReportId.putIfAbsent(stored.report().reportId(), stored);
                 } catch (RuntimeException | IOException malformed) {
                     log.warn("忽略无法读取的房源比较元数据，file={}", file.getFileName());
@@ -146,6 +183,10 @@ public class ListingComparisonReportStore {
                 && hash(stored.sourceVersionHash()) && stored.report() != null
                 && validReportId(stored.report().reportId()) && stored.report().createdAt() != null
                 && stored.storedAt() != null
+                && (stored.generationRequestId()==null
+                    ?stored.generationInputHash()==null&&stored.report().previousReportId()==null
+                    :validGeneration(stored.generationRequestId())&&hash(stored.generationInputHash())
+                        &&validReportId(stored.report().previousReportId())&&!stored.report().reportId().equals(stored.report().previousReportId()))
                 && stored.sourceVersionHash().equals(ListingComparisonFingerprint.sourceVersionHash(stored.report().sources()));
     }
 
@@ -161,6 +202,8 @@ public class ListingComparisonReportStore {
         return target;
     }
 
+    private static AuthzException conflict(){return new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);}
+    private static boolean validGeneration(String id){return id!=null&&id.matches("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}");}
     private static boolean validActor(String actor) { return actor != null && actor.matches("[1-9][0-9]{0,18}"); }
     private static boolean validReportId(String reportId) { return reportId != null && reportId.matches("[0-9a-f]{32}"); }
     private static boolean hash(String value) { return value != null && value.matches("[0-9a-f]{64}"); }

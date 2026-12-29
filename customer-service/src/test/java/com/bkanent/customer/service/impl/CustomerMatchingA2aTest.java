@@ -1015,6 +1015,8 @@ class CustomerMatchingA2aTest {
             try(var scope=recordReadScope(authority,"123",41,50,viewScope)){binding=relations.get(100).bindingRef();}
             explicit.withObject("/payload").putObject("projectRelation").put("relationId","100").put("expectedVersion","1").put("bindingRef",binding);
             JsonNode selectedProject;
+            var latestProject=new java.util.concurrent.atomic.AtomicReference<JsonNode>();
+            var latestReceipt=new java.util.concurrent.atomic.AtomicReference<JsonNode>();
             if(Boolean.getBoolean("customer43.composed")||(Boolean.getBoolean("recommendation12.composed")||Boolean.getBoolean("recommendation13.composed"))){
                 var captured=new java.util.concurrent.atomic.AtomicReference<JsonNode>();
                 var runAndSession=new String[2];
@@ -1034,7 +1036,27 @@ class CustomerMatchingA2aTest {
                     var rpc=new com.bkanent.customer.rpc.CustomerRecommendationSourceRpcServiceImpl(records,pairKeys);
                     var roleOps=List.of("customer.read","customer.match.own","listing.read","compare.report.create","compare.report.read.own","agent.workflow.artifact.read","agent.workflow.read");
                     java.util.function.Supplier<AuthzResponse> signed=()->recordReadResponse(authority,"123",41,50,roleOps,"agent-service");
-                    Class.forName("com.bkanent.agent.orchestration.SupervisorToolLoopGraphTest").getMethod(
+                    if(Boolean.getBoolean("recommendation31.composed")){
+                        Runnable prepareLatest=()->{
+                            try{
+                                // 同一精确关系新的真实运行+正式结束；旧原报仍引用最初运行条件。
+                                var latestRequest=explicit.deepCopy().put("workflowId","project-latest-formal-31")
+                                    .put("messageId",UUID.randomUUID().toString()).put("idempotencyKey",UUID.randomUUID().toString());
+                                latestRequest.withObject("/payload/criteria").put("budgetUpperYuan","1200000");
+                                var latestSelected=sendOriginal(official,authority,agent,latestRequest,"customer.match.own",true,"project-latest-session-31","project-latest-sdk-31");
+                                assertEquals("SUCCEEDED",latestSelected.path("status").asText(),latestSelected.toString());
+                                var latestRuntimeRef=com.bkanent.common.a2a.workflow.MatchingDemandRuntime.reference(latestSelected.at("/payload/effectiveCriteria"));
+                                var endLatest=endRequest("project-latest-formal-31",UUID.randomUUID().toString(),latestRuntimeRef);
+                                var ended=sendOriginal(official,authority,agent,endLatest,"customer.update.own",false,"project-latest-session-31","project-latest-end-sdk-31");
+                                assertEquals("UPDATED",ended.at("/payload/outcome").asText(),ended.toString());
+                                latestProject.set(latestSelected);latestReceipt.set(ended);
+                            }catch(Exception e){throw new IllegalStateException(e);}
+                        };
+                        Class.forName("com.bkanent.agent.orchestration.SupervisorToolLoopGraphTest").getMethod(
+                            "verifyRecommendation31PairComposition",java.util.function.Function.class,String.class,
+                            com.bkanent.common.rpc.CustomerRecommendationSourceRpcService.class,java.util.function.Supplier.class,KeyPair.class,KeyPair.class,Runnable.class)
+                            .invoke(null,actualProjectSdk,binding,rpc,signed,authority,agent,prepareLatest);
+                    }else Class.forName("com.bkanent.agent.orchestration.SupervisorToolLoopGraphTest").getMethod(
                         "verifyRecommendation13PairComposition",java.util.function.Function.class,String.class,
                         com.bkanent.common.rpc.CustomerRecommendationSourceRpcService.class,java.util.function.Supplier.class,KeyPair.class,KeyPair.class)
                         .invoke(null,actualProjectSdk,binding,rpc,signed,authority,agent);
@@ -1070,6 +1092,56 @@ class CustomerMatchingA2aTest {
                 assertThrows(AuthzException.class,()->rpc.criteria(query,wrongOperation));
                 assertThrows(AuthzException.class,()->rpc.history(query,wrongOperation));
                 System.out.println("COMPARISON21_REAL_FORMAL_HISTORY_WITHOUT_CREATE_PERMISSION_OK");
+            }
+            if(Boolean.getBoolean("recommendation31.composed")){
+                assertNotNull(latestReceipt.get());assertNotNull(latestProject.get());
+                var keyProps=new A2aAuthorizationProperties();keyProps.setEnabled(true);
+                keyProps.setAuthorityPublicKeys(Map.of("fixture-auth",ServiceIdentityCrypto.encodePublicKey(authority.getPublic())));
+                keyProps.setTrustedCallerPublicKeys(Map.of("fixture-agent",ServiceIdentityCrypto.encodePublicKey(agent.getPublic())));
+                var formalProvider=new com.bkanent.customer.rpc.CustomerRecommendationSourceRpcServiceImpl(records,keyProps);
+                var ops=List.of("customer.read","customer.match.own","listing.read","compare.report.create","compare.report.read.own");
+                java.util.function.Supplier<com.bkanent.common.listing.RecommendationSelectionSource.CustomerQuery> sourceQuery=()->
+                    new com.bkanent.common.listing.RecommendationSelectionSource.CustomerQuery(storedProjectRun,storedProjectSession,
+                        selectedProject.at("/payload/matchRecordId").asText(),"1",100,1,binding,selectedProject.at("/payload/demandHash").asText(),
+                        recordReadResponse(authority,"123",41,50,ops,"agent-service"));
+                var query=sourceQuery.get();
+                var latest=formalProvider.regenerationCriteria(query,com.bkanent.common.listing.RecommendationSelectionSource.sign("customer-service",
+                    AuthzRpcOperation.CHECK_CUSTOMER_COMPARISON_REGENERATION,query.digest(),"fixture-agent",agent.getPrivate()));
+                var current=json.readTree(latest.criteriaJson());
+                assertEquals("1200000",current.path("budgetUpperYuan").asText());
+                assertEquals("1000000",selectedProject.at("/payload/effectiveCriteria/budgetUpperYuan").asText());
+                assertTrue(current.at("/provenanceRefs/0").asText().startsWith("formal-demand:"+latestReceipt.get().at("/payload/demandVersion").asLong()+":"));
+                Files.writeString(Path.of("target/recommendation31-formal-authoritative-criteria.json"),current.toString());
+                // 同客户另一楼盘新的正式版本不能借给原楼盘；当前原报历史用权不受另项目正式更新影响。
+                String otherBinding;try(var actor=recordReadScope(authority,"123",41,50,viewScope)){otherBinding=relations.get(101).bindingRef();}
+                var other=explicit.deepCopy().put("workflowId","project-other-formal-31")
+                    .put("messageId",UUID.randomUUID().toString()).put("idempotencyKey",UUID.randomUUID().toString());
+                other.withObject("/payload/criteria").put("budgetUpperYuan","1500000");
+                other.withObject("/payload/projectRelation").put("relationId","101").put("bindingRef",otherBinding);
+                mode.set("EMPTY");
+                var otherResult=sendOriginal(official,authority,agent,other,"customer.match.own",true,"project-other-formal-session-31","project-other-formal-sdk");
+                assertEquals("NO_MATCH",otherResult.at("/payload/outcome").asText(),otherResult.toString());mode.set("CANDIDATES");
+                var otherRef=com.bkanent.common.a2a.workflow.MatchingDemandRuntime.reference(otherResult.at("/payload/effectiveCriteria"));
+                var otherEnd=sendOriginal(official,authority,agent,endRequest("project-other-formal-31",UUID.randomUUID().toString(),otherRef),
+                    "customer.update.own",false,"project-other-formal-session-31","project-other-formal-end-sdk");
+                assertEquals("UPDATED",otherEnd.at("/payload/outcome").asText(),otherEnd.toString());
+                var changedFormalQuery=sourceQuery.get();
+                assertEquals(AuthzErrorCode.CONTEXT_CONFLICT,assertThrows(AuthzException.class,()->formalProvider.regenerationCriteria(changedFormalQuery,com.bkanent.common.listing.RecommendationSelectionSource.sign("customer-service",
+                    AuthzRpcOperation.CHECK_CUSTOMER_COMPARISON_REGENERATION,changedFormalQuery.digest(),"fixture-agent",agent.getPrivate()))).code());
+                assertTrue(formalProvider.history(changedFormalQuery,com.bkanent.common.listing.RecommendationSelectionSource.sign("customer-service",
+                    AuthzRpcOperation.CHECK_CUSTOMER_COMPARISON_HISTORY,changedFormalQuery.digest(),"fixture-agent",agent.getPrivate())));
+                try(var delegate=recordReadScope(authority,"199",99,50,transferOps)){
+                    var present=relations.get(100);relations.transfer(100,new com.bkanent.customer.service.CustomerBuyerProjectRelationService.Command(
+                        "regeneration-31-transfer",Long.parseLong(present.relationVersion()),present.bindingRef(),124));
+                }
+                var revoked=sourceQuery.get();
+                assertThrows(AuthzException.class,()->formalProvider.regenerationCriteria(revoked,com.bkanent.common.listing.RecommendationSelectionSource.sign("customer-service",
+                    AuthzRpcOperation.CHECK_CUSTOMER_COMPARISON_REGENERATION,revoked.digest(),"fixture-agent",agent.getPrivate())));
+                assertThrows(AuthzException.class,()->formalProvider.history(revoked,com.bkanent.common.listing.RecommendationSelectionSource.sign("customer-service",
+                    AuthzRpcOperation.CHECK_CUSTOMER_COMPARISON_HISTORY,revoked.digest(),"fixture-agent",agent.getPrivate())));
+                System.out.println("COMPARISON31_REAL_CUSTOMER_LATEST_FORMAL_SAME_PROJECT_BUDGET_OTHER_PROJECT_DENIED_TRANSFER_REVOKE_OK");
+                // 原4.5既有用例在未开启3.1的正常Maven测试中原样运行。
+                return;
             }
             var projectRef=com.bkanent.common.a2a.workflow.MatchingDemandRuntime.reference(selectedProject.at("/payload/effectiveCriteria"));
             var projectClose=endRequest(projectRun,UUID.randomUUID().toString(),projectRef);

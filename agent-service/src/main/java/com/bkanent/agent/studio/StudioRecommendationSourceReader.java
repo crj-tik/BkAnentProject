@@ -74,6 +74,35 @@ public final class StudioRecommendationSourceReader {
         require(owner,formal,true);
         return new Criteria(criteria,hash,key,customer);
     }
+    /** 临时沿用原保存条件；正式买方每次委托原权威Customer读取同关系最新正式已确认条件。 */
+    Criteria regenerationCriteria(String owner,JsonNode original,String run,String session){
+        if(!original.has("customerMatchSource"))return criteria(owner,original,run,session);
+        var entry=require(owner,true,true);var provider=customers.getIfAvailable();
+        if(!auth.isEnabled()||provider==null)throw StudioException.unavailable("当前楼盘正式需求暂不可核实，原报告保留");
+        var pointer=original.path("customerMatchSource");var relation=pointer.path("projectRelation");
+        if(!run.equals(pointer.path("runId").textValue())||!session.equals(pointer.path("sessionId").textValue()))throw changed();
+        String customer=pointer.path("customerId").textValue();
+        var query=new CustomerQuery(run,session,pointer.path("recordId").textValue(),customer,
+            relation.path("relationId").asLong(),relation.path("expectedVersion").asLong(),relation.path("bindingRef").textValue(),
+            original.path("criteriaHash").textValue(),authorization(entry));
+        try{
+            var result=provider.regenerationCriteria(query,RecommendationSelectionSource.sign("customer-service",
+                AuthzRpcOperation.CHECK_CUSTOMER_COMPARISON_REGENERATION,query.digest(),auth.getKeyId(),auth.signingKey()));
+            if(result==null)throw changed();
+            var criteria=json.readTree(result.criteriaJson());
+            if(criteria.path("provenanceRefs").size()!=1
+                    ||!criteria.at("/provenanceRefs/0").asText().matches("formal-demand:[1-9][0-9]{0,18}:[a-f0-9]{64}")
+                    ||!MatchingHardCriteria.missing(criteria).isEmpty())throw changed();
+            for(var region:criteria.path("regionRefs"))if(!MatchingHardCriteria.preciseRegion(region.textValue()))throw changed();
+            require(owner,true,true);
+            return new Criteria(criteria,MatchingCandidateProjection.criteriaHash(criteria),result.projectKey(),customer);
+        }catch(AuthzException e){
+            if(e.code()==AuthzErrorCode.CONTEXT_CONFLICT)throw StudioException.conflict("FORMAL_DEMAND_UNAVAILABLE","当前楼盘正式需求尚无法核实，原报告保留");
+            throw e;
+        }catch(StudioException e){throw e;}
+        catch(Exception unavailable){throw StudioException.unavailable("当前楼盘正式需求暂不可核实，原报告保留");}
+    }
+
     /** 历史不依赖新建能力；正式原账仅返回核权结论，不读取新需求或重新推荐。 */
     void authorizeCustomerHistory(String owner,JsonNode content,String run,String session){
         var entry=require(owner,true,false);

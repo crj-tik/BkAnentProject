@@ -73,6 +73,26 @@ public final class ListingBuyerMatchSource {
     public ListingSourceSnapshot comparisonCurrent(ListingRef ref,com.fasterxml.jackson.databind.JsonNode criteria,String projectKey){
         return current(ref,criteria,projectKey,true);
     }
+    /** 新生成资格检查；只有先证实同公司历史可用权，才区分原房源失售与硬条件不符。 */
+    public ListingSourceSnapshot comparisonRegenerationCurrent(ListingRef ref,com.fasterxml.jackson.databind.JsonNode criteria,String projectKey){
+        var before=recommendationScope(true);
+        var ctx=com.bkanent.common.a2a.A2aCredentialContext.required().authorizationContext();
+        if(!"legacy-local".equals(properties.getProvider())||!"legacy-local".equals(ref.sourceSystem())
+                ||!ref.sourceId().matches("[1-9][0-9]{0,18}"))throw unavailable();
+        var stored=domain.getById(Long.parseLong(ref.sourceId()));
+        if(stored==null||!Integer.valueOf(0).equals(stored.getDeleted())||!sameCompany(stored,ctx.companyId()))
+            throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.PERMISSION_DENIED);
+        var row=domain.findProspectListing(stored.getId());
+        if(row==null)throw com.bkanent.listing.comparison.ListingComparisonException.regenerationOffSale();
+        if(!sameCompany(row,ctx.companyId()))
+            throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.PERMISSION_DENIED);
+        if(!eligible(row,before,ctx.companyId(),criteria)||!sameProject(row,projectKey))
+            throw com.bkanent.listing.comparison.ListingComparisonException.regenerationConditions();
+        var actual=snapshot(row);
+        if(!before.equals(recommendationScope(true)))throw new RagException(RagErrorCode.FORBIDDEN);
+        return actual;
+    }
+
     private ListingSourceSnapshot current(ListingRef ref,com.fasterxml.jackson.databind.JsonNode criteria,String projectKey,boolean pair){
         var before=recommendationScope(pair);var ctx=com.bkanent.common.a2a.A2aCredentialContext.required().authorizationContext();
         if(!"legacy-local".equals(properties.getProvider())||!"legacy-local".equals(ref.sourceSystem())

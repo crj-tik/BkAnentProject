@@ -129,7 +129,7 @@ public class StudioArtifactsService {
         List<Map<String, Object>> sources = json.objects(json.read(json.text(revision.get("sources_json"))).get("refs"));
         boolean staleSource = false;
         boolean comparison="listing.comparison".equals(series.get("artifact_type"));
-        boolean historyAuthorized=false,historyUnknown=false;
+        boolean historyAuthorized=false,historyUnknown=false,pairFormal=false;
         List<Map<String, Object>> listingSources = sources.stream().filter(source -> "listing".equals(source.get("type"))).toList();
         if (!comparison&&!listingSources.isEmpty()) {
             var current = listings.readCurrent(owner, listingSources.stream().map(StudioListingReader::reference).toList());
@@ -170,7 +170,7 @@ public class StudioArtifactsService {
                 if(baseRows.size()!=1||!baseRows.get(0).get("revision_id").equals(baseRef.get("revisionId")))throw StudioException.missing();
                 var baseContent=json.read(json.text(baseRows.get(0).get("content_json")));
                 if(pairSourceReader==null)throw StudioException.unavailable("历史房源授权暂不可核实");
-                boolean formal=baseContent.containsKey("customerMatchSource");
+                boolean formal=baseContent.containsKey("customerMatchSource");pairFormal=formal;
                 var original=new com.fasterxml.jackson.databind.ObjectMapper().valueToTree(baseContent);
                 String originalRun=json.text(baseRows.get(0).get("task_id")),session=json.text(work.get("session_id"));
                 // 正式原账的真实撤权仍拒绝；不再把新建权限当作历史权限。
@@ -236,6 +236,15 @@ public class StudioArtifactsService {
                 StudioRecommendationSourceReader.require(owner,content.containsKey("customerMatchSource"),true);
                 actions.add(Map.of("actionId",StudioRecommendationPairService.PREFIX+seriesId,"kind","CREATE_COMPARISON_PAIR","label","选择两套房源对比","availability","AVAILABLE"));
             }catch(com.bkanent.common.authz.AuthzException denied){/* 当前权限不足不开放操作。 */}
+        }
+        if(pair&&historyAuthorized&&pairSourceReader!=null&&pairTransport!=null&&pairTransport.recommendationConfigured()
+                &&pairSourceReader.available(pairFormal)){
+            try{
+                StudioRecommendationSourceReader.require(owner,pairFormal,true);
+                // 历史仍获准时才开放明确重新生成；是否符合当前资格在执行时核验，不由来源变化提醒预判。
+                actions.add(Map.of("actionId",StudioRecommendationPairService.REGENERATE_PREFIX+seriesId,"kind","REGENERATE_COMPARISON",
+                    "label","重新生成","availability","AVAILABLE"));
+            }catch(com.bkanent.common.authz.AuthzException denied){/* 无创建权限仍允许历史只读。 */}
         }
         result.put("actions", actions); return result;
     }

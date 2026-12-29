@@ -72,6 +72,11 @@ public class StudioCommandService {
                 works.recordReceipt(owner, workId, requestId, hash, "LOAD_CONTEXT_LISTINGS", "COMPLETED", Map.of("artifactRefs", List.of(ref)));
                 return receipt(owner, workId, requestId);
             }
+            if(action.startsWith(StudioRecommendationPairService.REGENERATE_PREFIX)){
+                if(pairs==null)throw StudioException.unavailable("实际重新生成入口不可用");
+                try{return pairs.regenerate(owner,workId,action,requestId,hash,body);}
+                catch(com.bkanent.common.authz.AuthzException denied){throw StudioRecommendationSourceReader.authorizationFailure(denied);}
+            }
             if(action.startsWith(StudioRecommendationPairService.PREFIX)){
                 if(pairs==null)throw StudioException.unavailable("实际两套比较入口不可用");
                 try{return pairs.execute(owner,workId,action,requestId,hash,body);}

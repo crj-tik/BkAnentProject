@@ -95,6 +95,15 @@ class ComparisonWorkflowContractTest {
         body.remove("customerId");
         assertThrows(IllegalArgumentException.class,()->contracts.validateRequest(A,C,V,pair));
     }
+    @Test void explicitRegenerationAcceptsExactFormalIdentityPairButRejectsReplacementSelections(){
+        var original=envelope(G,false);var payload=(ObjectNode)original.path("payload");
+        payload.put("customerId","123");
+        assertThrows(IllegalArgumentException.class,()->contracts.validateRequest(A,G,V,original));
+        payload.put("projectKey","a".repeat(64));
+        contracts.validateRequest(A,G,V,original);
+        payload.putArray("selection").addObject().put("sourceId","other");
+        assertThrows(IllegalArgumentException.class,()->contracts.validateRequest(A,G,V,original));
+    }
     @Test void actualReadMetadataMatchesTheThreePublishedStatesAndSingleNotice(){
         var parsed=java.time.Instant.parse("2026-12-29T06:30:00Z");
         var factory=JsonSchemaFactory.getInstance(SpecVersion.VersionFlag.V202012);

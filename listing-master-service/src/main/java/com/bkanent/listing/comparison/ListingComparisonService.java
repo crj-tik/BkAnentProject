@@ -105,6 +105,52 @@ public class ListingComparisonService {
         return ListingComparisonCardProjection.fill(store.createIfAbsent(actor,key,ListingComparisonFingerprint.sourceVersionHash(verified),candidate));
     }
 
+    /** 明确重新生成：原两套身份不变，每次独立操作保存一份新报告。 */
+    public ListingComparisonReportResponse regeneratePair(String previousReportId,String generationRequestId,String inputHash,
+            com.fasterxml.jackson.databind.JsonNode criteria,
+            java.util.function.Function<ListingRef,ListingSourceSnapshot> current){
+        String actor=requireReportReader();VerifiedDomainAuthorization.requireOperation("compare.report.create");
+        var previous=store.findOwned(previousReportId,actor);
+        if(previous.sources().size()!=2||previous.recommendationRef()==null||previous.criteria()==null||criteria==null||current==null)
+            throw ListingComparisonException.invalidRequest();
+        // 先重核历史权；真正撤权不允许回放旧数据，来源失去在售资格则由新生成入口判断。
+        authorizeHistory(previous);requireSameReader(actor);
+        boolean formal=previous.criteria().has("provenanceRefs");
+        if(formal!=criteria.has("provenanceRefs")||!formal&&!previous.criteria().equals(criteria))
+            throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        var repeated=store.findGeneration(actor,generationRequestId,inputHash);
+        if(repeated!=null){
+            var observation=authorizeHistory(repeated);requireSameReader(actor);VerifiedDomainAuthorization.requireOperation("compare.report.create");
+            return ListingComparisonCardProjection.fill(repeated).withFreshness(
+                com.bkanent.common.listing.ComparisonFreshness.now(observation));
+        }
+        var snapshots=new ArrayList<ListingSourceSnapshot>();
+        for(var original:previous.sources()){
+            var latest=current.apply(original.listingRef());
+            if(latest==null||!original.listingRef().equals(latest.listingRef()))throw ListingComparisonException.sourceUnavailable();
+            snapshots.add(latest);
+        }
+        // 双读同轮的当前事实；两套间出现版本/内容变化不提交不一致的新报告。
+        for(var selected:snapshots){
+            var latest=current.apply(selected.listingRef());
+            if(latest==null||!selected.listingRef().equals(latest.listingRef())||!selected.revision().equals(latest.revision())
+                    ||!selected.contentHash().equals(latest.contentHash()))throw ListingComparisonException.staleSource();
+        }
+        requireSameReader(actor);VerifiedDomainAuthorization.requireOperation("compare.report.create");
+        boolean includeConclusion=!"未请求比较结论。".equals(previous.conclusion());
+        var generated=buildReport(UUID.randomUUID().toString().replace("-",""),snapshots,includeConclusion);
+        var candidate=new ListingComparisonReportResponse(generated.reportId(),generated.contractVersion(),generated.rulesVersion(),
+            generated.createdAt(),generated.dataMode(),generated.sources(),generated.rows(),generated.metrics(),generated.comparisonTableMarkdown(),
+            generated.conclusion(),generated.pdfDownloadPath(),null,null,criteria.deepCopy(),previous.recommendationRef().deepCopy(),
+            null,previousReportId);
+        String computationKey=ListingComparisonFingerprint.cacheKey(snapshots,RULES_VERSION,includeConclusion);
+        // 计算指纹可以相同；独立生成请求的实例绝不采用旧计算缓存对应 reportId。
+        var saved=store.createGeneration(actor,generationRequestId,inputHash,computationKey,
+            ListingComparisonFingerprint.sourceVersionHash(snapshots),candidate);
+        var observation=authorizeHistory(saved);requireSameReader(actor);
+        return ListingComparisonCardProjection.fill(saved).withFreshness(com.bkanent.common.listing.ComparisonFreshness.now(observation));
+    }
+
     public ListingComparisonReportResponse getOwned(String reportId) {
         String actor = requireReportReader();
         ListingComparisonReportResponse report = store.findOwned(reportId, actor);
@@ -115,7 +161,7 @@ public class ListingComparisonService {
         // 此域只授予房源历史内容；正式买方私有运行态条件由原 Customer 源另核，原存储条件不改写。
         if(view.criteria()!=null&&view.criteria().has("provenanceRefs"))return new ListingComparisonReportResponse(
             view.reportId(),view.contractVersion(),view.rulesVersion(),view.createdAt(),view.dataMode(),view.sources(),view.rows(),view.metrics(),
-            view.comparisonTableMarkdown(),view.conclusion(),view.pdfDownloadPath(),view.cards(),view.metricWinners(),null,view.recommendationRef(),freshness);
+            view.comparisonTableMarkdown(),view.conclusion(),view.pdfDownloadPath(),view.cards(),view.metricWinners(),null,view.recommendationRef(),freshness,view.previousReportId());
         return view.withFreshness(freshness);
     }
 

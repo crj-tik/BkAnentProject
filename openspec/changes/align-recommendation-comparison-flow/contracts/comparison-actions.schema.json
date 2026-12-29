@@ -646,7 +646,18 @@
         },
         "criteria": {
           "$ref": "urn:bkanent:a2a:customer-matching:1.0#/$defs/EffectiveCriteria"
+        },
+        "customerId": {
+          "$ref": "urn:bkanent:a2a:customer-matching:1.0#/$defs/Id"
+        },
+        "projectKey": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
         }
+      },
+      "dependentRequired": {
+        "customerId": ["projectKey"],
+        "projectKey": ["customerId"]
       },
       "required": [
         "reportId",

@@ -476,6 +476,7 @@ public final class WorkflowContractRegistry {
                     match(input,"criteria",report,"criteria");
                     if (input.path("reportId").equals(report.path("reportId")))
                         throw new IllegalArgumentException("Regeneration cannot replace the previous report");
+                    if(report.has("rows"))comparisonRows(report);
                 } else match(input,"reportId",output,"reportId");
             }
             default -> throw new IllegalArgumentException("Unknown comparison action");

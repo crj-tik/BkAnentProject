@@ -193,6 +193,14 @@ public class SupervisedWorkflowTransport {
         return exchange(LISTING,"compare.report.create",task,sessionId,envelope,null,false,true);
     }
 
+    public JsonNode exchangeListingComparisonRegeneration(String task,String sessionId,JsonNode envelope){
+        var entry=AgentAuthorizationScope.current();
+        if(entry==null||entry.executionBinding()==null)throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
+        entry.requireRunAssociation();entry.session().requirePermission("compare.report.create");
+        contracts.validateRequest(LISTING,"listing.comparison.regenerate",VERSION,envelope);
+        return exchange(LISTING,"compare.report.create",task,sessionId,envelope,null,false,true);
+    }
+
     public boolean customerMatchingConfigured(){
         return authorization.isEnabled()&&customerUri!=null&&hostnameVerificationEnabled();
     }
@@ -425,7 +433,7 @@ public class SupervisedWorkflowTransport {
         if (envelope == null || !envelope.isObject()) throw new IllegalArgumentException("Workflow envelope is required");
         JsonNode outbound = envelope.deepCopy();
         String action = outbound.path("action").asText();
-        if("listing.comparison.create-pair".equals(action)&&!explicitPair)
+        if(Set.of("listing.comparison.create-pair","listing.comparison.regenerate").contains(action)&&!explicitPair)
             throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
         if(WorkflowContractRegistry.CUSTOMER_FINALIZE_ACTION.equals(action)&&!explicitClosure)
             throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
@@ -434,7 +442,7 @@ public class SupervisedWorkflowTransport {
         Route route = publication ? requirePublicationRoute(action, kind, operation, outbound)
                 : requireRoute(targetAgent, action, kind, operation);
         contracts.validateOutbound(targetAgent, action, WorkflowContractRegistry.supervisedVersion(targetAgent, action, outbound), outbound);
-        if (!(Set.of("listing.recommendation.prepare","listing.comparison.create-pair").contains(action)?recommendationConfigured():CUSTOMER.equals(targetAgent)?customerMatchingConfigured():(publication || isDraftImageAdjustment(action) || isTradeReviewRead(action) || isTradeReviewDecision(action) || TRADE_SALE_CONVERSIONS.equals(action) || SALE_SHOWCASE_CREATE.equals(action) || TRADE_CONVERSION_SUBMIT.equals(action) || TRADE_CONVERSION_IMAGE_SUBMIT.equals(action)
+        if (!(Set.of("listing.recommendation.prepare","listing.comparison.create-pair","listing.comparison.regenerate").contains(action)?recommendationConfigured():CUSTOMER.equals(targetAgent)?customerMatchingConfigured():(publication || isDraftImageAdjustment(action) || isTradeReviewRead(action) || isTradeReviewDecision(action) || TRADE_SALE_CONVERSIONS.equals(action) || SALE_SHOWCASE_CREATE.equals(action) || TRADE_CONVERSION_SUBMIT.equals(action) || TRADE_CONVERSION_IMAGE_SUBMIT.equals(action)
                 || TRADE_CONVERSION_GROUP_SUBMIT.equals(action)
                 ? marketingConfigured() : configured()))) {
             throw new TransportException();
@@ -546,7 +554,7 @@ public class SupervisedWorkflowTransport {
                 &&("customer.match.own".equals(operation)||"customer.match.all".equals(operation))){
             return new Route(customerUri,"customer-service");
         }
-        if(LISTING.equals(target)&&"listing.comparison.create-pair".equals(action)&&"REQUEST".equals(kind)
+        if(LISTING.equals(target)&&Set.of("listing.comparison.create-pair","listing.comparison.regenerate").contains(action)&&"REQUEST".equals(kind)
                 &&"compare.report.create".equals(operation))return new Route(listingUri,"listing-master-service");
         if(LISTING.equals(target)&&"listing.recommendation.prepare".equals(action)&&"REQUEST".equals(kind)
                 &&Set.of("listing.read","listing.read.all").contains(operation))return new Route(listingUri,"listing-master-service");

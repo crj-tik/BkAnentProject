@@ -15,7 +15,7 @@ import java.util.*;
 /** 仅固定 Supervisor 显式选择的两套当前房源，使用真实 Listing 报告域。 */
 @Service
 public final class ListingComparisonPairService {
-    public static final String ACTION="listing.comparison.create-pair";
+    public static final String ACTION="listing.comparison.create-pair", REGENERATE="listing.comparison.regenerate";
     private final ListingBuyerMatchSource source;
     private final ListingComparisonService reports;
     private final ObjectMapper json;
@@ -23,14 +23,7 @@ public final class ListingComparisonPairService {
         this.source=source;this.reports=reports;this.json=json;
     }
     public ObjectNode create(String session,JsonNode request){
-        var lease=A2aCredentialContext.required();var ctx=lease.authorizationContext();
-        if(!lease.versioned()||!"agent-service".equals(lease.verifiedCallerService())
-                ||!Objects.equals(session,ctx.sessionId())||!request.path("workflowId").asText().equals(ctx.runId()))
-            throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
-        if(!"compare.report.create".equals(lease.requireDelegatedOperation())||ctx.companyId()==null||ctx.companyId()<=0
-                ||ctx.businessIdentities().getOrDefault("BROKER",0L)<=0)throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
-        lease.requireOperation(ctx.allowedOperations().contains("listing.read.all")?"listing.read.all":"listing.read");
-        lease.requireOperation("compare.report.read.own");
+        var lease=requireOperation(session,request);var ctx=lease.authorizationContext();
         var input=request.path("payload");var criteria=input.path("criteria");
         MatchingHardCriteria.normalizePartial(json,criteria);
         if(!MatchingHardCriteria.missing(criteria).isEmpty())throw invalid();
@@ -49,17 +42,61 @@ public final class ListingComparisonPairService {
         }
         var report=reports.createPair(new ListingComparisonCreateRequest(ListingBusinessResponse.VERSION,selected,input.path("includeConclusion").asBoolean(true)),
                 criteria,input.path("recommendationRef"),ref->source.comparisonCurrent(ref,criteria,projectKey));
-        lease.verify();
-        // 直接使用领域已存原行、卡片和确定性指标，不由工作台或模型重新计算事实。
-        var result=json.createObjectNode().put("outcome","CREATED");var view=result.putObject("report");
+        lease.verify();return view("CREATED",report);
+    }
+
+    /** 重新生成只接受原报告编号与可信当前条件，房源身份始终由领域原报告确定。 */
+    public ObjectNode regenerate(String session,JsonNode request){
+        var lease=requireOperation(session,request);var ctx=lease.authorizationContext();
+        var input=request.path("payload");var criteria=input.path("criteria");
+        MatchingHardCriteria.normalizePartial(json,criteria);
+        if(!MatchingHardCriteria.missing(criteria).isEmpty())throw invalid();
+        for(var region:criteria.path("regionRefs"))if(!MatchingHardCriteria.preciseRegion(region.textValue()))throw invalid();
+        String projectKey=input.path("projectKey").textValue();
+        if(input.has("customerId")){
+            lease.requireOperation(ctx.allowedOperations().contains("customer.match.all")?"customer.match.all":"customer.match.own");
+            lease.requireOperation(ctx.allowedOperations().contains("customer.read.all")?"customer.read.all":"customer.read");
+            if(projectKey==null||!projectKey.matches("[a-f0-9]{64}")||criteria.path("provenanceRefs").size()!=1
+                    ||!criteria.at("/provenanceRefs/0").asText().matches("formal-demand:[1-9][0-9]{0,18}:[a-f0-9]{64}"))throw invalid();
+        }else if(projectKey!=null||criteria.has("provenanceRefs"))throw invalid();
+        String previous=input.path("reportId").textValue();
+        try{
+            String inputHash=MatchingCandidateProjection.criteriaHash(input);
+            var report=reports.regeneratePair(previous,request.path("idempotencyKey").textValue(),inputHash,criteria,
+                ref->source.comparisonRegenerationCurrent(ref,criteria,projectKey));
+            lease.verify();return view("REGENERATED",report);
+        }catch(com.bkanent.listing.comparison.ListingComparisonException unavailable){
+            if(!Set.of("SOURCE_OFF_SALE","CONDITIONS_NOT_MET").contains(unavailable.code()))throw unavailable;
+            lease.verify();
+            return json.createObjectNode().put("outcome","REGENERATION_UNAVAILABLE").put("reportId",previous)
+                .put("reason",unavailable.code()).put("notice","SOURCE_OFF_SALE".equals(unavailable.code())?
+                    "原房源已不在售，无法重新生成；请另起对比。":"原房源不符合本次有效硬条件，无法重新生成；请另起对比。");
+        }
+    }
+
+    private com.bkanent.common.a2a.A2aCredentialContext.Lease requireOperation(String session,JsonNode request){
+        var lease=A2aCredentialContext.required();var ctx=lease.authorizationContext();
+        if(!lease.versioned()||!"agent-service".equals(lease.verifiedCallerService())
+                ||!Objects.equals(session,ctx.sessionId())||!request.path("workflowId").asText().equals(ctx.runId()))
+            throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        if(!"compare.report.create".equals(lease.requireDelegatedOperation())||ctx.companyId()==null||ctx.companyId()<=0
+                ||ctx.businessIdentities().getOrDefault("BROKER",0L)<=0)throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        lease.requireOperation(ctx.allowedOperations().contains("listing.read.all")?"listing.read.all":"listing.read");
+        lease.requireOperation("compare.report.read.own");
+        return lease;
+    }
+
+    private ObjectNode view(String outcome,com.bkanent.listing.comparison.model.ListingComparisonReportResponse report){
+        // 新旧报告均直接使用领域已存原行、卡片和确定性指标，不由工作台或模型重算事实。
+        var result=json.createObjectNode().put("outcome",outcome);var view=result.putObject("report");
         view.put("reportId",report.reportId()).put("rulesVersion",report.rulesVersion()).put("createdAt",report.createdAt().toString());
+        if(report.previousReportId()!=null)view.put("previousReportId",report.previousReportId());
         view.set("cards",json.valueToTree(report.cards()));view.set("metrics",json.valueToTree(report.metrics()));
-        view.set("rows",json.valueToTree(report.rows()));
-        view.set("metricWinners",json.valueToTree(report.metricWinners()));view.set("freshness",json.valueToTree(
-            ComparisonFreshness.now(RecommendationSelectionSource.HistoryObservation.CURRENT).wire()));
+        view.set("rows",json.valueToTree(report.rows()));view.set("metricWinners",json.valueToTree(report.metricWinners()));
+        var freshness=report.freshness()==null?ComparisonFreshness.now(RecommendationSelectionSource.HistoryObservation.CURRENT):report.freshness();
+        view.set("freshness",json.valueToTree(freshness.wire()));
         view.set("criteria",report.criteria());view.set("recommendationRef",report.recommendationRef());
-        view.put("criteriaHash",MatchingCandidateProjection.criteriaHash(report.criteria()));
-        view.put("pdfDownloadPath",report.pdfDownloadPath());
+        view.put("criteriaHash",MatchingCandidateProjection.criteriaHash(report.criteria())).put("pdfDownloadPath",report.pdfDownloadPath());
         return result;
     }
     private static AuthzException invalid(){return new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);}

@@ -121,6 +121,12 @@ public final class AgentExecutionBindingCoordinator {
 
     /** 明确Studio两套选择，绑定真实原Work运行及本次固定请求，不沿用旧签名或开放通用模型工具。 */
     public void bindRecommendationPair(String actor,String workId,String runId,String sessionId,String requestId,JsonNode command){
+        bindRecommendationCommand(actor,workId,runId,sessionId,requestId,command,"studio-recommendation-pair-v1");
+    }
+    public void bindComparisonRegeneration(String actor,String workId,String runId,String sessionId,String requestId,JsonNode command){
+        bindRecommendationCommand(actor,workId,runId,sessionId,requestId,command,"studio-comparison-regeneration-v1");
+    }
+    private void bindRecommendationCommand(String actor,String workId,String runId,String sessionId,String requestId,JsonNode command,String kind){
         if(!properties.isEnabled())throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
         var entry=AgentAuthorizationScope.current();
         if(entry==null)throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
@@ -131,7 +137,7 @@ public final class AgentExecutionBindingCoordinator {
         if(!Objects.equals(actor,original.userId())||!Objects.equals(sessionId,original.sessionId())
                 ||!Objects.equals(workId,original.context().get("workId")))throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
         bindTuple(actor,runId,sessionId,store.hash(store.json(Map.of(
-                "kind","studio-recommendation-pair-v1","actor",actor,"workId",workId,"runId",runId,"sessionId",sessionId,
+                "kind",kind,"actor",actor,"workId",workId,"runId",runId,"sessionId",sessionId,
                 "requestId",requestId,"originalExecutionHash",store.executionHash(original),"command",command))));
     }
 

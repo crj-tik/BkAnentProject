@@ -8,4 +8,13 @@ public record ListingComparisonStoredReport(
         String cacheKey,
         String sourceVersionHash,
         ListingComparisonReportResponse report,
-        Instant storedAt) { }
+        Instant storedAt,
+        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+        String generationRequestId,
+        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+        String generationInputHash) {
+    public ListingComparisonStoredReport(String ownerActorId,String cacheKey,String sourceVersionHash,
+            ListingComparisonReportResponse report,Instant storedAt){
+        this(ownerActorId,cacheKey,sourceVersionHash,report,storedAt,null,null);
+    }
+}

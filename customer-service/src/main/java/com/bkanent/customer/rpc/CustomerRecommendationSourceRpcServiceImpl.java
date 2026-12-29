@@ -19,6 +19,13 @@ public class CustomerRecommendationSourceRpcServiceImpl implements CustomerRecom
             return records.comparisonHistory(request);
         }
     }
+    @Override public CustomerCriteria regenerationCriteria(CustomerQuery request,CallerProof proof){
+        if(!auth.isEnabled()||request==null)throw new AuthzException(AuthzErrorCode.AUTHENTICATION_FAILED);
+        try(var ignored=RecommendationSelectionSource.verify("customer-service",AuthzRpcOperation.CHECK_CUSTOMER_COMPARISON_REGENERATION,
+                request.digest(),request.authorization(),proof,auth.trustedCallerKeys(),auth.authorityKeys())){
+            return records.comparisonRegenerationCriteria(request);
+        }
+    }
     @Override public CustomerCriteria criteria(CustomerQuery request,CallerProof proof){
         if(!auth.isEnabled()||request==null)throw new AuthzException(AuthzErrorCode.AUTHENTICATION_FAILED);
         try(var ignored=RecommendationSelectionSource.verify("customer-service",AuthzRpcOperation.CHECK_CUSTOMER_RECOMMENDATION_SOURCE,

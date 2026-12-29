@@ -296,6 +296,81 @@ public class CustomerMatchRecordService implements CustomerMatchingWorkflowHandl
         return new RecommendationSelectionSource.CustomerCriteria(criteria.toString(),project.projectKey());
     }
 
+    /** 正式重新生成：只读取当前正式版本中可证明属于原确切楼盘关系的条件，不继承原运行或整档其他项目。 */
+    @Transactional(readOnly=true,isolation=org.springframework.transaction.annotation.Isolation.READ_COMMITTED)
+    public RecommendationSelectionSource.CustomerCriteria comparisonRegenerationCriteria(RecommendationSelectionSource.CustomerQuery query){
+        var original=comparisonCriteria(query,false);
+        var ctx=AuthzRequestScope.requireCurrent().context();
+        long customer=Long.parseLong(query.customerId());
+        if(demands==null||projects==null)throw conflict();
+        var project=projects.read(query.relationId());
+        var current=demands.published(customer);
+        long role=management.requireMatchRecordRole(customer);
+        if(current==null||!original.projectKey().equals(project.projectKey())||project.source()!=customer
+                ||project.version()!=query.relationVersion()||!project.binding().equals(query.bindingRef()))throw conflict();
+        // 最新正式指针与同一关系的真实结束回执必须相交；无归属证据或整档已变为其他项目时拒绝，而不猜旧条件。
+        record Confirmed(String record,String run,String message,JsonNode match,String closure,long baseline,long revision,JsonNode receipt,JsonNode refs){}
+        var rows=jdbc.query("""
+            SELECT r.record_id,r.run_id,r.message_id,r.result_json,k.closure_id,k.baseline_version,
+                   k.runtime_revision,k.result_json,k.source_refs_json
+            FROM customer_demand_commit_receipt k
+            JOIN customer_match_record r ON r.customer_id=k.customer_id AND r.company_id=k.company_id
+             AND r.actor_id=k.actor_id AND r.run_id=k.source_run_id AND r.session_id=k.session_id AND r.role_version=k.role_version
+            JOIN customer_project_match_binding b ON b.record_id=r.record_id
+            WHERE k.customer_id=? AND k.company_id=? AND k.actor_id=? AND k.role_version=?
+             AND k.demand_version=? AND b.relation_id=? AND b.relation_version=? AND b.project_key=? AND b.binding_ref=?
+            ORDER BY k.recorded_at_ms DESC,k.closure_id DESC LIMIT 1
+            """,(rs,n)->new Confirmed(rs.getString(1),rs.getString(2),rs.getString(3),parse(rs.getString(4)),
+                rs.getString(5),rs.getLong(6),rs.getLong(7),parse(rs.getString(8)),parse(rs.getString(9))),
+            customer,project.company(),ctx.actorId(),role,current.version(),project.relation(),project.version(),project.projectKey(),project.binding());
+        if(rows.size()!=1)throw conflict();
+        var confirmed=rows.get(0);var effective=confirmed.match().path("effectiveCriteria");var receipt=confirmed.receipt();
+        if(!confirmed.record().equals(confirmed.match().path("matchRecordId").asText())
+                ||!query.customerId().equals(confirmed.match().path("customerId").asText())
+                ||!criteriaHash(effective).equals(confirmed.match().path("demandHash").asText())
+                ||!confirmed.closure().equals(receipt.path("closureId").asText())||!query.customerId().equals(receipt.path("customerId").asText())
+                ||receipt.path("demandVersion").asLong()!=current.version()
+                ||!("UPDATED".equals(receipt.path("outcome").asText())&&current.version()==confirmed.baseline()+1
+                     &&receipt.path("previousDemandVersion").asLong()==confirmed.baseline()
+                    ||"UNCHANGED".equals(receipt.path("outcome").asText())&&current.version()==confirmed.baseline())
+                ||!confirmed.refs().equals(effective.path("provenanceRefs")))throw conflict();
+        var runtimeRef=com.bkanent.common.a2a.workflow.MatchingDemandRuntime.reference(effective);
+        if(runtimeRef.role()!=role||runtimeRef.baseline()!=confirmed.baseline()||runtimeRef.revision()!=confirmed.revision())throw conflict();
+        validateResult(confirmed.match(),confirmed.run(),confirmed.message());
+        MatchingHardCriteria.requireCompletedMatches(effective,confirmed.match());
+        var criteria=json.createObjectNode();
+        for(String field:List.of("regionRefs","budgetUpperYuan","exactLayout","preferredLayout","preferredArea")){
+            var selected=effective.get(field);
+            if(selected==null||selected.isNull())continue; // 未在本项目明确确认的字段不能从整档补入。
+            var fact=current.snapshot().path(field);
+            if(selected.isObject()){
+                var subset=criteria.putObject(field);
+                if(!fact.isObject())throw conflict();
+                var parts=selected.fields();while(parts.hasNext()){
+                    var value=parts.next();var actual=fact.path(value.getKey());
+                    if(!sameFormalFact(value.getValue(),actual))throw conflict();
+                    subset.set(value.getKey(),actual.deepCopy());
+                }
+            }else{
+                if(!sameFormalFact(selected,fact))throw conflict();
+                criteria.set(field,fact.deepCopy());
+            }
+        }
+        var normalized=MatchingHardCriteria.normalizePartial(json,criteria);
+        if(!MatchingHardCriteria.missing(normalized).isEmpty())throw conflict();
+        for(var region:normalized.path("regionRefs"))if(!MatchingHardCriteria.preciseRegion(region.textValue()))throw conflict();
+        // 正式业务指针独立于原运行态标记，且不向工作台复制正式客户条件。
+        normalized.putArray("provenanceRefs").add("formal-demand:"+current.version()+":"+current.hash());
+        var latest=demands.published(customer);
+        if(latest==null||latest.version()!=current.version()||!latest.hash().equals(current.hash())
+                ||!project.equals(projects.read(query.relationId()))||management.requireMatchRecordRole(customer)!=role)throw conflict();
+        AuthzRequestScope.requireCurrent();
+        return new RecommendationSelectionSource.CustomerCriteria(normalized.toString(),project.projectKey());
+    }
+    private static boolean sameFormalFact(JsonNode first,JsonNode second){
+        return first.equals((a,b)->a.isNumber()&&b.isNumber()?a.decimalValue().compareTo(b.decimalValue()):a.equals(b)?0:1,second);
+    }
+
     /** 原作者当前受权的固定历史来源；不代替转交授权或其他历史范围。 */
     @Transactional(readOnly=true,isolation=org.springframework.transaction.annotation.Isolation.READ_COMMITTED)
     public JsonNode readHistory(String run,String session,String recordId){

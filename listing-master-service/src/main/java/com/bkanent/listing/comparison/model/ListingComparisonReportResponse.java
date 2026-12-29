@@ -26,7 +26,9 @@ public record ListingComparisonReportResponse(
         @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
         com.fasterxml.jackson.databind.JsonNode recommendationRef,
         @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
-        com.bkanent.common.listing.ComparisonFreshness freshness) {
+        com.bkanent.common.listing.ComparisonFreshness freshness,
+        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+        String previousReportId) {
     public ListingComparisonReportResponse {
         sources = List.copyOf(sources);
         rows = List.copyOf(rows);
@@ -34,6 +36,17 @@ public record ListingComparisonReportResponse(
         // 卡片投影在读取边界计算、从不存储；旧报告 JSON 缺这两个字段时反序列化为空。
         cards = cards == null ? List.of() : List.copyOf(cards);
         metricWinners = metricWinners == null ? List.of() : List.copyOf(metricWinners);
+    }
+
+    /** 保留原构造；旧磁盘报告不存在前版关联。 */
+    public ListingComparisonReportResponse(String reportId,String contractVersion,String rulesVersion,Instant createdAt,
+            ListingDataMode dataMode,List<ListingSourceSnapshot> sources,List<ListingComparisonRow> rows,
+            List<ListingComparisonMetric> metrics,String comparisonTableMarkdown,String conclusion,String pdfDownloadPath,
+            List<ListingComparisonCard> cards,List<ListingComparisonMetricWinner> metricWinners,
+            com.fasterxml.jackson.databind.JsonNode criteria,com.fasterxml.jackson.databind.JsonNode recommendationRef,
+            com.bkanent.common.listing.ComparisonFreshness freshness) {
+        this(reportId,contractVersion,rulesVersion,createdAt,dataMode,sources,rows,metrics,comparisonTableMarkdown,
+            conclusion,pdfDownloadPath,cards,metricWinners,criteria,recommendationRef,freshness,null);
     }
 
     /** 原存储 JSON 无 freshness，读取视图另行附带；原有生产/测试构造保持稳定。 */
@@ -48,7 +61,7 @@ public record ListingComparisonReportResponse(
 
     public ListingComparisonReportResponse withFreshness(com.bkanent.common.listing.ComparisonFreshness value){
         return new ListingComparisonReportResponse(reportId,contractVersion,rulesVersion,createdAt,dataMode,sources,rows,metrics,
-            comparisonTableMarkdown,conclusion,pdfDownloadPath,cards,metricWinners,criteria,recommendationRef,value);
+            comparisonTableMarkdown,conclusion,pdfDownloadPath,cards,metricWinners,criteria,recommendationRef,value,previousReportId);
     }
 
     /** 保持原通用报告及卡片投影的已发布构造，不要求迁移旧报告。 */

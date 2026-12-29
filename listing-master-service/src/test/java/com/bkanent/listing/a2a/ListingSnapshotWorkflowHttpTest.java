@@ -249,6 +249,9 @@ public class ListingSnapshotWorkflowHttpTest {
             try{return rpc.history(query,proof);}
             finally{org.springframework.test.util.ReflectionTestUtils.setField(fixture.pairReports,"buyerSource",original);}
         }
+        public void changePriceForRegeneration(){
+            fixture.db.jdbc.update("UPDATE listing_info SET version=6,asking_price_yuan=1100000 WHERE id=93");
+        }
         public void changePriceAndTakeOffline(){
             fixture.db.jdbc.update("UPDATE listing_info SET version=6,asking_price_yuan=980000 WHERE id=93");
             fixture.db.jdbc.update("UPDATE listing_info SET version=6,status='OFFLINE' WHERE id=91");
@@ -365,6 +368,76 @@ public class ListingSnapshotWorkflowHttpTest {
             db.jdbc.update("UPDATE listing_info SET version=6,asking_price_yuan=3400000 WHERE id=101");
             assertWorkflowFailure(http,formal,READ,"CONTEXT_CONFLICT");
             System.out.println("COMPARISON12_SIGNED_LISTING_REAL_H2_CURRENT_HARD_SOFT_FORMAL_RECHECK_OK");
+        });
+    }
+
+    @Test void actualSignedTemporaryRegenerationKeepsOriginalCriteriaAndSourcesAndCreatesIndependentInstances() throws Exception{
+        prepareRecommendationRows();pairFixture=true;
+        recRow(101,"ON_SALE",50,"440106","三房两厅","3100000","100");
+        recRow(102,"ON_SALE",50,"440106","三房两厅","3200000","110");
+        withHttp(http->{
+            var recommend=request(11,CREATE).put("action",ListingRecommendationService.ACTION);
+            var criteria=recommend.putObject("payload").putObject("criteria").put("budgetUpperYuan","3500000");
+            criteria.putArray("regionRefs").add("440106");
+            var rec=workflowResult(send(http,READ,dataPart(recommend)),recommend).path("payload");
+            var pair=request(11,CREATE).put("action",ListingComparisonPairService.ACTION);
+            var body=pair.putObject("payload");body.set("criteria",criteria);body.set("recommendationRef",rec.get("recommendationRef"));
+            for(String id:List.of("101","102"))body.withArray("selection").addObject().put("expectedRevision","listing-v5")
+                .putObject("listingRef").put("sourceSystem","legacy-local").put("sourceId",id);
+            var initial=workflowResult(send(http,"compare.report.create",dataPart(pair)),pair).at("/payload/report");
+            String oldId=initial.path("reportId").asText();
+            var oldFile=reportsDir.resolve(oldId+".listing.json");byte[] oldBytes=java.nio.file.Files.readAllBytes(oldFile);
+            var keys=Map.of(AUTH_KEY_ID,authority.getPublic());
+            byte[] pdf;
+            try(var scope=com.bkanent.common.authz.AuthzRequestScope.verifyAndOpenForwarded(historyResponse(ACTOR,List.of("listing.read","compare.report.read.own"),50L),"agent-service",keys,Instant.now())){
+                pdf=pairReports.loadPdf(oldId).getContentAsByteArray();
+            }
+            var regenerate=request(11,CREATE).put("action",ListingComparisonPairService.REGENERATE);
+            regenerate.putObject("payload").put("reportId",oldId).set("criteria",criteria);
+            var first=workflowResult(send(http,"compare.report.create",dataPart(regenerate)),regenerate);
+            var firstReport=first.at("/payload/report");String firstId=firstReport.path("reportId").asText();
+            assertThat(first.at("/payload/outcome").asText()).isEqualTo("REGENERATED");
+            assertThat(firstId).isNotEqualTo(oldId);assertThat(firstReport.path("previousReportId").asText()).isEqualTo(oldId);
+            assertThat(firstReport.path("cards")).isEqualTo(initial.path("cards"));
+            var duplicate=workflowResult(send(http,"compare.report.create",dataPart(regenerate)),regenerate);
+            assertThat(duplicate.at("/payload/report/reportId").asText()).isEqualTo(firstId);
+            var next=regenerate.deepCopy().put("messageId",UUID.randomUUID().toString()).put("idempotencyKey",UUID.randomUUID().toString());
+            var second=workflowResult(send(http,"compare.report.create",dataPart(next)),next).at("/payload/report");
+            assertThat(second.path("reportId").asText()).isNotIn(oldId,firstId);
+            assertThat(second.path("previousReportId").asText()).isEqualTo(oldId);
+            assertThat(second.path("cards")).isEqualTo(initial.path("cards"));
+            db.jdbc.update("UPDATE listing_info SET version=6,asking_price_yuan=3400000 WHERE id=102");
+            var newer=regenerate.deepCopy().put("messageId",UUID.randomUUID().toString()).put("idempotencyKey",UUID.randomUUID().toString());
+            var current=workflowResult(send(http,"compare.report.create",dataPart(newer)),newer).at("/payload/report");
+            assertThat(current.at("/cards/1/totalPrice/amount").asText()).isEqualTo("3400000");
+            assertThat(current.at("/cards/1/revision").asText()).isEqualTo("listing-v6");
+            assertThat(current.at("/cards/0/listingRef")).isEqualTo(initial.at("/cards/0/listingRef"));
+            assertThat(current.at("/cards/1/listingRef")).isEqualTo(initial.at("/cards/1/listingRef"));
+            assertThat(current.path("criteria")).isEqualTo(initial.path("criteria"));
+            assertThat(workflowResult(send(http,"compare.report.create",dataPart(regenerate)),regenerate).at("/payload/report/reportId").asText()).isEqualTo(firstId);
+            var alternate=regenerate.deepCopy().put("messageId",UUID.randomUUID().toString()).put("idempotencyKey",UUID.randomUUID().toString());
+            alternate.withObject("/payload/criteria").put("budgetUpperYuan","3600000");
+            assertWorkflowFailure(http,alternate,"compare.report.create","CONTEXT_CONFLICT");
+            assertWorkflowFailure(http,newer,READ,"PERMISSION_DENIED");
+            db.jdbc.update("UPDATE listing_info SET version=7,asking_price_yuan=3600000 WHERE id=102");
+            var invalid=regenerate.deepCopy().put("messageId",UUID.randomUUID().toString()).put("idempotencyKey",UUID.randomUUID().toString());
+            var rejected=workflowResult(send(http,"compare.report.create",dataPart(invalid)),invalid);
+            assertThat(rejected.at("/payload/outcome").asText()).isEqualTo("REGENERATION_UNAVAILABLE");
+            assertThat(rejected.at("/payload/reason").asText()).isEqualTo("CONDITIONS_NOT_MET");
+            db.jdbc.update("UPDATE listing_info SET status='OFFLINE',version=8 WHERE id=102");
+            var off=invalid.deepCopy().put("messageId",UUID.randomUUID().toString()).put("idempotencyKey",UUID.randomUUID().toString());
+            assertThat(workflowResult(send(http,"compare.report.create",dataPart(off)),off).at("/payload/reason").asText()).isEqualTo("SOURCE_OFF_SALE");
+            try(var scope=com.bkanent.common.authz.AuthzRequestScope.verifyAndOpenForwarded(historyResponse(ACTOR,List.of("listing.read","compare.report.read.own"),50L),"agent-service",keys,Instant.now())){
+                assertThat(pairReports.getOwned(oldId).cards()).isEqualTo(pairReports.getOwned(firstId).cards());
+                assertThat(pairReports.loadPdf(oldId).getContentAsByteArray()).isEqualTo(pdf);
+            }
+            assertThat(java.nio.file.Files.readAllBytes(oldFile)).isEqualTo(oldBytes);
+            try(var files=java.nio.file.Files.list(reportsDir)){assertThat(files.filter(p->p.toString().endsWith(".listing.json")).count()).isEqualTo(4);}
+            db.jdbc.update("UPDATE listing_info SET deleted=1 WHERE id=102");
+            assertWorkflowFailure(http,regenerate,"compare.report.create","PERMISSION_DENIED");
+            java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation31-temporary-original.json"),initial.toString());
+            java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation31-temporary-current.json"),current.toString());
+            System.out.println("COMPARISON31_SIGNED_TEMPORARY_SAME_IDS_ORIGINAL_CRITERIA_FRESH_INSTANCE_REPLAY_OLD_PDF_FAIL_CLOSED_OK");
         });
     }
 

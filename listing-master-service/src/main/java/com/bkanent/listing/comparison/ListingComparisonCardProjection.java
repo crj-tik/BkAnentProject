@@ -70,7 +70,7 @@ final class ListingComparisonCardProjection {
         return new ListingComparisonReportResponse(report.reportId(), report.contractVersion(),
                 report.rulesVersion(), report.createdAt(), report.dataMode(), report.sources(),
                 report.rows(), report.metrics(), report.comparisonTableMarkdown(), report.conclusion(),
-                report.pdfDownloadPath(), cards, winners, report.criteria(), report.recommendationRef(), report.freshness());
+                report.pdfDownloadPath(), cards, winners, report.criteria(), report.recommendationRef(), report.freshness(), report.previousReportId());
     }
 
     private static BigDecimal best(List<ListingSourceSnapshot> sources, Rule rule) {

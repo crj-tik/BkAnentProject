@@ -57,6 +57,31 @@ class ListingComparisonReportStoreTest {
                 assertThrows(AuthzException.class, () -> restarted.findOwned(first.reportId(), "8")).code());
     }
 
+    @Test
+    void generationOperationIndexDoesNotReplaceOriginalComputationCacheOrAnotherExplicitInstance() throws Exception{
+        var store=store();store.initialize();
+        var sources=List.of(snapshot("legacy-local","101","r1"),snapshot("legacy-local","102","r2"));
+        String sourceHash=ListingComparisonFingerprint.sourceVersionHash(sources),cache="a".repeat(64),operationHash="b".repeat(64);
+        var first=store.createIfAbsent("7",cache,sourceHash,report("1".repeat(32),sources));
+        var generated=withPrevious(report("2".repeat(32),sources),first.reportId());
+        var second=withPrevious(report("3".repeat(32),sources),first.reportId());
+        assertEquals(generated.reportId(),store.createGeneration("7","explicit-first",operationHash,cache,sourceHash,generated).reportId());
+        assertEquals(generated.reportId(),store.createGeneration("7","explicit-first",operationHash,cache,sourceHash,second).reportId());
+        assertEquals(second.reportId(),store.createGeneration("7","explicit-second",operationHash,cache,sourceHash,second).reportId());
+        assertEquals(first.reportId(),store.createIfAbsent("7",cache,sourceHash,report("4".repeat(32),sources)).reportId());
+        assertEquals(AuthzErrorCode.CONTEXT_CONFLICT,assertThrows(AuthzException.class,()->store.findGeneration("7","explicit-first","c".repeat(64))).code());
+        assertNull(store.findGeneration("8","explicit-first",operationHash));
+        var restarted=store();restarted.initialize();
+        assertEquals(generated.reportId(),restarted.findGeneration("7","explicit-first",operationHash).reportId());
+        assertEquals(first.reportId(),restarted.findOwned(second.reportId(),"7").previousReportId());
+        assertEquals(first.reportId(),restarted.createIfAbsent("7",cache,sourceHash,report("4".repeat(32),sources)).reportId());
+    }
+    private ListingComparisonReportResponse withPrevious(ListingComparisonReportResponse report,String prior){
+        return new ListingComparisonReportResponse(report.reportId(),report.contractVersion(),report.rulesVersion(),report.createdAt(),
+            report.dataMode(),report.sources(),report.rows(),report.metrics(),report.comparisonTableMarkdown(),report.conclusion(),
+            report.pdfDownloadPath(),report.cards(),report.metricWinners(),report.criteria(),report.recommendationRef(),null,prior);
+    }
+
     private ListingComparisonReportStore store() {
         var properties = new ListingComparisonProperties();
         properties.setStorageDir(directory.toString());

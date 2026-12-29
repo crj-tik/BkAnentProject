@@ -15,6 +15,7 @@ import org.springframework.stereotype.Service;
 @Service
 public final class StudioRecommendationPairService {
     public static final String ACTION="listing.comparison.create-pair",PREFIX="compare-pair:";
+    public static final String REGENERATE="listing.comparison.regenerate",REGENERATE_PREFIX="regenerate-comparison:";
     private final StudioRepository repository;
     private final StudioJson studio;
     private final StudioArtifactsService artifacts;
@@ -137,6 +138,89 @@ public final class StudioRecommendationPairService {
         if(!base.criteria().equals(latest.criteria()))throw StudioRecommendationSourceReader.changed();
         var created=artifacts.create(owner,work,base.run(),null,"listing.comparison","两套房源对比",content,List.copyOf(sourceRefs),base.context(),"COMMAND");
         works.recordReceipt(owner,work,requestId,hash,"CREATE_COMPARISON_PAIR","COMPLETED",Map.of("artifactRefs",List.of(created)));
+        return works.receipt(owner,work,requestId,hash);
+    }
+    private Anchor regenerationAnchor(String owner,String work,Map<String,Object> content,long expectedContext){
+        var base=studio.object(content.get("baseArtifactRef"));String series=studio.text(base.get("seriesId"));
+        long version=studio.number(base.get("version"));String revision=studio.text(base.get("revisionId"));
+        var meta=artifacts.series(owner,series,false);
+        if(!"listing.recommendation".equals(meta.get("artifact_type"))||meta.get("source_artifact_id")==null||!work.equals(meta.get("work_id")))
+            throw StudioException.missing();
+        var rows=repository.queryForList("SELECT * FROM studio_artifact_revision WHERE series_id=? AND version_no=?",series,version);
+        if(rows.size()!=1||!revision.equals(rows.get(0).get("revision_id"))||!"AGENT".equals(rows.get(0).get("origin")))throw StudioException.missing();
+        var row=rows.get(0);var current=repository.work(owner,work,false);
+        String run=studio.text(row.get("task_id")),session=studio.text(current.get("session_id"));
+        if(run.isBlank()||session.isBlank()||studio.number(current.get("context_revision"))!=expectedContext)throw StudioRecommendationSourceReader.changed();
+        var original=json.valueToTree(studio.read(studio.text(row.get("content_json"))));
+        if(!Set.of("READY","NO_CANDIDATES").contains(original.path("outcome").asText())
+                ||!original.path("recommendationRef").equals(json.valueToTree(content.get("recommendationRef"))))
+            throw StudioRecommendationSourceReader.changed();
+        var criteria=reader.regenerationCriteria(owner,original,run,session);
+        return new Anchor(work,run,session,series,revision,version,expectedContext,original,criteria);
+    }
+
+    Map<String,Object> regenerate(String owner,String work,String action,String requestId,String hash,Map<String,Object> body){
+        if(!Set.of("actionId","requestId","expectedContextRevision","artifactRefs","input").equals(body.keySet())
+                ||!(body.get("input") instanceof Map<?,?> empty)||!empty.isEmpty())throw StudioException.invalid("重新生成仅接受原报告引用");
+        String series=action.substring(REGENERATE_PREFIX.length());var refs=studio.objects(body.get("artifactRefs"));
+        if(refs.size()!=1||!(body.get("artifactRefs") instanceof List<?> raw)||raw.size()!=1
+                ||!series.equals(refs.get(0).get("seriesId"))||!Set.of("seriesId","revisionId","version").equals(refs.get(0).keySet()))
+            throw StudioException.invalid("请明确选择原报告版本");
+        var ref=refs.get(0);long version=studio.number(ref.get("version"));String revision=studio.required(ref.get("revisionId"),"原报告修订号",128);
+        long context=studio.number(body.get("expectedContextRevision"));
+        var historical=artifacts.get(owner,series,version);var old=studio.object(historical.get("content"));
+        if(!work.equals(historical.get("workId"))||!revision.equals(historical.get("revisionId"))
+                ||!"PAIR".equals(old.get("comparisonMode"))||!Boolean.TRUE.equals(historical.get("historyReadAuthorized")))
+            throw StudioException.missing();
+        if(studio.objects(historical.get("actions")).stream().noneMatch(item->action.equals(item.get("actionId"))&&"AVAILABLE".equals(item.get("availability"))))
+            throw new StudioException(org.springframework.http.HttpStatus.FORBIDDEN,"PERMISSION_DENIED","当前无权重新生成原报告");
+        var base=regenerationAnchor(owner,work,old,context);
+        var previous=json.valueToTree(old);String previousId=previous.path("reportId").asText();
+        if(!previousId.matches("[a-f0-9]{32}")||!previousId.equals(previous.at("/report/reportId").asText()))throw StudioException.missing();
+        var payload=json.createObjectNode().put("reportId",previousId);payload.set("criteria",base.criteria().value());
+        if(base.criteria().customerId()!=null)payload.put("customerId",base.criteria().customerId()).put("projectKey",base.criteria().projectKey());
+        String id=UUID.nameUUIDFromBytes((owner+":"+work+":"+requestId+":comparison-regeneration").getBytes(StandardCharsets.UTF_8)).toString();
+        var envelope=json.createObjectNode().put("schemaVersion","1.0").put("kind","REQUEST").put("messageId",id)
+            .put("workflowId",base.run()).put("sourceAgent","supervisor").put("targetAgent","listing-agent")
+            .put("action",REGENERATE).put("contractVersion","1.0").put("sentAt",Instant.now().toString()).put("idempotencyKey",id);
+        envelope.set("payload",payload);
+        contracts.validateRequest("listing-agent",REGENERATE,"1.0",envelope);
+        if(!transport.recommendationConfigured())throw StudioException.unavailable("实际重新生成暂不可用，原报告保留");
+        binder.bindComparisonRegeneration(owner,work,base.run(),base.session(),requestId,payload);
+        var response=transport.exchangeListingComparisonRegeneration(UUID.randomUUID().toString(),base.session(),envelope);
+        contracts.validateResponse("listing-agent",REGENERATE,"1.0",envelope,response);
+        if(!"SUCCEEDED".equals(response.path("status").asText())){
+            String code=response.at("/payload/code").asText();
+            switch(code){
+                case "SOURCE_VERSION_CONFLICT","CONTEXT_CONFLICT" -> throw StudioException.conflict(code,"本次来源或条件已变化，原报告保留");
+                case "FORBIDDEN","PERMISSION_DENIED","NOT_FOUND" -> throw new StudioException(org.springframework.http.HttpStatus.FORBIDDEN,
+                    "SOURCE_NOT_ACCESSIBLE","当前无权使用原报告或原房源");
+                default -> throw StudioException.unavailable("实际重新生成暂未完成，原报告保留");
+            }
+        }
+        if("REGENERATION_UNAVAILABLE".equals(response.at("/payload/outcome").asText()))
+            throw StudioException.conflict("REGENERATION_UNAVAILABLE",response.at("/payload/notice").asText("原房源无法重新生成，原报告保留"));
+        var report=response.at("/payload/report");var oldCards=previous.at("/report/cards");var cards=report.path("cards");
+        if(!"REGENERATED".equals(response.at("/payload/outcome").asText())||!previousId.equals(report.path("previousReportId").asText())
+                ||previousId.equals(report.path("reportId").asText())||!base.criteria().hash().equals(report.path("criteriaHash").asText())
+                ||!previous.path("recommendationRef").equals(report.path("recommendationRef"))||cards.size()!=2||oldCards.size()!=2)
+            throw StudioRecommendationSourceReader.changed();
+        List<Map<String,Object>> selected=new ArrayList<>(),sourceRefs=new ArrayList<>();
+        for(int i=0;i<2;i++){
+            var card=cards.get(i);
+            if(!oldCards.get(i).path("listingRef").equals(card.path("listingRef")))throw StudioRecommendationSourceReader.changed();
+            selected.add(Map.of("listingRef",card.get("listingRef"),"expectedRevision",card.path("revision").asText()));
+            sourceRefs.add(Map.of("type","recommendation-listing","id",card.at("/listingRef/sourceId").asText(),
+                "sourceSystem",card.at("/listingRef/sourceSystem").asText(),"sourceRevision",card.path("revision").asText()));
+        }
+        var latest=regenerationAnchor(owner,work,old,context);
+        if(!base.criteria().equals(latest.criteria()))throw StudioRecommendationSourceReader.changed();
+        var view=(com.fasterxml.jackson.databind.node.ObjectNode)report.deepCopy();view.remove(List.of("criteria","pdfDownloadPath"));
+        var content=projection(view,base,selected);
+        content.put("previousReportId",previousId);content.put("previousArtifactRef",Map.of("seriesId",series,"revisionId",revision,"version",version));
+        // 原版及原推荐独立保留，新报告不冒称原推荐理由仍适用当前正式需求。
+        var created=artifacts.create(owner,work,base.run(),null,"listing.comparison","两套房源对比（重新生成）",content,List.copyOf(sourceRefs),context,"COMMAND");
+        works.recordReceipt(owner,work,requestId,hash,"REGENERATE_COMPARISON","COMPLETED",Map.of("artifactRefs",List.of(created)));
         return works.receipt(owner,work,requestId,hash);
     }
     private Map<String,Object> projection(JsonNode report,Anchor base,List<?> selection){
