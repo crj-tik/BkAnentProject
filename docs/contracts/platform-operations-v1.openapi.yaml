@@ -286,6 +286,57 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '409': { $ref: '#/components/responses/Conflict' }
         '503': { $ref: '#/components/responses/Unavailable' }
+  /platform-operations/reviews/listing-source/v1:
+    get:
+      operationId: verifyReviewListingSource
+      summary: 复盘已发布本店正式月报的 Listing 来源只读核验
+      description: >-
+        默认关闭。须同时具有现有本店报表读权及复盘读权；只签本次报表读取操作。由原签入的当前可信门店确定范围，
+        仅核北京自然月内已获权签约、过户、确认佣金及确认退款的原归属摘要。三项 source 参数须全部有或全部无。
+        不返回逐笔交易、客户、原件、金额或接口票据；不登记刷新、不创建事项、不改变原正式月报及原复盘创建流程。
+        UNKNOWN 代表已读真源但覆盖不可核，不等于 EMPTY，409 代表本次来源或报告版本漂移。
+      parameters:
+        - name: month
+          in: query
+          required: true
+          schema: { type: string, pattern: '^[1-9][0-9]{3}-(0[1-9]|1[0-2])$' }
+        - name: reportId
+          in: query
+          required: true
+          schema: { type: string, format: uuid }
+        - name: reportVersion
+          in: query
+          required: true
+          schema: { type: integer, format: int64, minimum: 1 }
+        - name: reportDigest
+          in: query
+          required: true
+          schema: { type: string, pattern: '^[a-f0-9]{64}$' }
+        - name: sourceRef
+          in: query
+          schema: { type: string, pattern: '^[a-f0-9]{64}$' }
+        - name: sourceVersion
+          in: query
+          schema: { type: string, pattern: '^[a-f0-9]{64}$', description: 原始来源内容版本水位 }
+        - name: sourceDigest
+          in: query
+          schema: { type: string, pattern: '^[a-f0-9]{64}$', description: 原月贡献摘要 }
+      responses:
+        '200':
+          description: 只读来源核验，不形成新的复盘事实或事项
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponse'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/ReviewListingSourceVerification' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
   /platform-operations/reviews/assignees:
     get:
       operationId: listReviewAssignees
@@ -844,6 +895,55 @@ components:
       required: true
       schema: { type: string }
   schemas:
+    ReviewListingSourceVerification:
+      type: object
+      additionalProperties: false
+      required: [sourceKind, status, month, periodStartMs, periodEndMs, factTypes, sourceContractVersion, salesFactsVersion, reportRuleVersion, companyId, storeOrgId, storeBusinessId, reportId, reportVersion, reportDigest, sourceRef, sourceVersion, sourceDigest, matchedFactCount, unknownReasons, observedAt, reportMatches, verificationOnly]
+      properties:
+        sourceKind: { const: LISTING_SALES_ORIGIN_MONTH }
+        status: { enum: [CURRENT, EMPTY, UNKNOWN] }
+        month: { type: string, pattern: '^[1-9][0-9]{3}-(0[1-9]|1[0-2])$' }
+        periodStartMs: { type: integer, format: int64 }
+        periodEndMs: { type: integer, format: int64 }
+        factTypes:
+          type: array
+          const: [SIGNING, TRANSFER_COMPLETION, COMMISSION_CONFIRMATION, COMMISSION_REFUND_CONFIRMATION]
+        sourceContractVersion: { const: 1 }
+        salesFactsVersion: { const: 2 }
+        reportRuleVersion: { const: 2 }
+        companyId: { type: string, pattern: '^[1-9][0-9]*$' }
+        storeOrgId: { type: string, pattern: '^[1-9][0-9]*$' }
+        storeBusinessId: { type: string, pattern: '^[1-9][0-9]*$' }
+        reportId: { type: string, format: uuid }
+        reportVersion: { type: integer, format: int64, minimum: 1 }
+        reportDigest: { type: string, pattern: '^[a-f0-9]{64}$' }
+        sourceRef: { type: string, pattern: '^[a-f0-9]{64}$' }
+        sourceVersion: { type: string, pattern: '^[a-f0-9]{64}$' }
+        sourceDigest: { type: string, pattern: '^[a-f0-9]{64}$' }
+        matchedFactCount: { type: [integer, 'null'], minimum: 0, maximum: 10000, description: 源匹配事实数量而非经营指标，UNKNOWN 为 null }
+        unknownReasons: { type: array, maxItems: 16, uniqueItems: true, items: { type: string } }
+        observedAt: { type: string, format: date-time }
+        reportMatches: { type: [boolean, 'null'], description: 仅有效覆盖时 true，UNKNOWN 为 null }
+        verificationOnly: { const: true }
+      allOf:
+        - if: { properties: { status: { const: UNKNOWN } } }
+          then:
+            properties:
+              matchedFactCount: { type: 'null' }
+              reportMatches: { type: 'null' }
+              unknownReasons: { minItems: 1 }
+        - if: { properties: { status: { const: EMPTY } } }
+          then:
+            properties:
+              matchedFactCount: { const: 0 }
+              reportMatches: { const: true }
+              unknownReasons: { maxItems: 0 }
+        - if: { properties: { status: { const: CURRENT } } }
+          then:
+            properties:
+              matchedFactCount: { type: integer, minimum: 1 }
+              reportMatches: { const: true }
+              unknownReasons: { maxItems: 0 }
     ReviewPlanActionInput:
       type: object
       required: [description, ownerActorId, dueAt]

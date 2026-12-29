@@ -41,6 +41,7 @@ public final class SalesReportListingFixture implements AutoCloseable{
     public final MockMvc refundHttp;
     public static final long REFUND_REVIEWER=121;
     private final ListingCommissionTerms terms;
+    private final ListingSalesFactsService facts;
     private final ListingCommissionService ledger;
     private final ListingSalesEventOutbox outbox;
     private final ListingSalesCompanyRecovery recovery;
@@ -119,7 +120,7 @@ public final class SalesReportListingFixture implements AutoCloseable{
         keys=KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         keyFile=Files.createTempFile("sales32-synthetic-listing-key-", ".pem");
         Files.writeString(keyFile,"-----BEGIN PRIVATE KEY-----\n"+Base64.getEncoder().encodeToString(keys.getPrivate().getEncoded())+"\n-----END PRIVATE KEY-----\n");
-        var facts=new ListingSalesFactsService(j,manager,terms);
+        facts=new ListingSalesFactsService(j,manager,terms);
         outbox=new ListingSalesEventOutbox(j,json,facts);
         recovery=new ListingSalesCompanyRecovery(j,manager,outbox);
         ledger.bindSalesEvents(outbox);
@@ -197,6 +198,25 @@ public final class SalesReportListingFixture implements AutoCloseable{
             outbox.append(SalesBusinessEvent.Kind.TRANSFER_COMPLETED,deal.signing(),completion,confirmedAt);
             return new Deal(deal.listing(),deal.signing(),deal.hold(),deal.approval(),completion,fee(deal.signing(),"BUYER"),fee(deal.signing(),"SELLER"));
         });
+    }
+    public com.bkanent.listing.rpc.ReviewListingSourceRpcProvider reviewSource(KeyPair platform,boolean enabled,Clock clock){
+        return reviewSource(platform,enabled,clock,keys.getPrivate());
+    }
+    public com.bkanent.listing.rpc.ReviewListingSourceRpcProvider reviewSource(KeyPair platform,boolean enabled,Clock clock,PrivateKey signingKey){
+        return new com.bkanent.listing.rpc.ReviewListingSourceRpcProvider(facts,()->Map.of("sales32-auth",originalAuthority.getPublic()),enabled,
+                "review-listing-source-platform",ServiceIdentityCrypto.encodePublicKey(platform.getPublic()),"sales32-listing",()->signingKey,clock);
+    }
+    /** 验证正式复盘来源读取前后所有受影响源账的真实字节摘要，不按计数冒称无修改。 */
+    public String reviewSourceState()throws Exception{
+        var all=new TreeMap<String,List<String>>();
+        for(String table:List.of("listing_info","listing_signing_registration","listing_signing_revision","listing_signing_approval","listing_transfer_completion",
+                "listing_commission_terms","listing_commission_side","listing_commission_action","listing_commission_refund_request","listing_commission_refund_actual",
+                "listing_commission_refund_action","listing_sales_event_outbox","listing_sales_report_projection")){
+            var rows=new ArrayList<String>();
+            for(var row:j.queryForList("SELECT * FROM "+table))rows.add(json.writeValueAsString(new TreeMap<>(row)));
+            Collections.sort(rows);all.put(table,rows);
+        }
+        return com.bkanent.common.sales.SalesReportFacts.digest(List.of(json.writeValueAsString(all)));
     }
     public int projectionCount(){return j.queryForObject("SELECT COUNT(*) FROM listing_sales_report_projection",Integer.class);}
     private UUID fee(String signing,String side){return UUID.fromString(j.queryForObject("SELECT commission_id FROM listing_commission_side WHERE signing_id=? AND fee_side=?",String.class,signing,side));}

@@ -13,6 +13,9 @@ import java.util.Set;
 public class AuthAuthorizationProperties {
     private boolean enabled;
     // 独立复盘委托仅在隔离联验显式打开，原HTTP不受影响。
+    private boolean reviewListingSourceEnabled;
+    public boolean isReviewListingSourceEnabled(){return reviewListingSourceEnabled;}
+    public void setReviewListingSourceEnabled(boolean enabled){this.reviewListingSourceEnabled=enabled;}
     private boolean scopedReviewDelegationEnabled;
     public boolean isScopedReviewDelegationEnabled(){return scopedReviewDelegationEnabled;}
     public void setScopedReviewDelegationEnabled(boolean enabled){this.scopedReviewDelegationEnabled=enabled;}

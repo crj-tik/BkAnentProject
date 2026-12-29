@@ -2259,11 +2259,13 @@ Auth、Gateway Docker readiness 均为健康；运行容器实际装载的 Auth/
 
 **待处理**：为复盘建立可验证的门店房源来源契约。取数与复查均绑定可信 STORE、事实类型和事件时间范围，对空结果、权限拒绝及来源不可用返回可区分结果。以两家门店和窗口内外的事实验收创建、来源核验和复盘观察。
 
-**2026-12-23 进展**：隔离联验真到达 Listing 后被拒，Platform 返回 `SOURCE_ACCESS_DENIED`；未回退模拟数据，未创建事项。用户明确将正向真实来源接入留给[独立的 Listing 来源授权规划](../openspec/changes/plan-store-review-listing-source-authorization/tasks.md)；本问题仍开放。见[门店复盘替代归档](../openspec/changes/archive/2026-12-23-implement-store-business-review/archive-disposition.md)。
+**2026-12-23 进展**：隔离联验真到达 Listing 后被拒，Platform 返回 `SOURCE_ACCESS_DENIED`；未回退模拟数据，未创建事项。用户明确将正向真实来源接入留给[独立的 Listing 来源授权规划](../openspec/changes/archive/2026-12-29-plan-store-review-listing-source-authorization/tasks.md)；本问题仍开放。见[门店复盘替代归档](../openspec/changes/archive/2026-12-23-implement-store-business-review/archive-disposition.md)。
 
 **关联**：复盘数据集输入问题、KI-248（来源检查请求与快照字段）。
 
 2026-12-28 21:46：用户确认销售 3.3 先收敛正式经营复盘，直接受权访谈及实际逐笔源/会话交付联验后置。Platform 同域已生成 STORE 正式报告精确原月/版/统计时点在双权限及真实公司/组织/业务门店下复用；不生成新的业务源授权，旧 HTTP/fixture 仅历史测试。三/四轮、独立反馈及治理已具持久机制，实际跨域源证明适配器/真实自动摄取及对话交付仍不具备，默认明示不可用，不以 PUBLISHED 知识、个人 Memory 或人工自报替代。此既有外部源门禁仍 OPEN，继续由对应跨服务授权专项及目标联验处理。
+
+**2026-12-29 补记**：独立来源专项隔离开发4/4归档。现行签约、实际过户、确认佣金和确认退款原期摘要的真实受限只读核验及复查、空集/未知与真实权限撤销、原事实无变更均已合成联验；正式月报仍为唯一复盘真源。旧维护事件历史归属、实际逐套实看与访谈、目标原生MySQL及真实部署源门禁仍 OPEN，不关闭本历史问题，不勾旧7.4。见 [实际验收](acceptance/store-review-listing-source.md)。
 
 ## KI-274 [FIXED·本提交·P1] 营销内容和发布计划对同一内容采用不同的负责人规则
 

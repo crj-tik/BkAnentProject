@@ -105,6 +105,11 @@ public interface AuthAuthorizationRpcService {
     }
 
     /** 独立真人复盘工作委托短票，不改变原 Gateway 负责人名单入口。 */
+    /** 现有门店报表读权仅限本次明确复盘来源核验，默认关闭。 */
+    default ReviewListingSourceScope.Receipt checkReviewListingSourceScope(ReviewListingSourceScope.Target target,RequestBinding original,
+            String credentialDigest,AuthzResponse ingress,CallerProof proof){
+        throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+    }
     default ReviewScopedDelegation.ScopeReceipt checkScopedReviewDelegation(ReviewScopedDelegation.Admission admission,
             CallerProof platformProof) throws AuthzException {
         throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);

@@ -11,7 +11,7 @@ import java.util.List;
 
 /** 经营报告只保留实际源的指标及版本，不保存身份凭证或客户资料。 */
 public final class SalesReportModel {
-    public static final int RULE_VERSION=2;
+    public static final int RULE_VERSION=com.bkanent.common.sales.SalesReportPeriodProof.RULE_VERSION;
     private SalesReportModel() {}
 
     public enum Metric { CONFIRMED_COMMISSION, COMPLETED_COUNT, SIGNED_AMOUNT, SIGNED_COUNT }

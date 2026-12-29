@@ -134,6 +134,14 @@ public final class ListingSalesFactsService {
                 s.company(),s.storeOrg(),s.storeBusiness(),s.members(),SalesReportFacts.scopeKey(s),s.digest());}
     }
     public SalesReportFacts.Reply read(SalesReportScopeReceipt scope){return snapshot.execute(st->query(Scope.initial(scope)));}
+    /** 复盘仅复用现行原月只读查询；不注册自动复核投影、不借用用户销售短票。 */
+    public SalesReportFacts.Reply readReviewSource(com.bkanent.common.authz.ReviewListingSourceScope.Receipt receipt){
+        var target=new SalesReportScopeReceipt.Target(receipt.target().month(),SalesReportScopeReceipt.Scope.STORE);
+        String key=SalesReportFacts.scopeKey(target.scope(),receipt.company(),receipt.actor(),receipt.storeOrg(),receipt.storeBusiness(),List.of());
+        var scope=new Scope(target,0,receipt.company(),receipt.storeOrg(),receipt.storeBusiness(),List.of(),key,receipt.digest());
+        return snapshot.execute(st->query(scope));
+    }
+
     public SalesReportFacts.Reply registerRead(SalesReportScopeReceipt receipt,Runnable verify){
         var scope=Scope.initial(receipt);
         if(scope.target().scope()==SalesReportScopeReceipt.Scope.RANKING_STORE)return snapshot.execute(st->{var r=query(scope);verify.run();return r;});

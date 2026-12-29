@@ -23,6 +23,7 @@ public final class SalesReportAuthFixture {
     private final AuthTokenService tokens;
     public final KeyPair authority;
     public final AuthAuthorizationRpcServiceImpl provider;
+    private final AuthAuthorizationProperties properties;
     public SalesReportAuthFixture(KeyPair gateway,KeyPair platform,List<Actor> actors)throws Exception{
         this(gateway,platform,null,actors);
     }
@@ -31,6 +32,9 @@ public final class SalesReportAuthFixture {
     }
     // 独立合成工作委托验收沿用真实Auth角色、令牌和原短票，不改变原销售验收的ACL。
     public SalesReportAuthFixture(KeyPair gateway,KeyPair platform,KeyPair review,KeyPair agent,KeyPair scopedPlatform,List<Actor> actors)throws Exception{
+        this(gateway,platform,review,agent,scopedPlatform,null,actors);
+    }
+    public SalesReportAuthFixture(KeyPair gateway,KeyPair platform,KeyPair review,KeyPair agent,KeyPair scopedPlatform,KeyPair reviewSource,List<Actor> actors)throws Exception{
         var base=new AuthorizationRepositoryTest();base.setup();jdbc=base.jdbc;
         // 原仓库单测没有登出流水；实际网关 token 解析必须核同一真实持久表。
         String logout=java.nio.file.Files.readString(java.nio.file.Path.of("../sql/migrations/20261025_authorization_account_events.sql"));
@@ -62,7 +66,7 @@ public final class SalesReportAuthFixture {
         var tokenConfig=new AuthTokenProperties();tokenConfig.setAllowRandomSecret(true);
         tokens=new AuthTokenService(tokenConfig,new InMemoryTokenRevocationStore());tokens.initialize();
         authority=KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
-        var properties=new AuthAuthorizationProperties(){@Override public PrivateKey signingKey(){return authority.getPrivate();}};
+        properties=new AuthAuthorizationProperties(){@Override public PrivateKey signingKey(){return authority.getPrivate();}};
         properties.setResponseKeyId("sales32-auth");properties.setResponsePublicKey(ServiceIdentityCrypto.encodePublicKey(authority.getPublic()));
         properties.setLibraryOrgIdentitiesEnabled(true);
         var gatewayCaller=caller("gateway",gateway,Set.of(AuthzRpcOperation.RESOLVE_REQUEST_AUTHORIZATION.name()),Set.of("platform-operations-service","listing-master-service"));
@@ -87,6 +91,10 @@ public final class SalesReportAuthFixture {
             p.setPermissionCodes(Set.of(ReviewScopedDelegation.WRITE,ReviewScopedDelegation.CONFIRM));
             callers.put("review-scoped-agent",a);callers.put("review-scoped-platform",p);
             properties.setScopedReviewDelegationEnabled(true);
+        }
+        if(reviewSource!=null){
+            var c=caller(ReviewListingSourceScope.CALLER,reviewSource,Set.of(ReviewListingSourceScope.ADMIT.name()),Set.of(ReviewListingSourceScope.CALLER));
+            c.setPermissionCodes(Set.of(ReviewListingSourceScope.OP));callers.put("review-listing-source-platform",c);
         }
         properties.setTrustedCallers(callers);
         provider=new AuthAuthorizationRpcServiceImpl(tokens,repository,properties,Clock.systemUTC());
@@ -115,6 +123,7 @@ public final class SalesReportAuthFixture {
             }
         };
     }
+    public void enableReviewSource(boolean enabled){properties.setReviewListingSourceEnabled(enabled);}
     public void changeStore(long actor,long org){
         repository.mutateUsers(List.of(actor),"SALES32_COMPOSED_STORE_CHANGE",false,tx->{
             tx.update("UPDATE auth_org_membership SET status='ENDED' WHERE user_id=? AND status='ACTIVE'",actor);

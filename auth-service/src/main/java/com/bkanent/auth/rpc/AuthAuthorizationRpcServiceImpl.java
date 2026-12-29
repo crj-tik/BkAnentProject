@@ -491,6 +491,24 @@ public class AuthAuthorizationRpcServiceImpl implements AuthAuthorizationRpcServ
     }
 
     @Override
+    public ReviewListingSourceScope.Receipt checkReviewListingSourceScope(ReviewListingSourceScope.Target target,RequestBinding original,
+            String credentialDigest,AuthzResponse ingress,CallerProof proof){
+        try{
+            require(properties.isReviewListingSourceEnabled(),AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+            require(target!=null&&original!=null&&credentialDigest!=null&&ingress!=null&&proof!=null,AuthzErrorCode.AUTHENTICATION_REQUIRED);
+            var caller=properties.getTrustedCallers().get(proof.keyId());
+            require(caller!=null&&!caller.getPublicKey().isBlank()&&ReviewListingSourceScope.CALLER.equals(caller.getService())
+                    &&caller.getAudiences().contains(ReviewListingSourceScope.CALLER)&&caller.getOperations().contains(ReviewListingSourceScope.ADMIT.name())
+                    &&caller.getPermissionCodes().contains(ReviewListingSourceScope.OP),AuthzErrorCode.PERMISSION_DENIED);
+            var callerKey=ServiceIdentityCrypto.decodePublicKey(caller.getPublicKey());
+            require(!authorityKeys.containsValue(callerKey),AuthzErrorCode.PERMISSION_DENIED);
+            return new com.bkanent.auth.authorization.ReviewListingSourceAdmission(repository,authorityKeys,Map.of(proof.keyId(),callerKey),clock)
+                    .verify(target,original,credentialDigest,ingress,proof,properties.getResponseKeyId(),signingKey);
+        }catch(AuthzException failure){throw failure;}
+        catch(RuntimeException failure){throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);}
+    }
+
+    @Override
     public ReviewScopedDelegation.ScopeReceipt checkScopedReviewDelegation(ReviewScopedDelegation.Admission admission,CallerProof platformProof){
         try{
             require(properties.isScopedReviewDelegationEnabled(),AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
