@@ -28,6 +28,15 @@ public class StudioCommandService {
     @org.springframework.beans.factory.annotation.Autowired
     void bindDemandClosures(StudioCustomerDemandClosureService service){this.demandClosures=service;}
 
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private StudioRecommendationPairService pairs;
+
+    public Map<String,Object> recommendationCandidates(String owner,String series,long version,String cursor){
+        if(pairs==null)throw StudioException.unavailable("当前推荐筛选入口不可用");
+        try{return pairs.candidates(owner,series,version,cursor);}
+        catch(com.bkanent.common.authz.AuthzException denied){throw StudioRecommendationSourceReader.authorizationFailure(denied);}
+    }
+
     public Map<String, Object> receipt(String owner, String workId, String requestId) {
         repository.work(owner, workId, false);
         var receipt = works.receipt(owner, workId, requestId, null);
@@ -62,6 +71,11 @@ public class StudioCommandService {
                 var ref = artifacts.create(owner, workId, null, null, "listing.candidates", "已选房源", Map.of("items", current.stream().map(listings::publicListing).toList()), current.stream().map(listings::source).toList(), json.number(work.get("context_revision")), "COMMAND");
                 works.recordReceipt(owner, workId, requestId, hash, "LOAD_CONTEXT_LISTINGS", "COMPLETED", Map.of("artifactRefs", List.of(ref)));
                 return receipt(owner, workId, requestId);
+            }
+            if(action.startsWith(StudioRecommendationPairService.PREFIX)){
+                if(pairs==null)throw StudioException.unavailable("实际两套比较入口不可用");
+                try{return pairs.execute(owner,workId,action,requestId,hash,body);}
+                catch(com.bkanent.common.authz.AuthzException denied){throw StudioRecommendationSourceReader.authorizationFailure(denied);}
             }
             if (!action.startsWith("compare:")) throw StudioException.unavailable("当前操作尚未完成领域对接，请通过能力目录核对可用入口");
             String seriesId = action.substring("compare:".length());

@@ -80,6 +80,12 @@ public class StudioController {
     }
     @GetMapping("/works/{id}/artifacts") public ApiResponse<Map<String, Object>> artifacts(@PathVariable(name = "id") String id, @RequestParam(name = "cursor", required = false) String cursor, @RequestParam(name = "limit", defaultValue = "100") int limit) { return guardedArtifacts(owner -> artifacts.list(owner, id, cursor, limit)); }
     @GetMapping("/artifact-series/{seriesId}") public ApiResponse<Map<String, Object>> artifact(@PathVariable(name = "seriesId") String seriesId, @RequestParam(name = "version", required = false) Long version) { return guardedArtifacts(owner -> artifacts.get(owner, seriesId, version)); }
+    @GetMapping("/artifact-series/{seriesId}/recommendation-candidates")
+    public ApiResponse<Map<String,Object>> recommendationCandidates(@PathVariable("seriesId") String seriesId,
+            @RequestParam("version") long version,@RequestParam(value="cursor",required=false) String cursor,HttpServletResponse response){
+        response.setHeader(HttpHeaders.CACHE_CONTROL,"no-store");
+        return guardedArtifacts(owner->commands.recommendationCandidates(owner,seriesId,version,cursor));
+    }
     @PostMapping("/artifact-series/{seriesId}/revisions") public ApiResponse<Map<String, Object>> save(@PathVariable(name = "seriesId") String seriesId, @RequestBody Map<String, Object> body) { return guardedArtifacts(owner -> artifacts.save(owner, seriesId, body)); }
     @GetMapping("/artifact-series/{seriesId}/revisions") public ApiResponse<Map<String, Object>> revisions(@PathVariable(name = "seriesId") String seriesId, @RequestParam(name = "cursor", required = false) String cursor, @RequestParam(name = "limit", defaultValue = "100") int limit) { return guardedArtifacts(owner -> artifacts.revisions(owner, seriesId, cursor, limit)); }
     @PostMapping("/works/{id}/commands") public ApiResponse<Map<String, Object>> command(@PathVariable(name = "id") String id, @RequestBody Map<String, Object> body) { return guarded(owner -> commands.execute(owner, id, body)); }

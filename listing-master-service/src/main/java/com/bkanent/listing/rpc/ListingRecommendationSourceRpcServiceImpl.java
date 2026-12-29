@@ -1,0 +1,43 @@
+package com.bkanent.listing.rpc;
+import com.bkanent.common.a2a.A2aAuthorizationProperties;
+import com.bkanent.common.a2a.workflow.MatchingHardCriteria;
+import com.bkanent.common.authz.*;
+import com.bkanent.common.listing.*;
+import com.bkanent.common.listing.RecommendationSelectionSource.CandidatesQuery;
+import com.bkanent.common.rpc.ListingRecommendationSourceRpcService;
+import com.bkanent.listing.source.ListingBuyerMatchSource;
+import com.bkanent.listing.rag.ListingRagIdentity;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.apache.dubbo.config.annotation.DubboService;
+import java.util.List;
+
+@DubboService(serialization="fastjson2ctor",preferSerialization="fastjson2ctor")
+public class ListingRecommendationSourceRpcServiceImpl implements ListingRecommendationSourceRpcService {
+    private final ListingBuyerMatchSource source;
+    private final ListingRagIdentity identity;
+    private final A2aAuthorizationProperties auth;
+    private final ObjectMapper json;
+    public ListingRecommendationSourceRpcServiceImpl(ListingBuyerMatchSource source,ListingRagIdentity identity,A2aAuthorizationProperties auth,ObjectMapper json){
+        this.source=source;this.identity=identity;this.auth=auth;this.json=json;
+    }
+    @Override public ListingBuyerMatchRead.Reply candidates(CandidatesQuery request,CallerProof proof){
+        if(!auth.isEnabled()||request==null)throw new AuthzException(AuthzErrorCode.AUTHENTICATION_FAILED);
+        try(var ignored=RecommendationSelectionSource.verify("listing-master-service",AuthzRpcOperation.READ_LISTING_RECOMMENDATION_CANDIDATES,
+                request.digest(),request.authorization(),proof,auth.trustedCallerKeys(),auth.authorityKeys())){
+            AuthzRequestScope.requireOperation(AuthzRequestScope.hasOperation("listing.read.all")?"listing.read.all":"listing.read");
+            if(request.projectKey()!=null){
+                AuthzRequestScope.requireOperation(AuthzRequestScope.hasOperation("customer.read.all")?"customer.read.all":"customer.read");
+                AuthzRequestScope.requireOperation(AuthzRequestScope.hasOperation("customer.match.all")?"customer.match.all":"customer.match.own");
+            }
+            var criteria=json.readTree(request.criteriaJson());
+            MatchingHardCriteria.normalizePartial(json,criteria);
+            boolean selected=false;for(var region:criteria.path("regionRefs"))if(request.districtCode().equals(region.textValue()))selected=true;
+            if(!selected||!MatchingHardCriteria.missing(criteria).isEmpty())throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
+            var layout=criteria.path("exactLayout");
+            var query=new ListingBuyerMatchRead.Query(request.districtCode(),criteria.path("budgetUpperYuan").textValue(),request.cursor(),
+                    layout.has("bedrooms")?layout.path("bedrooms").intValue():null,
+                    layout.has("livingRooms")?layout.path("livingRooms").intValue():null,List.of(),request.projectKey());
+            return source.comparisonCandidates(proof.requestId(),query,()->identity.requireReader(null));
+        }catch(com.fasterxml.jackson.core.JsonProcessingException invalid){throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);}
+    }
+}

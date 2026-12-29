@@ -22,6 +22,10 @@ public class StudioArtifactsService {
                                   StudioWorkspaceService workspaces, StudioListingReader listings) {
         this.repository = repository; this.json = json; this.queries = queries; this.workspaces = workspaces; this.listings = listings;
     }
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private StudioRecommendationSourceReader pairSourceReader;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private com.bkanent.agent.client.SupervisedWorkflowTransport pairTransport;
     public void syncLatest(String owner, String workId) {
         var work = repository.work(owner, workId, false);
         var runs = repository.queryForList("SELECT * FROM studio_run WHERE work_id=? AND owner_id=? ORDER BY created_at_ms DESC,request_id DESC LIMIT 1", workId, owner);
@@ -152,6 +156,33 @@ public class StudioArtifactsService {
                 }
             }
         }
+        boolean pair="listing.comparison".equals(series.get("artifact_type"))&&"PAIR".equals(content.get("comparisonMode"));
+        if(pair){
+            StudioRecommendationSourceReader.require(owner,false,false);
+            var baseRef=json.object(content.get("baseArtifactRef"));
+            var baseSeries=series(owner,json.text(baseRef.get("seriesId")),false);
+            if(!series.get("work_id").equals(baseSeries.get("work_id"))||!"listing.recommendation".equals(baseSeries.get("artifact_type")))
+                throw StudioException.missing();
+            var baseRows=repository.queryForList("SELECT * FROM studio_artifact_revision WHERE series_id=? AND version_no=?",baseRef.get("seriesId"),baseRef.get("version"));
+            if(baseRows.size()!=1||!baseRows.get(0).get("revision_id").equals(baseRef.get("revisionId")))throw StudioException.missing();
+            var baseContent=json.read(json.text(baseRows.get(0).get("content_json")));
+            if(baseContent.containsKey("customerMatchSource")){
+                if(pairSourceReader==null)throw StudioException.unavailable("当前买方来源暂不能核实");
+                // 正式推荐原客户的经办和角色实时复查，不能仅凭报告作者读回客户条件关联。
+                pairSourceReader.criteria(owner,new com.fasterxml.jackson.databind.ObjectMapper().valueToTree(baseContent),
+                    json.text(baseRows.get(0).get("task_id")),json.text(work.get("session_id")));
+            }
+            // 新创建工件暂仅展示当前受权事实。历史授权及来源变化提示后续单项处理。
+            var refs=sources.stream().filter(ref->"recommendation-listing".equals(ref.get("type"))).toList();
+            if(refs.size()!=2)throw StudioException.missing();
+            try{
+                staleSource=!listings.recommendationVersionsCurrent(owner,refs.stream().map(ref->
+                    new com.bkanent.common.listing.ListingSourceVersionRef(StudioListingReader.reference(ref),String.valueOf(ref.get("sourceRevision")))).toList());
+            }catch(RuntimeException unavailable){staleSource=true;}
+            if(staleSource){
+                content=new LinkedHashMap<>(Map.of("comparisonMode","PAIR","outcome","UNVERIFIED","notice","所选房源需重新核对"));sources=List.of();
+            }
+        }
         List<Map<String, Object>> dependencies = new ArrayList<>(json.objects(content.get("baseArtifactRefs")));
         if (content.get("baseArtifactRef") instanceof Map<?, ?>) dependencies.add(json.object(content.get("baseArtifactRef")));
         boolean staleDependency = false;
@@ -169,6 +200,13 @@ public class StudioArtifactsService {
                 : Map.of("status", stale ? "STALE" : sources.isEmpty()&&!recommended ? "UNKNOWN" : "CURRENT", "reasons", stale ? List.of(staleSource ? "引用房源已更新" : staleDependency ? "引用成果已有新版本" : "工作条件已有新版本") : List.of()));
         List<Map<String, Object>> actions = new ArrayList<>();
         if ("listing.candidates".equals(series.get("artifact_type"))) actions.add(Map.of("actionId", "compare:" + seriesId, "kind", "COMPARE_LISTINGS", "label", "比较差异", "availability", "AVAILABLE"));
+        if(recommended&&!stale&&pairSourceReader!=null&&pairTransport!=null&&pairTransport.recommendationConfigured()
+                &&pairSourceReader.available(content.containsKey("customerMatchSource"))){
+            try{
+                StudioRecommendationSourceReader.require(owner,content.containsKey("customerMatchSource"),true);
+                actions.add(Map.of("actionId",StudioRecommendationPairService.PREFIX+seriesId,"kind","CREATE_COMPARISON_PAIR","label","选择两套房源对比","availability","AVAILABLE"));
+            }catch(com.bkanent.common.authz.AuthzException denied){/* 当前权限不足不开放操作。 */}
+        }
         result.put("actions", actions); return result;
     }
     private static void requireRecommendationRead(String owner,boolean formal){

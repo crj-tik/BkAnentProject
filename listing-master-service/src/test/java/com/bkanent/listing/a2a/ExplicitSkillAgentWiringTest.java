@@ -64,7 +64,9 @@ class ExplicitSkillAgentWiringTest {
         var metadata = new ObjectMapper().valueToTree(extension.params());
         assertThat(metadata.path("schema")).isEqualTo(contracts.comparisonCatalog());
         assertThat(metadata.path("availability").asText()).isEqualTo("PARTIAL");
+        assertThat(metadata.path("readyActions").size()).isEqualTo(2);
         assertThat(metadata.path("readyActions").get(0).asText()).isEqualTo("listing.recommendation.prepare");
+        assertThat(metadata.path("readyActions").get(1).asText()).isEqualTo("listing.comparison.create-pair");
         assertThat(metadata.path("fingerprints").size()).isEqualTo(4);
         metadata.path("fingerprints").fields().forEachRemaining(entry -> assertThat(entry.getValue().asText())
                 .isEqualTo(contracts.fingerprint("listing-agent",entry.getKey(),"1.0")));

@@ -63,6 +63,11 @@ public class AgentRagRequestAuthentication {
             return operation == RagOperation.SEARCH ? "agent.rag.search" : "rag.space.manage";
         }
         if ("listing-master-service".equals(audience)) {
+            // 新推荐/两套结果的版本复查沿用已显式授予的全房源读取权，不能另要求本人读权或扩大旧入口。
+            if(request instanceof RagAuthorizedListingRecommendationCheckRequest && operation==RagOperation.READ
+                    &&AgentAuthorizationScope.current()!=null
+                    &&AgentAuthorizationScope.current().session().context().allowedOperations().contains("listing.read.all"))
+                return "listing.read.all";
             return operation == RagOperation.SEARCH || operation == RagOperation.READ
                     ? "listing.read" : "agent.vector-store.manage";
         }

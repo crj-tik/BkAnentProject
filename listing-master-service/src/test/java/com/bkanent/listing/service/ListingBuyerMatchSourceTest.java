@@ -74,6 +74,55 @@ class ListingBuyerMatchSourceTest {
                 "customer-service",RagOperation.READ,r.requestId(),null,new RagSigningKey(KEY,"listing-master-service",null,Set.of(RagOperation.READ),SECRET.getBytes(StandardCharsets.UTF_8)),Instant.now()));
         return reply;
     }
+    @Test void signedComparisonCandidatesPagesAllEligibleSourcesAndRejectsChangedProofOrMissingRole()throws Exception{
+        try(var f=new ListingMybatisH2Fixture()){
+            f.jdbc.execute("CREATE TABLE IF NOT EXISTS listing_registration_store_origin(listing_id BIGINT PRIMARY KEY,company_id BIGINT NOT NULL)");
+            f.jdbc.execute("CREATE TABLE IF NOT EXISTS listing_registration_day_store_origin(listing_id BIGINT PRIMARY KEY,company_id BIGINT NOT NULL)");
+            for(int i=1000;i<1102;i++)row(f,i,"ON_SALE",DISTRICT,"三房两厅",new BigDecimal("3000000"),BigDecimal.valueOf(300),50L,0);
+            row(f,1200,"ON_SALE",DISTRICT,"三房两厅",new BigDecimal("3000000.01"),BigDecimal.valueOf(300),50L,0);
+            row(f,1201,"ON_SALE",DISTRICT,"三房两厅",BigDecimal.valueOf(1000000),BigDecimal.valueOf(100),51L,0);
+            row(f,1202,"OFFLINE",DISTRICT,"三房两厅",BigDecimal.valueOf(1000000),BigDecimal.valueOf(100),50L,0);
+            var generator=KeyPairGenerator.getInstance("Ed25519");var authority=generator.generateKeyPair();var agent=generator.generateKeyPair();
+            var authProps=new com.bkanent.common.a2a.A2aAuthorizationProperties();authProps.setEnabled(true);
+            authProps.setAuthorityPublicKeys(Map.of(AUTH,ServiceIdentityCrypto.encodePublicKey(authority.getPublic())));
+            authProps.setTrustedCallerPublicKeys(Map.of("agent-pair",ServiceIdentityCrypto.encodePublicKey(agent.getPublic())));
+            var identity=new ListingRagIdentity(new ListingRagProperties(),new StaticListableBeanFactory().getBeanProvider(com.bkanent.common.rpc.RagPrincipalRpcService.class));
+            var rpc=new com.bkanent.listing.rpc.ListingRecommendationSourceRpcServiceImpl(
+                new ListingBuyerMatchSource(f.newDomainService(),f.jdbc,new ListingSourceProperties(),json),identity,authProps,json);
+            var criteria=json.createObjectNode().put("budgetUpperYuan","3000000");criteria.putArray("regionRefs").add(DISTRICT);
+            criteria.putObject("exactLayout").put("bedrooms",3).put("livingRooms",2);
+            java.util.function.Function<List<String>,AuthzResponse> issue=ops->{
+                long now=Instant.now().getEpochSecond();String nonce=Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
+                var ids=Map.of("BROKER",41L,AuthzContract.COMPANY_IDENTITY,50L);
+                var snapshot=AuthzSignature.sign(new AuthorizationSnapshot("42",10,1,false,ops,null,ids,"Ed25519",AUTH,null),authority.getPrivate());
+                var hash=AuthzCanonicalHash.snapshotHash(snapshot);
+                var context=AuthzSignature.sign(new AuthorizationContext("42",10,1,hash,ops,"agent-service","candidate-read",
+                    null,null,"b".repeat(64),"c".repeat(64),nonce,now,now+60,now+120,ids,"Ed25519",AUTH,null),authority.getPrivate());
+                var fresh=AuthzSignature.sign(new AuthzFreshness("42",10,1,AuthorizationStatus.ACTIVE,hash,now,now+30,nonce,"Ed25519",AUTH,null),authority.getPrivate());
+                return new AuthzResponse(snapshot,context,fresh);
+            };
+            var signed=issue.apply(List.of("listing.read","compare.report.create"));
+            String cursor=null;Set<String> ids=new HashSet<>();int pages=0;
+            do{
+                f.clearMapperSessionCache();
+                var query=new RecommendationSelectionSource.CandidatesQuery(criteria.toString(),DISTRICT,cursor,null,signed);
+                var proof=RecommendationSelectionSource.sign("listing-master-service",AuthzRpcOperation.READ_LISTING_RECOMMENDATION_CANDIDATES,
+                    query.digest(),"agent-pair",agent.getPrivate());
+                var reply=rpc.candidates(query,proof);assertEquals(proof.requestId(),reply.requestId());
+                for(var row:reply.items())assertTrue(ids.add(row.listingRef().sourceId()));
+                cursor=reply.nextCursor();assertTrue(++pages<=4);
+                var changed=new RecommendationSelectionSource.CandidatesQuery(criteria.toString(),"440105",null,null,signed);
+                assertThrows(AuthzException.class,()->rpc.candidates(changed,proof));
+            }while(cursor!=null);
+            assertEquals(102,ids.size());assertTrue(pages>=2);assertFalse(ids.contains("1200"));assertFalse(ids.contains("1201"));assertFalse(ids.contains("1202"));
+            var readOnly=new RecommendationSelectionSource.CandidatesQuery(criteria.toString(),DISTRICT,null,null,issue.apply(List.of("listing.read")));
+            var proof=RecommendationSelectionSource.sign("listing-master-service",AuthzRpcOperation.READ_LISTING_RECOMMENDATION_CANDIDATES,
+                readOnly.digest(),"agent-pair",agent.getPrivate());
+            assertEquals(AuthzErrorCode.PERMISSION_DENIED,assertThrows(AuthzException.class,()->rpc.candidates(readOnly,proof)).code());
+            System.out.println("COMPARISON13_SIGNED_OTHER_CANDIDATE_REAL_PAGINATION_102_DISTINCT_PROOF_AND_ROLE_DENIAL_OK");
+        }
+    }
+
     @Test void recommendationReadbackUsesSeparateSignedProspectCheckAndRejectsStaleOrWrongScope() throws Exception {
         try(var f=new ListingMybatisH2Fixture()){
             f.jdbc.execute("CREATE TABLE IF NOT EXISTS listing_registration_store_origin(listing_id BIGINT PRIMARY KEY,company_id BIGINT NOT NULL)");

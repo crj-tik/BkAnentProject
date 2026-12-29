@@ -65,6 +65,45 @@ public class ListingComparisonService {
         return ListingComparisonCardProjection.fill(store.createIfAbsent(actor, cacheKey, sourceHash, candidate));
     }
 
+    /**
+     * 新互动入口恰好两套。已核条件下的买方在售使用权限与旧通用管理快照权限独立；
+     * 复用原报告领域方法、规则、卡片与持久存储，不再由 Studio 拼一套报告。
+     */
+    public ListingComparisonReportResponse createPair(ListingComparisonCreateRequest request,
+            com.fasterxml.jackson.databind.JsonNode criteria,com.fasterxml.jackson.databind.JsonNode recommendationRef,
+            java.util.function.Function<ListingRef,ListingSourceSnapshot> current) {
+        validateRequest(request);
+        if(request.refs().size()!=2||criteria==null||recommendationRef==null||current==null)
+            throw ListingComparisonException.invalidRequest();
+        VerifiedDomainAuthorization.requireOperation("compare.report.create");
+        String actor=Long.toString(VerifiedDomainAuthorization.requireActorId());
+        var verified=new ArrayList<ListingSourceSnapshot>();
+        for(var selected:request.refs()){
+            var actual=current.apply(selected.listingRef());
+            if(actual==null||!selected.listingRef().equals(actual.listingRef())
+                    ||!selected.expectedRevision().equals(actual.revision()))throw ListingComparisonException.staleSource();
+            verified.add(actual);
+        }
+        // 两套同一轮真实源复查；任一版本或内容变化都不能生成旧选择报告。
+        for(var source:verified){
+            var latest=current.apply(source.listingRef());
+            if(latest==null||!source.listingRef().equals(latest.listingRef())||!source.revision().equals(latest.revision())
+                    ||!source.contentHash().equals(latest.contentHash()))throw ListingComparisonException.staleSource();
+        }
+        VerifiedDomainAuthorization.requireOperation("compare.report.create");
+        if(!actor.equals(Long.toString(VerifiedDomainAuthorization.requireActorId())))throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        var report=buildReport(UUID.randomUUID().toString().replace("-",""),verified,request.includeConclusion());
+        var candidate=new ListingComparisonReportResponse(report.reportId(),report.contractVersion(),report.rulesVersion(),
+                report.createdAt(),report.dataMode(),report.sources(),report.rows(),report.metrics(),report.comparisonTableMarkdown(),
+                report.conclusion(),report.pdfDownloadPath(),null,null,criteria.deepCopy(),recommendationRef.deepCopy());
+        // 原缓存维度之外绑定本次条件、推荐版本和明确选择顺序；不混入旧2–6入口。
+        String key=com.bkanent.common.authz.AuthzCanonicalHash.bodyHash(("pair-v1:"+ListingComparisonFingerprint.cacheKey(verified,RULES_VERSION,request.includeConclusion())
+                +":"+com.bkanent.common.a2a.workflow.MatchingCandidateProjection.criteriaHash(criteria)
+                +":"+recommendationRef.toString()+":"+verified.stream().map(x->x.listingRef().sourceId()).toList())
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        return ListingComparisonCardProjection.fill(store.createIfAbsent(actor,key,ListingComparisonFingerprint.sourceVersionHash(verified),candidate));
+    }
+
     public ListingComparisonReportResponse getOwned(String reportId) {
         String actor = requireReportReader();
         ListingComparisonReportResponse report = store.findOwned(reportId, actor);

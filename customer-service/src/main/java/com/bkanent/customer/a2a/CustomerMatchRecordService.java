@@ -260,6 +260,34 @@ public class CustomerMatchRecordService implements CustomerMatchingWorkflowHandl
         return row.result();
     }
 
+    /** 两套新选择只复核原正式条件及楼盘经办，不要求未选推荐房源仍在售。 */
+    @Transactional(readOnly=true,isolation=org.springframework.transaction.annotation.Isolation.READ_COMMITTED)
+    public RecommendationSelectionSource.CustomerCriteria comparisonCriteria(RecommendationSelectionSource.CustomerQuery query){
+        requireId(query.runId());requireId(query.sessionId());
+        var ctx=AuthzRequestScope.requireCurrent().context();
+        AuthzRequestScope.requireOperation(AuthzRequestScope.hasOperation("customer.match.all")?"customer.match.all":"customer.match.own");
+        AuthzRequestScope.requireOperation(AuthzRequestScope.hasOperation("customer.read.all")?"customer.read.all":"customer.read");
+        AuthzRequestScope.requireOperation(AuthzRequestScope.hasOperation("listing.read.all")?"listing.read.all":"listing.read");
+        AuthzRequestScope.requireOperation("compare.report.create");
+        var row=find(ctx.actorId(),query.runId(),query.sessionId());
+        if(row==null||ctx.companyId()==null||row.company()!=ctx.companyId()||!row.id().equals(query.recordId())
+                ||!Long.toString(row.customer()).equals(query.customerId()))throw denied();
+        if(projects==null||management.requireMatchRecordRole(row.customer())!=row.roleVersion())throw conflict();
+        var expected=new com.bkanent.customer.service.CustomerProjectMatchScope.Selection(query.relationId(),query.relationVersion(),query.bindingRef());
+        requireProjectReplay(row.id(),expected);
+        var project=projects.read(query.relationId());
+        if(project.source()!=row.customer()||project.company()!=row.company()||project.version()!=query.relationVersion()
+                ||!project.binding().equals(query.bindingRef()))throw conflict();
+        var result=row.result();var criteria=result.path("effectiveCriteria");
+        if(!row.id().equals(result.path("matchRecordId").textValue())||!query.customerId().equals(result.path("customerId").textValue())
+                ||!query.criteriaHash().equals(result.path("demandHash").textValue())||!query.criteriaHash().equals(criteriaHash(criteria)))throw conflict();
+        validateResult(result,query.runId(),row.message());
+        MatchingHardCriteria.requireCompletedMatches(criteria,result);
+        if(!project.equals(projects.read(query.relationId()))||management.requireMatchRecordRole(row.customer())!=row.roleVersion())throw conflict();
+        AuthzRequestScope.requireCurrent();
+        return new RecommendationSelectionSource.CustomerCriteria(criteria.toString(),project.projectKey());
+    }
+
     /** 原作者当前受权的固定历史来源；不代替转交授权或其他历史范围。 */
     @Transactional(readOnly=true,isolation=org.springframework.transaction.annotation.Isolation.READ_COMMITTED)
     public JsonNode readHistory(String run,String session,String recordId){

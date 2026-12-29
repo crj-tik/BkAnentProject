@@ -33,6 +33,13 @@ public class AgentRpcReferenceConfiguration {
         return listingMasterRpcService;
     }
 
+    @DubboReference(check=false, protocol="dubbo", retries=0,timeout=10000,parameters={"serialization=fastjson2ctor"})
+    private com.bkanent.common.rpc.CustomerRecommendationSourceRpcService customerRecommendationSource;
+    @DubboReference(check=false, protocol="dubbo", retries=0,timeout=10000,parameters={"serialization=fastjson2ctor"})
+    private com.bkanent.common.rpc.ListingRecommendationSourceRpcService listingRecommendationSource;
+    @Bean public com.bkanent.common.rpc.CustomerRecommendationSourceRpcService customerRecommendationSourceBridge(){return customerRecommendationSource;}
+    @Bean public com.bkanent.common.rpc.ListingRecommendationSourceRpcService listingRecommendationSourceBridge(){return listingRecommendationSource;}
+
     @Bean
     public ListingBusinessSourceRpcService listingBusinessSourceRpcServiceBridge() {
         return listingBusinessSourceRpcService;

@@ -113,6 +113,9 @@ public class ListingSnapshotWorkflowHttpTest {
     private ListingMybatisH2Fixture db;
     private KeyPair authority;
     private KeyPair caller;
+    @org.junit.jupiter.api.io.TempDir java.nio.file.Path reportsDir;
+    private com.bkanent.listing.comparison.ListingComparisonReportStore pairStore;
+    private boolean pairFixture=false;
 
     @BeforeEach
     void setUp() throws Exception {
@@ -178,6 +181,64 @@ public class ListingSnapshotWorkflowHttpTest {
             return result.get();
         }finally{f.closeFixture();}
     }
+    /** 跨域组合：同一真实Listing H2源和报告目录，签名RPC/SDK仅在进程内接线。 */
+    public static final class PairProbe implements com.bkanent.common.rpc.ListingRecommendationSourceRpcService,AutoCloseable {
+        private final ListingSnapshotWorkflowHttpTest fixture;
+        private final com.bkanent.common.a2a.A2aAuthorizationProperties keys;
+        public PairProbe(KeyPair authority,KeyPair caller,String run,String session)throws Exception{
+            fixture=new ListingSnapshotWorkflowHttpTest();fixture.setUp();fixture.authority=authority;fixture.caller=caller;
+            fixture.prepareRecommendationRows();fixture.pairFixture=true;fixture.signedRun=run;fixture.signedSession=session;
+            fixture.reportsDir=java.nio.file.Files.createTempDirectory("listing-pair-composed-");
+            fixture.recRow(91,"ON_SALE",50,"440106","三房两厅","900000","100");
+            fixture.recRow(93,"ON_SALE",50,"440106","三房两厅","950000","110");
+            fixture.recRow(94,"ON_SALE",50,"440106","三房两厅","930000","100");
+            fixture.recRow(92,"OFFLINE",50,"440106","三房两厅","900000","100");
+            for(long id:List.of(91L,92L,93L,94L)){
+                var address=new com.bkanent.listing.model.ListingPhysicalAddress("440106",id==94?"其他项目":"合成甲","一号路","一栋","一单元",Long.toString(id));
+                fixture.db.jdbc.update("UPDATE listing_info SET project_name=?,project_address=?,building_no=?,unit_no=?,room_no=?,physical_identity_key=?,physical_address_guard_key=? WHERE id=?",
+                    address.projectName(),address.projectAddress(),address.buildingNo(),address.unitNo(),address.roomNo(),address.key(),address.addressGuardKey(),id);
+            }
+            keys=new com.bkanent.common.a2a.A2aAuthorizationProperties();keys.setEnabled(true);
+            keys.setAuthorityPublicKeys(Map.of(AUTH_KEY_ID,ServiceIdentityCrypto.encodePublicKey(authority.getPublic())));
+            keys.setTrustedCallerPublicKeys(Map.of(CALLER_KEY_ID,ServiceIdentityCrypto.encodePublicKey(caller.getPublic())));
+        }
+        public JsonNode exchange(JsonNode request,String operation) {
+            var result=new java.util.concurrent.atomic.AtomicReference<JsonNode>();
+            fixture.withHttp(http->result.set(fixture.workflowResult(fixture.send(http,operation,fixture.dataPart((ObjectNode)request)),(ObjectNode)request)));
+            return result.get();
+        }
+        private com.bkanent.listing.source.ListingBuyerMatchSource source(){
+            var config=new MybatisConfiguration();
+            config.setEnvironment(new Environment("pair-prospect-h2",new SpringManagedTransactionFactory(),fixture.db.jdbc.getDataSource()));
+            config.addMapper(ListingMapper.class);
+            var domain=fixture.db.newDomainService();
+            org.springframework.test.util.ReflectionTestUtils.setField(domain,"baseMapper",new SqlSessionTemplate(
+                new MybatisSqlSessionFactoryBuilder().build(config)).getMapper(ListingMapper.class));
+            return new com.bkanent.listing.source.ListingBuyerMatchSource(domain,fixture.db.jdbc,new ListingSourceProperties(),fixture.json);
+        }
+        private com.bkanent.listing.rag.ListingRagIdentity identity(){
+            return new com.bkanent.listing.rag.ListingRagIdentity(new com.bkanent.listing.config.ListingRagProperties(),
+                new org.springframework.beans.factory.support.StaticListableBeanFactory().getBeanProvider(com.bkanent.common.rpc.RagPrincipalRpcService.class));
+        }
+        @Override public com.bkanent.common.listing.ListingBuyerMatchRead.Reply candidates(
+                com.bkanent.common.listing.RecommendationSelectionSource.CandidatesQuery query,CallerProof proof){
+            return new com.bkanent.listing.rpc.ListingRecommendationSourceRpcServiceImpl(source(),identity(),keys,fixture.json).candidates(query,proof);
+        }
+        public boolean check(com.bkanent.common.authz.AuthzResponse auth,List<com.bkanent.common.listing.ListingSourceVersionRef> refs){
+            try(var scope=com.bkanent.common.authz.AuthzRequestScope.verifyAndOpenForwarded(auth,"agent-service",keys.authorityKeys(),Instant.now())){
+                return source().recommendationVersionsCurrent(new com.bkanent.common.listing.ListingSnapshotCheckRequest(
+                    com.bkanent.common.listing.ListingBusinessResponse.VERSION,refs),()->identity().requireReader(null));
+            }
+        }
+        public long stored()throws Exception{
+            try(var files=java.nio.file.Files.list(fixture.reportsDir)){return files.filter(p->p.getFileName().toString().endsWith(".listing.json")).count();}
+        }
+        @Override public void close()throws Exception{
+            fixture.closeFixture();
+            try(var files=java.nio.file.Files.walk(fixture.reportsDir)){for(var path:files.sorted(java.util.Comparator.reverseOrder()).toList())java.nio.file.Files.deleteIfExists(path);}
+        }
+    }
+
     private void prepareRecommendationRows(){
         recommendationFixture=true;
         db.jdbc.execute("CREATE TABLE IF NOT EXISTS listing_registration_store_origin(listing_id BIGINT PRIMARY KEY,company_id BIGINT NOT NULL)");
@@ -236,6 +297,62 @@ public class ListingSnapshotWorkflowHttpTest {
             db.jdbc.update("UPDATE listing_info SET version=6,asking_price_yuan=3400000 WHERE id=101");
             assertWorkflowFailure(http,formal,READ,"CONTEXT_CONFLICT");
             System.out.println("COMPARISON12_SIGNED_LISTING_REAL_H2_CURRENT_HARD_SOFT_FORMAL_RECHECK_OK");
+        });
+    }
+
+    @Test void signedPairUsesSameCriteriaAndActualDomainStoreWithoutRecommendationMembership() throws Exception {
+        prepareRecommendationRows();pairFixture=true;
+        for(int i=101;i<=112;i++)recRow(i,"ON_SALE",50,"440106","三房两厅","3500000","100");
+        recRow(120,"ON_SALE",50,"440105","三房两厅","3000000","100");
+        recRow(121,"ON_SALE",50,"440106","三房两厅","3500001","100");
+        recRow(122,"ON_SALE",50,"440106","两房两厅","3000000","100");
+        recRow(123,"OFFLINE",50,"440106","三房两厅","3000000","100");
+        recRow(124,"ON_SALE",51,"440106","三房两厅","3000000","100");
+        withHttp(http->{
+            var recommend=request(11,CREATE).put("action",ListingRecommendationService.ACTION);
+            var criteria=recommend.putObject("payload").putObject("criteria").put("budgetUpperYuan","3500000");
+            criteria.putArray("regionRefs").add("440106");criteria.putObject("exactLayout").put("bedrooms",3).put("livingRooms",2);
+            var rec=workflowResult(send(http,READ,dataPart(recommend)),recommend).path("payload");
+            assertThat(rec.path("candidates").size()).isEqualTo(10);
+            var listed=new java.util.HashSet<String>();for(var row:rec.path("candidates"))listed.add(row.at("/listingRef/sourceId").asText());
+            String first=listed.iterator().next(),outside=java.util.stream.IntStream.rangeClosed(101,112).mapToObj(String::valueOf)
+                    .filter(id->!listed.contains(id)).findFirst().orElseThrow();
+            var pair=request(11,CREATE).put("action",ListingComparisonPairService.ACTION);
+            var body=pair.putObject("payload");body.set("criteria",criteria);body.set("recommendationRef",rec.get("recommendationRef"));
+            var selection=body.putArray("selection");
+            for(String id:List.of(first,outside))selection.addObject().put("expectedRevision","listing-v5").putObject("listingRef")
+                    .put("sourceSystem","legacy-local").put("sourceId",id);
+            var actual=workflowResult(send(http,"compare.report.create",dataPart(pair)),pair);
+            assertThat(actual.path("status").asText()).isEqualTo("SUCCEEDED");
+            var report=actual.at("/payload/report");assertThat(report.path("cards").size()).isEqualTo(2);
+            assertThat(report.at("/cards/0/listingRef/sourceId").asText()).isEqualTo(first);
+            assertThat(report.at("/cards/1/listingRef/sourceId").asText()).isEqualTo(outside);
+            assertThat(report.at("/cards/1/totalPrice/amount").asText()).isEqualTo("3500000");
+            String reportId=report.path("reportId").asText();
+            var stored=pairStore.findOwned(reportId,ACTOR);
+            assertThat(stored.sources()).hasSize(2);assertThat(stored.criteria()).isEqualTo(criteria);
+            assertThat(stored.recommendationRef()).isEqualTo(rec.path("recommendationRef"));
+            assertThat(workflowResult(send(http,"compare.report.create",dataPart(pair)),pair).at("/payload/report/reportId").asText()).isEqualTo(reportId);
+            assertThat(org.junit.jupiter.api.Assertions.assertThrows(com.bkanent.common.authz.AuthzException.class,
+                ()->pairStore.findOwned(reportId,"456")).code()).isEqualTo(com.bkanent.common.authz.AuthzErrorCode.PERMISSION_DENIED);
+            for(String invalidId:List.of("120","121","122","123","124")){
+                var invalid=pair.deepCopy();invalid.withObject("/payload/selection/1/listingRef").put("sourceId",invalidId);
+                assertWorkflowFailure(http,invalid,"compare.report.create","FORBIDDEN");
+            }
+            var duplicate=pair.deepCopy();duplicate.withObject("/payload/selection/1/listingRef").put("sourceId",first);
+            assertInvalid(http,dataPart(duplicate));
+            var one=pair.deepCopy();((com.fasterxml.jackson.databind.node.ArrayNode)one.at("/payload/selection")).remove(1);
+            assertInvalid(http,dataPart(one));
+            var three=pair.deepCopy();((com.fasterxml.jackson.databind.node.ArrayNode)three.at("/payload/selection")).add(pair.at("/payload/selection/0").deepCopy());
+            assertInvalid(http,dataPart(three));
+            assertWorkflowFailure(http,pair,READ,"PERMISSION_DENIED");
+            db.jdbc.update("UPDATE listing_info SET version=6 WHERE id=?",Long.parseLong(outside));
+            assertWorkflowFailure(http,pair,"compare.report.create","SOURCE_VERSION_CONFLICT");
+            try(var files=java.nio.file.Files.list(reportsDir)){
+                assertThat(files.filter(p->p.getFileName().toString().endsWith(".listing.json")).count()).isEqualTo(1);
+            }
+            java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation13-real-domain-report.json"),report.toString());
+            System.out.println("COMPARISON13_SIGNED_LISTING_REAL_H2_EXACT_PAIR_OUTSIDE_RECOMMENDATION_REJECT_ALL_NO_FALSE_REPORT_OK");
         });
     }
 
@@ -464,6 +581,14 @@ public class ListingSnapshotWorkflowHttpTest {
             org.springframework.test.util.ReflectionTestUtils.setField(domain,"baseMapper",mapper);
             var port=new com.bkanent.listing.source.ListingBuyerMatchSource(domain,db.jdbc,new ListingSourceProperties(),json);
             runner=runner.withBean(ListingRecommendationService.class,()->new ListingRecommendationService(port,json));
+            if(pairFixture){
+                var properties=new com.bkanent.listing.comparison.config.ListingComparisonProperties();
+                properties.setStorageDir(reportsDir.toString());
+                pairStore=new com.bkanent.listing.comparison.ListingComparisonReportStore(json,properties,new com.bkanent.listing.comparison.ListingComparisonPdfService());
+                pairStore.initialize();
+                var reports=new com.bkanent.listing.comparison.ListingComparisonService(source,pairStore);
+                runner=runner.withBean(ListingComparisonPairService.class,()->new ListingComparisonPairService(port,reports,json));
+            }
         }
         runner.run(context -> {
                     assertThat(context).hasNotFailed();
@@ -585,7 +710,7 @@ public class ListingSnapshotWorkflowHttpTest {
         long now = Instant.now().getEpochSecond();
         String permissionHash = "a".repeat(64);
         var parent = AuthzSignature.sign(new AuthorizationContext(actor, 4, 2, permissionHash,
-                recommendationFixture?List.of(READ,READ_ALL,WRONG_OPERATION,"customer.match.own","customer.read"):
+                recommendationFixture?List.of(READ,READ_ALL,WRONG_OPERATION,"customer.match.own","customer.read","compare.report.create","compare.report.read.own"):
                 marketing ? List.of(READ, READ_ALL, WRONG_OPERATION,DRAFT) : List.of(READ, READ_ALL, WRONG_OPERATION), CALLER, "fixture-entry", signedRun, signedSession,
                 "b".repeat(64), permissionHash, nonce(), now, now + 300, now + 300, recommendationFixture?Map.of("BROKER",41L,"COMPANY",50L):Map.of("BROKER", 41L),
                 AuthzContract.ALGORITHM, AUTH_KEY_ID, null), authority.getPrivate());

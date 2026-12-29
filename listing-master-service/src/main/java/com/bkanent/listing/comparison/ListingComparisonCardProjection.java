@@ -57,7 +57,7 @@ final class ListingComparisonCardProjection {
         return new ListingComparisonReportResponse(report.reportId(), report.contractVersion(),
                 report.rulesVersion(), report.createdAt(), report.dataMode(), report.sources(),
                 report.rows(), report.metrics(), report.comparisonTableMarkdown(), report.conclusion(),
-                report.pdfDownloadPath(), cards, winners);
+                report.pdfDownloadPath(), cards, winners,report.criteria(),report.recommendationRef());
     }
 
     /** 单一指标的确定性归属：缺值房源不参与；并列时每个胜出房源都获得徽标与记录。 */

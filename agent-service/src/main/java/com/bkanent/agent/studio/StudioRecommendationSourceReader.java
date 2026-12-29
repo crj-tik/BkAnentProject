@@ -1,0 +1,100 @@
+package com.bkanent.agent.studio;
+
+import com.bkanent.agent.authorization.AgentAuthorizationScope;
+import com.bkanent.agent.config.AgentAuthorizationProperties;
+import com.bkanent.common.a2a.workflow.*;
+import com.bkanent.common.authz.*;
+import com.bkanent.common.listing.*;
+import com.bkanent.common.listing.RecommendationSelectionSource.*;
+import com.bkanent.common.rpc.*;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.stereotype.Component;
+import java.util.*;
+
+/** 从原受信工件与当前Customer原账读取条件；不同于浏览器回传的自报条件。 */
+@Component
+public final class StudioRecommendationSourceReader {
+    private final ObjectProvider<CustomerRecommendationSourceRpcService> customers;
+    private final ObjectProvider<ListingRecommendationSourceRpcService> listings;
+    private final AgentAuthorizationProperties auth;
+    private final ObjectMapper json;
+    public StudioRecommendationSourceReader(ObjectProvider<CustomerRecommendationSourceRpcService> customers,
+            ObjectProvider<ListingRecommendationSourceRpcService> listings,AgentAuthorizationProperties auth,ObjectMapper json){
+        this.customers=customers;this.listings=listings;this.auth=auth;this.json=json;
+    }
+    public record Criteria(JsonNode value,String hash,String projectKey,String customerId){}
+    static AgentAuthorizationScope.Entry require(String owner,boolean formal,boolean create){
+        var entry=AgentAuthorizationScope.current();
+        if(entry==null)throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
+        entry.requireActor(owner);var ctx=entry.session().context();
+        if(ctx.companyId()==null||ctx.companyId()<=0||ctx.businessIdentities().getOrDefault("BROKER",0L)<=0)
+            throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        entry.session().requirePermission("agent.workflow.artifact.read");
+        entry.session().requirePermission(ctx.allowedOperations().contains("listing.read.all")?"listing.read.all":"listing.read");
+        entry.session().requirePermission("compare.report.read.own");
+        if(create)entry.session().requirePermission("compare.report.create");
+        if(formal){
+            entry.session().requirePermission(ctx.allowedOperations().contains("customer.read.all")?"customer.read.all":"customer.read");
+            entry.session().requirePermission(ctx.allowedOperations().contains("customer.match.all")?"customer.match.all":"customer.match.own");
+        }
+        return entry;
+    }
+    private static AuthzResponse authorization(AgentAuthorizationScope.Entry entry){
+        return new AuthzResponse(entry.session().snapshot(),entry.session().context(),entry.session().freshness());
+    }
+    Criteria criteria(String owner,JsonNode content,String run,String session){
+        boolean formal=content.has("customerMatchSource");var entry=require(owner,formal,true);
+        String hash=content.path("criteriaHash").textValue();JsonNode criteria;
+        String key=null,customer=null;
+        if(formal){
+            var provider=customers.getIfAvailable();
+            if(!auth.isEnabled()||provider==null)throw StudioException.unavailable("当前买方来源暂不可核实");
+            var pointer=content.path("customerMatchSource");var relation=pointer.path("projectRelation");
+            if(!run.equals(pointer.path("runId").textValue())||!session.equals(pointer.path("sessionId").textValue()))throw changed();
+            customer=pointer.path("customerId").textValue();
+            var query=new CustomerQuery(run,session,pointer.path("recordId").textValue(),customer,
+                relation.path("relationId").asLong(),relation.path("expectedVersion").asLong(),relation.path("bindingRef").textValue(),hash,authorization(entry));
+            try{
+                var result=provider.criteria(query,RecommendationSelectionSource.sign("customer-service",
+                    AuthzRpcOperation.CHECK_CUSTOMER_RECOMMENDATION_SOURCE,query.digest(),auth.getKeyId(),auth.signingKey()));
+                if(result==null)throw changed();
+                criteria=json.readTree(result.criteriaJson());key=result.projectKey();
+            }catch(AuthzException e){throw e;}catch(StudioException e){throw e;}
+            catch(Exception unavailable){throw StudioException.unavailable("当前买方来源暂不可核实");}
+            if(MatchingDemandRuntime.reference(criteria)==null)throw changed();
+        }else{
+            criteria=content.path("criteria");
+            if(criteria.has("provenanceRefs"))throw changed();
+        }
+        if(hash==null||!hash.equals(MatchingCandidateProjection.criteriaHash(criteria))
+                ||!MatchingHardCriteria.missing(criteria).isEmpty())throw changed();
+        for(var region:criteria.path("regionRefs"))if(!MatchingHardCriteria.preciseRegion(region.textValue()))throw changed();
+        require(owner,formal,true);
+        return new Criteria(criteria,hash,key,customer);
+    }
+    ListingBuyerMatchRead.Reply page(String owner,Criteria criteria,String region,String cursor){
+        var entry=require(owner,criteria.customerId()!=null,true);
+        var provider=listings.getIfAvailable();
+        if(!auth.isEnabled()||provider==null)throw StudioException.unavailable("当前房源筛选暂不可用");
+        var query=new CandidatesQuery(criteria.value().toString(),region,cursor,criteria.projectKey(),authorization(entry));
+        var proof=RecommendationSelectionSource.sign("listing-master-service",AuthzRpcOperation.READ_LISTING_RECOMMENDATION_CANDIDATES,
+            query.digest(),auth.getKeyId(),auth.signingKey());
+        try{
+            var reply=provider.candidates(query,proof);
+            if(reply==null||!proof.requestId().equals(reply.requestId()))throw changed();
+            require(owner,criteria.customerId()!=null,true);
+            return reply;
+        }catch(AuthzException e){throw e;}catch(StudioException e){throw e;}
+        catch(RuntimeException unavailable){throw StudioException.unavailable("当前房源筛选暂不可用");}
+    }
+    static StudioException authorizationFailure(AuthzException denied){
+        return new StudioException(org.springframework.http.HttpStatus.valueOf(denied.code().httpStatus()),denied.code().name(),
+            "原推荐业务授权或来源关系已变化，请重新核对");
+    }
+    boolean available(boolean formal){
+        return auth.isEnabled()&&listings.getIfAvailable()!=null&&(!formal||customers.getIfAvailable()!=null);
+    }
+    static StudioException changed(){return StudioException.conflict("SOURCE_VERSION_CONFLICT","本次需求或原业务来源已变化，请重新核对");}
+}

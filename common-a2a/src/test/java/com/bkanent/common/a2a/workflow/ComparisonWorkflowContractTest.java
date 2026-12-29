@@ -62,6 +62,15 @@ class ComparisonWorkflowContractTest {
         var create=envelope(C,true);((ObjectNode)create.at("/payload/report")).withArray("cards").add(create.at("/payload/report/cards/0").deepCopy());
         assertThrows(IllegalArgumentException.class,()->contracts.validateResponse(A,C,V,envelope(C,false),create));
     }
+    @Test void formalPairCannotOmitExactProjectAndTemporaryCannotInventOne(){
+        var pair=envelope(C,false);var body=(ObjectNode)pair.path("payload");
+        body.put("customerId","123");
+        assertThrows(IllegalArgumentException.class,()->contracts.validateRequest(A,C,V,pair));
+        body.put("projectKey","e".repeat(64));
+        assertDoesNotThrow(()->contracts.validateRequest(A,C,V,pair));
+        body.remove("customerId");
+        assertThrows(IllegalArgumentException.class,()->contracts.validateRequest(A,C,V,pair));
+    }
     @Test void fingerprintsTrackSharedCandidatesWithoutChangingUnrelatedActions(){
         var e=WorkflowSchemas.readResource("a2a-workflow.schema.json");var l=WorkflowSchemas.readResource("listing-actions.schema.json");
         var m=WorkflowSchemas.readResource("marketing-actions.schema.json");var c=WorkflowSchemas.readResource("matching-actions.schema.json");

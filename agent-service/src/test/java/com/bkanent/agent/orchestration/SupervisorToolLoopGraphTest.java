@@ -54,6 +54,11 @@ public class SupervisorToolLoopGraphTest {
     private CompiledGraph graph;
     private final ApprovalResumeClaimStore claims = mock(ApprovalResumeClaimStore.class);
     private final SessionStreamService events = mock(SessionStreamService.class);
+    private record PairComposition(com.bkanent.common.rpc.CustomerRecommendationSourceRpcService customers,
+            java.util.function.Supplier<AuthzResponse> signed,java.security.KeyPair authority,java.security.KeyPair caller){}
+    private PairComposition pairComposition;
+    private AutoCloseable pairProbe;
+
 
     @BeforeEach
     void setup() throws Exception {
@@ -77,7 +82,7 @@ public class SupervisorToolLoopGraphTest {
         when(skills.findSupervisorSkills()).thenReturn(List.of());
         when(catalog.snapshot("1", true)).thenReturn(Map.of("local:search", capability("search")));
     }
-    @AfterEach void cleanup() { factory.close(); runner.close(); }
+    @AfterEach void cleanup() throws Exception { if(pairProbe!=null)pairProbe.close();factory.close(); runner.close(); }
 
     private com.bkanent.agent.memory.SupervisorMemoryLifecycle successfulMemory() {
         var lifecycle = mock(com.bkanent.agent.memory.SupervisorMemoryLifecycle.class);
@@ -305,6 +310,15 @@ public class SupervisorToolLoopGraphTest {
         try{fixture.composedCustomer43(bridge,null,null,null,binding);}finally{fixture.cleanup();}
     }
 
+    public static void verifyRecommendation13PairComposition(
+            java.util.function.Function<Map<String,Object>,com.fasterxml.jackson.databind.JsonNode> bridge,String binding,
+            com.bkanent.common.rpc.CustomerRecommendationSourceRpcService customers,java.util.function.Supplier<AuthzResponse> signed,
+            java.security.KeyPair authority,java.security.KeyPair caller)throws Exception{
+        var fixture=new SupervisorToolLoopGraphTest();fixture.setup();
+        fixture.pairComposition=new PairComposition(customers,signed,authority,caller);
+        try{fixture.composedCustomer43(bridge,null,null,null,binding);}finally{fixture.cleanup();}
+    }
+
     private void composedCustomer43(
             java.util.function.Function<Map<String,Object>,com.fasterxml.jackson.databind.JsonNode> bridge,
             java.util.function.BiFunction<String,String,com.fasterxml.jackson.databind.JsonNode> detail,
@@ -331,11 +345,19 @@ public class SupervisorToolLoopGraphTest {
         when(entry.session()).thenReturn(authSession);when(authSession.context()).thenReturn(context);
         when(entry.requireActor(null)).thenReturn("123");
         when(context.allowedOperations()).thenReturn(List.of("customer.match.own","listing.read","customer.read"));
-        boolean recommendation12=projectBinding!=null&&Boolean.getBoolean("recommendation12.composed");
+        boolean recommendation12=projectBinding!=null&&(Boolean.getBoolean("recommendation12.composed")||pairComposition!=null);
         if(recommendation12){
             when(context.businessIdentities()).thenReturn(Map.of("BROKER",41L,"COMPANY",50L));when(context.companyId()).thenReturn(50L);
             org.springframework.test.util.ReflectionTestUtils.setField(matchProjection,"recommendations",new SupervisorRecommendationService(transport,mapper));
             when(transport.exchangeListingRecommendation(anyString(),anyString(),any())).thenAnswer(inv->{
+                if(pairComposition!=null){
+                    var request=(com.fasterxml.jackson.databind.JsonNode)inv.getArgument(2);
+                    pairProbe=(AutoCloseable)Class.forName("com.bkanent.listing.a2a.ListingSnapshotWorkflowHttpTest$PairProbe")
+                        .getConstructor(java.security.KeyPair.class,java.security.KeyPair.class,String.class,String.class)
+                        .newInstance(pairComposition.authority(),pairComposition.caller(),request.path("workflowId").asText(),inv.<String>getArgument(1));
+                    return (com.fasterxml.jackson.databind.JsonNode)pairProbe.getClass().getMethod("exchange",com.fasterxml.jackson.databind.JsonNode.class,String.class)
+                        .invoke(pairProbe,request,"listing.read");
+                }
                 return (com.fasterxml.jackson.databind.JsonNode)Class.forName("com.bkanent.listing.a2a.ListingSnapshotWorkflowHttpTest")
                         .getMethod("recommendation12ActualSdk",com.fasterxml.jackson.databind.JsonNode.class,String.class)
                         .invoke(null,inv.getArgument(2),inv.getArgument(1));
@@ -416,12 +438,11 @@ public class SupervisorToolLoopGraphTest {
             works.bindMatchWait(waitStore);works.bindMatchRevisions(revisions);
             var closure=new com.bkanent.agent.studio.StudioCustomerDemandClosureService(repository,new com.bkanent.agent.studio.StudioJson(mapper),mapper,store,query,
                     mock(com.bkanent.agent.authorization.AgentExecutionBindingCoordinator.class),transport);
-            var commands=new com.bkanent.agent.studio.StudioCommandService(repository,new com.bkanent.agent.studio.StudioJson(mapper),works,null,null);
             org.springframework.test.util.ReflectionTestUtils.invokeMethod(works,"bindDemandClosures",closure);
-            org.springframework.test.util.ReflectionTestUtils.invokeMethod(commands,"bindDemandClosures",closure);
             when(transport.exchangeCustomerDemandFinalize(anyString(),anyString(),any(),eq("customer.update.own"))).thenAnswer(inv->bridge.apply(
                     Map.of("scenario","finalize","taskId",inv.<String>getArgument(0),"sessionId",inv.<String>getArgument(1),"request",inv.getArgument(2))));
             com.bkanent.agent.studio.StudioArtifactsService artifacts;
+            var listingReader=mock(com.bkanent.agent.studio.StudioListingReader.class);
             if(recommendation12){
                 // 实际 H2 Mapper、原持久化节点及 Studio 读回，Memory 物理网络仍为明确受控适配。
                 jdbc.execute("CREATE TABLE agent_task_artifact(id BIGINT AUTO_INCREMENT PRIMARY KEY,artifact_id VARCHAR(128) UNIQUE,task_id VARCHAR(128),session_id VARCHAR(128),agent_id VARCHAR(128),artifact_type VARCHAR(64),version_no INT,content_json CLOB,metadata_json CLOB,created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,updated_at TIMESTAMP,deleted INT DEFAULT 0)");
@@ -443,11 +464,13 @@ public class SupervisorToolLoopGraphTest {
                             }catch(Exception e){throw new IllegalStateException(e);}
                         },inv.getArgument(0),inv.getArgument(1)));
                 artifacts=new com.bkanent.agent.studio.StudioArtifactsService(repository,new com.bkanent.agent.studio.StudioJson(mapper),query,works,
-                        mock(com.bkanent.agent.studio.StudioListingReader.class));
+                        listingReader);
             }else {
                 artifacts=mock(com.bkanent.agent.studio.StudioArtifactsService.class);
                 when(artifacts.list(anyString(),anyString(),isNull(),anyInt())).thenReturn(Map.of("items",List.of()));
             }
+            var commands=new com.bkanent.agent.studio.StudioCommandService(repository,new com.bkanent.agent.studio.StudioJson(mapper),works,artifacts,listingReader);
+            org.springframework.test.util.ReflectionTestUtils.invokeMethod(commands,"bindDemandClosures",closure);
             var identity=mock(com.bkanent.agent.studio.StudioIdentity.class);when(identity.owner()).thenReturn("123");
             var mvc=org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(
                     new com.bkanent.agent.studio.StudioController(identity,works,artifacts,null,commands))
@@ -498,13 +521,85 @@ public class SupervisorToolLoopGraphTest {
                     assertThat(content.path("customerMatchSource").path("runId").asText()).isEqualTo(run);
                     assertThat(content.path("candidateCount").asInt()).isEqualTo(1);
                     assertThat(content.has("criteria")).isFalse();assertThat(content.has("candidates")).isFalse();
+                    if(pairComposition!=null){
+                        // 真实授权签名与实际Customer、Listing提供者。跨域物理网络用已知同进程桥接。
+                        var signed=pairComposition.signed().get();when(authSession.context()).thenReturn(signed.context());
+                        when(authSession.snapshot()).thenReturn(signed.snapshot());when(authSession.freshness()).thenReturn(signed.freshness());
+                        var beanFactory=new org.springframework.beans.factory.support.StaticListableBeanFactory();
+                        beanFactory.addBean("customerSource",pairComposition.customers());beanFactory.addBean("listingSource",pairProbe);
+                        var authorization=mock(AgentAuthorizationProperties.class);when(authorization.isEnabled()).thenReturn(true);
+                        when(authorization.getKeyId()).thenReturn("fixture-agent");when(authorization.signingKey()).thenReturn(pairComposition.caller().getPrivate());
+                        var sourceReader=new com.bkanent.agent.studio.StudioRecommendationSourceReader(
+                            beanFactory.getBeanProvider(com.bkanent.common.rpc.CustomerRecommendationSourceRpcService.class),
+                            beanFactory.getBeanProvider(com.bkanent.common.rpc.ListingRecommendationSourceRpcService.class),authorization,mapper);
+                        org.springframework.test.util.ReflectionTestUtils.setField(artifacts,"pairSourceReader",sourceReader);
+                        org.springframework.test.util.ReflectionTestUtils.setField(artifacts,"pairTransport",transport);
+                        var pairs=new com.bkanent.agent.studio.StudioRecommendationPairService(repository,new com.bkanent.agent.studio.StudioJson(mapper),
+                            artifacts,works,sourceReader,mock(com.bkanent.agent.authorization.AgentExecutionBindingCoordinator.class),transport,mapper);
+                        org.springframework.test.util.ReflectionTestUtils.setField(commands,"pairs",pairs);
+                        when(transport.recommendationConfigured()).thenReturn(true);
+                        when(transport.exchangeListingComparisonPair(anyString(),anyString(),any())).thenAnswer(inv->
+                            pairProbe.getClass().getMethod("exchange",com.fasterxml.jackson.databind.JsonNode.class,String.class)
+                                .invoke(pairProbe,inv.getArgument(2),"compare.report.create"));
+                        when(listingReader.recommendationVersionsCurrent(eq("123"),anyList())).thenAnswer(inv->
+                            pairProbe.getClass().getMethod("check",AuthzResponse.class,List.class).invoke(pairProbe,signed,inv.getArgument(1)));
+                    }
                     try(var scope=AgentAuthorizationScope.open(entry)){
                         var resultArtifacts=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(path+"/"+work+"/artifacts"))
                             .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
                         var view=mapper.readTree(resultArtifacts.getContentAsByteArray()).at("/data/items/0");
                         assertThat(view.path("type").asText()).isEqualTo("listing.recommendation");
                         assertThat(view.at("/freshness/status").asText()).isEqualTo("CURRENT");
-                        assertThat(view.path("actions").size()).isEqualTo(0);
+                        if(pairComposition==null)assertThat(view.path("actions").size()).isEqualTo(0);
+                        else {
+                            assertThat(view.at("/actions/0/kind").asText()).isEqualTo("CREATE_COMPARISON_PAIR");
+                            String series=view.path("seriesId").asText(),revision=view.path("revisionId").asText();
+                            String resource="/agent/studio/v1/artifact-series/"+series;
+                            var candidatesResp=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(resource+"/recommendation-candidates").param("version","1"))
+                                .andReturn().getResponse();
+                            assertThat(candidatesResp.getStatus()).as(candidatesResp.getContentAsString()).isEqualTo(200);
+                            var candidates=mapper.readTree(candidatesResp.getContentAsByteArray()).path("data");
+                            assertThat(candidates.path("criteriaHash")).isEqualTo(view.at("/content/criteriaHash"));
+                            assertThat(candidates.path("items").size()).isEqualTo(2);
+                            assertThat(candidates.toString()).contains("\"91\"","\"93\"").doesNotContain("\"94\"","\"92\"");
+                            var command=mapper.createObjectNode().put("requestId","explicit-pair-13").put("expectedContextRevision",1)
+                                .put("actionId",view.at("/actions/0/actionId").asText());
+                            command.putArray("artifactRefs").addObject().put("seriesId",series).put("revisionId",revision).put("version",1);
+                            var selection=command.putObject("input").putArray("selection");
+                            for(var row:candidates.path("items")){
+                                var selected=selection.addObject().put("expectedRevision",row.path("listingVersion").asText());
+                                selected.set("listingRef",row.get("listingRef"));
+                            }
+                            var dup=command.deepCopy().put("requestId","invalid-duplicate-13");
+                            var duplicate=(com.fasterxml.jackson.databind.node.ArrayNode)dup.at("/input/selection");duplicate.set(1,duplicate.get(0));
+                            mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path+"/"+work+"/commands")
+                                .contentType("application/json").content(dup.toString())).andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isBadRequest());
+                            var stale=command.deepCopy().put("requestId","invalid-version-13");stale.withObject("/input/selection/1").put("expectedRevision","listing-v4");
+                            mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path+"/"+work+"/commands")
+                                .contentType("application/json").content(stale.toString())).andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isConflict());
+                            var submitted=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path+"/"+work+"/commands")
+                                .contentType("application/json").content(command.toString())).andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
+                            var receipt=mapper.readTree(submitted.getContentAsByteArray()).path("data");
+                            String reportSeries=receipt.at("/artifactRefs/0/seriesId").asText();assertThat(reportSeries).isNotBlank();
+                            var rereadReport=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/agent/studio/v1/artifact-series/"+reportSeries))
+                                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
+                            var report=mapper.readTree(rereadReport.getContentAsByteArray()).path("data");
+                            assertThat(report.at("/content/comparisonMode").asText()).isEqualTo("PAIR");
+                            assertThat(report.at("/content/report/cards").size()).isEqualTo(2);
+                            assertThat(report.at("/content/report/reportId").asText()).matches("[a-f0-9]{32}");
+                            assertThat(report.at("/content/selection")).isEqualTo(command.at("/input/selection"));
+                            assertThat(report.at("/content/report").has("criteria")).isFalse();
+                            var repeat=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path+"/"+work+"/commands")
+                                .contentType("application/json").content(command.toString())).andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
+                            assertThat(mapper.readTree(repeat.getContentAsByteArray()).at("/data/artifactRefs/0/seriesId").asText()).isEqualTo(reportSeries);
+                            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM studio_artifact_series WHERE artifact_type='listing.comparison'",Long.class)).isEqualTo(1L);
+                            assertThat(pairProbe.getClass().getMethod("stored").invoke(pairProbe)).isEqualTo(1L);
+                            java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation13-real-studio-candidates.json"),candidates.toString());
+                            java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation13-real-studio-report.json"),report.toString());
+                            java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation13-real-studio-source.json"),view.toString());
+                            java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation13-real-studio-command-receipt.json"),receipt.toString());
+                            System.out.println("COMPARISON13_REAL_STUDIO_PROJECT_SIGNED_CUSTOMER_SOURCE_REAL_LISTING_PAGE_PAIR_REPORT_PERSISTENCE_AND_REPLAY_OK");
+                        }
                         java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation12-studio-artifact.json"),view.toString());
                         System.out.println("COMPARISON12_REAL_STUDIO_GRAPH_FORMAL_POINTER_PERSISTENCE_READ_OK");
                     }

@@ -55,6 +55,25 @@ class StudioListingReaderAuthorizationTest {
         verifyNoInteractions(source);
     }
 
+    @Test void pairProspectVersionReadbackUsesExplicitAllReadWithoutAutoGrantingOwnRead()throws Exception{
+        var source=mock(ListingBusinessSourceRpcService.class);var reader=reader(source);
+        when(source.recommendationVersionsCurrent(any(),any(),any())).thenAnswer(inv->{
+            RagAuthorizedListingRecommendationCheckRequest request=inv.getArgument(0);
+            RagAuthEnvelope proof=inv.getArgument(1);AuthzResponse auth=inv.getArgument(2);
+            assertThat(auth.context().allowedOperations()).containsExactly("listing.read.all");
+            RagRequestSigner.verify(proof,RagCanonicalHash.requestHash(request),"listing-master-service",RagOperation.READ,
+                request.requestId(),null,new RagSigningKey("studio-test-key","agent-service",null,Set.of(RagOperation.READ),
+                SECRET.getBytes(java.nio.charset.StandardCharsets.UTF_8)),Instant.now());
+            return true;
+        });
+        try(var ignored=AgentAuthorizationScope.open(entry(List.of("listing.read.all")))){
+            assertThat(reader.recommendationVersionsCurrent(OWNER,List.of(new ListingSourceVersionRef(REF,"revision-7")))).isTrue();
+            // 普通旧管理查询继续独立要求其既有本人读动作，不把新用途扩大到旧API。
+            assertThatThrownBy(()->reader.search(OWNER,"原普通入口",null,10)).isInstanceOf(AuthzException.class);
+        }
+        verify(source).recommendationVersionsCurrent(any(),any(),any());verify(source,never()).search(any(),any(),any());
+    }
+
     @Test
     void expectedSnapshotUsesSignedStableSourceChecksAndRejectsChangedContent() throws Exception {
         ListingBusinessSourceRpcService source = mock(ListingBusinessSourceRpcService.class);

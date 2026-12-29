@@ -39,6 +39,8 @@ public final class ListingSnapshotWorkflowHandler implements A2aTerminalAction {
     private final ObjectMapper mapper;
     @org.springframework.beans.factory.annotation.Autowired(required=false)
     private ListingRecommendationService recommendations;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private ListingComparisonPairService pairs;
     private final WorkflowContractRegistry contracts = new WorkflowContractRegistry();
 
     public ListingSnapshotWorkflowHandler(ListingBusinessSourceService source, ObjectMapper mapper) {
@@ -121,6 +123,13 @@ public final class ListingSnapshotWorkflowHandler implements A2aTerminalAction {
             catch(RagException denied){fail(result,denied.code().name(),"当前房源来源无法核实","NONE");}
             catch(IllegalArgumentException invalid){fail(result,"INVALID_ARGUMENT","推荐条件或来源不一致","NONE");}
             catch(RuntimeException unavailable){fail(result,"DEPENDENCY_UNAVAILABLE","未取得完整可核实的候选","SAFE_RETRY");}
+        } else if(ListingComparisonPairService.ACTION.equals(action)&&pairs!=null){
+            try{result.put("status","SUCCEEDED").set("payload",pairs.create(session,request));}
+            catch(com.bkanent.listing.comparison.ListingComparisonException e){fail(result,e.code(),"房源来源版本或条件已变化，请重新核对选择","NONE");}
+            catch(AuthzException e){fail(result,e.code().name(),"当前选择或权限无法使用","NONE");}
+            catch(RagException e){fail(result,e.code().name(),"当前选择不是可用在售来源","NONE");}
+            catch(IllegalArgumentException invalid){fail(result,"INVALID_ARGUMENT","请选择两套不同且符合条件的房源","NONE");}
+            catch(RuntimeException unavailable){fail(result,"DEPENDENCY_UNAVAILABLE","未能核实实际报告","SAFE_RETRY");}
         } else {
             fail(result, "COMPARISON_ACTION_NOT_READY", "动作契约已登记，业务办理尚未开放", "NONE");
         }

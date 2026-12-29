@@ -993,6 +993,12 @@ class CustomerMatchingA2aTest {
             // 4.5：沿原SDK实际生成的业务记录做两次正式交接，仅核真实完成链并在新账号下阅读。
             var transfer=new com.bkanent.customer.service.CustomerTransferredHistoryFixture(jdbc);
             var relations=transfer.projects();
+            if(Boolean.getBoolean("recommendation13.composed")){
+                // 本次要核真实物理项目键；不把原前版合成占位哈希当实际Listing项目。
+                var key=com.bkanent.common.rpc.ListingProjectEvidence.fromCanonicalAddress("440106","合成甲","一号路");
+                jdbc.update("UPDATE customer_buyer_project_relationship SET project_key=?,address_guard_key=? WHERE first_inquiry_id=100",key.projectKey(),key.addressGuardKey());
+                jdbc.update("UPDATE customer_buyer_project_inquiry SET project_key=?,address_guard_key=? WHERE inquiry_id=100",key.projectKey(),key.addressGuardKey());
+            }
             var holder=new DefaultListableBeanFactory();holder.registerSingleton("projectFence",transfer.fence);
             var projectScope=new com.bkanent.customer.service.CustomerProjectMatchScope(jdbc,holder.getBeanProvider(com.bkanent.customer.service.CustomerHrCaseBusinessFence.class));
             for(var component:List.of(records,handler,closure))org.springframework.test.util.ReflectionTestUtils.setField(component,"projects",projectScope);
@@ -1000,7 +1006,7 @@ class CustomerMatchingA2aTest {
             var transferOps=List.of("customer.read.all",com.bkanent.common.authz.CustomerBuyerProjectTransferTarget.TRANSFER);
             String projectSession="original-explicit-project",projectRun="project-match-first";ObjectNode explicit=request("1",true).put("workflowId",projectRun);
             explicit.withObject("/payload").putObject("runtime").put("expectedRevision",0);
-            if(Boolean.getBoolean("recommendation12.composed")){
+            if((Boolean.getBoolean("recommendation12.composed")||Boolean.getBoolean("recommendation13.composed"))){
                 var conditions=explicit.withObject("/payload/criteria");
                 conditions.putObject("exactLayout").put("bedrooms",3).put("livingRooms",2);
                 conditions.put("preferredLayout","南北通透");
@@ -1009,7 +1015,7 @@ class CustomerMatchingA2aTest {
             try(var scope=recordReadScope(authority,"123",41,50,viewScope)){binding=relations.get(100).bindingRef();}
             explicit.withObject("/payload").putObject("projectRelation").put("relationId","100").put("expectedVersion","1").put("bindingRef",binding);
             JsonNode selectedProject;
-            if(Boolean.getBoolean("customer43.composed")||Boolean.getBoolean("recommendation12.composed")){
+            if(Boolean.getBoolean("customer43.composed")||(Boolean.getBoolean("recommendation12.composed")||Boolean.getBoolean("recommendation13.composed"))){
                 var captured=new java.util.concurrent.atomic.AtomicReference<JsonNode>();
                 var runAndSession=new String[2];
                 java.util.function.Function<Map<String,Object>,JsonNode> actualProjectSdk=call->{
@@ -1021,13 +1027,24 @@ class CustomerMatchingA2aTest {
                         captured.set(result);return result;
                     }catch(Exception e){throw new IllegalStateException(e);}
                 };
-                Class.forName("com.bkanent.agent.orchestration.SupervisorToolLoopGraphTest").getMethod(
+                if(Boolean.getBoolean("recommendation13.composed")){
+                    var pairKeys=new A2aAuthorizationProperties();pairKeys.setEnabled(true);
+                    pairKeys.setAuthorityPublicKeys(Map.of("fixture-auth",ServiceIdentityCrypto.encodePublicKey(authority.getPublic())));
+                    pairKeys.setTrustedCallerPublicKeys(Map.of("fixture-agent",ServiceIdentityCrypto.encodePublicKey(agent.getPublic())));
+                    var rpc=new com.bkanent.customer.rpc.CustomerRecommendationSourceRpcServiceImpl(records,pairKeys);
+                    var roleOps=List.of("customer.read","customer.match.own","listing.read","compare.report.create","compare.report.read.own","agent.workflow.artifact.read","agent.workflow.read");
+                    java.util.function.Supplier<AuthzResponse> signed=()->recordReadResponse(authority,"123",41,50,roleOps,"agent-service");
+                    Class.forName("com.bkanent.agent.orchestration.SupervisorToolLoopGraphTest").getMethod(
+                        "verifyRecommendation13PairComposition",java.util.function.Function.class,String.class,
+                        com.bkanent.common.rpc.CustomerRecommendationSourceRpcService.class,java.util.function.Supplier.class,KeyPair.class,KeyPair.class)
+                        .invoke(null,actualProjectSdk,binding,rpc,signed,authority,agent);
+                }else Class.forName("com.bkanent.agent.orchestration.SupervisorToolLoopGraphTest").getMethod(
                     "verifyCustomer45ProjectComposition",java.util.function.Function.class,String.class).invoke(null,actualProjectSdk,binding);
                 projectRun=runAndSession[0];projectSession=runAndSession[1];selectedProject=java.util.Objects.requireNonNull(captured.get());
             }else selectedProject=sendOriginal(official,authority,agent,explicit,"customer.match.own",true,projectSession,"project-first-sdk");
             final String storedProjectRun=projectRun,storedProjectSession=projectSession;
             assertEquals("SUCCEEDED",selectedProject.path("status").asText(),selectedProject.toString());
-            if(Boolean.getBoolean("recommendation12.composed")){
+            if((Boolean.getBoolean("recommendation12.composed")||Boolean.getBoolean("recommendation13.composed"))){
                 try(var owner=recordReadScope(authority,"123",41,50,viewScope)){
                     var current=records.readCurrent(storedProjectRun,storedProjectSession);
                     assertEquals(selectedProject.path("payload"),current);
@@ -1061,6 +1078,20 @@ class CustomerMatchingA2aTest {
                         var current=relations.get(100);relations.transfer(100,new com.bkanent.customer.service.CustomerBuyerProjectRelationService.Command(
                             "independent-to-"+receiver,Long.parseLong(current.relationVersion()),current.bindingRef(),receiver));
                     }
+                    if(Boolean.getBoolean("recommendation13.composed")){
+                        // 原作者仍有一般客户匹配角色，但独立楼盘现已转交：原精确推荐不可继续拿来新建两套报告。
+                        var pairKeys=new A2aAuthorizationProperties();pairKeys.setEnabled(true);
+                        pairKeys.setAuthorityPublicKeys(Map.of("fixture-auth",ServiceIdentityCrypto.encodePublicKey(authority.getPublic())));
+                        pairKeys.setTrustedCallerPublicKeys(Map.of("fixture-agent",ServiceIdentityCrypto.encodePublicKey(agent.getPublic())));
+                        var rpc=new com.bkanent.customer.rpc.CustomerRecommendationSourceRpcServiceImpl(records,pairKeys);
+                        var signed=recordReadResponse(authority,"123",41,50,List.of("customer.read","customer.match.own","listing.read","compare.report.create","compare.report.read.own"),"agent-service");
+                        var query=new com.bkanent.common.listing.RecommendationSelectionSource.CustomerQuery(storedProjectRun,storedProjectSession,
+                            selectedProject.at("/payload/matchRecordId").asText(),"1",100,1,binding,selectedProject.at("/payload/demandHash").asText(),signed);
+                        var proof=com.bkanent.common.listing.RecommendationSelectionSource.sign("customer-service",AuthzRpcOperation.CHECK_CUSTOMER_RECOMMENDATION_SOURCE,
+                            query.digest(),"fixture-agent",agent.getPrivate());
+                        assertThrows(AuthzException.class,()->rpc.criteria(query,proof));
+                        System.out.println("COMPARISON13_REAL_CUSTOMER_PROJECT_TRANSFER_REVOKES_ORIGINAL_SELECTION_SOURCE_OK");
+                    }
                 }else{
                     // B 离店，复用正式 HR 的 PROJECT 责任 CAS，不另造“二次转交”流程。
                     transfer.handoffReceivedProject();
@@ -1079,7 +1110,7 @@ class CustomerMatchingA2aTest {
                         System.out.println("CUSTOMER45_SYNTHETIC_HTTP_ITEM="+item);
                     }
                     assertEquals(selectedProject.at("/payload/matchRecordId"),item.get("recordId"));assertEquals("123",item.path("originalActor").asText());
-                    assertEquals(Boolean.getBoolean("recommendation12.composed")?4:2,item.path("formalDemand").size());assertEquals(item.path("effectiveCriteria"),item.path("formalDemand"));
+                    assertEquals((Boolean.getBoolean("recommendation12.composed")||Boolean.getBoolean("recommendation13.composed"))?4:2,item.path("formalDemand").size());assertEquals(item.path("effectiveCriteria"),item.path("formalDemand"));
                     assertFalse(item.has("sourceSessionId"));assertFalse(item.has("sourceRunId"));
                     assertFalse(item.has("provenanceRefs"));assertFalse(item.path("formalDemand").has("intention"));
                     assertThrows(AuthzException.class,()->records.readProjectHistory(101,null,10));
@@ -1231,18 +1262,21 @@ class CustomerMatchingA2aTest {
     }
 
     private AuthzRequestScope.Scope recordReadScope(KeyPair authority,String actor,long broker,long company,List<String> operations){
+        return AuthzRequestScope.verifyAndOpenForwarded(recordReadResponse(authority,actor,broker,company,operations,"customer-service"),"customer-service",
+                Map.of("fixture-auth",authority.getPublic()),Instant.now());
+    }
+    private AuthzResponse recordReadResponse(KeyPair authority,String actor,long broker,long company,List<String> operations,String audience){
         long now=Instant.now().getEpochSecond();String nonce=nonce();
         var identities=Map.of("BROKER",broker,AuthzContract.COMPANY_IDENTITY,company);
         var permissions=operations.stream().toList();
         var snapshot=AuthzSignature.sign(new AuthorizationSnapshot(actor,1,1,false,permissions,null,identities,
                 "Ed25519","fixture-auth",null),authority.getPrivate());
         String hash=AuthzCanonicalHash.snapshotHash(snapshot);
-        var context=AuthzSignature.sign(new AuthorizationContext(actor,1,0,hash,operations,"customer-service","record-http",
+        var context=AuthzSignature.sign(new AuthorizationContext(actor,1,0,hash,operations,audience,"record-http",
                 null,null,HASH,HASH,nonce,now,now+60,now+60,identities,"Ed25519","fixture-auth",null),authority.getPrivate());
         var freshness=AuthzSignature.sign(new AuthzFreshness(actor,1,0,AuthorizationStatus.ACTIVE,hash,now,now+20,nonce,
                 "Ed25519","fixture-auth",null),authority.getPrivate());
-        return AuthzRequestScope.verifyAndOpenForwarded(new AuthzResponse(snapshot,context,freshness),"customer-service",
-                Map.of("fixture-auth",authority.getPublic()),Instant.now());
+        return new AuthzResponse(snapshot,context,freshness);
     }
     private static final String READ_SECRET="synthetic-customer-match-read-secret-012345678901";
     private com.bkanent.common.listing.ListingBuyerMatchRead.Reply controlledSource(

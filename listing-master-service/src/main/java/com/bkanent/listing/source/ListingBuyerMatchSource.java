@@ -41,12 +41,19 @@ public final class ListingBuyerMatchSource {
         return read(request.requestId(),request.query(),request.authorizationContext().companyId(),scope,false);
     }
     private static AuthRagPrincipal recommendationScope(){
+        return recommendationScope(false);
+    }
+    private static AuthRagPrincipal recommendationScope(boolean pair){
         var lease=com.bkanent.common.a2a.A2aCredentialContext.required();
         if(!lease.versioned()||!"agent-service".equals(lease.verifiedCallerService()))
             throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
         var ctx=lease.authorizationContext();
         String operation=lease.requireDelegatedOperation();
-        if(!Set.of("listing.read","listing.read.all").contains(operation)||ctx.companyId()==null
+        if(pair){
+            if(!"compare.report.create".equals(operation))throw new RagException(RagErrorCode.FORBIDDEN);
+            lease.requireOperation(ctx.allowedOperations().contains("listing.read.all")?"listing.read.all":"listing.read");
+        }
+        if((!pair&&!Set.of("listing.read","listing.read.all").contains(operation))||ctx.companyId()==null
                 ||ctx.companyId()<=0||ctx.businessIdentities().getOrDefault("BROKER",0L)<=0)
             throw new RagException(RagErrorCode.FORBIDDEN);
         return new AuthRagPrincipal(Long.parseLong(ctx.actorId()),"SIGNED",true,true,
@@ -61,13 +68,19 @@ public final class ListingBuyerMatchSource {
     }
     /** 正式匹配已受权的确切候选，重新核其当前版本、实际区域、在售、公司和使用权限。 */
     public ListingSourceSnapshot recommendationCurrent(ListingRef ref,com.fasterxml.jackson.databind.JsonNode criteria){
-        var before=recommendationScope();var ctx=com.bkanent.common.a2a.A2aCredentialContext.required().authorizationContext();
+        return current(ref,criteria,null,false);
+    }
+    public ListingSourceSnapshot comparisonCurrent(ListingRef ref,com.fasterxml.jackson.databind.JsonNode criteria,String projectKey){
+        return current(ref,criteria,projectKey,true);
+    }
+    private ListingSourceSnapshot current(ListingRef ref,com.fasterxml.jackson.databind.JsonNode criteria,String projectKey,boolean pair){
+        var before=recommendationScope(pair);var ctx=com.bkanent.common.a2a.A2aCredentialContext.required().authorizationContext();
         if(!"legacy-local".equals(properties.getProvider())||!"legacy-local".equals(ref.sourceSystem())
                 ||!ref.sourceId().matches("[1-9][0-9]{0,18}"))throw unavailable();
         var row=domain.findProspectListing(Long.parseLong(ref.sourceId()));
-        if(!eligible(row,before,ctx.companyId(),criteria))throw new RagException(RagErrorCode.FORBIDDEN);
+        if(!eligible(row,before,ctx.companyId(),criteria)||!sameProject(row,projectKey))throw new RagException(RagErrorCode.FORBIDDEN);
         var actual=snapshot(row);
-        var after=recommendationScope();
+        var after=recommendationScope(pair);
         if(!before.equals(after))throw new RagException(RagErrorCode.FORBIDDEN);
         return actual;
     }
@@ -91,6 +104,13 @@ public final class ListingBuyerMatchSource {
         return principal.equals(readers.get());
     }
 
+    public ListingBuyerMatchRead.Reply comparisonCandidates(String requestId,ListingBuyerMatchRead.Query query,Supplier<AuthRagPrincipal> scope){
+        var ctx=com.bkanent.common.authz.AuthzRequestScope.requireCurrent().context();
+        com.bkanent.common.authz.AuthzRequestScope.requireOperation("compare.report.create");
+        com.bkanent.common.authz.AuthzRequestScope.requireBrokerIdentity();
+        if(query==null||query.check())throw new RagException(RagErrorCode.INVALID_ARGUMENT);
+        return read(requestId,query,ctx.companyId(),scope,false);
+    }
     public ListingBuyerMatchRead.Reply recordCheck(String requestId,ListingBuyerMatchRead.Query query,Long company,Supplier<AuthRagPrincipal> scope){
         if(query==null||!query.check()||company==null||company<=0)throw new RagException(RagErrorCode.INVALID_ARGUMENT);
         return recordCheck(requestId,query,company,scope,false);

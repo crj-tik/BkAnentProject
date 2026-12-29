@@ -242,7 +242,15 @@
         },
         "includeConclusion": {
           "type": "boolean"
+        },
+        "projectKey": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
         }
+      },
+      "dependentRequired": {
+        "customerId": ["projectKey"],
+        "projectKey": ["customerId"]
       },
       "required": [
         "criteria",

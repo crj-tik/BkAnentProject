@@ -153,6 +153,28 @@ class AgentExecutionBindingMvcTest {
         }
     }
 
+    @Test void explicitRecommendationPairBindsOnlyOwnedOriginalWorkAndCurrentRole() throws Exception {
+        try(var f=new Fixture()){
+            var original=new SupervisorTaskRequest("pair-session","42","pair-run","trace","原推荐",
+                Map.of("workId","pair-work"),"studio",false);
+            f.store.register("pair-run",original);
+            var operations=List.of("agent.workflow.artifact.read","compare.report.create","compare.report.read.own","listing.read");
+            var identities=Map.of("BROKER",41L,AuthzContract.COMPANY_IDENTITY,50L);
+            var input=f.mapper.createObjectNode().put("run","pair-run").put("session","pair-session").put("work","pair-work");
+            input.putObject("payload").put("selectionHash","abc");
+            String path="/agent/test-recommendation-pair-binding";
+            f.post(path,input.deepCopy().put("work","other-work").toString(),operations,identities).andExpect(status().isConflict());
+            f.post(path,input.deepCopy().put("session","foreign-session").toString(),operations,identities).andExpect(status().isConflict());
+            verifyNoInteractions(f.bindAuth);
+            f.post(path,input.toString(),operations,identities).andExpect(status().isOk()).andExpect(jsonPath("$.run").value("pair-run"));
+            verify(f.bindAuth,times(1)).bindExecution(any(),any(),any());
+            f.ingressRevision++;
+            f.post(path,input.toString(),List.of("agent.workflow.artifact.read","compare.report.read.own","listing.read"),identities)
+                .andExpect(status().isForbidden());
+            verify(f.bindAuth,times(1)).bindExecution(any(),any(),any());
+        }
+    }
+
     @Test void studioPublishNarrowsTheSignedExecutionToTheExactCommandAndDepartment() throws Exception {
         try (var f = new Fixture()) {
             String path = "/agent/supervisor/marketing-publication-runs/release-run/commands";
@@ -371,7 +393,20 @@ class AgentExecutionBindingMvcTest {
         @Override public void close() throws Exception { web.close(); Files.deleteIfExists(serviceKeyFile); }
     }
 
+    @org.springframework.web.bind.annotation.RestController
+    static class PairBindingProbe {
+        private final Fixture fixture;
+        PairBindingProbe(Fixture fixture){this.fixture=fixture;}
+        @org.springframework.web.bind.annotation.PostMapping("/agent/test-recommendation-pair-binding")
+        Map<String,Object> bind(@org.springframework.web.bind.annotation.RequestBody com.fasterxml.jackson.databind.JsonNode command){
+            fixture.coordinator.bindRecommendationPair("42",command.path("work").asText(),command.path("run").asText(),command.path("session").asText(),
+                "explicit-click",command.path("payload"));
+            return Map.of("run",AgentAuthorizationScope.current().session().context().runId());
+        }
+    }
     @Configuration @EnableWebMvc static class WebConfig {
+        @Bean PairBindingProbe pairBinding(Fixture f){return new PairBindingProbe(f);}
+
         @Bean AuthPermissionRpcService auth(Fixture f) { return f.legacyAuth; }
         @Bean OrchestrationStore store(Fixture f) { return f.store; }
         @Bean @RequestScope AgentPrincipalContext principal(jakarta.servlet.http.HttpServletRequest request, Fixture f) {
