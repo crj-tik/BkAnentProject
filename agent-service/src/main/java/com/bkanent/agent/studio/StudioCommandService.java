@@ -30,6 +30,8 @@ public class StudioCommandService {
 
     @org.springframework.beans.factory.annotation.Autowired(required=false)
     private StudioRecommendationPairService pairs;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private StudioRecommendationSourceReader comparisonSource;
 
     public Map<String,Object> recommendationCandidates(String owner,String series,long version,String cursor){
         if(pairs==null)throw StudioException.unavailable("当前推荐筛选入口不可用");
@@ -40,9 +42,14 @@ public class StudioCommandService {
     public Map<String, Object> receipt(String owner, String workId, String requestId) {
         repository.work(owner, workId, false);
         var receipt = works.receipt(owner, workId, requestId, null);
-        if (receipt == null) throw StudioException.missing();
-        // A stored receipt does not extend access to sources after a role or source-state change.
-        for (var ref : json.objects(receipt.get("artifactRefs"))) artifacts.get(owner, json.text(ref.get("seriesId")), json.number(ref.get("version")));
+        if (receipt == null || !workId.equals(receipt.get("workId")) || !requestId.equals(receipt.get("requestId")))
+            throw StudioException.missing();
+        // 回执必须仍属于本工作和原修订；读取时不延长原成果的当前授权。
+        for (var ref : json.objects(receipt.get("artifactRefs"))) {
+            var detail=artifacts.get(owner,json.text(ref.get("seriesId")),json.number(ref.get("version")));
+            if(!workId.equals(detail.get("workId"))||!Objects.equals(ref.get("revisionId"),detail.get("revisionId")))
+                throw StudioException.missing();
+        }
         return receipt;
     }
 
@@ -74,12 +81,12 @@ public class StudioCommandService {
             }
             if(action.startsWith(StudioRecommendationPairService.REGENERATE_PREFIX)){
                 if(pairs==null)throw StudioException.unavailable("实际重新生成入口不可用");
-                try{return pairs.regenerate(owner,workId,action,requestId,hash,body);}
+                try{pairs.regenerate(owner,workId,action,requestId,hash,body);return receipt(owner,workId,requestId);}
                 catch(com.bkanent.common.authz.AuthzException denied){throw StudioRecommendationSourceReader.authorizationFailure(denied);}
             }
             if(action.startsWith(StudioRecommendationPairService.PREFIX)){
                 if(pairs==null)throw StudioException.unavailable("实际两套比较入口不可用");
-                try{return pairs.execute(owner,workId,action,requestId,hash,body);}
+                try{pairs.execute(owner,workId,action,requestId,hash,body);return receipt(owner,workId,requestId);}
                 catch(com.bkanent.common.authz.AuthzException denied){throw StudioRecommendationSourceReader.authorizationFailure(denied);}
             }
             if (!action.startsWith("compare:")) throw StudioException.unavailable("当前操作尚未完成领域对接，请通过能力目录核对可用入口");
@@ -96,11 +103,20 @@ public class StudioCommandService {
             var input = json.object(body.get("input"));
             var candidates = json.objects(json.object(source.get("content")).get("items"));
             var selection = comparisonSelection(input, candidates);
-            List<ListingSourceSnapshot> current = listings.readExpected(owner, selection.versions(), selection.contentHashes());
-            Map<String, Object> content = comparison(current);
+            if(comparisonSource==null)throw StudioException.unavailable("实际房源对比服务暂不可用");
+            var expected=selection.versions().stream().map(selected->new com.bkanent.common.listing.RecommendationSelectionSource.HistorySource(
+                selected.listingRef(),selected.expectedRevision(),selection.contentHashes().get(selected.listingRef()))).toList();
+            com.bkanent.common.listing.RecommendationSelectionSource.StudioComparisonReply domain;
+            try{domain=comparisonSource.createStudioComparison(owner,expected);}
+            catch(com.bkanent.common.authz.AuthzException denied){throw StudioRecommendationSourceReader.authorizationFailure(denied);}
+            // 原表格契约只调整已持久领域原快照的展示；不再在工作台独立读取后创建无领域报告的工件。
+            var original=domain.sources();
+            Map<String, Object> content = comparison(original);
+            content.put("comparisonMode","GENERIC_DOMAIN");content.put("reportId",domain.reportId());
+            content.put("rulesVersion",domain.rulesVersion());content.put("createdAt",domain.createdAt());content.put("generatedAt",domain.createdAt());
             content.put("baseArtifactRef", Map.of("seriesId", seriesId, "revisionId", source.get("revisionId"), "version", version));
             var ref = artifacts.create(owner, workId, null, null, "listing.comparison", "房源差异比较", content,
-                    current.stream().map(listings::source).toList(), json.number(work.get("context_revision")), "COMMAND");
+                    original.stream().map(listings::source).toList(), json.number(work.get("context_revision")), "COMMAND");
             works.recordReceipt(owner, workId, requestId, hash, "COMPARE_LISTINGS", "COMPLETED", Map.of("artifactRefs", List.of(ref)));
             return receipt(owner, workId, requestId);
         });

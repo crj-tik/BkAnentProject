@@ -200,8 +200,15 @@ public class StudioArtifactsService {
                     throw StudioException.unavailable("历史房源授权暂不可核实");
                 var expected=listingSources.stream().map(ref->new com.bkanent.common.listing.RecommendationSelectionSource.HistorySource(
                     StudioListingReader.reference(ref),json.text(ref.get("sourceRevision")),json.text(ref.get("contentHash")))).toList();
-                var observed=pairSourceReader.history(owner,null,expected);
-                // 存量 2–6 工件无嵌套领域报告，按同一三态合约在内容视图附加元数据。
+                // 新通用工件必须核验实际领域报告；只对历史无领域关联的原工件使用原来源核验。
+                String reportId=null;
+                if("GENERIC_DOMAIN".equals(content.get("comparisonMode"))){
+                    reportId=json.text(content.get("reportId"));
+                    if(!reportId.matches("[a-f0-9]{32}")||json.text(content.get("rulesVersion")).isBlank()||
+                        json.text(content.get("createdAt")).isBlank())throw StudioException.missing();
+                }
+                var observed=pairSourceReader.history(owner,reportId,expected);
+                // 新旧 2–6 工件仍按同一三态合约在原表格视图附加元数据。
                 content.put("freshness",observed.wire());
                 historyAuthorized=true;historyUnknown=observed.state()==com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation.UNVERIFIED;
                 staleSource=observed.state()==com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation.CHANGED;
@@ -229,7 +236,12 @@ public class StudioArtifactsService {
                     // 保留通用工作状态兼容，但对比仅报告视图的一条必要提醒，不重复展示来源文案。
                     "reasons", !comparison&&stale ? List.of(staleSource ? "引用房源已更新" : staleDependency ? "引用成果已有新版本" : "工作条件已有新版本") : List.of()));
         List<Map<String, Object>> actions = new ArrayList<>();
-        if ("listing.candidates".equals(series.get("artifact_type"))) actions.add(Map.of("actionId", "compare:" + seriesId, "kind", "COMPARE_LISTINGS", "label", "比较差异", "availability", "AVAILABLE"));
+        if ("listing.candidates".equals(series.get("artifact_type"))&&pairSourceReader!=null&&pairSourceReader.available(false)) {
+            try{
+                StudioRecommendationSourceReader.requireStudioComparison(owner);
+                actions.add(Map.of("actionId", "compare:" + seriesId, "kind", "COMPARE_LISTINGS", "label", "比较差异", "availability", "AVAILABLE"));
+            }catch(com.bkanent.common.authz.AuthzException denied){/* 未获现行领域创建权限仍可查看原候选。 */}
+        }
         if(recommended&&!stale&&pairSourceReader!=null&&pairTransport!=null&&pairTransport.recommendationConfigured()
                 &&pairSourceReader.available(content.containsKey("customerMatchSource"))){
             try{

@@ -47,12 +47,27 @@ public class ListingComparisonService {
     }
 
     public ListingComparisonReportResponse create(ListingComparisonCreateRequest request) {
+        return create(request,null);
+    }
+
+    /** Studio 通用比较保持原 2–6 套及来源权限，另核原工件内容摘要和用户选择顺序。 */
+    public ListingComparisonReportResponse createForStudio(List<com.bkanent.common.listing.RecommendationSelectionSource.HistorySource> expected){
+        if(expected==null)throw ListingComparisonException.invalidRequest();
+        VerifiedDomainAuthorization.requireOperation("compare.report.read.own");
+        return create(new ListingComparisonCreateRequest(CONTRACT,expected.stream().map(ref->
+            new ListingSourceVersionRef(ref.listingRef(),ref.revision())).toList(),false),expected);
+    }
+
+    private ListingComparisonReportResponse create(ListingComparisonCreateRequest request,
+            List<com.bkanent.common.listing.RecommendationSelectionSource.HistorySource> expected) {
         validateRequest(request);
         VerifiedDomainAuthorization.requireOperation("compare.report.create");
         String actor = Long.toString(VerifiedDomainAuthorization.requireActorId());
         ListingSnapshotBatchReadRequest readRequest = new ListingSnapshotBatchReadRequest(CONTRACT, request.refs());
         List<ListingSnapshotBatchReadItem> read = sources.batchRead(readRequest).items();
         List<ListingSourceSnapshot> snapshots = requireSnapshots(read, request.refs());
+        if(expected!=null&&!expected.equals(snapshots.stream().map(s->new com.bkanent.common.listing.RecommendationSelectionSource.HistorySource(
+                s.listingRef(),s.revision(),s.contentHash())).toList()))throw ListingComparisonException.staleSource();
         verifyCurrent(snapshots);
 
         VerifiedDomainAuthorization.requireOperation("compare.report.create");
@@ -61,6 +76,10 @@ public class ListingComparisonService {
         }
         String sourceHash = ListingComparisonFingerprint.sourceVersionHash(snapshots);
         String cacheKey = ListingComparisonFingerprint.cacheKey(snapshots, RULES_VERSION, request.includeConclusion());
+        // 通用领域旧缓存按集合；Studio 缓存另绑定明确选择顺序，不回错旧列顺序。来源标识禁止控制字符。
+        if(expected!=null)cacheKey=com.bkanent.common.authz.AuthzCanonicalHash.bodyHash(
+            ("studio-comparison-v1:"+cacheKey+":"+expected.stream().map(s->s.listingRef().sourceSystem()+"\u0000"+s.listingRef().sourceId())
+                .collect(java.util.stream.Collectors.joining("\u0001"))).getBytes(java.nio.charset.StandardCharsets.UTF_8));
         ListingComparisonReportResponse candidate = buildReport(UUID.randomUUID().toString().replace("-", ""),
                 snapshots, request.includeConclusion());
         return ListingComparisonCardProjection.fill(store.createIfAbsent(actor, cacheKey, sourceHash, candidate));

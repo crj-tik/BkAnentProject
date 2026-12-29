@@ -603,6 +603,7 @@ public class SupervisorToolLoopGraphTest {
                         var pairs=new com.bkanent.agent.studio.StudioRecommendationPairService(repository,new com.bkanent.agent.studio.StudioJson(mapper),
                             artifacts,works,sourceReader,mock(com.bkanent.agent.authorization.AgentExecutionBindingCoordinator.class),transport,mapper);
                         org.springframework.test.util.ReflectionTestUtils.setField(commands,"pairs",pairs);
+                        org.springframework.test.util.ReflectionTestUtils.setField(commands,"comparisonSource",sourceReader);
                         when(transport.recommendationConfigured()).thenReturn(true);
                         when(transport.exchangeListingComparisonPair(anyString(),anyString(),any())).thenAnswer(inv->
                             pairProbe.getClass().getMethod("exchange",com.fasterxml.jackson.databind.JsonNode.class,String.class)
@@ -644,7 +645,7 @@ public class SupervisorToolLoopGraphTest {
                             assertThat(candidates.path("criteriaHash")).isEqualTo(view.at("/content/criteriaHash"));
                             assertThat(candidates.path("items").size()).isEqualTo(2);
                             assertThat(candidates.toString()).contains("\"91\"","\"93\"").doesNotContain("\"94\"","\"92\"");
-                            var command=mapper.createObjectNode().put("requestId","explicit-pair-13").put("expectedContextRevision",1)
+                            var command=mapper.createObjectNode().put("requestId","comparison-create-41000000-0000-4000-8000-000000000001").put("expectedContextRevision",1)
                                 .put("actionId",view.at("/actions/0/actionId").asText());
                             command.putArray("artifactRefs").addObject().put("seriesId",series).put("revisionId",revision).put("version",1);
                             var selection=command.putObject("input").putArray("selection");
@@ -696,6 +697,7 @@ public class SupervisorToolLoopGraphTest {
                             java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation13-real-studio-report.json"),report.toString());
                             java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation13-real-studio-source.json"),view.toString());
                             java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation13-real-studio-command-receipt.json"),receipt.toString());
+                            java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation41-real-pair-command.json"),command.toString());
                             com.fasterxml.jackson.databind.node.ObjectNode regenerateCommand=null;long expectedDomainReports=1L;
                             if(pairComposition.prepareLatest()!=null){
                                 // 原正式运行尚不等于当前正式需求，先验证缺精确正式来源不会生成。
@@ -971,7 +973,7 @@ public class SupervisorToolLoopGraphTest {
                                 assertThat(pairProbe.getClass().getMethod("stored").invoke(pairProbe)).isEqualTo(expectedDomainReports);
                                 if(Boolean.getBoolean("recommendation22.composed"))System.out.println("COMPARISON22_REAL_STUDIO_CURRENT_CHANGED_UNVERIFIED_AUTH_UNAVAILABLE_REVOKED_ORIGINAL_FACTS_NO_WRITE_OK");
                                 System.out.println("COMPARISON21_REAL_STUDIO_HISTORY_CHANGED_ORIGINAL_AND_REVOKED_DENIED_OK");
-                                // 旧通用Studio工件保留真实旧命令与原表格；没有领域报告关联时不伪造完整卡片。
+                                // 4.1 原通用 2–6 命令真实关联领域报告；旧无领域编号的存量工件单独回看，不补造。
                                 pairProbe.getClass().getMethod("prepareLegacyStudio").invoke(pairProbe);
                                 var legacyAuth=pairComposition.signed().get();
                                 when(listingReader.source(any())).thenCallRealMethod();
@@ -1001,8 +1003,11 @@ public class SupervisorToolLoopGraphTest {
                                     .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
                                 var legacyDetail=mapper.readTree(loadedDetails.getContentAsByteArray()).path("data");
                                 assertThat(legacyDetail.at("/content/items").size()).isEqualTo(6);
+                                assertThat(legacyDetail.at("/actions/0/kind").asText()).isEqualTo("COMPARE_LISTINGS");
+                                java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation41-real-generic-source.json"),legacyDetail.toString());
+                                String firstGenericSeries=null,firstGenericId=null,oldLegacySeries=null;com.fasterxml.jackson.databind.JsonNode firstGeneric=null,firstRequest=null;
                                 for(int count=2;count<=6;count++){
-                                    var compare=mapper.createObjectNode().put("requestId","legacy-compare-23-"+count)
+                                    var compare=mapper.createObjectNode().put("requestId",String.format("comparison-create-41000000-0000-4000-8000-%012d",count))
                                         .put("actionId","compare:"+legacySeries).put("expectedContextRevision",1);
                                     compare.putArray("artifactRefs").addObject().put("seriesId",legacySeries)
                                         .put("revisionId",legacyDetail.path("revisionId").asText()).put("version",1);
@@ -1010,6 +1015,30 @@ public class SupervisorToolLoopGraphTest {
                                     for(int i=0;i<count;i++){
                                         var item=legacyDetail.at("/content/items/"+i);ids.add(item.path("id").asText());
                                         versions.addObject().put("id",item.path("id").asText()).put("sourceRevision",item.path("sourceRevision").asText());
+                                    }
+                                    String receiptPath=path+"/"+legacyWork+"/commands/"+compare.path("requestId").asText();
+                                    if(count==2){
+                                        long beforeReports=(Long)pairProbe.getClass().getMethod("stored").invoke(pairProbe);
+                                        long beforeArtifacts=jdbc.queryForObject("SELECT COUNT(*) FROM studio_artifact_series WHERE work_id=?",Long.class,legacyWork);
+                                        var invalidContext=compare.deepCopy().put("expectedContextRevision",2);
+                                        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path+"/"+legacyWork+"/commands")
+                                            .contentType("application/json").content(invalidContext.toString())).andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isConflict());
+                                        var invalidBase=compare.deepCopy();invalidBase.withObject("/artifactRefs/0").put("revisionId","foreign-revision");
+                                        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path+"/"+legacyWork+"/commands")
+                                            .contentType("application/json").content(invalidBase.toString())).andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isConflict());
+                                        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path+"/"+work+"/commands")
+                                            .contentType("application/json").content(compare.toString())).andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isNotFound());
+                                        assertThat(pairProbe.getClass().getMethod("stored").invoke(pairProbe)).isEqualTo(beforeReports);
+                                        pairProbe.getClass().getMethod("failGenericHistoryOnce").invoke(pairProbe);
+                                        var failed=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path+"/"+legacyWork+"/commands")
+                                            .contentType("application/json").content(compare.toString())).andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isServiceUnavailable()).andReturn().getResponse();
+                                        var missing=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(receiptPath))
+                                            .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isNotFound()).andReturn().getResponse();
+                                        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM studio_artifact_series WHERE work_id=?",Long.class,legacyWork)).isEqualTo(beforeArtifacts);
+                                        assertThat(pairProbe.getClass().getMethod("stored").invoke(pairProbe)).isEqualTo(beforeReports+1);
+                                        firstGenericId=(String)pairProbe.getClass().getMethod("lastGenericReportId").invoke(pairProbe);
+                                        java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation41-real-generic-failure.json"),failed.getContentAsString());
+                                        java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation41-real-generic-no-receipt.json"),missing.getContentAsString());
                                     }
                                     var legacyReceipt=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path+"/"+legacyWork+"/commands")
                                         .contentType("application/json").content(compare.toString())).andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
@@ -1022,13 +1051,102 @@ public class SupervisorToolLoopGraphTest {
                                     assertThat(legacyView.at("/content/freshness/state").asText()).isEqualTo("CURRENT");
                                     assertThat(legacyView.path("content").has("report")).isFalse();
                                     assertThat(legacyView.path("content").has("cards")).isFalse();
+                                    assertThat(legacyView.at("/content/comparisonMode").asText()).isEqualTo("GENERIC_DOMAIN");
+                                    var linkedId=legacyView.at("/content/reportId").asText();assertThat(linkedId).matches("[a-f0-9]{32}");
+                                    if(count==2)assertThat(linkedId).isEqualTo(firstGenericId);
+                                    assertThat(legacyView.path("actions").size()).isZero();
+                                    var domainReport=(com.fasterxml.jackson.databind.JsonNode)pairProbe.getClass().getMethod("genericReport",AuthzResponse.class,String.class)
+                                        .invoke(pairProbe,legacyAuth,linkedId);
+                                    assertThat(domainReport.path("reportId")).isEqualTo(legacyView.at("/content/reportId"));
+                                    assertThat(domainReport.path("rulesVersion")).isEqualTo(legacyView.at("/content/rulesVersion"));
+                                    assertThat(domainReport.path("createdAt")).isEqualTo(legacyView.at("/content/createdAt"));
+                                    assertThat(domainReport.path("sources").size()).isEqualTo(count);
+                                    for(int index=0;index<count;index++){
+                                        var actual=domainReport.at("/sources/"+index);var column=legacyView.at("/content/columns/"+index);
+                                        assertThat(actual.at("/listingRef/sourceSystem")).isEqualTo(column.path("sourceSystem"));
+                                        assertThat(actual.at("/listingRef/sourceId")).isEqualTo(column.path("sourceId"));
+                                        assertThat(actual.path("revision")).isEqualTo(column.path("sourceRevision"));
+                                        assertThat(actual.path("contentHash")).isEqualTo(column.path("contentHash"));
+                                    }
+                                    var receiptView=mapper.readTree(legacyReceipt.getContentAsByteArray()).path("data");
+                                    assertThat(receiptView.path("requestId")).isEqualTo(compare.path("requestId"));
+                                    assertThat(receiptView.path("workId").asText()).isEqualTo(legacyWork);
+                                    assertThat(legacyView.path("contextRevision").asInt()).isEqualTo(1);
+                                    assertThat(legacyView.at("/content/baseArtifactRef")).isEqualTo(compare.at("/artifactRefs/0"));
+                                    var queried=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(receiptPath))
+                                        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
+                                    var replay=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path+"/"+legacyWork+"/commands")
+                                        .contentType("application/json").content(compare.toString())).andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
+                                    assertThat(mapper.readTree(queried.getContentAsByteArray()).path("data")).isEqualTo(receiptView);
+                                    assertThat(mapper.readTree(replay.getContentAsByteArray()).path("data")).isEqualTo(receiptView);
+                                    if(count==2){
+                                        firstGenericSeries=compareSeries;firstGeneric=legacyView;firstRequest=compare;
+                                        // 从已保存原回执模拟错误修订号，GET 不得宣告另一工件版本成功。
+                                        String originalReceipt=jdbc.queryForObject("SELECT receipt_json FROM studio_command WHERE work_id=? AND request_id=?",String.class,legacyWork,compare.path("requestId").asText());
+                                        var wrongReceipt=(com.fasterxml.jackson.databind.node.ObjectNode)receiptView.deepCopy();
+                                        wrongReceipt.withObject("/artifactRefs/0").put("revisionId","foreign-revision");
+                                        jdbc.update("UPDATE studio_command SET receipt_json=? WHERE work_id=? AND request_id=?",wrongReceipt.toString(),legacyWork,compare.path("requestId").asText());
+                                        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(receiptPath))
+                                            .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isNotFound());
+                                        jdbc.update("UPDATE studio_command SET receipt_json=? WHERE work_id=? AND request_id=?",originalReceipt,legacyWork,compare.path("requestId").asText());
+                                        var otherBody=compare.deepCopy();otherBody.withArray("/input/listingIds").remove(1);
+                                        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path+"/"+legacyWork+"/commands")
+                                            .contentType("application/json").content(otherBody.toString())).andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isConflict());
+                                    }
+                                    // 只生成一份显式旧格式历史样本：沿用真实原快照，不填入任何新领域关联。
+                                    if(count==3){
+                                        var historical=new com.bkanent.agent.studio.StudioJson(mapper);
+                                        var oldContent=historical.read(legacyView.path("content").toString());
+                                        for(var key:List.of("comparisonMode","reportId","rulesVersion","createdAt","freshness"))oldContent.remove(key);
+                                        var oldSources=historical.objects(mapper.convertValue(legacyView.path("sourceRefs"),java.util.List.class));
+                                        var oldRef=(Map<String,Object>)repository.transaction(()->org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                                            artifacts,"create","123",legacyWork,null,null,"listing.comparison","存量原表",oldContent,oldSources,1L,"COMMAND"));
+                                        oldLegacySeries=oldRef.get("seriesId").toString();
+                                        var oldResponse=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/agent/studio/v1/artifact-series/"+oldLegacySeries).param("version","1"))
+                                            .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
+                                        var oldView=mapper.readTree(oldResponse.getContentAsByteArray()).path("data");
+                                        assertThat(oldView.path("historyReadAuthorized").asBoolean()).isTrue();
+                                        assertThat(oldView.path("content").has("reportId")).isFalse();
+                                        assertThat(oldView.at("/content/rows")).isEqualTo(legacyView.at("/content/rows"));
+                                        java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation41-real-generic-legacy-history.json"),oldView.toString());
+                                    }
+                                    java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation41-real-generic-domain-"+count+".json"),domainReport.toString());
+                                    java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation41-real-generic-receipt-"+count+".json"),receiptView.toString());
+                                    java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation41-real-generic-command-"+count+".json"),compare.toString());
+                                    java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation41-real-generic-detail-"+count+".json"),legacyView.toString());
                                     for(var column:legacyView.at("/content/columns"))
                                         for(var row:legacyView.at("/content/rows"))
                                             assertThat(row.path("values").has(column.path("sourceKey").asText())).isTrue();
                                     java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation23-real-studio-legacy-"+count+".json"),legacyView.toString());
                                 }
-                                assertThat(pairProbe.getClass().getMethod("stored").invoke(pairProbe)).isEqualTo(expectedDomainReports);
-                                System.out.println("COMPARISON23_REAL_LEGACY_STUDIO_2_3_4_5_6_EXISTING_COMMAND_SIGNED_HISTORY_SOURCE_KEYS_NO_FAKE_CARDS_OK");
+                                assertThat(pairProbe.getClass().getMethod("stored").invoke(pairProbe)).isEqualTo(expectedDomainReports+5);
+                                String firstStored=jdbc.queryForObject("SELECT content_json FROM studio_artifact_revision WHERE series_id=? AND version_no=1",String.class,firstGenericSeries);
+                                String linkedFirst=(String)pairProbe.getClass().getMethod("metadataDigest",String.class).invoke(pairProbe,firstGenericId);
+                                pairProbe.getClass().getMethod("changeLegacyStudio").invoke(pairProbe);
+                                var changedGeneric=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/agent/studio/v1/artifact-series/"+firstGenericSeries).param("version","1"))
+                                    .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
+                                var changedGenericView=mapper.readTree(changedGeneric.getContentAsByteArray()).path("data");
+                                assertThat(changedGenericView.at("/content/freshness/state").asText()).isEqualTo("CHANGED");
+                                assertThat(changedGenericView.at("/content/rows")).isEqualTo(firstGeneric.at("/content/rows"));
+                                assertThat(changedGenericView.at("/content/reportId")).isEqualTo(firstGeneric.at("/content/reportId"));
+                                assertThat(changedGenericView.at("/content/columns")).isEqualTo(firstGeneric.at("/content/columns"));
+                                java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation41-real-generic-changed.json"),changedGenericView.toString());
+                                var changedOld=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/agent/studio/v1/artifact-series/"+oldLegacySeries).param("version","1"))
+                                    .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
+                                assertThat(mapper.readTree(changedOld.getContentAsByteArray()).at("/data/content/freshness/state").asText()).isEqualTo("CHANGED");
+                                pairProbe.getClass().getMethod("revokeLegacyStudio").invoke(pairProbe);
+                                var deniedGeneric=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/agent/studio/v1/artifact-series/"+firstGenericSeries).param("version","1"))
+                                    .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isForbidden()).andReturn().getResponse();
+                                mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(path+"/"+legacyWork+"/commands/"+firstRequest.path("requestId").asText()))
+                                    .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isForbidden());
+                                mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/agent/studio/v1/artifact-series/"+oldLegacySeries).param("version","1"))
+                                    .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isForbidden());
+                                assertThat(deniedGeneric.getContentAsString()).doesNotContain(firstGenericId);
+                                assertThat(jdbc.queryForObject("SELECT content_json FROM studio_artifact_revision WHERE series_id=? AND version_no=1",String.class,firstGenericSeries)).isEqualTo(firstStored);
+                                assertThat(pairProbe.getClass().getMethod("metadataDigest",String.class).invoke(pairProbe,firstGenericId)).isEqualTo(linkedFirst);
+                                assertThat(pairProbe.getClass().getMethod("stored").invoke(pairProbe)).isEqualTo(expectedDomainReports+5);
+                                java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation41-real-generic-denied.json"),deniedGeneric.getContentAsString());
+                                System.out.println("COMPARISON41_REAL_GENERIC_DOMAIN_2_3_4_5_6_REPORT_IDS_VERSIONS_WORK_RECEIPTS_ROLLBACK_RETRY_LEGACY_HISTORY_REVOKE_OK");
 
                             }
                             System.out.println("COMPARISON13_REAL_STUDIO_PROJECT_SIGNED_CUSTOMER_SOURCE_REAL_LISTING_PAGE_PAIR_REPORT_PERSISTENCE_AND_REPLAY_OK");

@@ -25,6 +25,33 @@ public class ListingRecommendationSourceRpcServiceImpl implements ListingRecomme
     @org.springframework.beans.factory.annotation.Autowired(required=false)
     private com.bkanent.listing.source.ListingBusinessSourceService businessSources;
 
+    @Override public RecommendationSelectionSource.StudioComparisonReply createStudioComparison(
+            RecommendationSelectionSource.StudioComparisonQuery request,CallerProof proof){
+        if(!auth.isEnabled()||request==null)throw new AuthzException(AuthzErrorCode.AUTHENTICATION_FAILED);
+        try(var ignored=RecommendationSelectionSource.verify("listing-master-service",AuthzRpcOperation.CREATE_LISTING_STUDIO_COMPARISON,
+                request.digest(),request.authorization(),proof,auth.trustedCallerKeys(),auth.authorityKeys())){
+            AuthzRequestScope.requireOperation("compare.report.create");
+            AuthzRequestScope.requireOperation("compare.report.read.own");
+            var report=requireReports().createForStudio(request.sources());
+            return new RecommendationSelectionSource.StudioComparisonReply(proof.requestId(),report.reportId(),
+                report.rulesVersion(),report.createdAt().toString(),report.sources());
+        }catch(com.bkanent.listing.comparison.ListingComparisonException failure){
+            throw new AuthzException(switch(failure.code()){
+                case "SOURCE_VERSION_CONFLICT" -> AuthzErrorCode.CONTEXT_CONFLICT;
+                case "INVALID_ARGUMENT" -> AuthzErrorCode.INVALID_ARGUMENT;
+                default -> AuthzErrorCode.AUTHORIZATION_UNAVAILABLE;
+            });
+        }catch(com.bkanent.listing.source.ListingBusinessApiException failure){
+            throw new AuthzException(switch(failure.status().value()){
+                case 400 -> AuthzErrorCode.INVALID_ARGUMENT;
+                case 401 -> AuthzErrorCode.AUTHENTICATION_REQUIRED;
+                case 403 -> AuthzErrorCode.PERMISSION_DENIED;
+                case 409 -> AuthzErrorCode.CONTEXT_CONFLICT;
+                default -> AuthzErrorCode.AUTHORIZATION_UNAVAILABLE;
+            });
+        }
+    }
+
     @Override public RecommendationSelectionSource.HistoryReply history(RecommendationSelectionSource.HistoryQuery request,CallerProof proof){
         if(!auth.isEnabled()||request==null)throw new AuthzException(AuthzErrorCode.AUTHENTICATION_FAILED);
         try(var ignored=RecommendationSelectionSource.verify("listing-master-service",AuthzRpcOperation.CHECK_LISTING_COMPARISON_HISTORY,

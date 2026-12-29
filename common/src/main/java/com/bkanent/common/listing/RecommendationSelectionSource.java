@@ -48,6 +48,28 @@ public final class RecommendationSelectionSource {
             return digestParts(values.toArray(String[]::new));
         }
     }
+    /** 通用 Studio 原入口仅提交实际选中的 2–6 套版本及摘要，不接收自报报告或房源事实。 */
+    public record StudioComparisonQuery(List<HistorySource> sources,AuthzResponse authorization) implements Serializable {
+        public StudioComparisonQuery {
+            if(sources==null||sources.size()<2||sources.size()>6||sources.stream().anyMatch(Objects::isNull)
+                    ||sources.stream().map(HistorySource::listingRef).distinct().count()!=sources.size()||authorization==null)throw invalid();
+            sources=List.copyOf(sources);
+        }
+        public String digest(){
+            List<String> values=new ArrayList<>(List.of("listing-studio-comparison-v1"));
+            for(var source:sources)values.addAll(List.of(source.listingRef().sourceSystem(),source.listingRef().sourceId(),source.revision(),source.contentHash()));
+            values.add(AuthzCanonicalHash.signedResponseHash(authorization));
+            return digestParts(values.toArray(String[]::new));
+        }
+    }
+    public record StudioComparisonReply(String requestId,String reportId,String rulesVersion,String createdAt,
+            List<ListingSourceSnapshot> sources) implements Serializable {
+        public StudioComparisonReply {
+            if(requestId==null||requestId.isBlank()||reportId==null||!reportId.matches("[a-f0-9]{32}")
+                    ||rulesVersion==null||rulesVersion.isBlank()||createdAt==null||sources==null||sources.size()<2||sources.size()>6)throw invalid();
+            Instant.parse(createdAt);sources=List.copyOf(sources);
+        }
+    }
     public enum HistoryObservation { CURRENT, CHANGED, UNVERIFIED }
     public record HistoryReply(String requestId,HistoryObservation observation,String checkedAt) implements Serializable {
         public HistoryReply {

@@ -228,6 +228,29 @@ public class ListingSnapshotWorkflowHttpTest {
                 com.bkanent.common.listing.RecommendationSelectionSource.CandidatesQuery query,CallerProof proof){
             return new com.bkanent.listing.rpc.ListingRecommendationSourceRpcServiceImpl(source(),identity(),keys,fixture.json).candidates(query,proof);
         }
+        private String genericLastReportId;
+        private boolean failGenericHistory;
+        @Override public com.bkanent.common.listing.RecommendationSelectionSource.StudioComparisonReply createStudioComparison(
+                com.bkanent.common.listing.RecommendationSelectionSource.StudioComparisonQuery query,CallerProof proof){
+            var rpc=new com.bkanent.listing.rpc.ListingRecommendationSourceRpcServiceImpl(source(),identity(),keys,fixture.json);
+            org.springframework.test.util.ReflectionTestUtils.setField(rpc,"reports",fixture.pairReports);
+            var saved=rpc.createStudioComparison(query,proof);
+            genericLastReportId=saved.reportId();
+            return saved;
+        }
+        public String lastGenericReportId(){return genericLastReportId;}
+        public void failGenericHistoryOnce(){failGenericHistory=true;}
+        public JsonNode genericReport(com.bkanent.common.authz.AuthzResponse authorization,String reportId){
+            try(var scope=com.bkanent.common.authz.AuthzRequestScope.verifyAndOpenForwarded(authorization,"agent-service",keys.authorityKeys(),Instant.now())){
+                return fixture.json.copy().disable(com.fasterxml.jackson.databind.SerializationFeature.WRITE_DATES_AS_TIMESTAMPS)
+                    .valueToTree(fixture.pairReports.getOwned(reportId));
+            }
+        }
+        public void changeLegacyStudio(){
+            fixture.db.jdbc.update("UPDATE listing_info SET version=version+1,asking_price_yuan=720000 WHERE id=21");
+            fixture.db.jdbc.update("UPDATE listing_info SET version=version+1,status='OFFLINE' WHERE id=22");
+        }
+        public void revokeLegacyStudio(){fixture.db.jdbc.update("UPDATE listing_info SET deleted=1 WHERE id=21");}
         private String historyFailure="NONE";
         public void historyFailure(String mode){historyFailure=mode;}
         @Override public com.bkanent.common.listing.RecommendationSelectionSource.HistoryReply history(
@@ -235,6 +258,12 @@ public class ListingSnapshotWorkflowHttpTest {
             var rpc=new com.bkanent.listing.rpc.ListingRecommendationSourceRpcServiceImpl(source(),identity(),keys,fixture.json);
             org.springframework.test.util.ReflectionTestUtils.setField(rpc,"reports",fixture.pairReports);
             org.springframework.test.util.ReflectionTestUtils.setField(rpc,"businessSources",fixture.pairBusinessSource);
+            if(failGenericHistory&&query.reportId()!=null&&query.reportId().equals(genericLastReportId)){
+                failGenericHistory=false;
+                // 领域已保存，模拟工作台最后核权失败，Work 工件及回执必须整笔回滚。
+                rpc.history(query,proof);
+                throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+            }
             // 仅切断本次独立观察或授信查询；其余 H2、签名、报告与原源均真实运行。
             if("NONE".equals(historyFailure))return rpc.history(query,proof);
             var original=fixture.pairBuyerSource;

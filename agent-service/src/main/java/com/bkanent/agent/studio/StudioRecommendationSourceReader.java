@@ -120,6 +120,39 @@ public final class StudioRecommendationSourceReader {
         catch(RuntimeException unavailable){throw StudioException.unavailable("历史买方授权暂不可核实");}
         require(owner,true,false);
     }
+    /** 通用比较沿用原角色和房源授权，不附加买方业务角色或推荐条件。 */
+    static AgentAuthorizationScope.Entry requireStudioComparison(String owner){
+        var entry=AgentAuthorizationScope.current();
+        if(entry==null)throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
+        entry.requireActor(owner);
+        entry.session().requirePermission("agent.workflow.artifact.read");
+        entry.session().requirePermission("compare.report.create");
+        entry.session().requirePermission("compare.report.read.own");
+        entry.session().requirePermission(entry.session().context().allowedOperations().contains("listing.read.all")?"listing.read.all":"listing.read");
+        return entry;
+    }
+    StudioComparisonReply createStudioComparison(String owner,List<HistorySource> expected){
+        var entry=requireStudioComparison(owner);
+        var provider=listings.getIfAvailable();
+        if(!auth.isEnabled()||provider==null)throw StudioException.unavailable("实际房源对比服务暂不可用");
+        var query=new StudioComparisonQuery(expected,authorization(entry));
+        var proof=RecommendationSelectionSource.sign("listing-master-service",AuthzRpcOperation.CREATE_LISTING_STUDIO_COMPARISON,
+            query.digest(),auth.getKeyId(),auth.signingKey());
+        try{
+            var response=provider.createStudioComparison(query,proof);
+            if(response==null||!proof.requestId().equals(response.requestId())||!expected.equals(response.sources().stream()
+                    .map(s->new HistorySource(s.listingRef(),s.revision(),s.contentHash())).toList()))
+                throw StudioException.unavailable("实际报告与原选择不一致");
+            requireStudioComparison(owner);
+            return response;
+        }catch(AuthzException denied){
+            if(denied.code()==AuthzErrorCode.CONTEXT_CONFLICT)throw changed();
+            throw denied;
+        }catch(StudioException e){throw e;}catch(RuntimeException unavailable){
+            throw StudioException.unavailable("实际房源对比尚未完成");
+        }
+    }
+
     ComparisonFreshness history(String owner,String reportId,List<HistorySource> expected){
         var entry=AgentAuthorizationScope.current();
         if(entry==null)throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
