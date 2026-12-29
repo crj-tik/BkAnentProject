@@ -5,7 +5,7 @@
 
 本清单只用于获准的隔离环境。**回退指回退应用制品，不撤销已发生的业务事实。** 不回滚迁移账本、不清空归属、不删新表、不恢复旧库覆盖任何已经发生写入的环境。整栈和目标环境未验，OpenSpec 4.2 不勾选。
 
-> 2026-12-29：4.2 已按用户既定分层开发验收收敛（见 [当前迁移、冷重启与同语义回退验收](../../../docs/acceptance/sales42-managed-migration-restart-and-rollback.md)）。下文原试点列表、原不勾选结论为历史记录，不替代本轮证据。真实目标集群及实际 MySQL/Broker/Gateway 仍是上线门禁，不恢复旧授权或回滚业务事实。
+> 2026-12-29：4.2 已按用户既定分层开发验收收敛（见 [当前迁移、冷重启与同语义回退验收](../../../../docs/acceptance/sales42-managed-migration-restart-and-rollback.md)）。下文原试点列表、原不勾选结论为历史记录，不替代本轮证据。真实目标集群及实际 MySQL/Broker/Gateway 仍是上线门禁，不恢复旧授权或回滚业务事实。
 
 ## 已有证据与边界
 
@@ -13,7 +13,7 @@
 | --- | --- | --- |
 | `test_init_manifest.py`、`run-init-manifest.sh` 的 fresh/upgrade dry-run | 受管顺序、SQL/检查文件校验及目标库选择 | 实际连库、容器重启、回退 |
 | [隔离 MySQL #44](https://github.com/crj-tik/BkAnentProject/actions/runs/48466430503) | 空卷初始化与同卷重启；历史基线增量升级、原台账/样本核对及重启；历史升级探针覆盖过户退回补件、终止保留批准并释放原主位、默认不授新权限 | 试点 Nacos/Gateway/Auth、应用包回切或页面 |
-| [既有营销应用制品演练](../../../docs/acceptance/listing-marketing-cutover.md) | 升级后同一隔离库上，Marketing 新版→旧版→新版健康及同一草稿的获权读取 | 客户、签约、过户或 Listing 老制品有同样兼容性 |
+| [既有营销应用制品演练](../../../../docs/acceptance/listing-marketing-cutover.md) | 升级后同一隔离库上，Marketing 新版→旧版→新版健康及同一草稿的获权读取 | 客户、签约、过户或 Listing 老制品有同样兼容性 |
 | Listing 合成回归 | 关闭确认/退回/终止时写动作拒绝、已有退回可读；重新开确认后旧版材料仍不能办结，只能由新版补件继续 | 滚动期间每台旧实例皆观察到新配置、真实旧应用与新数据库兼容 |
 
 ## 迁移、重启与重新启用

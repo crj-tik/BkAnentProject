@@ -5,15 +5,15 @@
 ## Requirements
 ### Requirement: Interview participation is a resource relationship
 
-访谈 SHALL 持久绑定经认证的创建用户与经服务端验证的受访用户；创建、受访是场次关系，不新增发起人、受访者或导演系统角色。工号、姓名、组织文字及模型参数 MUST NOT 直接成为认证或归属证明。现行发起 `interview.initiate` 是基础动作；普遍开放的创建、本人参与记录读取和回答不逐项要求角色权限码，但必须校验有效身份、场次参与关系及状态。若后续明确改变产品发起资格须另行决策，不在本次归档新增限制。创建用户可协助自己创建的场次，受访用户可回答自己的场次；业务管理员不得因访谈管理权读取其他用户的 Agent 私有记忆。
+访谈 SHALL 持久绑定经认证的创建用户与经服务端验证的受访用户；创建、受访是场次关系，不新增发起人、受访者或导演系统角色。工号、姓名、组织文字及模型参数 MUST NOT 直接成为认证或归属证明。平台用户的创建、本人参与记录读取与回答 MUST 分别通过当前角色明确授予的实际操作权限和有效场次关系/状态（发起 `interview.initiate`、读取 `interview.read` 或现行允许本场读取的 `interview.respond`，回答 `interview.respond`）；不从登录、岗位、管理员名称或场次关系自动推出业务操作权。创建用户只可按相应操作许可协助自己创建的获准场次，受访用户只可按获权关系回答自己的获准场次；正式卖方独立档案主体参与另见下文，不冒充平台用户。业务管理员不得因访谈管理权读取其他用户的 Agent 私有记忆。
 
 #### Scenario: A user initiates one session and responds in another
 - **WHEN** 同一普通用户有发起权限并创建场次A，同时在场次B被确认是受访用户
 - **THEN** 可读取A与B及获准结果，协助操作只根据各场次关系和具体许可决定，不创建永久参与者角色
 
 #### Scenario: A respondent has no initiate permission
-- **WHEN** 普通用户没有单独的发起角色授予但与场次有可信受访关系
-- **THEN** 允许本人受访记录及相关结果读取和有效场次答题；现行基础发起动作不以有无单独角色授予决定，仍须核身份及实际业务条件，不因此取得该受访场次的CREATE写操作。
+- **WHEN** 普通用户没有发起权限但有当前角色明确授予的 `interview.respond` 且与场次有可信受访关系
+- **THEN** 允许本人受访记录及相关结果读取和有效场次答题；不因此取得发起权或该受访场次的 CREATE 写操作。
 
 #### Scenario: Model supplies another creator work number
 - **WHEN** 模型或请求声明另一个创建人工号或伪造受访用户
@@ -51,7 +51,7 @@
 
 场次资格 SHALL 从真实用户与资源关系派生，票据只作为认证后的短期场次参与绑定，不代替Gateway登录凭据。开台/启动工具 SHALL 只返回非凭据场次引用；授权前端通过受鉴权领取接口获取自己的场次凭据，不经模型转述或A2A业务结果携票。票据 SHALL 绑定用户、场次、用途、截止与撤销版本，支持按现行合法用途重新领取和指定凭据独立撤销；主动撤销 MUST 由当前真实已认证的本场 CREATE 发起人按现行 `interview.initiate` 及已确认关系执行；跨场次管理 SHALL 仅接受当前真实 Gateway 签名用户经有效角色明确获授的独立受限权限 `interview.credential.revoke.all`，并核对现行单公司业务范围内真实场次及尚有效的准确单张票，不额外依赖管理员角色名称，也不因管理员身份、全读权、持票或受访关系自动赋权。该权限不授予领票、场次私有读取、发起人其他业务操作或新的跨公司能力。专属管理分支 MUST NOT 将自然到期写成人为撤票；实际成功的撤销 SHALL 在原单票原子更新内保留实际认证操作者、权限版本、对应操作和原撤销时间/版本，历史未知不猜。系统按原有效期自动失效。原文只在领取响应和专用请求头中使用，不进入URL、prompt、普通metadata、Memory、checkpoint、日志或SSE。认证上下文到期/撤销采用统一失效语义，场次关系和票据状态仍本域核查。
 
-领取契约固定为 `POST /interviews/{sessionId}/credentials`，由当前Gateway签名actor领取 `MANAGE`、`RESPOND` 或 `READ` 用途；响应 MUST 设置 `Cache-Control: no-store`，仅回传本次随机凭据和领取元数据。会话 REST 与 SSE 请求 MUST 通过 `X-Ticket` 头提交票据，并继续携带登录认证；任何 query-ticket 形式 MUST 在业务解析前拒绝。浏览器 SSE SHALL 使用可携带自定义请求头的 fetch/stream API，不使用不能设置认证头的原生 `EventSource`。
+领取契约固定为 `POST /interviews/{sessionId}/credentials`，由当前Gateway签名actor领取 `MANAGE`、`RESPOND` 或 `READ` 用途；响应 MUST 设置 `Cache-Control: no-store`，仅回传本次随机凭据和领取元数据。平台用户会话 REST 与 SSE 请求 MUST 通过 `X-Ticket` 头提交票据，并继续携带登录认证；任何 query-ticket 形式 MUST 在业务解析前拒绝。正式卖方的独立受限 guest 入口不领取或使用平台 `X-Ticket`，仅限下述独立场次凭据契约，不改变本平台路径要求。浏览器 SSE SHALL 使用可携带自定义请求头的 fetch/stream API，不使用不能设置认证头的原生 `EventSource`。
 
 #### Scenario: A2A session start reaches the front end
 - **WHEN** 合法用户通过Supervisor启动访谈
@@ -84,6 +84,14 @@
 #### Scenario: Browser sends a session credential
 - **WHEN** 已登录的浏览器调用受保护会话 REST/SSE
 - **THEN** 登录认证继续由Gateway签署为请求上下文，场次票据仅放在 `X-Ticket`；凭据放在 query 或使用不能携带自定义头的原生 `EventSource` 时拒绝/无法集成，凭据领取响应不被缓存
+
+### Requirement: Formal seller guest uses only a bound session participation capability
+
+正式二手客户侧仅从实际曾完成交易、正式卖方身份和当前获权经纪的精确业务引用创建新场次，仍使用既有内部授权和业务状态机。原旧无绑定场次只保留获权历史以及原权撤票/撤回，不新增正式业务结果；新房和内部访谈保持原平台路径。正式卖方独立邀请、交换、作答详见 interview-informed-improvement。经纪人核签本场邀请，受邀卖方是明确档案主体而非 USER；手机号只用于投递。仅 `POST /interviews/external/owner-invitations/exchange` 可接收不透明邀请，交换后仅通过专用凭据头访问确切场次的 `GET /interviews/external/owner-sessions/{sessionId}/current`、`GET /interviews/external/owner-sessions/{sessionId}/replies/{reqId}`、`POST /interviews/external/owner-sessions/{sessionId}/turns`。新凭据只存摘要、不得混用旧平台票据/登录身份，不授予 READ、MANAGE、原文、其它场次或其它业务权限。实际内部运行关场、撤销、到期及同键恢复仍受场次、当前凭据和状态限制；外部投递仅显式隔离模拟，不冒称真实短信或独立身份认证。
+
+#### Scenario: A bound external seller responds using a separate capability
+- **WHEN** 已获权发起人创建真实成交与正式卖方绑定场次并签发不透明邀请，持有人在确切外部入口成功交换
+- **THEN** 仅用该场受限 RESPOND 短凭据参与、接收本次受权流与原键回执；错场、过期、撤销或尝试原平台票据/其它业务读取均拒绝，不标记独立本人认证。旧内部平台认证和票据链仍独立。
 
 ### Requirement: Published interview material is a separate authorized projection
 

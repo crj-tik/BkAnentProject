@@ -1,26 +1,26 @@
-# 带看、佣金与受访参与契约规划
+# 带看、佣金与受访参与契约
 
-2026-12-12 业务问答确认，2026-12-14 整理。以下是 LR-451/452/453/454/455 的目标契约，KI-403/404/405 跟踪实施差异；未实施部分仍为规划；2026-12-28 3.4 费率 HTTP 契约按实际入口替换，不等于目标部署。沿用[共同 A2A 信封](../../archive/2026-12-23-align-listing-marketing-workflows/contracts/a2a-workflow.schema.json)，不另建领域信封。
+2026-12-12 业务问答确认，2026-12-14 整理。以下是 LR-451/452/453/454/455 的目标契约，KI-403/404/405 跟踪实施差异；未实施部分仍为规划；2026-12-29 4.3 核对实际 3.1/3.2/3.4/3.5 HTTP 输入、回执及报告，旧概念定义只作历史解释，不等于目标部署。Agent跨域授权仍独立门禁。沿用[共同 A2A 信封](../../2026-12-23-align-listing-marketing-workflows/contracts/a2a-workflow.schema.json)，不另建领域信封。
 
 ## 佣金契约 2.0
 
-[commission-facts.schema.json](commission-facts.schema.json) 的 ID 为 `urn:bkanent:domain:commission-facts:2.0`。本期由交易完成生成佣金、对应侧经纪人确认，替代原 1.0 逐笔到账及管理员确认佣金草案。旧到账/通用业绩字段保留原语义，不能直接改名变成本期确认佣金；未启用外部财务确认。原 2026-11-27 的 36 个字段正反例记录只适用于旧1.0，不代表2.0已验运行功能。
+[commission-facts.schema.json](commission-facts.schema.json) 的 ID 为 `urn:bkanent:domain:commission-facts:2.0`。本期由交易完成生成佣金、对应侧经纪人确认，替代原 1.0 逐笔到账及管理员确认佣金草案。旧到账/通用业绩字段保留原语义，不能直接改名变成本期确认佣金；当前3.5仅获批的只读外部核实自动站内确认，隔离模拟非真实支付或到账，真实目标适配仍关闭。原 2026-11-27 的 36 个字段正反例记录只适用于旧1.0，不代表2.0已验运行功能。
 
-**根 oneOf 只用于服务端输出**。客户端写入必须选下表对应的独立定义，不能以输出 `CONFIRMED` 自称已确认，不能指定操作者、登记/确认时间、归属、计算佣金或业绩月份。所有命令通过共同信封的稳定请求标识去重，同号同内容回原回执，同号异内容拒绝，旧版本不能覆盖新版本。
+**根 oneOf 只用于表中精确 HTTP ApiResponse.data 输出分支**，不是完整API目录或A2A调用许可；独立分页定义分别用于各自端点（空分页形态相同，不混入根oneOf）。客户端写入必须选下表对应的独立定义，不能以输出 `CONFIRMED` 自称已确认，不能指定操作者、登记/确认时间、归属、计算佣金或业绩月份。现行HTTP命令通过独立严格 body 的稳定requestId 去重，同号同内容回原回执，同号异内容拒绝，旧版本不能覆盖新版本。
 
 | 定义 | 输入/输出及状态 |
 | --- | --- |
-| `CommissionTerms` | 输出两侧费率/经纪人/门店、政策与交易额快照；正式发起签约时由 `PRE_SIGNING` 转 `LOCKED_AT_SIGNING` 并固定时间 |
+| `CommissionTerms` | 原费用快照概念图（历史规划，非实际HTTP数据，不在根输出）；现行由实际Plan/冻结真源及佣金详情表示，不提供凭它写入的命令 |
 | `RateAdjustmentInput` | 现行签约前单侧提报命令，请求 ID、当前侧版本（未曾提报为0）、拟用基点、非空原因；未签来源及侧别由路径确定 |
 | `RateAdjustmentReceipt` | 原动作 `RATE_REQUESTED/PENDING`；上调、下调及已经提报过的侧恢复默认，均新申请 |
 | `RateDecisionInput` / `RateDecisionReceipt` | 原申请ID路径、请求ID、预期提报版本、原摘要、明确批准/拒绝与原因；原动作 `RATE_APPROVED/APPROVED` 或 `RATE_REJECTED/REJECTED`。普通经纪找当前侧店经理，经理本人侧仅由实际直属上级独立审批；签约锁内核最新双侧且重新核权 |
-| `GeneratedCommission` | 输出系统按交易/侧别唯一生成的金额、完成依据、完成月份及 `PENDING_BROKER_CONFIRMATION` |
-| `CommissionConfirmationInput` / `ConfirmedCommission` | 对应侧经纪人确认精确佣金版本和摘要后才计业绩；同人双侧分别确认，跨月仍归原完成月 |
+| `GeneratedCommission` / `UnknownCommission` | 现行同一 Item 输出：已知原冻结、实际当前经办、独立门禁及历史动作；待确认/异议/作废停办明确状态，缺可信来源仅UNKNOWN且金额、佣金ID等为null，不猜费率 |
+| `CommissionConfirmationInput` / `CommissionConfirmationReceipt` / `ConfirmedCommission` | commissionId在路径，body仅requestId＋expectedVersion＋原hash＋confirmDecision=true；原动作回执与当前详情分离，详情历史在actions，同人双侧分别确认、跨月归原完成月 |
 | `CommissionIssueInput` / `CommissionIssueReceipt` | 对生成金额有异议时保持待确认，经理核查原事实，不能借异议改签约后费率 |
 | `VoidRefundRequestInput` / `SubmittedVoidRefundRequest` | 对应侧经纪人说明原因、原确认佣金及拟退金额；申请不代表批准、退款或扣业绩 |
 | `RefundDecisionInput` / `RefundDecisionReceipt` | 该侧所属门店经理审批精确退款申请；拒绝必须给非空理由，批准本身不扣业绩 |
 | `ActualRefundRegistrationInput` / `ConfirmedActualRefund` | 本人获批后同一实际登记接口附原审批、精确版本、退款独立编号、金额及实际退回时间；只读外部核实合法响应直接生成版本3确认，失败保持批准不扣并可同键重试，已确认原键重放不再查询；无第二人工确认或支付指令 |
-| `PerformanceReportMetadata` | 报告标识/版本、业务月份、统计时间、规则/事实水位和前版引用；刷新保留旧版本 |
+| `PerformanceReportSnapshot` / `PerformanceReportMetadata` / `PerformanceReportPage` / `PerformanceReportRefreshInput` | 实际 reportId、previousReportRef、month、scope、scopeRef、规则版本、水位；明确毛额/确认退款/净额，真实有界来源引用、未知值及旧版。Metadata仅公共字段，非独立端点 |
 | `ExternalFinanceConfirmationCandidate` | 仅扩展预留，不在根输出或本期命令分支；不能凭自报财务确认入账 |
 
 金额均为 CNY 元两位十进制字符串，按侧以冻结交易额和费率计算，分以下 HALF_UP；基点 `150` 为 1.5%。默认买卖侧各1.5%是项目配置，不是法定收费声明。默认值注解不自动填写持久事实；零费率可生成零佣金，实退必须为正且累计不超对应已确认佣金。手续费上限或允许的具体费率仍由项目当前政策和精确审批决定。
@@ -31,14 +31,19 @@ Schema 只校验结构；下列条件须在服务端事务及当前授权下核�
 
 ```json
 {
-  "commissionId": "commission-1",
+  "requestId": "confirm-side-1",
   "expectedVersion": 1,
   "commissionDataHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "confirmDecision": true
 }
 ```
 
-### 现行销售 3.4 HTTP 边界（3.5 及以后仍属规划）
+### 现行销售 3.1 与 3.2 HTTP 边界
+
+- Listing：`GET /listings/commissions/mine/v1`、`GET /listings/commissions/issues/store/v1`、`GET /listings/commissions/{commissionId}/v1`、`GET /listings/commissions/mine/months/{month}/v1`。动作 `POST .../{commissionId}/confirm/v1`、`/issue/v1`、`/review-issue/v1`：commissionId只在路径。旧body含commissionId、用户ID、金额或额外字段均拒绝。动作回执含decisionId、operatorUserId、decidedAt、精确 reviewedVersion/resultingVersion、原hash、status及reason；它是原历史而非当前门禁，详情的actions保存原动作。
+- Platform：`GET /platform-operations/analytics/sales-reports/v1/months/{month}?scope=PERSONAL|STORE|COMPANY`、`POST .../refresh?scope=...`、`GET .../versions?scope=...`、`GET .../versions/{version}?scope=...`，同店 `GET /platform-operations/analytics/sales-reports/v1/rankings` 为独立范围及指标有限投影。实际当前规则2，旧规则1真正历史只读，缺证拆分为null；当前报告以实际原月消息触发或真实用户授权刷新，同水位不增版。无SSE端点：此处所有读写都是签名HTTP JSON业务响应，不把Agent生成文字或任意SSE当成佣金决定/报告。未来真实跨服务签入仍独立；不从聚合报告取得客户/材料/原件权。
+
+### 现行销售 3.4 HTTP 边界
 
 - Listing：`GET /listings/{listingId}/signing/fee-rates/{sourceKind}/{sourceId}/v1`；`POST .../{side}/request/v1`；sourceKind 为 `DRAFT` 或 `COLLABORATION`，sourceVersion 是实际房源版本。本人侧历史独立读/请求权。列表/详情/动作沿 `/listings/commission-rate-reviews/store/v1`、`/{proposalId}/v1`、`/{proposalId}/review/v1`，以及独立 `/supervisor/v1`、`/{proposalId}/supervisor/v1`、`/{proposalId}/supervisor-review/v1`。Listing 使用原 ApiResponse 信封。
 - 只读 Plan 逐侧包含 DEFAULT/PENDING/APPROVED/REJECTED/STALE/FROZEN、精确 proposalId/hash/version、实际本人历史及动作门禁。已批准本地计划可准备提交，不替代最后签约事务中实时短签验证；关系/授权/门店变化可导致最终拒绝。默认从未提报两侧时旧资格的 `commissionRateReady=true`、`commissionRatePlanHash=null`；已提报仅以服务端当前准确摘要发起原签约，保存原提交摘要供同键重放。禁止新调用将前端自算或最新版本代入已落库的旧原键。
@@ -67,7 +72,7 @@ Schema 只校验结构；下列条件须在服务端事务及当前授权下核�
 | 300万元默认费率完成 | 系统生成买方4.5万元、卖方4.5万元待确认，不宣称银行已到账；只确认买方则先只计买方侧 |
 | 买方调1.2%、卖方调1.6%，只有一侧批准 | 不能正式发起；两侧当前申请均批准后才锁费率，签约后不可再调 |
 | 11月完成、12月经纪人确认 | 归11月已确认佣金，自动刷新11月并保留旧版 |
-| 11月佣金1万元、12月实际退2000元且经理确认 | 最新11月净额8000元，旧1万元版保留；12月不另扣 |
+| 11月佣金1万元、12月已获经理初审且独立只读核实返回合法退2000元并自动站内确认 | 最新11月净额8000元，旧1万元版保留；12月不另扣 |
 | 已退8000元的1万元佣金，再并发确认两笔各2000元 | 最多一笔成功，另一笔余额不足；重试不再扣 |
 | 有效交易完成后作废、没有实退 | 刷新原月相应签约/完成指标，佣金保持，退款另行办理 |
 
@@ -103,7 +108,7 @@ Interview 使用独立的、不透明邀请引用，服务端绑定 `customerPro
 
 ## 迁移与规划验收
 
-旧1.0及现有业务流水按原语义只读保留，不补造完成依据、经纪人确认或收款事实。实施前以受管清单新增事实/唯一键/事件与报告版本；灰度按契约版本与数据来源分组，不在旧写入口偷偷接受新命令。需验证权限、余额并发、幂等、拒绝回执、fresh/upgrade/repeat、重启恢复和同等语义回退；结构校验不能代替真实目标环境验收。新 transition 按 KI-2 补回归，当前任务保持未完成。
+旧1.0及现有业务流水按原语义只读保留，不补造完成依据、经纪人确认或收款事实。现行受管清单已依次新增真实事实/唯一键/事件和报告版本；在未上线系统中采用新版当前标准，旧历史只读，不提供旧写口径双轨。4.1/4.2 实际隔离链及4.3契约矩阵分别记录开发验收、原历史、重启、回退和KI-2调用点证据，不能代替真实目标环境的 fresh/upgrade/repeat、部署、权限、实际外部只读核实适配及真实消息验证；目标门禁保持。
 
 ## 独立草案：建议反馈与后续提问观察（非佣金）
 

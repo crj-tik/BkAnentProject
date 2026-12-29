@@ -1,0 +1,1924 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:bkanent:domain:commission-facts:2.0",
+  "title": "交易完成佣金、费率、退款与经营报告的现行分层契约",
+  "description": "LR-452、KI-404；2026-12-29销售4.3按当前实际 HTTP ApiResponse.data 对齐。根oneOf仅校验表列的实际服务端数据分支，客户端命令选择独立定义；历史概念与预留扩展不在根输出或现行命令。真实身份、范围、状态、版本、原事实、金额、余额、授权、幂等由服务端核验。3.5仅已获批退款的只读外部核实自动站内确认（隔离模拟，非真实出款），不追加人工确认。目标部署门禁保留。",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/RateAdjustmentReceipt"
+    },
+    {
+      "$ref": "#/$defs/RateDecisionReceipt"
+    },
+    {
+      "$ref": "#/$defs/GeneratedCommission"
+    },
+    {
+      "$ref": "#/$defs/ConfirmedCommission"
+    },
+    {
+      "$ref": "#/$defs/UnknownCommission"
+    },
+    {
+      "$ref": "#/$defs/CommissionConfirmationReceipt"
+    },
+    {
+      "$ref": "#/$defs/CommissionIssueReceipt"
+    },
+    {
+      "$ref": "#/$defs/SubmittedVoidRefundRequest"
+    },
+    {
+      "$ref": "#/$defs/RefundDecisionReceipt"
+    },
+    {
+      "$ref": "#/$defs/ConfirmedActualRefund"
+    },
+    {
+      "$ref": "#/$defs/CommissionMonth"
+    },
+    {
+      "$ref": "#/$defs/PerformanceReportSnapshot"
+    }
+  ],
+  "$defs": {
+    "Id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "pattern": "\\S"
+    },
+    "UserId": {
+      "$ref": "urn:bkanent:a2a:customer-matching:1.0#/$defs/Id"
+    },
+    "Version": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "Timestamp": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "Month": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])$"
+    },
+    "Hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "Reason": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4000,
+      "pattern": "\\S"
+    },
+    "FeeSide": {
+      "enum": [
+        "BUYER",
+        "SELLER"
+      ]
+    },
+    "RateBps": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 10000,
+      "description": "基点；150 为 1.5%，具体允许值按政策及经理审批核验。"
+    },
+    "AmountYuan": {
+      "type": "string",
+      "maxLength": 32,
+      "pattern": "^(?:0|[1-9][0-9]*)\\.[0-9]{2}$"
+    },
+    "PositiveAmountYuan": {
+      "type": "string",
+      "maxLength": 32,
+      "pattern": "^(?:[1-9][0-9]*\\.[0-9]{2}|0\\.(?:0[1-9]|[1-9][0-9]))$"
+    },
+    "CommissionTerms": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "dealId",
+        "version",
+        "policyId",
+        "policyVersion",
+        "baseDealAmountYuan",
+        "currency",
+        "unit",
+        "buyerRateBps",
+        "sellerRateBps",
+        "buyerBrokerUserId",
+        "sellerBrokerUserId",
+        "buyerStoreId",
+        "sellerStoreId",
+        "state",
+        "capturedAt",
+        "lockedAt"
+      ],
+      "properties": {
+        "kind": {
+          "const": "COMMISSION_TERMS"
+        },
+        "dealId": {
+          "$ref": "#/$defs/Id"
+        },
+        "version": {
+          "$ref": "#/$defs/Version"
+        },
+        "policyId": {
+          "$ref": "#/$defs/Id"
+        },
+        "policyVersion": {
+          "$ref": "#/$defs/Version"
+        },
+        "baseDealAmountYuan": {
+          "$ref": "#/$defs/PositiveAmountYuan"
+        },
+        "currency": {
+          "const": "CNY"
+        },
+        "unit": {
+          "const": "YUAN"
+        },
+        "buyerRateBps": {
+          "$ref": "#/$defs/RateBps",
+          "default": 150
+        },
+        "sellerRateBps": {
+          "$ref": "#/$defs/RateBps",
+          "default": 150
+        },
+        "buyerBrokerUserId": {
+          "$ref": "#/$defs/UserId"
+        },
+        "sellerBrokerUserId": {
+          "$ref": "#/$defs/UserId"
+        },
+        "buyerStoreId": {
+          "$ref": "#/$defs/Id"
+        },
+        "sellerStoreId": {
+          "$ref": "#/$defs/Id"
+        },
+        "state": {
+          "enum": [
+            "PRE_SIGNING",
+            "LOCKED_AT_SIGNING"
+          ]
+        },
+        "capturedAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "lockedAt": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "description": "2026-12-12 费用快照概念规划（历史，仅供原设计解释，不是当前HTTP DTO或根输出）。现行3.4 Plan/冻结真源、3.1实际佣金详情见其动作和当前合同。",
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "const": "LOCKED_AT_SIGNING"
+              }
+            },
+            "required": [
+              "state"
+            ]
+          },
+          "then": {
+            "properties": {
+              "lockedAt": {
+                "$ref": "#/$defs/Timestamp"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "lockedAt": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "RateAdjustmentInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "requestId",
+        "expectedVersion",
+        "rateBps",
+        "reason"
+      ],
+      "properties": {
+        "requestId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._:-]{1,96}$"
+        },
+        "expectedVersion": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775807
+        },
+        "rateBps": {
+          "$ref": "#/$defs/RateBps"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500,
+          "pattern": "\\S"
+        }
+      },
+      "description": "现行签约前提报 HTTP 请求体。未签来源及侧别由路径精确确定，不接收操作者、原店或审批结果；仅从未调整一侧版本0，已有提报恢复默认同样新审。"
+    },
+    "RateAdjustmentReceipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "proposalId",
+        "side",
+        "reviewedVersion",
+        "resultingVersion",
+        "proposalHash",
+        "operatorUserId",
+        "decidedAt",
+        "status"
+      ],
+      "properties": {
+        "kind": {
+          "const": "RATE_REQUESTED"
+        },
+        "proposalId": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "side": {
+          "$ref": "#/$defs/FeeSide"
+        },
+        "reviewedVersion": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775807
+        },
+        "resultingVersion": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9223372036854775807
+        },
+        "proposalHash": {
+          "$ref": "#/$defs/Hash"
+        },
+        "operatorUserId": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*$"
+        },
+        "decidedAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "status": {
+          "const": "PENDING"
+        }
+      },
+      "description": "现行提报原动作回执；此处版本不是冻结合同版本。"
+    },
+    "RateDecisionInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "requestId",
+        "expectedVersion",
+        "proposalHash",
+        "approved",
+        "reason"
+      ],
+      "properties": {
+        "requestId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._:-]{1,96}$"
+        },
+        "expectedVersion": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9223372036854775807
+        },
+        "proposalHash": {
+          "$ref": "#/$defs/Hash"
+        },
+        "approved": {
+          "type": "boolean"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500,
+          "pattern": "\\S"
+        }
+      },
+      "description": "现行费率审核 HTTP 请求体。原申请UUID由路径确定，按对应本店或真实直属上级独立权限审批确切版本/摘要。"
+    },
+    "RateDecisionReceipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "proposalId",
+        "side",
+        "reviewedVersion",
+        "resultingVersion",
+        "proposalHash",
+        "operatorUserId",
+        "decidedAt",
+        "status"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "RATE_APPROVED",
+            "RATE_REJECTED"
+          ]
+        },
+        "proposalId": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "side": {
+          "$ref": "#/$defs/FeeSide"
+        },
+        "reviewedVersion": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9223372036854775807
+        },
+        "resultingVersion": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9223372036854775807
+        },
+        "proposalHash": {
+          "$ref": "#/$defs/Hash"
+        },
+        "operatorUserId": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*$"
+        },
+        "decidedAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "status": {
+          "enum": [
+            "APPROVED",
+            "REJECTED"
+          ]
+        }
+      },
+      "description": "现行审核原动作回执；只证明本次原决定，不取代当前关系/权限和最终冻结验签。",
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "RATE_APPROVED"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "status": {
+                "const": "APPROVED"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "status": {
+                "const": "REJECTED"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "CommissionData": {
+      "type": "object",
+      "required": [
+        "commissionId",
+        "version",
+        "dealId",
+        "listingId",
+        "termsVersion",
+        "policyId",
+        "policyVersion",
+        "feeSide",
+        "completionRef",
+        "completionVersion",
+        "completedAt",
+        "performanceMonth",
+        "amountYuan",
+        "currency",
+        "unit",
+        "rateBps",
+        "baseDealAmountYuan",
+        "attributedBrokerUserId",
+        "attributedStoreId",
+        "generatedAt",
+        "commissionDataHash",
+        "completionVoided",
+        "currentHandlerUserId",
+        "currentHandlerBrokerId",
+        "canConfirm",
+        "canIssue",
+        "canReviewIssue",
+        "actions"
+      ],
+      "properties": {
+        "commissionId": {
+          "$ref": "#/$defs/WireUuid"
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9223372036854775807
+        },
+        "dealId": {
+          "$ref": "#/$defs/WireUuid"
+        },
+        "listingId": {
+          "$ref": "#/$defs/WireDecimalId"
+        },
+        "termsVersion": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9223372036854775807
+        },
+        "policyId": {
+          "$ref": "#/$defs/Id"
+        },
+        "policyVersion": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9223372036854775807
+        },
+        "feeSide": {
+          "$ref": "#/$defs/FeeSide"
+        },
+        "completionRef": {
+          "$ref": "#/$defs/WireUuid"
+        },
+        "completionVersion": {
+          "const": 1
+        },
+        "completedAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "performanceMonth": {
+          "$ref": "#/$defs/Month"
+        },
+        "amountYuan": {
+          "$ref": "#/$defs/AmountYuan"
+        },
+        "currency": {
+          "const": "CNY"
+        },
+        "unit": {
+          "const": "YUAN"
+        },
+        "rateBps": {
+          "$ref": "#/$defs/RateBps"
+        },
+        "baseDealAmountYuan": {
+          "$ref": "#/$defs/PositiveAmountYuan"
+        },
+        "attributedBrokerUserId": {
+          "$ref": "#/$defs/WireDecimalId"
+        },
+        "attributedStoreId": {
+          "$ref": "#/$defs/WireDecimalId"
+        },
+        "generatedAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "commissionDataHash": {
+          "$ref": "#/$defs/Hash"
+        },
+        "completionVoided": {
+          "type": "boolean"
+        },
+        "currentHandlerUserId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WireDecimalId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "currentHandlerBrokerId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WireDecimalId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "canConfirm": {
+          "type": "boolean"
+        },
+        "canIssue": {
+          "type": "boolean"
+        },
+        "canReviewIssue": {
+          "type": "boolean"
+        },
+        "actions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CommissionActionReceipt"
+          }
+        }
+      },
+      "description": "实际 ListingCommissionService.Item 的已知冻结来源字段，不以当前经办替代原业绩经纪或门店。列表 actions 为空，获权详情按原事实返回动作历史。"
+    },
+    "GeneratedCommission": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/CommissionData"
+        },
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "VOIDED_UNCONFIRMED"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "completionVoided": {
+                "const": true
+              },
+              "canConfirm": {
+                "const": false
+              },
+              "canIssue": {
+                "const": false
+              },
+              "canReviewIssue": {
+                "const": false
+              }
+            }
+          }
+        }
+      ],
+      "type": "object",
+      "unevaluatedProperties": false,
+      "required": [
+        "kind",
+        "status"
+      ],
+      "properties": {
+        "kind": {
+          "const": "COMMISSION_GENERATED"
+        },
+        "status": {
+          "enum": [
+            "PENDING_BROKER_CONFIRMATION",
+            "PENDING_ISSUE_REVIEW",
+            "VOIDED_UNCONFIRMED"
+          ]
+        }
+      },
+      "description": "现行未确认侧详情/列表投影，作废停办保留原生成与异议历史。"
+    },
+    "CommissionConfirmationInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "requestId",
+        "expectedVersion",
+        "commissionDataHash",
+        "confirmDecision"
+      ],
+      "properties": {
+        "requestId": {
+          "$ref": "#/$defs/CommissionActionRequestId"
+        },
+        "expectedVersion": {
+          "$ref": "#/$defs/CommissionActionExpectedVersion"
+        },
+        "commissionDataHash": {
+          "$ref": "#/$defs/Hash"
+        },
+        "confirmDecision": {
+          "const": true
+        }
+      },
+      "description": "现行 POST /listings/commissions/{commissionId}/confirm/v1 的严格 JSON body；commissionId 在路径中，不是本人自报输入，不接受金额、身份或月份。"
+    },
+    "CommissionIssueInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "requestId",
+        "expectedVersion",
+        "commissionDataHash",
+        "reason"
+      ],
+      "properties": {
+        "requestId": {
+          "$ref": "#/$defs/CommissionActionRequestId"
+        },
+        "expectedVersion": {
+          "$ref": "#/$defs/CommissionActionExpectedVersion"
+        },
+        "commissionDataHash": {
+          "$ref": "#/$defs/Hash"
+        },
+        "reason": {
+          "$ref": "#/$defs/Reason"
+        }
+      },
+      "description": "现行 /issue/v1 与 /review-issue/v1 共用严格 body。后者仅获准实际当前店经理核对后恢复该侧待确认，不代确认、不改原冻结事实。"
+    },
+    "ConfirmedCommission": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/CommissionData"
+        },
+        {
+          "properties": {
+            "canConfirm": {
+              "const": false
+            },
+            "canIssue": {
+              "const": false
+            },
+            "canReviewIssue": {
+              "const": false
+            }
+          }
+        }
+      ],
+      "type": "object",
+      "unevaluatedProperties": false,
+      "required": [
+        "kind",
+        "status"
+      ],
+      "properties": {
+        "kind": {
+          "const": "COMMISSION_CONFIRMED"
+        },
+        "status": {
+          "const": "CONFIRMED"
+        }
+      },
+      "description": "真实已确认侧详情/列表；原确认动作在 actions，不伪造顶层确认人/确认ID，作废后仍保留原金额；净额走退款及月汇总。"
+    },
+    "CommissionIssueReceipt": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/CommissionActionReceipt"
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "COMMISSION_ISSUE_RECORDED",
+                "COMMISSION_ISSUE_REVIEWED"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "VoidRefundRequestInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "requestId",
+        "expectedCommissionVersion",
+        "commissionDataHash",
+        "dealId",
+        "feeSide",
+        "requestedAmountYuan",
+        "reason"
+      ],
+      "properties": {
+        "requestId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$"
+        },
+        "expectedCommissionVersion": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9223372036854775806
+        },
+        "commissionDataHash": {
+          "$ref": "#/$defs/Hash"
+        },
+        "dealId": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "feeSide": {
+          "$ref": "#/$defs/FeeSide"
+        },
+        "requestedAmountYuan": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/PositiveAmountYuan"
+            },
+            {
+              "pattern": "^(0|[1-9][0-9]{0,17})\\.[0-9]{2}$"
+            }
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500,
+          "pattern": "\\S"
+        }
+      },
+      "description": "现行正式作废后本人退款申请HTTP，commissionId由路径确定。"
+    },
+    "SubmittedVoidRefundRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "refundRequestId",
+        "refundId",
+        "decisionId",
+        "reviewedVersion",
+        "resultingVersion",
+        "factHash",
+        "status",
+        "operatorUserId",
+        "decidedAt"
+      ],
+      "properties": {
+        "kind": {
+          "const": "REFUND_REQUESTED"
+        },
+        "refundRequestId": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "refundId": {
+          "type": "null"
+        },
+        "decisionId": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "reviewedVersion": {
+          "const": 0
+        },
+        "resultingVersion": {
+          "const": 1
+        },
+        "factHash": {
+          "$ref": "#/$defs/Hash"
+        },
+        "status": {
+          "const": "PENDING_STORE_MANAGER"
+        },
+        "operatorUserId": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*$"
+        },
+        "decidedAt": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "description": "现行原退款申请动作回执。"
+    },
+    "RefundDecisionInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "requestId",
+        "expectedVersion",
+        "refundRequestHash",
+        "decision"
+      ],
+      "properties": {
+        "requestId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$"
+        },
+        "expectedVersion": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9223372036854775806
+        },
+        "refundRequestHash": {
+          "$ref": "#/$defs/Hash"
+        },
+        "decision": {
+          "enum": [
+            "APPROVE",
+            "REJECT"
+          ]
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 500,
+              "pattern": "\\S"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "description": "实际店经理仅初审，refundRequestId由路径确定；拒绝原因必填。",
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "decision": {
+                "const": "REJECT"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "reason"
+            ],
+            "properties": {
+              "reason": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 500,
+                "pattern": "\\S"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "RefundDecisionReceipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "refundRequestId",
+        "refundId",
+        "decisionId",
+        "reviewedVersion",
+        "resultingVersion",
+        "factHash",
+        "status",
+        "operatorUserId",
+        "decidedAt"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "REFUND_APPROVED",
+            "REFUND_REJECTED"
+          ]
+        },
+        "refundRequestId": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "refundId": {
+          "type": "null"
+        },
+        "decisionId": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "reviewedVersion": {
+          "const": 1
+        },
+        "resultingVersion": {
+          "const": 2
+        },
+        "factHash": {
+          "$ref": "#/$defs/Hash"
+        },
+        "status": {
+          "enum": [
+            "APPROVED",
+            "REJECTED"
+          ]
+        },
+        "operatorUserId": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*$"
+        },
+        "decidedAt": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "description": "原经理初审回执，不代表实退确认。",
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "REFUND_APPROVED"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "status": {
+                "const": "APPROVED"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "status": {
+                "const": "REJECTED"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "ActualRefundRegistrationInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "requestId",
+        "expectedVersion",
+        "refundApprovalId",
+        "expectedCommissionVersion",
+        "amountYuan",
+        "refundedAt",
+        "evidenceRef"
+      ],
+      "properties": {
+        "requestId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$"
+        },
+        "expectedVersion": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9223372036854775806
+        },
+        "refundApprovalId": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "expectedCommissionVersion": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9223372036854775806
+        },
+        "amountYuan": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/PositiveAmountYuan"
+            },
+            {
+              "pattern": "^(0|[1-9][0-9]{0,17})\\.[0-9]{2}$"
+            }
+          ]
+        },
+        "refundedAt": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-9]{2})$"
+            }
+          ]
+        },
+        "evidenceRef": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
+        }
+      },
+      "description": "获批本人现行actual HTTP；同一次登记在合法只读核实通过时直接原事务确认，不接受客户端自称已确认或人工确认字段。"
+    },
+    "ConfirmedActualRefund": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "refundRequestId",
+        "refundId",
+        "decisionId",
+        "reviewedVersion",
+        "resultingVersion",
+        "factHash",
+        "status",
+        "operatorUserId",
+        "decidedAt"
+      ],
+      "properties": {
+        "kind": {
+          "const": "ACTUAL_REFUND_CONFIRMED"
+        },
+        "refundRequestId": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "refundId": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "decisionId": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "reviewedVersion": {
+          "const": 2
+        },
+        "resultingVersion": {
+          "const": 3
+        },
+        "factHash": {
+          "$ref": "#/$defs/Hash"
+        },
+        "status": {
+          "const": "CONFIRMED"
+        },
+        "operatorUserId": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*$"
+        },
+        "decidedAt": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "description": "现行一次实际登记和独立外部核实站内确认动作回执。operator为查询触发经纪而非人工实退审核者；独立核实来源/摘要在服务端原记录。"
+    },
+    "PerformanceReportMetadata": {
+      "type": "object",
+      "required": [
+        "reportId",
+        "previousReportRef",
+        "month",
+        "scope",
+        "scopeRef",
+        "currentStoreRef",
+        "version",
+        "ruleVersion",
+        "calculatedAt",
+        "factWatermark"
+      ],
+      "properties": {
+        "reportId": {
+          "$ref": "#/$defs/WireUuid"
+        },
+        "previousReportRef": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WireUuid"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "month": {
+          "$ref": "#/$defs/Month"
+        },
+        "scope": {
+          "enum": [
+            "PERSONAL",
+            "STORE",
+            "COMPANY"
+          ]
+        },
+        "scopeRef": {
+          "$ref": "#/$defs/WireDecimalId"
+        },
+        "currentStoreRef": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WireDecimalId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9223372036854775807
+        },
+        "ruleVersion": {
+          "enum": [
+            1,
+            2
+          ]
+        },
+        "calculatedAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "factWatermark": {
+          "$ref": "#/$defs/Hash"
+        }
+      },
+      "description": "实际报告Snapshot的公共元数据部分；不是独立元数据端点。规则1仅历史原口径，规则2为当前。"
+    },
+    "ExternalFinanceConfirmationCandidate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sourceSystem",
+        "sourceRecordKey",
+        "sourceEventId",
+        "commissionId",
+        "expectedVersion",
+        "sourceOccurredAt"
+      ],
+      "properties": {
+        "sourceSystem": {
+          "$ref": "#/$defs/Id"
+        },
+        "sourceRecordKey": {
+          "$ref": "#/$defs/Id"
+        },
+        "sourceEventId": {
+          "$ref": "#/$defs/Id"
+        },
+        "commissionId": {
+          "$ref": "#/$defs/Id"
+        },
+        "expectedVersion": {
+          "$ref": "#/$defs/Version"
+        },
+        "sourceOccurredAt": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "description": "历史外部财务确认扩展规划，不是当前命令或公开入口；现行3.5仅获批后通过只读查询适配器核实并原事务自动确认，隔离模拟非真实支付。"
+    },
+    "WireUuid": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "WireDecimalId": {
+      "type": "string",
+      "pattern": "^[1-9][0-9]*$",
+      "maxLength": 19
+    },
+    "CommissionActionRequestId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$"
+    },
+    "CommissionActionExpectedVersion": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9223372036854775806
+    },
+    "CommissionActionReceipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "commissionId",
+        "reviewedVersion",
+        "resultingVersion",
+        "decisionId",
+        "status",
+        "commissionDataHash",
+        "operatorUserId",
+        "decidedAt",
+        "reason"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "COMMISSION_CONFIRMED",
+            "COMMISSION_ISSUE_RECORDED",
+            "COMMISSION_ISSUE_REVIEWED"
+          ]
+        },
+        "commissionId": {
+          "$ref": "#/$defs/WireUuid"
+        },
+        "reviewedVersion": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9223372036854775807
+        },
+        "resultingVersion": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 9223372036854775807
+        },
+        "decisionId": {
+          "$ref": "#/$defs/WireUuid"
+        },
+        "status": {
+          "enum": [
+            "CONFIRMED",
+            "PENDING_ISSUE_REVIEW",
+            "PENDING_BROKER_CONFIRMATION"
+          ]
+        },
+        "commissionDataHash": {
+          "$ref": "#/$defs/Hash"
+        },
+        "operatorUserId": {
+          "$ref": "#/$defs/WireDecimalId"
+        },
+        "decidedAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Reason"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "description": "原持久动作回执；不是当前授权或详情状态。相同合法原键返回原版本、原决定及原时间。",
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "COMMISSION_CONFIRMED"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "status": {
+                "const": "CONFIRMED"
+              },
+              "reason": {
+                "type": "null"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "COMMISSION_ISSUE_RECORDED"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "status": {
+                "const": "PENDING_ISSUE_REVIEW"
+              },
+              "reason": {
+                "$ref": "#/$defs/Reason"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "COMMISSION_ISSUE_REVIEWED"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "status": {
+                "const": "PENDING_BROKER_CONFIRMATION"
+              },
+              "reason": {
+                "$ref": "#/$defs/Reason"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "CommissionConfirmationReceipt": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/CommissionActionReceipt"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "COMMISSION_CONFIRMED"
+            }
+          }
+        }
+      ]
+    },
+    "UnknownCommission": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "commissionId",
+        "version",
+        "dealId",
+        "listingId",
+        "termsVersion",
+        "policyId",
+        "policyVersion",
+        "feeSide",
+        "completionRef",
+        "completionVersion",
+        "completedAt",
+        "performanceMonth",
+        "amountYuan",
+        "currency",
+        "unit",
+        "rateBps",
+        "baseDealAmountYuan",
+        "attributedBrokerUserId",
+        "attributedStoreId",
+        "generatedAt",
+        "commissionDataHash",
+        "completionVoided",
+        "currentHandlerUserId",
+        "currentHandlerBrokerId",
+        "canConfirm",
+        "canIssue",
+        "canReviewIssue",
+        "actions",
+        "kind",
+        "status"
+      ],
+      "properties": {
+        "commissionId": {
+          "type": "null"
+        },
+        "version": {
+          "type": "null"
+        },
+        "dealId": {
+          "$ref": "#/$defs/WireUuid"
+        },
+        "listingId": {
+          "$ref": "#/$defs/WireDecimalId"
+        },
+        "termsVersion": {
+          "type": "null"
+        },
+        "policyId": {
+          "type": "null"
+        },
+        "policyVersion": {
+          "type": "null"
+        },
+        "feeSide": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FeeSide"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "completionRef": {
+          "$ref": "#/$defs/WireUuid"
+        },
+        "completionVersion": {
+          "const": 1
+        },
+        "completedAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "performanceMonth": {
+          "$ref": "#/$defs/Month"
+        },
+        "amountYuan": {
+          "type": "null"
+        },
+        "currency": {
+          "type": "null"
+        },
+        "unit": {
+          "type": "null"
+        },
+        "rateBps": {
+          "type": "null"
+        },
+        "baseDealAmountYuan": {
+          "type": "null"
+        },
+        "attributedBrokerUserId": {
+          "$ref": "#/$defs/WireDecimalId"
+        },
+        "attributedStoreId": {
+          "type": "null"
+        },
+        "generatedAt": {
+          "type": "null"
+        },
+        "commissionDataHash": {
+          "type": "null"
+        },
+        "completionVoided": {
+          "type": "boolean"
+        },
+        "currentHandlerUserId": {
+          "type": "null"
+        },
+        "currentHandlerBrokerId": {
+          "type": "null"
+        },
+        "canConfirm": {
+          "const": false
+        },
+        "canIssue": {
+          "const": false
+        },
+        "canReviewIssue": {
+          "const": false
+        },
+        "actions": {
+          "type": "array",
+          "maxItems": 0
+        },
+        "kind": {
+          "const": "COMMISSION_SOURCE_UNKNOWN"
+        },
+        "status": {
+          "const": "SOURCE_UNKNOWN"
+        }
+      },
+      "description": "缺可信原冻结来源，只保留获权必要完成及原交易引用；单侧身份未知时 feeSide=null；绝不生成虚构费率、金额、佣金ID或动作。"
+    },
+    "CommissionItem": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/GeneratedCommission"
+        },
+        {
+          "$ref": "#/$defs/ConfirmedCommission"
+        },
+        {
+          "$ref": "#/$defs/UnknownCommission"
+        }
+      ]
+    },
+    "CommissionPage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "items",
+        "nextBefore"
+      ],
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CommissionItem"
+          }
+        },
+        "nextBefore": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^[A-Za-z0-9_-]+$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "description": "当前仅获权分页；游标不透明，空页可仍存在下一页。"
+    },
+    "CommissionMonth": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "performanceMonth",
+        "confirmedAmountYuan",
+        "grossConfirmedAmountYuan",
+        "confirmedRefundAmountYuan",
+        "netConfirmedAmountYuan",
+        "confirmedSideCount",
+        "pendingSideCount",
+        "issueSideCount",
+        "unknownSideCount",
+        "voidedUnconfirmedSideCount",
+        "asOf"
+      ],
+      "properties": {
+        "performanceMonth": {
+          "$ref": "#/$defs/Month"
+        },
+        "confirmedAmountYuan": {
+          "$ref": "#/$defs/AmountYuan"
+        },
+        "grossConfirmedAmountYuan": {
+          "$ref": "#/$defs/AmountYuan"
+        },
+        "confirmedRefundAmountYuan": {
+          "$ref": "#/$defs/AmountYuan"
+        },
+        "netConfirmedAmountYuan": {
+          "$ref": "#/$defs/AmountYuan"
+        },
+        "confirmedSideCount": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775807
+        },
+        "pendingSideCount": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775807
+        },
+        "issueSideCount": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775807
+        },
+        "unknownSideCount": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775807
+        },
+        "voidedUnconfirmedSideCount": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775807
+        },
+        "asOf": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "description": "本人原完成月已知侧小计；历史缺源计unknownSideCount，不能将小计冒称全量。当前 confirmedAmountYuan 与 netConfirmedAmountYuan 同口径。"
+    },
+    "PerformanceMetrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "signedCount",
+        "signedAmountYuan",
+        "completedCount",
+        "confirmedCommissionYuan",
+        "grossConfirmedCommissionYuan",
+        "confirmedRefundYuan",
+        "netConfirmedCommissionYuan"
+      ],
+      "properties": {
+        "signedCount": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9223372036854775807
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "signedAmountYuan": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AmountYuan"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "completedCount": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9223372036854775807
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "confirmedCommissionYuan": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AmountYuan"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "grossConfirmedCommissionYuan": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AmountYuan"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "confirmedRefundYuan": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AmountYuan"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "netConfirmedCommissionYuan": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AmountYuan"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "description": "规则2：confirmedCommissionYuan为净额，拆分独立；未知值为null。规则1历史原金额保留，拆分缺证为空。"
+    },
+    "PerformanceCommissionRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "feeSide",
+        "commissionId",
+        "version",
+        "confirmationRef",
+        "confirmedAt"
+      ],
+      "properties": {
+        "feeSide": {
+          "$ref": "#/$defs/FeeSide"
+        },
+        "commissionId": {
+          "$ref": "#/$defs/WireUuid"
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9223372036854775807
+        },
+        "confirmationRef": {
+          "$ref": "#/$defs/WireUuid"
+        },
+        "confirmedAt": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      }
+    },
+    "PerformanceRefundRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "feeSide",
+        "commissionId",
+        "refundId",
+        "confirmationRef",
+        "refundVersion",
+        "confirmedAt"
+      ],
+      "properties": {
+        "feeSide": {
+          "$ref": "#/$defs/FeeSide"
+        },
+        "commissionId": {
+          "$ref": "#/$defs/WireUuid"
+        },
+        "refundId": {
+          "$ref": "#/$defs/WireUuid"
+        },
+        "confirmationRef": {
+          "$ref": "#/$defs/WireUuid"
+        },
+        "refundVersion": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9223372036854775807
+        },
+        "confirmedAt": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      }
+    },
+    "PerformanceChangeRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "dealRef",
+        "beforeHash",
+        "afterHash",
+        "endKind",
+        "endRef",
+        "completionRef",
+        "registrationRevision",
+        "factsRevision",
+        "confirmedCommissionRefs",
+        "confirmedRefundRefs"
+      ],
+      "properties": {
+        "dealRef": {
+          "$ref": "#/$defs/WireUuid"
+        },
+        "beforeHash": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Hash"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "afterHash": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Hash"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "endKind": {
+          "enum": [
+            "NONE",
+            "CANCELLED",
+            "TERMINATED",
+            "VOIDED",
+            "SOURCE_UNKNOWN"
+          ]
+        },
+        "endRef": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WireUuid"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "completionRef": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WireUuid"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "registrationRevision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9223372036854775807
+        },
+        "factsRevision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9223372036854775807
+        },
+        "confirmedCommissionRefs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PerformanceCommissionRef"
+          }
+        },
+        "confirmedRefundRefs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PerformanceRefundRef"
+          }
+        }
+      },
+      "description": "来源追溯仅保存真实业务及确认引用，不授予逐笔交易、私密原件或外部退款凭证读取权。"
+    },
+    "PerformanceReportSnapshot": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/PerformanceReportMetadata"
+        }
+      ],
+      "type": "object",
+      "unevaluatedProperties": false,
+      "required": [
+        "metrics",
+        "currentStoreMetrics",
+        "otherStoreMetrics",
+        "unknownReasons",
+        "changeRefs"
+      ],
+      "properties": {
+        "metrics": {
+          "$ref": "#/$defs/PerformanceMetrics"
+        },
+        "currentStoreMetrics": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PerformanceMetrics"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "otherStoreMetrics": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PerformanceMetrics"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "unknownReasons": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Id"
+          }
+        },
+        "changeRefs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PerformanceChangeRef"
+          }
+        }
+      },
+      "description": "实际 /platform-operations/analytics/sales-reports/v1/months/{month}、refresh及精确历史版本的 ApiResponse.data。当前角色与精确scope由Auth和服务端核验。"
+    },
+    "PerformanceReportPage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "items",
+        "nextBefore"
+      ],
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PerformanceReportSnapshot"
+          }
+        },
+        "nextBefore": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "description": "当前授权/原范围内版本页。"
+    },
+    "PerformanceReportRefreshInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "requestId"
+      ],
+      "properties": {
+        "requestId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._:-]{1,96}$"
+        }
+      },
+      "description": "当前原月报告显式刷新。scope/month来自精确路径及查询参数；硬权限核验不由Schema代替。"
+    }
+  }
+}

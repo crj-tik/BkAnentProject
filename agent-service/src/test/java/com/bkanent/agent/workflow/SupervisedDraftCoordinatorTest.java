@@ -115,6 +115,76 @@ class SupervisedDraftCoordinatorTest {
     }
 
     @Test
+    void publicationRightsReturnKeepsOriginalAssetsAndEmitsOnlyDurableSavedEvent() throws Exception {
+        var db=new EmbeddedDatabaseBuilder().generateUniqueName(true).setType(EmbeddedDatabaseType.H2)
+                .addScript("classpath:workflow/supervised-draft-fixture.sql").build();
+        try{
+            var jdbc=new JdbcTemplate(db);
+            var store=new SupervisedDraftStore(jdbc,json,new DataSourceTransactionManager(db));
+            var hashes=new OrchestrationStore(jdbc,json);
+            var original=draftFixture();
+            seedImageDraft(store,"APPROVED",original,null);
+            var working=original.deepCopy();
+            ((ObjectNode)working.path("ref")).put("revision",2).put("contentHash","b".repeat(64));
+            String material="3b648e15-ceb1-4d00-a375-14454bcfcc1b";
+            var bus=new com.bkanent.agent.stream.InMemorySessionEventBus();
+            var audit=mock(com.bkanent.agent.stream.SessionEventAuditService.class);
+            when(audit.recordAndEnrich(any())).thenAnswer(call->call.getArgument(0));
+            var actualStream=new com.bkanent.agent.stream.InMemorySessionStreamService(
+                    new com.bkanent.agent.stream.LocalSessionEventBus(bus),bus,audit);
+            var events=new java.util.ArrayList<com.bkanent.common.agent.SessionStreamEvent>();
+            var unrelated=new java.util.ArrayList<com.bkanent.common.agent.SessionStreamEvent>();
+            bus.register(SESSION,"fixture-subscriber",events::add);
+            bus.register("other-session","fixture-subscriber",unrelated::add);
+            when(transport.configured()).thenReturn(true);
+            when(transport.exchange(anyString(),anyString(),anyString(),eq(SESSION),any())).thenAnswer(call->{
+                String target=call.getArgument(0);
+                JsonNode outbound=call.getArgument(4);
+                var response=resultFor(outbound).put("contractVersion",outbound.path("contractVersion").textValue());
+                if("listing-agent".equals(target)){
+                    response.put("status","SUCCEEDED").putObject("payload").put("status","UNAVAILABLE");
+                }else if("REQUEST".equals(outbound.path("kind").textValue())){
+                    assertThat(outbound.path("contractVersion").textValue()).isEqualTo("2.0");
+                    assertThat(outbound.at("/payload/reviewedDraft")).isEqualTo(original.path("ref"));
+                    listingWait(response,original.at("/listingSnapshot/listingRef"),"MARKETING_DRAFT_CONFIRM");
+                }else{
+                    var payload=response.put("status","SUCCEEDED").putObject("payload").put("state","RETURNED_TO_DRAFT");
+                    payload.putArray("unauthorizedMaterialIds").add(material);
+                    payload.set("workingDraft",working);
+                }
+                return response;
+            });
+            var coordinator=new SupervisedDraftCoordinator(store,hashes,json,transport,actualStream,clock);
+            org.springframework.test.util.ReflectionTestUtils.setField(coordinator,"publicationApplicationV2",true);
+            org.springframework.test.util.ReflectionTestUtils.setField(coordinator,"publicationContract2",true);
+            var submit=json.createObjectNode().put("type","APPLY_PUBLICATION").put("channel","XIAOHONGSHU")
+                    .put("targetRef","42a94e6d-6db3-46b6-88a4-6d7c2fc87c29");
+            submit.set("draft",original.path("ref"));
+            var receipt=command(coordinator,hashes,"returned-publication",submit);
+            assertThat(receipt.path("status").asText()).isEqualTo("SAVED");
+            assertThat(receipt.path("draft")).isEqualTo(working);
+            assertThat(receipt.at("/publicationApplication/state").asText()).isEqualTo("RETURNED_TO_DRAFT");
+            assertThat(receipt.at("/publicationApplication/unauthorizedMaterialIds/0").asText()).isEqualTo(material);
+            assertThat(receipt.at("/publicationApplication/accepted").isMissingNode()).isTrue();
+            assertThat(events).hasSize(1);
+            var event=events.get(0);
+            assertThat(event.eventType()).isEqualTo("supervisor.draft.saved");
+            assertThat(event.metadata()).containsExactlyEntriesOf(Map.of("status","SAVED"));
+            assertThat(event.terminal()).isTrue();
+            assertThat(event.sessionId()).isEqualTo(SESSION);
+            assertThat(event.taskId()).isEqualTo(RUN);
+            assertThat(unrelated).isEmpty();
+            var restarted=new SupervisedDraftCoordinator(store,hashes,json,transport,actualStream,clock);
+            org.springframework.test.util.ReflectionTestUtils.setField(restarted,"publicationContract2",true);
+            assertThat(command(restarted,hashes,"returned-publication",submit)).isEqualTo(receipt);
+            assertThat(events).hasSize(1);
+            verify(transport,times(3)).exchange(anyString(),anyString(),anyString(),eq(SESSION),any());
+            verify(audit).recordAndEnrich(event);
+            System.out.println("PUBLICATION_RIGHTS_RETURN_DURABLE_SAVED_LOCAL_STREAM_ONCE_OK");
+        }finally{db.shutdown();}
+    }
+
+    @Test
     void recoversSameLogicalMessageWithNewPhysicalTaskAndDurableReceipt() throws Exception {
         var db = new EmbeddedDatabaseBuilder().generateUniqueName(true).setType(EmbeddedDatabaseType.H2)
                 .addScript("classpath:workflow/supervised-draft-fixture.sql").build();

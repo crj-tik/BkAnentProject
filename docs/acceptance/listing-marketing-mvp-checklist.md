@@ -62,7 +62,7 @@
 
 ### 目标环境：首版最小权限与接口验收
 
-只在隔离目标环境执行。沿用[已有试点账号清单](../../openspec/changes/align-sales-followup-and-business-review/pilot-role-acceptance.md)的两店三经纪和三个交易专项；本轮另需一名独立案例用权审核员。住户资料、图片和许可凭据都用合成样本。Auth 的公司范围、登录经办人、业务经纪号、门店、职能部门及渠道账号是不同字段，不能互相代填。营销职能部门来自 Auth 有效直属主 `DEPARTMENT`；不从房源或门店反推。
+只在隔离目标环境执行。沿用[已有试点账号清单](../../openspec/changes/archive/2026-12-29-align-sales-followup-and-business-review/pilot-role-acceptance.md)的两店三经纪和三个交易专项；本轮另需一名独立案例用权审核员。住户资料、图片和许可凭据都用合成样本。Auth 的公司范围、登录经办人、业务经纪号、门店、职能部门及渠道账号是不同字段，不能互相代填。营销职能部门来自 Auth 有效直属主 `DEPARTMENT`；不从房源或门店反推。
 
 | 测试身份 | 最小权限与绑定 | 允许和必须拒绝 |
 | --- | --- | --- |
