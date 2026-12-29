@@ -327,7 +327,7 @@ def business_classes(candidate, jars):
     return stream.getvalue()
 
 
-def status_rpc(cid, candidate, data, rows, verified, jars):
+def signing_settings(data, verified):
     # 按各自身份给已核定的本机业务类传签名配置。凭据不落盘、不进命令行。
     keys = {"signing": "LISTING_RAG_RPC_SECRET", "response": "AUTH_RAG_RPC_RESPONSE_SECRET",
             "responseKeyId": "AUTH_RAG_RPC_RESPONSE_KEY_ID"}
@@ -342,14 +342,20 @@ def status_rpc(cid, candidate, data, rows, verified, jars):
     require(plan.returncode == 0, "LISTING_CONFIG")
     settings = json.loads(plan.stdout)["services"]["listing"]["environment"]
     require(set(settings) == set(keys) and len(settings["signing"]) >= 32, "LISTING_CREDENTIALS")
-    jar = (candidate / "listing-master-service/target/listing-master-service-1.0.0-SNAPSHOT.jar").read_bytes()
-    require(digest(jar) == jars["listing-master-service"], "LISTING_JAR")
-    extra = business_classes(candidate, jars)
     if verified:
         settings["requests"] = pinned(data / "entry/requests.json",
             "6feaf2820775e9451c2badc33226e04ecb45d34a9d90f56f2eb0394bdc56049c")
+    return settings
+
+
+def run_probe(cid, candidate, data, jars, settings, role="status"):
+    require(role in ("status", "db", "agent"), "UNKNOWN_ROLE")
+    name = "R01ListingStatus" if role == "status" else "R01KeywordRead"
+    jar = (candidate / "listing-master-service/target/listing-master-service-1.0.0-SNAPSHOT.jar").read_bytes()
+    require(digest(jar) == jars["listing-master-service"], "LISTING_JAR")
+    extra = business_classes(candidate, jars)
     source = (data / "listing/source.json").read_bytes()
-    probe = (HERE / "R01ListingStatus.java").read_bytes()
+    probe = (HERE / (name + ".java")).read_bytes()
     require(digest(source) == SOURCE, "SOURCE")
     # 探针与制品在现有工作台内临时解包。用户及服务凭据仅经最后一段标准输入传递。
     command = r"""
@@ -361,17 +367,22 @@ trap 'rm -rf -- "$stage"' EXIT
 cd "$stage"
 head -c "$1" > listing.jar
 head -c "$2" > source.json
-head -c "$3" > R01ListingStatus.java
+head -c "$3" > "$5.java"
 head -c "$4" > business.jar
 jar xf listing.jar BOOT-INF/classes BOOT-INF/lib </dev/null
 cp='business.jar:BOOT-INF/classes:BOOT-INF/lib/*'
-javac -proc:none -encoding UTF-8 -cp "$cp" -d . R01ListingStatus.java </dev/null
-java -Xmx384m -XX:ActiveProcessorCount=2 -Duser.home="$stage" -Djava.io.tmpdir="$stage" -cp ".:$cp" com.bkanent.listing.rag.R01ListingStatus
+javac -proc:none -encoding UTF-8 -cp "$cp" -d . "$5.java" </dev/null
+timeout 70 java -Xmx384m -XX:ActiveProcessorCount=2 -Duser.home="$stage" -Djava.io.tmpdir="$stage" -cp ".:$cp" "com.bkanent.listing.rag.$5" "$6"
 """
-    body = json.dumps(dict(settings, **verified, rows=rows)).encode()
-    process = subprocess.run(["docker", "exec", "-i", cid, "sh", "-c", command, "r01",
-                              str(len(jar)), str(len(source)), str(len(probe)), str(len(extra))],
-                             input=jar + source + probe + extra + body, capture_output=True, timeout=90)
+    body = json.dumps(settings).encode()
+    return subprocess.run(["docker", "exec", "-i", cid, "sh", "-c", command, "r01",
+                           str(len(jar)), str(len(source)), str(len(probe)), str(len(extra)), name, role],
+                          input=jar + source + probe + extra + body, capture_output=True, timeout=90)
+
+
+def status_rpc(cid, candidate, data, rows, verified, jars):
+    settings = dict(signing_settings(data, verified), **verified, rows=rows)
+    process = run_probe(cid, candidate, data, jars, settings)
     match = re.search(rb"(?m)^R01_STATUS (OK 120 110 (READER|AGENT_DENIED|MEMORY_DENIED|MISSING)|FAILED [A-Z_]+ [0-9]+ [A-Za-z0-9]+)$",
                       process.stdout)
     require(match is not None, "RPC_EXECUTION")

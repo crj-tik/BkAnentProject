@@ -40,6 +40,7 @@ class R01HostAgentRunnerTest(unittest.TestCase):
             ('r01-host-agent', VERSION, 'bk_agent', 'sql/account.sql'),
             ('upgrade', 'rag-listing-binding-20261224-v1', 'bk_rag', 'sql/ordinary.sql'),
             ('r01-t05', 'r01-t05-listing-20261228-v1', 'bk_listing', 'sql/ordinary.sql'),
+            ('r01-t05-reader', 'r01-t05-reader-20261229-v1', 'bk_listing', 'sql/ordinary.sql'),
         ], 1):
             check = 'docker/mysql/checks/r01.sql'
             rows.append('\t'.join((f'{number:03d}', phase, version, db, sql, digest(sql), check, digest(check))))
@@ -122,6 +123,48 @@ esac
                 r = self.call(**settings)
                 self.assertEqual(65, r.returncode, r.stderr)
                 self.assertIn(message, r.stderr)
+
+    def test_reader_only_runs_in_its_own_mode(self):
+        result = self.call('r01-t05-reader', dry=True)
+        self.assertEqual(0, result.returncode)
+        self.assertEqual('007 r01-t05-reader-20261229-v1 -> bk_listing [r01-t05-reader]', result.stdout.strip())
+        for mode in ('fresh', 'upgrade', 'r01-host-agent', 'r01-t05'):
+            self.assertNotIn('r01-t05-reader', self.call(mode, dry=True).stdout)
+
+    def test_reader_rejects_address_changes_existing_accounts_and_grant_drift(self):
+        # 模拟工作台与 SQL。禁止真的登录、建号或调整授权。
+        script = r"""
+set -eu
+source scripts/deploy/r01-t05-reader.sh
+ROOT=$PWD
+check=docker/mysql/checks/r01-t05-reader.sql
+version=test-reader
+previous="$1"
+t05_reader_source() { printf '%s' "$ADDR"; }
+mysql_sql() {
+  local sql
+  sql=$(cat)
+  case "$sql" in
+    *"COUNT(*) FROM mysql.user WHERE User='r01_t05_listing_ro'"*) printf '1' ;;
+    *"account_locked='N'"*) printf '%s' "$VALID" ;;
+    *) exit 99 ;;
+  esac
+}
+apply_t05_reader
+"""
+        for address, previous, valid, code in (
+                ('172.24.0.15', 'recorded', '1', 0),
+                ('172.24.0.15', 'recorded', '0', 65),
+                ('172.24.0.15', '', '1', 65),
+                ('172.24.0.1', 'recorded', '1', 65),
+                ('172.24.0.255', 'recorded', '1', 65),
+                ('%', 'recorded', '1', 65)):
+            with self.subTest(address=address, previous=previous, valid=valid):
+                result = subprocess.run([self.bash, '-c', script, 'reader', previous], cwd=ROOT,
+                                        env=dict(os.environ, ADDR=address, VALID=valid), capture_output=True)
+                self.assertEqual(code, result.returncode, result.stderr)
+                if not code:
+                    self.assertIn(b'apply=0', result.stdout)
 
 
 if __name__ == '__main__':

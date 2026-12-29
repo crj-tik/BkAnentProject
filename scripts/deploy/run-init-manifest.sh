@@ -9,7 +9,7 @@ CONTAINER=""
 DRY_RUN=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --mode) [ "$#" -ge 2 ] || { printf '%s\n' '--mode requires fresh|upgrade|r01-host-agent|r01-t05' >&2; exit 64; }; MODE="$2"; shift 2 ;;
+    --mode) [ "$#" -ge 2 ] || { printf '%s\n' '--mode requires fresh|upgrade|r01-host-agent|r01-t05|r01-t05-reader' >&2; exit 64; }; MODE="$2"; shift 2 ;;
     --container) [ "$#" -ge 2 ] || { printf '%s\n' '--container requires a name' >&2; exit 64; }; CONTAINER="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     *) printf 'Unknown option: %s\n' "$1" >&2; exit 64 ;;
@@ -18,11 +18,12 @@ done
 agent_version=r01-host-agent-runtime-20261221-v1
 case "$MODE" in
   fresh|upgrade) ;;
-  r01-host-agent|r01-t05) [ "$CONTAINER" = bk-rag-dev-r01-mysql-1 ] || { printf '%s\n' 'Expected existing r01 MySQL container' >&2; exit 64; } ;;
+  r01-host-agent|r01-t05|r01-t05-reader) [ "$CONTAINER" = bk-rag-dev-r01-mysql-1 ] || { printf '%s\n' 'Expected existing r01 MySQL container' >&2; exit 64; } ;;
   *) printf '%s\n' 'Invalid initialization mode' >&2; exit 64 ;;
 esac
 agent_entries=0
 t05_entries=0
+reader_entries=0
 binding_entries=0
 agent_history=()
 [ -f "$MANIFEST" ] || { printf '%s\n' 'Initialization manifest missing' >&2; exit 66; }
@@ -46,6 +47,9 @@ while IFS=$'\t' read -r order phase version db file checksum check check_checksu
   [ "$((10#$order))" -gt "$last" ] || { printf '%s\n' 'Manifest order must be unique and increasing' >&2; exit 65; }
   last="$((10#$order))"
   case "$phase:$db" in
+    r01-t05-reader:bk_listing)
+      [ "$version" = r01-t05-reader-20261229-v1 ] || exit 65
+      reader_entries=$((reader_entries+1)) ;;
     r01-t05:bk_listing)
       [ "$version" = r01-t05-listing-20261228-v1 ] || exit 65
       t05_entries=$((t05_entries+1)) ;;
@@ -70,6 +74,9 @@ while IFS=$'\t' read -r order phase version db file checksum check check_checksu
     binding_entries=$((binding_entries+1))
   fi
 done < "$MANIFEST"
+if [ "$MODE" = r01-t05-reader ]; then
+  [ "$reader_entries" = 1 ] || exit 65
+fi
 if [ "$MODE" = r01-t05 ]; then
   [ "$t05_entries:$binding_entries" = 1:1 ] || exit 65
   if [ "$DRY_RUN" = 0 ]; then
@@ -85,7 +92,7 @@ if [ "$MODE" = r01-host-agent ]; then
 fi
 if [ "$DRY_RUN" -eq 0 ] && [ -n "$CONTAINER" ]; then
   owner="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}:{{index .Config.Labels "com.docker.compose.service"}}' "$CONTAINER")"
-  if [ "$MODE" = r01-host-agent ] || [ "$MODE" = r01-t05 ]; then
+  if [[ "$MODE" = r01-* ]]; then
     # 仅具名开发迁移可接管 r01，不能借此执行普通整库升级。
     [ "$owner" = bk-rag-dev-r01:mysql ] || { printf '%s\n' 'Refusing non-r01 MySQL container' >&2; exit 64; }
     binding="$(docker inspect --format '{{(index .NetworkSettings.Networks "bk-rag-dev-r01_bk").Gateway}}:{{range .Mounts}}{{if eq .Destination "/var/lib/mysql"}}{{.Name}}{{end}}{{end}}:{{json (index .NetworkSettings.Ports "3306/tcp")}}' "$CONTAINER")"
@@ -95,7 +102,7 @@ if [ "$DRY_RUN" -eq 0 ] && [ -n "$CONTAINER" ]; then
   fi
 fi
 mysql_sql() {
-  if [ "$MODE" = r01-host-agent ] || [ "$MODE" = r01-t05 ]; then
+  if [[ "$MODE" = r01-* ]]; then
     # 此单项不用平台凭据；管理员口令只从已核对容器的环境取，不经宿主转发。
     MSYS_NO_PATHCONV=1 docker exec -i "$CONTAINER" sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql --no-defaults -uroot --protocol=socket --batch --skip-column-names --default-character-set=utf8mb4'
   elif [ -n "$CONTAINER" ]; then
@@ -131,7 +138,7 @@ mysql_sql() {
   fi
 }
 retirement_ledger_exists=0
-if [ "$DRY_RUN" -eq 0 ] && [ "$MODE" != r01-host-agent ] && [ "$MODE" != r01-t05 ]; then
+if [ "$DRY_RUN" -eq 0 ] && [[ "$MODE" != r01-* ]]; then
   retirement_ledger_exists="$(printf "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='bk_auth' AND table_name='retired_schema_migration';\n" | mysql_sql)"
 fi
 while IFS=$'\t' read -r order phase version db file checksum check check_checksum extra; do
@@ -148,6 +155,11 @@ while IFS=$'\t' read -r order phase version db file checksum check check_checksu
     continue
   fi
   [ "$phase" != r01-host-agent ] || continue
+  if [ "$MODE" = r01-t05-reader ]; then
+    [ "$phase" = r01-t05-reader ] || continue
+  elif [ "$phase" = r01-t05-reader ]; then
+    continue
+  fi
   if [ "$MODE" = r01-t05 ]; then
     case "$phase:$db:$version" in
       upgrade:bk_rag:rag-listing-binding-20261224-v1|r01-t05:bk_listing:r01-t05-listing-20261228-v1) ;;
@@ -186,6 +198,14 @@ while IFS=$'\t' read -r order phase version db file checksum check check_checksu
   if [ "$exists" = 1 ]; then
     previous="$(printf "SELECT CONCAT(file_sha256, ':', check_sha256) FROM %s.bk_schema_migration WHERE migration_id='%s';\n" "$db" "$version" | mysql_sql)"
     [ -z "$previous" ] || [ "$previous" = "$checksum:$check_checksum" ] || { printf 'Applied migration checksum changed: %s\n' "$version" >&2; exit 65; }
+  fi
+  if [ "$phase" = r01-t05-reader ]; then
+    [ "$exists" = 1 ] || exit 65
+    # 凭据仅从受限目录读入，不允许在 shell 跟踪、命令行或失败日志中出现。
+    set +x
+    source "$ROOT/scripts/deploy/r01-t05-reader.sh"
+    apply_t05_reader
+    continue
   fi
   if [ "$phase" = r01-t05 ]; then
     [ "$exists" = 1 ] || exit 65

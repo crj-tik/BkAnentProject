@@ -109,7 +109,7 @@ def main() -> None:
     target_case = re.search(r'case "\$phase:\$db" in(.*?)\n  esac', runner, re.S)
     if not target_case:
         fail("deployment runner target allowlist was not found")
-    allowed = set(re.findall(r"(?:fresh|upgrade|rag-dev|r01-host-agent|r01-t05):bk_[a-z0-9_]+", target_case.group(1)))
+    allowed = set(re.findall(r"(?:fresh|upgrade|rag-dev|r01-host-agent|r01-t05|r01-t05-reader):bk_[a-z0-9_]+", target_case.group(1)))
 
     applied_migration_branch = re.search(
         r'if \[ -n "\$\{previous:-\}" \]; then(.*?)\n  fi', runner, re.S
@@ -147,8 +147,9 @@ def main() -> None:
         fail("migration versions must be unique within each target database")
 
     observed = {(row[2], row[3], row[4]) for row in rows}
-    if [(r[1], r[2], r[3], r[4]) for r in rows if r[1] == 'r01-t05' or 'r01_t05_' in r[4]] != [
-            ('r01-t05', 'r01-t05-listing-20261228-v1', 'bk_listing', 'sql/migrations/20261228_r01_t05_listing.sql')]:
+    if [(r[1], r[2], r[3], r[4]) for r in rows if r[1].startswith('r01-t05') or 'r01_t05_' in r[4]] != [
+            ('r01-t05', 'r01-t05-listing-20261228-v1', 'bk_listing', 'sql/migrations/20261228_r01_t05_listing.sql'),
+            ('r01-t05-reader', 'r01-t05-reader-20261229-v1', 'bk_listing', 'sql/migrations/20261229_r01_t05_reader.sql')]:
         fail('r01 synthetic Listing reconciliation must be opt-in')
     local_only = [(phase, database, path) for _, phase, _, database, path, *_ in rows
                   if phase == "rag-dev" or path.endswith("_rag_dev_runtime.sql")]
