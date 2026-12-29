@@ -6,7 +6,6 @@ import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.listing.ListingBusinessResponse;
 import com.bkanent.common.listing.ListingComparisonCreateRequest;
 import com.bkanent.common.listing.ListingDataMode;
-import com.bkanent.common.listing.ListingMoney;
 import com.bkanent.common.listing.ListingRef;
 import com.bkanent.common.listing.ListingSnapshotBatchReadItem;
 import com.bkanent.common.listing.ListingSnapshotBatchReadRequest;
@@ -198,7 +197,7 @@ public class ListingComparisonService {
                                                         List<ListingSourceSnapshot> snapshots,
                                                         boolean includeConclusion) {
         List<ListingComparisonRow> rows = snapshots.stream().map(this::toRow).toList();
-        List<ListingComparisonMetric> metrics = metrics(snapshots);
+        List<ListingComparisonMetric> metrics = ListingComparisonCardProjection.metrics(snapshots);
         return new ListingComparisonReportResponse(reportId, CONTRACT, RULES_VERSION, Instant.now(),
                 dataMode(snapshots), snapshots, rows, metrics, markdown(rows),
                 conclusion(snapshots, includeConclusion), "/listings/comparisons/" + reportId + "/pdf");
@@ -207,7 +206,8 @@ public class ListingComparisonService {
     private ListingComparisonRow toRow(ListingSourceSnapshot snapshot) {
         Map<String, String> values = new LinkedHashMap<>();
         values.put("areaSquareMetres", text(snapshot.facts().areaSquareMetres()));
-        values.put("totalPriceCny", snapshot.facts().totalPrice() == null ? "未知"
+        // 非人民币金额保留卡片原币种，不能写成表格的人民币总价。
+        values.put("totalPriceCny", ListingComparisonCardProjection.totalPriceOf(snapshot) == null ? "未知"
                 : snapshot.facts().totalPrice().amount());
         BigDecimal unitPrice = ListingComparisonFacts.unitPriceYuan(snapshot);
         values.put("unitPriceCnyPerSquareMetre", unitPrice == null ? "未知" : unitPrice.toPlainString());
@@ -216,18 +216,6 @@ public class ListingComparisonService {
             values.put(key, snapshot.facts().attributes().getOrDefault(key, "未知"));
         }
         return new ListingComparisonRow(snapshot.listingRef(), text(snapshot.facts().title()), values);
-    }
-
-    private List<ListingComparisonMetric> metrics(List<ListingSourceSnapshot> snapshots) {
-        List<BigDecimal> totals = snapshots.stream().map(item -> amount(item.facts().totalPrice()))
-                .filter(java.util.Objects::nonNull).toList();
-        List<BigDecimal> unitPrices = snapshots.stream().map(ListingComparisonFacts::unitPriceYuan)
-                .filter(java.util.Objects::nonNull).toList();
-        return List.of(
-                metric("lowestTotalPriceCny", min(totals)),
-                metric("highestTotalPriceCny", max(totals)),
-                metric("lowestUnitPriceCnyPerSquareMetre", min(unitPrices)),
-                metric("highestUnitPriceCnyPerSquareMetre", max(unitPrices)));
     }
 
     private String markdown(List<ListingComparisonRow> rows) {
@@ -247,8 +235,8 @@ public class ListingComparisonService {
 
     private String conclusion(List<ListingSourceSnapshot> snapshots, boolean include) {
         if (!include) return "未请求比较结论。";
-        var cheapest = snapshots.stream().filter(item -> amount(item.facts().totalPrice()) != null)
-                .min(Comparator.comparing(item -> amount(item.facts().totalPrice()))).orElse(null);
+        var cheapest = snapshots.stream().filter(item -> ListingComparisonCardProjection.totalPriceOf(item) != null)
+                .min(Comparator.comparing(ListingComparisonCardProjection::totalPriceOf)).orElse(null);
         var largest = snapshots.stream().filter(item -> area(item) != null)
                 .max(Comparator.comparing(this::area)).orElse(null);
         if (cheapest == null && largest == null) return "总价和面积均缺少可比数据，暂不能得出排序结论。";
@@ -278,25 +266,8 @@ public class ListingComparisonService {
         }
     }
 
-    private static BigDecimal amount(ListingMoney money) {
-        if (money == null || money.unit() != ListingMoney.Unit.YUAN || !"CNY".equals(money.currency())) return null;
-        return new BigDecimal(money.amount());
-    }
-
     private BigDecimal area(ListingSourceSnapshot source) {
         return source.facts().areaSquareMetres() == null ? null : new BigDecimal(source.facts().areaSquareMetres());
-    }
-
-    private static ListingComparisonMetric metric(String name, BigDecimal value) {
-        return new ListingComparisonMetric(name, value == null ? "未知" : value.stripTrailingZeros().toPlainString());
-    }
-
-    private static BigDecimal min(List<BigDecimal> values) {
-        return values.stream().min(BigDecimal::compareTo).orElse(null);
-    }
-
-    private static BigDecimal max(List<BigDecimal> values) {
-        return values.stream().max(BigDecimal::compareTo).orElse(null);
     }
 
     private static String text(String value) { return value == null || value.isBlank() ? "未知" : value; }

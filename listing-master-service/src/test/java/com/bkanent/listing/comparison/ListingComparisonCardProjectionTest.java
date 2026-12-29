@@ -46,7 +46,11 @@ class ListingComparisonCardProjectionTest {
     private static final List<ListingSourceSnapshot> SNAPSHOTS = List.of(
             snapshot("101", "3200000", "100", List.of()),
             snapshot("102", "3100000", "98", List.of()),
-            snapshot("103", "3650000", null, List.of("schoolZone")));
+            snapshot("103", "3650000", null, List.of("schoolZone")),
+            ListingSnapshotFactory.create(new ListingRef("legacy-local", "104"), "rev-104",
+                Instant.parse("2026-10-27T00:00:00Z"), ListingDataMode.UNKNOWN, "legacy-local-dataset",
+                new ListingSnapshotFacts("外币房源", "120", new ListingMoney("1", "USD", ListingMoney.Unit.YUAN), Map.of(), List.of("schoolZone"))),
+            snapshot("105", "3100000", "98", List.of()));
 
     @TempDir Path directory;
     private ListingComparisonService service;
@@ -82,7 +86,7 @@ class ListingComparisonCardProjectionTest {
 
     @Test
     void fillProjectsCardsAndDeterministicWinners() {
-        ListingComparisonReportResponse legacy = legacyResponse("unit-report", SNAPSHOTS);
+        ListingComparisonReportResponse legacy = legacyResponse("unit-report", SNAPSHOTS.subList(0,3));
         assertTrue(legacy.cards().isEmpty(), "11 参构造的报告不携带卡片投影");
 
         ListingComparisonReportResponse filled = ListingComparisonCardProjection.fill(legacy);
@@ -154,7 +158,7 @@ class ListingComparisonCardProjectionTest {
         try (AuthzRequestScope.Scope ignored = scope()) {
             ListingComparisonReportResponse created = service.create(request());
             assertEquals(3, created.cards().size());
-            assertEquals(SNAPSHOTS.stream().map(ListingSourceSnapshot::listingRef).toList(),
+            assertEquals(SNAPSHOTS.subList(0,3).stream().map(ListingSourceSnapshot::listingRef).toList(),
                     created.cards().stream().map(ListingComparisonCard::listingRef).toList());
 
             ListingComparisonReportResponse read = service.getOwned(created.reportId());
@@ -200,6 +204,35 @@ class ListingComparisonCardProjectionTest {
         }
     }
 
+    @Test
+    void allDeterministicMetricsUseSameCurrencyUnitAndTieRulesWithoutInventingUnknownFacts() {
+        try (AuthzRequestScope.Scope ignored = scope()) {
+            var result=service.create(new ListingComparisonCreateRequest("domain-parallel-v1", SNAPSHOTS.stream()
+                .map(snapshot -> new ListingSourceVersionRef(snapshot.listingRef(), snapshot.revision())).toList(), true));
+            var foreign=card(result,"104");
+            assertEquals("USD",foreign.totalPrice().currency());
+            assertEquals("未知",result.rows().get(3).values().get("totalPriceCny"));
+            assertEquals("未知",result.rows().get(3).values().get("unitPriceCnyPerSquareMetre"));
+            assertNull(foreign.unitPriceCnyPerSquareMetre());
+            assertTrue(foreign.unknownFields().contains("schoolZone"));
+            assertFalse(foreign.attributes().containsKey("schoolZone"));
+            assertEquals(List.of("largestAreaSquareMetres"),foreign.highlights());
+            var low=result.metricWinners().stream().filter(x->x.metric().equals("lowestTotalPriceCny")).toList();
+            assertEquals(List.of("102","105"),low.stream().map(x->x.listingRef().sourceId()).toList());
+            assertTrue(low.stream().allMatch(x->x.value().equals("3100000")));
+            assertEquals(List.of("102","105"),result.metricWinners().stream()
+                .filter(x->x.metric().equals("lowestUnitPriceCnyPerSquareMetre")).map(x->x.listingRef().sourceId()).toList());
+            assertEquals(result.metrics(),ListingComparisonCardProjection.metrics(result.sources()));
+            for(var metric:result.metrics())
+                assertTrue(result.metricWinners().stream().filter(w->w.metric().equals(metric.metric()))
+                    .allMatch(w->w.value().equals(metric.value())));
+            var read=service.getOwned(result.reportId());
+            assertEquals(read,ListingComparisonCardProjection.fill(read));
+            assertEquals(result.cards(),read.cards());
+            assertEquals(result.metricWinners(),read.metricWinners());
+        }
+    }
+
     private ListingComparisonCard card(ListingComparisonReportResponse report, String sourceId) {
         return report.cards().stream()
                 .filter(item -> sourceId.equals(item.listingRef().sourceId())).findFirst().orElseThrow();
@@ -210,7 +243,7 @@ class ListingComparisonCardProjectionTest {
     }
 
     private ListingComparisonCreateRequest request() {
-        return new ListingComparisonCreateRequest("domain-parallel-v1", SNAPSHOTS.stream()
+        return new ListingComparisonCreateRequest("domain-parallel-v1", SNAPSHOTS.subList(0,3).stream()
                 .map(snapshot -> new ListingSourceVersionRef(snapshot.listingRef(), snapshot.revision())).toList(), true);
     }
 

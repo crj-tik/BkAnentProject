@@ -262,6 +262,28 @@ public class ListingSnapshotWorkflowHttpTest {
                     com.bkanent.common.listing.ListingBusinessResponse.VERSION,refs),()->identity().requireReader(null));
             }
         }
+        public void prepareLegacyStudio(){
+            for(long id=21;id<=26;id++)fixture.insert(id,123,"ON_SALE",0);
+            fixture.db.jdbc.update("UPDATE listing_info SET area=NULL WHERE id=25");
+        }
+        public List<com.bkanent.common.listing.ListingSourceSnapshot> legacyRead(com.bkanent.common.authz.AuthzResponse auth,
+                List<com.bkanent.common.listing.ListingSourceVersionRef> refs,Map<com.bkanent.common.listing.ListingRef,String> hashes){
+            try(var scope=com.bkanent.common.authz.AuthzRequestScope.verifyAndOpenForwarded(auth,"agent-service",keys.authorityKeys(),Instant.now())){
+                var items=fixture.pairBusinessSource.batchRead(new com.bkanent.common.listing.ListingSnapshotBatchReadRequest(
+                    com.bkanent.common.listing.ListingBusinessResponse.VERSION,refs)).items();
+                assertThat(items).hasSize(refs.size());
+                var actual=items.stream().map(item->{
+                    assertThat(item.status()).isEqualTo(com.bkanent.common.listing.ListingSourceStatus.CURRENT);
+                    if(hashes!=null) assertThat(item.snapshot().contentHash()).isEqualTo(hashes.get(item.listingRef()));
+                    return item.snapshot();
+                }).toList();
+                var checked=fixture.pairBusinessSource.check(new com.bkanent.common.listing.ListingSnapshotCheckRequest(
+                    com.bkanent.common.listing.ListingBusinessResponse.VERSION,actual.stream().map(x->
+                        new com.bkanent.common.listing.ListingSourceVersionRef(x.listingRef(),x.revision())).toList())).items();
+                assertThat(checked).allMatch(item->item.status()==com.bkanent.common.listing.ListingSourceStatus.CURRENT);
+                return actual;
+            }
+        }
         public long stored()throws Exception{
             try(var files=java.nio.file.Files.list(fixture.reportsDir)){return files.filter(p->p.getFileName().toString().endsWith(".listing.json")).count();}
         }
@@ -378,6 +400,15 @@ public class ListingSnapshotWorkflowHttpTest {
             var stored=pairStore.findOwned(reportId,ACTOR);
             assertThat(stored.sources()).hasSize(2);assertThat(stored.criteria()).isEqualTo(criteria);
             assertThat(stored.recommendationRef()).isEqualTo(rec.path("recommendationRef"));
+            assertThat(report.path("rows")).isEqualTo(json.valueToTree(stored.rows()));
+            assertThat(report.path("metrics")).isEqualTo(json.valueToTree(stored.metrics()));
+            assertThat(report.at("/cards/0/highlights").size()).isGreaterThan(0);
+            assertThat(report.at("/cards/1/highlights")).isEqualTo(report.at("/cards/0/highlights"));
+            assertThat(report.path("cards").toString()).doesNotContain("matchReason","matchTier","preferenceDifferences");
+            assertThat(rec.path("candidates").toString()).contains("matchReason","matchTier");
+            java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation23-domain-pair.json"),report.toString());
+            java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation23-temporary-reasons.json"),rec.toString());
+            System.out.println("COMPARISON23_SIGNED_PAIR_ORIGINAL_ROWS_CARDS_TIED_WINNERS_RECOMMENDATION_SEPARATE_OK");
             assertThat(workflowResult(send(http,"compare.report.create",dataPart(pair)),pair).at("/payload/report/reportId").asText()).isEqualTo(reportId);
             assertThat(org.junit.jupiter.api.Assertions.assertThrows(com.bkanent.common.authz.AuthzException.class,
                 ()->pairStore.findOwned(reportId,"456")).code()).isEqualTo(com.bkanent.common.authz.AuthzErrorCode.PERMISSION_DENIED);
@@ -488,24 +519,33 @@ public class ListingSnapshotWorkflowHttpTest {
         var readOnly=List.of("listing.read","compare.report.read.own");
         var keys=Map.of(AUTH_KEY_ID,authority.getPublic());
         withHttp(ignored->{
-            String reportId;List<com.bkanent.common.listing.RecommendationSelectionSource.HistorySource> expected;
-            com.bkanent.listing.comparison.model.ListingComparisonReportResponse original;
+            var originals=new java.util.ArrayList<com.bkanent.listing.comparison.model.ListingComparisonReportResponse>();
+            var originalBytes=new java.util.HashMap<String,byte[]>();var pdfBytes=new java.util.HashMap<String,byte[]>();
             try(var scope=com.bkanent.common.authz.AuthzRequestScope.verifyAndOpenForwarded(historyResponse("123",ops,50L),"agent-service",keys,Instant.now())){
+                db.jdbc.update("UPDATE listing_info SET area=NULL WHERE id=25");
                 var observed=pairBusinessSource.search(new com.bkanent.common.listing.ListingBusinessSearchRequest(
                     "domain-parallel-v1",null,null,100)).items().stream().collect(java.util.stream.Collectors.toMap(
                     x->x.listingRef().sourceId(),x->new com.bkanent.common.listing.ListingSourceVersionRef(x.listingRef(),x.revision())));
-                // 旧通用接口稳定版本是实际内容摘要，不套用新版买方 listing-vN。
-                var refs=java.util.stream.LongStream.rangeClosed(21,25).mapToObj(id->observed.get(Long.toString(id))).toList();
+                // 旧通用接口实际内容摘要版本；真实生成 2、3、4、5、6 套的原始报告，再模拟上投影前 JSON 无字段。
+                var refs=new java.util.ArrayList<>(java.util.stream.LongStream.rangeClosed(21,25)
+                    .mapToObj(id->observed.get(Long.toString(id))).toList());refs.add(observed.get("11"));
                 assertThat(refs).doesNotContainNull();
-                var two=pairReports.create(new com.bkanent.common.listing.ListingComparisonCreateRequest("domain-parallel-v1",refs.subList(0,2),true));
-                assertThat(two.sources()).hasSize(2);
-                var three=pairReports.create(new com.bkanent.common.listing.ListingComparisonCreateRequest("domain-parallel-v1",refs.subList(0,3),true));
-                assertThat(three.sources()).hasSize(3);
-                var all=new java.util.ArrayList<>(refs);all.add(observed.get("11"));
-                original=pairReports.create(new com.bkanent.common.listing.ListingComparisonCreateRequest("domain-parallel-v1",all,true));
-                reportId=original.reportId();assertThat(original.sources()).hasSize(6);
-                expected=original.sources().stream().map(x->new com.bkanent.common.listing.RecommendationSelectionSource.HistorySource(x.listingRef(),x.revision(),x.contentHash())).toList();
-                var current=pairReports.getOwned(reportId);
+                for(int n=2;n<=6;n++){
+                    var original=pairReports.create(new com.bkanent.common.listing.ListingComparisonCreateRequest("domain-parallel-v1",refs.subList(0,n),true));
+                    originals.add(original);assertThat(original.cards()).hasSize(n);
+                    assertThat(original.sources()).hasSize(n);
+                    String reportId=original.reportId();
+                    pdfBytes.put(reportId,pairReports.loadPdf(reportId).getContentAsByteArray());
+                    var file=reportsDir.resolve(reportId+".listing.json");
+                    var raw=(ObjectNode)json.readTree(file.toFile());
+                    ((ObjectNode)raw.path("report")).remove(List.of("cards","metricWinners","freshness"));
+                    json.writeValue(file.toFile(),raw);
+                    originalBytes.put(reportId,java.nio.file.Files.readAllBytes(file));
+                }
+                var original=originals.get(4);
+                assertThat(original.cards().get(4).unitPriceCnyPerSquareMetre()).isNull();
+                assertThat(original.cards().get(4).unknownFields()).contains("areaSquareMetres");
+                var current=pairReports.getOwned(original.reportId());
                 assertThat(current.sources()).isEqualTo(original.sources());
                 assertThat(current.freshness().state()).isEqualTo(com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation.CURRENT);
                 assertThat(current.freshness().notice()).isNull();
@@ -513,22 +553,48 @@ public class ListingSnapshotWorkflowHttpTest {
                 db.jdbc.update("UPDATE listing_info SET status='OFFLINE',version=6 WHERE id=22");
                 var priceCorrected=pairBusinessSource.search(new com.bkanent.common.listing.ListingBusinessSearchRequest(
                     "domain-parallel-v1",null,null,100)).items().stream().filter(x->x.listingRef().sourceId().equals("21")).findFirst().orElseThrow();
-                all.set(0,new com.bkanent.common.listing.ListingSourceVersionRef(priceCorrected.listingRef(),priceCorrected.revision()));
+                refs.set(0,new com.bkanent.common.listing.ListingSourceVersionRef(priceCorrected.listingRef(),priceCorrected.revision()));
                 assertThat(org.junit.jupiter.api.Assertions.assertThrows(com.bkanent.common.authz.AuthzException.class,
-                    ()->pairReports.create(new com.bkanent.common.listing.ListingComparisonCreateRequest("domain-parallel-v1",all,true))).code())
+                    ()->pairReports.create(new com.bkanent.common.listing.ListingComparisonCreateRequest("domain-parallel-v1",refs,true))).code())
                     .isEqualTo(com.bkanent.common.authz.AuthzErrorCode.PERMISSION_DENIED);
             }
+            // 重新加载旧原件，实际 HTTP 详情及 PDF 按当前本人历史权，而不需要新建许可。
+            var properties=new com.bkanent.listing.comparison.config.ListingComparisonProperties();
+            properties.setStorageDir(reportsDir.toString());
+            var reloadedStore=new com.bkanent.listing.comparison.ListingComparisonReportStore(json,properties,new com.bkanent.listing.comparison.ListingComparisonPdfService());
+            reloadedStore.initialize();
+            var reloaded=new com.bkanent.listing.comparison.ListingComparisonService(pairBusinessSource,reloadedStore);
+            var historyHttp=MockMvcBuilders.standaloneSetup(new com.bkanent.listing.controller.ListingComparisonController(reloaded))
+                .setMessageConverters(new org.springframework.http.converter.json.MappingJackson2HttpMessageConverter(json),
+                    new org.springframework.http.converter.ResourceHttpMessageConverter()).build();
             try(var scope=com.bkanent.common.authz.AuthzRequestScope.verifyAndOpenForwarded(historyResponse("123",readOnly,50L),"agent-service",keys,Instant.now())){
-                assertThat(pairReports.history(reportId,expected)).isEqualTo(com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation.CHANGED);
-                var historical=pairReports.getOwned(reportId);
-                assertThat(historical.sources()).isEqualTo(original.sources());
-                assertThat(historical.freshness().state()).isEqualTo(com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation.CHANGED);
-                assertThat(historical.freshness().notice()).isEqualTo(com.bkanent.common.listing.ComparisonFreshness.CHANGED_NOTICE);
-                assertThat(pairReports.loadPdf(reportId).exists()).isTrue();
+                for(var original:originals){
+                    String reportId=original.reportId(),url="/listings/comparisons/"+reportId;
+                    var body=historyHttp.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(url))
+                        .andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray();
+                    var historical=json.readTree(body).path("data");
+                    assertThat(historical.path("sources")).isEqualTo(json.readTree(json.writeValueAsBytes(original.sources())));
+                    assertThat(historical.path("cards")).isEqualTo(json.valueToTree(original.cards()));
+                    assertThat(historical.path("rows")).isEqualTo(json.valueToTree(original.rows()));
+                    assertThat(historical.path("metrics")).isEqualTo(json.valueToTree(original.metrics()));
+                    assertThat(historical.path("metricWinners")).isEqualTo(json.valueToTree(original.metricWinners()));
+                    assertThat(historical.path("recommendationRef").isMissingNode()||historical.path("recommendationRef").isNull()).isTrue();
+                    assertThat(historical.at("/freshness/state").asText()).isEqualTo("CHANGED");
+                    assertThat(historical.at("/freshness/notice").asText()).isEqualTo(com.bkanent.common.listing.ComparisonFreshness.CHANGED_NOTICE);
+                    assertThat(historyHttp.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(url+"/pdf"))
+                        .andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray()).isEqualTo(pdfBytes.get(reportId));
+                    assertThat(java.nio.file.Files.readAllBytes(reportsDir.resolve(reportId+".listing.json"))).isEqualTo(originalBytes.get(reportId));
+                    java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation23-domain-legacy-"+original.sources().size()+".json"),historical.toString());
+                }
                 db.jdbc.update("UPDATE listing_info SET owner_user_id=456 WHERE id=22");
-                org.junit.jupiter.api.Assertions.assertThrows(com.bkanent.common.authz.AuthzException.class,()->pairReports.getOwned(reportId));
-                org.junit.jupiter.api.Assertions.assertThrows(com.bkanent.common.authz.AuthzException.class,()->pairReports.loadPdf(reportId));
+                for(var original:originals){
+                    String url="/listings/comparisons/"+original.reportId();
+                    historyHttp.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(url)).andExpect(status().isForbidden());
+                    historyHttp.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(url+"/pdf")).andExpect(status().isForbidden());
+                    assertThat(java.nio.file.Files.readAllBytes(reportsDir.resolve(original.reportId()+".listing.json"))).isEqualTo(originalBytes.get(original.reportId()));
+                }
             }
+            System.out.println("COMPARISON23_ACTUAL_LEGACY_HTTP_2_3_4_5_6_ORIGINAL_JSON_CARDS_ROWS_METRICS_PDF_TIES_REVOKE_OK");
             System.out.println("COMPARISON21_REAL_LEGACY_2_3_6_REPORTS_PRICE_OFFLINE_OWNER_REVOKE_OK");
         });
     }

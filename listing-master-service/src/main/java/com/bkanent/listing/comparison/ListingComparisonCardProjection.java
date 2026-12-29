@@ -5,6 +5,7 @@ import com.bkanent.common.listing.ListingSourceSnapshot;
 import com.bkanent.common.model.ListingComparisonFacts;
 import com.bkanent.listing.comparison.model.ListingComparisonCard;
 import com.bkanent.listing.comparison.model.ListingComparisonMetricWinner;
+import com.bkanent.listing.comparison.model.ListingComparisonMetric;
 import com.bkanent.listing.comparison.model.ListingComparisonReportResponse;
 
 import java.math.BigDecimal;
@@ -28,17 +29,29 @@ final class ListingComparisonCardProjection {
     static final String HIGHEST_UNIT_PRICE = "highestUnitPriceCnyPerSquareMetre";
     static final String LARGEST_AREA = "largestAreaSquareMetres";
 
+    private record Rule(String name, Function<ListingSourceSnapshot, BigDecimal> value, boolean lowest) { }
+    private static final List<Rule> RULES = List.of(
+            new Rule(LOWEST_TOTAL_PRICE, ListingComparisonCardProjection::totalPriceOf, true),
+            new Rule(HIGHEST_TOTAL_PRICE, ListingComparisonCardProjection::totalPriceOf, false),
+            new Rule(LOWEST_UNIT_PRICE, ListingComparisonFacts::unitPriceYuan, true),
+            new Rule(HIGHEST_UNIT_PRICE, ListingComparisonFacts::unitPriceYuan, false),
+            new Rule(LARGEST_AREA, ListingComparisonCardProjection::areaOf, false));
+
+    /** 原四项 metrics 与卡片徽标采用唯一规则；面积最大仍沿用既有徽标/结论契约。 */
+    static List<ListingComparisonMetric> metrics(List<ListingSourceSnapshot> sources) {
+        return RULES.stream().filter(rule -> !LARGEST_AREA.equals(rule.name())).map(rule -> {
+            BigDecimal best = best(sources, rule);
+            return new ListingComparisonMetric(rule.name(), best == null ? "未知" : best.stripTrailingZeros().toPlainString());
+        }).toList();
+    }
+
     static ListingComparisonReportResponse fill(ListingComparisonReportResponse report) {
         List<ListingSourceSnapshot> sources = report.sources();
         List<List<String>> highlights = new ArrayList<>(sources.size());
         for (int i = 0; i < sources.size(); i++) highlights.add(new ArrayList<>());
         List<ListingComparisonMetricWinner> winners = new ArrayList<>();
 
-        collect(sources, ListingComparisonCardProjection::totalPriceOf, LOWEST_TOTAL_PRICE, true, highlights, winners);
-        collect(sources, ListingComparisonCardProjection::totalPriceOf, HIGHEST_TOTAL_PRICE, false, highlights, winners);
-        collect(sources, ListingComparisonFacts::unitPriceYuan, LOWEST_UNIT_PRICE, true, highlights, winners);
-        collect(sources, ListingComparisonFacts::unitPriceYuan, HIGHEST_UNIT_PRICE, false, highlights, winners);
-        collect(sources, ListingComparisonCardProjection::areaOf, LARGEST_AREA, false, highlights, winners);
+        for (Rule rule : RULES) collect(sources, rule, highlights, winners);
 
         List<ListingComparisonCard> cards = new ArrayList<>(sources.size());
         for (int i = 0; i < sources.size(); i++) {
@@ -57,34 +70,38 @@ final class ListingComparisonCardProjection {
         return new ListingComparisonReportResponse(report.reportId(), report.contractVersion(),
                 report.rulesVersion(), report.createdAt(), report.dataMode(), report.sources(),
                 report.rows(), report.metrics(), report.comparisonTableMarkdown(), report.conclusion(),
-                report.pdfDownloadPath(), cards, winners,report.criteria(),report.recommendationRef());
+                report.pdfDownloadPath(), cards, winners, report.criteria(), report.recommendationRef(), report.freshness());
     }
 
-    /** 单一指标的确定性归属：缺值房源不参与；并列时每个胜出房源都获得徽标与记录。 */
-    private static void collect(List<ListingSourceSnapshot> sources,
-                                Function<ListingSourceSnapshot, BigDecimal> value, String metric, boolean lowest,
-                                List<List<String>> highlights, List<ListingComparisonMetricWinner> winners) {
+    private static BigDecimal best(List<ListingSourceSnapshot> sources, Rule rule) {
         BigDecimal best = null;
         for (ListingSourceSnapshot source : sources) {
-            BigDecimal current = value.apply(source);
+            BigDecimal current = rule.value().apply(source);
             if (current == null) continue;
-            if (best == null || (lowest ? current.compareTo(best) < 0 : current.compareTo(best) > 0)) {
+            if (best == null || (rule.lowest() ? current.compareTo(best) < 0 : current.compareTo(best) > 0)) {
                 best = current;
             }
         }
+        return best;
+    }
+
+    /** 缺值房源不参与；并列时每个胜出房源都获得同一指标的徽标及记录。 */
+    private static void collect(List<ListingSourceSnapshot> sources, Rule rule,
+                                List<List<String>> highlights, List<ListingComparisonMetricWinner> winners) {
+        BigDecimal best = best(sources, rule);
         if (best == null) return;
         for (int i = 0; i < sources.size(); i++) {
             ListingSourceSnapshot source = sources.get(i);
-            BigDecimal current = value.apply(source);
+            BigDecimal current = rule.value().apply(source);
             if (current != null && current.compareTo(best) == 0) {
-                highlights.get(i).add(metric);
-                winners.add(new ListingComparisonMetricWinner(metric, source.listingRef(),
+                highlights.get(i).add(rule.name());
+                winners.add(new ListingComparisonMetricWinner(rule.name(), source.listingRef(),
                         best.stripTrailingZeros().toPlainString()));
             }
         }
     }
 
-    private static BigDecimal totalPriceOf(ListingSourceSnapshot source) {
+    static BigDecimal totalPriceOf(ListingSourceSnapshot source) {
         ListingMoney money = source.facts().totalPrice();
         if (money == null || money.unit() != ListingMoney.Unit.YUAN || !"CNY".equals(money.currency())) return null;
         return new BigDecimal(money.amount());

@@ -467,6 +467,8 @@ public final class WorkflowContractRegistry {
                                 && selected.path("expectedRevision").equals(card.path("revision"))) found = true;
                     if (!found) throw new IllegalArgumentException("Mismatched selected listing");
                 }
+                // 新领域结果携带原报告行。存量视图允许无 rows；提供时必须与原卡片同身份、同事实。
+                if (report.has("rows")) comparisonRows(report);
             }
             case "listing.comparison.regenerate" -> {
                 if ("REGENERATED".equals(output.path("outcome").asText())) {
@@ -478,6 +480,31 @@ public final class WorkflowContractRegistry {
             }
             default -> throw new IllegalArgumentException("Unknown comparison action");
         }
+    }
+
+    private static void comparisonRows(JsonNode report) {
+        var rows=report.path("rows");var cards=report.path("cards");
+        if(rows.size()!=cards.size()) throw new IllegalArgumentException("Mismatched comparison rows");
+        for(int i=0;i<cards.size();i++){
+            var card=cards.get(i);var row=rows.get(i);var values=row.path("values");
+            if(!card.path("listingRef").equals(row.path("listingRef"))) throw new IllegalArgumentException("Mismatched comparison row source");
+            var money=card.path("totalPrice");
+            String price="CNY".equals(money.path("currency").asText())&&"YUAN".equals(money.path("unit").asText())
+                ? comparisonText(money.path("amount")):"未知";
+            if(!price.equals(values.path("totalPriceCny").asText())
+                    ||!comparisonText(card.path("areaSquareMetres")).equals(values.path("areaSquareMetres").asText())
+                    ||!comparisonText(card.path("unitPriceCnyPerSquareMetre")).equals(values.path("unitPriceCnyPerSquareMetre").asText())
+                    ||!comparisonText(card.path("title")).equals(row.path("title").asText()))
+                throw new IllegalArgumentException("Mismatched comparison row fact");
+            for(String key:java.util.List.of("layout","floorLevel","decoration","schoolZone","traffic","verificationStatus","status"))
+                if(!card.path("attributes").path(key).asText("未知").equals(values.path(key).asText()))
+                    throw new IllegalArgumentException("Mismatched comparison row attribute");
+        }
+    }
+
+    private static String comparisonText(JsonNode fact) {
+        String text=fact.textValue();
+        return text==null||text.isBlank()?"未知":text;
     }
 
     private void checkEnvelope(Key key, JsonNode message, boolean response) {

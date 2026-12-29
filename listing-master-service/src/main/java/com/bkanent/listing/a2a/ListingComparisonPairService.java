@@ -50,10 +50,11 @@ public final class ListingComparisonPairService {
         var report=reports.createPair(new ListingComparisonCreateRequest(ListingBusinessResponse.VERSION,selected,input.path("includeConclusion").asBoolean(true)),
                 criteria,input.path("recommendationRef"),ref->source.comparisonCurrent(ref,criteria,projectKey));
         lease.verify();
-        // 仅返回注册合约的实际报告卡片/确定性指标；不伪造报告或提前接通历史读取。
+        // 直接使用领域已存原行、卡片和确定性指标，不由工作台或模型重新计算事实。
         var result=json.createObjectNode().put("outcome","CREATED");var view=result.putObject("report");
         view.put("reportId",report.reportId()).put("rulesVersion",report.rulesVersion()).put("createdAt",report.createdAt().toString());
         view.set("cards",json.valueToTree(report.cards()));view.set("metrics",json.valueToTree(report.metrics()));
+        view.set("rows",json.valueToTree(report.rows()));
         view.set("metricWinners",json.valueToTree(report.metricWinners()));view.set("freshness",json.valueToTree(
             ComparisonFreshness.now(RecommendationSelectionSource.HistoryObservation.CURRENT).wire()));
         view.set("criteria",report.criteria());view.set("recommendationRef",report.recommendationRef());

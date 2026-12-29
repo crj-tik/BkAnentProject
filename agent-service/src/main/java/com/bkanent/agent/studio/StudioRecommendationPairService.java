@@ -124,7 +124,9 @@ public final class StudioRecommendationPairService {
             }
         }
         var report=response.at("/payload/report");
-        if(!base.criteria().hash().equals(report.path("criteriaHash").textValue()))throw StudioRecommendationSourceReader.changed();
+        if(!base.criteria().hash().equals(report.path("criteriaHash").textValue())
+                ||!base.content().path("recommendationRef").equals(report.path("recommendationRef")))
+            throw StudioRecommendationSourceReader.changed();
         // 报告事实只来自已验证领域响应。框架工件不重复保存正式买方的私有条件。
         var view=(com.fasterxml.jackson.databind.node.ObjectNode)report.deepCopy();view.remove(List.of("criteria","pdfDownloadPath"));
         var content=projection(view,base,selected);
@@ -145,7 +147,16 @@ public final class StudioRecommendationPairService {
         content.put("selection",selection);content.put("report",report);
         content.put("baseArtifactRef",Map.of("seriesId",base.series(),"revisionId",base.revision(),"version",base.version()));
         List<Map<String,Object>> columns=new ArrayList<>(),snapshots=new ArrayList<>(),rows=new ArrayList<>();
-        for(var card:report.path("cards")){
+        // 工作台仅调整显示排列，不再根据卡片文本独立生成一套表格；源域返回原报告行。
+        var domainRows=report.path("rows");var cards=report.path("cards");var selected=json.valueToTree(selection);
+        if(!domainRows.isArray()||domainRows.size()!=2||cards.size()!=2)
+            throw StudioException.unavailable("实际领域报告缺少原表格");
+        for(int i=0;i<cards.size();i++){
+            var card=cards.get(i);var row=domainRows.get(i);var choice=selected.get(i);
+            if(!card.path("listingRef").equals(row.path("listingRef"))
+                    ||!choice.path("listingRef").equals(card.path("listingRef"))
+                    ||!choice.path("expectedRevision").equals(card.path("revision")))
+                throw StudioException.unavailable("实际领域报告与原选择不一致");
             String source=card.at("/listingRef/sourceSystem").asText(),id=card.at("/listingRef/sourceId").asText(),title=card.path("title").asText("房源");
             var identity=Map.of("sourceSystem",source,"sourceId",id,"sourceRevision",card.path("revision").asText(),"contentHash",card.path("contentHash").asText(),"dataMode","UNKNOWN");
             var column=new LinkedHashMap<String,Object>(identity);
@@ -155,12 +166,16 @@ public final class StudioRecommendationPairService {
             snapshot.put("layout",card.at("/attributes/layout").asText(null));snapshot.put("status",card.at("/attributes/status").asText(null));
             snapshot.put("sourceRef",identity);snapshot.putAll(identity);snapshots.add(snapshot);
         }
-        String[][] fields={{"totalPrice","总价（元）","/totalPrice/amount"},{"area","面积（㎡）","/areaSquareMetres"},{"unitPrice","单价（元/㎡）","/unitPriceCnyPerSquareMetre"},
-            {"layout","户型","/attributes/layout"},{"floor","楼层","/attributes/floorLevel"},{"decoration","装修","/attributes/decoration"},
-            {"schoolZone","学区记录（需核实）","/attributes/schoolZone"},{"traffic","交通","/attributes/traffic"},{"verificationStatus","核验状态","/attributes/verificationStatus"},{"status","房源状态","/attributes/status"}};
+        String[][] fields={{"totalPrice","总价（元）","totalPriceCny"},{"area","面积（㎡）","areaSquareMetres"},
+            {"unitPrice","单价（元/㎡）","unitPriceCnyPerSquareMetre"},{"layout","户型","layout"},{"floor","楼层","floorLevel"},
+            {"decoration","装修","decoration"},{"schoolZone","学区记录（需核实）","schoolZone"},{"traffic","交通","traffic"},
+            {"verificationStatus","核验状态","verificationStatus"},{"status","房源状态","status"}};
         for(var field:fields){
             Map<String,String> values=new LinkedHashMap<>();
-            for(var card:report.path("cards"))values.put(card.at("/listingRef/sourceSystem").asText()+":"+card.at("/listingRef/sourceId").asText(),card.at(field[2]).asText("未知"));
+            for(var row:domainRows){
+                String key=row.at("/listingRef/sourceSystem").asText()+":"+row.at("/listingRef/sourceId").asText();
+                values.put(key,row.path("values").path(field[2]).textValue());
+            }
             rows.add(Map.of("key",field[0],"label",field[1],"values",values));
         }
         content.put("columns",columns);content.put("rows",rows);content.put("snapshots",snapshots);

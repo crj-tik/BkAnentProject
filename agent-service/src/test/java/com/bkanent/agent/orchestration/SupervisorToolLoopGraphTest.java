@@ -589,6 +589,22 @@ public class SupervisorToolLoopGraphTest {
                             assertThat(report.at("/content/report/reportId").asText()).matches("[a-f0-9]{32}");
                             assertThat(report.at("/content/selection")).isEqualTo(command.at("/input/selection"));
                             assertThat(report.at("/content/report").has("criteria")).isFalse();
+                            // 实际领域行与工作台转置表格逐项对照；推荐只属于原工件。
+                            var rawRows=report.at("/content/report/rows");assertThat(rawRows.size()).isEqualTo(2);
+                            var fieldNames=java.util.Map.of("totalPrice","totalPriceCny","area","areaSquareMetres","unitPrice","unitPriceCnyPerSquareMetre",
+                                "layout","layout","floor","floorLevel","decoration","decoration","schoolZone","schoolZone","traffic","traffic",
+                                "verificationStatus","verificationStatus","status","status");
+                            for(var row:report.at("/content/rows")){
+                                for(var fact:rawRows){
+                                    String key=fact.at("/listingRef/sourceSystem").asText()+":"+fact.at("/listingRef/sourceId").asText();
+                                    assertThat(row.path("values").path(key)).isEqualTo(fact.path("values").path(fieldNames.get(row.path("key").asText())));
+                                }
+                            }
+                            assertThat(report.at("/content/report/cards").toString()).doesNotContain("matchReason","matchTier","preferenceDifferences");
+                            assertThat(view.at("/content/recommendationRef")).isEqualTo(report.at("/content/recommendationRef"));
+                            assertThat(view.at("/content/customerMatchSource/recordId").asText()).isNotBlank();
+                            System.out.println("COMPARISON23_REAL_STUDIO_DOMAIN_ROWS_CARDS_METRICS_ORIGINAL_RECOMMENDATION_POINTER_OK");
+
                             var repeat=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path+"/"+work+"/commands")
                                 .contentType("application/json").content(command.toString())).andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
                             assertThat(mapper.readTree(repeat.getContentAsByteArray()).at("/data/artifactRefs/0/seriesId").asText()).isEqualTo(reportSeries);
@@ -670,6 +686,65 @@ public class SupervisorToolLoopGraphTest {
                                 assertThat(pairProbe.getClass().getMethod("stored").invoke(pairProbe)).isEqualTo(1L);
                                 if(Boolean.getBoolean("recommendation22.composed"))System.out.println("COMPARISON22_REAL_STUDIO_CURRENT_CHANGED_UNVERIFIED_AUTH_UNAVAILABLE_REVOKED_ORIGINAL_FACTS_NO_WRITE_OK");
                                 System.out.println("COMPARISON21_REAL_STUDIO_HISTORY_CHANGED_ORIGINAL_AND_REVOKED_DENIED_OK");
+                                // 旧通用Studio工件保留真实旧命令与原表格；没有领域报告关联时不伪造完整卡片。
+                                pairProbe.getClass().getMethod("prepareLegacyStudio").invoke(pairProbe);
+                                var legacyAuth=pairComposition.signed().get();
+                                when(listingReader.source(any())).thenCallRealMethod();
+                                when(listingReader.sourceRef(any())).thenCallRealMethod();
+                                when(listingReader.publicListing(any())).thenCallRealMethod();
+                                when(listingReader.readCurrent(eq("123"),anyList())).thenAnswer(inv->{
+                                    List<com.bkanent.common.listing.ListingRef> legacyRefs=inv.getArgument(1);
+                                    return pairProbe.getClass().getMethod("legacyRead",AuthzResponse.class,List.class,Map.class)
+                                        .invoke(pairProbe,legacyAuth,legacyRefs.stream().map(r->
+                                            new com.bkanent.common.listing.ListingSourceVersionRef(r,null)).toList(),null);
+                                });
+                                when(listingReader.readExpected(eq("123"),anyList(),anyMap())).thenAnswer(inv->
+                                    pairProbe.getClass().getMethod("legacyRead",AuthzResponse.class,List.class,Map.class)
+                                        .invoke(pairProbe,legacyAuth,inv.getArgument(1),inv.getArgument(2)));
+                                var legacyCreate=mapper.createObjectNode().put("requestId","legacy-comparison-23").put("goal","存量通用房源对比");
+                                var legacyCtx=legacyCreate.putObject("context");var legacyIds=legacyCtx.putArray("refs");
+                                for(int i=21;i<=26;i++)legacyIds.addObject().put("type","listing").put("id",Integer.toString(i)).put("sourceSystem","legacy-local");
+                                legacyCtx.putObject("criteria");
+                                var madeLegacy=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path)
+                                    .contentType("application/json").content(legacyCreate.toString())).andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
+                                var legacyWork=mapper.readTree(madeLegacy.getContentAsByteArray()).at("/data/workId").asText();
+                                var load=mapper.createObjectNode().put("requestId","legacy-load-23").put("actionId","load-context-listings").put("expectedContextRevision",1);
+                                var loaded=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path+"/"+legacyWork+"/commands")
+                                    .contentType("application/json").content(load.toString())).andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
+                                var legacySeries=mapper.readTree(loaded.getContentAsByteArray()).at("/data/artifactRefs/0/seriesId").asText();
+                                var loadedDetails=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/agent/studio/v1/artifact-series/"+legacySeries))
+                                    .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
+                                var legacyDetail=mapper.readTree(loadedDetails.getContentAsByteArray()).path("data");
+                                assertThat(legacyDetail.at("/content/items").size()).isEqualTo(6);
+                                for(int count=2;count<=6;count++){
+                                    var compare=mapper.createObjectNode().put("requestId","legacy-compare-23-"+count)
+                                        .put("actionId","compare:"+legacySeries).put("expectedContextRevision",1);
+                                    compare.putArray("artifactRefs").addObject().put("seriesId",legacySeries)
+                                        .put("revisionId",legacyDetail.path("revisionId").asText()).put("version",1);
+                                    var compareInput=compare.putObject("input");var ids=compareInput.putArray("listingIds");var versions=compareInput.putArray("sourceVersions");
+                                    for(int i=0;i<count;i++){
+                                        var item=legacyDetail.at("/content/items/"+i);ids.add(item.path("id").asText());
+                                        versions.addObject().put("id",item.path("id").asText()).put("sourceRevision",item.path("sourceRevision").asText());
+                                    }
+                                    var legacyReceipt=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path+"/"+legacyWork+"/commands")
+                                        .contentType("application/json").content(compare.toString())).andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
+                                    var compareSeries=mapper.readTree(legacyReceipt.getContentAsByteArray()).at("/data/artifactRefs/0/seriesId").asText();
+                                    var legacyReport=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/agent/studio/v1/artifact-series/"+compareSeries))
+                                        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
+                                    var legacyView=mapper.readTree(legacyReport.getContentAsByteArray()).path("data");
+                                    assertThat(legacyView.path("historyReadAuthorized").asBoolean()).isTrue();
+                                    assertThat(legacyView.at("/content/columns").size()).isEqualTo(count);
+                                    assertThat(legacyView.at("/content/freshness/state").asText()).isEqualTo("CURRENT");
+                                    assertThat(legacyView.path("content").has("report")).isFalse();
+                                    assertThat(legacyView.path("content").has("cards")).isFalse();
+                                    for(var column:legacyView.at("/content/columns"))
+                                        for(var row:legacyView.at("/content/rows"))
+                                            assertThat(row.path("values").has(column.path("sourceKey").asText())).isTrue();
+                                    java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation23-real-studio-legacy-"+count+".json"),legacyView.toString());
+                                }
+                                assertThat(pairProbe.getClass().getMethod("stored").invoke(pairProbe)).isEqualTo(1L);
+                                System.out.println("COMPARISON23_REAL_LEGACY_STUDIO_2_3_4_5_6_EXISTING_COMMAND_SIGNED_HISTORY_SOURCE_KEYS_NO_FAKE_CARDS_OK");
+
                             }
                             System.out.println("COMPARISON13_REAL_STUDIO_PROJECT_SIGNED_CUSTOMER_SOURCE_REAL_LISTING_PAGE_PAIR_REPORT_PERSISTENCE_AND_REPLAY_OK");
                         }

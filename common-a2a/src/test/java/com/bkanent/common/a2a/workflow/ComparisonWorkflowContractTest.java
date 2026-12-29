@@ -62,6 +62,30 @@ class ComparisonWorkflowContractTest {
         var create=envelope(C,true);((ObjectNode)create.at("/payload/report")).withArray("cards").add(create.at("/payload/report/cards/0").deepCopy());
         assertThrows(IllegalArgumentException.class,()->contracts.validateResponse(A,C,V,envelope(C,false),create));
     }
+    @Test void originalRowsAreOptionalForLegacyButMustMatchCardIdentityAndFactsWhenPresent(){
+        var request=envelope(C,false);var result=envelope(C,true);
+        var report=(ObjectNode)result.at("/payload/report");
+        var rows=report.putArray("rows");
+        for(var card:report.path("cards")){
+            var row=rows.addObject().put("title",card.path("title").textValue());
+            row.set("listingRef",card.get("listingRef"));
+            var values=row.putObject("values");
+            for(String key:java.util.List.of("areaSquareMetres","totalPriceCny","unitPriceCnyPerSquareMetre",
+                    "layout","floorLevel","decoration","schoolZone","traffic","verificationStatus","status"))values.put(key,"未知");
+        }
+        contracts.validateResponse(A,C,V,request,result);
+        var foreign=result.deepCopy();var card=(ObjectNode)foreign.at("/payload/report/cards/0");
+        card.putObject("totalPrice").put("currency","USD").put("unit","YUAN").put("amount","100");
+        // 买方正式对比合同仍只允许CNY；通用历史领域卡片可保留原币种。
+        assertThrows(IllegalArgumentException.class,()->contracts.validateResponse(A,C,V,request,foreign));
+        var swapped=result.deepCopy();swapped.withObject("/payload/report/rows/0")
+            .set("listingRef",swapped.at("/payload/report/cards/1/listingRef"));
+        assertThrows(IllegalArgumentException.class,()->contracts.validateResponse(A,C,V,request,swapped));
+        var invented=result.deepCopy();invented.withObject("/payload/report/rows/0/values").put("schoolZone","模型猜测学区");
+        assertThrows(IllegalArgumentException.class,()->contracts.validateResponse(A,C,V,request,invented));
+        var extra=result.deepCopy();extra.withObject("/payload/report/rows/0/values").put("matchReason","推荐理由非报告事实");
+        assertThrows(IllegalArgumentException.class,()->contracts.validateResponse(A,C,V,request,extra));
+    }
     @Test void formalPairCannotOmitExactProjectAndTemporaryCannotInventOne(){
         var pair=envelope(C,false);var body=(ObjectNode)pair.path("payload");
         body.put("customerId","123");

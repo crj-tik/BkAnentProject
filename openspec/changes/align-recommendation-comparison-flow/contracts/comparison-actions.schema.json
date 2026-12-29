@@ -473,6 +473,39 @@
         }
       ]
     },
+    "ReportRow": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "listingRef": {
+          "$ref": "urn:bkanent:a2a:customer-matching:1.0#/$defs/ListingRef"
+        },
+        "title": {
+          "type": "string"
+        },
+        "values": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "areaSquareMetres": { "type": "string" },
+            "totalPriceCny": { "type": "string" },
+            "unitPriceCnyPerSquareMetre": { "type": "string" },
+            "layout": { "type": "string" },
+            "floorLevel": { "type": "string" },
+            "decoration": { "type": "string" },
+            "schoolZone": { "type": "string" },
+            "traffic": { "type": "string" },
+            "verificationStatus": { "type": "string" },
+            "status": { "type": "string" }
+          },
+          "required": [
+            "areaSquareMetres", "totalPriceCny", "unitPriceCnyPerSquareMetre", "layout", "floorLevel",
+            "decoration", "schoolZone", "traffic", "verificationStatus", "status"
+          ]
+        }
+      },
+      "required": ["listingRef", "title", "values"]
+    },
     "ReportView": {
       "type": "object",
       "additionalProperties": false,
@@ -495,6 +528,14 @@
           "maxItems": 6,
           "items": {
             "$ref": "#/$defs/Card"
+          }
+        },
+        "rows": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 6,
+          "items": {
+            "$ref": "#/$defs/ReportRow"
           }
         },
         "metrics": {
