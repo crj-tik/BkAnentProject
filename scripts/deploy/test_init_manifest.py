@@ -109,7 +109,7 @@ def main() -> None:
     target_case = re.search(r'case "\$phase:\$db" in(.*?)\n  esac', runner, re.S)
     if not target_case:
         fail("deployment runner target allowlist was not found")
-    allowed = set(re.findall(r"(?:fresh|upgrade|rag-dev|r01-host-agent|r01-t05|r01-t05-reader):bk_[a-z0-9_]+", target_case.group(1)))
+    allowed = set(re.findall(r"(?:fresh|upgrade|rag-dev|r01-host-agent|r01-t05|r01-t05-reader|r01-t05-services|r01-t05-permission):bk_[a-z0-9_]+", target_case.group(1)))
 
     applied_migration_branch = re.search(
         r'if \[ -n "\$\{previous:-\}" \]; then(.*?)\n  fi', runner, re.S
@@ -149,7 +149,10 @@ def main() -> None:
     observed = {(row[2], row[3], row[4]) for row in rows}
     if [(r[1], r[2], r[3], r[4]) for r in rows if r[1].startswith('r01-t05') or 'r01_t05_' in r[4]] != [
             ('r01-t05', 'r01-t05-listing-20261228-v1', 'bk_listing', 'sql/migrations/20261228_r01_t05_listing.sql'),
-            ('r01-t05-reader', 'r01-t05-reader-20261229-v1', 'bk_listing', 'sql/migrations/20261229_r01_t05_reader.sql')]:
+            ('r01-t05-reader', 'r01-t05-reader-20261229-v1', 'bk_listing', 'sql/migrations/20261229_r01_t05_reader.sql'),
+            ('r01-t05-services', 'r01-t05-services-20261229-v1', 'bk_memory', 'sql/migrations/20261229_r01_t05_services.sql'),
+            ('r01-t05-permission', 'r01-t05-lock-20261229-v1', 'bk_memory', 'sql/migrations/20261229_r01_t05_lock.sql'),
+            ('r01-t05-permission', 'r01-t05-sample-20261229-v1', 'bk_memory', 'sql/migrations/20261229_r01_t05_sample.sql')]:
         fail('r01 synthetic Listing reconciliation must be opt-in')
     local_only = [(phase, database, path) for _, phase, _, database, path, *_ in rows
                   if phase == "rag-dev" or path.endswith("_rag_dev_runtime.sql")]
@@ -236,7 +239,13 @@ def main() -> None:
             if not reviewed_promotion and not reviewed_contract and not reviewed_platform_legacy:
                 fail(f"unreviewed database retirement or missing empty-database guard: {relative}")
         delete_statements = re.findall(r"(?ims)^\s*DELETE\s+FROM\s+([a-z0-9_]+)(.*?);", migration)
-        if delete_statements:
+        if relative == "sql/migrations/20261229_r01_t05_sample.sql":
+            # 仅允许逐行核对原值的七条合成样本清理，改动任何谓词都要重新复核。
+            if (hashlib.sha256(migration.encode()).hexdigest() !=
+                    "71073d69fb44f3e19ca88cb9084ccc6a4ce5658c6f4fcee8761c4d70080eea38"
+                    or len(delete_statements) != 7 or migration.count("ROW_COUNT()=1") != 7):
+                fail("unreviewed r01 synthetic sample cleanup")
+        elif delete_statements:
             permitted_deletes = {
                 BASELINE_RETIREMENT_MIGRATION: (
                     "auth_role_permission", "@baseline_permission_retirement", BASELINE_PERMISSION_CODES,

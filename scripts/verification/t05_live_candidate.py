@@ -51,6 +51,9 @@ GATE = "T05-LIVE-CANDIDATE"
 
 READER_FILES = ["sql/migrations/20261229_r01_t05_reader.sql", "docker/mysql/checks/r01-t05-reader.sql",
                 "scripts/deploy/r01-t05-reader.sh"]
+PERMISSION_FILES = [f for k in ("lock", "sample") for f in
+                    (f"sql/migrations/20261229_r01_t05_{k}.sql", f"docker/mysql/checks/r01-t05-{k}.sql")]
+SERVICE_FILES = ["sql/migrations/20261229_r01_t05_services.sql", "docker/mysql/checks/r01-t05-services.sql"]
 
 
 def digest(file):
@@ -102,14 +105,14 @@ def prepare(out):
     fixture.write_text(text.replace(selector,
         "WHERE SQL_STATEMENT LIKE 'SELECT % FROM rag_document_state WHERE space_id=? AND document_id%'"
         " AND SQL_STATEMENT NOT LIKE '%INFORMATION_SCHEMA.QUERY_STATISTICS%'"), encoding="utf-8", newline="\n")
-    for name in FILES + READER_FILES:
+    for name in FILES + READER_FILES + SERVICE_FILES + PERMISSION_FILES:
         dest = out / name
         dest.parent.mkdir(exist_ok=True, parents=True)
         dest.write_bytes((ROOT / name).read_bytes().replace(b"\r\n", b"\n"))
     verify_manifest(out)
     return {"gate": GATE, "parent": BASE, "status": "REVIEW_REQUIRED", "authorized": False,
             "sourceDigest": source_digest(out),
-            "adapters": {name: digest(out / name) for name in FILES + READER_FILES}}
+            "adapters": {name: digest(out / name) for name in FILES + READER_FILES + SERVICE_FILES + PERMISSION_FILES}}
 
 
 def inventory(out):
@@ -118,6 +121,10 @@ def inventory(out):
     # 旧封存清单没有 2810，按封存时的受管文件集复核，禁止为复验回写旧目录。
     manifest = (out / "docker/mysql/init-manifest.tsv").read_text(encoding="utf-8")
     inputs = FILES + (READER_FILES if "\tr01-t05-reader\t" in manifest else [])
+    if "\tr01-t05-services\t" in manifest:
+        inputs += SERVICE_FILES
+    if "\tr01-t05-permission\t" in manifest:
+        inputs += PERMISSION_FILES
     if (metadata["gate"] != GATE or metadata["parent"] != BASE
             or metadata["status"] != "REVIEW_REQUIRED" or metadata["authorized"] is not False
             or metadata["sourceDigest"] != source_digest(out)

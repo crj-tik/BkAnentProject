@@ -5111,3 +5111,19 @@
 **根因**　Listing 的在售回查依赖签约排除子查询。只给房源与修订表权限无法执行实际 Mapper。其它业务身份的权限和来源不同，不能复用管理员凭据或放开整个网段。MySQL 账号 DDL 独立生效，不能承诺事务回滚。
 
 **位置与关联**　`scripts/deploy/run-init-manifest.sh`、`r01-t05-reader.sh`、`20261229_r01_t05_reader.sql`、`docker/mysql/checks/r01-t05-reader.sql`。关联 LR-588、KI-444。
+
+## LR-592 r01 候选联调分开核验服务、提供者与真实调用
+
+**结论**　完整候选包与仅供联调的启动扩展分开验摘要。服务端口和就绪状态通过后，核对每个提供者的实例、方法和序列化首选项，再独立记录 RPC 请求标识。普通关键词空池、直接调用 Memory 许可和在用 RAG 自动回调分别判定。
+
+**根因**　Dubbo 应用层配置和提供者实际公布的优先序可能不同，注册成功的服务仍会在记录的列表字段解码时失败。空池没有候选可触发私有回调，独立签名调用能验证真实领域逻辑，无法证明线上调用方已触发同一路径。
+
+**位置与关联**　`scripts/verification/r01_live_services.py`、`live-services/R01AgentRead.java`、`live-services/R01Private.java`。关联 KI-113、KI-443、KI-445、LR-590。
+
+## LR-593 只读联调保留最终加锁并单独恢复临时授权
+
+**结论**　受管 2820 固定来源、TLS、连接数和表级只读权限。只有显式许可流程才临时开启指定库的 LOCK TABLES。验证前独占保存本轮合成数据以备恢复，清理时核对原始内容与版本。异常时优先撤销临时权限，核对不一致则保留现场。开发档关闭周期任务，不改同步业务校验。
+
+**根因**　最终核验必须与写方使用同一把锁，去掉 FOR UPDATE 会让已撤回的来源出现并发窗口。授权变更独立提交，不能依赖样本事务同时撤权。私有投影进入发件箱可能触发索引和模型外发，因此本轮只接收真实生成器产生的单片段并在本地 Memory 核验。
+
+**位置与关联**　`scripts/deploy/run-init-manifest.sh`、`r01-t05-reader.sh`、`scripts/verification/r01_private.py`、`live-services/R01ReadOnlyScheduling.java`、`sql/migrations/20261229_r01_t05_{services,lock,sample}.sql`。关联 LR-591、KI-446。

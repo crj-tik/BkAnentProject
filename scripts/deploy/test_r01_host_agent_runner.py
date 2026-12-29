@@ -41,6 +41,9 @@ class R01HostAgentRunnerTest(unittest.TestCase):
             ('upgrade', 'rag-listing-binding-20261224-v1', 'bk_rag', 'sql/ordinary.sql'),
             ('r01-t05', 'r01-t05-listing-20261228-v1', 'bk_listing', 'sql/ordinary.sql'),
             ('r01-t05-reader', 'r01-t05-reader-20261229-v1', 'bk_listing', 'sql/ordinary.sql'),
+            ('r01-t05-services', 'r01-t05-services-20261229-v1', 'bk_memory', 'sql/ordinary.sql'),
+            ('r01-t05-permission', 'r01-t05-lock-20261229-v1', 'bk_memory', 'sql/ordinary.sql'),
+            ('r01-t05-permission', 'r01-t05-sample-20261229-v1', 'bk_memory', 'sql/ordinary.sql'),
         ], 1):
             check = 'docker/mysql/checks/r01.sql'
             rows.append('\t'.join((f'{number:03d}', phase, version, db, sql, digest(sql), check, digest(check))))
@@ -75,6 +78,17 @@ esac
         env.update(overrides)
         args = [self.bash, str(RUNNER), '--mode', mode, '--container', CONTAINER]
         return subprocess.run(args + (['--dry-run'] if dry else []), env=env, capture_output=True, text=True)
+
+    def test_services_and_permission_are_opt_in(self):
+        services = self.call('r01-t05-services', dry=True)
+        self.assertEqual(['008 r01-t05-services-20261229-v1 -> bk_memory [r01-t05-services]'], services.stdout.splitlines())
+        permission = self.call('r01-t05-permission', dry=True)
+        self.assertEqual(['009 r01-t05-lock-20261229-v1 -> bk_memory [r01-t05-permission]',
+                          '010 r01-t05-sample-20261229-v1 -> bk_memory [r01-t05-permission]'], permission.stdout.splitlines())
+        for mode in ('fresh', 'upgrade', 'r01-host-agent', 'r01-t05', 'r01-t05-reader'):
+            text = self.call(mode, dry=True).stdout
+            self.assertNotIn('r01-t05-services', text)
+            self.assertNotIn('r01-t05-permission', text)
 
     def test_only_opt_in_and_no_legacy_mode_weakening(self):
         self.assertEqual('004 ' + VERSION + ' -> bk_agent [r01-host-agent]', self.call(dry=True).stdout.strip())

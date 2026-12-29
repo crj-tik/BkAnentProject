@@ -9,7 +9,7 @@ CONTAINER=""
 DRY_RUN=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --mode) [ "$#" -ge 2 ] || { printf '%s\n' '--mode requires fresh|upgrade|r01-host-agent|r01-t05|r01-t05-reader' >&2; exit 64; }; MODE="$2"; shift 2 ;;
+    --mode) [ "$#" -ge 2 ] || { printf '%s\n' '--mode requires fresh|upgrade|r01-host-agent|r01-t05|r01-t05-reader|r01-t05-services|r01-t05-permission' >&2; exit 64; }; MODE="$2"; shift 2 ;;
     --container) [ "$#" -ge 2 ] || { printf '%s\n' '--container requires a name' >&2; exit 64; }; CONTAINER="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     *) printf 'Unknown option: %s\n' "$1" >&2; exit 64 ;;
@@ -18,12 +18,14 @@ done
 agent_version=r01-host-agent-runtime-20261221-v1
 case "$MODE" in
   fresh|upgrade) ;;
-  r01-host-agent|r01-t05|r01-t05-reader) [ "$CONTAINER" = bk-rag-dev-r01-mysql-1 ] || { printf '%s\n' 'Expected existing r01 MySQL container' >&2; exit 64; } ;;
+  r01-host-agent|r01-t05|r01-t05-reader|r01-t05-services|r01-t05-permission) [ "$CONTAINER" = bk-rag-dev-r01-mysql-1 ] || { printf '%s\n' 'Expected existing r01 MySQL container' >&2; exit 64; } ;;
   *) printf '%s\n' 'Invalid initialization mode' >&2; exit 64 ;;
 esac
 agent_entries=0
 t05_entries=0
 reader_entries=0
+service_entries=0
+permission_entries=""
 binding_entries=0
 agent_history=()
 [ -f "$MANIFEST" ] || { printf '%s\n' 'Initialization manifest missing' >&2; exit 66; }
@@ -47,6 +49,11 @@ while IFS=$'\t' read -r order phase version db file checksum check check_checksu
   [ "$((10#$order))" -gt "$last" ] || { printf '%s\n' 'Manifest order must be unique and increasing' >&2; exit 65; }
   last="$((10#$order))"
   case "$phase:$db" in
+    r01-t05-permission:bk_memory)
+      permission_entries+="$version " ;;
+    r01-t05-services:bk_memory)
+      [ "$version" = r01-t05-services-20261229-v1 ] || exit 65
+      service_entries=$((service_entries+1)) ;;
     r01-t05-reader:bk_listing)
       [ "$version" = r01-t05-reader-20261229-v1 ] || exit 65
       reader_entries=$((reader_entries+1)) ;;
@@ -74,7 +81,11 @@ while IFS=$'\t' read -r order phase version db file checksum check check_checksu
     binding_entries=$((binding_entries+1))
   fi
 done < "$MANIFEST"
-if [ "$MODE" = r01-t05-reader ]; then
+if [ "$MODE" = r01-t05-permission ]; then
+  [ "$permission_entries" = 'r01-t05-lock-20261229-v1 r01-t05-sample-20261229-v1 ' ] || exit 65
+elif [ "$MODE" = r01-t05-services ]; then
+  [ "$service_entries" = 1 ] || exit 65
+elif [ "$MODE" = r01-t05-reader ]; then
   [ "$reader_entries" = 1 ] || exit 65
 fi
 if [ "$MODE" = r01-t05 ]; then
@@ -100,6 +111,11 @@ if [ "$DRY_RUN" -eq 0 ] && [ -n "$CONTAINER" ]; then
   else
     [ "$owner" = bk-anent-dev:mysql ] || { printf '%s\n' 'Refusing non-project MySQL container' >&2; exit 64; }
   fi
+fi
+# 临时加锁和定向样本必须成对恢复，不能作为一次性结构迁移记入永久账本。
+if [ "$MODE" = r01-t05-permission ] && [ "$DRY_RUN" = 0 ]; then
+  cd "$ROOT"
+  exec python -I -B -X utf8 scripts/verification/r01_private.py --managed
 fi
 mysql_sql() {
   if [[ "$MODE" = r01-* ]]; then
@@ -155,9 +171,14 @@ while IFS=$'\t' read -r order phase version db file checksum check check_checksu
     continue
   fi
   [ "$phase" != r01-host-agent ] || continue
-  if [ "$MODE" = r01-t05-reader ]; then
-    [ "$phase" = r01-t05-reader ] || continue
-  elif [ "$phase" = r01-t05-reader ]; then
+  if [ "$MODE" = r01-t05-permission ]; then
+    if [ "$phase" = "$MODE" ]; then printf '%s %s -> %s [%s]\n' "$order" "$version" "$db" "$phase"; fi
+    continue
+  fi
+  [ "$phase" != r01-t05-permission ] || continue
+  if [ "$MODE" = r01-t05-reader ] || [ "$MODE" = r01-t05-services ]; then
+    [ "$phase" = "$MODE" ] || continue
+  elif [ "$phase" = r01-t05-reader ] || [ "$phase" = r01-t05-services ]; then
     continue
   fi
   if [ "$MODE" = r01-t05 ]; then
@@ -199,7 +220,7 @@ while IFS=$'\t' read -r order phase version db file checksum check check_checksu
     previous="$(printf "SELECT CONCAT(file_sha256, ':', check_sha256) FROM %s.bk_schema_migration WHERE migration_id='%s';\n" "$db" "$version" | mysql_sql)"
     [ -z "$previous" ] || [ "$previous" = "$checksum:$check_checksum" ] || { printf 'Applied migration checksum changed: %s\n' "$version" >&2; exit 65; }
   fi
-  if [ "$phase" = r01-t05-reader ]; then
+  if [ "$phase" = r01-t05-reader ] || [ "$phase" = r01-t05-services ]; then
     [ "$exists" = 1 ] || exit 65
     # 凭据仅从受限目录读入，不允许在 shell 跟踪、命令行或失败日志中出现。
     set +x
