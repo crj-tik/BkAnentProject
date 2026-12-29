@@ -40,6 +40,57 @@ public final class ListingBuyerMatchSource {
         if(request==null||scope==null)throw new RagException(RagErrorCode.INVALID_ARGUMENT);
         return read(request.requestId(),request.query(),request.authorizationContext().companyId(),scope,false);
     }
+    private static AuthRagPrincipal recommendationScope(){
+        var lease=com.bkanent.common.a2a.A2aCredentialContext.required();
+        if(!lease.versioned()||!"agent-service".equals(lease.verifiedCallerService()))
+            throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
+        var ctx=lease.authorizationContext();
+        String operation=lease.requireDelegatedOperation();
+        if(!Set.of("listing.read","listing.read.all").contains(operation)||ctx.companyId()==null
+                ||ctx.companyId()<=0||ctx.businessIdentities().getOrDefault("BROKER",0L)<=0)
+            throw new RagException(RagErrorCode.FORBIDDEN);
+        return new AuthRagPrincipal(Long.parseLong(ctx.actorId()),"SIGNED",true,true,
+                Math.min(ctx.expiresAtEpochSecond(),lease.freshness().notAfterEpochSecond()),
+                AuthRagPrincipal.VERSIONED_AUTHORIZATION_VERSION,ctx.permissionRevision(),ctx.credentialEpoch(),
+                false,List.of(),ctx.allowedOperations(),null);
+    }
+    public ListingBuyerMatchRead.Reply recommendationRead(ListingBuyerMatchRead.Query query){
+        recommendationScope();
+        var ctx=com.bkanent.common.a2a.A2aCredentialContext.required().authorizationContext();
+        return read(java.util.UUID.randomUUID().toString(),query,ctx.companyId(),ListingBuyerMatchSource::recommendationScope,false);
+    }
+    /** 正式匹配已受权的确切候选，重新核其当前版本、实际区域、在售、公司和使用权限。 */
+    public ListingSourceSnapshot recommendationCurrent(ListingRef ref,com.fasterxml.jackson.databind.JsonNode criteria){
+        var before=recommendationScope();var ctx=com.bkanent.common.a2a.A2aCredentialContext.required().authorizationContext();
+        if(!"legacy-local".equals(properties.getProvider())||!"legacy-local".equals(ref.sourceSystem())
+                ||!ref.sourceId().matches("[1-9][0-9]{0,18}"))throw unavailable();
+        var row=domain.findProspectListing(Long.parseLong(ref.sourceId()));
+        if(!eligible(row,before,ctx.companyId(),criteria))throw new RagException(RagErrorCode.FORBIDDEN);
+        var actual=snapshot(row);
+        var after=recommendationScope();
+        if(!before.equals(after))throw new RagException(RagErrorCode.FORBIDDEN);
+        return actual;
+    }
+    /** 本人作品当前展示只核原引用，不按旧所有人限制同公司买方可使用的在售房源。 */
+    public boolean recommendationVersionsCurrent(ListingSnapshotCheckRequest request,Supplier<AuthRagPrincipal> readers){
+        var ctx=com.bkanent.common.authz.AuthzRequestScope.requireCurrent().context();
+        if(ctx.companyId()==null||ctx.companyId()<=0||ctx.businessIdentities().getOrDefault("BROKER",0L)<=0)
+            throw new RagException(RagErrorCode.FORBIDDEN);
+        if(!"legacy-local".equals(properties.getProvider()))throw unavailable();
+        var principal=readers.get();var seen=new HashSet<ListingRef>();
+        for(var expected:request.refs()){
+            if(expected==null||expected.listingRef()==null||!seen.add(expected.listingRef())
+                    ||!"legacy-local".equals(expected.listingRef().sourceSystem())
+                    ||expected.expectedRevision()==null||!expected.expectedRevision().matches("listing-v[0-9]{1,19}")
+                    ||!expected.listingRef().sourceId().matches("[1-9][0-9]{0,18}"))throw unavailable();
+            var row=domain.findProspectListing(Long.parseLong(expected.listingRef().sourceId()));
+            if(row==null||!ListingRagIdentity.canRead(principal,row)||!sameCompany(row,ctx.companyId())
+                    ||!expected.expectedRevision().equals("listing-v"+row.getVersion()))return false;
+        }
+        com.bkanent.common.authz.AuthzRequestScope.requireCurrent();
+        return principal.equals(readers.get());
+    }
+
     public ListingBuyerMatchRead.Reply recordCheck(String requestId,ListingBuyerMatchRead.Query query,Long company,Supplier<AuthRagPrincipal> scope){
         if(query==null||!query.check()||company==null||company<=0)throw new RagException(RagErrorCode.INVALID_ARGUMENT);
         return recordCheck(requestId,query,company,scope,false);

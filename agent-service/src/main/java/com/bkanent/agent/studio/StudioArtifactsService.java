@@ -32,6 +32,8 @@ public class StudioArtifactsService {
             if (!json.text(work.get("session_id")).equals(artifact.sessionId())) throw StudioException.missing();
             var existing = repository.queryForList("SELECT series_id FROM studio_artifact_series WHERE work_id=? AND source_artifact_id=?", workId, artifact.artifactId());
             if (!existing.isEmpty()) continue;
+            if("listing.recommendation".equals(artifact.artifactType())&&(!"listing-agent".equals(artifact.agentId())
+                    ||!Boolean.TRUE.equals(json.read(artifact.metadataJson()).get("verifiedRecommendation"))))continue;
             Map<String, Object> raw = json.read(artifact.contentJson());
             var projected = project(artifact.artifactType(), raw);
             String type = json.text(projected.get("type")); Map<String, Object> content = json.object(projected.get("content"));
@@ -47,6 +49,17 @@ public class StudioArtifactsService {
                     inherited.addAll(json.objects(json.read(json.text(revision.get(0).get("sources_json"))).get("refs")));
                 }
                 sources = inherited.stream().distinct().toList();
+            }
+            if("listing.recommendation".equals(type)){
+                requireRecommendationRead(owner,content.containsKey("customerMatchSource"));
+                if(!content.containsKey("customerMatchSource")){
+                    var candidates=json.objects(content.get("candidates"));
+                    sources=candidates.stream().map(item->{
+                        Map<String,Object> ref=json.object(item.get("listingRef"));
+                        return Map.<String,Object>of("type","recommendation-listing","id",ref.get("sourceId"),
+                                "sourceSystem",ref.get("sourceSystem"),"sourceRevision",item.get("listingVersion"));
+                    }).toList();
+                }
             }
             if ("listing.candidates".equals(type)) {
                 List<Map<String, Object>> ids = json.objects(raw.get("listings"));
@@ -69,6 +82,12 @@ public class StudioArtifactsService {
         String type = "text.result"; String title = "工作成果"; Map<String, Object> content = new LinkedHashMap<>();
         if (Set.of("copy_draft", "copy_draft_body", "marketing_result", "marketing").contains(oldType) && raw.get("draftText") instanceof String body) {
             type = "marketing.draft"; title = "营销草稿"; content.put("body", body); content.put("platform", json.text(raw.get("platform"))); content.put("headline", raw.get("headline") instanceof String headline ? headline : "内容草稿");
+        } else if("listing.recommendation".equals(oldType)){
+            type="listing.recommendation";title="房源推荐";
+            for(String key:List.of("outcome","recommendationRef","criteriaHash"))if(raw.containsKey(key))content.put(key,raw.get(key));
+            if(raw.containsKey("customerMatchSource")){
+                content.put("customerMatchSource",raw.get("customerMatchSource"));content.put("candidateCount",raw.get("candidateCount"));
+            }else for(String key:List.of("criteria","candidates","notice"))if(raw.containsKey(key))content.put(key,raw.get(key));
         } else if (Set.of("listing_candidates", "listing_result", "listing_search", "listing").contains(oldType) && raw.get("listings") instanceof List<?>) {
             type = "listing.candidates"; title = "候选房源";
         } else if (Set.of("contract_summary", "contract_review_detail").contains(oldType)) {
@@ -98,6 +117,8 @@ public class StudioArtifactsService {
     }
     public Map<String, Object> get(String owner, String seriesId, Long requestedVersion) {
         var series = series(owner, seriesId, false); var work = repository.work(owner, json.text(series.get("work_id")), false);
+        boolean recommended="listing.recommendation".equals(series.get("artifact_type"));
+        if(recommended)requireRecommendationRead(owner,false);
         long version = requestedVersion == null ? json.number(series.get("current_version")) : requestedVersion;
         var revisions = repository.queryForList("SELECT * FROM studio_artifact_revision WHERE series_id=? AND version_no=?", seriesId, version);
         if (revisions.isEmpty()) throw StudioException.missing(); var revision = revisions.get(0);
@@ -115,6 +136,22 @@ public class StudioArtifactsService {
             }
         }
         var content = json.read(json.text(revision.get("content_json")));
+        if(recommended&&content.containsKey("customerMatchSource"))requireRecommendationRead(owner,true);
+        if(recommended&&!content.containsKey("customerMatchSource")){
+            var refs=sources.stream().filter(ref->"recommendation-listing".equals(ref.get("type"))).toList();
+            if(!refs.isEmpty()){
+                // 只在原事实仍可核实时交付当前推荐；收敛后续比较资格与历史展示不在本项。
+                try{
+                    staleSource=!listings.recommendationVersionsCurrent(owner,refs.stream().map(ref->
+                        new com.bkanent.common.listing.ListingSourceVersionRef(StudioListingReader.reference(ref),
+                            String.valueOf(ref.get("sourceRevision")))).toList());
+                }catch(RuntimeException notVisible){staleSource=true;}
+                if(staleSource){
+                    content=new LinkedHashMap<>(Map.of("outcome","UNVERIFIED","notice","当前推荐来源需重新核实"));
+                    sources=List.of();
+                }
+            }
+        }
         List<Map<String, Object>> dependencies = new ArrayList<>(json.objects(content.get("baseArtifactRefs")));
         if (content.get("baseArtifactRef") instanceof Map<?, ?>) dependencies.add(json.object(content.get("baseArtifactRef")));
         boolean staleDependency = false;
@@ -129,10 +166,21 @@ public class StudioArtifactsService {
         boolean media = MEDIA_HISTORY_TYPE.equals(type) || !legacyMedia.isEmpty();
         Map<String, Object> result = new LinkedHashMap<>(); result.put("seriesId", seriesId); result.put("revisionId", revision.get("revision_id")); result.put("version", version); result.put("sourceArtifactId", series.get("source_artifact_id")); result.put("workId", series.get("work_id")); result.put("taskId", revision.get("task_id")); result.put("type", media ? MEDIA_HISTORY_TYPE : type); result.put("schemaVersion", series.get("schema_version")); result.put("title", media ? MEDIA_HISTORY_TITLE : series.get("title")); result.put("content", media ? mediaHistory(legacyMedia.isEmpty() ? content : legacyMedia) : content); result.put("contextRevision", revision.get("context_revision")); result.put("origin", revision.get("origin")); result.put("sourceRefs", sources); result.put("createdAt", json.instant(json.number(revision.get("created_at_ms"))));
         result.put("freshness", media ? Map.of("status", "UNKNOWN", "reasons", List.of())
-                : Map.of("status", stale ? "STALE" : sources.isEmpty() ? "UNKNOWN" : "CURRENT", "reasons", stale ? List.of(staleSource ? "引用房源已更新" : staleDependency ? "引用成果已有新版本" : "工作条件已有新版本") : List.of()));
+                : Map.of("status", stale ? "STALE" : sources.isEmpty()&&!recommended ? "UNKNOWN" : "CURRENT", "reasons", stale ? List.of(staleSource ? "引用房源已更新" : staleDependency ? "引用成果已有新版本" : "工作条件已有新版本") : List.of()));
         List<Map<String, Object>> actions = new ArrayList<>();
         if ("listing.candidates".equals(series.get("artifact_type"))) actions.add(Map.of("actionId", "compare:" + seriesId, "kind", "COMPARE_LISTINGS", "label", "比较差异", "availability", "AVAILABLE"));
         result.put("actions", actions); return result;
+    }
+    private static void requireRecommendationRead(String owner,boolean formal){
+        var entry=com.bkanent.agent.authorization.AgentAuthorizationScope.current();
+        if(entry==null)throw StudioException.unavailable("当前推荐权限无法核实");
+        entry.requireActor(owner);var context=entry.session().context();
+        if(context.companyId()==null||context.businessIdentities().getOrDefault("BROKER",0L)<=0)throw StudioException.missing();
+        entry.session().requirePermission(context.allowedOperations().contains("listing.read.all")?"listing.read.all":"listing.read");
+        if(formal){
+            entry.session().requirePermission(context.allowedOperations().contains("customer.read.all")?"customer.read.all":"customer.read");
+            entry.session().requirePermission(context.allowedOperations().contains("customer.match.all")?"customer.match.all":"customer.match.own");
+        }
     }
     public Map<String, Object> save(String owner, String seriesId, Map<String, Object> body) {
         var metadata = series(owner, seriesId, false); String workId = json.text(metadata.get("work_id"));

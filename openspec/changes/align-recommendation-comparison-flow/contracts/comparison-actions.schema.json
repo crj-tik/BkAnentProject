@@ -100,6 +100,26 @@
         },
         "customerId": {
           "$ref": "urn:bkanent:a2a:customer-matching:1.0#/$defs/Id"
+        },
+        "customerMatchSource": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["runId", "sessionId", "projectRelation", "match"],
+          "properties": {
+            "runId": {"$ref": "#/$defs/Id"},
+            "sessionId": {"$ref": "#/$defs/Id"},
+            "projectRelation": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["relationId", "expectedVersion", "bindingRef"],
+              "properties": {
+                "relationId": {"$ref": "urn:bkanent:a2a:customer-matching:1.0#/$defs/Id"},
+                "expectedVersion": {"type": "string", "pattern": "^[1-9][0-9]{0,18}$"},
+                "bindingRef": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+              }
+            },
+            "match": {"$ref": "urn:bkanent:a2a:customer-matching:1.0#/$defs/MatchResult"}
+          }
         }
       },
       "required": [

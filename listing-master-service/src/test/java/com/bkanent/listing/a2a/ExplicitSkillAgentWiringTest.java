@@ -63,7 +63,8 @@ class ExplicitSkillAgentWiringTest {
                 com.bkanent.common.a2a.workflow.WorkflowContractRegistry.COMPARISON_EXTENSION.equals(e.uri())).findFirst().orElseThrow();
         var metadata = new ObjectMapper().valueToTree(extension.params());
         assertThat(metadata.path("schema")).isEqualTo(contracts.comparisonCatalog());
-        assertThat(metadata.path("availability").asText()).isEqualTo("CONTRACT_ONLY");
+        assertThat(metadata.path("availability").asText()).isEqualTo("PARTIAL");
+        assertThat(metadata.path("readyActions").get(0).asText()).isEqualTo("listing.recommendation.prepare");
         assertThat(metadata.path("fingerprints").size()).isEqualTo(4);
         metadata.path("fingerprints").fields().forEachRemaining(entry -> assertThat(entry.getValue().asText())
                 .isEqualTo(contracts.fingerprint("listing-agent",entry.getKey(),"1.0")));

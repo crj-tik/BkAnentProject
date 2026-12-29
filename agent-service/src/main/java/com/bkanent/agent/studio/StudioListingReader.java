@@ -167,6 +167,21 @@ public class StudioListingReader {
                 "contentHash", snapshot.contentHash(), "dataMode", snapshot.dataMode().name());
     }
 
+    public boolean recommendationVersionsCurrent(String owner,List<ListingSourceVersionRef> refs){
+        var entry=AgentAuthorizationScope.current();
+        if(entry==null)throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
+        entry.requireActor(owner);var ctx=entry.session().context();
+        entry.session().requirePermission(ctx.allowedOperations().contains("listing.read.all")?"listing.read.all":"listing.read");
+        var auth=new AuthzResponse(entry.session().snapshot(),ctx,entry.session().freshness());
+        String requestId=json.id();
+        var request=new com.bkanent.common.rag.RagAuthorizedListingRecommendationCheckRequest(1,requestId,
+                new ListingSnapshotCheckRequest(CONTRACT,refs),AuthzCanonicalHash.signedResponseHash(auth));
+        var proof=authentication.user(request,requestId,AUDIENCE,RagOperation.READ,owner,null);
+        var peer=provider.getIfAvailable();
+        if(peer==null)throw StudioException.unavailable("当前推荐来源暂不可核实");
+        return peer.recommendationVersionsCurrent(request,proof,auth);
+    }
+
     private ListingBusinessResponse<ListingSnapshotBatchReadItem> batchRead(
             String owner, ListingSnapshotBatchReadRequest request) {
         String requestId = json.id();

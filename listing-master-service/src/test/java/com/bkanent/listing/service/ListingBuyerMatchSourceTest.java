@@ -74,6 +74,43 @@ class ListingBuyerMatchSourceTest {
                 "customer-service",RagOperation.READ,r.requestId(),null,new RagSigningKey(KEY,"listing-master-service",null,Set.of(RagOperation.READ),SECRET.getBytes(StandardCharsets.UTF_8)),Instant.now()));
         return reply;
     }
+    @Test void recommendationReadbackUsesSeparateSignedProspectCheckAndRejectsStaleOrWrongScope() throws Exception {
+        try(var f=new ListingMybatisH2Fixture()){
+            f.jdbc.execute("CREATE TABLE IF NOT EXISTS listing_registration_store_origin(listing_id BIGINT PRIMARY KEY,company_id BIGINT NOT NULL)");
+            f.jdbc.execute("CREATE TABLE IF NOT EXISTS listing_registration_day_store_origin(listing_id BIGINT PRIMARY KEY,company_id BIGINT NOT NULL)");
+            row(f,71,"ON_SALE",DISTRICT,"三房两厅",new BigDecimal("2500000"),BigDecimal.valueOf(250),50L,0);
+            row(f,72,"ON_SALE",DISTRICT,"三房两厅",new BigDecimal("2500000"),BigDecimal.valueOf(250),51L,0);
+            f.jdbc.update("UPDATE listing_info SET owner_user_id=999,version=5 WHERE id IN (71,72)");
+            var authority=KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+            var props=new ListingRagProperties();var trusted=new ListingRagProperties.TrustedCaller();
+            trusted.setCallerService("agent-service");trusted.setSecret(SECRET);props.setTrustedCallers(Map.of(KEY,trusted));
+            var identity=new ListingRagIdentity(props,new StaticListableBeanFactory().getBeanProvider(com.bkanent.common.rpc.RagPrincipalRpcService.class));
+            var authProps=new ListingAuthorizationProperties();authProps.setEnabled(true);
+            authProps.setAuthorityPublicKeys(Map.of(AUTH,ServiceIdentityCrypto.encodePublicKey(authority.getPublic())));
+            var rpc=new ListingBusinessSourceRpcServiceImpl(identity,authProps,mock(ListingBusinessSourceService.class),mock(ListingMarketingCandidateService.class),json);
+            org.springframework.test.util.ReflectionTestUtils.setField(rpc,"buyerMatchSource",new ListingBuyerMatchSource(f.newDomainService(),f.jdbc,new ListingSourceProperties(),json));
+            long now=Instant.now().getEpochSecond();String nonce=Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
+            var identities=Map.of("BROKER",41L,AuthzContract.COMPANY_IDENTITY,50L);
+            var snapshot=AuthzSignature.sign(new AuthorizationSnapshot("42",10,1,false,List.of("listing.read"),null,identities,"Ed25519",AUTH,null),authority.getPrivate());
+            var hash=AuthzCanonicalHash.snapshotHash(snapshot);
+            var ctx=AuthzSignature.sign(new AuthorizationContext("42",10,1,hash,List.of("listing.read"),"agent-service","recommendation-read",
+                    null,null,"b".repeat(64),"c".repeat(64),nonce,now,now+60,now+120,identities,"Ed25519",AUTH,null),authority.getPrivate());
+            var freshness=AuthzSignature.sign(new AuthzFreshness("42",10,1,AuthorizationStatus.ACTIVE,hash,now,now+30,nonce,"Ed25519",AUTH,null),authority.getPrivate());
+            var auth=new AuthzResponse(snapshot,ctx,freshness);
+            java.util.function.Function<Long,Boolean> verify=id->{
+                var body=new ListingSnapshotCheckRequest(ListingBusinessResponse.VERSION,List.of(new ListingSourceVersionRef(new ListingRef("legacy-local",Long.toString(id)),"listing-v5")));
+                var check=new RagAuthorizedListingRecommendationCheckRequest(1,UUID.randomUUID().toString(),body,AuthzCanonicalHash.signedResponseHash(auth));
+                assertNotEquals(RagCanonicalHash.requestHash(new RagAuthorizedListingBusinessCheckRequest(1,check.requestId(),body,check.authorizationEvidenceHash())),RagCanonicalHash.requestHash(check));
+                var signed=RagRequestSigner.sign(new RagAuthEnvelope(1,KEY,"listing-master-service","agent-service",RagOperation.READ,
+                        check.requestId(),RagCanonicalHash.requestHash(check),RagActorMode.USER,"42",now,now+15,null,null),SECRET.getBytes(StandardCharsets.UTF_8));
+                f.clearMapperSessionCache();return rpc.recommendationVersionsCurrent(check,signed,auth);
+            };
+            assertTrue(verify.apply(71L));assertFalse(verify.apply(72L));
+            f.jdbc.update("UPDATE listing_info SET version=6 WHERE id=71");assertFalse(verify.apply(71L));
+            System.out.println("COMPARISON12_SIGNED_READBACK_CURRENT_COMPANY_PROSPECT_VERSION_OK");
+        }
+    }
+
     @Test void signedProspectReadAndCurrentRecheckExcludeAllUnavailableAndStaleFacts() throws Exception{
         try(var f=new ListingMybatisH2Fixture()){
             f.jdbc.execute("CREATE TABLE listing_registration_store_origin(listing_id BIGINT PRIMARY KEY,company_id BIGINT NOT NULL)");

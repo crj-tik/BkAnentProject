@@ -45,6 +45,20 @@ public class AgentPermissionService {
         assertPermission(actorId, "agent.governance.manage", "governance change");
     }
 
+    public void assertCanReadRecommendation(String actor,boolean formal){
+        var entry=com.bkanent.agent.authorization.AgentAuthorizationScope.current();
+        if(entry==null)throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.AUTHENTICATION_REQUIRED);
+        entry.requireActor(actor);
+        var context=entry.session().context();
+        if(context.companyId()==null||context.businessIdentities().getOrDefault("BROKER",0L)<=0)
+            throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.PERMISSION_DENIED);
+        entry.session().requirePermission(context.allowedOperations().contains("listing.read.all")?"listing.read.all":"listing.read");
+        if(formal){
+            entry.session().requirePermission(context.allowedOperations().contains("customer.read.all")?"customer.read.all":"customer.read");
+            entry.session().requirePermission(context.allowedOperations().contains("customer.match.all")?"customer.match.all":"customer.match.own");
+        }
+    }
+
     public void assertCanReadTaskArtifacts(String userId) {
         Long parsedUserId = parseUserId(userId);
         if (parsedUserId == null || !hasPermission(parsedUserId, ARTIFACT_READ_PERMISSION)) {

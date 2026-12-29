@@ -45,6 +45,9 @@ public class PersistArtifactsNode {
         String artifactType = response.structuredOutput().get("contentType") == null
                 ? "agent_output"
                 : String.valueOf(response.structuredOutput().get("contentType"));
+        if("listing.recommendation".equals(artifactType)&&(!"listing-agent".equals(agentId)
+                ||!Boolean.TRUE.equals(callMetadata.get("verifiedRecommendation"))))
+            throw new IllegalArgumentException("UNVERIFIED_RECOMMENDATION_ARTIFACT");
         Integer versionNo = resolveArtifactVersion(response.structuredOutput());
         String sourceArtifactId = resolveSourceArtifactId(response, baseArtifactIds);
         Optional<String> existing = taskArtifactStore.findBySourceArtifactId(

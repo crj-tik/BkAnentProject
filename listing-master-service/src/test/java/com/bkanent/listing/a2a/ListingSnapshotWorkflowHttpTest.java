@@ -88,7 +88,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 /** Official message/send through the signed ingress, Listing executor and real H2 source. */
 @Timeout(45)
-class ListingSnapshotWorkflowHttpTest {
+public class ListingSnapshotWorkflowHttpTest {
     private static final String AGENT = "listing-agent";
     private static final String AUDIENCE = "listing-master-service";
     private static final String CALLER = "agent-service";
@@ -161,6 +161,81 @@ class ListingSnapshotWorkflowHttpTest {
                 assertInvalid(http, dataPart(json.createObjectNode().put("action", action)));
             }
             System.out.println("COMPARISON11_SIGNED_LISTING_SDK_FOUR_TYPED_REQUESTS_FAIL_CLOSED_NO_MODEL");
+        });
+    }
+
+    public static JsonNode recommendation12ActualSdk(JsonNode request,String session)throws Exception{
+        var f=new ListingSnapshotWorkflowHttpTest();f.setUp();
+        try{
+            f.prepareRecommendationRows();f.signedRun=request.path("workflowId").textValue();f.signedSession=session;
+            // 与 Customer 原合成项目约定的独立真源行，不根据回执生成假事实。
+            f.recRow(91,"ON_SALE",50,"440106","三房两厅","900000","100");
+            f.recRow(92,"OFFLINE",50,"440106","三房两厅","900000","100");
+            var result=new java.util.concurrent.atomic.AtomicReference<JsonNode>();
+            f.withHttp(http->result.set(f.workflowResult(f.send(http,READ,f.dataPart((ObjectNode)request)),(ObjectNode)request)));
+            assertThat(result.get().path("status").asText()).isEqualTo("SUCCEEDED");
+            System.out.println("COMPARISON12_CROSS_DOMAIN_FORMAL_LISTING_SIGNED_SDK_CURRENT_H2_OK");
+            return result.get();
+        }finally{f.closeFixture();}
+    }
+    private void prepareRecommendationRows(){
+        recommendationFixture=true;
+        db.jdbc.execute("CREATE TABLE IF NOT EXISTS listing_registration_store_origin(listing_id BIGINT PRIMARY KEY,company_id BIGINT NOT NULL)");
+        db.jdbc.execute("CREATE TABLE IF NOT EXISTS listing_registration_day_store_origin(listing_id BIGINT PRIMARY KEY,company_id BIGINT NOT NULL)");
+    }
+    private void recRow(long id,String status,long company,String region,String layout,String amount,String area){
+        db.insertListing(id,99,status,"2026-11-25 10:00:00",area==null?null:new BigDecimal(area),
+                new BigDecimal(amount),new BigDecimal(amount).movePointLeft(4),region,"合成楼盘",layout,0);
+        db.jdbc.update("UPDATE listing_info SET seller_first_company=?,owner_user_id=999,version=5,title='合成房源',address='合成地址' WHERE id=?",company,id);
+    }
+    @Test void signedRecommendationUsesActualProspectFactsAndControlledFormalReceipt() throws Exception {
+        prepareRecommendationRows();
+        recRow(101,"ON_SALE",50,"440106","三房两厅","3500000","100");
+        recRow(102,"ON_SALE",50,"440106","三房两厅","3000000","80");
+        recRow(103,"ON_SALE",50,"440106","三房两厅","3500001","100");
+        recRow(104,"ON_SALE",50,"440106","两房两厅","3000000","100");
+        recRow(105,"OFFLINE",50,"440106","三房两厅","3000000","100");
+        recRow(106,"ON_SALE",51,"440106","三房两厅","3000000","100");
+        recRow(107,"ON_SALE",50,"440105","三房两厅","3000000","100");
+        withHttp(http->{
+            var wire=request(11,CREATE).put("action",ListingRecommendationService.ACTION);
+            var criteria=wire.putObject("payload").putObject("criteria").put("budgetUpperYuan","3500000.00");
+            criteria.putArray("regionRefs").add("440106");
+            criteria.putObject("exactLayout").put("bedrooms",3).put("livingRooms",2);
+            criteria.putObject("preferredArea").put("minimumSquareMetres","90");
+            var result=workflowResult(send(http,READ,dataPart(wire)),wire);var payload=result.path("payload");
+            assertThat(result.path("status").asText()).isEqualTo("SUCCEEDED");
+            assertThat(payload.at("/candidates/0/listingRef/sourceId").asText()).isEqualTo("101");
+            assertThat(payload.at("/candidates/0/matchTier").asText()).isEqualTo("EXACT_PREFERENCES");
+            assertThat(payload.at("/candidates/1/listingRef/sourceId").asText()).isEqualTo("102");
+            assertThat(payload.at("/candidates/1/matchTier").asText()).isEqualTo("RELAXED_PREFERENCES");
+            assertThat(payload.path("candidates").size()).isEqualTo(2);
+            java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation12-temporary-result.json"),payload.toString());
+            assertThat(workflowResult(send(http,READ,dataPart(wire)),wire).at("/payload/recommendationRef")).isEqualTo(payload.path("recommendationRef"));
+            assertWorkflowFailure(http,wire,WRONG_OPERATION,"PERMISSION_DENIED");
+            var zero=wire.deepCopy();zero.withObject("/payload/criteria").put("budgetUpperYuan","1");
+            var empty=workflowResult(send(http,READ,dataPart(zero)),zero);
+            assertThat(empty.at("/payload/outcome").asText()).isEqualTo("NO_CANDIDATES");
+            assertThat(empty.at("/payload/candidates").size()).isEqualTo(0);
+            // 此处是受控原匹配回执；跨域组合另用真实Customer SDK。
+            var formal=wire.deepCopy();var body=formal.withObject("/payload");
+            body.put("customerId","101");var runtime=body.withObject("/criteria");
+            com.bkanent.common.a2a.workflow.MatchingDemandRuntime.stamp(runtime,1,1,1);
+            var source=body.putObject("customerMatchSource").put("runId",signedRun).put("sessionId",signedSession);
+            source.putObject("projectRelation").put("relationId","100").put("expectedVersion","1").put("bindingRef","a".repeat(64));
+            var match=source.putObject("match").put("customerId","101").put("matchRecordId","match-"+UUID.randomUUID())
+                .put("observedAt",Instant.now().toString()).put("outcome","MATCHED")
+                .put("demandHash",com.bkanent.common.a2a.workflow.MatchingCandidateProjection.criteriaHash(runtime));
+            match.set("effectiveCriteria",runtime);match.set("matches",payload.get("candidates"));
+            var actual=workflowResult(send(http,READ,dataPart(formal)),formal);
+            assertThat(actual.at("/payload/candidates")).isEqualTo(payload.get("candidates"));
+            var forged=formal.deepCopy();forged.withObject("/payload").remove("customerMatchSource");
+            assertWorkflowFailure(http,forged,READ,"CONTEXT_CONFLICT");
+            var wrong=formal.deepCopy();wrong.withObject("/payload/customerMatchSource").put("runId","unrelated");
+            assertWorkflowFailure(http,wrong,READ,"CONTEXT_CONFLICT");
+            db.jdbc.update("UPDATE listing_info SET version=6,asking_price_yuan=3400000 WHERE id=101");
+            assertWorkflowFailure(http,formal,READ,"CONTEXT_CONFLICT");
+            System.out.println("COMPARISON12_SIGNED_LISTING_REAL_H2_CURRENT_HARD_SOFT_FORMAL_RECHECK_OK");
         });
     }
 
@@ -347,6 +422,8 @@ class ListingSnapshotWorkflowHttpTest {
         return prefix+AuthzCanonicalHash.bodyHash(input.getBytes(StandardCharsets.UTF_8));
     }
 
+    private boolean recommendationFixture=false;
+    private String signedRun=RUN_ID,signedSession="fixture-session";
     private void withHttp(HttpChecks checks) {
         var config = new MybatisConfiguration();
         config.setEnvironment(new Environment("snapshot-h2", new SpringManagedTransactionFactory(),
@@ -364,7 +441,7 @@ class ListingSnapshotWorkflowHttpTest {
         var loader = mock(SkillFileLoader.class);
         when(loader.loadAll()).thenReturn(List.of());
 
-        new ApplicationContextRunner()
+        var runner=new ApplicationContextRunner()
                 .withConfiguration(AutoConfigurations.of(LiveSkillAgentCardAutoConfiguration.class,
                         A2aServerHandlerAutoConfiguration.class))
                 .withUserConfiguration(ListingOfficialA2aAgent.class)
@@ -381,8 +458,14 @@ class ListingSnapshotWorkflowHttpTest {
                         "agent.a2a.authorization.authority-public-keys[" + AUTH_KEY_ID + "]="
                                 + ServiceIdentityCrypto.encodePublicKey(authority.getPublic()),
                         "agent.a2a.authorization.trusted-caller-public-keys[" + CALLER_KEY_ID + "]="
-                                + ServiceIdentityCrypto.encodePublicKey(caller.getPublic()))
-                .run(context -> {
+                                + ServiceIdentityCrypto.encodePublicKey(caller.getPublic()));
+        if(recommendationFixture){
+            var domain=db.newDomainService();
+            org.springframework.test.util.ReflectionTestUtils.setField(domain,"baseMapper",mapper);
+            var port=new com.bkanent.listing.source.ListingBuyerMatchSource(domain,db.jdbc,new ListingSourceProperties(),json);
+            runner=runner.withBean(ListingRecommendationService.class,()->new ListingRecommendationService(port,json));
+        }
+        runner.run(context -> {
                     assertThat(context).hasNotFailed();
                     var handler = context.getBean(JsonRpcA2aRequestHandler.class);
                     var executor = context.getBean(A2aContextExecutorProvider.class).getA2aServerExecutor();
@@ -480,7 +563,7 @@ class ListingSnapshotWorkflowHttpTest {
         String taskId = UUID.randomUUID().toString();
         String requestId = "rpc-" + taskId;
         var message = new Message.Builder().role(Message.Role.USER).messageId(UUID.randomUUID().toString())
-                .taskId(taskId).contextId("context-" + taskId).parts(List.of(parts)).build();
+                .taskId(taskId).contextId(recommendationFixture?signedSession:"context-"+taskId).parts(List.of(parts)).build();
         var params = new MessageSendParams(message,
                 new MessageSendConfiguration(List.of("application/json"), null, null, true), null);
         String body = Utils.OBJECT_MAPPER.writeValueAsString(new SendMessageRequest(requestId, params));
@@ -502,12 +585,13 @@ class ListingSnapshotWorkflowHttpTest {
         long now = Instant.now().getEpochSecond();
         String permissionHash = "a".repeat(64);
         var parent = AuthzSignature.sign(new AuthorizationContext(actor, 4, 2, permissionHash,
-                marketing ? List.of(READ, READ_ALL, WRONG_OPERATION,DRAFT) : List.of(READ, READ_ALL, WRONG_OPERATION), CALLER, "fixture-entry", RUN_ID, "fixture-session",
-                "b".repeat(64), permissionHash, nonce(), now, now + 300, now + 300, Map.of("BROKER", 41L),
+                recommendationFixture?List.of(READ,READ_ALL,WRONG_OPERATION,"customer.match.own","customer.read"):
+                marketing ? List.of(READ, READ_ALL, WRONG_OPERATION,DRAFT) : List.of(READ, READ_ALL, WRONG_OPERATION), CALLER, "fixture-entry", signedRun, signedSession,
+                "b".repeat(64), permissionHash, nonce(), now, now + 300, now + 300, recommendationFixture?Map.of("BROKER",41L,"COMPANY",50L):Map.of("BROKER", 41L),
                 AuthzContract.ALGORITHM, AUTH_KEY_ID, null), authority.getPrivate());
         var freshness = AuthzSignature.sign(new AuthzFreshness(actor, 4, 2, AuthorizationStatus.ACTIVE, permissionHash,
                 now, now + 30, parent.nonce(), AuthzContract.ALGORITHM, AUTH_KEY_ID, null), authority.getPrivate());
-        var binding = new DelegationBinding(CALLER, AUDIENCE, actor, List.of(operation), RUN_ID, taskId, requestId,
+        var binding = new DelegationBinding(CALLER, AUDIENCE, actor, List.of(operation), signedRun, taskId, requestId,
                 AuthzCanonicalHash.bodyHash(body.getBytes(StandardCharsets.UTF_8)), parent.policyDigest(),
                 nonce(), now, now + 25);
         var proof = AuthzSignature.sign(new CallerProof(CALLER, AUDIENCE, AuthzRpcOperation.VALIDATE_DELEGATION,

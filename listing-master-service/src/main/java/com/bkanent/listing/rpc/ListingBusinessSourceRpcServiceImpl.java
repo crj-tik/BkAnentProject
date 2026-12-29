@@ -222,6 +222,15 @@ public class ListingBusinessSourceRpcServiceImpl implements ListingBusinessSourc
                 () -> source.check(request.request()));
     }
 
+    @Override public boolean recommendationVersionsCurrent(com.bkanent.common.rag.RagAuthorizedListingRecommendationCheckRequest request,
+             RagAuthEnvelope authentication,AuthzResponse authorization){
+        if(request==null||authentication==null||!"agent-service".equals(authentication.callerService())
+                ||!authorizationProperties.isEnabled())throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
+        if(buyerMatchSource==null)throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+        return authorized(request,request.requestId(),request.authorizationEvidenceHash(),authentication,authorization,
+                ()->buyerMatchSource.recommendationVersionsCurrent(request.request(),()->identity.requireReader(null)));
+    }
+
     private <T> T authorized(Object request, String requestId, String authorizationEvidenceHash,
                              RagAuthEnvelope authentication, AuthzResponse authorization,
                              Supplier<T> action) {

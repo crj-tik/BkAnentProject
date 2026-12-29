@@ -1000,11 +1000,16 @@ class CustomerMatchingA2aTest {
             var transferOps=List.of("customer.read.all",com.bkanent.common.authz.CustomerBuyerProjectTransferTarget.TRANSFER);
             String projectSession="original-explicit-project",projectRun="project-match-first";ObjectNode explicit=request("1",true).put("workflowId",projectRun);
             explicit.withObject("/payload").putObject("runtime").put("expectedRevision",0);
+            if(Boolean.getBoolean("recommendation12.composed")){
+                var conditions=explicit.withObject("/payload/criteria");
+                conditions.putObject("exactLayout").put("bedrooms",3).put("livingRooms",2);
+                conditions.put("preferredLayout","南北通透");
+            }
             String binding;
             try(var scope=recordReadScope(authority,"123",41,50,viewScope)){binding=relations.get(100).bindingRef();}
             explicit.withObject("/payload").putObject("projectRelation").put("relationId","100").put("expectedVersion","1").put("bindingRef",binding);
             JsonNode selectedProject;
-            if(Boolean.getBoolean("customer43.composed")){
+            if(Boolean.getBoolean("customer43.composed")||Boolean.getBoolean("recommendation12.composed")){
                 var captured=new java.util.concurrent.atomic.AtomicReference<JsonNode>();
                 var runAndSession=new String[2];
                 java.util.function.Function<Map<String,Object>,JsonNode> actualProjectSdk=call->{
@@ -1022,6 +1027,16 @@ class CustomerMatchingA2aTest {
             }else selectedProject=sendOriginal(official,authority,agent,explicit,"customer.match.own",true,projectSession,"project-first-sdk");
             final String storedProjectRun=projectRun,storedProjectSession=projectSession;
             assertEquals("SUCCEEDED",selectedProject.path("status").asText(),selectedProject.toString());
+            if(Boolean.getBoolean("recommendation12.composed")){
+                try(var owner=recordReadScope(authority,"123",41,50,viewScope)){
+                    var current=records.readCurrent(storedProjectRun,storedProjectSession);
+                    assertEquals(selectedProject.path("payload"),current);
+                    assertEquals("RELAXED_PREFERENCES",current.at("/matches/0/matchTier").asText());
+                    assertTrue(current.at("/matches/0/matchReason").asText().contains("放宽软偏好"));
+                    Files.writeString(Path.of("target/recommendation12-customer-record.json"),current.toString());
+                    System.out.println("COMPARISON12_CUSTOMER_CURRENT_PROJECT_REAL_RECORD_OK");
+                }
+            }
             var projectRef=com.bkanent.common.a2a.workflow.MatchingDemandRuntime.reference(selectedProject.at("/payload/effectiveCriteria"));
             var projectClose=endRequest(projectRun,UUID.randomUUID().toString(),projectRef);
             var savedProject=sendOriginal(official,authority,agent,projectClose,"customer.update.own",false,projectSession,"project-close-sdk");
@@ -1064,7 +1079,7 @@ class CustomerMatchingA2aTest {
                         System.out.println("CUSTOMER45_SYNTHETIC_HTTP_ITEM="+item);
                     }
                     assertEquals(selectedProject.at("/payload/matchRecordId"),item.get("recordId"));assertEquals("123",item.path("originalActor").asText());
-                    assertEquals(2,item.path("formalDemand").size());assertEquals(item.path("effectiveCriteria"),item.path("formalDemand"));
+                    assertEquals(Boolean.getBoolean("recommendation12.composed")?4:2,item.path("formalDemand").size());assertEquals(item.path("effectiveCriteria"),item.path("formalDemand"));
                     assertFalse(item.has("sourceSessionId"));assertFalse(item.has("sourceRunId"));
                     assertFalse(item.has("provenanceRefs"));assertFalse(item.path("formalDemand").has("intention"));
                     assertThrows(AuthzException.class,()->records.readProjectHistory(101,null,10));

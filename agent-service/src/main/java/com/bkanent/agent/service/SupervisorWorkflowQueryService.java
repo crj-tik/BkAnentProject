@@ -25,6 +25,8 @@ public class SupervisorWorkflowQueryService {
     private final AgentPermissionService agentPermissionService;
     private final ObjectMapper objectMapper;
     private OriginalAuthorizationStopProjection authorizationStops;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private com.bkanent.agent.studio.StudioListingReader recommendationSources;
     @org.springframework.beans.factory.annotation.Autowired
     void setAuthorizationStops(OriginalAuthorizationStopProjection projection) { this.authorizationStops = projection; }
 
@@ -61,6 +63,25 @@ public class SupervisorWorkflowQueryService {
                 .map(state -> memoryStoreClient.listArtifactsByTask(taskId, state.sessionId()))
                 .stream()
                 .flatMap(List::stream)
+                .filter(item->{
+                    if(!"listing.recommendation".equals(item.meta().artifactType()))return true;
+                    // 旧工作归属不自动授予推荐读取。
+                    try{
+                        if(!"listing-agent".equals(item.meta().agentId())||item.meta().metadata()==null
+                                ||!Boolean.TRUE.equals(item.meta().metadata().get("verifiedRecommendation")))return false;
+                        var content=objectMapper.valueToTree(item.content());
+                        agentPermissionService.assertCanReadRecommendation(userId,content.has("customerMatchSource"));
+                        if(content.has("customerMatchSource"))return true; // 仅原账指针，正文另核。
+                        if(recommendationSources==null||!content.path("candidates").isArray())return false;
+                        var refs=new java.util.ArrayList<com.bkanent.common.listing.ListingSourceVersionRef>();
+                        for(var candidate:content.path("candidates")){
+                            var ref=candidate.path("listingRef");
+                            refs.add(new com.bkanent.common.listing.ListingSourceVersionRef(new com.bkanent.common.listing.ListingRef(
+                                    ref.path("sourceSystem").asText(),ref.path("sourceId").asText()),candidate.path("listingVersion").textValue()));
+                        }
+                        return recommendationSources.recommendationVersionsCurrent(userId,refs);
+                    }catch(RuntimeException denied){return false;}
+                })
                 .map(this::toView)
                 .toList();
     }

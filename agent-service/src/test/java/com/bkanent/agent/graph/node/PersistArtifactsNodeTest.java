@@ -21,6 +21,20 @@ import static org.mockito.Mockito.inOrder;
 
 class PersistArtifactsNodeTest {
 
+    @Test void recommendationOnlyPersistsVerifiedProjectionAndReusesSameSourceReceipt(){
+        var store=mock(TaskArtifactStore.class);var events=mock(SessionStreamService.class);
+        var node=new PersistArtifactsNode(store,events);
+        var receipt=new AgentTaskInvokeResponse("session","rec-1","listing-agent","COMPLETED",
+                Map.of("contentType","listing.recommendation","outcome","NO_CANDIDATES"),List.of(),List.of(),"done","trace");
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,()->node.persistSingle("run","session","listing-agent","1","trace",receipt));
+        when(store.findBySourceArtifactId("run","session","listing-agent","a2a-task:rec-1")).thenReturn(Optional.empty(),Optional.of("saved"));
+        when(store.save(any(),any(),any(),any(),any(),any(),any(),any())).thenReturn("saved");
+        var metadata=Map.<String,Object>of("verifiedRecommendation",true);
+        assertThat(node.persistSingle("run","session","listing-agent","1","trace",receipt,metadata)).containsExactly("saved");
+        assertThat(node.persistSingle("run","session","listing-agent","1","trace",receipt,metadata)).containsExactly("saved");
+        verify(store).save(eq("run"),eq("session"),eq("listing-agent"),eq("listing.recommendation"),eq(1),any(),any(),eq("trace"));
+    }
+
     @Test
     void completedPrimaryRecoveryCreatesMissingDerivedArtifactWithCallMetadata() {
         TaskArtifactStore store = mock(TaskArtifactStore.class);

@@ -23,7 +23,9 @@ public final class CustomerProjectMatchScope {
         // 仅本次完整明确条件：不借旧会话、整档、历史重开或其他项目的任何偏好。
         if(body.has("useArchive")||body.has("historySelection")||body.has("regionMentions")
                 ||body.has("runtime")&&(body.path("runtime").size()!=1||body.at("/runtime/expectedRevision").asLong(-1)!=0)
-                ||!criteria.isObject()||criteria.size()!=2||!MatchingHardCriteria.missing(criteria).isEmpty())throw invalid();
+                ||!criteria.isObject()||!MatchingHardCriteria.missing(criteria).isEmpty()
+                ||!java.util.Set.of("regionRefs","budgetUpperYuan","exactLayout","preferredLayout","preferredArea").containsAll(
+                        java.util.stream.StreamSupport.stream(java.util.Spliterators.spliteratorUnknownSize(criteria.fieldNames(),0),false).toList()))throw invalid();
         var regions=criteria.path("regionRefs");var unique=new java.util.HashSet<String>();
         if(regions.size()>20)throw invalid();
         for(var region:regions)if(!region.isTextual()||!region.textValue().matches("[0-9]{6}")||!unique.add(region.textValue()))throw invalid();

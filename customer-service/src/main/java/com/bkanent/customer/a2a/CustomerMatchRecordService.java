@@ -243,7 +243,18 @@ public class CustomerMatchRecordService implements CustomerMatchingWorkflowHandl
         var row=find(context.actorId(),run,session);
         if(row==null||context.companyId()==null||row.company()!=context.companyId())throw denied();
         if(management.requireMatchRecordRole(row.customer())!=row.roleVersion())throw conflict();
-        check(row,true,run);
+        var bindings=jdbc.query("SELECT relation_id,relation_version,project_key,binding_ref FROM customer_project_match_binding WHERE record_id=?",
+                (rs,n)->new Object[]{rs.getLong(1),rs.getLong(2),rs.getString(3),rs.getString(4)},row.id());
+        if(bindings.size()>1)throw conflict();
+        com.bkanent.customer.service.CustomerProjectMatchScope.Stamp project=null;
+        if(!bindings.isEmpty()){
+            if(projects==null)throw denied();
+            var binding=bindings.get(0);project=projects.read((Long)binding[0]);
+            if(project.source()!=row.customer()||project.version()!=(Long)binding[1]||!project.projectKey().equals(binding[2])
+                    ||!project.binding().equals(binding[3]))throw conflict();
+        }
+        check(row,true,run,false,project==null?null:project.projectKey());
+        if(project!=null&&!project.equals(projects.read(project.relation())))throw conflict();
         if(management.requireMatchRecordRole(row.customer())!=row.roleVersion())throw conflict();
         AuthzRequestScope.requireCurrent();
         return row.result();
@@ -393,15 +404,7 @@ public class CustomerMatchRecordService implements CustomerMatchingWorkflowHandl
         contracts.validateResponse("customer-agent","customer.listings.match","1.0",envelope);
     }
     private String criteriaHash(JsonNode criteria){
-        return AuthzCanonicalHash.bodyHash(canonical(criteria).toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
-    }
-    private JsonNode canonical(JsonNode node){
-        if(node.isObject()){
-            var out=json.createObjectNode();var keys=new java.util.TreeSet<String>();node.fieldNames().forEachRemaining(keys::add);
-            for(String key:keys)out.set(key,canonical(node.get(key)));return out;
-        }
-        if(node.isArray()){var out=json.createArrayNode();node.forEach(value->out.add(canonical(value)));return out;}
-        return node;
+        return com.bkanent.common.a2a.workflow.MatchingCandidateProjection.criteriaHash(criteria);
     }
     private JsonNode parse(String raw){try{return json.readTree(raw);}catch(Exception invalid){throw conflict();}}
     private static void requireId(String id){if(id==null||!id.matches("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}"))throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);}

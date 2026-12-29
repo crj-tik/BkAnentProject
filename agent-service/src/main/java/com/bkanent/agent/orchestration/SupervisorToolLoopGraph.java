@@ -750,14 +750,39 @@ public class SupervisorToolLoopGraph {
             if (invocation == null || !"COMPLETED".equals(invocation.status())) continue;
         if (artifacts != null && invocation.capabilityId().startsWith("a2a:")) {
                 Map<?, ?> payload = store.read(invocation.result(), Map.class);
-                if (payload.get("agentId") instanceof String agentId && !agentId.isBlank()) {
+                if(CustomerMatchRunProjection.CAPABILITY.equals(invocation.capabilityId())
+                        &&payload.get("recommendation") instanceof Map<?,?> raw){
+                    var content=mapper.convertValue(raw,new com.fasterxml.jackson.core.type.TypeReference<Map<String,Object>>(){});
+                    var recommendation=mapper.valueToTree(content);
+                    var ref=recommendation.at("/recommendationRef/artifactId").textValue();
+                    if(!SupervisorRecommendationService.TYPE.equals(content.get("contentType"))||ref==null
+                            ||!ref.matches("rec-[a-f0-9-]{36}"))throw new IllegalArgumentException("INVALID_RECOMMENDATION_ARTIFACT");
+                    var response=new AgentTaskInvokeResponse(state.sessionId,ref,"listing-agent","COMPLETED",content,
+                            List.of(),List.of(),"已保存本次正式买方推荐引用。",state.traceId);
+                    var ids=artifacts.persistSingle(state.runId,state.sessionId,"listing-agent",state.userId,state.traceId,response,
+                            recommendationMetadata(state,invocation));
+                    for(String id:ids)if(!state.artifactIds.contains(id))state.artifactIds.add(id);
+                } else if (payload.get("agentId") instanceof String agentId && !agentId.isBlank()) {
                     AgentTaskInvokeResponse response = mapper.convertValue(payload, AgentTaskInvokeResponse.class);
+                    boolean recommendation=response.structuredOutput()!=null&&SupervisorRecommendationService.TYPE.equals(response.structuredOutput().get("contentType"));
+                    if(recommendation&&(!"a2a:listing-agent".equals(invocation.capabilityId())
+                            ||state.pendingCalls.stream().noneMatch(call->call.id().equals(invocation.callId())
+                                &&store.read(call.arguments(),Map.class).keySet().equals(java.util.Set.of("prepareRecommendation")))))
+                        throw new IllegalArgumentException("UNVERIFIED_RECOMMENDATION_ARTIFACT");
                     var ids = artifacts.persistSingle(state.runId, state.sessionId, agentId, state.userId, state.traceId, response,
-                            callMetadata(state, invocation));
+                            recommendation?recommendationMetadata(state,invocation):callMetadata(state, invocation));
                     for (String id : ids) if (!state.artifactIds.contains(id)) state.artifactIds.add(id);
                 }
             }
-            publish(state, "tool.completed", Map.of("capabilityId", invocation.capabilityId(), "callId", result.id(), "result", result.responseData()));
+            String safeResult=result.responseData();
+            if(CustomerMatchRunProjection.CAPABILITY.equals(invocation.capabilityId())){
+                var view=store.read(invocation.result(),Map.class);
+                if(view.containsKey("recommendation")){
+                    var summary=new LinkedHashMap<>(view);summary.remove("recommendation");summary.put("recommendationStatus","READY");
+                    safeResult=store.json(summary);
+                }
+            }
+            publish(state, "tool.completed", Map.of("capabilityId", invocation.capabilityId(), "callId", result.id(), "result", safeResult));
         }
     }
 
@@ -918,7 +943,13 @@ public class SupervisorToolLoopGraph {
         var matching = store.find(state.runId,CustomerMatchRunProjection.callId(state));
         if (matching != null && matching.result() != null && "COMPLETED".equals(matching.status())
                 && CustomerMatchRunProjection.CAPABILITY.equals(matching.capabilityId())) {
-            try { return mapper.readTree(matching.result()); }
+            try {
+                var view=mapper.readTree(matching.result());
+                // 原工作状态与事件仍只展示摘要，精确客户推荐来源留在受权作品。
+                if(view instanceof com.fasterxml.jackson.databind.node.ObjectNode object&&object.remove("recommendation")!=null)
+                    object.put("recommendationStatus","READY");
+                return view;
+            }
             catch (com.fasterxml.jackson.core.JsonProcessingException invalid) { /* 无可信结构结果。 */ }
         }
         return mapper.createObjectNode().put("outcome","FAILED")
@@ -967,6 +998,11 @@ public class SupervisorToolLoopGraph {
             org.slf4j.LoggerFactory.getLogger(getClass()).warn("Event delivery failed; durable call result retained for {}", state.runId);
         }
     }
+    private Map<String,Object> recommendationMetadata(ToolLoopState state,OrchestrationStore.Invocation invocation){
+        var metadata=new LinkedHashMap<>(callMetadata(state,invocation));
+        metadata.put("verifiedRecommendation",true);return metadata;
+    }
+
     private Map<String, Object> callMetadata(ToolLoopState state, OrchestrationStore.Invocation invocation) {
         Map<String, Object> metadata = new LinkedHashMap<>();
         metadata.put("mode", state.mode); metadata.put("runnerVersion", state.runnerVersion);

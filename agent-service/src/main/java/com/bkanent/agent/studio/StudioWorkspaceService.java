@@ -308,12 +308,16 @@ public class StudioWorkspaceService {
                             var selection=json.object(body.get("matchingProject"));
                             if(!selection.keySet().equals(Set.of("relationId","expectedVersion","bindingRef","criteria")))throw StudioException.invalid("楼盘关系选择不完整");
                             var criteria=json.object(selection.get("criteria"));
-                            if(!criteria.keySet().equals(Set.of("regionRefs","budgetUpperYuan"))
+                            if(!Set.of("regionRefs","budgetUpperYuan","exactLayout","preferredLayout","preferredArea").containsAll(criteria.keySet())
                                     ||!(criteria.get("regionRefs") instanceof List<?> codes)||codes.isEmpty()||codes.size()>20
                                     ||codes.stream().anyMatch(v->!(v instanceof String code)||!code.matches("[0-9]{6}"))
                                     ||Set.copyOf(codes).size()!=codes.size()
                                     ||!(criteria.get("budgetUpperYuan") instanceof String price)||!price.matches("(?:[1-9][0-9]{0,13}(?:[.][0-9]{1,2})?|0[.](?:0[1-9]|[1-9][0-9]?))"))
                                 throw StudioException.invalid("请提供本楼盘明确行政区编码和人民币元预算上限");
+                            try{
+                                var supplied=new com.fasterxml.jackson.databind.ObjectMapper().valueToTree(criteria);
+                                com.bkanent.common.a2a.workflow.MatchingHardCriteria.normalizePartial(new com.fasterxml.jackson.databind.ObjectMapper(),supplied);
+                            }catch(RuntimeException invalid){throw StudioException.invalid("当前项目条件格式不正确");}
                             var target=new LinkedHashMap<String,Object>(selection);target.remove("criteria");
                             if(!json.required(target.get("relationId"),"楼盘关系",19).matches("[1-9][0-9]{0,18}")
                                     ||!json.required(target.get("expectedVersion"),"关系版本",19).matches("[1-9][0-9]{0,18}")

@@ -69,6 +69,43 @@ class SupervisorCapabilityCatalogTest {
         verifyNoInteractions(execution);
     }
 
+    @Test void partialListingPublicationExposesOnlyTemporaryRecommendationArguments() throws Exception {
+        var json=new ObjectMapper();
+        var contracts=new com.bkanent.common.a2a.workflow.WorkflowContractRegistry();
+        String action=SupervisorRecommendationService.ACTION;
+        var ext=Map.of("uri",com.bkanent.common.a2a.workflow.WorkflowContractRegistry.COMPARISON_EXTENSION,
+                "params",Map.of("availability","PARTIAL","readyActions",List.of(action),
+                        "fingerprints",Map.of(action,contracts.fingerprint("listing-agent",action,"1.0"))));
+        var card=new com.bkanent.common.agent.AgentCard("listing-agent","listing","房源","1",
+                List.of(),List.of("listing"),false,true,"http://listing/a2a",
+                List.of("text"),List.of("application/json"),List.of(),Map.of("extensions",List.of(ext)),"JSONRPC","0.2.5");
+        var descriptor=new com.bkanent.agent.registry.RegisteredAgentDescriptor("listing-agent","http://listing",
+                "/.well-known/agent.json","/a2a",com.bkanent.agent.registry.AgentRuntimeType.ALIBABA_A2A,
+                com.bkanent.agent.registry.AgentDescriptorSource.DISCOVERED_CARD,card,Map.of());
+        when(agents.listDescriptors()).thenReturn(List.of(descriptor));
+        when(agents.getByAgentId("listing-agent")).thenReturn(java.util.Optional.of(descriptor));
+        when(permissions.canInvokeChildAgent("1",descriptor)).thenReturn(true);
+        var recommendations=mock(SupervisorRecommendationService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(catalog,"recommendations",recommendations);
+        var capability=catalog.snapshot("1",false).get("a2a:listing-agent");
+        var schema=capability.callback().getToolDefinition().inputSchema();
+        assertThat(schema).contains("prepareRecommendation","preferredArea").doesNotContain("customerMatchSource","provenanceRefs");
+        var validator=com.networknt.schema.JsonSchemaFactory.getInstance(com.networknt.schema.SpecVersion.VersionFlag.V202012)
+                .getSchema(json.readTree(schema));
+        var args=Map.<String,Object>of("prepareRecommendation",Map.of("budgetUpperYuan","3500000.00","regionRefs",List.of("440106")));
+        assertThat(validator.validate(json.valueToTree(args))).isEmpty();
+        assertThat(validator.validate(json.readTree("{\"prepareRecommendation\":{\"budgetUpperYuan\":\"1\",\"regionRefs\":[\"440106\"],\"customerId\":\"1\"}}"))).isNotEmpty();
+        catalog.validateArguments(capability,args);
+        when(recommendations.temporary(any(),eq("r"),eq("s"),eq("c"),eq("1"),eq("t"))).thenReturn(
+                new com.bkanent.common.agent.AgentTaskInvokeResponse("s","rec","listing-agent","COMPLETED",
+                        Map.of("contentType","listing.recommendation"),List.of(),List.of(),"done","t"));
+        var context=new ToolContext(Map.of("userId","1","runId","r","sessionId","s","callId","c","traceId","t"));
+        assertThat(json.readTree(capability.callback().call(json.writeValueAsString(args),context)).at("/structuredOutput/contentType").asText()).isEqualTo("listing.recommendation");
+        assertThatThrownBy(()->catalog.validateArguments(capability,Map.of("prepareRecommendation",Map.of(),"customerMatchSource",Map.of())))
+                .hasMessage("RECOMMENDATION_NOT_AVAILABLE");
+        verifyNoInteractions(execution);
+    }
+
     @Test
     void platformAgentRequiresExplicitCapabilityAndIgnoresConflictingContext() {
         var card = new com.bkanent.common.agent.AgentCard("platform-operations-agent", "platform-operations", "平台经营", "1",

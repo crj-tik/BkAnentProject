@@ -80,36 +80,17 @@ public final class CustomerMatchingCandidateService implements CustomerMatchingW
     }
     private record RegionBatch(String region,List<ListingSourceSnapshot> rows){}
     private static void requireHard(ListingSourceSnapshot snapshot,String region,JsonNode criteria){
-        if(snapshot==null||!"legacy-local".equals(snapshot.listingRef().sourceSystem())||!"ON_SALE".equals(snapshot.facts().attributes().get("status"))
-                ||!snapshot.revision().matches("listing-v[0-9]{1,19}")||!region.equals(snapshot.facts().attributes().get("districtCode")))
-            throw unavailable();
-        var money=snapshot.facts().totalPrice();
-        if(money==null||money.unit()!=ListingMoney.Unit.YUAN||!"CNY".equals(money.currency())
-                ||!MatchingHardCriteria.accepts(criteria,region,new BigDecimal(money.amount()),MatchingHardCriteria.parseLayout(snapshot.facts().attributes().get("layout"))))
-            throw unavailable();
+        try{com.bkanent.common.a2a.workflow.MatchingCandidateProjection.requireHard(snapshot,region,criteria);}
+        catch(IllegalArgumentException bad){throw unavailable();}
     }
     /** 真源快照及仅基于本轮硬条件、实际数值的理由；供下一项软排序/正式记录消费。 */
     public record Candidate(ListingSourceSnapshot snapshot,String hardReason) {
         public ObjectNode item(ObjectMapper json){
-            var facts=snapshot.facts();var attrs=facts.attributes();
-            var result=json.createObjectNode().put("listingVersion",snapshot.revision()).put("observedAt",snapshot.observedAt().toString())
-                    .put("listingStatus","ON_SALE").put("regionRef",attrs.get("districtCode")).put("matchReason",hardReason);
-            result.putObject("listingRef").put("sourceSystem",snapshot.listingRef().sourceSystem()).put("sourceId",snapshot.listingRef().sourceId());
-            var summary=result.putObject("summary");
-            nullable(summary,"title",facts.title());nullable(summary,"address",attrs.get("address"));nullable(summary,"layout",attrs.get("layout"));
-            nullable(summary,"areaSquareMetres",facts.areaSquareMetres());summary.put("askingPriceYuan",facts.totalPrice().amount());
-            var layout=MatchingHardCriteria.parseLayout(attrs.get("layout"));if(layout.present())result.set("layoutFacts",layout.toJson(json));
-            return result;
+            return com.bkanent.common.a2a.workflow.MatchingCandidateProjection.item(json,snapshot,hardReason);
         }
-        private static void nullable(ObjectNode o,String key,String value){if(value==null)o.putNull(key);else o.put(key,value);}
     }
     public static Candidate candidate(ListingSourceSnapshot snap,JsonNode criteria){
-        var attrs=snap.facts().attributes();String reason="区域 "+attrs.get("districtCode")+"；当前挂牌价 "+snap.facts().totalPrice().amount()
-                +" 元，不超过预算上限 "+criteria.path("budgetUpperYuan").textValue()+" 元";
-        var wanted=criteria.path("exactLayout");
-        if(wanted.has("bedrooms"))reason+="；"+wanted.path("bedrooms").intValue()+" 房符合明确要求";
-        if(wanted.has("livingRooms"))reason+="；"+wanted.path("livingRooms").intValue()+" 厅符合明确要求";
-        return new Candidate(snap,reason);
+        return new Candidate(snap,com.bkanent.common.a2a.workflow.MatchingCandidateProjection.hardReason(snap,criteria));
     }
     /** 仅已通过硬条件及末时真实复查的候选参与；无真实评分源不生成数值。 */
     public static Prepared rank(List<Candidate> ready,JsonNode criteria){

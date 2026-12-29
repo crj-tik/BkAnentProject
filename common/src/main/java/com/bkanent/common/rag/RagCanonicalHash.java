@@ -32,7 +32,7 @@ public final class RagCanonicalHash {
             RagContextAuthorizedMarketingCandidatesRequest.class, RagContextAuthorizedMarketingCandidateCheckRequest.class,
             RagContextAuthorizedMarketingCaseAlternativesRequest.class,
             RagContextAuthorizedListingBusinessBatchReadRequest.class, RagContextAuthorizedBuyerMatchReadRequest.class, RagAuthorizedBuyerMatchRecordCheck.class,
-            RagAuthorizedListingBusinessCheckRequest.class,
+            RagAuthorizedListingBusinessCheckRequest.class, RagAuthorizedListingRecommendationCheckRequest.class,
             RagContextAuthorizedListingReadRequest.class, RagAuthorizedListingAssetWriteRequest.class,
             RagContextAuthorizedListingAssetWriteRequest.class,
             RagListingIndexRequest.class, MemoryRagSearchRequest.class,
@@ -46,7 +46,7 @@ public final class RagCanonicalHash {
             RagListingSearchRequest.class, RagListingReadRequest.class, RagAuthorizedListingReadRequest.class,
             RagAuthorizedListingBusinessSearchRequest.class, RagAuthorizedListingBusinessBatchReadRequest.class,
             RagContextAuthorizedMarketingCandidatesRequest.class,
-            RagAuthorizedListingBusinessCheckRequest.class,
+            RagAuthorizedListingBusinessCheckRequest.class, RagAuthorizedListingRecommendationCheckRequest.class,
             RagContextAuthorizedListingReadRequest.class, RagAuthorizedListingAssetWriteRequest.class,
             RagContextAuthorizedListingAssetWriteRequest.class, RagListingIndexRequest.class, MemoryRagSearchRequest.class,
             RagCandidateAuthorizationRequest.class, RagCandidateReference.class, A2aBeaconBinding.class,
@@ -246,6 +246,10 @@ public final class RagCanonicalHash {
                     com.bkanent.common.authz.AuthzCanonicalHash.signedContextHash(
                             authorizedRead.authorizationContext()),
                     com.bkanent.common.authz.AuthzCanonicalHash.signedFreshnessHash(authorizedRead.freshness())), false));
+        }
+        if(request instanceof RagAuthorizedListingRecommendationCheckRequest check){
+            return hash(encode("rag.authorized-listing-recommendation-check.v1",Arrays.asList(check.contractVersion(),
+                    check.requestId(),check.request(),check.authorizationEvidenceHash()),false));
         }
         if (request instanceof RagAuthorizedListingBusinessCheckRequest authorizedCheck) {
             return hash(encode("rag.authorized-listing-business-check.v1", Arrays.asList(

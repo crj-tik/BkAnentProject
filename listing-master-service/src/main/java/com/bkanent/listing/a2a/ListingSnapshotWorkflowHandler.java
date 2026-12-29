@@ -37,6 +37,8 @@ public final class ListingSnapshotWorkflowHandler implements A2aTerminalAction {
 
     private final ListingBusinessSourceService source;
     private final ObjectMapper mapper;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private ListingRecommendationService recommendations;
     private final WorkflowContractRegistry contracts = new WorkflowContractRegistry();
 
     public ListingSnapshotWorkflowHandler(ListingBusinessSourceService source, ObjectMapper mapper) {
@@ -56,7 +58,7 @@ public final class ListingSnapshotWorkflowHandler implements A2aTerminalAction {
 
         JsonNode request = mapper.valueToTree(data.getData());
         String action = request.path("action").textValue();
-        if (contracts.isComparisonAction(action)) return comparisonRequest(request, action);
+        if (contracts.isComparisonAction(action)) return comparisonRequest(request, action, context.getContextId());
         // 新动作单独路由；旧在售请求不接受交易用途字段，也不回交易证据。
         if (TRADE_CHECK.equals(request.path("action").textValue())) return checkTradeSource(request, false);
         if (CASE_ALTERNATIVES.equals(request.path("action").textValue())) return checkTradeSource(request, true);
@@ -96,7 +98,7 @@ public final class ListingSnapshotWorkflowHandler implements A2aTerminalAction {
         return result;
     }
 
-    private JsonNode comparisonRequest(JsonNode request, String action) {
+    private JsonNode comparisonRequest(JsonNode request, String action,String session) {
         try {
             contracts.validateRequest(AGENT, action, VERSION, request);
         } catch (IllegalArgumentException invalid) {
@@ -111,6 +113,14 @@ public final class ListingSnapshotWorkflowHandler implements A2aTerminalAction {
         var lease = A2aCredentialContext.required();
         if (!lease.versioned() || !request.path("workflowId").textValue().equals(lease.authorizationContext().runId())) {
             fail(result, "CONTEXT_CONFLICT", "工作流与委托上下文不一致", "NONE");
+        } else if(ListingRecommendationService.ACTION.equals(action)&&recommendations!=null){
+            try{
+                var payload=recommendations.prepare(session,request);
+                result.put("status","SUCCEEDED").set("payload",payload);
+            }catch(AuthzException denied){fail(result,denied.code().name(),"当前推荐来源或权限无法使用","NONE");}
+            catch(RagException denied){fail(result,denied.code().name(),"当前房源来源无法核实","NONE");}
+            catch(IllegalArgumentException invalid){fail(result,"INVALID_ARGUMENT","推荐条件或来源不一致","NONE");}
+            catch(RuntimeException unavailable){fail(result,"DEPENDENCY_UNAVAILABLE","未取得完整可核实的候选","SAFE_RETRY");}
         } else {
             fail(result, "COMPARISON_ACTION_NOT_READY", "动作契约已登记，业务办理尚未开放", "NONE");
         }

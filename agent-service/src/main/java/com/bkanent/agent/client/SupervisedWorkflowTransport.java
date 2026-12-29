@@ -32,6 +32,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
@@ -168,6 +169,20 @@ public class SupervisedWorkflowTransport {
         if(entry==null||entry.executionBinding()==null||!List.of(operation).equals(entry.session().context().allowedOperations()))
             throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
         return exchange(CUSTOMER,operation,sdkTaskId,sessionId,envelope,null,true);
+    }
+
+    public boolean recommendationConfigured(){
+        return authorization.isEnabled()&&listingUri!=null&&hostnameVerificationEnabled();
+    }
+    public JsonNode exchangeListingRecommendation(String task,String sessionId,JsonNode envelope){
+        var entry=AgentAuthorizationScope.current();
+        if(entry==null)throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
+        entry.requireRunAssociation();
+        var context=entry.session().context();
+        String operation=context.allowedOperations().contains("listing.read.all")?"listing.read.all":"listing.read";
+        entry.session().requirePermission(operation);
+        contracts.validateRequest(LISTING,"listing.recommendation.prepare",VERSION,envelope);
+        return exchange(LISTING,operation,task,sessionId,envelope);
     }
 
     public boolean customerMatchingConfigured(){
@@ -405,7 +420,7 @@ public class SupervisedWorkflowTransport {
         Route route = publication ? requirePublicationRoute(action, kind, operation, outbound)
                 : requireRoute(targetAgent, action, kind, operation);
         contracts.validateOutbound(targetAgent, action, WorkflowContractRegistry.supervisedVersion(targetAgent, action, outbound), outbound);
-        if (!(CUSTOMER.equals(targetAgent)?customerMatchingConfigured():(publication || isDraftImageAdjustment(action) || isTradeReviewRead(action) || isTradeReviewDecision(action) || TRADE_SALE_CONVERSIONS.equals(action) || SALE_SHOWCASE_CREATE.equals(action) || TRADE_CONVERSION_SUBMIT.equals(action) || TRADE_CONVERSION_IMAGE_SUBMIT.equals(action)
+        if (!("listing.recommendation.prepare".equals(action)?recommendationConfigured():CUSTOMER.equals(targetAgent)?customerMatchingConfigured():(publication || isDraftImageAdjustment(action) || isTradeReviewRead(action) || isTradeReviewDecision(action) || TRADE_SALE_CONVERSIONS.equals(action) || SALE_SHOWCASE_CREATE.equals(action) || TRADE_CONVERSION_SUBMIT.equals(action) || TRADE_CONVERSION_IMAGE_SUBMIT.equals(action)
                 || TRADE_CONVERSION_GROUP_SUBMIT.equals(action)
                 ? marketingConfigured() : configured()))) {
             throw new TransportException();
@@ -517,6 +532,8 @@ public class SupervisedWorkflowTransport {
                 &&("customer.match.own".equals(operation)||"customer.match.all".equals(operation))){
             return new Route(customerUri,"customer-service");
         }
+        if(LISTING.equals(target)&&"listing.recommendation.prepare".equals(action)&&"REQUEST".equals(kind)
+                &&Set.of("listing.read","listing.read.all").contains(operation))return new Route(listingUri,"listing-master-service");
         if (LISTING.equals(target) && ("listing.snapshot.read".equals(action) || TRADE_LISTING_CHECK.equals(action) || CASE_ALTERNATIVES.equals(action)) && "REQUEST".equals(kind)
                 && "listing.read".equals(operation)) {
             return new Route(listingUri, "listing-master-service");

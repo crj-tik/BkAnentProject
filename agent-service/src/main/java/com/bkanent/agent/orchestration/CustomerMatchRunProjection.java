@@ -37,6 +37,8 @@ public final class CustomerMatchRunProjection {
     @org.springframework.beans.factory.annotation.Autowired(required=false)
     private com.bkanent.agent.memory.SupervisorMemoryLifecycle historyMemory;
     private CustomerMatchRevisionInputStore revisions;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private SupervisorRecommendationService recommendations;
     @org.springframework.beans.factory.annotation.Autowired
     public void bindRevisionStore(CustomerMatchRevisionInputStore store){this.revisions=store;}
 
@@ -177,7 +179,13 @@ public final class CustomerMatchRunProjection {
                 waits.remember(state,outbound,sdkTask,result);
             }
         }
-        return summary(result);
+        var projected=summary(result);
+        if(recommendations!=null&&"SUCCEEDED".equals(result.path("status").textValue())
+                &&outbound.at("/payload/projectRelation").isObject()&&outbound.at("/payload/runtime").isObject()){
+            try{projected.set("recommendation",recommendations.formal(state,outbound,result));}
+            catch(RuntimeException notReady){projected.put("recommendationStatus","UNAVAILABLE");}
+        }
+        return projected;
     }
 
     private ObjectNode summary(JsonNode result) {

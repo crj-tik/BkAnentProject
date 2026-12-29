@@ -330,7 +330,17 @@ public class SupervisorToolLoopGraphTest {
         var context=mock(AuthorizationContext.class);
         when(entry.session()).thenReturn(authSession);when(authSession.context()).thenReturn(context);
         when(entry.requireActor(null)).thenReturn("123");
-        when(context.allowedOperations()).thenReturn(List.of("customer.match.own","listing.read"));
+        when(context.allowedOperations()).thenReturn(List.of("customer.match.own","listing.read","customer.read"));
+        boolean recommendation12=projectBinding!=null&&Boolean.getBoolean("recommendation12.composed");
+        if(recommendation12){
+            when(context.businessIdentities()).thenReturn(Map.of("BROKER",41L,"COMPANY",50L));when(context.companyId()).thenReturn(50L);
+            org.springframework.test.util.ReflectionTestUtils.setField(matchProjection,"recommendations",new SupervisorRecommendationService(transport,mapper));
+            when(transport.exchangeListingRecommendation(anyString(),anyString(),any())).thenAnswer(inv->{
+                return (com.fasterxml.jackson.databind.JsonNode)Class.forName("com.bkanent.listing.a2a.ListingSnapshotWorkflowHttpTest")
+                        .getMethod("recommendation12ActualSdk",com.fasterxml.jackson.databind.JsonNode.class,String.class)
+                        .invoke(null,inv.getArgument(2),inv.getArgument(1));
+            });
+        }
         var activeRun=new java.util.concurrent.atomic.AtomicReference<String>();
         var activeSession=new java.util.concurrent.atomic.AtomicReference<String>();
         var scenario=new java.util.concurrent.atomic.AtomicReference<String>();
@@ -411,8 +421,33 @@ public class SupervisorToolLoopGraphTest {
             org.springframework.test.util.ReflectionTestUtils.invokeMethod(commands,"bindDemandClosures",closure);
             when(transport.exchangeCustomerDemandFinalize(anyString(),anyString(),any(),eq("customer.update.own"))).thenAnswer(inv->bridge.apply(
                     Map.of("scenario","finalize","taskId",inv.<String>getArgument(0),"sessionId",inv.<String>getArgument(1),"request",inv.getArgument(2))));
-            var artifacts=mock(com.bkanent.agent.studio.StudioArtifactsService.class);
-            when(artifacts.list(anyString(),anyString(),isNull(),anyInt())).thenReturn(Map.of("items",List.of()));
+            com.bkanent.agent.studio.StudioArtifactsService artifacts;
+            if(recommendation12){
+                // 实际 H2 Mapper、原持久化节点及 Studio 读回，Memory 物理网络仍为明确受控适配。
+                jdbc.execute("CREATE TABLE agent_task_artifact(id BIGINT AUTO_INCREMENT PRIMARY KEY,artifact_id VARCHAR(128) UNIQUE,task_id VARCHAR(128),session_id VARCHAR(128),agent_id VARCHAR(128),artifact_type VARCHAR(64),version_no INT,content_json CLOB,metadata_json CLOB,created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,updated_at TIMESTAMP,deleted INT DEFAULT 0)");
+                var global=new com.baomidou.mybatisplus.core.config.GlobalConfig();
+                global.setMetaObjectHandler(new com.bkanent.agent.config.AgentMetaObjectHandler());
+                var bean=new com.baomidou.mybatisplus.extension.spring.MybatisSqlSessionFactoryBean();
+                bean.setDataSource(ds);bean.setConfiguration(new com.baomidou.mybatisplus.core.MybatisConfiguration());bean.setGlobalConfig(global);
+                var factoryObject=bean.getObject();factoryObject.getConfiguration().addMapper(com.bkanent.agent.mapper.AgentTaskArtifactMapper.class);
+                var mapperSession=new org.mybatis.spring.SqlSessionTemplate(factoryObject);
+                factory.setArtifacts(new com.bkanent.agent.graph.node.PersistArtifactsNode(
+                        new com.bkanent.agent.workflow.DbTaskArtifactStore(mapperSession.getMapper(com.bkanent.agent.mapper.AgentTaskArtifactMapper.class),mapper),events));
+                var memoryClient=(com.bkanent.agent.memory.MemoryStoreClient)org.springframework.test.util.ReflectionTestUtils.getField(query,"memoryStoreClient");
+                when(memoryClient.listArtifactsByTask(anyString(),anyString())).thenAnswer(inv->jdbc.query(
+                        "SELECT artifact_id,task_id,session_id,agent_id,artifact_type,version_no,content_json,metadata_json,created_at FROM agent_task_artifact WHERE task_id=? AND session_id=?",(row,n)->{
+                            try{
+                                Map<String,Object> md=mapper.readValue(row.getString(8),new com.fasterxml.jackson.core.type.TypeReference<Map<String,Object>>(){});
+                                return new com.bkanent.common.agent.ArtifactQueryResponse(new com.bkanent.common.agent.ArtifactMeta(
+                                        row.getString(1),row.getString(2),row.getString(3),row.getString(4),row.getString(5),row.getInt(6),md,"trace",row.getTimestamp(9).toLocalDateTime()),mapper.readTree(row.getString(7)));
+                            }catch(Exception e){throw new IllegalStateException(e);}
+                        },inv.getArgument(0),inv.getArgument(1)));
+                artifacts=new com.bkanent.agent.studio.StudioArtifactsService(repository,new com.bkanent.agent.studio.StudioJson(mapper),query,works,
+                        mock(com.bkanent.agent.studio.StudioListingReader.class));
+            }else {
+                artifacts=mock(com.bkanent.agent.studio.StudioArtifactsService.class);
+                when(artifacts.list(anyString(),anyString(),isNull(),anyInt())).thenReturn(Map.of("items",List.of()));
+            }
             var identity=mock(com.bkanent.agent.studio.StudioIdentity.class);when(identity.owner()).thenReturn("123");
             var mvc=org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(
                     new com.bkanent.agent.studio.StudioController(identity,works,artifacts,null,commands))
@@ -429,7 +464,12 @@ public class SupervisorToolLoopGraphTest {
                 var input=mapper.createObjectNode().put("requestId","compose-project-run").put("mode","NEW").put("message","仅核对本次选定楼盘，不使用其他内容")
                     .put("expectedContextRevision",1).put("action","customer.listings.match");input.putArray("baseArtifactRefs");
                 var pick=input.putObject("matchingProject").put("relationId","100").put("expectedVersion","1").put("bindingRef",projectBinding);
-                pick.putObject("criteria").put("budgetUpperYuan","1000000").putArray("regionRefs").add("440106");
+                var conditions=pick.putObject("criteria").put("budgetUpperYuan","1000000");
+                conditions.putArray("regionRefs").add("440106");
+                if(recommendation12){
+                    conditions.putObject("exactLayout").put("bedrooms",3).put("livingRooms",2);
+                    conditions.put("preferredLayout","南北通透");
+                }
                 var mixed=input.deepCopy();mixed.putObject("matchingHistory");
                 mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path+"/"+work+"/runs")
                     .contentType("application/json").content(mixed.toString())).andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().is4xxClientError());
@@ -442,12 +482,33 @@ public class SupervisorToolLoopGraphTest {
                 var result=runner.resume(new com.bkanent.common.agent.ApprovalCallbackRequest(approval.approvalId(),run,session,
                     com.bkanent.common.agent.ApprovalStatus.APPROVED,"123",null,"trace",approval.subjectVersion()));
                 assertThat(result.status()).isEqualTo("COMPLETED");
-                var reread=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(path+"/"+work))
-                    .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
+                org.springframework.mock.web.MockHttpServletResponse reread;
+                try(var scope=AgentAuthorizationScope.open(entry)){
+                    reread=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(path+"/"+work))
+                        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
+                }
                 var active=mapper.readTree(reread.getContentAsByteArray()).at("/data/activeRun");
                 assertThat(active.path("runId").asText()).isEqualTo(run);assertThat(active.at("/customerMatch/outcome").asText()).isEqualTo("MATCHED");
                 assertThat(active.toString()).doesNotContain(projectBinding,"1000000","effectiveCriteria");
                 verify(transport,times(1)).exchangeCustomerMatch(anyString(),anyString(),any());verifyNoInteractions(model);
+                if(recommendation12){
+                    verify(transport,times(1)).exchangeListingRecommendation(anyString(),anyString(),any());
+                    assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_task_artifact WHERE artifact_type='listing.recommendation'",Long.class)).isEqualTo(1L);
+                    var content=mapper.readTree(jdbc.queryForObject("SELECT content_json FROM agent_task_artifact WHERE artifact_type='listing.recommendation'",String.class));
+                    assertThat(content.path("customerMatchSource").path("runId").asText()).isEqualTo(run);
+                    assertThat(content.path("candidateCount").asInt()).isEqualTo(1);
+                    assertThat(content.has("criteria")).isFalse();assertThat(content.has("candidates")).isFalse();
+                    try(var scope=AgentAuthorizationScope.open(entry)){
+                        var resultArtifacts=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(path+"/"+work+"/artifacts"))
+                            .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
+                        var view=mapper.readTree(resultArtifacts.getContentAsByteArray()).at("/data/items/0");
+                        assertThat(view.path("type").asText()).isEqualTo("listing.recommendation");
+                        assertThat(view.at("/freshness/status").asText()).isEqualTo("CURRENT");
+                        assertThat(view.path("actions").size()).isEqualTo(0);
+                        java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation12-studio-artifact.json"),view.toString());
+                        System.out.println("COMPARISON12_REAL_STUDIO_GRAPH_FORMAL_POINTER_PERSISTENCE_READ_OK");
+                    }
+                }
                 System.out.println("CUSTOMER45_REAL_STUDIO_NEW_APPROVAL_GRAPH_PROJECT_SELECTED_CUSTOMER_SDK_H2_BOUND_RECORD_OK");return;
             }
             var expected=Map.of("match","MATCHED","zero","NO_MATCH","wait","WAITING_HUMAN","failure","FAILED","denied","FAILED");

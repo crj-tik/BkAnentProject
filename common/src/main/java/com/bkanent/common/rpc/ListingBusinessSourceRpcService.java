@@ -56,6 +56,10 @@ public interface ListingBusinessSourceRpcService {
             com.bkanent.common.rag.ListingTradeCaseStatusCheck request,RagAuthEnvelope authentication) {
         throw new com.bkanent.common.rag.RagException(com.bkanent.common.rag.RagErrorCode.DEPENDENCY_UNAVAILABLE);
     }
+    default boolean recommendationVersionsCurrent(com.bkanent.common.rag.RagAuthorizedListingRecommendationCheckRequest request,
+            RagAuthEnvelope authentication,AuthzResponse authorization){
+        throw new com.bkanent.common.rag.RagException(com.bkanent.common.rag.RagErrorCode.DEPENDENCY_UNAVAILABLE);
+    }
     ListingBusinessResponse<ListingSnapshotCheckItem> check(
             RagAuthorizedListingBusinessCheckRequest request, RagAuthEnvelope authentication, AuthzResponse authorization);
 }
