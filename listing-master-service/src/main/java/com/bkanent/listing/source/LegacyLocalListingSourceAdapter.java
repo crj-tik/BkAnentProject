@@ -343,12 +343,42 @@ public class LegacyLocalListingSourceAdapter implements ListingSourceAdapter {
     }
 
     private boolean readable(ListingEntity entity, ListingAccessScope scope) {
-        if (entity == null || !Integer.valueOf(0).equals(entity.getDeleted())
-                || !ListingStatusEnum.ON_SALE.name().equals(entity.getStatus())) return false;
+        return entity!=null&&ListingStatusEnum.ON_SALE.name().equals(entity.getStatus())&&historyReadable(entity,scope);
+    }
+
+    // 历史快照沿用原本人/全域读权限，但不把下架误判为真实撤权。
+    private boolean historyReadable(ListingEntity entity,ListingAccessScope scope) {
+        if(entity==null||!Integer.valueOf(0).equals(entity.getDeleted()))return false;
         if (scope.businessWideRead()) return true;
         return entity.getOwnerUserId() != null
                 ? entity.getOwnerUserId() == scope.actorId()
                 : scope.brokerId() != null && scope.brokerId().equals(entity.getBrokerId());
+    }
+
+    void requireHistoryAccess(List<com.bkanent.common.listing.RecommendationSelectionSource.HistorySource> refs,ListingAccessScope scope){
+        for(var expected:refs){
+            Long id=localId(expected.listingRef());
+            if(id==null)throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.PERMISSION_DENIED);
+            var rows=selectBatch(List.of(id));
+            if(rows.size()!=1||!id.equals(rows.get(0).getId())||!historyReadable(rows.get(0),scope))
+                throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.PERMISSION_DENIED);
+        }
+    }
+
+    com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation observeHistory(
+            List<com.bkanent.common.listing.RecommendationSelectionSource.HistorySource> refs) {
+        boolean changed=false,unknown=false;
+        for(var expected:refs){
+            try {
+                var rows=selectBatch(List.of(localId(expected.listingRef())));
+                if(rows.size()!=1){unknown=true;continue;}
+                var current=snapshot(rows.get(0));
+                if(!expected.revision().equals(current.revision())||!expected.contentHash().equals(current.contentHash()))changed=true;
+            }catch(ListingSourceUnavailableException|IllegalArgumentException unavailable){unknown=true;}
+        }
+        return unknown?com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation.UNVERIFIED:
+            changed?com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation.CHANGED:
+                com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation.CURRENT;
     }
 
     private ListingSourceSnapshot snapshot(ListingEntity entity) {

@@ -167,7 +167,7 @@ class ListingComparisonServiceTest {
     }
 
     @Test
-    void staleInaccessibleAndUnavailableSourcesBlockHistoricalBodyAndPdf() {
+    void changedHistoryRemainsReadableButRevokedOrUnverifiedAuthorizationBlocksBodyAndPdf() throws Exception {
         String reportId;
         try (AuthzRequestScope.Scope ignored = scope(ALL_OPERATIONS)) {
             reportId = service.create(request()).reportId();
@@ -175,17 +175,20 @@ class ListingComparisonServiceTest {
 
         try (AuthzRequestScope.Scope ignored = scope(ALL_OPERATIONS)) {
             sourceStatus.set(ListingSourceStatus.STALE);
-            assertEquals("SOURCE_VERSION_CONFLICT",
-                    assertThrows(ListingComparisonException.class, () -> service.getOwned(reportId)).code());
-            assertThrows(ListingComparisonException.class, () -> service.loadPdf(reportId));
+            assertEquals(reportId,service.getOwned(reportId).reportId());
+            assertEquals("3200000",service.getOwned(reportId).rows().get(0).values().get("totalPriceCny"));
+            assertTrue(service.loadPdf(reportId).exists());
+            // 同一个过时来源仍不能创建新报告。
+            assertEquals("SOURCE_VERSION_CONFLICT",assertThrows(ListingComparisonException.class,()->service.create(request())).code());
 
             sourceStatus.set(ListingSourceStatus.NOT_ACCESSIBLE);
             assertEquals(AuthzErrorCode.PERMISSION_DENIED,
                     assertThrows(AuthzException.class, () -> service.getOwned(reportId)).code());
 
             sourceStatus.set(ListingSourceStatus.UNAVAILABLE);
-            assertEquals("DEPENDENCY_UNAVAILABLE",
-                    assertThrows(ListingComparisonException.class, () -> service.getOwned(reportId)).code());
+            assertEquals("DEPENDENCY_UNAVAILABLE",assertThrows(com.bkanent.listing.source.ListingBusinessApiException.class,
+                    ()->service.getOwned(reportId)).code());
+            assertThrows(com.bkanent.listing.source.ListingBusinessApiException.class,()->service.loadPdf(reportId));
         }
     }
 
@@ -244,10 +247,15 @@ class ListingComparisonServiceTest {
                         authority, "123", "POST", createPath, body, List.of("listing.read", "compare.report.read.own")))
                 .andExpect(status().isForbidden());
         sourceStatus.set(ListingSourceStatus.STALE);
-        mvc.perform(signed(get(reportPath), authority, "123", "GET", reportPath, empty, ALL_OPERATIONS))
-                .andExpect(status().isConflict());
-        mvc.perform(signed(get(reportPath + "/pdf"), authority, "123", "GET", reportPath + "/pdf", empty, ALL_OPERATIONS))
-                .andExpect(status().isConflict());
+        var readOnly=List.of("listing.read","compare.report.read.own");
+        mvc.perform(signed(get(reportPath), authority, "123", "GET", reportPath, empty, readOnly))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.reportId").value(reportId))
+                .andExpect(jsonPath("$.data.rows[0].values.totalPriceCny").value("3200000"));
+        mvc.perform(signed(get(reportPath + "/pdf"), authority, "123", "GET", reportPath + "/pdf", empty, readOnly))
+                .andExpect(status().isOk());
+        sourceStatus.set(ListingSourceStatus.NOT_ACCESSIBLE);
+        mvc.perform(signed(get(reportPath), authority, "123", "GET", reportPath, empty, readOnly)).andExpect(status().isForbidden());
+        mvc.perform(signed(get(reportPath + "/pdf"), authority, "123", "GET", reportPath + "/pdf", empty, readOnly)).andExpect(status().isForbidden());
     }
 
     private MockHttpServletRequestBuilder signed(MockHttpServletRequestBuilder request, KeyPair authority,

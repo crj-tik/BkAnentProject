@@ -107,7 +107,7 @@ public class ListingMcpTools implements McpTool {
 
     @Tool(description = "Read an existing Listing comparison report by its reportId, including card "
             + "projections and metric winners. Requires compare.report.read.own; the current user must "
-            + "own the report and retain current read access to every source revision.")
+            + "own the report and retain current historical snapshot access; changed current prices or status alone do not revoke history.")
     public ListingComparisonReportResponse getComparisonReport(
             @ToolParam(description = "reportId returned by createListingComparison") String reportId) {
         VerifiedDomainAuthorization.requireOperation("compare.report.read.own");

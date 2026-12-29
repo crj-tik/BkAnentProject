@@ -12,6 +12,13 @@ public class CustomerRecommendationSourceRpcServiceImpl implements CustomerRecom
     private final CustomerMatchRecordService records;
     private final A2aAuthorizationProperties auth;
     public CustomerRecommendationSourceRpcServiceImpl(CustomerMatchRecordService records,A2aAuthorizationProperties auth){this.records=records;this.auth=auth;}
+    @Override public boolean history(CustomerQuery request,CallerProof proof){
+        if(!auth.isEnabled()||request==null)throw new AuthzException(AuthzErrorCode.AUTHENTICATION_FAILED);
+        try(var ignored=RecommendationSelectionSource.verify("customer-service",AuthzRpcOperation.CHECK_CUSTOMER_COMPARISON_HISTORY,
+            request.digest(),request.authorization(),proof,auth.trustedCallerKeys(),auth.authorityKeys())){
+            return records.comparisonHistory(request);
+        }
+    }
     @Override public CustomerCriteria criteria(CustomerQuery request,CallerProof proof){
         if(!auth.isEnabled()||request==null)throw new AuthzException(AuthzErrorCode.AUTHENTICATION_FAILED);
         try(var ignored=RecommendationSelectionSource.verify("customer-service",AuthzRpcOperation.CHECK_CUSTOMER_RECOMMENDATION_SOURCE,

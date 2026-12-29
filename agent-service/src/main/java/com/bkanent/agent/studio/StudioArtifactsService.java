@@ -128,8 +128,10 @@ public class StudioArtifactsService {
         if (revisions.isEmpty()) throw StudioException.missing(); var revision = revisions.get(0);
         List<Map<String, Object>> sources = json.objects(json.read(json.text(revision.get("sources_json"))).get("refs"));
         boolean staleSource = false;
+        boolean comparison="listing.comparison".equals(series.get("artifact_type"));
+        boolean historyAuthorized=false,historyUnknown=false;
         List<Map<String, Object>> listingSources = sources.stream().filter(source -> "listing".equals(source.get("type"))).toList();
-        if (!listingSources.isEmpty()) {
+        if (!comparison&&!listingSources.isEmpty()) {
             var current = listings.readCurrent(owner, listingSources.stream().map(StudioListingReader::reference).toList());
             Map<com.bkanent.common.listing.ListingRef, com.bkanent.common.listing.ListingSourceSnapshot> byRef = current.stream()
                     .collect(java.util.stream.Collectors.toMap(com.bkanent.common.listing.ListingSourceSnapshot::listingRef, value -> value));
@@ -157,31 +159,51 @@ public class StudioArtifactsService {
             }
         }
         boolean pair="listing.comparison".equals(series.get("artifact_type"))&&"PAIR".equals(content.get("comparisonMode"));
-        if(pair){
-            StudioRecommendationSourceReader.require(owner,false,false);
-            var baseRef=json.object(content.get("baseArtifactRef"));
-            var baseSeries=series(owner,json.text(baseRef.get("seriesId")),false);
-            if(!series.get("work_id").equals(baseSeries.get("work_id"))||!"listing.recommendation".equals(baseSeries.get("artifact_type")))
-                throw StudioException.missing();
-            var baseRows=repository.queryForList("SELECT * FROM studio_artifact_revision WHERE series_id=? AND version_no=?",baseRef.get("seriesId"),baseRef.get("version"));
-            if(baseRows.size()!=1||!baseRows.get(0).get("revision_id").equals(baseRef.get("revisionId")))throw StudioException.missing();
-            var baseContent=json.read(json.text(baseRows.get(0).get("content_json")));
-            if(baseContent.containsKey("customerMatchSource")){
-                if(pairSourceReader==null)throw StudioException.unavailable("当前买方来源暂不能核实");
-                // 正式推荐原客户的经办和角色实时复查，不能仅凭报告作者读回客户条件关联。
-                pairSourceReader.criteria(owner,new com.fasterxml.jackson.databind.ObjectMapper().valueToTree(baseContent),
-                    json.text(baseRows.get(0).get("task_id")),json.text(work.get("session_id")));
+        try{
+            if(pair){
+                StudioRecommendationSourceReader.require(owner,false,false);
+                var baseRef=json.object(content.get("baseArtifactRef"));
+                var baseSeries=series(owner,json.text(baseRef.get("seriesId")),false);
+                if(!series.get("work_id").equals(baseSeries.get("work_id"))||!"listing.recommendation".equals(baseSeries.get("artifact_type")))
+                    throw StudioException.missing();
+                var baseRows=repository.queryForList("SELECT * FROM studio_artifact_revision WHERE series_id=? AND version_no=?",baseRef.get("seriesId"),baseRef.get("version"));
+                if(baseRows.size()!=1||!baseRows.get(0).get("revision_id").equals(baseRef.get("revisionId")))throw StudioException.missing();
+                var baseContent=json.read(json.text(baseRows.get(0).get("content_json")));
+                if(pairSourceReader==null)throw StudioException.unavailable("历史房源授权暂不可核实");
+                boolean formal=baseContent.containsKey("customerMatchSource");
+                var original=new com.fasterxml.jackson.databind.ObjectMapper().valueToTree(baseContent);
+                String originalRun=json.text(baseRows.get(0).get("task_id")),session=json.text(work.get("session_id"));
+                // 正式原账的真实撤权仍拒绝；不再把新建权限当作历史权限。
+                if(formal)pairSourceReader.authorizeCustomerHistory(owner,original,originalRun,session);
+                // 历史核权绑定真实领域报告和保存的两套卡片摘要，不接受界面自报身份或当前事实替换。
+                var refs=sources.stream().filter(ref->"recommendation-listing".equals(ref.get("type"))).toList();
+                var storedReport=json.object(content.get("report"));
+                var cards=json.objects(storedReport.get("cards"));
+                if(refs.size()!=2||cards.size()!=2||!Objects.equals(content.get("reportId"),storedReport.get("reportId")))throw StudioException.missing();
+                List<com.bkanent.common.listing.RecommendationSelectionSource.HistorySource> expected=new ArrayList<>();
+                for(int index=0;index<refs.size();index++){
+                    var ref=refs.get(index);var card=cards.get(index);
+                    var source=StudioListingReader.reference(ref);var cardRef=StudioListingReader.reference(json.object(card.get("listingRef")));
+                    if(!source.equals(cardRef)||!Objects.equals(ref.get("sourceRevision"),card.get("revision")))throw StudioException.missing();
+                    expected.add(new com.bkanent.common.listing.RecommendationSelectionSource.HistorySource(source,json.text(card.get("revision")),json.text(card.get("contentHash"))));
+                }
+                var observed=pairSourceReader.history(owner,json.text(content.get("reportId")),expected);
+                if(formal)pairSourceReader.authorizeCustomerHistory(owner,original,originalRun,session);
+                historyAuthorized=true;historyUnknown=observed==com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation.UNVERIFIED;
+                staleSource=observed==com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation.CHANGED;
+            }else if(comparison){
+                // 无可信历史引用时，即使是本人旧工件也不能只靠前端隐藏来保护内容。
+                if(listingSources.size()<2||listingSources.size()>6||pairSourceReader==null)
+                    throw StudioException.unavailable("历史房源授权暂不可核实");
+                var expected=listingSources.stream().map(ref->new com.bkanent.common.listing.RecommendationSelectionSource.HistorySource(
+                    StudioListingReader.reference(ref),json.text(ref.get("sourceRevision")),json.text(ref.get("contentHash")))).toList();
+                var observed=pairSourceReader.history(owner,null,expected);
+                historyAuthorized=true;historyUnknown=observed==com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation.UNVERIFIED;
+                staleSource=observed==com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation.CHANGED;
             }
-            // 新创建工件暂仅展示当前受权事实。历史授权及来源变化提示后续单项处理。
-            var refs=sources.stream().filter(ref->"recommendation-listing".equals(ref.get("type"))).toList();
-            if(refs.size()!=2)throw StudioException.missing();
-            try{
-                staleSource=!listings.recommendationVersionsCurrent(owner,refs.stream().map(ref->
-                    new com.bkanent.common.listing.ListingSourceVersionRef(StudioListingReader.reference(ref),String.valueOf(ref.get("sourceRevision")))).toList());
-            }catch(RuntimeException unavailable){staleSource=true;}
-            if(staleSource){
-                content=new LinkedHashMap<>(Map.of("comparisonMode","PAIR","outcome","UNVERIFIED","notice","所选房源需重新核对"));sources=List.of();
-            }
+        }catch(com.bkanent.common.authz.AuthzException denied){
+            // 已证实撤权按实际403返回；不能被通用依赖异常处理误报成暂不可用。
+            throw StudioRecommendationSourceReader.authorizationFailure(denied);
         }
         List<Map<String, Object>> dependencies = new ArrayList<>(json.objects(content.get("baseArtifactRefs")));
         if (content.get("baseArtifactRef") instanceof Map<?, ?>) dependencies.add(json.object(content.get("baseArtifactRef")));
@@ -196,8 +218,9 @@ public class StudioArtifactsService {
         var legacyMedia = legacyMediaData(type, revision.get("origin"), content);
         boolean media = MEDIA_HISTORY_TYPE.equals(type) || !legacyMedia.isEmpty();
         Map<String, Object> result = new LinkedHashMap<>(); result.put("seriesId", seriesId); result.put("revisionId", revision.get("revision_id")); result.put("version", version); result.put("sourceArtifactId", series.get("source_artifact_id")); result.put("workId", series.get("work_id")); result.put("taskId", revision.get("task_id")); result.put("type", media ? MEDIA_HISTORY_TYPE : type); result.put("schemaVersion", series.get("schema_version")); result.put("title", media ? MEDIA_HISTORY_TITLE : series.get("title")); result.put("content", media ? mediaHistory(legacyMedia.isEmpty() ? content : legacyMedia) : content); result.put("contextRevision", revision.get("context_revision")); result.put("origin", revision.get("origin")); result.put("sourceRefs", sources); result.put("createdAt", json.instant(json.number(revision.get("created_at_ms"))));
+        if(historyAuthorized)result.put("historyReadAuthorized",true);
         result.put("freshness", media ? Map.of("status", "UNKNOWN", "reasons", List.of())
-                : Map.of("status", stale ? "STALE" : sources.isEmpty()&&!recommended ? "UNKNOWN" : "CURRENT", "reasons", stale ? List.of(staleSource ? "引用房源已更新" : staleDependency ? "引用成果已有新版本" : "工作条件已有新版本") : List.of()));
+                : Map.of("status", historyUnknown ? "UNKNOWN" : stale ? "STALE" : sources.isEmpty()&&!recommended ? "UNKNOWN" : "CURRENT", "reasons", stale ? List.of(staleSource ? "引用房源已更新" : staleDependency ? "引用成果已有新版本" : "工作条件已有新版本") : List.of()));
         List<Map<String, Object>> actions = new ArrayList<>();
         if ("listing.candidates".equals(series.get("artifact_type"))) actions.add(Map.of("actionId", "compare:" + seriesId, "kind", "COMPARE_LISTINGS", "label", "比较差异", "availability", "AVAILABLE"));
         if(recommended&&!stale&&pairSourceReader!=null&&pairTransport!=null&&pairTransport.recommendationConfigured()

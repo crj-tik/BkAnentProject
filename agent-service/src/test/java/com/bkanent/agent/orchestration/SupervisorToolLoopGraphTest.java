@@ -598,6 +598,34 @@ public class SupervisorToolLoopGraphTest {
                             java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation13-real-studio-report.json"),report.toString());
                             java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation13-real-studio-source.json"),view.toString());
                             java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation13-real-studio-command-receipt.json"),receipt.toString());
+                            if(Boolean.getBoolean("recommendation21.composed")){
+                                assertThat(report.path("historyReadAuthorized").asBoolean()).isTrue();
+                                pairProbe.getClass().getMethod("changePriceAndTakeOffline").invoke(pairProbe);
+                                var changed=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/agent/studio/v1/artifact-series/"+reportSeries))
+                                    .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
+                                var history=mapper.readTree(changed.getContentAsByteArray()).path("data");
+                                assertThat(history.path("historyReadAuthorized").asBoolean()).isTrue();
+                                assertThat(history.at("/freshness/status").asText()).isEqualTo("STALE");
+                                assertThat(history.path("content")).isEqualTo(report.path("content"));
+                                java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation21-real-studio-history.json"),history.toString());
+                                var reselect=command.deepCopy().put("requestId","recheck-new-selection-21");
+                                mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path+"/"+work+"/commands")
+                                  .contentType("application/json").content(reselect.toString()))
+                                  .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isConflict());
+                                // 原选择第一套新版本即使已明确复核，第二套下架仍拒绝新对比。
+                                reselect.put("requestId","recheck-off-sale-21");
+                                reselect.withObject("/input/selection/0").put("expectedRevision","listing-v6");
+                                mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path+"/"+work+"/commands")
+                                  .contentType("application/json").content(reselect.toString()))
+                                  .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isForbidden());
+                                pairProbe.getClass().getMethod("revokeSource").invoke(pairProbe);
+                                var revoked=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/agent/studio/v1/artifact-series/"+reportSeries))
+                                    .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isForbidden()).andReturn().getResponse();
+                                assertThat(revoked.getContentAsString()).doesNotContain("950000","合成房源");
+                                java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation21-real-studio-denied.json"),revoked.getContentAsString());
+                                assertThat(pairProbe.getClass().getMethod("stored").invoke(pairProbe)).isEqualTo(1L);
+                                System.out.println("COMPARISON21_REAL_STUDIO_HISTORY_CHANGED_ORIGINAL_AND_REVOKED_DENIED_OK");
+                            }
                             System.out.println("COMPARISON13_REAL_STUDIO_PROJECT_SIGNED_CUSTOMER_SOURCE_REAL_LISTING_PAGE_PAIR_REPORT_PERSISTENCE_AND_REPLAY_OK");
                         }
                         java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation12-studio-artifact.json"),view.toString());

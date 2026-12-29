@@ -104,6 +104,48 @@ public final class ListingBuyerMatchSource {
         return principal.equals(readers.get());
     }
 
+    /** 新互动报告历史只使用原已存储同公司快照；不读取新的未挂牌事实给买方。 */
+    public com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation comparisonHistory(
+            List<com.bkanent.common.listing.RecommendationSelectionSource.HistorySource> refs) {
+        var before=historyContext();
+        for(var expected:refs)requireHistorySource(expected,before.companyId());
+        boolean changed=false,unknown=false;
+        for(var expected:refs){
+            try {
+                var row=domain.getById(Long.parseLong(expected.listingRef().sourceId()));
+                if(row==null){unknown=true;continue;}
+                var observed=snapshot(row);
+                if(!expected.revision().equals(observed.revision())||!expected.contentHash().equals(observed.contentHash()))changed=true;
+                // 正式签约占位等可售资格变化不能把旧报告当作新候选，也不自动撤掉历史用权。
+                if(domain.findProspectListing(row.getId())==null)changed=true;
+            }catch(RuntimeException failure){unknown=true;}
+        }
+        for(var expected:refs)requireHistorySource(expected,before.companyId());
+        if(!before.equals(historyContext()))throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.CONTEXT_CONFLICT);
+        return unknown?com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation.UNVERIFIED:
+            changed?com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation.CHANGED:
+                com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation.CURRENT;
+    }
+    private com.bkanent.common.authz.AuthorizationContext historyContext(){
+        var ctx=com.bkanent.common.a2a.VerifiedDomainAuthorization.requireVerifiedContext().context();
+        com.bkanent.common.a2a.VerifiedDomainAuthorization.requirePermission("compare.report.read.own");
+        com.bkanent.common.a2a.VerifiedDomainAuthorization.requirePermission(ctx.allowedOperations().contains("listing.read.all")?"listing.read.all":"listing.read");
+        if(ctx.companyId()==null||ctx.companyId()<=0||ctx.businessIdentities().getOrDefault("BROKER",0L)<=0)
+            throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.PERMISSION_DENIED);
+        return ctx;
+    }
+    private void requireHistorySource(com.bkanent.common.listing.RecommendationSelectionSource.HistorySource expected,long company){
+        var ref=expected.listingRef();
+        if(!"legacy-local".equals(properties.getProvider())||!"legacy-local".equals(ref.sourceSystem())||!ref.sourceId().matches("[1-9][0-9]{0,18}"))
+            throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.PERMISSION_DENIED);
+        try {
+            var row=domain.getById(Long.parseLong(ref.sourceId()));
+            if(row==null||!Integer.valueOf(0).equals(row.getDeleted())||!sameCompany(row,company))
+                throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.PERMISSION_DENIED);
+        }catch(com.bkanent.common.authz.AuthzException e){throw e;}
+        catch(RuntimeException unavailable){throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);}
+    }
+
     public ListingBuyerMatchRead.Reply comparisonCandidates(String requestId,ListingBuyerMatchRead.Query query,Supplier<AuthRagPrincipal> scope){
         var ctx=com.bkanent.common.authz.AuthzRequestScope.requireCurrent().context();
         com.bkanent.common.authz.AuthzRequestScope.requireOperation("compare.report.create");

@@ -42,7 +42,7 @@ public class ListingComparisonController {
 
     @GetMapping("/{reportId}/pdf")
     public ResponseEntity<Resource> pdf(@PathVariable(name = "reportId") String reportId) {
-        // 私有报告每次读取都由服务复验当前本人、来源和版本，不能由客户端缓存替代。
+        // 私有报告每次读取都复验当前本人和历史用权；原版不受当前房源调价/上下架影响。
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).contentType(MediaType.APPLICATION_PDF)
                 .header(HttpHeaders.CONTENT_DISPOSITION,
                         "inline; filename=\"listing-comparison-" + reportId + ".pdf\"")

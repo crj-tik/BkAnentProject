@@ -74,6 +74,45 @@ public final class StudioRecommendationSourceReader {
         require(owner,formal,true);
         return new Criteria(criteria,hash,key,customer);
     }
+    /** 历史不依赖新建能力；正式原账仅返回核权结论，不读取新需求或重新推荐。 */
+    void authorizeCustomerHistory(String owner,JsonNode content,String run,String session){
+        var entry=require(owner,true,false);
+        var provider=customers.getIfAvailable();
+        if(!auth.isEnabled()||provider==null)throw StudioException.unavailable("历史买方授权暂不可核实");
+        var pointer=content.path("customerMatchSource");var relation=pointer.path("projectRelation");
+        if(!run.equals(pointer.path("runId").textValue())||!session.equals(pointer.path("sessionId").textValue()))throw changed();
+        var query=new CustomerQuery(run,session,pointer.path("recordId").textValue(),pointer.path("customerId").textValue(),
+            relation.path("relationId").asLong(),relation.path("expectedVersion").asLong(),relation.path("bindingRef").textValue(),
+            content.path("criteriaHash").textValue(),authorization(entry));
+        try{
+            if(!provider.history(query,RecommendationSelectionSource.sign("customer-service",AuthzRpcOperation.CHECK_CUSTOMER_COMPARISON_HISTORY,
+                query.digest(),auth.getKeyId(),auth.signingKey())))throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        }catch(AuthzException e){throw e;}catch(StudioException e){throw e;}
+        catch(RuntimeException unavailable){throw StudioException.unavailable("历史买方授权暂不可核实");}
+        require(owner,true,false);
+    }
+    HistoryObservation history(String owner,String reportId,List<HistorySource> expected){
+        var entry=AgentAuthorizationScope.current();
+        if(entry==null)throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
+        entry.requireActor(owner);
+        entry.session().requirePermission("agent.workflow.artifact.read");
+        entry.session().requirePermission("compare.report.read.own");
+        entry.session().requirePermission(entry.session().context().allowedOperations().contains("listing.read.all")?"listing.read.all":"listing.read");
+        var provider=listings.getIfAvailable();
+        if(!auth.isEnabled()||provider==null)throw StudioException.unavailable("历史房源授权暂不可核实");
+        var query=new HistoryQuery(reportId,expected,authorization(entry));
+        var proof=RecommendationSelectionSource.sign("listing-master-service",AuthzRpcOperation.CHECK_LISTING_COMPARISON_HISTORY,
+            query.digest(),auth.getKeyId(),auth.signingKey());
+        try{
+            var result=provider.history(query,proof);
+            if(result==null||!proof.requestId().equals(result.requestId()))throw StudioException.unavailable("历史报告授权暂不可核实");
+            entry.requireActor(owner);entry.session().requirePermission("compare.report.read.own");
+            entry.session().requirePermission("agent.workflow.artifact.read");
+            entry.session().requirePermission(entry.session().context().allowedOperations().contains("listing.read.all")?"listing.read.all":"listing.read");
+            return result.observation();
+        }catch(AuthzException e){throw e;}catch(StudioException e){throw e;}
+        catch(RuntimeException unavailable){throw StudioException.unavailable("历史报告授权暂不可核实");}
+    }
     ListingBuyerMatchRead.Reply page(String owner,Criteria criteria,String region,String cursor){
         var entry=require(owner,criteria.customerId()!=null,true);
         var provider=listings.getIfAvailable();

@@ -39,6 +39,8 @@ public class ListingComparisonService {
     private static final String CONTRACT = ListingBusinessResponse.VERSION;
     private final ListingBusinessSourceService sources;
     private final ListingComparisonReportStore store;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private com.bkanent.listing.source.ListingBuyerMatchSource buyerSource;
 
     public ListingComparisonService(ListingBusinessSourceService sources, ListingComparisonReportStore store) {
         this.sources = sources;
@@ -107,17 +109,40 @@ public class ListingComparisonService {
     public ListingComparisonReportResponse getOwned(String reportId) {
         String actor = requireReportReader();
         ListingComparisonReportResponse report = store.findOwned(reportId, actor);
-        verifyCurrent(report.sources());
+        authorizeHistory(report);
         requireSameReader(actor);
-        return ListingComparisonCardProjection.fill(report);
+        var view=ListingComparisonCardProjection.fill(report);
+        // 此域只授予房源历史内容；正式买方私有运行态条件由原 Customer 源另核，原存储条件不改写。
+        if(view.criteria()!=null&&view.criteria().has("provenanceRefs"))return new ListingComparisonReportResponse(
+            view.reportId(),view.contractVersion(),view.rulesVersion(),view.createdAt(),view.dataMode(),view.sources(),view.rows(),view.metrics(),
+            view.comparisonTableMarkdown(),view.conclusion(),view.pdfDownloadPath(),view.cards(),view.metricWinners(),null,view.recommendationRef());
+        return view;
     }
 
     public Resource loadPdf(String reportId) {
         String actor = requireReportReader();
         ListingComparisonReportResponse report = store.findOwned(reportId, actor);
-        verifyCurrent(report.sources());
+        authorizeHistory(report);
         requireSameReader(actor);
         return store.loadPdf(reportId, actor);
+    }
+
+    /** 历史访问只返回原快照；来源观察结果独立供工作区和后续提醒使用。 */
+    public com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation history(
+            String reportId,List<com.bkanent.common.listing.RecommendationSelectionSource.HistorySource> expected){
+        String actor=requireReportReader();
+        var report=store.findOwned(reportId,actor);
+        if(!historySources(report).equals(expected))throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        var observation=authorizeHistory(report);requireSameReader(actor);return observation;
+    }
+    private static List<com.bkanent.common.listing.RecommendationSelectionSource.HistorySource> historySources(ListingComparisonReportResponse report){
+        return report.sources().stream().map(s->new com.bkanent.common.listing.RecommendationSelectionSource.HistorySource(
+            s.listingRef(),s.revision(),s.contentHash())).toList();
+    }
+    private com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation authorizeHistory(ListingComparisonReportResponse report){
+        if(report.recommendationRef()==null)return sources.comparisonHistory(historySources(report));
+        if(buyerSource==null)throw ListingComparisonException.sourceUnavailable();
+        return buyerSource.comparisonHistory(historySources(report));
     }
 
     private String requireReportReader() {

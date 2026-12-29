@@ -197,6 +197,44 @@ public class ListingBusinessSourceService {
         return new ListingBusinessResponse<>(CONTRACT, items, null);
     }
 
+    /** 通用历史只核原存储事实的权限；当前候选查询/创建仍使用原在售及版本校验。 */
+    public com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation comparisonHistory(
+            List<com.bkanent.common.listing.RecommendationSelectionSource.HistorySource> refs){
+        VerifiedDomainAuthorization.requireOperation("compare.report.read.own");
+        var scope=historyScope();
+        var request=new ListingSnapshotCheckRequest(CONTRACT,refs.stream().map(ref->new ListingSourceVersionRef(ref.listingRef(),ref.revision())).toList());
+        validateRefs(CONTRACT,request.refs(),true);
+        com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation observation;
+        if(source instanceof LegacyLocalListingSourceAdapter local){
+            call(()->{local.requireHistoryAccess(refs,scope);return true;});
+            observation=local.observeHistory(refs);
+            // 观察期间真实权限/归属变化不得被普通变化提醒吞掉。
+            call(()->{local.requireHistoryAccess(refs,scope);return true;});
+        }else{
+            // 隔离 fixture 或受控源仍以其既有可见性结果为准；未知授权不输出历史。
+            var items=call(()->source.check(request,scope));
+            validateCheckResult(request.refs(),items);
+            boolean changed=false;
+            for(var item:items)switch(item.status()){
+                case CURRENT -> {}
+                case STALE -> changed=true;
+                case NOT_ACCESSIBLE -> throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+                case UNAVAILABLE -> throw ListingBusinessApiException.dependencyUnavailable();
+            }
+            observation=changed?com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation.CHANGED:
+                com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation.CURRENT;
+        }
+        if(!scope.equals(historyScope()))throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        VerifiedDomainAuthorization.requireOperation("compare.report.read.own");return observation;
+    }
+
+    private ListingAccessScope historyScope(){
+        boolean wide=VerifiedDomainAuthorization.hasOperation("listing.read.all");
+        // MCP 的委派动作是报告读取，附加的真实房源权限独立核实。
+        VerifiedDomainAuthorization.requirePermission(wide?"listing.read.all":"listing.read");
+        return new ListingAccessScope(VerifiedDomainAuthorization.requireActorId(),wide?null:VerifiedDomainAuthorization.brokerIdentityOrNull(),wide);
+    }
+
     private ListingAccessScope requireReadScope() {
         boolean businessWide = VerifiedDomainAuthorization.hasOperation("listing.read.all");
         VerifiedDomainAuthorization.requireOperation(businessWide ? "listing.read.all" : "listing.read");

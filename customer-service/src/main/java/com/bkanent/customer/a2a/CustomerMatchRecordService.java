@@ -263,12 +263,20 @@ public class CustomerMatchRecordService implements CustomerMatchingWorkflowHandl
     /** 两套新选择只复核原正式条件及楼盘经办，不要求未选推荐房源仍在售。 */
     @Transactional(readOnly=true,isolation=org.springframework.transaction.annotation.Isolation.READ_COMMITTED)
     public RecommendationSelectionSource.CustomerCriteria comparisonCriteria(RecommendationSelectionSource.CustomerQuery query){
+        return comparisonCriteria(query,false);
+    }
+    /** 历史仅复核原匹配记录与当前项目经办，不需要重新生成权限，不返回任何当前买方条件。 */
+    @Transactional(readOnly=true,isolation=org.springframework.transaction.annotation.Isolation.READ_COMMITTED)
+    public boolean comparisonHistory(RecommendationSelectionSource.CustomerQuery query){
+        comparisonCriteria(query,true);return true;
+    }
+    private RecommendationSelectionSource.CustomerCriteria comparisonCriteria(RecommendationSelectionSource.CustomerQuery query,boolean history){
         requireId(query.runId());requireId(query.sessionId());
         var ctx=AuthzRequestScope.requireCurrent().context();
         AuthzRequestScope.requireOperation(AuthzRequestScope.hasOperation("customer.match.all")?"customer.match.all":"customer.match.own");
         AuthzRequestScope.requireOperation(AuthzRequestScope.hasOperation("customer.read.all")?"customer.read.all":"customer.read");
         AuthzRequestScope.requireOperation(AuthzRequestScope.hasOperation("listing.read.all")?"listing.read.all":"listing.read");
-        AuthzRequestScope.requireOperation("compare.report.create");
+        AuthzRequestScope.requireOperation(history?"compare.report.read.own":"compare.report.create");
         var row=find(ctx.actorId(),query.runId(),query.sessionId());
         if(row==null||ctx.companyId()==null||row.company()!=ctx.companyId()||!row.id().equals(query.recordId())
                 ||!Long.toString(row.customer()).equals(query.customerId()))throw denied();

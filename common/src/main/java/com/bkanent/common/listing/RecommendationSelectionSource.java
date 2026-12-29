@@ -30,6 +30,28 @@ public final class RecommendationSelectionSource {
         public String digest(){return digestParts("listing-recommendation-candidates-v1",criteriaJson,districtCode,
             cursor==null?"":cursor,projectKey==null?"":projectKey,AuthzCanonicalHash.signedResponseHash(authorization));}
     }
+    /** 只含已存储原引用、版本/摘要，不接受前端自报事实；reportId 为空仅用于存量通用 Studio 工件。 */
+    public record HistorySource(ListingRef listingRef,String revision,String contentHash) implements Serializable {
+        public HistorySource { if(listingRef==null||revision==null||revision.isBlank()||!hash(contentHash))throw invalid(); }
+    }
+    public record HistoryQuery(String reportId,List<HistorySource> sources,AuthzResponse authorization) implements Serializable {
+        public HistoryQuery {
+            if(reportId!=null&&!reportId.matches("[a-f0-9]{32}")||sources==null||sources.size()<2||sources.size()>6
+                    ||sources.stream().anyMatch(Objects::isNull)||sources.stream().map(HistorySource::listingRef).distinct().count()!=sources.size()
+                    ||authorization==null)throw invalid();
+            sources=List.copyOf(sources);
+        }
+        public String digest(){
+            List<String> values=new ArrayList<>(List.of("listing-comparison-history-v1",reportId==null?"":reportId));
+            for(var source:sources)values.addAll(List.of(source.listingRef().sourceSystem(),source.listingRef().sourceId(),source.revision(),source.contentHash()));
+            values.add(AuthzCanonicalHash.signedResponseHash(authorization));
+            return digestParts(values.toArray(String[]::new));
+        }
+    }
+    public enum HistoryObservation { CURRENT, CHANGED, UNVERIFIED }
+    public record HistoryReply(String requestId,HistoryObservation observation) implements Serializable {
+        public HistoryReply { if(requestId==null||requestId.isBlank()||observation==null)throw invalid(); }
+    }
     public static CallerProof sign(String audience,AuthzRpcOperation operation,String hash,String keyId,PrivateKey key){
         long now=Instant.now().getEpochSecond();String id=UUID.randomUUID().toString();
         String nonce=Base64.getUrlEncoder().withoutPadding().encodeToString(new SecureRandom().generateSeed(32));

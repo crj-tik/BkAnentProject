@@ -20,6 +20,29 @@ public class ListingRecommendationSourceRpcServiceImpl implements ListingRecomme
     public ListingRecommendationSourceRpcServiceImpl(ListingBuyerMatchSource source,ListingRagIdentity identity,A2aAuthorizationProperties auth,ObjectMapper json){
         this.source=source;this.identity=identity;this.auth=auth;this.json=json;
     }
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private com.bkanent.listing.comparison.ListingComparisonService reports;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private com.bkanent.listing.source.ListingBusinessSourceService businessSources;
+
+    @Override public RecommendationSelectionSource.HistoryReply history(RecommendationSelectionSource.HistoryQuery request,CallerProof proof){
+        if(!auth.isEnabled()||request==null)throw new AuthzException(AuthzErrorCode.AUTHENTICATION_FAILED);
+        try(var ignored=RecommendationSelectionSource.verify("listing-master-service",AuthzRpcOperation.CHECK_LISTING_COMPARISON_HISTORY,
+                request.digest(),request.authorization(),proof,auth.trustedCallerKeys(),auth.authorityKeys())){
+            AuthzRequestScope.requireOperation("compare.report.read.own");
+            var observation=request.reportId()!=null
+                ?requireReports().history(request.reportId(),request.sources())
+                :requireBusinessSources().comparisonHistory(request.sources());
+            return new RecommendationSelectionSource.HistoryReply(proof.requestId(),observation);
+        }
+    }
+    private com.bkanent.listing.comparison.ListingComparisonService requireReports(){
+        if(reports==null)throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);return reports;
+    }
+    private com.bkanent.listing.source.ListingBusinessSourceService requireBusinessSources(){
+        if(businessSources==null)throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);return businessSources;
+    }
+
     @Override public ListingBuyerMatchRead.Reply candidates(CandidatesQuery request,CallerProof proof){
         if(!auth.isEnabled()||request==null)throw new AuthzException(AuthzErrorCode.AUTHENTICATION_FAILED);
         try(var ignored=RecommendationSelectionSource.verify("listing-master-service",AuthzRpcOperation.READ_LISTING_RECOMMENDATION_CANDIDATES,

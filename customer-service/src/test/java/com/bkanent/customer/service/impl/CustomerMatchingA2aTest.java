@@ -1054,6 +1054,23 @@ class CustomerMatchingA2aTest {
                     System.out.println("COMPARISON12_CUSTOMER_CURRENT_PROJECT_REAL_RECORD_OK");
                 }
             }
+            if(Boolean.getBoolean("recommendation21.composed")){
+                var historyKeys=new A2aAuthorizationProperties();historyKeys.setEnabled(true);
+                historyKeys.setAuthorityPublicKeys(Map.of("fixture-auth",ServiceIdentityCrypto.encodePublicKey(authority.getPublic())));
+                historyKeys.setTrustedCallerPublicKeys(Map.of("fixture-agent",ServiceIdentityCrypto.encodePublicKey(agent.getPublic())));
+                var rpc=new com.bkanent.customer.rpc.CustomerRecommendationSourceRpcServiceImpl(records,historyKeys);
+                var readOnly=recordReadResponse(authority,"123",41,50,List.of("customer.read","customer.match.own","listing.read","compare.report.read.own"),"agent-service");
+                var query=new com.bkanent.common.listing.RecommendationSelectionSource.CustomerQuery(storedProjectRun,storedProjectSession,
+                    selectedProject.at("/payload/matchRecordId").asText(),"1",100,1,binding,selectedProject.at("/payload/demandHash").asText(),readOnly);
+                var proof=com.bkanent.common.listing.RecommendationSelectionSource.sign("customer-service",AuthzRpcOperation.CHECK_CUSTOMER_COMPARISON_HISTORY,
+                    query.digest(),"fixture-agent",agent.getPrivate());
+                assertTrue(rpc.history(query,proof));
+                var wrongOperation=com.bkanent.common.listing.RecommendationSelectionSource.sign("customer-service",AuthzRpcOperation.CHECK_CUSTOMER_RECOMMENDATION_SOURCE,
+                    query.digest(),"fixture-agent",agent.getPrivate());
+                assertThrows(AuthzException.class,()->rpc.criteria(query,wrongOperation));
+                assertThrows(AuthzException.class,()->rpc.history(query,wrongOperation));
+                System.out.println("COMPARISON21_REAL_FORMAL_HISTORY_WITHOUT_CREATE_PERMISSION_OK");
+            }
             var projectRef=com.bkanent.common.a2a.workflow.MatchingDemandRuntime.reference(selectedProject.at("/payload/effectiveCriteria"));
             var projectClose=endRequest(projectRun,UUID.randomUUID().toString(),projectRef);
             var savedProject=sendOriginal(official,authority,agent,projectClose,"customer.update.own",false,projectSession,"project-close-sdk");
@@ -1090,6 +1107,12 @@ class CustomerMatchingA2aTest {
                         var proof=com.bkanent.common.listing.RecommendationSelectionSource.sign("customer-service",AuthzRpcOperation.CHECK_CUSTOMER_RECOMMENDATION_SOURCE,
                             query.digest(),"fixture-agent",agent.getPrivate());
                         assertThrows(AuthzException.class,()->rpc.criteria(query,proof));
+                        if(Boolean.getBoolean("recommendation21.composed")){
+                            var oldRead=com.bkanent.common.listing.RecommendationSelectionSource.sign("customer-service",AuthzRpcOperation.CHECK_CUSTOMER_COMPARISON_HISTORY,
+                                query.digest(),"fixture-agent",agent.getPrivate());
+                            assertThrows(AuthzException.class,()->rpc.history(query,oldRead));
+                            System.out.println("COMPARISON21_REAL_CUSTOMER_PROJECT_TRANSFER_REVOKES_HISTORICAL_SOURCE_OK");
+                        }
                         System.out.println("COMPARISON13_REAL_CUSTOMER_PROJECT_TRANSFER_REVOKES_ORIGINAL_SELECTION_SOURCE_OK");
                     }
                 }else{
