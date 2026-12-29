@@ -51,10 +51,25 @@ public final class SalesRateAuthFixture {
     public SalesRateAuthFixture()throws Exception {this(false);}
     public SalesRateAuthFixture(boolean refunds)throws Exception {this(refunds,false);}
     public SalesRateAuthFixture(boolean refunds,boolean reports)throws Exception {
-        var gen=KeyPairGenerator.getInstance("Ed25519");
-        authority=gen.generateKeyPair(); gateway=gen.generateKeyPair(); dayKey=gen.generateKeyPair();
-        rateKey=gen.generateKeyPair(); pairKey=gen.generateKeyPair(); refundKey=gen.generateKeyPair(); reportKey=gen.generateKeyPair();
-        var base=new AuthorizationRepositoryTest();base.setup(); jdbc=base.jdbc;
+        this(refunds,reports,null,false);
+    }
+    /** 冷重启测试只持久化隔离合成的Auth数据和临时生成的签名根；启动时重新签发请求票。 */
+    public SalesRateAuthFixture(boolean refunds,boolean reports,Path directory,boolean reopen)throws Exception {
+        authority=fixtureKey(directory,"authority",reopen); gateway=fixtureKey(directory,"gateway",reopen);
+        dayKey=fixtureKey(directory,"day",reopen);rateKey=fixtureKey(directory,"rate",reopen);
+        pairKey=fixtureKey(directory,"pair",reopen);refundKey=fixtureKey(directory,"refund",reopen);reportKey=fixtureKey(directory,"report",reopen);
+        if(reopen){
+            jdbc=new JdbcTemplate(new org.springframework.jdbc.datasource.DriverManagerDataSource(
+                "jdbc:h2:file:"+directory.resolve("auth-db").toAbsolutePath()+";MODE=MySQL;IFEXISTS=TRUE;DB_CLOSE_DELAY=-1;LOCK_TIMEOUT=5000","sa",""));
+        }else{
+            var base=new AuthorizationRepositoryTest();
+            if(directory==null)base.setup();
+            else base.setup(new org.springframework.jdbc.datasource.DriverManagerDataSource(
+                "jdbc:h2:file:"+directory.resolve("auth-db").toAbsolutePath()+";MODE=MySQL;DB_CLOSE_DELAY=-1;LOCK_TIMEOUT=5000","sa",""));
+            jdbc=base.jdbc;
+        }
+        var memberships=new ArrayList<Actor>();
+        if(!reopen){
         jdbc.update("UPDATE auth_authorization_policy SET role_only_mode=1 WHERE policy_id=1");
         var logout=Files.readString(Path.of("../sql/migrations/20261025_authorization_account_events.sql"));
         jdbc.execute(logout.substring(logout.indexOf("CREATE TABLE")).replace(" CHARACTER SET ascii COLLATE ascii_bin","")
@@ -68,7 +83,6 @@ public final class SalesRateAuthFixture {
                 .replaceAll(",\\s*KEY ix_rate_supervisor_[a-zA-Z0-9_]+\\s*\\([^)]*\\)","")
                 .replaceAll("UNIQUE KEY ([a-zA-Z0-9_]+)\\s*\\(","CONSTRAINT $1 UNIQUE (");
         jdbc.execute(relationDdl);
-        repository=new AuthorizationRepository(jdbc,new DataSourceTransactionManager(jdbc.getDataSource()),true);
         jdbc.update("INSERT INTO auth_org_unit(id,org_code,org_name,org_type,parent_id,store_business_id) VALUES (101,'C','合成公司','COMPANY',NULL,NULL),(102,'O','隔离其他公司','COMPANY',NULL,NULL),(881,'A','合成原店A','STORE',101,1881),(882,'B','合成原店B','STORE',101,1882),(883,'C2','合成其他店','STORE',101,1883),(884,'X','合成异公司店','STORE',102,1884),(885,'FUNCTION','合成职能部门','DEPARTMENT',101,NULL)");
         jdbc.update("INSERT INTO auth_role(id,role_code,role_name,role_type,active,assignable,deleted) VALUES(499,'PLATFORM_ADMIN','合成组织管理员','MANAGEMENT',1,0,0)");
         jdbc.update("INSERT INTO auth_role_permission(role_id,permission_code) VALUES(499,'auth.users.manage')");
@@ -122,6 +136,7 @@ public final class SalesRateAuthFixture {
             // 公司级读者具明确独立权限及真实同公司职能组织，不依赖平台管理员名称。
             actors.add(new Actor(COMPANY_READER,null,DEPARTMENT,List.of(SalesReportScopeReceipt.ALL)));
         }
+        memberships.addAll(actors);
         var policy=new TreeMap<String,Long>();long next=500;
         for(var a:actors){
             seed(a.user,a.broker);
@@ -137,12 +152,16 @@ public final class SalesRateAuthFixture {
                 jdbc.update("INSERT INTO auth_user_role(user_id,role_id,active) VALUES(?,?,1)",a.user,role);
             }
         }
+        }
+        repository=new AuthorizationRepository(jdbc,new DataSourceTransactionManager(jdbc.getDataSource()),true);
         var tokenConfig=new AuthTokenProperties();tokenConfig.setAllowRandomSecret(true);
         tokens=new AuthTokenService(tokenConfig,new InMemoryTokenRevocationStore());tokens.initialize();
         organization=new OrganizationManagementService(tokens,repository,Clock.systemUTC(),true);
         // 先建立真实目录事件、再使用任何门店短票。真实调店同一目录方法，不篡改历史任职。
-        organization.addPrimaryMember(token(ORG_ADMIN),DEPARTMENT,ORG_ADMIN);
-        for(var a:actors)organization.addPrimaryMember(token(ORG_ADMIN),a.org,a.user);
+        if(!reopen){
+            organization.addPrimaryMember(token(ORG_ADMIN),DEPARTMENT,ORG_ADMIN);
+            for(var a:memberships)organization.addPrimaryMember(token(ORG_ADMIN),a.org,a.user);
+        }
         var p=new AuthAuthorizationProperties(){@Override public PrivateKey signingKey(){return authority.getPrivate();}};
         p.setLibraryOrgIdentitiesEnabled(true);p.setResponseKeyId(KEY_ID);p.setResponsePublicKey(ServiceIdentityCrypto.encodePublicKey(authority.getPublic()));
         p.setListingSigningDraftDayStoreEnabled(true);p.setListingSingleSigningSubmissionDayStoreEnabled(true);p.setListingSingleSigningResubmissionDayStoreEnabled(true);
@@ -165,6 +184,21 @@ public final class SalesRateAuthFixture {
                 Set.of(SalesReportScopeReceipt.OWN,SalesReportScopeReceipt.STORE,SalesReportScopeReceipt.ALL,SalesReportScopeReceipt.RANK)));
         p.setTrustedCallers(Map.copyOf(callers));
         provider=new AuthAuthorizationRpcServiceImpl(tokens,repository,p,Clock.systemUTC());
+    }
+    // 合成凭据只存本次 mktemp 私有目录，不使用真实环境密钥；恢复读取原精确签名根。
+    public static KeyPair fixtureKey(Path directory,String name,boolean reopen)throws Exception{
+        if(directory==null)return KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        if(!name.matches("[a-z-]+"))throw new IllegalArgumentException("非合成签名根名称");
+        Path secret=directory.resolve(name+".test-private"),pub=directory.resolve(name+".test-public");
+        if(reopen){
+            var factory=KeyFactory.getInstance("Ed25519");
+            return new KeyPair(factory.generatePublic(new java.security.spec.X509EncodedKeySpec(Files.readAllBytes(pub))),
+                factory.generatePrivate(new java.security.spec.PKCS8EncodedKeySpec(Files.readAllBytes(secret))));
+        }
+        var pair=KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        Files.write(secret,pair.getPrivate().getEncoded(),StandardOpenOption.CREATE_NEW,StandardOpenOption.WRITE);
+        Files.write(pub,pair.getPublic().getEncoded(),StandardOpenOption.CREATE_NEW,StandardOpenOption.WRITE);
+        return pair;
     }
     private void seed(long actor,Long broker){
         jdbc.update("INSERT INTO user_account(id,username,password_hash,display_name,role_code,tenant_code,business_admin) VALUES(?,?,'not-a-secret',?,'UNKNOWN','test',0)",actor,"sales34_synthetic_"+actor,"合成经办"+actor);

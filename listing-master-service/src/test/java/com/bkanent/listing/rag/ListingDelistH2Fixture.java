@@ -60,6 +60,10 @@ abstract class ListingDelistH2Fixture {
         setUp(new ListingMybatisH2Fixture(repositoryRoot, false));
     }
 
+    void setUp(java.nio.file.Path repositoryRoot, org.h2.jdbcx.JdbcDataSource dataSource) {
+        setUp(new ListingMybatisH2Fixture(repositoryRoot, false, dataSource));
+    }
+
     private void setUp(ListingMybatisH2Fixture fixture) {
         db = fixture;
         jdbc = db.jdbc;

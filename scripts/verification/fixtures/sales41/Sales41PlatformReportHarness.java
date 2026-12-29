@@ -42,12 +42,25 @@ public final class Sales41PlatformReportHarness implements AutoCloseable {
     private final ListingSalesEventDispatcher dispatcher;
     private final Map<String,MessageExt> captured=new LinkedHashMap<>();
     private final List<String> delivered=new ArrayList<>();
+    private boolean loseNextAck;
+    private boolean schedulerStarted;
     public Sales41PlatformReportHarness(AuthAuthorizationRpcService auth,SalesRateAuthFixture fixture,ApplicationConfig app,
                 ListingSalesFactsRpcService source,KeyPair sourceKeys,String sourceKeyId,
                 Function<Function<Message,SendResult>,ListingSalesEventDispatcher> transport)throws Exception {
+        this(auth,fixture,app,source,sourceKeys,sourceKeyId,transport,null,false,true);
+    }
+
+    /** 冷重启：仅使用本次测试的同一文件库，重启时禁止创建或重种原数据。 */
+    public Sales41PlatformReportHarness(AuthAuthorizationRpcService auth,SalesRateAuthFixture fixture,ApplicationConfig app,
+                ListingSalesFactsRpcService source,KeyPair sourceKeys,String sourceKeyId,
+                Function<Function<Message,SendResult>,ListingSalesEventDispatcher> transport,
+                java.nio.file.Path persistentDb,boolean reopen,boolean startWorker)throws Exception {
         this.auth=auth;this.authFixture=fixture;
-        var ds=new DriverManagerDataSource("jdbc:h2:mem:sales41-report-"+UUID.randomUUID()+";MODE=MySQL;DB_CLOSE_DELAY=-1","sa","");
-        jdbc=new JdbcTemplate(ds);SalesReportComposedAcceptance.installPlatformReportSchema(jdbc);
+        String url=persistentDb==null?"jdbc:h2:mem:sales41-report-"+UUID.randomUUID()+";MODE=MySQL;DB_CLOSE_DELAY=-1":
+            "jdbc:h2:file:"+persistentDb.toAbsolutePath()+";MODE=MySQL;DB_CLOSE_DELAY=-1"+(reopen?";IFEXISTS=TRUE":"");
+        var ds=new DriverManagerDataSource(url,"sa","");
+        jdbc=new JdbcTemplate(ds);
+        if(!reopen)SalesReportComposedAcceptance.installPlatformReportSchema(jdbc);
         var repository=new SalesReportRepository(jdbc,json,new DataSourceTransactionManager(ds));
         listing=new SalesReportComposedAcceptance.Native<>(app,ListingSalesFactsRpcService.class,source,"sales-facts");
         var access=new SalesReportAccessClient(auth::checkSalesReportScope,listing.proxy::read,listing.proxy::refreshRegistered,
@@ -61,10 +74,11 @@ public final class Sales41PlatformReportHarness implements AutoCloseable {
         scheduler.getEnvironment().getPropertySources().addFirst(new MapPropertySource("sales41-isolated-event-queue",
                     Map.of("platform-operations.sales.enabled","true","platform-operations.sales.queue-delay-ms","100")));
         scheduler.register(SalesReportSchedulingConfiguration.class);
-        scheduler.registerBean(SalesReportRefreshWorker.class,()->new SalesReportRefreshWorker(access,repository));
-        scheduler.refresh();
+        var worker=new SalesReportRefreshWorker(access,repository);
+        scheduler.registerBean(SalesReportRefreshWorker.class,()->worker);
+        if(startWorker)startScheduler();
         var mq=new SalesReportEventConsumerConfiguration();kick=mq.salesBusinessEventKick();
-        consumer=(MessageListenerConcurrently)mq.salesBusinessEventListener(repository,json,scheduler.getBean(SalesReportRefreshWorker.class),kick,
+        consumer=(MessageListenerConcurrently)mq.salesBusinessEventListener(repository,json,worker,kick,
             "127.0.0.1:1","sales41-controlled-no-broker",sourceKeyId,ServiceIdentityCrypto.encodePublicKey(sourceKeys.getPublic())).getMessageListener();
         dispatcher=transport.apply(message->{
             try{
@@ -76,7 +90,9 @@ public final class Sales41PlatformReportHarness implements AutoCloseable {
                 copy.setBody(message.getBody().clone());copy.setMsgId(UUID.randomUUID().toString());
                 MessageExt prior=captured.putIfAbsent(event.eventId(),copy);
                 if(prior!=null)assertArrayEquals(prior.getBody(),copy.getBody());
-                return new SendResult(SendStatus.SEND_OK,copy.getMsgId(),copy.getMsgId(),new MessageQueue(message.getTopic(),"isolated-controlled-no-broker",0),0);
+                var ack=loseNextAck?SendStatus.FLUSH_DISK_TIMEOUT:SendStatus.SEND_OK;
+                loseNextAck=false;
+                return new SendResult(ack,copy.getMsgId(),copy.getMsgId(),new MessageQueue(message.getTopic(),"isolated-controlled-no-broker",0),0);
             }catch(Exception failure){throw new IllegalStateException(failure);}
         });
     }
@@ -114,6 +130,48 @@ public final class Sales41PlatformReportHarness implements AutoCloseable {
         delivered.add(id);drained();return event;
     }
     public void noNewMessage(){dispatcher.dispatch();assertEquals(delivered.size(),captured.size());}
+
+    public void deliverAllPending()throws Exception{
+        dispatcher.dispatch();
+        for(var current:captured.entrySet()){
+            if(delivered.contains(current.getKey()))continue;
+            assertEquals(ConsumeConcurrentlyStatus.CONSUME_SUCCESS,consumer.consumeMessage(List.of(current.getValue()),null));
+            delivered.add(current.getKey());
+        }
+        drained();
+    }
+    public long versionCount(){return count("SELECT COUNT(*) FROM business_sales_report_version");}
+    public long inboxCount(){return count("SELECT COUNT(*) FROM business_sales_report_event_inbox");}
+    public String inboxState(String eventId){
+        return jdbc.queryForObject("SELECT state FROM business_sales_report_event_inbox WHERE event_id=?",String.class,eventId);
+    }
+    // 关调度器不伪造队列表，模拟Broker已投递但生产者未收到ACK，收件方实际持久化后尚未回算。
+    public byte[] suspendAndReceiveWithoutProducerAck(SalesBusinessEvent.Kind kind)throws Exception{
+        if(schedulerStarted)scheduler.close();
+        kick.shutdown();assertTrue(kick.awaitTermination(5,TimeUnit.SECONDS));
+        loseNextAck=true;dispatcher.dispatch();
+        var pending=captured.keySet().stream().filter(id->!delivered.contains(id)).toList();
+        assertEquals(1,pending.size());
+        String id=pending.get(0);var message=captured.get(id);
+        var event=json.readValue(message.getBody(),SalesBusinessEvent.Event.class);assertEquals(kind,event.kind());
+        assertEquals(ConsumeConcurrentlyStatus.CONSUME_SUCCESS,consumer.consumeMessage(List.of(message),null));
+        assertEquals("PENDING",inboxState(id));delivered.add(id);return message.getBody().clone();
+    }
+    public void startScheduler(){scheduler.refresh();schedulerStarted=true;}
+    public void recoverPending()throws Exception{startScheduler();drained();}
+    public void resendRecovered(String id,byte[] originalBody)throws Exception{
+        long until=System.nanoTime()+TimeUnit.SECONDS.toNanos(15);
+        while(!captured.containsKey(id)){
+            dispatcher.dispatch();
+            if(System.nanoTime()>until)throw new AssertionError("原待重投消息在真实截止时间后未恢复");
+            Thread.sleep(100);
+        }
+        assertEquals(1,captured.size());assertArrayEquals(originalBody,captured.get(id).getBody());
+        long events=inboxCount(),versions=versionCount();
+        assertEquals(ConsumeConcurrentlyStatus.CONSUME_SUCCESS,consumer.consumeMessage(List.of(captured.get(id)),null));
+        delivered.add(id);drained();
+        assertEquals(events,inboxCount());assertEquals(versions,versionCount());
+    }
     public void replayAll()throws Exception{
         long events=count("SELECT COUNT(*) FROM business_sales_report_event_inbox"),versions=count("SELECT COUNT(*) FROM business_sales_report_version");
         for(String id:delivered)assertEquals(ConsumeConcurrentlyStatus.CONSUME_SUCCESS,consumer.consumeMessage(List.of(captured.get(id)),null));
@@ -129,6 +187,6 @@ public final class Sales41PlatformReportHarness implements AutoCloseable {
         }
     }
     @Override public void close()throws Exception{
-        scheduler.close();kick.shutdown();assertTrue(kick.awaitTermination(5,TimeUnit.SECONDS));listing.close();
+        if(schedulerStarted)scheduler.close();kick.shutdown();assertTrue(kick.awaitTermination(5,TimeUnit.SECONDS));listing.close();
     }
 }

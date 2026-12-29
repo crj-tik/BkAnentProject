@@ -55,8 +55,17 @@ public final class ListingMybatisH2Fixture implements AutoCloseable {
     }
 
     public ListingMybatisH2Fixture(java.nio.file.Path root, boolean createRelistFacts) {
+        this(root, createRelistFacts, memoryDataSource());
+    }
+
+    private static JdbcDataSource memoryDataSource() {
         JdbcDataSource dataSource = new JdbcDataSource();
         dataSource.setURL("jdbc:h2:mem:" + UUID.randomUUID() + ";MODE=MySQL;DB_CLOSE_DELAY=-1");
+        return dataSource;
+    }
+
+    /** 隔离冷重启测试可显式提供全新的文件数据源，原测试仍使用内存。 */
+    public ListingMybatisH2Fixture(java.nio.file.Path root, boolean createRelistFacts, JdbcDataSource dataSource) {
         jdbc = new JdbcTemplate(dataSource);
         createTables();
         if (createRelistFacts) {

@@ -29,8 +29,12 @@ public class Sales41ListingProjectionStore implements AutoCloseable {
     private final Path keyFile;
     public Sales41ListingProjectionStore(JdbcTemplate jdbc,PlatformTransactionManager tx,ListingCommissionTerms terms,
             String authorityId,KeyPair auth,KeyPair report) throws Exception {
+        this(jdbc,tx,terms,authorityId,auth,report,KeyPairGenerator.getInstance("Ed25519").generateKeyPair());
+    }
+    public Sales41ListingProjectionStore(JdbcTemplate jdbc,PlatformTransactionManager tx,ListingCommissionTerms terms,
+            String authorityId,KeyPair auth,KeyPair report,KeyPair testKeys) throws Exception {
         this.jdbc=jdbc;
-        keys=KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        keys=testKeys;
         keyFile=Files.createTempFile("sales41-isolated-listing-key-",".pem");
         try{
             Files.writeString(keyFile,"-----BEGIN PRIVATE KEY-----\n"+Base64.getEncoder().encodeToString(keys.getPrivate().getEncoded())+"\n-----END PRIVATE KEY-----\n");

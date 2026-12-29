@@ -22,10 +22,12 @@ public final class PackagedMarketingRollbackProbe {
     static final String CONTENT = "mwd-12345678-01f1-4a11-b123-000000000009";
 
     public static void main(String[] args) throws Exception {
-        if (args.length != 2 || !args[1].matches("candidate-first|baseline|candidate-restored")) throw new IllegalArgumentException();
+        if (args.length != 2 || !args[1].matches("candidate-first|baseline|candidate-restored|semantic-readonly")) throw new IllegalArgumentException();
         Path classes = Path.of(args[0]).toRealPath();
         origin(MarketingContentServiceApplication.class, classes);
         origin(MarketingDraftJdbcStore.class, classes);
+        boolean semantic="1".equals(System.getenv("BK_ROLLBACK_SEMANTIC_CURRENT"));
+        boolean readonly=semantic&&"semantic-readonly".equals(args[1]);
         String host = System.getenv("BK_ROLLBACK_MYSQL_HOST");
         String jdbc;
         String user;
@@ -37,8 +39,8 @@ public final class PackagedMarketingRollbackProbe {
         } else {
             jdbc = System.getenv("BK_ROLLBACK_H2_URL");
             if (jdbc == null || !jdbc.startsWith("jdbc:h2:file:")) throw new IllegalArgumentException("Require disposable H2 history");
-            user = "sa";
-            secret = "";
+            user = semantic?(readonly?"semantic_reader":"semantic_writer"):"sa";
+            secret = semantic?(readonly?"isolated-reader":"isolated-writer"):"";
         }
 
         // Dubbo is declared by the production app. Its direct probe references can only target a loopback sink.
@@ -53,6 +55,8 @@ public final class PackagedMarketingRollbackProbe {
         var pair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         Files.writeString(key, "-----BEGIN PRIVATE KEY-----\n" + Base64.getEncoder().encodeToString(pair.getPrivate().getEncoded())
                 + "\n-----END PRIVATE KEY-----\n");
+        var authPair=KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        String authKey=com.bkanent.common.security.ServiceIdentityCrypto.encodePublicKey(authPair.getPublic());
         try (var app = new SpringApplicationBuilder(MarketingContentServiceApplication.class)
                 .properties("spring.datasource.url=" + jdbc, "spring.datasource.username=" + user, "spring.datasource.password=" + secret)
                 .run("--spring.config.location=file:" + config, "--server.address=127.0.0.1", "--server.port=0",
@@ -69,7 +73,13 @@ public final class PackagedMarketingRollbackProbe {
                         "--spring.ai.deepseek.api-key=local-read-probe",
                         "--a2a.memory.key-id=isolated-rollback", "--a2a.memory.private-key-file=" + key,
                         "--spring.ai.deepseek.base-url=http://127.0.0.1:1",
-                        "--management.health.elasticsearch.enabled=false", "--logging.level.root=WARN")) {
+                        "--management.health.elasticsearch.enabled=false", "--logging.level.root=WARN",
+                        "--marketing.authorization.enabled="+semantic,
+                        "--marketing.authorization.authority-public-keys[isolated-current]="+authKey,
+                        "--marketing.publication-image-update.notices-enabled=false",
+                        "--marketing.publication-image-update.share-withdrawal-notices-enabled=false",
+                        "--marketing.derivative-withdrawal.notice-preparation-enabled=false",
+                        "--marketing.derivative-withdrawal.notice-dispatch-enabled=false")) {
             var boot = (ServletWebServerApplicationContext) app;
             var http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build();
             var health = http.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:"
@@ -89,6 +99,26 @@ public final class PackagedMarketingRollbackProbe {
                     || !json.readTree(health.body()).path("success").asBoolean() || store.lockDraft(CONTENT, 78L) != null) {
                 throw new AssertionError("Packaged historical read or actor boundary failed");
             }
+            if(semantic){
+                // 版本化签名入口依然启动，未经授权请求不进入业务；SQL账号实际拒写。
+                if(!app.getBean(com.bkanent.marketing.config.MarketingAuthorizationProperties.class).isEnabled())
+                    throw new AssertionError("Current authorization must stay enabled");
+                var denied=http.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:"
+                        +boot.getWebServer().getPort()+"/marketing/drafts/v2/trade/"+CONTENT)).timeout(Duration.ofSeconds(5)).build(),
+                        HttpResponse.BodyHandlers.discarding());
+                if(denied.statusCode()!=401 && denied.statusCode()!=403)throw new AssertionError("Unsigned request accepted");
+                var signedDenied=sendNoRole(http,boot.getWebServer().getPort(),authPair);
+                if(signedDenied!=403)throw new AssertionError("Current signed user without role was not denied: "+signedDenied);
+                try {
+                    int rows=jdbcTemplate.update("UPDATE marketing_workflow_draft SET current_revision=current_revision WHERE 1=0");
+                    if(readonly||rows!=0)throw new AssertionError("Unexpected writable/read-only stage");
+                } catch(org.springframework.dao.DataAccessException expected) {
+                    Throwable cause=expected.getMostSpecificCause();
+                    if(!readonly||!(cause instanceof java.sql.SQLException sql)||sql.getErrorCode()!=90096)
+                        throw new AssertionError("Not a database permission denial",expected);
+                }
+                System.out.println("Verified current authorization and SQL mode: "+args[1]+(readonly?":READ_ONLY":":WRITER"));
+            }
             if ("1".equals(System.getenv("BK_ROLLBACK_MQ_RECEIPTS"))) {
                 verifyQueueRollback(app, jdbcTemplate, json, classes, args[1]);
             }
@@ -106,6 +136,35 @@ public final class PackagedMarketingRollbackProbe {
             Files.deleteIfExists(config);
         }
         System.out.println("Verified packaged Marketing: " + args[1]);
+    }
+
+    private static int sendNoRole(HttpClient http,int port,java.security.KeyPair authPair)throws Exception{
+        String path="/marketing/drafts/v2/trade/"+CONTENT;
+        String actor="77",token="synthetic-isolation-session",keyId="isolated-current";
+        long now=java.time.Instant.now().getEpochSecond();
+        byte[] random=new byte[32];new java.security.SecureRandom().nextBytes(random);
+        String nonce=Base64.getUrlEncoder().withoutPadding().encodeToString(random);
+        String digest=com.bkanent.common.authz.AuthzCanonicalHash.bodyHash(new byte[0]);
+        var b=new com.bkanent.common.authz.RequestBinding("gateway","marketing-content-service","GET",path,path,
+                java.util.List.of(),java.util.UUID.randomUUID().toString(),null,null,digest,digest,nonce,now,now+60);
+        var ids=java.util.Map.of("BROKER",41L);
+        var snap=com.bkanent.common.authz.AuthzSignature.sign(new com.bkanent.common.authz.AuthorizationSnapshot(actor,1,1,false,
+                java.util.List.of(),null,ids,com.bkanent.common.authz.AuthzContract.ALGORITHM,keyId,null),authPair.getPrivate());
+        String hash=com.bkanent.common.authz.AuthzCanonicalHash.snapshotHash(snap);
+        var context=com.bkanent.common.authz.AuthzSignature.sign(new com.bkanent.common.authz.AuthorizationContext(actor,1,0,hash,
+                java.util.List.of(),"marketing-content-service",b.requestId(),null,null,digest,
+                com.bkanent.common.authz.AuthzCanonicalHash.resolveRequestHash(token,b),nonce,now,now+60,now+300,ids,
+                com.bkanent.common.authz.AuthzContract.ALGORITHM,keyId,null),authPair.getPrivate());
+        var fresh=com.bkanent.common.authz.AuthzSignature.sign(new com.bkanent.common.authz.AuthzFreshness(actor,1,0,
+                com.bkanent.common.authz.AuthorizationStatus.ACTIVE,hash,now,now+20,nonce,
+                com.bkanent.common.authz.AuthzContract.ALGORITHM,keyId,null),authPair.getPrivate());
+        return http.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:"+port+path))
+                .timeout(Duration.ofSeconds(5)).header("Authorization","Bearer "+token)
+                .header(com.bkanent.common.authz.AuthzTransportHeaders.REQUEST_BINDING_HEADER,
+                        com.bkanent.common.authz.AuthzWireCodec.encodeBinding(b))
+                .header(com.bkanent.common.authz.AuthzTransportHeaders.RESPONSE_HEADER,
+                        com.bkanent.common.authz.AuthzWireCodec.encodeResponse(new com.bkanent.common.authz.AuthzResponse(snap,context,fresh)))
+                .build(),HttpResponse.BodyHandlers.discarding()).statusCode();
     }
 
     static String mysqlUrl(String host, String loopbackPort) {

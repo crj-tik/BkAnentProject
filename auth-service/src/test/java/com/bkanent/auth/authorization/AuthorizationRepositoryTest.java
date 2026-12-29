@@ -32,6 +32,10 @@ class AuthorizationRepositoryTest {
     void setup() throws Exception {
         var dataSource = new DriverManagerDataSource("jdbc:h2:mem:" + UUID.randomUUID()
                 + ";MODE=MySQL;DB_CLOSE_DELAY=-1;LOCK_TIMEOUT=5000", "sa", "");
+        setup(dataSource);
+    }
+
+    void setup(javax.sql.DataSource dataSource) throws Exception {
         jdbc = new JdbcTemplate(dataSource);
         // Use migration DDL, adapting only MySQL storage/charset clauses for H2. Predicates are unmodified.
         String migration = Files.readString(migrationPath());

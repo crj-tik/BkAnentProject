@@ -55,11 +55,39 @@ class ListingSigningWaitlistStateTest {
         jdbc.update("INSERT INTO listing_signing_waitlist_cycle(listing_id,sale_review_id,opened_ms) VALUES(4,?,?)",sale.toString(),now.get());
         seed(jdbc,sale,first,1,9,now.get());seed(jdbc,sale,second,2,10,now.get());seed(jdbc,sale,third,3,11,now.get());
         var choice=new AtomicReference<>(Outcome.UNKNOWN);
-        var elig=mock(ListingSigningWaitlistQualificationClient.class);
-        when(elig.verdict(any())).thenAnswer(inv->{
-            com.bkanent.common.authz.SigningWaitlistQualification.Target request=inv.getArgument(0);
-            return request.order().equals(first)?choice.get():Outcome.ELIGIBLE;
+        var thirdFacts=new AtomicReference<>(Outcome.ELIGIBLE);
+        var genesis=KeyPairGenerator.getInstance("Ed25519");
+        var authKey=genesis.generateKeyPair();var customerKey=genesis.generateKeyPair();var listingKey=genesis.generateKeyPair();
+        var props=new com.bkanent.listing.config.ListingAuthorizationProperties();props.setEnabled(true);
+        props.setAuthorityPublicKeys(Map.of("sales42-waitlist-auth",ServiceIdentityCrypto.encodePublicKey(authKey.getPublic())));
+        var sourceKey=Files.createTempFile("sales42-controlled-waitlist-key-",".pem");
+        ListingSigningWaitlistQualificationClient elig;
+        try{
+            Files.writeString(sourceKey,"-----BEGIN PRIVATE KEY-----\n"+Base64.getEncoder().encodeToString(listingKey.getPrivate().getEncoded())+"\n-----END PRIVATE KEY-----\n");
+            var env=new org.springframework.mock.env.MockEnvironment()
+                .withProperty("listing.signing-waitlist.current-proof.key-id","sales42-waitlist-listing")
+                .withProperty("listing.signing-waitlist.current-proof.private-key-file",sourceKey.toString())
+                .withProperty("listing.signing-waitlist.current-proof.customer-key-id","sales42-waitlist-customer")
+                .withProperty("listing.signing-waitlist.current-proof.customer-public-key",ServiceIdentityCrypto.encodePublicKey(customerKey.getPublic()));
+            elig=new ListingSigningWaitlistQualificationClient(env,props);
+        }finally{Files.deleteIfExists(sourceKey);}
+        // 真实资格客户端分别核签两域的受控合成结果；不冒充目标Auth/Customer跨域服务。
+        var authSource=mock(AuthAuthorizationRpcService.class);
+        var customerSource=mock(com.bkanent.common.rpc.ListingSigningIdentityRpcService.class);
+        when(authSource.checkSigningWaitlistBroker(any(),any())).thenAnswer(inv->{
+            SigningWaitlistQualification.Target target=inv.getArgument(0);CallerProof proof=inv.getArgument(1);
+            verifyProof(target,proof,SigningWaitlistQualification.AUTH,AuthzRpcOperation.CHECK_SIGNING_WAITLIST_BROKER,listingKey);
+            return SigningWaitlistQualification.SignedResult.sign(SigningWaitlistQualification.AUTH,target,proof,
+                    target.order().equals(first)?choice.get():Outcome.ELIGIBLE,Instant.now(),"sales42-waitlist-auth",authKey.getPrivate());
         });
+        when(customerSource.checkSigningWaitlistFacts(any(),any())).thenAnswer(inv->{
+            SigningWaitlistQualification.Target target=inv.getArgument(0);CallerProof proof=inv.getArgument(1);
+            verifyProof(target,proof,SigningWaitlistQualification.CUSTOMER,AuthzRpcOperation.CHECK_SIGNING_WAITLIST_CUSTOMER,listingKey);
+            return SigningWaitlistQualification.SignedResult.sign(SigningWaitlistQualification.CUSTOMER,target,proof,
+                    target.order().equals(third)?thirdFacts.get():Outcome.ELIGIBLE,Instant.now(),"sales42-waitlist-customer",customerKey.getPrivate());
+        });
+        org.springframework.test.util.ReflectionTestUtils.setField(elig,"auth",authSource);
+        org.springframework.test.util.ReflectionTestUtils.setField(elig,"customer",customerSource);
         var provider=new StaticListableBeanFactory();
         var service=new ListingSigningWaitlist(jdbc,manager,elig,provider.getBeanProvider(ListingHrWaitlistResponsibility.class),
                 provider.getBeanProvider(ListingHrScopeAdmission.class),testClock);
@@ -70,6 +98,15 @@ class ListingSigningWaitlistStateTest {
         write.executeWithoutResult(st->service.afterOriginalReleased(4,release));
         assertEquals("INELIGIBLE",state(jdbc,first));assertEquals("RESERVED",state(jdbc,second));
         assertEquals("WAITING",state(jdbc,third));
+        // 实际候补HTTP控制器与正式签名Filter，无资格、非本经办或未递补不得靠确认绕过。
+        var mvc=org.springframework.test.web.servlet.setup.MockMvcBuilders
+            .standaloneSetup(new com.bkanent.listing.controller.ListingSigningWaitlistController(service,null,null))
+            .setControllerAdvice(new AuthzRestExceptionHandler()).addFilters(new com.bkanent.listing.rag.ListingAuthorizationIngressFilter(props)).build();
+        String confirm="/listings/4/signing/waitlist/"+third+"/confirm";
+        var ops=SigningWaitlistQualification.buyerOperations(SigningWaitlistQualification.Mode.SINGLE);
+        var deniedBody="{\"requestId\":\"before-reserved\",\"expectedVersion\":1}";
+        assertEquals(401,mvc.perform(signedWaitlist(authKey,confirm,deniedBody,103L,203L,ops)).andReturn().getResponse().getStatus());
+        assertEquals(0,jdbc.queryForObject("SELECT COUNT(*) FROM listing_signing_waitlist_action",Integer.class));
         assertEquals(release.toString(),jdbc.queryForObject("SELECT promotion_trigger_id FROM listing_signing_waitlist_entry WHERE waitlist_id=?",
                 String.class,second.toString()));
         long expiry=jdbc.queryForObject("SELECT expires_ms FROM listing_signing_waitlist_entry WHERE waitlist_id=?",Long.class,second.toString());
@@ -81,6 +118,55 @@ class ListingSigningWaitlistStateTest {
         service.expireDue();assertEquals("RESERVED",state(jdbc,third));
         assertEquals(0,jdbc.queryForObject("SELECT COUNT(*) FROM listing_signing_registration",Integer.class));
         assertEquals(2,jdbc.queryForObject("SELECT COUNT(*) FROM listing_signing_waitlist_notice",Integer.class));
+        long originalDeadline=jdbc.queryForObject("SELECT expires_ms FROM listing_signing_waitlist_entry WHERE waitlist_id=?",Long.class,third.toString());
+        var body="{\"requestId\":\"sales42-one-confirm\",\"expectedVersion\":2}";
+        assertEquals(403,mvc.perform(signedWaitlist(authKey,confirm,body,103L,203L,List.of())).andReturn().getResponse().getStatus());
+        assertEquals(403,mvc.perform(signedWaitlist(authKey,confirm,body,105L,205L,ops)).andReturn().getResponse().getStatus());
+        thirdFacts.set(Outcome.UNKNOWN);
+        var unknown=mvc.perform(signedWaitlist(authKey,confirm,body,103L,203L,ops)).andReturn().getResponse();
+        assertTrue(unknown.getStatus()>=400);assertEquals("RESERVED",state(jdbc,third));
+        assertEquals(0,jdbc.queryForObject("SELECT COUNT(*) FROM listing_signing_waitlist_action",Integer.class));
+        thirdFacts.set(Outcome.ELIGIBLE);
+        var accepted=mvc.perform(signedWaitlist(authKey,confirm,body,103L,203L,ops)).andReturn().getResponse();
+        assertEquals(200,accepted.getStatus(),accepted.getContentAsString());
+        var replay=mvc.perform(signedWaitlist(authKey,confirm,body,103L,203L,ops)).andReturn().getResponse();
+        assertEquals(200,replay.getStatus());
+        var json=new com.fasterxml.jackson.databind.ObjectMapper();
+        assertEquals(json.readTree(accepted.getContentAsString()),json.readTree(replay.getContentAsString()));
+        assertEquals("CONFIRMED",state(jdbc,third));
+        assertEquals(103L,jdbc.queryForObject("SELECT confirmed_by FROM listing_signing_waitlist_entry WHERE waitlist_id=?",Long.class,third.toString()));
+        assertEquals(originalDeadline,jdbc.queryForObject("SELECT expires_ms FROM listing_signing_waitlist_entry WHERE waitlist_id=?",Long.class,third.toString()));
+        assertEquals(1,jdbc.queryForObject("SELECT COUNT(*) FROM listing_signing_waitlist_action WHERE action_kind='CONFIRM'",Integer.class));
+        assertEquals(0,jdbc.queryForObject("SELECT COUNT(*) FROM listing_signing_registration",Integer.class));
+        var secondConfirm="{\"requestId\":\"sales42-second-confirm\",\"expectedVersion\":3}";
+        assertTrue(mvc.perform(signedWaitlist(authKey,confirm,secondConfirm,103L,203L,ops)).andReturn().getResponse().getStatus()>=400);
+        assertEquals(1,jdbc.queryForObject("SELECT COUNT(*) FROM listing_signing_waitlist_action WHERE action_kind='CONFIRM'",Integer.class));
+        System.out.println("SALES42_WAITLIST_SIGNED_CURRENT_OWNER_SINGLE_CONFIRMATION_NOT_CONTRACT_APPROVAL_OK");
+    }
+    private static void verifyProof(SigningWaitlistQualification.Target target,CallerProof proof,String audience,
+            AuthzRpcOperation op,java.security.KeyPair listingKey){
+        AuthzSignature.verifyCallerProof(proof,SigningWaitlistQualification.LISTING,audience,op,target.order().toString(),
+                target.digest(),proof.nonce(),Set.of(op),Map.of("sales42-waitlist-listing",listingKey.getPublic()),Instant.now());
+    }
+    private static org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder signedWaitlist(java.security.KeyPair key,
+            String path,String content,long actor,long broker,List<String> permissions){
+        byte[] body=content.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        String hash=AuthzCanonicalHash.bodyHash(body),user=Long.toString(actor),token="sales42-synthetic-token",keyId="sales42-waitlist-auth";
+        byte[] bytes=new byte[32];new java.security.SecureRandom().nextBytes(bytes);
+        String nonce=Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);long now=Instant.now().getEpochSecond();
+        var binding=new RequestBinding("gateway","listing-master-service","POST",path,path,List.of(),UUID.randomUUID().toString(),
+                null,null,hash,hash,nonce,now,now+60);
+        var ids=Map.of("COMPANY",50L,"ORG_STORE",881L,"STORE",1881L,"BROKER",broker);
+        var snapshot=AuthzSignature.sign(new AuthorizationSnapshot(user,1,1,false,permissions,null,ids,AuthzContract.ALGORITHM,keyId,null),key.getPrivate());
+        var snapshotHash=AuthzCanonicalHash.snapshotHash(snapshot);
+        var ctx=AuthzSignature.sign(new AuthorizationContext(user,1,0,snapshotHash,permissions,"listing-master-service",binding.requestId(),
+                null,null,hash,AuthzCanonicalHash.resolveRequestHash(token,binding),nonce,now,now+60,now+300,ids,AuthzContract.ALGORITHM,keyId,null),key.getPrivate());
+        var fresh=AuthzSignature.sign(new AuthzFreshness(user,1,0,AuthorizationStatus.ACTIVE,snapshotHash,now,now+30,nonce,
+                AuthzContract.ALGORITHM,keyId,null),key.getPrivate());
+        return org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path)
+                .contentType(org.springframework.http.MediaType.APPLICATION_JSON).content(body).header("Authorization","Bearer "+token)
+                .header(AuthzTransportHeaders.RESPONSE_HEADER,AuthzWireCodec.encodeResponse(new AuthzResponse(snapshot,ctx,fresh)))
+                .header(AuthzTransportHeaders.REQUEST_BINDING_HEADER,AuthzWireCodec.encodeBinding(binding));
     }
     @Test void signedSourceSketchReadsSamePreparedOriginalOnlyWithoutSwitchingHolder() throws Exception {
         var ds=new DriverManagerDataSource("jdbc:h2:mem:waitlist-prepared-"+UUID.randomUUID()+";MODE=MySQL;DB_CLOSE_DELAY=-1","sa","");

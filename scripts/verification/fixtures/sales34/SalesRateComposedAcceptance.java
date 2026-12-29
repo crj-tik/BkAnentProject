@@ -43,7 +43,7 @@ public final class SalesRateComposedAcceptance {
     static final ObjectMapper JSON=new ObjectMapper().findAndRegisterModules();
     private static String nonce(){byte[] b=new byte[32];new SecureRandom().nextBytes(b);return Base64.getUrlEncoder().withoutPadding().encodeToString(b);}
     static String id(String prefix){return prefix+"-"+UUID.randomUUID();}
-    private static MockHttpServletRequestBuilder signed(AuthAuthorizationRpcService auth,SalesRateAuthFixture fx,long actor,String method,String path,String content){
+    static MockHttpServletRequestBuilder signed(AuthAuthorizationRpcService auth,SalesRateAuthFixture fx,long actor,String method,String path,String content){
         URI uri=URI.create(path);String token=fx.token(actor);byte[] body=content.getBytes(StandardCharsets.UTF_8);
         long now=Instant.now().getEpochSecond();String hash=AuthzCanonicalHash.bodyHash(body);
         var b=new RequestBinding("gateway","listing-master-service",method,uri.getPath(),uri.getPath(),AuthzWireCodec.parseQuery(uri.getRawQuery()),
@@ -105,8 +105,18 @@ public final class SalesRateComposedAcceptance {
         final MockMvc rateHttp,signHttp,dualHttp,feeHttp;
         final AtomicInteger scopeCalls=new AtomicInteger(),dayCalls=new AtomicInteger(),freezeCalls=new AtomicInteger();
         Flow(SalesRateAuthFixture fx,AuthAuthorizationRpcService auth)throws Exception{
+            this(fx,auth,null);
+        }
+        Flow(SalesRateAuthFixture fx,AuthAuthorizationRpcService auth,Path persistentDb)throws Exception{
             this.fx=fx;this.auth=auth;base=new Registration(fx,auth);
-            base.setUp();base.createApplications();base.registrationSetup();base.authority=fx.authority;base.setupSigning();j=base.jdbc;
+            if(persistentDb==null)base.setUp();
+            else {
+                var ds=new org.h2.jdbcx.JdbcDataSource();
+                ds.setURL("jdbc:h2:file:"+persistentDb.toAbsolutePath()+";MODE=MySQL;DB_CLOSE_DELAY=-1");
+                ds.setUser("sa");ds.setPassword("");
+                base.setUp(Path.of(".."),ds);
+            }
+            base.createApplications();base.registrationSetup();base.authority=fx.authority;base.setupSigning();j=base.jdbc;
             ((com.bkanent.listing.config.ListingSigningReviewScopeProperties)ReflectionTestUtils.getField(base,"reviewScope")).setQueueCompanyIds(Set.of(COMPANY));
             ((com.bkanent.listing.config.ListingTransferReviewScopeProperties)ReflectionTestUtils.getField(base,"transferScope")).setQueueCompanyIds(Set.of(COMPANY));
             // 实际既有迁移（H2仅存储引擎适配），原源成交/候补表在既有回归保持完整。

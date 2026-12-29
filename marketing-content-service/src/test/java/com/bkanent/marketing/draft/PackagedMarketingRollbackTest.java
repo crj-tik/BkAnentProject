@@ -16,12 +16,13 @@ import java.util.zip.ZipFile;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-@EnabledIfSystemProperty(named = "rollbackLegacyMarketingJar", matches = ".+")
+@EnabledIfSystemProperty(named = "rollbackCurrentMarketingJar", matches = ".+")
 class PackagedMarketingRollbackTest {
     @TempDir Path work;
     private final boolean mq = Boolean.getBoolean("rollbackMqReceiptsProbe");
 
     @Test
+    @EnabledIfSystemProperty(named = "rollbackLegacyMarketingJar", matches = ".+")
     void isolatedUpgradeDatabaseSurvivesBootedCandidateBaselineCandidate() throws Exception {
         var current = Path.of(System.getProperty("rollbackCurrentMarketingJar"));
         var baseline = Path.of(System.getProperty("rollbackLegacyMarketingJar"));
@@ -69,16 +70,65 @@ class PackagedMarketingRollbackTest {
         if (mq) System.out.println("PACKAGED_MQ_RECEIPTS_ROLLBACK_OK");
     }
 
+    @Test
+    @EnabledIfSystemProperty(named = "rollbackSemanticCurrentOnly", matches = "true")
+    void exactCurrentArtifactRestartsUnderSelectOnlyPrincipalWithoutRevertingAuthorization() throws Exception {
+        assertThat(System.getenv("BK_ROLLBACK_MYSQL_HOST")).isNull();
+        Path current = Path.of(System.getProperty("rollbackCurrentMarketingJar"));
+        Path artifact = unpack(current, work.resolve("current-exact"));
+        Path probe = work.resolve("probe");
+        String classFile = PackagedMarketingRollbackProbe.class.getName().replace('.', '/') + ".class";
+        Path target = probe.resolve(classFile);
+        Files.createDirectories(target.getParent());
+        try (var in = PackagedMarketingRollbackProbe.class.getResourceAsStream("/" + classFile)) {
+            assertThat(in).isNotNull();
+            Files.copy(in, target);
+        }
+        String url = "jdbc:h2:file:" + work.resolve("semantic-history") + ";MODE=MySQL";
+        var fixture = new DriverManagerDataSource(url,"sa","");
+        new ResourceDatabasePopulator(new ClassPathResource("draft/image-selection-fixture.sql")).execute(fixture);
+        var jdbc = new JdbcTemplate(fixture);
+        jdbc.update("INSERT INTO marketing_workflow_draft(content_id,owner_user_id,current_revision) VALUES(?,?,1)",
+                PackagedMarketingRollbackProbe.CONTENT,77);
+        jdbc.update("""
+                INSERT INTO marketing_workflow_draft_revision(content_id,revision_no,content_hash,draft_json,listing_snapshot_json)
+                VALUES(?,1,?,?,?)
+                """,PackagedMarketingRollbackProbe.CONTENT,"a".repeat(64),"{\"body\":\"synthetic legacy sample\"}",
+                "{\"listingId\":\"101\",\"askingPriceYuan\":\"3200000.01\"}");
+        seedQueueFixtures(fixture,jdbc);
+        // 实际数据库权限守门；不是仅在连接上设置 readOnly 提示。
+        jdbc.execute("CREATE USER IF NOT EXISTS semantic_reader PASSWORD 'isolated-reader'");
+        jdbc.execute("GRANT SELECT ON SCHEMA PUBLIC TO semantic_reader");
+        jdbc.execute("CREATE USER IF NOT EXISTS semantic_writer PASSWORD 'isolated-writer'");
+        jdbc.execute("GRANT SELECT ON SCHEMA PUBLIC TO semantic_writer");
+        jdbc.execute("GRANT UPDATE ON marketing_workflow_draft TO semantic_writer");
+        var queueHistory=queueSnapshot(fixture);
+        var draftHistory=jdbc.queryForList("SELECT * FROM marketing_workflow_draft_revision");
+        for(String stage:new String[]{"candidate-first","semantic-readonly","candidate-restored"}){
+            run(probe,artifact,stage,url,true);
+            assertThat(queueSnapshot(fixture)).isEqualTo(queueHistory);
+            assertThat(jdbc.queryForList("SELECT * FROM marketing_workflow_draft_revision")).isEqualTo(draftHistory);
+        }
+        System.out.println("PACKAGED_CURRENT_SEMANTIC_READONLY_RESTART_OK");
+    }
+
     private void run(Path probe, Path artifact, String stage, String h2Url) throws Exception {
+        run(probe,artifact,stage,h2Url,false);
+    }
+
+    private void run(Path probe, Path artifact, String stage, String h2Url, boolean semantic) throws Exception {
         String classpath = probe + File.pathSeparator + artifact.resolve("BOOT-INF/classes") + File.pathSeparator
                 + artifact.resolve("BOOT-INF/lib/*");
         if (h2Url != null) {
             classpath += File.pathSeparator + Path.of(org.h2.Driver.class.getProtectionDomain().getCodeSource().getLocation().toURI());
         }
         Path log = work.resolve(stage + ".log");
-        var builder = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-                "-cp", classpath, PackagedMarketingRollbackProbe.class.getName(),
-                artifact.resolve("BOOT-INF/classes").toString(), stage)
+        var command=new java.util.ArrayList<String>();
+        command.add(Path.of(System.getProperty("java.home"), "bin", "java").toString());
+        if(semantic)command.addAll(java.util.List.of("-XX:ActiveProcessorCount=2","-Xmx650m"));
+        command.addAll(java.util.List.of("-cp",classpath,PackagedMarketingRollbackProbe.class.getName(),
+                artifact.resolve("BOOT-INF/classes").toString(),stage));
+        var builder = new ProcessBuilder(command)
                 .directory(work.toFile()).redirectErrorStream(true).redirectOutput(log.toFile());
         builder.environment().clear();
         if (h2Url == null) {
@@ -89,7 +139,8 @@ class PackagedMarketingRollbackTest {
         } else {
             builder.environment().put("BK_ROLLBACK_H2_URL", h2Url);
         }
-        if (mq) builder.environment().put("BK_ROLLBACK_MQ_RECEIPTS", "1");
+        if (mq || semantic) builder.environment().put("BK_ROLLBACK_MQ_RECEIPTS", "1");
+        if (semantic) builder.environment().put("BK_ROLLBACK_SEMANTIC_CURRENT", "1");
         var process = builder.start();
         try {
             if (!process.waitFor(90, TimeUnit.SECONDS)) throw new AssertionError("Packaged Marketing process did not finish: " + stage);
@@ -104,7 +155,12 @@ class PackagedMarketingRollbackTest {
                 throw new AssertionError("Packaged Marketing process failed at " + stage + ": " + diagnostics + " " + sqlStates);
             }
             assertThat(Files.readAllLines(log)).contains("Verified packaged Marketing: " + stage);
-            if (mq) assertThat(Files.readAllLines(log)).contains("Verified MQ read-only rollback receipts: " + stage);
+            if (mq || semantic) assertThat(Files.readAllLines(log)).contains("Verified MQ read-only rollback receipts: " + stage);
+            if (semantic) {
+                String marker="Verified current authorization and SQL mode: "+stage+("semantic-readonly".equals(stage)?":READ_ONLY":":WRITER");
+                assertThat(Files.readAllLines(log)).contains(marker);
+                System.out.println(marker);
+            }
         } finally {
             if (process.isAlive()) {
                 process.destroyForcibly();
