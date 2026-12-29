@@ -117,6 +117,13 @@ public class OfficialA2aAgentClient implements A2aAgentClient {
             catch (RuntimeException invalid) { throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED); }
             String operation = authorizationProperties.operationForCapability(capability);
             if (operation == null) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+            if("listing-agent".equals(descriptor.agentId())&&"listing.read".equals(operation)){
+                String comparison=ListingComparisonPurpose.operation(request==null?null:request.skillSelection(),request==null?null:request.structuredContext());
+                var ops=entry.session().context().allowedOperations();
+                String source=ops.contains("listing.read.all")?"listing.read.all":"listing.read";
+                if(comparison!=null){entry.session().requirePermission(source);operation=comparison;}
+                else if(!ops.contains("listing.read")&&ops.contains("listing.read.all"))operation=source;
+            }
             entry.session().requirePermission(operation);
             if (com.bkanent.common.agent.PlatformCapability.AGENT_ID.equals(descriptor.agentId())) {
                 requirePlatformCapability(entry.session(), request);
@@ -143,6 +150,13 @@ public class OfficialA2aAgentClient implements A2aAgentClient {
             AgentAuthorizationScope.Entry entry = AgentAuthorizationScope.current();
             if (entry == null) throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
             entry.requireRunAssociation();
+            if(request!=null&&"listing-agent".equals(request.targetAgentId())){
+                String comparison=ListingComparisonPurpose.operation(request.skillSelection(),request.structuredContext());
+                if(comparison!=null){
+                    entry.session().requirePermission(comparison);
+                    entry.session().requirePermission(entry.session().context().allowedOperations().contains("listing.read.all")?"listing.read.all":"listing.read");
+                }
+            }
             return;
         }
         if (credentials != null) credentials.credentials(String.valueOf(request.structuredContext().get("userId")));

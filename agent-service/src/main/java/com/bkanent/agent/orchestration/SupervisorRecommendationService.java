@@ -63,6 +63,32 @@ public final class SupervisorRecommendationService {
         pointer.set("projectRelation",body.get("projectRelation"));
         return projection;
     }
+    static final String READ="listing.comparison.read";
+    void validateRead(JsonNode reportId){
+        if(reportId==null||!reportId.isTextual())throw invalid();
+        var payload=json.createObjectNode().put("reportId",reportId.textValue());
+        contracts.validateRequest("listing-agent",READ,"1.0",envelope("validate","validate",payload).put("action",READ));
+    }
+    JsonNode readReport(JsonNode reportId,String run,String session,String call,String actor){
+        validateRead(reportId);
+        var entry=AgentAuthorizationScope.current();
+        if(entry==null)throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
+        entry.requireRunAssociation();entry.requireActor(actor);
+        var ctx=entry.session().context();
+        if(!run.equals(ctx.runId())||!session.equals(ctx.sessionId()))throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        var envelope=envelope(run,call,json.createObjectNode().put("reportId",reportId.textValue())).put("action",READ);
+        var response=transport.exchangeListingComparisonRead(id(run,call,"history-task"),session,envelope);
+        contracts.validateResponse("listing-agent",READ,"1.0",envelope,response);
+        if(!"SUCCEEDED".equals(response.path("status").textValue())){
+            AuthzErrorCode failure;
+            try{failure=AuthzErrorCode.valueOf(response.at("/payload/code").asText());}
+            catch(IllegalArgumentException e){failure=AuthzErrorCode.AUTHORIZATION_UNAVAILABLE;}
+            throw new AuthzException(failure);
+        }
+        // 只读返回受权的 Listing 原报告视图，不写入新的领域报告或推导 Customer 条件。
+        return response.path("payload");
+    }
+
     private JsonNode exchange(String run,String session,String call,ObjectNode payload){
         var envelope=envelope(run,call,payload);
         var response=transport.exchangeListingRecommendation(id(run,call,"task"),session,envelope);

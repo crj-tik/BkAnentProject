@@ -59,6 +59,9 @@ class ComparisonWorkflowContractTest {
         assertThrows(IllegalArgumentException.class,()->contracts.validateResponse(A,P,V,envelope(P,false),p));
         var history=envelope(R,true);((ObjectNode)history.path("payload")).withArray("cards").add(history.at("/payload/cards/0").deepCopy());
         contracts.validateResponse(A,R,V,envelope(R,false),history);
+        var foreignHistory=envelope(R,true);
+        ((ObjectNode)foreignHistory.at("/payload/cards/0")).putObject("totalPrice").put("currency","USD").put("unit","YUAN").put("amount","100");
+        contracts.validateResponse(A,R,V,envelope(R,false),foreignHistory);
         var create=envelope(C,true);((ObjectNode)create.at("/payload/report")).withArray("cards").add(create.at("/payload/report/cards/0").deepCopy());
         assertThrows(IllegalArgumentException.class,()->contracts.validateResponse(A,C,V,envelope(C,false),create));
     }

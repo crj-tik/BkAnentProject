@@ -86,8 +86,11 @@ public class SupervisorCapabilityCatalog {
             var comparison = comparisonBindings(descriptor);
             if (!comparison.isEmpty()) description += "\n可按 describeComparisonContract 单独查看已登记动作的请求或结果结构，不执行业务。";
             if(recommendationReady(descriptor,comparison))description+="\nprepareRecommendation 只接收本轮确认的临时条件；正式买方使用原授权匹配工作，不填客户来源。";
+            if("listing-agent".equals(descriptor.agentId()))description+="\nlisting-comparison 明确 context.listingRefs 及原版本创建，或明确 context.reportId 只读本人历史，不可混填；comparisonPurpose 可选 CREATE/READ 且必须吻合。";
+            boolean historyReady=comparisonReady(descriptor,comparison,SupervisorRecommendationService.READ);
+            if(historyReady)description+="\nreadComparisonReport 按真实 reportId 只读取本人获权的原 Listing 报告。";
             var callback = callback(id, description, com.bkanent.common.agent.PlatformCapability.AGENT_ID.equals(descriptor.agentId())
-                    ? PLATFORM_A2A_SCHEMA : listingSchema(comparison,recommendationReady(descriptor,comparison)), (arguments, context) ->
+                    ? PLATFORM_A2A_SCHEMA : listingSchema(comparison,recommendationReady(descriptor,comparison),historyReady), (arguments, context) ->
                     invokeAgent(descriptor.agentId(), arguments, context));
             add(result, new SupervisorCapability(id, "a2a", descriptor.agentId(), card.version(), callback));
         }
@@ -182,16 +185,19 @@ public class SupervisorCapabilityCatalog {
     }
 
     private boolean recommendationReady(RegisteredAgentDescriptor descriptor,Map<String,String> bindings){
-        if(recommendations==null||!bindings.containsKey(SupervisorRecommendationService.ACTION))return false;
+        return comparisonReady(descriptor,bindings,SupervisorRecommendationService.ACTION);
+    }
+    private boolean comparisonReady(RegisteredAgentDescriptor descriptor,Map<String,String> bindings,String action){
+        if(recommendations==null||!bindings.containsKey(action))return false;
         var entries=descriptor.agentCard().capabilities().get("extensions");
         if(!(entries instanceof List<?> list))return false;
         for(var row:list)if(row instanceof Map<?,?> ext
                 &&com.bkanent.common.a2a.workflow.WorkflowContractRegistry.COMPARISON_EXTENSION.equals(ext.get("uri"))
                 &&ext.get("params") instanceof Map<?,?> params&&"PARTIAL".equals(params.get("availability"))
-                &&params.get("readyActions") instanceof List<?> ready&&ready.contains(SupervisorRecommendationService.ACTION))return true;
+                &&params.get("readyActions") instanceof List<?> ready&&ready.contains(action))return true;
         return false;
     }
-    private String listingSchema(Map<String, String> bindings,boolean ready) {
+    private String listingSchema(Map<String, String> bindings,boolean ready,boolean historyReady) {
         if (bindings.isEmpty()) return A2A_SCHEMA;
         var schema = mapper.createObjectNode().put("type", "object");
         var variants = schema.putArray("oneOf").add(uncheckedSchema());
@@ -200,6 +206,11 @@ public class SupervisorCapabilityCatalog {
         var props = describe.putObject("properties");
         props.putObject("describeComparisonContract").put("type", "string").set("enum", mapper.valueToTree(bindings.keySet()));
         props.putObject("direction").putArray("enum").add("request").add("result");
+        if(historyReady){
+            var history=variants.addObject().put("type","object").put("additionalProperties",false);
+            history.putArray("required").add("readComparisonReport");
+            history.putObject("properties").putObject("readComparisonReport").put("type","string").put("minLength",1).put("maxLength",128);
+        }
         if(ready){
             var prepare=variants.addObject().put("type","object").put("additionalProperties",false);
             prepare.putArray("required").add("prepareRecommendation");
@@ -268,6 +279,10 @@ public class SupervisorCapabilityCatalog {
         String runId = required(context, "runId"), callId = required(context, "callId");
         // 读取契约只用本地受管副本，确认当前 Agent Card 同版后返回，不形成领域调用。
         if (arguments.containsKey("describeComparisonContract")) return describeComparison(arguments, descriptor);
+        if(arguments.containsKey("readComparisonReport")){
+            validateHistoryArguments(descriptor,arguments);
+            return json(recommendations.readReport(mapper.valueToTree(arguments.get("readComparisonReport")),runId,required(context,"sessionId"),callId,actor));
+        }
         if(arguments.containsKey("prepareRecommendation")){
             validateRecommendationArguments(descriptor,arguments);
             return json(recommendations.temporary(mapper.valueToTree(arguments.get("prepareRecommendation")),runId,
@@ -311,10 +326,21 @@ public class SupervisorCapabilityCatalog {
             describeComparison(arguments, descriptor);
             return;
         }
+        if(arguments.containsKey("readComparisonReport")){validateHistoryArguments(descriptor,arguments);return;}
         if(arguments.containsKey("prepareRecommendation")){
             validateRecommendationArguments(descriptor,arguments);return;
         }
-        resolveChildSkill(descriptor, arguments.get("skill"));
+        var selected=resolveChildSkill(descriptor,arguments.get("skill"));
+        if("listing-agent".equals(descriptor.agentId())){
+            Map<String,Object> context=arguments.get("context") instanceof Map<?,?> raw?
+                mapper.convertValue(raw,new com.fasterxml.jackson.core.type.TypeReference<Map<String,Object>>(){}):Map.of();
+            com.bkanent.agent.client.ListingComparisonPurpose.operation(selected,context);
+        }
+    }
+    private void validateHistoryArguments(RegisteredAgentDescriptor descriptor,Map<String,Object> args){
+        if(!comparisonReady(descriptor,comparisonBindings(descriptor),SupervisorRecommendationService.READ)
+                ||!args.keySet().equals(java.util.Set.of("readComparisonReport")))throw new IllegalArgumentException("COMPARISON_READ_NOT_AVAILABLE");
+        recommendations.validateRead(mapper.valueToTree(args.get("readComparisonReport")));
     }
     private void validateRecommendationArguments(RegisteredAgentDescriptor descriptor,Map<String,Object> args){
         if(!recommendationReady(descriptor,comparisonBindings(descriptor))

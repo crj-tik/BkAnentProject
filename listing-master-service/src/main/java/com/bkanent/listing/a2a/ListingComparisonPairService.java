@@ -15,7 +15,7 @@ import java.util.*;
 /** 仅固定 Supervisor 显式选择的两套当前房源，使用真实 Listing 报告域。 */
 @Service
 public final class ListingComparisonPairService {
-    public static final String ACTION="listing.comparison.create-pair", REGENERATE="listing.comparison.regenerate";
+    public static final String ACTION="listing.comparison.create-pair", REGENERATE="listing.comparison.regenerate", READ="listing.comparison.read";
     private final ListingBuyerMatchSource source;
     private final ListingComparisonService reports;
     private final ObjectMapper json;
@@ -74,6 +74,20 @@ public final class ListingComparisonPairService {
         }
     }
 
+    /** 官方历史读取以独立本人读权委派，不要求创建或推荐权限。 */
+    public ObjectNode read(String session,JsonNode request){
+        var lease=A2aCredentialContext.required();var ctx=lease.authorizationContext();
+        if(!lease.versioned()||!"agent-service".equals(lease.verifiedCallerService())
+                ||!Objects.equals(session,ctx.sessionId())||!request.path("workflowId").asText().equals(ctx.runId()))
+            throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        if(!"compare.report.read.own".equals(lease.requireDelegatedOperation()))
+            throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        var report=reports.getOwned(request.at("/payload/reportId").textValue());
+        lease.verify();
+        // getOwned 已核本人和原历史来源、剥离正式客户私有运行态条件。
+        return reportView(report);
+    }
+
     private com.bkanent.common.a2a.A2aCredentialContext.Lease requireOperation(String session,JsonNode request){
         var lease=A2aCredentialContext.required();var ctx=lease.authorizationContext();
         if(!lease.versioned()||!"agent-service".equals(lease.verifiedCallerService())
@@ -88,16 +102,20 @@ public final class ListingComparisonPairService {
 
     private ObjectNode view(String outcome,com.bkanent.listing.comparison.model.ListingComparisonReportResponse report){
         // 新旧报告均直接使用领域已存原行、卡片和确定性指标，不由工作台或模型重算事实。
-        var result=json.createObjectNode().put("outcome",outcome);var view=result.putObject("report");
+        return json.createObjectNode().put("outcome",outcome).set("report",reportView(report));
+    }
+    private ObjectNode reportView(com.bkanent.listing.comparison.model.ListingComparisonReportResponse report){
+        var view=json.createObjectNode();
         view.put("reportId",report.reportId()).put("rulesVersion",report.rulesVersion()).put("createdAt",report.createdAt().toString());
         if(report.previousReportId()!=null)view.put("previousReportId",report.previousReportId());
         view.set("cards",json.valueToTree(report.cards()));view.set("metrics",json.valueToTree(report.metrics()));
         view.set("rows",json.valueToTree(report.rows()));view.set("metricWinners",json.valueToTree(report.metricWinners()));
         var freshness=report.freshness()==null?ComparisonFreshness.now(RecommendationSelectionSource.HistoryObservation.CURRENT):report.freshness();
         view.set("freshness",json.valueToTree(freshness.wire()));
-        view.set("criteria",report.criteria());view.set("recommendationRef",report.recommendationRef());
-        view.put("criteriaHash",MatchingCandidateProjection.criteriaHash(report.criteria())).put("pdfDownloadPath",report.pdfDownloadPath());
-        return result;
+        if(report.criteria()!=null){view.set("criteria",report.criteria());view.put("criteriaHash",MatchingCandidateProjection.criteriaHash(report.criteria()));}
+        if(report.recommendationRef()!=null)view.set("recommendationRef",report.recommendationRef());
+        if(report.pdfDownloadPath()!=null)view.put("pdfDownloadPath",report.pdfDownloadPath());
+        return view;
     }
     private static AuthzException invalid(){return new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);}
 }

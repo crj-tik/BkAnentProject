@@ -24,8 +24,8 @@ final class ListingComparisonContractPublication {
         var bindings = new TreeMap<String, String>();
         schema.path("x-actions").fieldNames().forEachRemaining(action ->
                 bindings.put(action, REGISTRY.fingerprint("listing-agent", action, "1.0")));
-        var extension = new AgentExtension("推荐、明确两套选择及明确重新生成可办理；历史读取动作仅登记契约，不等于执行授权", Map.of(
-                "availability", "PARTIAL", "readyActions", List.of(ListingRecommendationService.ACTION,ListingComparisonPairService.ACTION,ListingComparisonPairService.REGENERATE), "envelopeSchemaId", WorkflowContractRegistry.SUPERVISED_ENVELOPE_SCHEMA_ID,
+        var extension = new AgentExtension("推荐、明确两套选择、本人历史读取及明确重新生成可办理；发布契约不等于执行授权", Map.of(
+                "availability", "PARTIAL", "readyActions", List.of(ListingRecommendationService.ACTION,ListingComparisonPairService.ACTION,ListingComparisonPairService.READ,ListingComparisonPairService.REGENERATE), "envelopeSchemaId", WorkflowContractRegistry.SUPERVISED_ENVELOPE_SCHEMA_ID,
                 "fingerprints", Map.copyOf(bindings),
                 "schema", JSON.convertValue(schema, new TypeReference<Map<String, Object>>() {})), false,
                 WorkflowContractRegistry.COMPARISON_EXTENSION);

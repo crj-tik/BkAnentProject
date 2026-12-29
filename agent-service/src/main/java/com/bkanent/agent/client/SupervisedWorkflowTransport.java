@@ -193,6 +193,17 @@ public class SupervisedWorkflowTransport {
         return exchange(LISTING,"compare.report.create",task,sessionId,envelope,null,false,true);
     }
 
+    public JsonNode exchangeListingComparisonRead(String task,String sessionId,JsonNode envelope){
+        var entry=AgentAuthorizationScope.current();
+        if(entry==null)throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
+        entry.requireRunAssociation();entry.session().requirePermission("compare.report.read.own");
+        entry.session().requirePermission(entry.session().context().allowedOperations().contains("listing.read.all")?"listing.read.all":"listing.read");
+        contracts.validateRequest(LISTING,"listing.comparison.read",VERSION,envelope);
+        var result=exchange(LISTING,"compare.report.read.own",task,sessionId,envelope);
+        entry.session().requirePermission(entry.session().context().allowedOperations().contains("listing.read.all")?"listing.read.all":"listing.read");
+        return result;
+    }
+
     public JsonNode exchangeListingComparisonRegeneration(String task,String sessionId,JsonNode envelope){
         var entry=AgentAuthorizationScope.current();
         if(entry==null||entry.executionBinding()==null)throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
@@ -442,7 +453,7 @@ public class SupervisedWorkflowTransport {
         Route route = publication ? requirePublicationRoute(action, kind, operation, outbound)
                 : requireRoute(targetAgent, action, kind, operation);
         contracts.validateOutbound(targetAgent, action, WorkflowContractRegistry.supervisedVersion(targetAgent, action, outbound), outbound);
-        if (!(Set.of("listing.recommendation.prepare","listing.comparison.create-pair","listing.comparison.regenerate").contains(action)?recommendationConfigured():CUSTOMER.equals(targetAgent)?customerMatchingConfigured():(publication || isDraftImageAdjustment(action) || isTradeReviewRead(action) || isTradeReviewDecision(action) || TRADE_SALE_CONVERSIONS.equals(action) || SALE_SHOWCASE_CREATE.equals(action) || TRADE_CONVERSION_SUBMIT.equals(action) || TRADE_CONVERSION_IMAGE_SUBMIT.equals(action)
+        if (!(Set.of("listing.recommendation.prepare","listing.comparison.create-pair","listing.comparison.regenerate","listing.comparison.read").contains(action)?recommendationConfigured():CUSTOMER.equals(targetAgent)?customerMatchingConfigured():(publication || isDraftImageAdjustment(action) || isTradeReviewRead(action) || isTradeReviewDecision(action) || TRADE_SALE_CONVERSIONS.equals(action) || SALE_SHOWCASE_CREATE.equals(action) || TRADE_CONVERSION_SUBMIT.equals(action) || TRADE_CONVERSION_IMAGE_SUBMIT.equals(action)
                 || TRADE_CONVERSION_GROUP_SUBMIT.equals(action)
                 ? marketingConfigured() : configured()))) {
             throw new TransportException();
@@ -509,6 +520,11 @@ public class SupervisedWorkflowTransport {
         }
         session.requirePermission(operation);
         if (!context.allowedOperations().contains(operation)) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        if("listing.comparison.read".equals(outbound.path("action").asText())){
+            String source=context.allowedOperations().contains("listing.read.all")?"listing.read.all":"listing.read";
+            session.requirePermission(source);
+            if(!context.allowedOperations().contains(source))throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        }
         if (department != null && (!department.equals(context.departmentId())
                 || !List.of(operation).equals(context.allowedOperations()))) {
             throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
@@ -556,6 +572,8 @@ public class SupervisedWorkflowTransport {
         }
         if(LISTING.equals(target)&&Set.of("listing.comparison.create-pair","listing.comparison.regenerate").contains(action)&&"REQUEST".equals(kind)
                 &&"compare.report.create".equals(operation))return new Route(listingUri,"listing-master-service");
+        if(LISTING.equals(target)&&"listing.comparison.read".equals(action)&&"REQUEST".equals(kind)
+                &&"compare.report.read.own".equals(operation))return new Route(listingUri,"listing-master-service");
         if(LISTING.equals(target)&&"listing.recommendation.prepare".equals(action)&&"REQUEST".equals(kind)
                 &&Set.of("listing.read","listing.read.all").contains(operation))return new Route(listingUri,"listing-master-service");
         if (LISTING.equals(target) && ("listing.snapshot.read".equals(action) || TRADE_LISTING_CHECK.equals(action) || CASE_ALTERNATIVES.equals(action)) && "REQUEST".equals(kind)

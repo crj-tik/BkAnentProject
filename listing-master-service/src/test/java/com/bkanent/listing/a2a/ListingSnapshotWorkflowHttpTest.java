@@ -116,6 +116,7 @@ public class ListingSnapshotWorkflowHttpTest {
     @org.junit.jupiter.api.io.TempDir java.nio.file.Path reportsDir;
     private com.bkanent.listing.comparison.ListingComparisonReportStore pairStore;
     private boolean pairFixture=false;
+    private List<String> comparisonAuthOps;
     private java.util.concurrent.atomic.AtomicReference<String> publicationFault;
     private com.bkanent.listing.comparison.ListingComparisonService pairReports;
     private ListingBusinessSourceService pairBusinessSource;
@@ -358,6 +359,9 @@ public class ListingSnapshotWorkflowHttpTest {
     }
 
     private com.bkanent.common.authz.AuthzResponse historyResponse(String actor,List<String> ops,Long company){
+        return historyResponse(actor,ops,company,false);
+    }
+    private com.bkanent.common.authz.AuthzResponse historyResponse(String actor,List<String> ops,Long company,boolean bound){
         long now=Instant.now().getEpochSecond();String nonce=java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
         var identities=Map.of("BROKER",41L,AuthzContract.COMPANY_IDENTITY,company);
         String hash=AuthzCanonicalHash.bodyHash(new byte[0]);
@@ -365,7 +369,7 @@ public class ListingSnapshotWorkflowHttpTest {
             AuthzContract.ALGORITHM,AUTH_KEY_ID,null),authority.getPrivate());
         String permissionHash=AuthzCanonicalHash.snapshotHash(snap);
         var ctx=AuthzSignature.sign(new com.bkanent.common.authz.AuthorizationContext(actor,1,0,permissionHash,ops,
-            "agent-service","comparison-history-test",null,null,hash,hash,nonce,now,now+60,now+60,identities,
+            "agent-service","comparison-history-test",bound?signedRun:null,bound?signedSession:null,hash,hash,nonce,now,now+60,now+60,identities,
             AuthzContract.ALGORITHM,AUTH_KEY_ID,null),authority.getPrivate());
         var fresh=AuthzSignature.sign(new com.bkanent.common.authz.AuthzFreshness(actor,1,0,
             com.bkanent.common.authz.AuthorizationStatus.ACTIVE,permissionHash,now,now+30,nonce,AuthzContract.ALGORITHM,AUTH_KEY_ID,null),authority.getPrivate());
@@ -589,6 +593,21 @@ public class ListingSnapshotWorkflowHttpTest {
             db.jdbc.update("UPDATE listing_info SET version=6 WHERE id=?",Long.parseLong(outside));
             assertWorkflowFailure(http,pair,"compare.report.create","SOURCE_VERSION_CONFLICT");
             // 真实签名上下文、原报告存储、H2来源：调价、下架分别改变观察但不撤销历史。
+            // 本人历史读使用单独的真实只读委托，不能靠 create 或 listing.read 替代。
+            var read=request(11,CREATE).put("action",ListingComparisonPairService.READ);
+            read.putObject("payload").put("reportId",reportId);
+            comparisonAuthOps=List.of(READ,"compare.report.read.own");
+            var history=workflowResult(send(http,"compare.report.read.own",dataPart(read)),read);
+            assertThat(history.path("status").asText()).isEqualTo("SUCCEEDED");
+            assertThat(history.at("/payload/reportId").asText()).isEqualTo(reportId);
+            assertThat(history.at("/payload/cards")).isEqualTo(report.path("cards"));
+            assertWorkflowFailure(http,read,READ,"PERMISSION_DENIED");
+            var wrongRun=read.deepCopy().put("workflowId","wrong-work");
+            assertWorkflowFailure(http,wrongRun,"compare.report.read.own","CONTEXT_CONFLICT");
+            comparisonAuthOps=List.of("compare.report.read.own");
+            assertWorkflowFailure(http,read,"compare.report.read.own","PERMISSION_DENIED");
+            comparisonAuthOps=null;
+            System.out.println("COMPARISON42_REAL_A2A_READ_OWN_EXACT_OPERATION_SOURCE_WORK_NO_CREATE_OK");
             var response=historyResponse("123",List.of("listing.read","compare.report.read.own"),50L);
             var expected=stored.sources().stream().map(s->new com.bkanent.common.listing.RecommendationSelectionSource.HistorySource(
                 s.listingRef(),s.revision(),s.contentHash())).toList();
@@ -672,6 +691,151 @@ public class ListingSnapshotWorkflowHttpTest {
             java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation13-real-domain-report.json"),report.toString());
             System.out.println("COMPARISON13_SIGNED_LISTING_REAL_H2_EXACT_PAIR_OUTSIDE_RECOMMENDATION_REJECT_ALL_NO_FALSE_REPORT_OK");
         });
+    }
+
+    /** 实际签名MCP工具与同一真实领域服务；不使用模型或伪造报告。 */
+    @Test void actualMcpAndOwnerHttpComparisonPermissionsAreIndependent() throws Exception {
+        prepareRecommendationRows();pairFixture=true;
+        for(long id:List.of(21L,23L))insert(id,123,"ON_SALE",0);
+        insert(22,456,"ON_SALE",0);
+        withHttp(ignored->{
+            String create="compare.report.create",readOwn="compare.report.read.own";
+            var createRoles=historyResponse(ACTOR,List.of(READ,create),50L,true);
+            var readRoles=historyResponse(ACTOR,List.of(READ,readOwn),50L,true);
+            var source=mcpTool("searchListingSource",READ,readRoles,json.createObjectNode().put("limit",100));
+            assertThat(source.getStatus()).as(source.getContentAsString()).isEqualTo(200);
+            var byId=new java.util.HashMap<String,JsonNode>();
+            for(var row:json.readTree(source.getContentAsByteArray()).path("items"))byId.put(row.at("/listingRef/sourceId").asText(),row);
+            assertThat(byId.keySet()).contains("21","23").doesNotContain("22");
+            var mixedScope=mcpTool("searchListingSource",READ,historyResponse(ACTOR,List.of(READ,READ_ALL),50L,true),
+                json.createObjectNode().put("limit",100));
+            assertThat(mixedScope.getStatus()).isEqualTo(200);
+            assertThat(json.readTree(mixedScope.getContentAsByteArray()).path("items").toString()).doesNotContain("\"sourceId\":\"22\"");
+            var refs=json.createArrayNode();
+            for(String id:List.of("21","23"))refs.addObject().put("expectedRevision",byId.get(id).path("revision").asText())
+                .set("listingRef",byId.get(id).path("listingRef"));
+            var createArgs=json.createObjectNode().put("refsJson",refs.toString()).put("includeConclusion",true);
+            var made=mcpTool("createListingComparison",create,createRoles,createArgs);
+            assertThat(made.getStatus()).as(made.getContentAsString()).isEqualTo(200);
+            String id=json.readTree(made.getContentAsByteArray()).path("reportId").asText();
+            assertThat(id).matches("[a-f0-9]{32}");
+            var getArgs=json.createObjectNode().put("reportId",id);
+            assertThat(mcpTool("getComparisonReport",readOwn,readRoles,getArgs).getStatus()).isEqualTo(200);
+            // 原通用 Agent 技能的真实工具也必须核验本次签名委托，而非仅核角色快照允许集合。
+            var generic=new com.bkanent.listing.tool.ListingTools(mock(com.bkanent.listing.service.ListingManagementService.class),pairBusinessSource,pairReports,json);
+            comparisonAuthOps=List.of(READ,READ_ALL,create,readOwn);
+            underSignedGenericTool(READ,()->{
+                assertThat(generic.searchBusinessListings(null,100).items().stream().map(x->x.listingRef().sourceId()).toList())
+                    .contains("21","23").doesNotContain("22");
+                assertThat(org.junit.jupiter.api.Assertions.assertThrows(com.bkanent.common.authz.AuthzException.class,
+                    ()->generic.createListingComparison(refs.toString(),true)).code()).isEqualTo(com.bkanent.common.authz.AuthzErrorCode.PERMISSION_DENIED);
+                assertThat(org.junit.jupiter.api.Assertions.assertThrows(com.bkanent.common.authz.AuthzException.class,
+                    ()->generic.getListingComparisonReport(id)).code()).isEqualTo(com.bkanent.common.authz.AuthzErrorCode.PERMISSION_DENIED);
+                return true;
+            });
+            comparisonAuthOps=List.of(READ,create);
+            assertThat(underSignedGenericTool(create,()->generic.createListingComparison(refs.toString(),true).reportId())).isEqualTo(id);
+            comparisonAuthOps=List.of(READ,readOwn);
+            assertThat(underSignedGenericTool(readOwn,()->generic.getListingComparisonReport(id).reportId())).isEqualTo(id);
+            comparisonAuthOps=null;
+            System.out.println("COMPARISON42_REAL_A2A_GENERIC_SIGNED_TOOL_EXACT_SCOPE_AND_OPERATION_OK");
+            assertThat(mcpTool("createListingComparison",create,historyResponse(ACTOR,List.of(create),50L,true),createArgs).getStatus()).isEqualTo(403);
+            assertThat(mcpTool("createListingComparison",READ,createRoles,createArgs).getStatus()).isGreaterThanOrEqualTo(400);
+            assertThat(mcpTool("getComparisonReport",create,createRoles,getArgs).getStatus()).isGreaterThanOrEqualTo(400);
+            var cross=refs.deepCopy();cross.get(1).withObject("/listingRef").put("sourceId","22");
+            try(var scope=com.bkanent.common.authz.AuthzRequestScope.verifyAndOpenForwarded(
+                    historyResponse(ACTOR,List.of(READ_ALL),50L),CALLER,Map.of(AUTH_KEY_ID,authority.getPublic()),Instant.now())){
+                var foreign=pairBusinessSource.search(new com.bkanent.common.listing.ListingBusinessSearchRequest(
+                    "domain-parallel-v1",null,null,100)).items().stream().filter(row->row.listingRef().sourceId().equals("22")).findFirst().orElseThrow();
+                ((ObjectNode)cross.get(1)).put("expectedRevision",foreign.revision());
+            }
+            var crossArgs=createArgs.deepCopy().put("refsJson",cross.toString());
+            assertThat(mcpTool("createListingComparison",create,createRoles,crossArgs).getStatus()).isEqualTo(403);
+            var wide=mcpTool("createListingComparison",create,historyResponse(ACTOR,List.of(READ_ALL,create),50L,true),crossArgs);
+            assertThat(wide.getStatus()).as(wide.getContentAsString()).isEqualTo(200);
+            var wideArgs=json.createObjectNode().put("reportId",json.readTree(wide.getContentAsByteArray()).path("reportId").asText());
+            assertThat(mcpTool("getComparisonReport",readOwn,readRoles,wideArgs).getStatus()).isEqualTo(403);
+            assertThat(mcpTool("getComparisonReport",readOwn,historyResponse("456",List.of(READ_ALL,readOwn),50L,true),getArgs).getStatus()).isEqualTo(403);
+            var controller=MockMvcBuilders.standaloneSetup(new com.bkanent.listing.controller.ListingComparisonController(pairReports))
+                .setMessageConverters(new org.springframework.http.converter.json.MappingJackson2HttpMessageConverter(json),
+                    new org.springframework.http.converter.ResourceHttpMessageConverter()).build();
+            var keys=Map.of(AUTH_KEY_ID,authority.getPublic());
+            try(var scope=com.bkanent.common.authz.AuthzRequestScope.verifyAndOpenForwarded(readRoles,CALLER,keys,Instant.now())){
+                var history=controller.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/listings/comparisons/"+id))
+                    .andExpect(status().isOk()).andReturn().getResponse();
+                var pdf=controller.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/listings/comparisons/"+id+"/pdf"))
+                    .andExpect(status().isOk()).andReturn().getResponse();
+                assertThat(pdf.getContentAsByteArray()).startsWith("%PDF-".getBytes(StandardCharsets.UTF_8));
+                assertThat(pdf.getHeader("Cache-Control")).contains("no-store");
+                db.jdbc.update("UPDATE listing_info SET asking_price_yuan=720000,version=version+1,status='OFFLINE' WHERE id=21");
+                assertThat(controller.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/listings/comparisons/"+id+"/pdf"))
+                    .andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray()).isEqualTo(pdf.getContentAsByteArray());
+                assertThat(json.readTree(history.getContentAsByteArray()).at("/data/reportId").asText()).isEqualTo(id);
+                db.jdbc.update("UPDATE listing_info SET deleted=1 WHERE id=21");
+                var denied=controller.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/listings/comparisons/"+id+"/pdf"))
+                    .andExpect(status().isForbidden()).andReturn().getResponse();
+                assertThat(denied.getContentAsString()).doesNotContain("%PDF-",id);
+            }
+            try(var scope=com.bkanent.common.authz.AuthzRequestScope.verifyAndOpenForwarded(createRoles,CALLER,keys,Instant.now())){
+                controller.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/listings/comparisons/"+id))
+                    .andExpect(status().isForbidden());
+            }
+            assertThat(mcpTool("getComparisonReport",readOwn,readRoles,getArgs).getStatus()).isEqualTo(403);
+            try(var files=java.nio.file.Files.list(reportsDir)){
+                assertThat(files.filter(path->path.getFileName().toString().endsWith(".listing.json")).count()).isEqualTo(2);
+            }
+            System.out.println("COMPARISON42_REAL_SIGNED_MCP_CREATE_READ_SOURCE_SCOPE_OWNER_HTTP_PDF_REVOKE_NO_FALSE_REPORT_OK");
+        });
+    }
+    private Object underSignedGenericTool(String operation,java.util.function.Supplier<Object> call)throws Exception{
+        var props=new com.bkanent.common.a2a.A2aAuthorizationProperties();props.setEnabled(true);
+        props.setAuthorityPublicKeys(Map.of(AUTH_KEY_ID,ServiceIdentityCrypto.encodePublicKey(authority.getPublic())));
+        props.setTrustedCallerPublicKeys(Map.of(CALLER_KEY_ID,ServiceIdentityCrypto.encodePublicKey(caller.getPublic())));
+        String taskId=UUID.randomUUID().toString(),requestId="generic-"+taskId;
+        var message=new Message.Builder().role(Message.Role.USER).messageId(UUID.randomUUID().toString())
+            .taskId(taskId).contextId(signedSession).parts(List.of(new TextPart("明确比较工具调用"))).build();
+        var params=new MessageSendParams(message,new MessageSendConfiguration(List.of("application/json"),null,null,true),null);
+        String body=Utils.OBJECT_MAPPER.writeValueAsString(new SendMessageRequest(requestId,params));
+        var headers=mock(org.springframework.web.servlet.function.ServerRequest.Headers.class);
+        when(headers.header(BeaconA2aHttpClient.AUTHORIZATION_HEADER)).thenReturn(List.of(signed(body,requestId,taskId,operation,ACTOR,true)));
+        var guard=new com.bkanent.common.a2a.A2aAuthenticatedRequestGuard(null,new com.bkanent.common.a2a.A2aAuthorizationVerifier(
+            AUDIENCE,props,java.time.Clock.systemUTC(),new JdbcA2aTaskAuthorizationStore(db.jdbc)));
+        return guard.handle(body,headers,call);
+    }
+    private org.springframework.mock.web.MockHttpServletResponse mcpTool(String name,String operation,
+            com.bkanent.common.authz.AuthzResponse auth,ObjectNode arguments)throws Exception{
+        var properties=new com.bkanent.common.mcp.authz.McpAuthorizationServerProperties();
+        properties.setEnabled(true);
+        properties.setAuthorityPublicKeys(Map.of(AUTH_KEY_ID,ServiceIdentityCrypto.encodePublicKey(authority.getPublic())));
+        properties.setCallerPublicKeys(Map.of(CALLER_KEY_ID,ServiceIdentityCrypto.encodePublicKey(caller.getPublic())));
+        properties.setToolOperations(Map.of("createListingComparison","compare.report.create","getComparisonReport","compare.report.read.own","searchListingSource",READ));
+        properties.validate(AUDIENCE,"/mcp");
+        var wire=json.createObjectNode().put("jsonrpc","2.0").put("id",UUID.randomUUID().toString()).put("method","tools/call");
+        wire.putObject("params").put("name",name).set("arguments",arguments);
+        byte[] body=json.writeValueAsBytes(wire);
+        var request=new org.springframework.mock.web.MockHttpServletRequest("POST","/mcp");
+        request.setRequestURI("/mcp");request.setContentType("application/json");request.setContent(body);
+        request.addHeader(com.bkanent.common.mcp.authz.McpAuthorizationContract.HEADER,
+            com.bkanent.common.mcp.authz.McpAuthorizationContract.sign(body,auth.context(),auth.freshness(),CALLER,AUDIENCE,name,operation,CALLER_KEY_ID,caller.getPrivate(),Instant.now()));
+        var response=new org.springframework.mock.web.MockHttpServletResponse();
+        var filter=new com.bkanent.common.mcp.authz.McpAuthorizationFilter("/mcp",AUDIENCE,properties,new com.bkanent.common.mcp.authz.McpAuthorizationReplayGuard(128),java.time.Clock.systemUTC());
+        var tools=new com.bkanent.listing.mcp.ListingMcpTools(mock(com.bkanent.listing.service.ListingManagementService.class),pairBusinessSource,pairReports,json);
+        filter.doFilter(request,response,(req,res)->{
+            var actual=(jakarta.servlet.http.HttpServletResponse)res;
+            try{
+                assertThat(req.getInputStream().readAllBytes()).containsExactly(body);
+                Object result=switch(name){
+                    case "createListingComparison"->tools.createListingComparison(arguments.path("refsJson").asText(),arguments.path("includeConclusion").asBoolean());
+                    case "getComparisonReport"->tools.getComparisonReport(arguments.path("reportId").asText());
+                    case "searchListingSource"->tools.searchListingSource(null,arguments.path("limit").asInt(20));
+                    default -> throw new IllegalArgumentException();
+                };
+                actual.setContentType("application/json");actual.getOutputStream().write(json.writeValueAsBytes(result));
+            }catch(com.bkanent.common.authz.AuthzException failure){actual.sendError(failure.code().httpStatus());}
+            catch(com.bkanent.listing.comparison.ListingComparisonException failure){actual.sendError(failure.status().value());}
+            catch(com.bkanent.listing.source.ListingBusinessApiException failure){actual.sendError(failure.status().value());}
+        });
+        return response;
     }
 
     @Test
@@ -1120,7 +1284,7 @@ public class ListingSnapshotWorkflowHttpTest {
         long now = Instant.now().getEpochSecond();
         String permissionHash = "a".repeat(64);
         var parent = AuthzSignature.sign(new AuthorizationContext(actor, 4, 2, permissionHash,
-                recommendationFixture?List.of(READ,READ_ALL,WRONG_OPERATION,"customer.match.own","customer.read","compare.report.create","compare.report.read.own"):
+                comparisonAuthOps!=null?comparisonAuthOps:recommendationFixture?List.of(READ,READ_ALL,WRONG_OPERATION,"customer.match.own","customer.read","compare.report.create","compare.report.read.own"):
                 marketing ? List.of(READ, READ_ALL, WRONG_OPERATION,DRAFT) : List.of(READ, READ_ALL, WRONG_OPERATION), CALLER, "fixture-entry", signedRun, signedSession,
                 "b".repeat(64), permissionHash, nonce(), now, now + 300, now + 300, recommendationFixture?Map.of("BROKER",41L,"COMPANY",50L):Map.of("BROKER", 41L),
                 AuthzContract.ALGORITHM, AUTH_KEY_ID, null), authority.getPrivate());

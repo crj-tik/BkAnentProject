@@ -115,6 +115,34 @@ class SupervisedWorkflowTransportTest {
     }
 
     @Test
+    void exactComparisonReadDelegatesOnlyReadAndRequiresSeparateSourceScope() throws Exception {
+        String op="compare.report.read.own",action="listing.comparison.read";
+        var request=envelope("REQUEST",action,"supervisor",LISTING,"history-read-42").put("idempotencyKey","history-read-42");
+        request.putObject("payload").put("reportId","original-report");
+        var fixture=fixture(List.of(op,READ),Map.of());
+        var client=mock(A2AClient.class);
+        when(client.sendMessage(anyString(),any(MessageSendParams.class))).thenThrow(new A2AServerException("controlled transport boundary"));
+        var transport=fixture.transport((uri,identity,timeout)->{
+            assertThat(uri).isEqualTo(URI.create(LISTING_URI));
+            assertThat(identity.get().operation()).isEqualTo(op);
+            return client;
+        });
+        try(var scope=AgentAuthorizationScope.open(fixture.entry())){
+            assertThatThrownBy(()->transport.exchangeListingComparisonRead(TASK,CONTEXT,request)).isInstanceOf(SupervisedWorkflowTransport.TransportException.class);
+            assertThatThrownBy(()->transport.exchangeListingComparisonRead(TASK,"other-session",request)).isInstanceOf(AuthzException.class);
+            assertThatThrownBy(()->transport.exchange(LISTING,READ,TASK,CONTEXT,request)).isInstanceOf(IllegalArgumentException.class);
+        }
+        org.mockito.Mockito.verify(client,org.mockito.Mockito.times(1)).sendMessage(anyString(),any(MessageSendParams.class));
+        for(var insufficient:List.of(List.of(READ),List.of(op))){
+            var denied=fixture(insufficient,Map.of());var unused=mock(SupervisedWorkflowTransport.ClientFactory.class);
+            try(var scope=AgentAuthorizationScope.open(denied.entry())){
+                assertThatThrownBy(()->denied.transport(unused).exchangeListingComparisonRead(TASK,CONTEXT,request)).isInstanceOf(AuthzException.class);
+            }
+            verifyNoInteractions(unused);
+        }
+    }
+
+    @Test
     void actualFixedTransportPreservesOnlyServerHistoricalReference() throws Exception {
         var fixture=fixture(List.of("customer.match.own","listing.read"),Map.of());
         var request=envelope("REQUEST","customer.listings.match","supervisor","customer-agent","history-message").put("idempotencyKey","history-idem");

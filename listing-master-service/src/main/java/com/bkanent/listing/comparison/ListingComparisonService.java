@@ -53,7 +53,7 @@ public class ListingComparisonService {
     /** Studio 通用比较保持原 2–6 套及来源权限，另核原工件内容摘要和用户选择顺序。 */
     public ListingComparisonReportResponse createForStudio(List<com.bkanent.common.listing.RecommendationSelectionSource.HistorySource> expected){
         if(expected==null)throw ListingComparisonException.invalidRequest();
-        VerifiedDomainAuthorization.requireOperation("compare.report.read.own");
+        VerifiedDomainAuthorization.requirePermission("compare.report.read.own");
         return create(new ListingComparisonCreateRequest(CONTRACT,expected.stream().map(ref->
             new ListingSourceVersionRef(ref.listingRef(),ref.revision())).toList(),false),expected);
     }
@@ -61,16 +61,16 @@ public class ListingComparisonService {
     private ListingComparisonReportResponse create(ListingComparisonCreateRequest request,
             List<com.bkanent.common.listing.RecommendationSelectionSource.HistorySource> expected) {
         validateRequest(request);
-        VerifiedDomainAuthorization.requireOperation("compare.report.create");
+        requireReportOperation("compare.report.create");
         String actor = Long.toString(VerifiedDomainAuthorization.requireActorId());
         ListingSnapshotBatchReadRequest readRequest = new ListingSnapshotBatchReadRequest(CONTRACT, request.refs());
-        List<ListingSnapshotBatchReadItem> read = sources.batchRead(readRequest).items();
+        List<ListingSnapshotBatchReadItem> read = sources.comparisonBatchRead(readRequest).items();
         List<ListingSourceSnapshot> snapshots = requireSnapshots(read, request.refs());
         if(expected!=null&&!expected.equals(snapshots.stream().map(s->new com.bkanent.common.listing.RecommendationSelectionSource.HistorySource(
                 s.listingRef(),s.revision(),s.contentHash())).toList()))throw ListingComparisonException.staleSource();
         verifyCurrent(snapshots);
 
-        VerifiedDomainAuthorization.requireOperation("compare.report.create");
+        requireReportOperation("compare.report.create");
         if (!actor.equals(Long.toString(VerifiedDomainAuthorization.requireActorId()))) {
             throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
         }
@@ -95,7 +95,7 @@ public class ListingComparisonService {
         validateRequest(request);
         if(request.refs().size()!=2||criteria==null||recommendationRef==null||current==null)
             throw ListingComparisonException.invalidRequest();
-        VerifiedDomainAuthorization.requireOperation("compare.report.create");
+        requireReportOperation("compare.report.create");
         String actor=Long.toString(VerifiedDomainAuthorization.requireActorId());
         var verified=new ArrayList<ListingSourceSnapshot>();
         for(var selected:request.refs()){
@@ -110,7 +110,7 @@ public class ListingComparisonService {
             if(latest==null||!source.listingRef().equals(latest.listingRef())||!source.revision().equals(latest.revision())
                     ||!source.contentHash().equals(latest.contentHash()))throw ListingComparisonException.staleSource();
         }
-        VerifiedDomainAuthorization.requireOperation("compare.report.create");
+        requireReportOperation("compare.report.create");
         if(!actor.equals(Long.toString(VerifiedDomainAuthorization.requireActorId())))throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
         var report=buildReport(UUID.randomUUID().toString().replace("-",""),verified,request.includeConclusion());
         var candidate=new ListingComparisonReportResponse(report.reportId(),report.contractVersion(),report.rulesVersion(),
@@ -128,7 +128,9 @@ public class ListingComparisonService {
     public ListingComparisonReportResponse regeneratePair(String previousReportId,String generationRequestId,String inputHash,
             com.fasterxml.jackson.databind.JsonNode criteria,
             java.util.function.Function<ListingRef,ListingSourceSnapshot> current){
-        String actor=requireReportReader();VerifiedDomainAuthorization.requireOperation("compare.report.create");
+        requireReportOperation("compare.report.create");
+        VerifiedDomainAuthorization.requirePermission("compare.report.read.own");
+        String actor=Long.toString(VerifiedDomainAuthorization.requireActorId());
         var previous=store.findOwned(previousReportId,actor);
         if(previous.sources().size()!=2||previous.recommendationRef()==null||previous.criteria()==null||criteria==null||current==null)
             throw ListingComparisonException.invalidRequest();
@@ -139,7 +141,7 @@ public class ListingComparisonService {
             throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
         var repeated=store.findGeneration(actor,generationRequestId,inputHash);
         if(repeated!=null){
-            var observation=authorizeHistory(repeated);requireSameReader(actor);VerifiedDomainAuthorization.requireOperation("compare.report.create");
+            var observation=authorizeHistory(repeated);requireSameReader(actor);requireReportOperation("compare.report.create");
             return ListingComparisonCardProjection.fill(repeated).withFreshness(
                 com.bkanent.common.listing.ComparisonFreshness.now(observation));
         }
@@ -155,7 +157,7 @@ public class ListingComparisonService {
             if(latest==null||!selected.listingRef().equals(latest.listingRef())||!selected.revision().equals(latest.revision())
                     ||!selected.contentHash().equals(latest.contentHash()))throw ListingComparisonException.staleSource();
         }
-        requireSameReader(actor);VerifiedDomainAuthorization.requireOperation("compare.report.create");
+        requireSameReader(actor);requireReportOperation("compare.report.create");
         boolean includeConclusion=!"未请求比较结论。".equals(previous.conclusion());
         var generated=buildReport(UUID.randomUUID().toString().replace("-",""),snapshots,includeConclusion);
         var candidate=new ListingComparisonReportResponse(generated.reportId(),generated.contractVersion(),generated.rulesVersion(),
@@ -210,13 +212,23 @@ public class ListingComparisonService {
         return buyerSource.comparisonHistory(historySources(report));
     }
 
+    private static void requireReportOperation(String operation){
+        VerifiedDomainAuthorization.requireOperation(operation);
+        // A2A 原角色可持多项权限，但本次主操作只能等于受签委派；MCP 已由工具精确绑定。
+        if(!com.bkanent.common.authz.AuthzRequestScope.present()
+                &&com.bkanent.common.mcp.authz.McpAuthorizationScope.current()==null
+                &&com.bkanent.common.a2a.A2aCredentialContext.snapshot()!=null
+                &&!operation.equals(com.bkanent.common.a2a.A2aCredentialContext.required().requireDelegatedOperation()))
+            throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+    }
+
     private String requireReportReader() {
-        VerifiedDomainAuthorization.requireOperation("compare.report.read.own");
+        requireReportOperation("compare.report.read.own");
         return Long.toString(VerifiedDomainAuthorization.requireActorId());
     }
 
     private void requireSameReader(String actor) {
-        VerifiedDomainAuthorization.requireOperation("compare.report.read.own");
+        VerifiedDomainAuthorization.requirePermission("compare.report.read.own");
         if (!actor.equals(Long.toString(VerifiedDomainAuthorization.requireActorId()))) {
             throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
         }
@@ -225,7 +237,7 @@ public class ListingComparisonService {
     private void verifyCurrent(List<ListingSourceSnapshot> snapshots) {
         List<ListingSourceVersionRef> refs = snapshots.stream()
                 .map(snapshot -> new ListingSourceVersionRef(snapshot.listingRef(), snapshot.revision())).toList();
-        List<ListingSnapshotCheckItem> checks = sources.check(new ListingSnapshotCheckRequest(CONTRACT, refs)).items();
+        List<ListingSnapshotCheckItem> checks = sources.comparisonCheck(new ListingSnapshotCheckRequest(CONTRACT, refs)).items();
         if (checks == null || checks.size() != refs.size()) throw ListingComparisonException.sourceUnavailable();
         for (ListingSnapshotCheckItem check : checks) {
             switch (check.status()) {

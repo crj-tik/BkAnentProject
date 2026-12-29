@@ -456,7 +456,10 @@ public final class WorkflowContractRegistry {
         var report = output.path("report");
         switch (action) {
             case "listing.recommendation.prepare" -> match(input,"criteria",output,"criteria");
-            case "listing.comparison.read" -> match(input,"reportId",output,"reportId");
+            case "listing.comparison.read" -> {
+                match(input,"reportId",output,"reportId");
+                if(output.has("rows"))comparisonRows(output);
+            }
             case "listing.comparison.create-pair" -> {
                 match(input,"criteria",report,"criteria");
                 if (report.has("recommendationRef")) match(input,"recommendationRef",report,"recommendationRef");

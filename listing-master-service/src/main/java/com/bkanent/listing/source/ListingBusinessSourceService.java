@@ -39,6 +39,15 @@ public class ListingBusinessSourceService {
     }
 
     public ListingBusinessResponse<ListingSourceSnapshot> search(ListingBusinessSearchRequest request) {
+        return search(request,this::requireReadScope);
+    }
+
+    /** 对比技能已明确委派创建动作；房源搜索只作为本次对比的独立来源读权。 */
+    public ListingBusinessResponse<ListingSourceSnapshot> searchComparison(ListingBusinessSearchRequest request){
+        return search(request,this::comparisonReadScope);
+    }
+
+    private ListingBusinessResponse<ListingSourceSnapshot> search(ListingBusinessSearchRequest request,Supplier<ListingAccessScope> verifiedScope) {
         if (request == null) throw ListingBusinessApiException.invalidArgument();
         requireContract(request.contractVersion());
         String keyword = request.keyword();
@@ -48,10 +57,10 @@ public class ListingBusinessSourceService {
         if (request.cursor() != null && request.cursor().length() > 512) throw ListingBusinessApiException.invalidArgument();
         int limit = request.limit() == null ? DEFAULT_LIMIT : request.limit();
         if (limit < 1 || limit > MAX_LIMIT) throw ListingBusinessApiException.invalidArgument();
-        ListingAccessScope scope = requireReadScope();
+        ListingAccessScope scope = verifiedScope.get();
         ListingSourcePage page = call(() -> source.search(
                 new ListingBusinessSearchRequest(CONTRACT, keyword, request.cursor(), limit), scope));
-        recheckReadScope();
+        if(!scope.equals(verifiedScope.get()))throw ListingBusinessApiException.authenticationRequired();
         return new ListingBusinessResponse<>(CONTRACT, page.items(), page.nextCursor());
     }
 
@@ -76,6 +85,11 @@ public class ListingBusinessSourceService {
 
     public ListingBusinessResponse<ListingSnapshotBatchReadItem> batchRead(ListingSnapshotBatchReadRequest request) {
         return batchRead(request, this::requireReadScope);
+    }
+
+    /** 创建报告已由领域入口核实主操作，不把附属读取权限冒充另一 MCP 工具。 */
+    public ListingBusinessResponse<ListingSnapshotBatchReadItem> comparisonBatchRead(ListingSnapshotBatchReadRequest request){
+        return batchRead(request,this::comparisonReadScope);
     }
 
     /** Official A2A snapshot reads use the exact delegated scope and the local Listing authority. */
@@ -183,8 +197,16 @@ public class ListingBusinessSourceService {
     }
 
     public ListingBusinessResponse<ListingSnapshotCheckItem> check(ListingSnapshotCheckRequest request) {
+        return check(request,this::requireReadScope);
+    }
+
+    public ListingBusinessResponse<ListingSnapshotCheckItem> comparisonCheck(ListingSnapshotCheckRequest request){
+        return check(request,this::comparisonReadScope);
+    }
+
+    private ListingBusinessResponse<ListingSnapshotCheckItem> check(ListingSnapshotCheckRequest request,Supplier<ListingAccessScope> verifiedScope) {
         validateRefs(request == null ? null : request.contractVersion(), request == null ? null : request.refs(), true);
-        ListingAccessScope scope = requireReadScope();
+        ListingAccessScope scope = verifiedScope.get();
         List<ListingSnapshotCheckItem> items;
         try {
             items = source.check(request, scope);
@@ -193,14 +215,14 @@ public class ListingBusinessSourceService {
                     ref.listingRef(), ref.expectedRevision(), ListingSourceStatus.UNAVAILABLE)).toList();
         }
         validateCheckResult(request.refs(), items);
-        recheckReadScope();
+        if(!scope.equals(verifiedScope.get()))throw ListingBusinessApiException.authenticationRequired();
         return new ListingBusinessResponse<>(CONTRACT, items, null);
     }
 
     /** 通用历史只核原存储事实的权限；当前候选查询/创建仍使用原在售及版本校验。 */
     public com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation comparisonHistory(
             List<com.bkanent.common.listing.RecommendationSelectionSource.HistorySource> refs){
-        VerifiedDomainAuthorization.requireOperation("compare.report.read.own");
+        VerifiedDomainAuthorization.requirePermission("compare.report.read.own");
         var scope=historyScope();
         var request=new ListingSnapshotCheckRequest(CONTRACT,refs.stream().map(ref->new ListingSourceVersionRef(ref.listingRef(),ref.revision())).toList());
         validateRefs(CONTRACT,request.refs(),true);
@@ -225,7 +247,14 @@ public class ListingBusinessSourceService {
                 com.bkanent.common.listing.RecommendationSelectionSource.HistoryObservation.CURRENT;
         }
         if(!scope.equals(historyScope()))throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
-        VerifiedDomainAuthorization.requireOperation("compare.report.read.own");return observation;
+        VerifiedDomainAuthorization.requirePermission("compare.report.read.own");return observation;
+    }
+
+    private ListingAccessScope comparisonReadScope(){
+        VerifiedDomainAuthorization.requirePermission("compare.report.create");
+        boolean wide=VerifiedDomainAuthorization.hasOperation("listing.read.all");
+        VerifiedDomainAuthorization.requirePermission(wide?"listing.read.all":"listing.read");
+        return new ListingAccessScope(VerifiedDomainAuthorization.requireActorId(),wide?null:VerifiedDomainAuthorization.brokerIdentityOrNull(),wide);
     }
 
     private ListingAccessScope historyScope(){
@@ -237,13 +266,18 @@ public class ListingBusinessSourceService {
 
     private ListingAccessScope requireReadScope() {
         boolean businessWide = VerifiedDomainAuthorization.hasOperation("listing.read.all");
+        if(!com.bkanent.common.authz.AuthzRequestScope.present()){
+            var mcp=com.bkanent.common.mcp.authz.McpAuthorizationScope.current();
+            if(mcp!=null){
+                // 来源工具按当前签名的精确读码确定范围，不因同一人的其他宽权限扩大本次委托。
+                businessWide="listing.read.all".equals(mcp.operation());
+            }else if(A2aCredentialContext.snapshot()!=null){
+                return requireWorkflowReadScope();
+            }
+        }
         VerifiedDomainAuthorization.requireOperation(businessWide ? "listing.read.all" : "listing.read");
         Long brokerId = businessWide ? null : VerifiedDomainAuthorization.brokerIdentityOrNull();
         return new ListingAccessScope(VerifiedDomainAuthorization.requireActorId(), brokerId, businessWide);
-    }
-
-    private void recheckReadScope() {
-        requireReadScope();
     }
 
     private static void requireContract(String version) {

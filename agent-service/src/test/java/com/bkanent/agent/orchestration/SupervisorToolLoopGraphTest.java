@@ -698,6 +698,60 @@ public class SupervisorToolLoopGraphTest {
                             java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation13-real-studio-source.json"),view.toString());
                             java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation13-real-studio-command-receipt.json"),receipt.toString());
                             java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation41-real-pair-command.json"),command.toString());
+                            // 4.2 同一真实域报告和原客户账，使用独立实际签名角色会话，而不是让模拟许可永远通过。
+                            var signedRoles=pairComposition.signed().get();
+                            var readonly=signedRoles.context().allowedOperations().stream().filter(op->!op.equals("compare.report.create")).toList();
+                            var roleRestricted=verifiedComparisonEntry(signedRoles,readonly,pairComposition.authority(),false);
+                            java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation42-real-studio-authorized.json"),report.toString());
+                            try(var limited=AgentAuthorizationScope.open(roleRestricted)){
+                                var readOnlyResult=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/agent/studio/v1/artifact-series/"+reportSeries))
+                                    .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
+                                var readOnlyView=mapper.readTree(readOnlyResult.getContentAsByteArray()).path("data");
+                                assertThat(readOnlyView.path("historyReadAuthorized").asBoolean()).isTrue();
+                                assertThat(readOnlyView.at("/content/reportId")).isEqualTo(report.at("/content/reportId"));
+                                assertThat(readOnlyView.at("/content/report/cards")).isEqualTo(report.at("/content/report/cards"));
+                                assertThat(readOnlyView.path("actions").toString()).doesNotContain("REGENERATE_COMPARISON");
+                                var readOnlySource=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(resource))
+                                    .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
+                                var noCreateView=mapper.readTree(readOnlySource.getContentAsByteArray()).path("data");
+                                assertThat(noCreateView.path("actions").toString()).doesNotContain("CREATE_COMPARISON_PAIR");
+                                var deniedCreate=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path+"/"+work+"/commands")
+                                    .contentType("application/json").content(command.deepCopy().put("requestId","role-denied-create-42").toString()))
+                                    .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isForbidden()).andReturn().getResponse();
+                                var regen=mapper.createObjectNode().put("requestId","regeneration-role-denied-42").put("actionId","regenerate-comparison:"+reportSeries).put("expectedContextRevision",1);
+                                regen.putArray("artifactRefs").addObject().put("seriesId",reportSeries).put("revisionId",report.path("revisionId").asText()).put("version",1);
+                                regen.putObject("input");
+                                var deniedRegen=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path+"/"+work+"/commands")
+                                    .contentType("application/json").content(regen.toString()))
+                                    .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isForbidden()).andReturn().getResponse();
+                                for(var denied:List.of(deniedCreate,deniedRegen))assertThat(mapper.readTree(denied.getContentAsByteArray()).path("data").isNull()).isTrue();
+                                java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation42-real-studio-readonly.json"),readOnlyView.toString());
+                                java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation42-real-studio-readonly-source.json"),noCreateView.toString());
+                                java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation42-real-studio-readonly-create-denied.json"),deniedCreate.getContentAsString());
+                                java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation42-real-studio-readonly-regen-denied.json"),deniedRegen.getContentAsString());
+                            }
+                            for(String revokedRole:List.of("compare.report.read.own","listing.read","customer.read","agent.workflow.artifact.read")){
+                                var allowed=signedRoles.context().allowedOperations().stream().filter(op->!op.equals(revokedRole)).toList();
+                                // 即便旧业务管理员标志仍存在，也只能使用已授予的角色权限。
+                                try(var revokedScope=AgentAuthorizationScope.open(verifiedComparisonEntry(signedRoles,allowed,pairComposition.authority(),true))){
+                                    var refused=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/agent/studio/v1/artifact-series/"+reportSeries))
+                                        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isForbidden()).andReturn().getResponse();
+                                    assertThat(mapper.readTree(refused.getContentAsByteArray()).path("data").isNull()).isTrue();
+                                    assertThat(refused.getContentAsString()).doesNotContain("historyReadAuthorized",report.at("/content/reportId").asText());
+                                    if(revokedRole.equals("compare.report.read.own"))java.nio.file.Files.writeString(
+                                        java.nio.file.Path.of("target/recommendation42-real-studio-revoked-role.json"),refused.getContentAsString());
+                                }
+                            }
+                            var unknownEntry=verifiedComparisonEntry(signedRoles,signedRoles.context().allowedOperations(),pairComposition.authority(),false);
+                            unknownEntry.session().markUnverified();
+                            try(var unknownScope=AgentAuthorizationScope.open(unknownEntry)){
+                                var unknown=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/agent/studio/v1/artifact-series/"+reportSeries))
+                                    .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isServiceUnavailable()).andReturn().getResponse();
+                                assertThat(mapper.readTree(unknown.getContentAsByteArray()).path("data").isNull()).isTrue();
+                                java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation42-real-studio-auth-unavailable.json"),unknown.getContentAsString());
+                            }
+                            assertThat(pairProbe.getClass().getMethod("stored").invoke(pairProbe)).isEqualTo(1L);
+                            System.out.println("COMPARISON42_REAL_VERIFIED_ROLE_SESSION_STUDIO_HISTORY_READONLY_CREATE_REGEN_AND_SOURCE_DENIED_OK");
                             com.fasterxml.jackson.databind.node.ObjectNode regenerateCommand=null;long expectedDomainReports=1L;
                             if(pairComposition.prepareLatest()!=null){
                                 // 原正式运行尚不等于当前正式需求，先验证缺精确正式来源不会生成。
@@ -2344,4 +2398,26 @@ public class SupervisorToolLoopGraphTest {
     }
     private AssistantMessage.ToolCall call(String id, String name, String arguments) { return new AssistantMessage.ToolCall(id, "function", name, arguments); }
     private AssistantMessage calls(AssistantMessage.ToolCall... calls) { return AssistantMessage.builder().content("").toolCalls(List.of(calls)).build(); }
+    private static AgentAuthorizationScope.Entry verifiedComparisonEntry(AuthzResponse original,List<String> operations,
+            java.security.KeyPair authority,boolean legacyAdmin)throws Exception{
+        long now=Instant.now().getEpochSecond();var prior=original.context();var oldSnapshot=original.snapshot();
+        String nonce=Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
+        long revision=prior.permissionRevision()+1;
+        var snapshot=AuthzSignature.sign(new AuthorizationSnapshot(prior.actorId(),revision,oldSnapshot.catalogVersion(),
+            legacyAdmin,operations,null,prior.businessIdentities(),AuthzContract.ALGORITHM,prior.keyId(),null),authority.getPrivate());
+        String hash=AuthzCanonicalHash.snapshotHash(snapshot);
+        var ctx=AuthzSignature.sign(new AuthorizationContext(prior.actorId(),revision,prior.credentialEpoch(),hash,operations,
+            prior.audience(),prior.requestId(),prior.runId(),prior.sessionId(),prior.policyDigest(),prior.requestHash(),nonce,
+            now,now+60,now+60,prior.businessIdentities(),AuthzContract.ALGORITHM,prior.keyId(),null),authority.getPrivate());
+        var fresh=AuthzSignature.sign(new AuthzFreshness(ctx.actorId(),revision,ctx.credentialEpoch(),AuthorizationStatus.ACTIVE,
+            hash,now,now+30,nonce,AuthzContract.ALGORITHM,ctx.keyId(),null),authority.getPrivate());
+        var response=new AuthzResponse(snapshot,ctx,fresh);
+        var session=AuthorizationSession.fromEntry(response,ctx.audience(),new AuthorizationSession.ResponseCorrelation(
+            ctx.requestId(),ctx.requestHash(),nonce),new AuthorizationCache(4,1024*1024,java.time.Duration.ofMinutes(1),2),
+            Map.of(ctx.keyId(),authority.getPublic()),Clock.systemUTC());
+        var ctor=AgentAuthorizationScope.Entry.class.getDeclaredConstructor(AuthzResponse.class,RequestBinding.class,AuthorizationSession.class);
+        ctor.setAccessible(true);
+        return ctor.newInstance(response,null,session);
+    }
+
 }

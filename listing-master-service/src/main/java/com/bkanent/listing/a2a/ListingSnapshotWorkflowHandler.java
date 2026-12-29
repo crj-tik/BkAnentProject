@@ -123,8 +123,12 @@ public final class ListingSnapshotWorkflowHandler implements A2aTerminalAction {
             catch(RagException denied){fail(result,denied.code().name(),"当前房源来源无法核实","NONE");}
             catch(IllegalArgumentException invalid){fail(result,"INVALID_ARGUMENT","推荐条件或来源不一致","NONE");}
             catch(RuntimeException unavailable){fail(result,"DEPENDENCY_UNAVAILABLE","未取得完整可核实的候选","SAFE_RETRY");}
-        } else if(java.util.Set.of(ListingComparisonPairService.ACTION,ListingComparisonPairService.REGENERATE).contains(action)&&pairs!=null){
-            try{result.put("status","SUCCEEDED").set("payload",ListingComparisonPairService.REGENERATE.equals(action)?pairs.regenerate(session,request):pairs.create(session,request));}
+        } else if(java.util.Set.of(ListingComparisonPairService.ACTION,ListingComparisonPairService.REGENERATE,ListingComparisonPairService.READ).contains(action)&&pairs!=null){
+            try{result.put("status","SUCCEEDED").set("payload",switch(action){
+                case ListingComparisonPairService.READ -> pairs.read(session,request);
+                case ListingComparisonPairService.REGENERATE -> pairs.regenerate(session,request);
+                default -> pairs.create(session,request);
+            });}
             catch(com.bkanent.listing.comparison.ListingComparisonException e){fail(result,e.code(),"房源来源版本或条件已变化，请重新核对选择","NONE");}
             catch(AuthzException e){fail(result,e.code().name(),"当前选择或权限无法使用","NONE");}
             catch(RagException e){fail(result,e.code().name(),"当前选择不是可用在售来源","NONE");}

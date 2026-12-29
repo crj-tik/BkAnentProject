@@ -143,8 +143,11 @@ public class AgentPermissionService {
         Long parsedUserId = parseUserId(userId);
         if (parsedUserId == null || descriptor == null) return false;
         if (versionedAuthorizationEnabled()) {
-            return hasMappedCapabilityPermission(parsedUserId, capabilityId(
-                    () -> com.bkanent.common.agent.CapabilityId.a2a(descriptor.agentId())));
+            String id=capabilityId(()->com.bkanent.common.agent.CapabilityId.a2a(descriptor.agentId()));
+            // 房源全量读取是独立已授予的角色权限，不由本人读权或管理员名称推导。
+            if("listing-agent".equals(descriptor.agentId())&&"listing.read".equals(authorizationProperties.operationForCapability(id)))
+                return hasMappedCapabilityPermission(parsedUserId,id)||hasPermission(parsedUserId,"listing.read.all");
+            return hasMappedCapabilityPermission(parsedUserId,id);
         }
         return hasPermission(parsedUserId, resolveInvokePermissionCode(descriptor, null));
     }

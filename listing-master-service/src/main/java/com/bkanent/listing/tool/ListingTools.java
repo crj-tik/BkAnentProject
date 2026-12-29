@@ -81,8 +81,14 @@ public class ListingTools {
     public ListingBusinessResponse<ListingSourceSnapshot> searchBusinessListings(
             @ToolParam(description = "Optional search keyword") String keyword,
             @ToolParam(description = "Page size from 1 to 100; default 20") Integer limit) {
-        return businessSourceService.search(new ListingBusinessSearchRequest(
-                ListingBusinessResponse.VERSION, keyword, null, limit));
+        var request=new ListingBusinessSearchRequest(ListingBusinessResponse.VERSION,keyword,null,limit);
+        if(com.bkanent.common.a2a.A2aCredentialContext.snapshot()!=null){
+            String delegated=com.bkanent.common.a2a.A2aCredentialContext.required().requireDelegatedOperation();
+            if("compare.report.create".equals(delegated))return businessSourceService.searchComparison(request);
+            if(!java.util.Set.of("listing.read","listing.read.all").contains(delegated))
+                throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.PERMISSION_DENIED);
+        }
+        return businessSourceService.search(request);
     }
 
     @Tool(description = "Create an owner-scoped Listing comparison from 2 to 6 stable source references and exact revisions. refsJson must be a JSON array of objects shaped as {\"listingRef\":{\"sourceSystem\":\"...\",\"sourceId\":\"...\"},\"expectedRevision\":\"...\"}. Requires the signed compare.report.create action and current read access to every listing; stale, inaccessible, or unavailable sources do not produce a report.")
