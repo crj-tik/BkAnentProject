@@ -328,6 +328,61 @@ public class SupervisorToolLoopGraphTest {
         try{fixture.composedCustomer43(bridge,null,null,null,binding);}finally{fixture.cleanup();}
     }
 
+    /** 实际Studio HTTP失败与领取回执须同真实域磁盘事实核对；旧报告始终保持原身份/事实。 */
+    private com.fasterxml.jackson.databind.JsonNode verifyPublicationFault(
+            org.springframework.test.web.servlet.MockMvc mvc,String path,String work,
+            com.fasterxml.jackson.databind.node.ObjectNode command,com.fasterxml.jackson.databind.JsonNode original,
+            org.springframework.jdbc.core.JdbcTemplate jdbc,long priorReports,String mode,
+            java.util.concurrent.atomic.AtomicReference<String> generationId)throws Exception{
+        pairProbe.getClass().getMethod("interruptPublication",String.class).invoke(pairProbe,mode);
+        String endpoint=path+"/"+work+"/commands",requestId=command.path("requestId").asText();
+        var failed=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(endpoint)
+            .contentType("application/json").content(command.toString()))
+            .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isServiceUnavailable()).andReturn().getResponse();
+        var failedBody=mapper.readTree(failed.getContentAsByteArray());
+        assertThat(failedBody.path("code").asText()).isEqualTo("CAPABILITY_UNAVAILABLE");
+        assertThat(failedBody.path("data").isNull()).isTrue();
+        var noReceipt=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(endpoint+"/"+requestId))
+            .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isNotFound()).andReturn().getResponse();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM studio_command WHERE work_id=? AND request_id=?",Long.class,work,requestId)).isZero();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM studio_artifact_series WHERE artifact_type='listing.comparison'",Long.class)).isEqualTo(priorReports);
+        String domainKey=generationId.get();assertThat(domainKey).isNotBlank();
+        var published=(com.fasterxml.jackson.databind.JsonNode)pairProbe.getClass().getMethod("publishedForGeneration",String.class).invoke(pairProbe,domainKey);
+        if("AFTER".equals(mode)){
+            assertThat(published.path("generationRequestId").asText()).isEqualTo(domainKey);
+            assertThat(published.path("generationInputHash").asText()).matches("[a-f0-9]{64}");
+            assertThat(published.path("sourceVersionHash").asText()).matches("[a-f0-9]{64}");
+            assertThat(published.at("/report/previousReportId")).isEqualTo(original.at("/content/reportId"));
+            assertThat(published.at("/report/criteria/budgetUpperYuan").asText()).isEqualTo("1200000");
+            assertThat(published.at("/report/reportId")).isNotEqualTo(original.at("/content/reportId"));
+            assertThat(pairProbe.getClass().getMethod("stored").invoke(pairProbe)).isEqualTo(priorReports+1L);
+        }else{
+            assertThat(published.isNull()).isTrue();
+            assertThat(pairProbe.getClass().getMethod("stored").invoke(pairProbe)).isEqualTo(priorReports);
+        }
+        var history=readRecoveryOriginal(mvc,original);
+        String prefix="target/recommendation33-real-studio-"+mode.toLowerCase(java.util.Locale.ROOT);
+        java.nio.file.Files.writeString(java.nio.file.Path.of(prefix+"-failure.json"),failed.getContentAsString());
+        java.nio.file.Files.writeString(java.nio.file.Path.of(prefix+"-no-receipt.json"),noReceipt.getContentAsString());
+        java.nio.file.Files.writeString(java.nio.file.Path.of(prefix+"-old-history.json"),history.toString());
+        if("AFTER".equals(mode))java.nio.file.Files.writeString(java.nio.file.Path.of(prefix+"-published-metadata.json"),published.toString());
+        return published;
+    }
+    private com.fasterxml.jackson.databind.JsonNode readRecoveryOriginal(org.springframework.test.web.servlet.MockMvc mvc,
+            com.fasterxml.jackson.databind.JsonNode original)throws Exception{
+        var response=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/agent/studio/v1/artifact-series/"+original.path("seriesId").asText()))
+            .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
+        var history=mapper.readTree(response.getContentAsByteArray()).path("data");
+        for(String id:List.of("seriesId","revisionId","version"))assertThat(history.path(id)).isEqualTo(original.path(id));
+        assertThat(history.path("historyReadAuthorized").asBoolean()).isTrue();
+        var oldFacts=(com.fasterxml.jackson.databind.node.ObjectNode)original.path("content").deepCopy();
+        ((com.fasterxml.jackson.databind.node.ObjectNode)oldFacts.path("report")).remove("freshness");
+        var observedFacts=(com.fasterxml.jackson.databind.node.ObjectNode)history.path("content").deepCopy();
+        ((com.fasterxml.jackson.databind.node.ObjectNode)observedFacts.path("report")).remove("freshness");
+        assertThat(observedFacts).isEqualTo(oldFacts);
+        return history;
+    }
+
     private void composedCustomer43(
             java.util.function.Function<Map<String,Object>,com.fasterxml.jackson.databind.JsonNode> bridge,
             java.util.function.BiFunction<String,String,com.fasterxml.jackson.databind.JsonNode> detail,
@@ -335,6 +390,7 @@ public class SupervisorToolLoopGraphTest {
             java.util.function.BiFunction<String,String,com.fasterxml.jackson.databind.JsonNode> historyDetail,String projectBinding) throws Exception {
         var transport=mock(com.bkanent.agent.client.SupervisedWorkflowTransport.class);
         var regenerationResponseFault=new java.util.concurrent.atomic.AtomicReference<String>("NONE");
+        var lastGenerationId=new java.util.concurrent.atomic.AtomicReference<String>();
         var matchProjection=new CustomerMatchRunProjection(transport,store,mapper);
         if(Boolean.getBoolean("customer44.composed")){
             var historicalMemory=mock(com.bkanent.agent.memory.SupervisorMemoryLifecycle.class);
@@ -552,8 +608,10 @@ public class SupervisorToolLoopGraphTest {
                             pairProbe.getClass().getMethod("exchange",com.fasterxml.jackson.databind.JsonNode.class,String.class)
                                 .invoke(pairProbe,inv.getArgument(2),"compare.report.create"));
                         when(transport.exchangeListingComparisonRegeneration(anyString(),anyString(),any())).thenAnswer(inv->{
+                            var wire=(com.fasterxml.jackson.databind.JsonNode)inv.getArgument(2);
+                            lastGenerationId.set(wire.path("idempotencyKey").asText());
                             var actual=(com.fasterxml.jackson.databind.JsonNode)pairProbe.getClass().getMethod("exchange",com.fasterxml.jackson.databind.JsonNode.class,String.class)
-                                .invoke(pairProbe,inv.getArgument(2),"compare.report.create");
+                                .invoke(pairProbe,wire,"compare.report.create");
                             // 只在实际下架响应之后注入一次受控错误，核实请求边界不会把别单或任意文本视作本单失败。
                             if(!"NONE".equals(regenerationResponseFault.get())){
                                 assertThat(actual.at("/payload/outcome").asText()).isEqualTo("REGENERATION_UNAVAILABLE");
@@ -641,7 +699,8 @@ public class SupervisorToolLoopGraphTest {
                             com.fasterxml.jackson.databind.node.ObjectNode regenerateCommand=null;long expectedDomainReports=1L;
                             if(pairComposition.prepareLatest()!=null){
                                 // 原正式运行尚不等于当前正式需求，先验证缺精确正式来源不会生成。
-                                regenerateCommand=mapper.createObjectNode().put("requestId","regeneration-31000000-0000-4000-8000-000000000001")
+                                boolean recovery33=Boolean.getBoolean("recommendation33.composed");
+                                regenerateCommand=mapper.createObjectNode().put("requestId",recovery33?"regeneration-33000000-0000-4000-8000-000000000001":"regeneration-31000000-0000-4000-8000-000000000001")
                                     .put("actionId","regenerate-comparison:"+reportSeries).put("expectedContextRevision",1);
                                 regenerateCommand.putArray("artifactRefs").addObject().put("seriesId",reportSeries)
                                     .put("revisionId",report.path("revisionId").asText()).put("version",1);
@@ -657,7 +716,15 @@ public class SupervisorToolLoopGraphTest {
                                 var freshAuth=pairComposition.signed().get();
                                 when(authSession.context()).thenReturn(freshAuth.context());when(authSession.snapshot()).thenReturn(freshAuth.snapshot());
                                 when(authSession.freshness()).thenReturn(freshAuth.freshness());
+                                String originalDiskSeal=null,originalPdfSeal=null;
+                                if(recovery33){
+                                    String domainOriginal=report.at("/content/reportId").asText();
+                                    originalDiskSeal=(String)pairProbe.getClass().getMethod("metadataDigest",String.class).invoke(pairProbe,domainOriginal);
+                                    originalPdfSeal=(String)pairProbe.getClass().getMethod("pdfDigest",AuthzResponse.class,String.class).invoke(pairProbe,freshAuth,domainOriginal);
+                                    java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation33-real-studio-original.json"),report.toString());
+                                }
                                 pairProbe.getClass().getMethod("changePriceForRegeneration").invoke(pairProbe);
+                                if(recovery33)verifyPublicationFault(mvc,path,work,regenerateCommand,report,jdbc,1L,"BEFORE",lastGenerationId);
                                 var regen=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path+"/"+work+"/commands")
                                     .contentType("application/json").content(regenerateCommand.toString())).andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
                                 var regenReceipt=mapper.readTree(regen.getContentAsByteArray()).path("data");
@@ -681,7 +748,13 @@ public class SupervisorToolLoopGraphTest {
                                 var replay=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path+"/"+work+"/commands")
                                     .contentType("application/json").content(regenerateCommand.toString())).andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
                                 assertThat(mapper.readTree(replay.getContentAsByteArray()).at("/data/artifactRefs/0/seriesId").asText()).isEqualTo(regeneratedSeries);
-                                var secondCommand=regenerateCommand.deepCopy().put("requestId","regeneration-31000000-0000-4000-8000-000000000002");
+                                if(recovery33){
+                                    java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation33-real-studio-before-report.json"),newReport.toString());
+                                    java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation33-real-studio-before-receipt.json"),regenReceipt.toString());
+                                    java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation33-real-studio-before-replay-receipt.json"),mapper.readTree(replay.getContentAsByteArray()).path("data").toString());
+                                }
+                                var secondCommand=regenerateCommand.deepCopy().put("requestId",recovery33?"regeneration-33000000-0000-4000-8000-000000000002":"regeneration-31000000-0000-4000-8000-000000000002");
+                                com.fasterxml.jackson.databind.JsonNode alreadyPublished=recovery33?verifyPublicationFault(mvc,path,work,secondCommand,report,jdbc,2L,"AFTER",lastGenerationId):null;
                                 var second=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path+"/"+work+"/commands")
                                     .contentType("application/json").content(secondCommand.toString())).andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
                                 String secondSeries=mapper.readTree(second.getContentAsByteArray()).at("/data/artifactRefs/0/seriesId").asText();
@@ -693,6 +766,36 @@ public class SupervisorToolLoopGraphTest {
                                 assertThat(secondReport.at("/content/report/previousReportId").asText()).isEqualTo(originalId);
                                 expectedDomainReports=3L;
                                 assertThat(pairProbe.getClass().getMethod("stored").invoke(pairProbe)).isEqualTo(expectedDomainReports);
+                                if(recovery33){
+                                    assertThat(secondReport.at("/content/reportId")).isEqualTo(alreadyPublished.at("/report/reportId"));
+                                    assertThat(secondReport.at("/content/previousReportId")).isEqualTo(alreadyPublished.at("/report/previousReportId"));
+                                    var secondReceipt=mapper.readTree(second.getContentAsByteArray()).path("data");
+                                    var afterReplay=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path+"/"+work+"/commands")
+                                        .contentType("application/json").content(secondCommand.toString())).andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
+                                    assertThat(mapper.readTree(afterReplay.getContentAsByteArray()).path("data")).isEqualTo(secondReceipt);
+                                    java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation33-real-studio-after-report.json"),secondReport.toString());
+                                    java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation33-real-studio-after-receipt.json"),secondReceipt.toString());
+                                    java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation33-real-studio-after-replay-receipt.json"),mapper.readTree(afterReplay.getContentAsByteArray()).path("data").toString());
+                                    var independentCommand=regenerateCommand.deepCopy().put("requestId","regeneration-33000000-0000-4000-8000-000000000003");
+                                    var independent=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path+"/"+work+"/commands")
+                                        .contentType("application/json").content(independentCommand.toString())).andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
+                                    var independentReceipt=mapper.readTree(independent.getContentAsByteArray()).path("data");
+                                    var independentView=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/agent/studio/v1/artifact-series/"+independentReceipt.at("/artifactRefs/0/seriesId").asText()))
+                                        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
+                                    var independentReport=mapper.readTree(independentView.getContentAsByteArray()).path("data");
+                                    assertThat(independentReport.at("/content/reportId").asText()).isNotIn(originalId,newId,secondReport.at("/content/reportId").asText());
+                                    assertThat(independentReport.at("/content/report/previousReportId").asText()).isEqualTo(originalId);
+                                    assertThat(independentReport.at("/content/report/cards")).isEqualTo(secondReport.at("/content/report/cards"));
+                                    expectedDomainReports++;
+                                    assertThat(pairProbe.getClass().getMethod("stored").invoke(pairProbe)).isEqualTo(expectedDomainReports);
+                                    assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM studio_artifact_series WHERE artifact_type='listing.comparison'",Long.class)).isEqualTo(expectedDomainReports);
+                                    assertThat(pairProbe.getClass().getMethod("metadataDigest",String.class).invoke(pairProbe,originalId)).isEqualTo(originalDiskSeal);
+                                    assertThat(pairProbe.getClass().getMethod("pdfDigest",AuthzResponse.class,String.class).invoke(pairProbe,freshAuth,originalId)).isEqualTo(originalPdfSeal);
+                                    java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation33-real-studio-final-old-history.json"),readRecoveryOriginal(mvc,report).toString());
+                                    java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation33-real-studio-independent-report.json"),independentReport.toString());
+                                    java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation33-real-studio-independent-receipt.json"),independentReceipt.toString());
+                                    System.out.println("COMPARISON33_REAL_STUDIO_PRE_POST_ATOMIC_FAILURE_503_NO_RECEIPT_COLD_RECOVERY_SAME_KEY_SAME_ID_INDEPENDENT_OLD_JSON_PDF_OK");
+                                }
                                 java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation31-real-studio-original.json"),report.toString());
                                 java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation31-real-studio-new.json"),newReport.toString());
                                 java.nio.file.Files.writeString(java.nio.file.Path.of("target/recommendation31-real-studio-second.json"),secondReport.toString());

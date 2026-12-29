@@ -49,4 +49,4 @@ class Customer43ComposedLauncher {
 }
 JAVA
 cd "$ROOT/customer-service"
-"$JAVA_HOME/bin/java" -javaagent:"$BYTE_BUDDY" -Drecommendation13.composed=true "-Drecommendation21.composed=${RECOMMENDATION21_HISTORY:-false}" "-Drecommendation22.composed=${RECOMMENDATION22_FRESHNESS:-false}" "-Drecommendation31.composed=${RECOMMENDATION31_REGENERATION:-false}" "-Drecommendation32.composed=${RECOMMENDATION32_OFF_SALE:-false}" "-Dmaven.multiModuleProjectDirectory=$ROOT" --class-path "$CP" "$TEMP/Customer43ComposedLauncher.java"
+"$JAVA_HOME/bin/java" -javaagent:"$BYTE_BUDDY" -Drecommendation13.composed=true "-Drecommendation21.composed=${RECOMMENDATION21_HISTORY:-false}" "-Drecommendation22.composed=${RECOMMENDATION22_FRESHNESS:-false}" "-Drecommendation31.composed=${RECOMMENDATION31_REGENERATION:-false}" "-Drecommendation32.composed=${RECOMMENDATION32_OFF_SALE:-false}" "-Drecommendation33.composed=${RECOMMENDATION33_RECOVERY:-false}" "-Dmaven.multiModuleProjectDirectory=$ROOT" --class-path "$CP" "$TEMP/Customer43ComposedLauncher.java"

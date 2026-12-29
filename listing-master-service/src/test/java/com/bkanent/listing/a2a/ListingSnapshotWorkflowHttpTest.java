@@ -116,6 +116,7 @@ public class ListingSnapshotWorkflowHttpTest {
     @org.junit.jupiter.api.io.TempDir java.nio.file.Path reportsDir;
     private com.bkanent.listing.comparison.ListingComparisonReportStore pairStore;
     private boolean pairFixture=false;
+    private java.util.concurrent.atomic.AtomicReference<String> publicationFault;
     private com.bkanent.listing.comparison.ListingComparisonService pairReports;
     private ListingBusinessSourceService pairBusinessSource;
     private com.bkanent.listing.source.ListingBuyerMatchSource pairBuyerSource;
@@ -292,6 +293,30 @@ public class ListingSnapshotWorkflowHttpTest {
                         new com.bkanent.common.listing.ListingSourceVersionRef(x.listingRef(),x.revision())).toList())).items();
                 assertThat(checked).allMatch(item->item.status()==com.bkanent.common.listing.ListingSourceStatus.CURRENT);
                 return actual;
+            }
+        }
+        public void interruptPublication(String mode){
+            if(!java.util.Set.of("BEFORE","AFTER").contains(mode))throw new IllegalArgumentException("仅允许实际原子移动前后故障");
+            if(fixture.publicationFault==null)fixture.publicationFault=new java.util.concurrent.atomic.AtomicReference<>(mode);
+            else fixture.publicationFault.set(mode);
+        }
+        public JsonNode publishedForGeneration(String generationId)throws Exception{
+            try(var files=java.nio.file.Files.list(fixture.reportsDir)){
+                var found=new java.util.ArrayList<JsonNode>();
+                for(var file:files.filter(p->p.getFileName().toString().endsWith(".listing.json")).toList()){
+                    var raw=fixture.json.readTree(file.toFile());
+                    if(generationId.equals(raw.path("generationRequestId").asText()))found.add(raw);
+                }
+                assertThat(found.size()).isLessThanOrEqualTo(1);
+                return found.isEmpty()?fixture.json.getNodeFactory().nullNode():found.get(0);
+            }
+        }
+        public String metadataDigest(String reportId)throws Exception{
+            return AuthzCanonicalHash.bodyHash(java.nio.file.Files.readAllBytes(fixture.reportsDir.resolve(reportId+".listing.json")));
+        }
+        public String pdfDigest(com.bkanent.common.authz.AuthzResponse authorization,String reportId)throws Exception{
+            try(var scope=com.bkanent.common.authz.AuthzRequestScope.verifyAndOpenForwarded(authorization,"agent-service",keys.authorityKeys(),Instant.now())){
+                return AuthzCanonicalHash.bodyHash(fixture.pairReports.loadPdf(reportId).getContentAsByteArray());
             }
         }
         public long stored()throws Exception{
@@ -936,7 +961,9 @@ public class ListingSnapshotWorkflowHttpTest {
             if(pairFixture){
                 var properties=new com.bkanent.listing.comparison.config.ListingComparisonProperties();
                 properties.setStorageDir(reportsDir.toString());
-                pairStore=new com.bkanent.listing.comparison.ListingComparisonReportStore(json,properties,new com.bkanent.listing.comparison.ListingComparisonPdfService());
+                var pdf=new com.bkanent.listing.comparison.ListingComparisonPdfService();
+                pairStore=publicationFault==null?new com.bkanent.listing.comparison.ListingComparisonReportStore(json,properties,pdf):
+                    com.bkanent.listing.comparison.ListingComparisonPublicationFaultFixture.create(json,properties,pdf,publicationFault);
                 pairStore.initialize();
                 var reports=new com.bkanent.listing.comparison.ListingComparisonService(source,pairStore);
                 org.springframework.test.util.ReflectionTestUtils.setField(reports,"buyerSource",port);
