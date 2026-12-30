@@ -1,0 +1,21 @@
+# 复用 r01 千问账本，启动时只读核验，拒绝装载和补偿。
+services:
+  gateway:
+    volumes:
+      - {type: bind, source: "${R01_REVIEW:?}/gateway/target/gateway-1.0.0-SNAPSHOT.jar", target: /app/gateway.jar, read_only: true, bind: {create_host_path: false}}
+  rag-service:
+    entrypoint: !override
+      - bash
+      - -ec
+      - |
+        set -o pipefail
+        cd /app
+        sha256sum --status -c checksums
+        echo "$$T05_EXTENSION  /run/t05/live.jar" | sha256sum -c -
+        curl -fsS --max-time 3 'http://nacos:8848/nacos/v1/cs/configs?tenant=BK-AGENT&group=DEFAULT_GROUP&dataId=rag-service.yaml' | tr -d '\r' | sha256sum | grep -q "^$$R01_CONFIG_SHA "
+        cd /app/runtime
+        umask 077
+        exec java $$JAVA_OPTS -Duser.home="$$PWD" -Djava.io.tmpdir="$$PWD" -Ddubbo.application.qos-enable=false -Dloader.path=/run/t05/live.jar -Dloader.main=verify.R01Resume -cp "/app/$$SERVICE_ARTIFACT" org.springframework.boot.loader.launch.PropertiesLauncher
+    volumes:
+      - {type: bind, source: ./.work/2026-12-30/qwen-restart/assets, target: /run/t05, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: ./runtime-logs/sessions/2026-12-30/qwen-restart/qwen, target: /run/t05-log, bind: {create_host_path: false}}

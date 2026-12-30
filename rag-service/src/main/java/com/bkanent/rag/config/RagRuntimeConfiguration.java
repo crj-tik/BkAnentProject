@@ -44,7 +44,7 @@ public class RagRuntimeConfiguration {
         return ListingModelSwitch.select(environment, properties, dataSource, policy, clients, keyword, vector, clock);
     }
     @Bean ManagedRagSpaceRegistry ragSpaceRegistry(ListingModelSwitch selection, ObjectProvider<RagCapabilityProbe> probes, Clock clock) {
-        return new ManagedRagSpaceRegistry(selection.spaces(), () -> probes.orderedStream().toList(), clock, selection.recovery());
+        return new ManagedRagSpaceRegistry(selection.spaces(), () -> probes.orderedStream().toList(), clock, selection.recovery(), selection.snapshot() != null);
     }
     @Bean RagAccessControl ragAccessControl(ManagedRagSpaceRegistry registry, RagSecurityProperties security, Clock clock) {
         return new RagAccessControl(registry, security, () -> auth, clock);
@@ -57,7 +57,12 @@ public class RagRuntimeConfiguration {
                 audit.verify(keyword.getObject(), vector.getObject());
             }
         }
-        return new JdbcRagIndexRepository(dataSource, selection.binding(), selection.recovery(), selection.spaces().spaces().keySet());
+        if (selection.snapshot() != null) {
+            var audit = ListingModelSwitch.audits(dataSource, selection.spaces(), selection.binding()).get("listing.knowledge");
+            audit.verifySnapshot(selection.snapshot(), keyword.getObject(), vector.getObject());
+        }
+        return new JdbcRagIndexRepository(dataSource, selection.binding(), selection.recovery(),
+                selection.spaces().spaces().keySet(), selection.snapshot() != null);
     }
     @Bean RagIndexService ragIndexService(JdbcRagIndexRepository repository, Clock clock, ObjectProvider<RagIndexWorker> worker) {
         return new RagIndexService(repository, clock, worker::getObject);

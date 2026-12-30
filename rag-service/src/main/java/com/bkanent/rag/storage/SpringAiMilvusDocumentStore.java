@@ -35,6 +35,8 @@ public class SpringAiMilvusDocumentStore implements IndexSink {
     private static final Logger log = LoggerFactory.getLogger(SpringAiMilvusDocumentStore.class);
     private static final int MODERN_COLLECTION_NOT_FOUND_CODE = 100;
     private static final ObjectMapper JSON = new ObjectMapper();
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.bkanent.rag.index.MemoryIndexPermit permit;
     private final RagSpaceRegistry registry;
     private final MilvusServiceClient client;
     private final EmbeddingModel embeddingModel;
@@ -58,6 +60,8 @@ public class SpringAiMilvusDocumentStore implements IndexSink {
         Map<String, Object> metadata = ProjectionCodec.metadata(document, space);
         MilvusVectorStore store = store(space);
         String pk = ProjectionCodec.physicalId(document.documentId());
+        // 先查真源再写入；拒绝时也不得删除上一版的物理向量。
+        com.bkanent.rag.index.MemoryIndexPermit.check(permit, space, document, backend());
         // 1.1.2 doAdd inserts; delete+add is intentionally ledger-protected eventual replacement.
         store.delete(List.of(pk));
         store.add(List.of(Document.builder().id(pk).text(document.document().content()).metadata(metadata).build()));

@@ -49,6 +49,12 @@ def build():
     inv = tools["inventory"](review)
     require(inv == json.loads((review / "inventory.json").read_bytes())
             and inv["sourceDigest"] == LIVE["CANDIDATE"] and inv["authorized"] is False, "INPUT_DRIFT")
+    record("build.json", package(review, inv, REV))
+
+
+def package(review, inv, revision):
+    tools = LIVE["TOOLS"]
+    image_tag = "bk-rag-live:" + revision
     source = (BASE / "listing/source.json").read_bytes()
     require(digest(source) == LIVE["SOURCE"], "FIXTURE")
     with tempfile.TemporaryDirectory(dir=BASE) as tmp:
@@ -58,7 +64,8 @@ def build():
         (assets / "source.json").write_bytes(source)
         for app in APPS:
             file = Path(app, "target", jar(app))
-            require(LIVE["payload"](review / file) == LIVE["payload"](P["BASE"] / "review" / file), "CONTENT_" + app)
+            if revision == REV:
+                require(LIVE["payload"](review / file) == LIVE["payload"](P["BASE"] / "review" / file), "CONTENT_" + app)
             data = (review / file).read_bytes()
             require(digest(data) == inv["jars"][app], "INPUT_JAR")
             (assets / jar(app)).write_bytes(data)
@@ -69,12 +76,12 @@ def build():
         for name in ("Dockerfile", "launch.sh"):
             (root / name).write_bytes((DOCKER / name).read_bytes().replace(b"\r\n", b"\n"))
         subprocess.run(["docker", "build", "--pull=false", "--network=none", "--provenance=false",
-                        "--build-arg", "REVISION=" + REV, "--build-arg", "SOURCE=" + inv["sourceDigest"],
-                        "-t", IMAGE, "."], cwd=root, check=True)
-        image, = json.loads(docker("image", "inspect", IMAGE))
-        record("build.json", dict(revision=REV, source=inv["sourceDigest"], parent=inv["parent"],
+                        "--build-arg", "REVISION=" + revision, "--build-arg", "SOURCE=" + inv["sourceDigest"],
+                        "-t", image_tag, "."], cwd=root, check=True)
+        image, = json.loads(docker("image", "inspect", image_tag))
+        return dict(revision=revision, source=inv["sourceDigest"], parent=inv["parent"],
                                   jars=inv["jars"], files=checks, image=image["Id"], digests=image["RepoDigests"],
-                                  launch=tools["digest"](root / "launch.sh"), dockerfile=tools["digest"](root / "Dockerfile")))
+                                  launch=tools["digest"](root / "launch.sh"), dockerfile=tools["digest"](root / "Dockerfile"))
 
 
 def address_plan():
@@ -239,7 +246,7 @@ def qwen_values(cid, create):
     return settings
 
 
-def compose(values, args):
+def compose(values, args, *, snapshot=None):
     # Compose 会插值字符串。密钥中的美元符号必须原样送入对应容器。
     overlay = {"services": {app: {"environment": {k: v.replace("$", "$$") for k, v in env.items()}}
                             for app, env in values.items()}}
@@ -251,6 +258,10 @@ def compose(values, args):
            "-f", "docker-compose.r01-live.yml", "-f", "-", *args]
     if values.get("rag-service", {}).get("RAG_MODEL_PROVIDER") == "qwen":
         cmd[-len(args)-2:-len(args)-2] = ["-f", "docker-compose.r01-qwen.yml"]
+    if snapshot:
+        env["R01_LIVE_IMAGE"] = "bk-rag-live:" + snapshot["revision"]
+        env["R01_REVIEW"] = str(snapshot["review"])
+        cmd[-len(args)-2:-len(args)-2] = ["-f", "docker-compose.r01-snapshot.yml"]
     result = subprocess.run(cmd, cwd=ROOT, capture_output=True, input=json.dumps(overlay).encode(), env=env, timeout=240)
     if result.returncode:
         # 不输出展开配置和凭据。
@@ -313,11 +324,12 @@ def hash_object(data):
     return digest(json.dumps(data, sort_keys=True).encode())
 
 
-def runtime(app, info, expected, inv):
+def runtime(app, info, expected, inv, *, revision=REV, gateway_sha=None):
+    gateway_sha = gateway_sha or GATEWAY
     labels = info["Config"]["Labels"]
     require(labels["com.docker.compose.project"] == PROJECT and labels["com.docker.compose.service"] == app
             and Path(labels["com.docker.compose.project.working_dir"]).resolve() == ROOT
-            and labels["org.opencontainers.image.revision"] == REV
+            and labels["org.opencontainers.image.revision"] == revision
             and labels["com.bkanent.rag.source"] == inv["source"]
             and info["Image"] == inv["image"], "IMAGE_" + app)
     state = info["State"]
@@ -333,12 +345,12 @@ def runtime(app, info, expected, inv):
     require(path.encode() in cmd and not any(m["Destination"].endswith(".jar") and (
         m["Destination"] != allowed.get(app) or m["RW"]) for m in info["Mounts"]), "PID")
     if app == "gateway":
-        require(docker("exec", cid, "sha256sum", path).decode().split()[0] == GATEWAY == env["GATEWAY_SHA"], "GW_JAR")
-        return dict(id=cid, image=info["Image"], jar=GATEWAY, env=hash_object(sorted(info["Config"]["Env"])),
+        require(docker("exec", cid, "sha256sum", path).decode().split()[0] == gateway_sha == env["GATEWAY_SHA"], "GW_JAR")
+        return dict(id=cid, image=info["Image"], jar=gateway_sha, env=hash_object(sorted(info["Config"]["Env"])),
                     healthy=True, start=state["StartedAt"], config=GW_CONFIG)
     if "T05_EXTENSION" in expected:
         require(any(m["Destination"] == "/run/t05" and not m["RW"] for m in info["Mounts"])
-                and b"-Dloader.main=verify.R01Live" in cmd, "EXTENSION_MOUNT")
+                and (b"-Dloader.main=verify.R01Live" if revision == REV else b"-Dloader.main=verify.R01Resume") in cmd, "EXTENSION_MOUNT")
         for name in ("events", "queries", "routes", "extension"):
             resource = "live.jar" if name == "extension" else name + ".json"
             actual = docker("exec", cid, "sha256sum", "/run/t05/" + resource).decode().split()[0]
@@ -380,6 +392,10 @@ def verify(qwen=False):
             for app, row in zip(APPS, rows, strict=True)}
     if qwen:
         apps["gateway"] = gateway(cid, config)
+    return check_registered(cid, apps, REV)
+
+
+def check_registered(cid, apps, revision):
     _, ip = P["target"]()
     registry = LIVE["endpoints"](cid)
     for name, ports in P["PORTS"].items():
@@ -405,7 +421,7 @@ def verify(qwen=False):
                 and row["State"]["Status"] == old["status"]
                 and sorted([t.get("Name") or "", t["Destination"], t["RW"]] for t in row["Mounts"])
                 == sorted([n or "", p, rw] for n, p, rw in old["mounts"]), "INFRA_DRIFT")
-    return dict(status="BLOCKED", apps=apps, protected=len(protected), revision=REV, config=configs,
+    return dict(status="BLOCKED", apps=apps, protected=len(protected), revision=revision, config=configs,
                 providers=providers, matrix=matrix, registrations=registry, storage=stores, snapshot=snapshot)
 
 

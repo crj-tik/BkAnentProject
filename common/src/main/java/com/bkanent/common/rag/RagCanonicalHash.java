@@ -35,7 +35,7 @@ public final class RagCanonicalHash {
             RagContextAuthorizedListingReadRequest.class, RagAuthorizedListingAssetWriteRequest.class,
             RagContextAuthorizedListingAssetWriteRequest.class,
             RagListingIndexRequest.class, MemoryRagSearchRequest.class,
-            RagCandidateAuthorizationRequest.class, A2aBeaconBinding.class, ListingSubmissionOwnerVerifyRequest.class,
+            RagIndexAuthorizationRequest.class, RagCandidateAuthorizationRequest.class, A2aBeaconBinding.class, ListingSubmissionOwnerVerifyRequest.class,
             ListingApprovalOwnerCheckRequest.class, ListingOwnerBindingVerifyRequest.class, ListingRegistrationOwnerVerifyRequest.class, ListingSigningIdentityRequest.class, ListingSigningBuyerRequest.class, ListingSigningSellerRequest.class, ListingSigningCorrectionIdentityRequest.class, ListingViewingAppointmentRequest.class,
             ListingViewingAppointmentEligibilityRequest.class,
             ListingActualViewingCheckRequest.class, ListingDirectActualViewingCheckRequest.class, ListingTemporaryAppointmentRequest.class, ListingAppointmentHistoryRequest.class, ListingDirectInquiryVerifyRequest.class);
@@ -48,7 +48,7 @@ public final class RagCanonicalHash {
             RagAuthorizedListingBusinessCheckRequest.class,
             RagContextAuthorizedListingReadRequest.class, RagAuthorizedListingAssetWriteRequest.class,
             RagContextAuthorizedListingAssetWriteRequest.class, RagListingIndexRequest.class, MemoryRagSearchRequest.class,
-            RagCandidateAuthorizationRequest.class, RagCandidateReference.class, A2aBeaconBinding.class,
+            RagIndexAuthorizationRequest.class, RagCandidateAuthorizationRequest.class, RagCandidateReference.class, A2aBeaconBinding.class,
             com.bkanent.common.listing.ListingBusinessSearchRequest.class,
             com.bkanent.common.listing.ListingSnapshotBatchReadRequest.class,
             com.bkanent.common.listing.ListingSnapshotCheckRequest.class,

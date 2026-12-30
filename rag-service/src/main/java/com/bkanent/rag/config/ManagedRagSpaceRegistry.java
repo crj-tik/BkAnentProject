@@ -40,8 +40,21 @@ public final class ManagedRagSpaceRegistry implements RagSpaceRegistry {
         this(properties, probes, clock, 4, recovery);
     }
 
+    private final boolean snapshot;
+
+    ManagedRagSpaceRegistry(RagProperties properties, Supplier<List<RagCapabilityProbe>> probes,
+            Clock clock, ListingRecovery recovery, boolean snapshot) {
+        this(properties, probes, clock, 4, recovery, snapshot);
+    }
+
     private ManagedRagSpaceRegistry(RagProperties properties, Supplier<List<RagCapabilityProbe>> probes,
             Clock clock, int concurrency, ListingRecovery recovery) {
+        this(properties, probes, clock, concurrency, recovery, false);
+    }
+
+    private ManagedRagSpaceRegistry(RagProperties properties, Supplier<List<RagCapabilityProbe>> probes,
+            Clock clock, int concurrency, ListingRecovery recovery, boolean snapshot) {
+        this.snapshot = snapshot;
         this.recovery = recovery;
         if (concurrency < 1 || concurrency > 64) invalid();
         this.probes = probes;
@@ -182,7 +195,7 @@ public final class ManagedRagSpaceRegistry implements RagSpaceRegistry {
     }
 
     public RagSpaceInspection provision(RagProvisionRequest request) {
-        if (recovery != null) throw new RagException(RagErrorCode.FORBIDDEN, "listingRecovery");
+        if (snapshot || recovery != null) throw new RagException(RagErrorCode.FORBIDDEN, "listingRecovery");
         RagSpaceDefinition space = require(request.spaceId());
         if (!space.schemaVersion().equals(request.schemaVersion()) || space.vectorSchema().dimension() != request.dimension()) {
             throw new RagException(RagErrorCode.INVALID_ARGUMENT, "schema");

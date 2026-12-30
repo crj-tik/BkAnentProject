@@ -92,7 +92,8 @@ public record ListingModelPlan(String mode, String ledgerMode, Service embedding
 
     public void validate(RagEndpointPolicy policy) {
         if (embedding == null || rerank == null
-                || (ledgerMode != null && !java.util.Set.of("fresh", "resume", "recover").contains(ledgerMode))
+                || (ledgerMode != null && !java.util.Set.of("fresh", "resume", "recover").contains(ledgerMode)
+                    && !("t05-snapshot".equals(ledgerMode) && binaryEmbedding()))
                 || dimension < 1 || dimension > 65536 || !"UNIT_L2".equals(normalization)
                 || !"COSINE".equals(metric) || !"BOUNDED_0_1".equals(scoreScale)) throw invalid();
         if (qwen()) {

@@ -44,7 +44,7 @@ public class MemoryRagCandidateAuthorizationService {
             List<String> accepted = new ArrayList<>();
             for (RagCandidateReference candidate : request.candidates()) {
                 try {
-                    if (current(candidate, request.search().spaceId(), scope, lockedGrants)) accepted.add(candidate.documentId());
+                    if (current(candidate, request.search().spaceId(), Access.from(scope), lockedGrants, null)) accepted.add(candidate.documentId());
                 } catch (MemoryException staleOrRevoked) {
                     if (!candidateNoLongerReadable(staleOrRevoked.code())) throw staleOrRevoked;
                 }
@@ -83,8 +83,66 @@ public class MemoryRagCandidateAuthorizationService {
         return Map.copyOf(locked);
     }
 
-    private boolean current(RagCandidateReference ref, String spaceId, MemoryRagAuthorizationScope scope,
-            Map<String, MemoryShareGrant> lockedGrants) {
+    private record Access(String ownerId, String domainId, String agentId, String conversationId,
+                          MemoryRagRecordType recordType, List<String> grantIds, String purpose, String matterId) {
+        static Access from(MemoryRagAuthorizationScope scope) {
+            return new Access(scope.ownerId(), scope.domainId(), scope.agentId(), scope.conversationId(),
+                    scope.recordType(), scope.grantIds(), scope.purpose(), scope.matterId());
+        }
+    }
+
+    /** 索引没有检索用户范围。只信任 Memory 现存投影，并在同一事务复查源记录和依赖。 */
+    public boolean currentForIndex(RagIndexAuthorizationRequest request) {
+        return Boolean.TRUE.equals(transactions.execute(status -> {
+            var ref = request.reference();
+            String space = request.spaceId();
+            Map<String, MemoryShareGrant> grants = new HashMap<>();
+            if ("memory_collaboration".equals(ref.sourceType())) {
+                // 与共享导出保持相同的加锁顺序，锁后再读投影。
+                var preliminary = one("SELECT event_payload FROM memory_rag_projection WHERE space_id=? AND document_id=?",
+                        space, ref.documentId());
+                if (preliminary == null) return false;
+                var candidate = projections.decode((String) preliminary.get("event_payload"));
+                if (!request.eventId().equals(candidate.eventId()) || candidate.document() == null) return false;
+                String id = string(candidate.document().attributes().get("grantId"));
+                if (id == null) return false;
+                sharing.findCurrentGrantForUpdate(id).ifPresent(g -> grants.put(id, g));
+            }
+            jdbc.queryForObject("SELECT lock_id FROM memory_rag_lock WHERE lock_id=1 FOR UPDATE", Integer.class);
+            var row = one("SELECT event_payload FROM memory_rag_projection WHERE space_id=? AND document_id=?",
+                    space, ref.documentId());
+            if (row == null) return false;
+            var event = projections.decode((String) row.get("event_payload"));
+            if (!request.eventId().equals(event.eventId()) || event.document() == null) return false;
+            var attrs = event.document().attributes();
+            String owner = string(attrs.get("ownerId"));
+            if (owner == null || !bool(attrs.get("active"))) return false;
+            if (MemoryRagProjectionService.PREFERENCE.equals(space)) {
+                String key = string(attrs.get("preferenceKey"));
+                if (key == null || !RagDocumentIds.preference(owner, key).equals(ref.documentId())) return false;
+                var records = jdbc.query("SELECT * FROM user_preference_memory WHERE user_id=? AND preference_key=? "
+                        + "AND confidence>=0.1 AND deleted=0", UserPreferenceMemoryService.ROW, owner, key);
+                if (records.size() != 1 || !event.document().equals(MemoryRagProjectionService.preferenceDocument(records.get(0)))) return false;
+                return current(ref, space, null, grants, request.eventId());
+            }
+            boolean shared = "memory_collaboration".equals(ref.sourceType());
+            String domain = string(attrs.get(shared ? "recipientDomainId" : "domainId"));
+            String agent = string(attrs.get(shared ? "recipientAgentId" : "agentId"));
+            if (domain == null || agent == null) return false;
+            var grant = grants.get(string(attrs.get("grantId")));
+            if (shared && grant == null) return false;
+            for (var type : MemoryRagRecordType.values()) {
+                if (!space.equals(MemoryRagSpaceIds.spaceId(type, domain, agent))) continue;
+                var access = new Access(owner, domain, agent, string(attrs.get(shared ? "recipientConversationId" : "sessionId")),
+                        type, List.copyOf(grants.keySet()), shared ? grant.purpose() : null, shared ? grant.matterId() : null);
+                return current(ref, space, access, grants, request.eventId());
+            }
+            return false;
+        }));
+    }
+
+    private boolean current(RagCandidateReference ref, String spaceId, Access scope,
+            Map<String, MemoryShareGrant> lockedGrants, String eventId) {
         var rows = jdbc.queryForList("SELECT revision,tombstone,event_payload FROM memory_rag_projection WHERE space_id=? AND document_id=?",
                 spaceId, ref.documentId());
         if (rows.size() != 1 || number(rows.get(0), "revision") != ref.projectionVersion() || truth(rows.get(0).get("tombstone"))) return false;
@@ -96,6 +154,8 @@ public class MemoryRagCandidateAuthorizationService {
                 || !event.schemaVersion().equals(ref.schemaVersion()) || !event.contentHash().equals(ref.contentHash())
                 || !event.document().sourceType().equals(ref.sourceType()) || !event.document().sourceId().equals(ref.sourceId())
                 || !event.contentHash().equals(RagCanonicalHash.documentHash(RagIndexOperation.UPSERT, event.document()))) return false;
+        if (eventId != null && !eventId.equals(event.eventId())) return false;
+        if (scope == null) return eventId != null && MemoryRagProjectionService.PREFERENCE.equals(spaceId);
         Map<String, RagValue> attrs = event.document().attributes();
         String sourceHash = string(attrs.get("sourceHash"));
         long sourceVersion = numberValue(attrs.get("sourceVersion"));
@@ -116,7 +176,7 @@ public class MemoryRagCandidateAuthorizationService {
 
     /** Rechecks the source export, current grant, recipient and source evidence without returning its payload. */
     private boolean collaboration(RagCandidateReference ref, String spaceId, RagIndexEvent event,
-            Map<String, RagValue> attrs, long sourceVersion, String sourceHash, MemoryRagAuthorizationScope scope,
+            Map<String, RagValue> attrs, long sourceVersion, String sourceHash, Access scope,
             Map<String, MemoryShareGrant> lockedGrants) {
         String grantId = string(attrs.get("grantId"));
         String exportId = string(attrs.get("exportId"));
@@ -186,7 +246,7 @@ public class MemoryRagCandidateAuthorizationService {
         };
     }
 
-    private boolean preference(RagCandidateReference ref, MemoryRagAuthorizationScope scope,
+    private boolean preference(RagCandidateReference ref, Access scope,
             long sourceVersion, String sourceHash) {
         var header = one("SELECT owner_id,domain_id,agent_id,revision,state FROM memory_preference_block WHERE block_id=?", ref.sourceId());
         if (header == null || !sameScope(header, scope) || !"ACTIVE".equals(header.get("state"))
@@ -208,7 +268,7 @@ public class MemoryRagCandidateAuthorizationService {
         return true;
     }
 
-    private boolean experience(RagCandidateReference ref, MemoryRagAuthorizationScope scope,
+    private boolean experience(RagCandidateReference ref, Access scope,
             long sourceVersion, String sourceHash) {
         var header = one("SELECT owner_id,domain_id,agent_id,revision,content_hash,schema_version,state FROM memory_experience "
                 + "WHERE owner_id=? AND domain_id=? AND agent_id=? AND experience_id=?",
@@ -230,7 +290,7 @@ public class MemoryRagCandidateAuthorizationService {
         return true;
     }
 
-    private boolean summary(RagCandidateReference ref, MemoryRagAuthorizationScope scope,
+    private boolean summary(RagCandidateReference ref, Access scope,
             long sourceVersion, String sourceHash) {
         if (scope.conversationId() == null) return false;
         MemoryContextKey context = new MemoryContextKey(scope.ownerId(), scope.domainId(), scope.agentId(), scope.conversationId());
@@ -254,12 +314,12 @@ public class MemoryRagCandidateAuthorizationService {
         return rows.size() == 1 ? rows.get(0) : null;
     }
 
-    private boolean sameScope(Map<String, Object> row, MemoryRagAuthorizationScope scope) {
+    private boolean sameScope(Map<String, Object> row, Access scope) {
         return scope.ownerId().equals(row.get("owner_id")) && scope.domainId().equals(row.get("domain_id"))
                 && scope.agentId().equals(row.get("agent_id"));
     }
 
-    private boolean samePrivate(MemoryContextKey context, MemoryRagAuthorizationScope scope) {
+    private boolean samePrivate(MemoryContextKey context, Access scope) {
         return context.ownerId().equals(scope.ownerId()) && context.domainId().equals(scope.domainId())
                 && context.agentId().equals(scope.agentId());
     }

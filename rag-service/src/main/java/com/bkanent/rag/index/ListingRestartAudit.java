@@ -78,6 +78,67 @@ public final class ListingRestartAudit {
         }
     }
 
+    /** 只读联调须命中重启前独立封存的全库行摘要及旧向量摘要，不向恢复队列交付票据。 */
+    public void verifySnapshot(String expected, ElasticsearchProjectionStore keyword, SpringAiMilvusDocumentStore vector) {
+        long deadline = RagHttpDeadline.capture(Duration.ofMinutes(2));
+        try (var ignored = RagHttpDeadline.until(deadline, () -> RagHttpDeadline.remainingNanos(deadline))) {
+            if (!"listing.knowledge".equals(space.spaceId()) || !registered.equals(Set.of(space.spaceId()))
+                    || !"bk_rag_t05_qwen".equals(jdbc.queryForObject("SELECT DATABASE()", String.class))) {
+                throw blocked("snapshotDatabase");
+            }
+            String before = rowSeal();
+            Integer shape = jdbc.queryForObject("""
+                    SELECT COUNT(*) FROM rag_document_state WHERE
+                    (state='ACCEPTED' AND latest_revision=2 AND keyword_applied_revision=1 AND vector_applied_revision=1)
+                    OR (state='RETRY_PENDING' AND latest_revision=2 AND keyword_applied_revision=2 AND vector_applied_revision=0)
+                    OR state='APPLIED'
+                    """, Integer.class);
+            if (!Integer.valueOf(120).equals(shape)) throw blocked("snapshotShape");
+            keyword.inspectSchema(space);
+            vector.verifySchema(space);
+            var tickets = recoveryPlan(keyword, vector);
+            if (tickets.size() != 10) throw blocked("snapshotSize");
+            var old = new TreeMap<String,String>();
+            int stale = 0;
+            for (var entry : tickets.entrySet()) {
+                var ticket = entry.getValue();
+                var stored = ticket.vector().orElseThrow();
+                if (stored.revision() != 1 || stored.vectorDigest() == null
+                        || !stored.vectorDigest().matches("[0-9a-f]{64}")) throw blocked("snapshotVector");
+                if (ticket.keyword().isPresent()) {
+                    var text = ticket.keyword().get();
+                    if (text.revision() != 1 || !stored.contentHash().equals(text.contentHash())) throw blocked("snapshotOld");
+                    stale++;
+                }
+                String doc = jdbc.queryForObject("SELECT document_id FROM rag_document_state WHERE latest_event_id=?",
+                        String.class, entry.getKey());
+                if (old.put(doc, stored.vectorDigest()) != null) throw blocked("snapshotDuplicate");
+            }
+            if (stale != 5 || !before.equals(rowSeal()) || !snapshotHash(before, old).equals(expected)) {
+                throw blocked("snapshotChanged");
+            }
+            RagHttpDeadline.remainingNanos(deadline);
+            LoggerFactory.getLogger(ListingRestartAudit.class).info("T05_SNAPSHOT_VERIFIED seal={} pending={}", expected, tickets.size());
+        } catch (RagException failure) { throw failure; }
+        catch (Exception failure) { throw blocked("snapshotAudit"); }
+    }
+
+    static String snapshotHash(String rows, SortedMap<String,String> old) {
+        StringBuilder material = new StringBuilder(rows);
+        old.forEach((doc, hash) -> material.append(doc).append('=').append(hash).append('\n'));
+        return HexFormat.of().formatHex(sha256().digest(material.toString().getBytes(StandardCharsets.UTF_8)));
+    }
+
+    private String rowSeal() throws java.io.IOException {
+        try (var source = ListingRestartAudit.class.getResourceAsStream("/t05-snapshot.sql")) {
+            String[] statements = new String(source.readAllBytes(), StandardCharsets.UTF_8).strip().split(";");
+            var states = jdbc.queryForList(statements[0], String.class);
+            var events = jdbc.queryForList(statements[1], String.class);
+            if (states.size() != 120 || events.size() != 140) throw blocked("snapshotSize");
+            return String.join("", states) + String.join("", events);
+        }
+    }
+
     private void counts(long live, ElasticsearchProjectionStore keyword, SpringAiMilvusDocumentStore vector) {
         if (keyword.listingCount(space) != live) throw blocked("listingKeywordCount");
         if (vector.listingCount(space) != live) throw blocked("listingVectorCount");

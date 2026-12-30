@@ -160,6 +160,27 @@ public class MemoryRagSecurity {
                 request.search(), scope.ownerId(), scope.domainId(), scope.agentId(), Instant.now());
     }
 
+    public void verifyIndexCaller(RagIndexAuthorizationRequest request, RagAuthEnvelope auth) {
+        if (request == null || auth == null || auth.actorMode() != RagActorMode.SERVICE
+                || !"rag-service".equals(auth.actorId()) || auth.expiresAtEpochSecond() <= Instant.now().getEpochSecond()
+                || auth.expiresAtEpochSecond() - auth.issuedAtEpochSecond() > 10) {
+            throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
+        }
+        var key = new RagSigningKey(properties.getCandidateAuthorizationKeyId(), "rag-service", null,
+                Set.of(RagOperation.AUTHORIZE_INDEX), secret(properties.getCandidateAuthorizationSecret()));
+        RagRequestSigner.verify(auth, RagCanonicalHash.requestHash(request), "memory-service",
+                RagOperation.AUTHORIZE_INDEX, request.requestId(), null, key, Instant.now());
+    }
+
+    public RagAuthEnvelope indexReceipt(RagIndexAuthorizationRequest request, RagAuthEnvelope auth) {
+        verifyIndexCaller(request, auth);
+        long now = Instant.now().getEpochSecond();
+        var response = new RagAuthEnvelope(1, properties.getKeyId(), "rag-service", "memory-service",
+                RagOperation.AUTHORIZE_INDEX_RESPONSE, request.requestId(), RagCanonicalHash.requestHash(request),
+                RagActorMode.SERVICE, "memory-service", now, Math.min(now + 3, auth.expiresAtEpochSecond()), null, null);
+        return RagRequestSigner.sign(response, secret(properties.getSigningSecret()));
+    }
+
     private RagAuthEnvelope sign(String audience, RagOperation op, String id, String hash, RagActorMode mode, String actor, String digest) {
         long now = Instant.now().getEpochSecond();
         return RagRequestSigner.sign(new RagAuthEnvelope(1, properties.getKeyId(), audience, "memory-service", op, id, hash, mode, actor, now, now + 60, digest, null), secret(properties.getSigningSecret()));

@@ -50,6 +50,14 @@ public final class JdbcRagIndexRepository {
     }
 
     public JdbcRagIndexRepository(DataSource dataSource, String listingBinding, ListingRecovery recovery, Set<String> boundSpaces) {
+        this(dataSource, listingBinding, recovery, boundSpaces, false);
+    }
+
+    private final boolean snapshot;
+
+    public JdbcRagIndexRepository(DataSource dataSource, String listingBinding, ListingRecovery recovery,
+                                  Set<String> boundSpaces, boolean snapshot) {
+        this.snapshot = snapshot;
         this.boundSpaces = Set.copyOf(boundSpaces);
         this.listingBinding = listingBinding;
         this.recovery = recovery;
@@ -62,6 +70,8 @@ public final class JdbcRagIndexRepository {
     }
 
     <T> T committed(java.util.function.Supplier<T> action) {
+        // 提交、人工重放和后台补偿共用此事务入口，只读快照不得修正负例。
+        if (snapshot) throw new RagException(RagErrorCode.FORBIDDEN, "snapshot");
         return transaction.execute(status -> action.get());
     }
 
@@ -203,7 +213,7 @@ public final class JdbcRagIndexRepository {
     ListingRecovery recovery() { return recovery; }
 
     void requireNormalMode() {
-        if (recovery != null) throw new RagException(RagErrorCode.SPACE_NOT_READY, "listingRecovery");
+        if (snapshot || recovery != null) throw new RagException(RagErrorCode.SPACE_NOT_READY, "listingRecovery");
     }
 
     void markRevision(LedgerDocument d) {

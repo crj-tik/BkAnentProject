@@ -25,6 +25,8 @@ import java.util.*;
 public class ElasticsearchProjectionStore implements IndexSink {
     private static final Logger log = LoggerFactory.getLogger(ElasticsearchProjectionStore.class);
     public record EsProjection(@Id String documentId, String content, Map<String, Object> metadata) { }
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.bkanent.rag.index.MemoryIndexPermit permit;
     private final RagSpaceRegistry registry;
     private final ElasticsearchOperations operations;
     private final ObjectMapper mapper;
@@ -41,6 +43,8 @@ public class ElasticsearchProjectionStore implements IndexSink {
     @Override public void upsert(IndexDocument document) {
         RagSpaceDefinition space = registry.requireReady(document.spaceId());
         Map<String, Object> metadata = ProjectionCodec.metadata(document, space);
+        // 先查真源再写入；拒绝时也不得删除上一版的物理向量。
+        com.bkanent.rag.index.MemoryIndexPermit.check(permit, space, document, backend());
         try {
             // Explicit JSON source avoids implicit _class/dynamic mappings and entity leakage.
             IndexQuery query = IndexQuery.builder().withId(document.documentId()).withSource(mapper.writeValueAsString(

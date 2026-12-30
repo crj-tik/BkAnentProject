@@ -5159,3 +5159,15 @@
 **根因**　查询许可发生在索引建立之后。只有核对实际模型发送顺序、回调及其前后的候选，才能识别越权和错误降级。SQL 和会话故障复用已核实的有序提示，既能隔离故障，也须明确补检 RPC 的实测边界。
 
 **位置与关联**　r01_pool.py、R01Pool、R01MemoryClient、r01_readback.py、R01Readback、2870 和 test_r01_pool.py。关联 LR-593、LR-595、KI-450、KI-451。
+
+## LR-598 带负例的千问账本只能按封存水位只读恢复
+
+- 结论：独立候选显式选择 `t05-snapshot`、关闭 worker 并提供封存摘要。保留全空间模型绑定，仅暴露已核验的房源空间。拒绝写入、补偿、重放和建目标。
+- 根因：五条旧版、五条单路滞后本来就不能收敛。正常续跑要求全量完成，空库模式拒绝非空历史。新事件会覆盖旧向量摘要，必须使用原始写入回执交叉核验物理向量，不能从本次读数自证。
+- 位置与关联：ListingModelSwitch、ListingRestartAudit、JdbcRagIndexRepository、r01_restart.py。关联 KI-452、T05-LIVE。常规 fresh、resume、recover 和正式 A 不变。
+
+## LR-599 每个私有投影写入后端都要重新获得来源许可
+
+- 结论：RAG 在每个私有 UPSERT 的实际存储边界向 Memory 发送带签名的事件、目标、版本与摘要。Memory 从投影取得主体，按原有锁顺序复核当前真源，签发限时回执。每次重试使用独立请求号，拒绝跨事件、跨后端复用。删除仍能执行。
+- 根因：提交时允许不意味着积压任务执行时仍然允许。检索候选回调保护不了更早的向量化和 ES 写入。该检查只保证签发时有效，不能撤回已经发出的请求。
+- 位置与关联：MemoryIndexPermit、RagIndexAuthorizationRpcServiceImpl、MemoryRagCandidateAuthorizationService、ElasticsearchProjectionStore、SpringAiMilvusDocumentStore。关联 KI-451、LR-597。
