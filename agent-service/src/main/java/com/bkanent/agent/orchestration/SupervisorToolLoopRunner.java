@@ -216,8 +216,9 @@ public class SupervisorToolLoopRunner {
         if(CustomerMatchRunProjection.requested(state.request))supplied.remove(CustomerMatchWaitStore.INPUT_REF);
         Map<String, Object> original = new LinkedHashMap<>(state.request.context() == null ? Map.of() : state.request.context());
         original.remove("userId");
-        if(CustomerMatchRunProjection.requested(state.request)){
-            // Studio 原持久 JSON 与图状态可能由不同 Jackson 数字类还原；精确比较原规范 JSON，仍拒绝任意业务条件差异。
+        if(CustomerMatchRunProjection.requested(state.request)||factory.v3Scope(state)){
+            // 原可信 V3 Run 的持久请求与真实图 checkpoint 可将同一整数还原为 Integer/Long。
+            // 仅规范 JSON 完整等值方可续接；缺省上下文也不能代替原非空业务条件，旧普通 V2 行为不变。
             if(!store.canonical(store.json(supplied)).equals(store.canonical(store.json(original))))
                 throw new IllegalArgumentException("CONTINUATION_POLICY_CHANGED");
         }else if (!supplied.isEmpty() && !supplied.equals(original)) throw new IllegalArgumentException("CONTINUATION_POLICY_CHANGED");

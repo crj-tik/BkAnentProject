@@ -423,6 +423,24 @@ public class A2aExecutionService {
         return current;
     }
 
+    /** 原官方 SDK 与有界请求执行器复用；普通 A2A 目录不新增营销映射。客户端必须独立重核本次 V3 准入。 */
+    public AgentTaskInvokeResponse invokeStudioMarketingGeneration(RegisteredAgentDescriptor descriptor,AgentTaskInvokeRequest request,
+                              Consumer<com.bkanent.agent.client.AcceptedA2aTask> observer){
+        var input=com.bkanent.common.marketing.StudioMarketingGeneration.verify(request);
+        var entry=com.bkanent.agent.authorization.AgentAuthorizationScope.current();
+        if(entry==null)throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.AUTHENTICATION_REQUIRED);
+        entry.requireRunAssociation();
+        var scope=entry.session().context();
+        if(!input.runId().equals(scope.runId())||!input.sessionId().equals(scope.sessionId()))
+            throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.CONTEXT_CONFLICT);
+        entry.session().requirePermission(com.bkanent.common.marketing.StudioMarketingGeneration.OPERATION);
+        entry.session().requirePermission("listing.read");
+        if(observer!=null)a2aAgentClient.watchAcceptedTasks(request,observer);
+        boolean resolved=false;
+        try{var response=invokeWithin(descriptor,request,childTaskTimeoutMs());resolved=true;return response;}
+        finally{if(resolved&&observer!=null)a2aAgentClient.unwatchAcceptedTasks(request);}
+    }
+
     public AgentTaskInvokeResponse invokeChildSynchronously(RegisteredAgentDescriptor descriptor,
                                                             AgentTaskInvokeRequest request) {
         agentPermissionService.assertCanInvokeChildAgent(descriptor, request);

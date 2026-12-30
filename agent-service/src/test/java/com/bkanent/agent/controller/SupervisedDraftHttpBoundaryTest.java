@@ -85,6 +85,15 @@ class SupervisedDraftHttpBoundaryTest {
             """;
 
     @Test
+    void reservedConversationRequestCannotReachOriginalWriteWhenV3IsDisabled() throws Exception {
+        var f=new Fixture();
+        String reserved=SAVE.replace("save-1","v3-marketing-"+"a".repeat(64));
+        f.command(reserved,"42",List.of("listing.read",WRITE)).andExpect(status().isForbidden());
+        verify(f.drafts,never()).command(anyString(),anyString(),anyString(),anyString(),any(JsonNode.class));
+        verifyNoInteractions(f.auth,f.memory);
+    }
+
+    @Test
     void actualSaveWithWriteButWithoutListingReadNeverAdmitsTheCommand() throws Exception {
         var f=new Fixture();
         f.command(SAVE,"42",List.of(WRITE)).andExpect(status().isForbidden());

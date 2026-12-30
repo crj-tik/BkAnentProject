@@ -62,7 +62,7 @@ class ExplicitSkillAgentWiringTest {
         var executor = (AgentExecutor) MarketingOfficialA2aAgent.class.getMethod("marketingA2aAgentExecutor", ObjectMapper.class, com.bkanent.common.a2a.A2aExecutionProperties.class)
                 .invoke(component, new ObjectMapper(), new com.bkanent.common.a2a.A2aExecutionProperties());
         assertMemoryHookWiring(component, executor, "marketing-content-service", "marketing", "marketing-agent");
-        assertThat(org.springframework.test.util.ReflectionTestUtils.getField(executor, "terminalAction")).isSameAs(workflow);
+        assertThat(org.springframework.test.util.ReflectionTestUtils.getField(executor, "terminalAction")).isNotNull();
         var selection = Map.of("name", selected.name(), "owner", "marketing", "version", selected.version(), "contentHash", selected.contentHash(), "mode", "explicit");
         assertThat(A2aCredentialContext.snapshot()).isNull();
         try (QueueScope unauthenticated = new QueueScope()) {
@@ -83,6 +83,7 @@ class ExplicitSkillAgentWiringTest {
             assertCompleted(ordinary.queue);
         }
         assertThat(turns).hasValue(2);
+        verify(workflow, times(2)).handle(any(RequestContext.class));
         Map<String,Object> bad = new LinkedHashMap<>(selection); bad.put("version", "unknown-version");
         try (QueueScope mismatch = new QueueScope()) {
             executeAuthenticated(executor, context("bad", Map.of("supervisor", Map.of("skillSelection", bad))), mismatch.queue);

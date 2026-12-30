@@ -44,6 +44,14 @@ public final class StudioConversationRecommendationService implements StudioConv
             throw StudioException.missing();
         return new Anchor(owner,conversation,work,run,session);
     }
+    /** 当前运行的原推荐登记是范围上限；它不等于已有候选、成果或任何房源写权限。 */
+    public boolean admitted(com.bkanent.agent.orchestration.ToolLoopState state){
+        if(state==null||state.request==null||state.request.context()==null||!(state.request.context().get("workId") instanceof String work))return false;
+        var links=db.queryForList("SELECT conversation_id FROM studio_v3_work_link WHERE owner_id=? AND work_id=?",state.userId,work);
+        if(links.size()!=1)return false;
+        var a=scope(state.userId,json.text(links.get(0).get("conversation_id")),work,state.runId);
+        return a.session().equals(state.sessionId)&&goal(a)!=null;
+    }
     private String markerKey(String run){return MARKER_PREFIX+json.hash(run);}
     private Map<String,Object> marker(Anchor a,String goal){
         return Map.of("goal",goal,"workId",a.work(),"runId",a.run(),"sessionId",a.session(),"conversationId",a.conversation());

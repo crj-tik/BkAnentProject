@@ -26,9 +26,10 @@ for path in reports:
 print(os.pathsep.join(paths))
 PY
 )"
+if [ -n "${STUDIO_VIEWING_CLASSPATH_PREFIX:-}" ]; then cp_value="$STUDIO_VIEWING_CLASSPATH_PREFIX:$cp_value"; fi
 "${JAVA_HOME:+$JAVA_HOME/bin/}javac" -encoding UTF-8 -parameters -cp "$cp_value" -d "$work" \
   scripts/verification/fixtures/sales32/SalesReportAuthFixture.java scripts/verification/fixtures/viewing/StudioViewingComposedAcceptance.java \
-  scripts/verification/fixtures/viewing/StudioViewingHumanComposedAcceptance.java
+  scripts/verification/fixtures/viewing/StudioViewingHumanComposedAcceptance.java scripts/verification/fixtures/viewing/StudioViewingBrowserGateway.java
 # Mockito 显式预加载可复用实际 Maven 依赖，兼容禁用动态 JVM attach 的隔离环境。
 byte_buddy_agent="$(python3 - "$cp_value" <<'PY2'
 import os,sys
@@ -38,5 +39,21 @@ PY2
 java_opts=()
 if [ -n "$byte_buddy_agent" ]; then java_opts+=("-javaagent:$byte_buddy_agent"); fi
 cd auth-service
+if [ -n "${STUDIO_VIEWING_BROWSER_SCRIPT:-}" ]; then
+  ready="${STUDIO_VIEWING_READY:-$work/viewing-ready.json}"
+  case "$ready" in /*) ;; *) echo "ready 必须是绝对路径" >&2; exit 2;; esac
+  if [ -e "$ready" ]; then echo "为本次合成验证使用新 ready 路径" >&2; exit 2; fi
+  timeout 560s "${JAVA_HOME:+$JAVA_HOME/bin/}java" "${java_opts[@]}" "-Dviewing.human.ready=$ready" -XX:ActiveProcessorCount=2 -Xmx1100m -cp "$work:$cp_value" com.bkanent.agent.studio.StudioViewingHumanComposedAcceptance > "$work/bridge.log" 2>&1 &
+  pid=$!
+  trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; rm -rf -- "$work"' EXIT
+  for _ in $(seq 1 300); do
+    if [ -s "$ready" ]; then break; fi
+    if ! kill -0 "$pid" 2>/dev/null; then cat "$work/bridge.log" >&2; exit 1; fi
+    sleep 0.2
+  done
+  if [ ! -s "$ready" ]; then cat "$work/bridge.log" >&2; exit 1; fi
+  STUDIO_VIEWING_READY="$ready" node "$STUDIO_VIEWING_BROWSER_SCRIPT" "$ready"
+  exit
+fi
 timeout 120s "${JAVA_HOME:+$JAVA_HOME/bin/}java" "${java_opts[@]}" -XX:ActiveProcessorCount=2 -Xmx1100m -cp "$work:$cp_value" com.bkanent.agent.studio.StudioViewingHumanComposedAcceptance | tee "$work/result.log"
 grep -qx 'VIEWING_HUMAN_V3_REAL_HTTP_REGISTRATION_AND_FEEDBACK_BOTH_SOURCES_REAL_LISTING_TIME_AUTH_SAME_KEY_NO_FAKE_COMPLETION_OK' "$work/result.log"

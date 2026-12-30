@@ -20,6 +20,9 @@ public final class StudioManagedListingRead {
     private final ListingManagementService listings;
     private final ListingRagProperties transport;
     private final ListingAuthorizationProperties authority;
+    private com.bkanent.listing.source.ListingBusinessSourceService generationSources;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindGenerationSources(com.bkanent.listing.source.ListingBusinessSourceService source){generationSources=source;}
     public StudioManagedListingRead(ListingManagementService listings,ListingRagProperties transport,ListingAuthorizationProperties authority){
         this.listings=listings;this.transport=transport;this.authority=authority;
     }
@@ -36,11 +39,26 @@ public final class StudioManagedListingRead {
         RagRequestSigner.verify(caller,req.digest(),PROVIDER,RagOperation.READ,req.requestId(),null,
                 new RagSigningKey(caller.keyId(),CONSUMER,null,Set.of(RagOperation.READ),key),Instant.now());
         try(var scope=AuthzRequestScope.verifyAndOpenForwarded(auth,CONSUMER,authority.decodedAuthorityPublicKeys(),Instant.now())){
-            AuthzRequestScope.requireOperation(AuthzRequestScope.hasOperation("listing.read.all")?"listing.read.all":"listing.read");
+            if(req.ownOnly()){
+                AuthzRequestScope.requireOperation(com.bkanent.common.marketing.StudioMarketingGeneration.OPERATION);
+                AuthzRequestScope.requireOperation("listing.read");
+            }else AuthzRequestScope.requireOperation(AuthzRequestScope.hasOperation("listing.read.all")?"listing.read.all":"listing.read");
             Fact fact;
-            try{fact=listings.managedStudioRef(req.listingId());} catch(IllegalArgumentException absent){throw new RagException(RagErrorCode.NOT_FOUND);}
+            try{fact=req.ownOnly()?listings.managedStudioOwnRef(req.listingId()):listings.managedStudioRef(req.listingId());} catch(IllegalArgumentException absent){throw new RagException(RagErrorCode.NOT_FOUND);}
             if(fact==null || fact.listingId()!=req.listingId())throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
             if(req.expectedVersion()!=null && req.expectedVersion()!=fact.rowVersion())throw new RagException(RagErrorCode.SOURCE_VERSION_CONFLICT);
+            if(req.ownOnly()){
+                if(req.expectedVersion()==null||generationSources==null)throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+                var ref=new com.bkanent.common.listing.ListingRef("legacy-local",Long.toString(req.listingId()));
+                var item=generationSources.readStudioOwnWorkflowSnapshot(ref);
+                if(item==null||item.status()!=com.bkanent.common.listing.ListingSourceStatus.CURRENT||item.snapshot()==null)
+                    throw new RagException(RagErrorCode.NOT_FOUND);
+                var after=listings.managedStudioOwnRef(req.listingId());
+                if(!fact.equals(after)||!("listing-v"+fact.rowVersion()).equals(item.snapshot().revision()))
+                    throw new RagException(RagErrorCode.SOURCE_VERSION_CONFLICT);
+                // 仅原营销事实窄投影 (精确元金额/面积/户型/状态/标题)，管理版本与规范摘要由同一签名响应绑定。
+                fact=new Fact(fact.listingId(),fact.rowVersion(),fact.status(),fact.title(),item.snapshot());
+            }
             AuthzRequestScope.requireCurrent();
             var now=Instant.now().getEpochSecond();
             if(caller.expiresAtEpochSecond()<=now)throw denied();

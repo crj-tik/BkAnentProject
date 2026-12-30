@@ -626,7 +626,22 @@ public class ListingManagementServiceImpl implements ListingManagementService {
 
     @Override
     public com.bkanent.common.listing.StudioManagedListingRef.Fact managedStudioRef(long listingId){
-        var row=managedListingForRead(listingId);
+        return managedStudioFact(managedListingForRead(listingId));
+    }
+
+    @Override
+    public com.bkanent.common.listing.StudioManagedListingRef.Fact managedStudioOwnRef(long listingId){
+        AuthzRequestScope.requireCurrent();
+        var row=requireListing(listingId);
+        // 纯生成不采纳 listing.read.all 的绕过分支；原实际用户归属优先、只有旧空归属行使用经纪人。
+        AuthzRequestScope.requireOperation(com.bkanent.common.marketing.StudioMarketingGeneration.OPERATION);
+        AuthzRequestScope.requireUserOrLegacyBrokerOwnership(row.getOwnerUserId(),row.getBrokerId(),"listing.read",null);
+        if(AuthzRequestScope.businessIdentity("BROKER")==null)
+            throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.PERMISSION_DENIED);
+        return managedStudioFact(row);
+    }
+
+    private com.bkanent.common.listing.StudioManagedListingRef.Fact managedStudioFact(ListingEntity row){
         var title=row.getTitle()==null?"":row.getTitle().replaceAll("\\p{Cc}"," ").strip();
         if(title.length()>160)title=title.substring(0,160);
         if(row.getVersion()==null)throw new com.bkanent.common.rag.RagException(com.bkanent.common.rag.RagErrorCode.DEPENDENCY_UNAVAILABLE);

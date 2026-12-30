@@ -27,6 +27,8 @@ public class StudioConversationIngress {
     void bindListingSubmission(StudioListingSubmissionExecution actual){listingSubmission=actual;}
     private StudioConversationPresentation presentation;
     @org.springframework.beans.factory.annotation.Autowired(required=false) void bindPresentation(StudioConversationPresentation value){presentation=value;}
+    private StudioMarketingGenerationExecution generation;
+    @org.springframework.beans.factory.annotation.Autowired(required=false) void bindMarketingGeneration(StudioMarketingGenerationExecution v){generation=v;}
     private StudioMarketingDraftService marketing;
     @org.springframework.beans.factory.annotation.Autowired(required=false) void bindMarketingDraft(StudioMarketingDraftService v){marketing=v;}
     private StudioViewingHumanGoalSource humanViewing;
@@ -107,6 +109,11 @@ public class StudioConversationIngress {
             if(proposed.intent()==StudioConversationIntentGraph.Intent.NEW_WORK&&!StudioInterviewExecution.goal(proposed.goalEvidence())&&
                     (r.refs.stream().anyMatch(ref->"INTERVIEW_SESSION".equals(ref.get("type")))||!StudioInterviewExecution.preparations(r.text).isEmpty()||StudioInterviewExecution.startInstruction(r.text)))
                 proposed=new StudioConversationIntentGraph.Decision(StudioConversationIntentGraph.Intent.CLARIFY,null,"请说明是准备候选题、发起新访谈，还是启动所选已确认题目的原场次。",null);
+            if(StudioMarketingGenerationExecution.GOAL.equals(proposed.goalEvidence())||proposed.intent()==StudioConversationIntentGraph.Intent.NEW_WORK&&StudioMarketingGenerationExecution.affirmative(r.text)){
+                if(!StudioMarketingGenerationExecution.GOAL.equals(proposed.goalEvidence())||!StudioMarketingGenerationExecution.eligible(r.text,r.refs,safeRefs))
+                    proposed=new StudioConversationIntentGraph.Decision(StudioConversationIntentGraph.Intent.CLARIFY,null,"请选择本人经办的一套房源及当前版本，并明确本次仅为哪个平台生成文案。不会自动保存营销稿或发布。",null);
+                else{if(generation==null)throw StudioException.unavailable("当前环境未开放独立文案生成入口");generation.requireAllowed(owner);}
+            }
             boolean selectedDraft=r.refs.stream().anyMatch(ref->Set.of(StudioMarketingDraftService.TYPE,StudioMarketingDraftService.GENERATED_TYPE).contains(ref.get("type")));
             if(StudioMarketingDraftService.isGoal(proposed.goalEvidence())||(selectedDraft||explicitOriginalDraftAction(r.text))&&proposed.intent()==StudioConversationIntentGraph.Intent.NEW_WORK){
                 if(StudioMarketingDraftService.SAVE.equals(proposed.goalEvidence())&&r.refs.size()==1&&"LISTING".equals(r.refs.get(0).get("type")))
@@ -183,6 +190,8 @@ public class StudioConversationIngress {
                     listingSubmission.register(owner,cid,r.id,receipt,safeRefs.get(0));
                 if(StudioProjectMatchInput.GOAL.equals(decision.goalEvidence())&&"NEW_WORK".equals(receipt.get("intent")))
                     StudioProjectMatchGoalSource.record(db,json,owner,cid,r.id,receipt,safeRefs.get(0));
+                if(StudioMarketingGenerationExecution.GOAL.equals(decision.goalEvidence())&&"NEW_WORK".equals(receipt.get("intent")))
+                    generation.register(owner,cid,receipt,r.text,safeRefs.get(0));
                 if(StudioMarketingDraftService.isGoal(decision.goalEvidence())&&"NEW_WORK".equals(receipt.get("intent")))
                     marketing.register(owner,cid,receipt,decision.goalEvidence(),safeRefs);
                 if(StudioViewingHumanGoalSource.isGoal(decision.goalEvidence())&&"NEW_WORK".equals(receipt.get("intent")))
@@ -202,6 +211,7 @@ public class StudioConversationIngress {
                 // 任何业务写入、消息和回执同事务落账；模型超时或授权撤回不能消费该请求。
                 reauthorize.run();int done=db.update("UPDATE studio_v3_receipt SET result_json=? WHERE owner_id=? AND conversation_id=? AND request_id=? AND lease_id=? AND result_json IS NULL",json.write(receipt),owner,cid,r.id,claim.lease);
                 if(done!=1)throw StudioException.conflict("COMMAND_CONFLICT","请求回执已变化");
+                StudioV3RunScope.record(db,json,owner,cid,r.id,receipt);
                 // 工作事实与回执照常持久化；即时打开提示不持久化，重试/恢复不抢占当前界面。
                 if(hint!=null){var immediate=new LinkedHashMap<>(receipt);immediate.put("presentation",hint);return immediate;}
                 return receipt;

@@ -52,6 +52,21 @@ public class SupervisorToolLoopGraph {
     private com.bkanent.agent.studio.StudioListingSubmissionExecution studioListing;
     @org.springframework.beans.factory.annotation.Autowired(required=false)
     public void bindStudioListing(com.bkanent.agent.studio.StudioListingSubmissionExecution source){studioListing=source;}
+    private com.bkanent.agent.studio.StudioV3RunScope studioScope;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    public void bindStudioV3ExecutableScope(com.bkanent.agent.studio.StudioV3RunScope value){studioScope=value;}
+    private com.bkanent.agent.studio.StudioConversationRecommendationService studioRecommendations;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    public void bindStudioRecommendations(com.bkanent.agent.studio.StudioConversationRecommendationService value){studioRecommendations=value;}
+    private com.bkanent.agent.studio.StudioManagedListingGoalSource studioListingRead;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    public void bindStudioManagementRead(com.bkanent.agent.studio.StudioManagedListingGoalSource value){studioListingRead=value;}
+    private com.bkanent.agent.studio.StudioProjectMatchGoalSource studioProjectMatch;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    public void bindStudioProjectMatch(com.bkanent.agent.studio.StudioProjectMatchGoalSource value){studioProjectMatch=value;}
+    private com.bkanent.agent.studio.StudioMarketingGenerationExecution studioGeneration;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    public void bindStudioMarketingGeneration(com.bkanent.agent.studio.StudioMarketingGenerationExecution value){studioGeneration=value;}
     private com.bkanent.agent.studio.StudioMarketingDraftService studioMarketing;
     @org.springframework.beans.factory.annotation.Autowired(required=false)
     public void bindStudioMarketing(com.bkanent.agent.studio.StudioMarketingDraftService source){studioMarketing=source;}
@@ -250,13 +265,23 @@ public class SupervisorToolLoopGraph {
     private Map<String, Object> model(OverAllState raw) {
         ToolLoopState state = stateOf(raw);
         if (!"RUNNING".equals(state.status)) return updates(state, "Model");
+        final boolean scoped;
+        try{scoped=v3Scope(state);}catch(SkillExecutionException unverified){stopUnsentBatch(state,unverified);return updates(state,"Model");}
         // 已在入口完成的精确核对与必须真人办理的原操作不交给通用工具循环；进展从现行业务记录回读。
-        if((studioReview!=null&&studioReview.admitted(state))||(studioCustomerRead!=null&&studioCustomerRead.admitted(state))||(studioHumanViewing!=null&&studioHumanViewing.admitted(state))||(studioTrade!=null&&studioTrade.admitted(state))||(studioViewing!=null&&studioViewing.admitted(state))||(studioMarketing!=null&&studioMarketing.originalActionOnly(state))){
+        if((studioListingRead!=null&&studioListingRead.admitted(state))||(studioReview!=null&&studioReview.admitted(state))||(studioCustomerRead!=null&&studioCustomerRead.admitted(state))||(studioHumanViewing!=null&&studioHumanViewing.admitted(state))||(studioTrade!=null&&studioTrade.admitted(state))||(studioViewing!=null&&studioViewing.admitted(state))||(studioMarketing!=null&&studioMarketing.originalActionOnly(state))){
             state.pendingCalls.clear();state.finalAnswer="请查看原业务核验结果。";return updates(state,"Model");
         }
         if (state.rounds > 0 && !checkReplanningAuthorization(state)) return updates(state, "Model");
         var available = currentOrFail(state);
         if (available == null) return updates(state, "Model");
+        if(scoped&&available.isEmpty()){
+            // 没有本次运行的领域证据时只询问，不用旧角色工具目录猜目标，也不声称已办理。
+            String question="请说明本次要办理的业务目标，并在当前会话选择对应的业务对象；尚未执行任何业务操作。";
+            String key="v3-scope-clarify-"+java.util.UUID.nameUUIDFromBytes((state.runId+":"+state.toolCalls).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            state.visibleCapabilityIds=List.of();state.visibleCapabilityVersions=Map.of();state.results.clear();
+            state.pendingCalls=new ArrayList<>(List.of(new AssistantMessage.ToolCall(key,"function","request_input",store.json(Map.of("question",question,"missingFields",List.of("currentGoal"))))));
+            return updates(state,"Model");
+        }
         state.visibleCapabilityIds = new ArrayList<>(available.keySet());
         state.visibleCapabilityVersions = new LinkedHashMap<>();
         available.forEach((id, capability) -> state.visibleCapabilityVersions.put(id, capability.version()));
@@ -264,13 +289,13 @@ public class SupervisorToolLoopGraph {
         String system = prompt(state, available);
         messages.add(new SystemMessage(system));
         List<ToolCallback> definitions = new ArrayList<>(available.values().stream().map(SupervisorCapability::callback).toList());
-        if ("V2".equals(state.memoryMode)) definitions.add(control(com.bkanent.agent.memory.SupervisorMemoryResultView.TOOL_NAME,
+        if (!scoped&&"V2".equals(state.memoryMode)) definitions.add(control(com.bkanent.agent.memory.SupervisorMemoryResultView.TOOL_NAME,
                 "仅按当前获准资料中的引用有界读取完整工具结果。引用不是权限；可用JSON pointer选择字段，offset/limit分页读取JSON文本，不代表新业务调用。",
                 com.bkanent.agent.memory.SupervisorMemoryResultView.TOOL_SCHEMA));
-        if ("V2".equals(state.memoryMode)) definitions.add(control(com.bkanent.agent.memory.SupervisorMemoryReferentResolver.TOOL_NAME,
+        if (!scoped&&"V2".equals(state.memoryMode)) definitions.add(control(com.bkanent.agent.memory.SupervisorMemoryReferentResolver.TOOL_NAME,
                 "按精确实体ID或别名解析当前会话的历史指代，先查本地锚点，有缺口才有界补查。歧义、无证据或扫描未完成时须澄清；不改变事项或业务状态。",
                 com.bkanent.agent.memory.SupervisorMemoryReferentResolver.TOOL_SCHEMA));
-        definitions.add(control("skill", "加载本次任务适用的发布技能；须单独调用，等待加载结果后再调用业务工具。",
+        if(!scoped)definitions.add(control("skill", "加载本次任务适用的发布技能；须单独调用，等待加载结果后再调用业务工具。",
                 "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"minLength\":1},\"task\":{\"type\":\"string\",\"minLength\":1},\"version\":{\"type\":\"string\"}},\"required\":[\"name\",\"task\"],\"additionalProperties\":false}"));
         definitions.add(control("request_input", "需要用户补充信息时单独调用，明确问题和缺失信息。",
                 "{\"type\":\"object\",\"properties\":{\"question\":{\"type\":\"string\",\"minLength\":1},\"missingFields\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"question\"],\"additionalProperties\":false}"));
@@ -350,6 +375,8 @@ public class SupervisorToolLoopGraph {
                 || state.pendingCalls.stream().map(AssistantMessage.ToolCall::id).distinct().count() != state.pendingCalls.size();
         if (state.toolCalls + state.pendingCalls.size() > state.maxToolCalls) {
             rejectBatch(state, "BUDGET_EXHAUSTED"); fail(state, "BUDGET_EXHAUSTED", "工具调用额度耗尽"); state.route = "complete";
+        } else if(controls>0 && v3Scope(state) && state.pendingCalls.stream().anyMatch(call->!"request_input".equals(call.name()))){
+            state.toolCalls+=state.pendingCalls.size();rejectBatch(state,"V3_CONTROL_OUT_OF_SCOPE");state.route="observe";
         } else if (invalidIds || (controls > 0 && (controls != 1 || state.pendingCalls.size() != 1))) {
             state.toolCalls += state.pendingCalls.size();
             rejectBatch(state, invalidIds ? "TOOL_CALL_ID_INVALID" : "CONTROL_BATCH_REJECTED"); state.route = "observe";
@@ -366,7 +393,7 @@ public class SupervisorToolLoopGraph {
         var call = state.pendingCalls.get(0);
         try {
             store.assertActive(state.runId, state.leaseToken);
-            if (!"V2".equals(state.memoryMode)) throw new com.bkanent.common.memory.MemoryException(com.bkanent.common.memory.MemoryErrorCode.INVALID_ARGUMENT);
+            if (v3Scope(state)||!"V2".equals(state.memoryMode)) throw new com.bkanent.common.memory.MemoryException(com.bkanent.common.memory.MemoryErrorCode.INVALID_ARGUMENT);
             state.results.add(response(call, com.bkanent.agent.memory.SupervisorMemoryReferentResolver.TOOL_NAME.equals(call.name()) ? memory.resolveReference(state, call.arguments()) : memory.readResult(state, call.arguments())));
         } catch (com.bkanent.common.memory.MemoryException exception) {
             if (Set.of(com.bkanent.common.memory.MemoryErrorCode.INVALID_ARGUMENT, com.bkanent.common.memory.MemoryErrorCode.NOT_FOUND).contains(exception.code())) {
@@ -393,6 +420,7 @@ public class SupervisorToolLoopGraph {
                 state.results.add(response(call, String.valueOf(saved.get("result"))));
             } else if (store.claim(state.runId, call.id())) {
                 Map<?, ?> arguments = mapper.readValue(call.arguments(), Map.class);
+                if(v3Scope(state))throw new SkillExecutionException("V3_CONTROL_OUT_OF_SCOPE","本次目标不允许重新装载通用技能。");
                 var available = catalogSnapshot(state);
                 Map<String, String> identities = names(available);
                 if (state.skillSnapshot != null) state.skillSnapshot.capabilityIds().forEach(id -> identities.putIfAbsent(id, SupervisorCapabilityCatalog.alias(id)));
@@ -741,6 +769,12 @@ public class SupervisorToolLoopGraph {
 
     private Map<String, Object> complete(OverAllState raw) {
         ToolLoopState state = stateOf(raw);
+        if("RUNNING".equals(state.status)&&studioGeneration!=null&&studioGeneration.admitted(state)){
+            String actual=studioGeneration.actualCompletion(state);
+            // 只承认本次已核实的原 Work 文案工件；模型结束不是保存、送审或发布。
+            if(actual==null)fail(state,"MARKETING_GENERATION_NOT_CONFIRMED","未核实本次原文案工件，未保存业务稿或发布。");
+            else state.finalAnswer=actual;
+        }
         if("RUNNING".equals(state.status)&&studioMarketing!=null&&studioMarketing.admitted(state)){
             String real=studioMarketing.actualCompletion(state);
             state.finalAnswer=real==null?"请在原营销工作稿办理本次操作。尚无本工作原命令回执，未确认保存、获审或发布。":real;
@@ -907,17 +941,31 @@ public class SupervisorToolLoopGraph {
         catch (Exception exception) { throw new IllegalArgumentException("TOOL_ARGUMENTS_INVALID", exception); }
     }
     private Map<String, SupervisorCapability> available(ToolLoopState state) {
-        if((studioReview!=null&&studioReview.admitted(state))||(studioHumanViewing!=null&&studioHumanViewing.admitted(state))||(studioTrade!=null&&studioTrade.admitted(state))||(studioViewing!=null&&studioViewing.admitted(state))||(studioMarketing!=null&&studioMarketing.originalActionOnly(state)))return Map.of();
+        boolean scoped=v3Scope(state);
+        if((studioListingRead!=null&&studioListingRead.admitted(state))||(studioCustomerRead!=null&&studioCustomerRead.admitted(state))||(studioReview!=null&&studioReview.admitted(state))||(studioHumanViewing!=null&&studioHumanViewing.admitted(state))||(studioTrade!=null&&studioTrade.admitted(state))||(studioViewing!=null&&studioViewing.admitted(state))||(studioMarketing!=null&&studioMarketing.originalActionOnly(state)))return Map.of();
+        if(scoped&&studioGeneration!=null){var exact=studioGeneration.capability(state);if(exact!=null)return Map.of(exact.capabilityId(),exact);}
         if(studioInterview!=null){var exact=studioInterview.capability(state);if(exact!=null)return Map.of(exact.capabilityId(),exact);}
         if(studioListing!=null){var exact=studioListing.capability(state);if(exact!=null)return Map.of(exact.capabilityId(),exact);}
         if (CustomerMatchRunProjection.requested(state.request) && customerMatch != null) {
+            // 正式楼盘匹配是原受控动词；V3还须有该运行本次匹配或正式推荐的领域关联。
+            if(scoped&&(studioProjectMatch==null||!studioProjectMatch.admitted(state))&&(studioRecommendations==null||!studioRecommendations.admitted(state)))return Map.of();
             var match = customerMatch.capability(state);
             return Map.of(match.capabilityId(),match);
+        }
+        if(scoped){
+            if(studioRecommendations==null||!studioRecommendations.admitted(state))return Map.of();
+            var listing=catalogSnapshot(state).get("a2a:listing-agent");
+            var exact=StudioV3RecommendationTool.onlyPrepare(mapper,listing);
+            return exact==null?Map.of():Map.of(exact.capabilityId(),exact);
         }
         Map<String, SupervisorCapability> current = new LinkedHashMap<>(catalogSnapshot(state));
         current.values().removeIf(capability -> (com.bkanent.agent.memory.SupervisorMemoryResultView.TOOL_NAME.equals(capability.toolName()) || com.bkanent.agent.memory.SupervisorMemoryReferentResolver.TOOL_NAME.equals(capability.toolName())));
         if (state.skillSnapshot != null) current.keySet().retainAll(state.skillSnapshot.capabilityIds());
         return current;
+    }
+    boolean v3Scope(ToolLoopState state){
+        try{return studioScope!=null&&studioScope.isV3Run(state);}
+        catch(RuntimeException unavailable){throw new SkillExecutionException("V3_RUN_SCOPE_UNAVAILABLE","当前执行的已授权范围无法核实。");}
     }
     private Map<String, SupervisorCapability> catalogSnapshot(ToolLoopState state) {
         try { return catalog.snapshot(state.userId, state.allowMcp); }

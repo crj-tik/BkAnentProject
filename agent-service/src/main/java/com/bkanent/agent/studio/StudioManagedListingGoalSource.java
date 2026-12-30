@@ -26,6 +26,11 @@ public final class StudioManagedListingGoalSource implements StudioConversationE
         db.update("INSERT INTO studio_v3_listing_read_goal(owner_id,conversation_id,request_id,work_id,run_id,facts_json) VALUES (?,?,?,?,?,?)",
             owner,cid,rid,receipt.get("workId"),receipt.get("runId"),json.write(scope));
     }
+    /** 仅判断本次真实领域目标是否已登记；是否有权回读及业务结果仍由原方法核实。 */
+    public boolean admitted(com.bkanent.agent.orchestration.ToolLoopState state){
+        if(state==null||state.request==null||state.request.context()==null||!(state.request.context().get("workId") instanceof String work))return false;
+        return db.queryForObject("SELECT COUNT(*) FROM studio_v3_listing_read_goal g JOIN studio_v3_work_link l ON l.owner_id=g.owner_id AND l.conversation_id=g.conversation_id AND l.work_id=g.work_id JOIN studio_work w ON w.owner_id=l.owner_id AND w.work_id=l.work_id WHERE g.owner_id=? AND g.work_id=? AND g.run_id=? AND w.session_id=?",Long.class,state.userId,work,state.runId,state.sessionId)==1L;
+    }
     public List<StudioConversationEvents.Goal> read(String owner,StudioConversationEvents.Run run){
         var rows=db.queryForList("""
               SELECT g.facts_json FROM studio_v3_listing_read_goal g

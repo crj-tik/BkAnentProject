@@ -31,6 +31,8 @@ public class MarketingOfficialA2aAgent {
     private final List<ToolCallback> executionTools;
     private final com.bkanent.common.a2a.A2aMemoryAgentHook memoryHook;
     private final MarketingDraftWorkflowHandler workflowHandler;
+    @org.springframework.beans.factory.annotation.Value("${marketing.studio.v3.generation-enabled:false}")
+    private boolean studioGeneration;
 
     public MarketingOfficialA2aAgent(ChatModel chatModel,
                                      MarketingAgentProperties properties,
@@ -52,7 +54,8 @@ public class MarketingOfficialA2aAgent {
                 .tools(tools)
                 .hooks(memoryHook)
                 .interceptors(new com.bkanent.common.a2a.A2aAuthenticationToolInterceptor(), new A2aSupervisorContextInterceptor(),
-                        new SkillRoutingModelInterceptor(skillRegistry, "marketing"), new SkillRoutingToolInterceptor())
+                        new SkillRoutingModelInterceptor(skillRegistry, "marketing"), StudioMarketingGenerationFence.model(),
+                        StudioMarketingGenerationFence.tools(),new SkillRoutingToolInterceptor())
                 .outputKey(OUTPUT_KEY)
                 .build();
     }
@@ -74,6 +77,9 @@ public class MarketingOfficialA2aAgent {
     @Bean
     public AgentExecutor marketingA2aAgentExecutor(ObjectMapper objectMapper, com.bkanent.common.a2a.A2aExecutionProperties execution) {
         return new OfficialA2aAgentExecutor(reactAgent, objectMapper, A2aOutputPolicy.structured("marketing"),
-                skillRegistry, "marketing", executionTools, execution.getStreamTimeoutMs(), memoryHook, workflowHandler);
+                skillRegistry, "marketing", executionTools, execution.getStreamTimeoutMs(), memoryHook, request->{
+                    if(StudioMarketingGenerationFence.verify(request,skillRegistry,studioGeneration))return null;
+                    return workflowHandler.handle(request);
+                });
     }
 }

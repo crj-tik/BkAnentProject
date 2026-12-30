@@ -25,6 +25,7 @@ GRAPH=()
 case "${BK_V3_LISTING_GRAPH_MODE:-}" in
   "") ;;
   gate|direct) GRAPH=(-DbkListingGraph.enabled=true) ;;
+  scope) GRAPH=(-DbkListingGraph.enabled=true -DbkListingGraph.scope=true) ;;
   governance) GRAPH=(-DbkListingGraph.enabled=true -DbkListingGraph.governance=true) ;;
   *) echo "未知 Supervisor 图联验模式" >&2;exit 1 ;;
 esac

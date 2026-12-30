@@ -74,6 +74,9 @@ public class OfficialA2aAgentClient implements A2aAgentClient {
     private final OfficialA2aResponseNormalizer responseNormalizer;
     private final Function<String, A2AClient> clientFactory;
     private final AgentAuthorizationProperties authorizationProperties;
+    private com.bkanent.agent.studio.StudioMarketingGenerationAdmission marketingGeneration;
+    @Autowired(required=false)
+    public void setStudioMarketingGeneration(com.bkanent.agent.studio.StudioMarketingGenerationAdmission generation){marketingGeneration=generation;}
 
     private com.bkanent.agent.security.AgentRagCredentialLeaseStore credentials;
 
@@ -115,7 +118,12 @@ public class OfficialA2aAgentClient implements A2aAgentClient {
             String capability;
             try { capability = com.bkanent.common.agent.CapabilityId.a2a(descriptor.agentId()).value(); }
             catch (RuntimeException invalid) { throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED); }
-            String operation = authorizationProperties.operationForCapability(capability);
+            String operation;
+            if(com.bkanent.common.marketing.StudioMarketingGeneration.marked(request)){
+                // 不是通用营销能力映射：必须命中本次真实 V3 目标、唯一原 skill、原请求和当前房源。
+                if(marketingGeneration==null)throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+                marketingGeneration.verifyRequest(descriptor,request);operation=com.bkanent.common.marketing.StudioMarketingGeneration.OPERATION;
+            }else operation = authorizationProperties.operationForCapability(capability);
             if (operation == null) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
             if("listing-agent".equals(descriptor.agentId())&&"listing.read".equals(operation)){
                 String comparison=ListingComparisonPurpose.operation(request==null?null:request.skillSelection(),request==null?null:request.structuredContext());
@@ -133,6 +141,7 @@ public class OfficialA2aAgentClient implements A2aAgentClient {
                     authorizationProperties.getCallerService(), authorizationProperties.getKeyId(),
                     authorizationProperties.signingKey()));
         }
+        if(com.bkanent.common.marketing.StudioMarketingGeneration.marked(request))throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
         if (credentials == null) return new TransportScope(null); // Test-only injected SDK factory.
         String actor = String.valueOf(request.structuredContext().get("userId"));
         String audience = audienceFor(descriptor);
@@ -202,6 +211,10 @@ public class OfficialA2aAgentClient implements A2aAgentClient {
             A2AClient client = clientFor(descriptor);
             SendMessageResponse response = client.sendMessage(buildMessageSendParams(request, true));
             verifyCurrent(request);
+            if(com.bkanent.common.marketing.StudioMarketingGeneration.marked(request)){
+                if(marketingGeneration==null)throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+                marketingGeneration.verifyRequest(descriptor,request);
+            }
             EventKind result = response.getResult();
             if (result instanceof Message message) {
                 return responseNormalizer.normalize(descriptor, request, extractMessageText(message), "COMPLETED",

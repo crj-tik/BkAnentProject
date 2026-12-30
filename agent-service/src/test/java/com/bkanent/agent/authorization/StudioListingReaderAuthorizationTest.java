@@ -151,7 +151,11 @@ public class StudioListingReaderAuthorizationTest {
             var ref=adapter.resolve(OWNER,"LISTING","130",9L);assertThat(ref.get("readReceipt").toString()).matches("[a-f0-9]{64}");
             assertThat(ref).hasSize(7).containsAllEntriesOf(Map.of("type","managedListing","id","130","label","本人房源","sourceSystem","listing-management","sourceRevision","row:9","managedStatus","PENDING_REVIEW"));
         }
-        try(var ignored=AgentAuthorizationScope.open(liveEntry(List.of("agent.chat.use")))){assertThatThrownBy(()->adapter.resolve(OWNER,"LISTING","130",9L)).isInstanceOf(AuthzException.class);}
+        try(var ignored=AgentAuthorizationScope.open(liveEntry(List.of("agent.chat.use")))){assertThatThrownBy(()->adapter.resolve(OWNER,"LISTING","130",9L))
+                .isInstanceOfSatisfying(com.bkanent.agent.studio.StudioException.class,denied->{
+                    assertThat(denied.status().value()).isEqualTo(403);
+                    assertThat(denied.code()).isEqualTo("ACTION_NOT_ALLOWED");
+                });}
         verify(rpc).readStudioManagedListing(any(),any(),any());verifyNoMoreInteractions(rpc);
     }
 

@@ -26,6 +26,11 @@ public interface ListingManagementService {
         throw new com.bkanent.common.rag.RagException(com.bkanent.common.rag.RagErrorCode.DEPENDENCY_UNAVAILABLE);
     }
 
+    /** 营销纯生成必须是本人经办，即使同时具有全量读取权也不放宽。 */
+    default com.bkanent.common.listing.StudioManagedListingRef.Fact managedStudioOwnRef(long listingId){
+        throw new com.bkanent.common.rag.RagException(com.bkanent.common.rag.RagErrorCode.DEPENDENCY_UNAVAILABLE);
+    }
+
     /**
      * 创建房源。
      */

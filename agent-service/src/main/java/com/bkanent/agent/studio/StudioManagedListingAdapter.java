@@ -27,14 +27,18 @@ public final class StudioManagedListingAdapter implements StudioConversationIngr
         this.transport=transport;this.listing=listing;
     }
     public boolean accepts(String type){return "LISTING".equals(type);}
-    public Map<String,Object> resolve(String actor,String type,String id,Long version){
+    public Map<String,Object> resolve(String actor,String type,String id,Long version){return resolve(actor,type,id,version,false);}
+    public Map<String,Object> resolveOwn(String actor,String id,long version){return resolve(actor,"LISTING",id,version,true);}
+    private Map<String,Object> resolve(String actor,String type,String id,Long version,boolean ownOnly){
         if(!accepts(type)||id==null||!id.matches("[1-9][0-9]{0,18}"))throw StudioException.invalid("请选择有效房源");
         long numeric;try{numeric=Long.parseLong(id);}catch(NumberFormatException e){throw StudioException.invalid("无效房源编号");}
         var entry=AgentAuthorizationScope.current();
         if(entry==null)throw new StudioException(HttpStatus.UNAUTHORIZED,"AUTH_401","请重新登录");
         var session=entry.session();
         try{
-            entry.requireActor(actor);session.requirePermission(session.context().allowedOperations().contains("listing.read.all")?"listing.read.all":"listing.read");
+            entry.requireActor(actor);
+            if(ownOnly){session.requirePermission(com.bkanent.common.marketing.StudioMarketingGeneration.OPERATION);session.requirePermission("listing.read");}
+            else session.requirePermission(session.context().allowedOperations().contains("listing.read.all")?"listing.read.all":"listing.read");
         }catch(AuthzException rejected){
             if(rejected.code()==AuthzErrorCode.PERMISSION_DENIED)throw new StudioException(HttpStatus.FORBIDDEN,"ACTION_NOT_ALLOWED","当前角色无房源读取权限");
             if(rejected.code().httpStatus()==401)throw new StudioException(HttpStatus.UNAUTHORIZED,"AUTH_401","登录授权已失效");
@@ -44,7 +48,7 @@ public final class StudioManagedListingAdapter implements StudioConversationIngr
         if(rpc==null || transport.getKeyId()==null || secret==null || secret.getBytes(StandardCharsets.UTF_8).length<32)throw unavailable();
         var key=secret.getBytes(StandardCharsets.UTF_8);
         var auth=new AuthzResponse(session.snapshot(),session.context(),session.freshness());
-        var req=new Request(UUID.randomUUID().toString(),numeric,version,AuthzCanonicalHash.signedResponseHash(auth));
+        var req=new Request(UUID.randomUUID().toString(),numeric,version,AuthzCanonicalHash.signedResponseHash(auth),ownOnly);
         long now=Instant.now().getEpochSecond(),expires=Math.min(now+45,Math.min(session.freshness().notAfterEpochSecond(),
                 Math.min(session.context().expiresAtEpochSecond(),session.context().runHardDeadlineEpochSecond())));
         if(expires<=now)throw new StudioException(HttpStatus.UNAUTHORIZED,"AUTH_401","授权已过期");
@@ -59,9 +63,10 @@ public final class StudioManagedListingAdapter implements StudioConversationIngr
             RagRequestSigner.verify(proof,StudioManagedListingRef.responseDigest(req,fact),CONSUMER,RagOperation.READ,req.requestId(),null,
                     new RagSigningKey(caller.keyId(),PROVIDER,null,Set.of(RagOperation.READ),key),Instant.now());
             entry.requireActor(actor);
-            return Map.of("type","managedListing","id",id,"label",fact.title(),"sourceSystem","listing-management",
-                    "sourceRevision","row:"+fact.rowVersion(),"managedStatus",fact.status(),
-                    "readReceipt",StudioManagedListingRef.responseDigest(req,fact));
+            var result=new LinkedHashMap<String,Object>(Map.of("type","managedListing","id",id,"label",fact.title(),"sourceSystem","listing-management",
+                    "sourceRevision","row:"+fact.rowVersion(),"managedStatus",fact.status(),"readReceipt",StudioManagedListingRef.responseDigest(req,fact)));
+            if(ownOnly)result.put("generationSource",fact.generationSource());
+            return Map.copyOf(result);
         }catch(RagException rejected){
             switch(rejected.code()){
                 case SOURCE_VERSION_CONFLICT: throw StudioException.conflict("SOURCE_VERSION_CONFLICT","房源资料已变化，请刷新后重选");

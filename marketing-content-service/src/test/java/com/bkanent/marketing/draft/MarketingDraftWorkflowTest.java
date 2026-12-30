@@ -238,6 +238,8 @@ public class MarketingDraftWorkflowTest {
                     actual->f.tx.execute(st->f.handler.handle(f.context(actual))));
         }
         public String target(){return target;}
+        public MarketingDraftWorkflowHandler handler(){return f.handler;}
+        public org.springframework.jdbc.core.JdbcTemplate jdbc(){return f.jdbc;}
         public long revisions(){return f.count("revision");}
         public long approvals(){return f.count("approval");}
         public long applications(){return f.jdbc.queryForObject("SELECT COUNT(*) FROM marketing_v2_publication_application WHERE state='ACCEPTED'",Long.class);}

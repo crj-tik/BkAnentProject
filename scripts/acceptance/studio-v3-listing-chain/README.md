@@ -33,3 +33,13 @@
     scripts/acceptance/studio-v3-listing-chain/graph-smoke.sh
 
 当候选产品自身已明确采用确切目的直联时，可用 `BK_V3_LISTING_GRAPH_MODE=direct` 跑同一真实图直到 ExecuteTool、实际受理、原独立审核及 ON_SALE；未采用直联的候选应失败而非更改测试产品逻辑。显式治理审批测试用 `BK_V3_LISTING_GRAPH_MODE=governance` 安装原治理配置中的 a2a:listing-agent，仅等门禁并走真实拒绝，不解除治理。三个模式都由真实原状态/域行数与停机证据双重判定。仅模型、记忆、测试调度、隔离票据以及外部能力/Redis 不在本轮环境内；签名、绑定、图状态机、原审批、Listing/Customer 提供者及原表是真实代码。独立 H2/同 JVM 不代替目标 MySQL、网关、Redis 或 Dubbo 网络部署。
+
+### V3 冻范围与原 V1 普通工作对照（不执行任何通用域能力）
+
+`scope-smoke.sh` 在同一真实 Auth/Agent/Listing/Customer 隔离服务内，登记一个真实测试房源但不申请上架，逐一验证：
+
+1. 无明确已验目标的 V3 工作走原 Graph 的 request_input、WAITING_USER_INPUT；同工作补问仍用原 Run，再次形成实际澄清节点。
+2. 确切房源管理状态来自原真源，初次工作实际完成；同 Work 的新 Run 没有本轮领域目标时单独澄清，不能继承旧 Run 的范围。
+3. 原 V1 新工作仍在真实通用模型工具目录中看到当前业务角色原有的 listing.read A2A 定义。模型仅提议原 request_input，不试调用任何通用域能力；实际 generic A2A mock 无调用，独立真实 Listing 表无申请、审核。
+
+证据同时核对每个实际 V3 新 Run 的内部范围行（不公开其摘要）、Run/Work 原关联、Graph 原 checkpoints 与原工具账、原 Auth 绑定、零域调用与原 V1 能力实际可见。运行模式不增加用户权限，不向生产或外部网络发业务请求。

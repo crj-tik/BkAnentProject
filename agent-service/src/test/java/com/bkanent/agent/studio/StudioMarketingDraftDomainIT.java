@@ -68,14 +68,14 @@ public class StudioMarketingDraftDomainIT {
         http=MockMvcBuilders.standaloneSetup(controller,new StudioMarketingDraftController(f.identity,studio),
                 new StudioConversationEventController(f.identity,events)).build();
     }
-    private Work work(String cid,String key){
+    Work work(String cid,String key){
         var w=f.workspaces.create(OWNER,Map.of("requestId","work-"+key,"goal",key));String wid=w.get("workId").toString();
         f.db.transaction(()->{f.conversations.linkCreatedWork(OWNER,cid,wid);return null;});
         var r=f.workspaces.submitConversation(OWNER,wid,Map.of("requestId","run-"+key,"message",key,"expectedContextRevision",w.get("contextRevision"),"mode","NEW"),true);
         return new Work(cid,wid,r.get("runId").toString(),w.get("sessionId").toString());
     }
-    private String conversation(String key){return f.conversations.create(OWNER,Map.of("requestId",key)).get("conversationId").toString();}
-    private Map<String,Object> accepted(Work w){return Map.of("intent","NEW_WORK","workId",w.work(),"runId",w.run());}
+    String conversation(String key){return f.conversations.create(OWNER,Map.of("requestId",key)).get("conversationId").toString();}
+    Map<String,Object> accepted(Work w){return Map.of("intent","NEW_WORK","workId",w.work(),"runId",w.run());}
     private AutoCloseable scope(String actor,List<String> rights)throws Exception{
         long now=Instant.now().getEpochSecond();String nonce=Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
         var snapshot=AuthzSignature.sign(new AuthorizationSnapshot(actor,1,1,false,rights,null,IDS,AuthzContract.ALGORITHM,"fixture-auth",null),authority.getPrivate());
@@ -96,7 +96,7 @@ public class StudioMarketingDraftDomainIT {
     private JsonNode listingExchange(JsonNode request)throws Exception {
         return (JsonNode)invoke(listingProbe,"exchange",new Class[]{JsonNode.class,String.class},request,"listing.read");
     }
-    private ObjectNode listingRequest(String run){
+    ObjectNode listingRequest(String run){
         String id=UUID.randomUUID().toString();
         var request=f.mapper.createObjectNode().put("schemaVersion","1.0").put("kind","REQUEST").put("messageId",id)
                 .put("workflowId",run).put("sourceAgent","supervisor").put("targetAgent","listing-agent")
@@ -105,7 +105,7 @@ public class StudioMarketingDraftDomainIT {
         return request;
     }
     @SuppressWarnings("unchecked")
-    private List<ListingSourceSnapshot> current(List<ListingRef> refs)throws Exception{
+    List<ListingSourceSnapshot> current(List<ListingRef> refs)throws Exception{
         try{
             return (List<ListingSourceSnapshot>)invoke(listingProbe,"legacyRead",new Class[]{AuthzResponse.class,List.class,Map.class},
                 AgentAuthorizationScope.current().response(),refs.stream().map(x->new ListingSourceVersionRef(x,null)).toList(),null);
@@ -150,7 +150,7 @@ public class StudioMarketingDraftDomainIT {
         }
     }
     private long count(String name)throws Exception{return (Long)invoke(marketingProbe,name,new Class[0]);}
-    private long rowVersion(){
+    long rowVersion(){
         Object fixture=ReflectionTestUtils.getField(listingProbe,"fixture");
         Object db=ReflectionTestUtils.getField(fixture,"db");
         var jdbc=(org.springframework.jdbc.core.JdbcTemplate)ReflectionTestUtils.getField(db,"jdbc");
@@ -166,17 +166,65 @@ public class StudioMarketingDraftDomainIT {
         return f.mapper.readTree(response.getContentAsByteArray()).path("data");
     }
     private JsonNode notices(String cid)throws Exception{return scopedGet("/agent/studio/v3/conversations/"+cid+"/events").path("items");}
-    /** 原页面实际 HTTP 请求通过此短时回环；只为已核原生成工件与 V3 保存目标预备真实上游。
-     * 浏览器本人必须提交 SAVE，启动时领域稿/审核/申请/渠道均为零。 */
+    /** 原页面短时回环：各进程独立保存/送审/申请；上游原事实走原本人命令，而非伪造回执。 */
+    private Map<String,Long> businessEvidence()throws Exception{
+        return Map.of("revisions",count("revisions"),"approvals",count("approvals"),"applications",count("applications"),"deliveries",count("deliveries"));
+    }
+    private String prepareExisting(Work target,String goal,String draftRun,JsonNode selected)throws Exception{
+        try(var signed=scope(OWNER,RIGHTS)){
+            long actualRevision=selected.path("revision").asLong(-1);
+            assertTrue(actualRevision>0);
+            var source=studio.resolve(OWNER,StudioMarketingDraftService.TYPE,draftRun,actualRevision);
+            studio.register(OWNER,target.cid(),accepted(target),goal,List.of(source));
+            var read=view(target);
+            assertEquals("NOT_SUBMITTED",read.get("submissionState"));assertTrue(outcomes(target).isEmpty());
+            assertEquals(selected,f.mapper.valueToTree(read.get("selectedDraft")));
+            return read.get("requestId").toString();
+        }
+    }
+    private JsonNode nativeSave(Map<String,Object> saveView)throws Exception{
+        String run=saveView.get("runId").toString(),session=saveView.get("sessionId").toString();
+        var input=f.mapper.createObjectNode().put("type","SAVE").put("title","原稿测试标题");
+        input.putObject("listingRef").put("sourceSystem","legacy-local").put("sourceId",selectedListing);
+        input.set("generatedDraft",f.mapper.valueToTree(saveView.get("generatedSource")));
+        ObjectNode normalized;
+        try(var signed=scope(OWNER,RIGHTS)){
+            var gen=input.path("generatedDraft");String copy=queries.savedMarketingCopy(OWNER,session,gen.path("taskId").asText(),gen.path("artifactId").asText(),gen.path("version").asInt()).orElseThrow();
+            normalized=input.deepCopy().put("body",copy);
+            String src=gen.path("taskId").asText()+"\\n"+gen.path("artifactId").asText()+"\\n"+gen.path("version").asInt();
+            normalized.putObject("bodyProvenance").put("kind","AGENT_GENERATED").put("generationVersion",gen.path("version").asInt())
+                .put("sourceSha256",AuthzCanonicalHash.bodyHash(src.getBytes(java.nio.charset.StandardCharsets.UTF_8)))
+                .put("bodySha256",AuthzCanonicalHash.bodyHash(copy.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        }
+        var saved=command(run,session,saveView.get("requestId").toString(),input,normalized,200);
+        assertEquals("SAVED",saved.path("status").asText());assertEquals(1,count("revisions"));return saved;
+    }
+    private JsonNode nativeOriginalApproval(Work submit,String run,String session,JsonNode saved)throws Exception{
+        var selected=saved.at("/draft/ref");String key=prepareExisting(submit,StudioMarketingDraftService.SUBMIT,run,selected);
+        var input=f.mapper.createObjectNode().put("type","SUBMIT");input.set("draft",selected);input.putArray("selectedAssets");
+        var pending=command(run,session,key,input,input,200);
+        assertEquals("WAITING_HUMAN",pending.path("status").asText());assertEquals(0,count("approvals"));
+        JsonNode approval;try(var signed=scope(OWNER,RIGHTS)){approval=drafts.approval(OWNER,pending.path("approvalId").asText());}
+        var decision=f.mapper.createObjectNode().put("type","DECIDE").put("approvalId",approval.path("approvalId").asText()).put("decision","APPROVE");
+        decision.set("subject",approval.path("subject"));decision.putObject("answers");
+        // 与V3送审号独立的原本人审核命令，必须产生真正原审批后才准备申请；申请本身完全留给浏览器。
+        var approved=command(run,session,"native-original-human-"+UUID.randomUUID(),decision,decision,200);
+        assertEquals("APPROVED",approved.path("status").asText());assertEquals(1,count("approvals"));return approved;
+    }
     public static void main(String[] args)throws Exception{
-        if(args.length!=1)throw new IllegalArgumentException("need private ready");
+        if(args.length<1||args.length>2)throw new IllegalArgumentException("need private ready and optional SAVE/SUBMIT/APPLY");
+        String mode=args.length==1?"SAVE":args[1];
+        if(!Set.of("SAVE","SUBMIT","APPLY").contains(mode))throw new IllegalArgumentException("unknown stage");
+        var ready=java.nio.file.Path.of(args[0]).toAbsolutePath();var dir=ready.getParent();
+        if(java.nio.file.Files.exists(ready)||java.nio.file.Files.isSymbolicLink(dir)||!java.nio.file.Files.getPosixFilePermissions(dir).equals(java.nio.file.attribute.PosixFilePermissions.fromString("rwx------")))
+            throw new IllegalArgumentException("need fresh private 0700 ready directory");
         var x=new StudioMarketingDraftDomainIT();
         String cid=x.conversation("native-marketing");
         Work generation=x.work(cid,"原生成文案"),save=x.work(cid,"保存选中原营销产物");
         x.listingProbe=Class.forName("com.bkanent.listing.a2a.ListingSnapshotWorkflowHttpTest$PairProbe").getConstructor(
                 KeyPair.class,KeyPair.class,String.class,String.class).newInstance(x.authority,x.caller,save.run(),generation.session());
         x.marketingProbe=Class.forName("com.bkanent.marketing.draft.MarketingDraftWorkflowTest$StudioProbe").getConstructor().newInstance();
-        var ready=java.nio.file.Path.of(args[0]);String token=UUID.randomUUID()+"-"+UUID.randomUUID();
+        String token=UUID.randomUUID()+"-"+UUID.randomUUID();
         try(var l=(AutoCloseable)x.listingProbe;var m=(AutoCloseable)x.marketingProbe){
             x.invoke(x.listingProbe,"prepareLegacyStudio",new Class[0]);
             var raw=x.listingExchange(x.listingRequest(save.run()));
@@ -197,20 +245,40 @@ public class StudioMarketingDraftDomainIT {
                 return "listing-agent".equals(target)?x.listingExchange(request):x.invoke(x.marketingProbe,"exchange",new Class[]{JsonNode.class,String.class,String.class},request,op,session);
             });
             x.f.jdbc.execute("CREATE TABLE IF NOT EXISTS agent_event_audit(id BIGINT PRIMARY KEY,event_id VARCHAR(128),session_id VARCHAR(128))");
-            Map<String,Object> data=new LinkedHashMap<>();
+            Map<String,Object> data=new LinkedHashMap<>();String series;Map<String,Object> saveView;
             try(var auth=x.scope(OWNER,RIGHTS)){
-                String series=x.generate(generation);
+                series=x.generate(generation);
                 var ref=x.studio.resolve(OWNER,StudioMarketingDraftService.GENERATED_TYPE,series,1L);
                 x.studio.register(OWNER,cid,x.accepted(save),StudioMarketingDraftService.SAVE,List.of(
                         x.managed.resolve(OWNER,"LISTING",x.selectedListing,listingVersion),ref));
-                var view=x.view(save);
-                data.putAll(Map.of("userId",OWNER,"token",token,"conversationId",cid,"workId",save.work(),"runId",save.run(),
-                        "generationWorkId",generation.work(),"generationRunId",generation.run(),"seriesId",series,"version",1,"listingId",x.selectedListing));
-                data.put("revisionId",x.f.jdbc.queryForObject("SELECT revision_id FROM studio_artifact_revision WHERE series_id=? AND version_no=1",String.class,series));
-                data.put("listingVersion",listingVersion);data.put("draftRunId",view.get("runId"));data.put("draftSessionId",view.get("sessionId"));
-                data.put("requestId",view.get("requestId"));data.put("generatedSource",view.get("generatedSource"));
-                assertEquals(0,x.count("revisions"));assertTrue(x.outcomes(save).isEmpty());
+                saveView=x.view(save);assertTrue(x.outcomes(save).isEmpty());assertEquals(0,x.count("revisions"));
             }
+            Work selected=save;
+            Map<String,Object> view=saveView;
+            if(!"SAVE".equals(mode)){
+                var saved=x.nativeSave(saveView);String draftRun=saveView.get("runId").toString(),draftSession=saveView.get("sessionId").toString();
+                Work submit=x.work(cid,"提交原草稿审核");
+                JsonNode selectedDraft=saved.at("/draft/ref");
+                if("SUBMIT".equals(mode)){
+                    selected=submit;x.prepareExisting(selected,StudioMarketingDraftService.SUBMIT,draftRun,selectedDraft);
+                }else{
+                    var approved=x.nativeOriginalApproval(submit,draftRun,draftSession,saved);selectedDraft=approved.at("/draft/ref");
+                    selected=x.work(cid,"为原已审核工作稿申请发布");x.prepareExisting(selected,StudioMarketingDraftService.APPLY,draftRun,selectedDraft);
+                    String target=x.invoke(x.marketingProbe,"target",new Class[0]).toString();
+                    data.put("targetRef",target);data.put("publicationTargetRef",target);data.put("publicationChannel","XIAOHONGSHU");
+                }
+                try(var auth=x.scope(OWNER,RIGHTS)){view=x.view(selected);assertTrue(x.outcomes(selected).isEmpty());}
+                data.put("selectedDraft",selectedDraft);
+            }
+            data.putAll(Map.of("userId",OWNER,"token",token,"conversationId",cid,"workId",selected.work(),"runId",selected.run(),
+                        "generationWorkId",generation.work(),"generationRunId",generation.run(),"seriesId",series,"version",1,"listingId",x.selectedListing));
+            data.put("mode",mode);data.put("revisionId",x.f.jdbc.queryForObject("SELECT revision_id FROM studio_artifact_revision WHERE series_id=? AND version_no=1",String.class,series));
+            data.put("listingVersion",listingVersion);data.put("draftRunId",view.get("runId"));data.put("draftSessionId",view.get("sessionId"));
+            data.put("requestId",view.get("requestId"));data.put("generatedSource",saveView.get("generatedSource"));
+            assertEquals("NOT_SUBMITTED",view.get("submissionState"));
+            Map<String,Long> baseline=x.businessEvidence();
+            assertEquals(Map.of("revisions","SAVE".equals(mode)?0L:1L,"approvals","APPLY".equals(mode)?1L:0L,"applications",0L,"deliveries",0L),baseline);
+            data.put("businessEvidenceBaseline",baseline);
             when(x.f.identity.authenticated()).thenReturn(new com.bkanent.common.rpc.AuthenticatedPrincipal(Long.valueOf(OWNER)));
             when(x.f.identity.can(anyString())).thenAnswer(c->RIGHTS.contains(c.getArgument(0)));
             var controller=new SupervisedDraftController(x.drafts,x.binder,new SupervisorSessionOwnershipService(x.memory),
@@ -235,16 +303,15 @@ public class StudioMarketingDraftDomainIT {
                     new StudioController(x.f.identity,x.f.workspaces,artifacts,new StudioCapabilityService(registry),commands),original)
                     .setControllerAdvice(new StudioExceptionHandler()).build();
             var server=com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1",0),0);
-            server.setExecutor(java.util.concurrent.Executors.newSingleThreadExecutor());
+            var executor=java.util.concurrent.Executors.newSingleThreadExecutor();server.setExecutor(executor);
             server.createContext("/",exchange->{
                 try{
                     if(!("Bearer "+token).equals(exchange.getRequestHeaders().getFirst("Authorization"))){
                         reply(exchange,401,"{\"success\":false,\"code\":\"AUTH_401\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8));return;
                     }
                     String path=exchange.getRequestURI().getPath(),method=exchange.getRequestMethod();
-                    if("/fixture/business-evidence".equals(path)){
-                        reply(exchange,200,x.f.mapper.writeValueAsBytes(Map.of("revisions",x.count("revisions"),"approvals",x.count("approvals"),
-                                "applications",x.count("applications"),"deliveries",x.count("deliveries"))));return;
+                    if("GET".equals(method)&&"/fixture/business-evidence".equals(path)){
+                        reply(exchange,200,x.f.mapper.writeValueAsBytes(x.businessEvidence()));return;
                     }
                     byte[] body=exchange.getRequestBody().readAllBytes();
                     var req=org.springframework.test.web.servlet.request.MockMvcRequestBuilders.request(org.springframework.http.HttpMethod.valueOf(method),exchange.getRequestURI());
@@ -253,7 +320,8 @@ public class StudioMarketingDraftDomainIT {
                     if("POST".equals(method)&&path.equals("/agent/supervisor/marketing-draft-runs/"+data.get("draftRunId")+"/commands")){
                         var command=(ObjectNode)x.f.mapper.readTree(body);
                         String request=command.path("requestId").asText(),session=command.path("sessionId").asText();
-                        if(!data.get("requestId").equals(request)||!generation.session().equals(session)||!Set.of("SAVE","RECOVER").contains(command.path("type").asText())){
+                        String action="APPLY".equals(mode)?"APPLY_PUBLICATION":mode;
+                        if(!data.get("requestId").equals(request)||!data.get("draftSessionId").equals(session)||!Set.of(action,"RECOVER").contains(command.path("type").asText())){
                             reply(exchange,403,"{\"success\":false,\"code\":\"PERMISSION_DENIED\"}".getBytes());return;
                         }
                         var normalized=command.deepCopy();normalized.remove(List.of("requestId","sessionId"));
@@ -285,10 +353,19 @@ public class StudioMarketingDraftDomainIT {
                 finally{exchange.close();}
             });
             data.put("origin","http://127.0.0.1:"+server.getAddress().getPort());
-            java.nio.file.Files.createFile(ready,java.nio.file.attribute.PosixFilePermissions.asFileAttribute(java.nio.file.attribute.PosixFilePermissions.fromString("rw-------")));
-            server.start();java.nio.file.Files.write(ready,x.f.mapper.writeValueAsBytes(data));
-            System.out.println("STUDIO_MARKETING_LOOPBACK_READY");
-            try{new java.util.concurrent.CountDownLatch(1).await();}finally{server.stop(0);java.nio.file.Files.deleteIfExists(ready);}
+            var tmp=java.nio.file.Files.createTempFile(dir,"ready-",".json",java.nio.file.attribute.PosixFilePermissions.asFileAttribute(java.nio.file.attribute.PosixFilePermissions.fromString("rw-------")));
+            try{
+                server.start();java.nio.file.Files.write(tmp,x.f.mapper.writeValueAsBytes(data));
+                java.nio.file.Files.move(tmp,ready,java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+                System.out.println("STUDIO_MARKETING_LOOPBACK_READY "+mode);
+                // 删除本次票据文件是正常关闭请求。超时也收束，never retain access or external channels.
+                long until=System.nanoTime()+Duration.ofMinutes(15).toNanos();
+                while(java.nio.file.Files.exists(ready)&&System.nanoTime()<until)Thread.sleep(250);
+            }finally{
+                server.stop(0);executor.shutdownNow();java.nio.file.Files.deleteIfExists(ready);java.nio.file.Files.deleteIfExists(tmp);
+                var witness=java.nio.file.Files.createFile(dir.resolve("evidence.json"),java.nio.file.attribute.PosixFilePermissions.asFileAttribute(java.nio.file.attribute.PosixFilePermissions.fromString("rw-------")));
+                java.nio.file.Files.write(witness,x.f.mapper.writeValueAsBytes(Map.of("mode",mode,"before",baseline,"after",x.businessEvidence())));
+            }
         }
     }
     private static void reply(com.sun.net.httpserver.HttpExchange ex,int status,byte[] bytes)throws java.io.IOException{

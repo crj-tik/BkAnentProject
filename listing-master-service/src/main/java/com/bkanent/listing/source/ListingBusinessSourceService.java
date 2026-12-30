@@ -105,6 +105,20 @@ public class ListingBusinessSourceService {
         return item;
     }
 
+    /** 营销 V3 本人纯生成：委托的精确业务读，复用原营销事实投影及在售/成交排除 SQL，不走宽泛检索快照。 */
+    public ListingSnapshotBatchReadItem readStudioOwnWorkflowSnapshot(ListingRef ref){
+        var auth=com.bkanent.common.authz.AuthzRequestScope.requireCurrent();
+        com.bkanent.common.authz.AuthzRequestScope.requireOperation(com.bkanent.common.marketing.StudioMarketingGeneration.OPERATION);
+        com.bkanent.common.authz.AuthzRequestScope.requireOperation("listing.read");
+        Long broker=com.bkanent.common.authz.AuthzRequestScope.businessIdentity("BROKER");
+        if(broker==null||broker<=0||!(source instanceof LegacyLocalListingSourceAdapter local))
+            throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+        var scope=new ListingAccessScope(com.bkanent.common.authz.AuthzRequestScope.actorId(),broker,false);
+        var item=call(()->local.readWorkflowSnapshot(ref,scope));
+        validateBatchReadResult(List.of(new ListingSourceVersionRef(ref,null)),List.of(item));
+        com.bkanent.common.authz.AuthzRequestScope.requireCurrent();return item;
+    }
+
     public ListingSnapshotBatchReadItem readWorkflowSnapshot(ListingRef ref,String purpose,String run) {
         var continued=com.bkanent.common.authz.HrHandoffStoreContinuation.parse(run);
         if(continued==null)return readWorkflowSnapshot(ref);

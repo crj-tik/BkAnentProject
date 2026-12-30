@@ -70,6 +70,9 @@ public final class NativeListingMain {
         when(f.model.call(anyList(),anyList())).thenAnswer(i->{List<Message> m=i.getArgument(0);String content=f.mapper.readTree(m.get(1).getText()).path("instruction").asText();
             return new AssistantMessage(switch(content){
                 case "请核对这套房源的当前管理状态" -> "{\"intent\":\"NEW_WORK\",\"selection\":null,\"reply\":\"\",\"reference\":\"这套房源\",\"goalEvidence\":\"MANAGED_LISTING_STATUS\"}";
+                case "请处理下一个尚未明确的工作" -> "{\"intent\":\"NEW_WORK\",\"selection\":null,\"reply\":\"\",\"goalEvidence\":null}";
+                case "具体要求还没有确认" -> "{\"intent\":\"WAIT_INPUT\",\"selection\":null,\"reply\":\"\"}";
+                case "在原工作开始下一轮尚未明确的事项" -> "{\"intent\":\"NEW_RUN\",\"selection\":null,\"reply\":\"\"}";
                 case "请为这套房源申请上架" -> "{\"intent\":\"NEW_WORK\",\"selection\":null,\"reply\":\"\",\"reference\":\"这套房源\",\"goalEvidence\":\"LISTING_APPLICATION_SUBMIT\"}";
                 default -> "{\"intent\":\"CHAT\",\"selection\":null,\"reply\":\"隔离测试答复\"}";
             });});

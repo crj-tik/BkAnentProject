@@ -55,8 +55,12 @@ public final class StudioViewingComposedAcceptance {
         final MockMvc mvc;final SalesReportAuthFixture fx;final KeyPair gateway;final String audience;
         Http(MockMvc mvc,SalesReportAuthFixture fx,KeyPair gateway,String audience){this.mvc=mvc;this.fx=fx;this.gateway=gateway;this.audience=audience;}
         JsonNode call(long actor,String method,String path,Object body,int status)throws Exception{
-            byte[] raw=body==null?new byte[0]:JSON.writeValueAsBytes(body);var u=URI.create(path);
-            long now=CLOCK.instant().getEpochSecond();String token=fx.token(actor);
+            byte[] raw=body==null?new byte[0]:JSON.writeValueAsBytes(body);
+            var r=raw(fx.token(actor),method,path,raw);assertEquals(status,r.getStatus(),r.getContentAsString());
+            var result=JSON.readTree(r.getContentAsString());return status==200?result.path("data"):result;
+        }
+        org.springframework.mock.web.MockHttpServletResponse raw(String token,String method,String path,byte[] raw)throws Exception{
+            var u=URI.create(path);long now=CLOCK.instant().getEpochSecond();
             var b=new RequestBinding("gateway",audience,method,u.getPath(),u.getPath(),AuthzWireCodec.parseQuery(u.getRawQuery()),UUID.randomUUID().toString(),
                 null,null,AuthzCanonicalHash.bodyHash(raw),"c".repeat(64),nonce(),now,now+30);
             var proof=AuthzSignature.sign(new CallerProof("gateway","auth-service",AuthzRpcOperation.RESOLVE_REQUEST_AUTHORIZATION,
@@ -65,9 +69,8 @@ public final class StudioViewingComposedAcceptance {
             var http=request(HttpMethod.valueOf(method),u).header("Authorization","Bearer "+token)
                 .header(AuthzTransportHeaders.REQUEST_BINDING_HEADER,AuthzWireCodec.encodeBinding(b))
                 .header(AuthzTransportHeaders.RESPONSE_HEADER,AuthzWireCodec.encodeResponse(signed));
-            if(body!=null)http.contentType(MediaType.APPLICATION_JSON).content(raw);
-            var r=mvc.perform(http).andReturn().getResponse();assertEquals(status,r.getStatus(),r.getContentAsString());
-            var result=JSON.readTree(r.getContentAsString());return status==200?result.path("data"):result;
+            if(raw.length!=0)http.contentType(MediaType.APPLICATION_JSON).content(raw);
+            return mvc.perform(http).andReturn().getResponse();
         }
         JsonNode get(long user,String path)throws Exception{return call(user,"GET",path,null,200);}
         JsonNode post(long user,String path,Object body)throws Exception{return call(user,"POST",path,body,200);}
@@ -78,6 +81,8 @@ public final class StudioViewingComposedAcceptance {
         private StudioIdentity actual(){var req=((ServletRequestAttributes)RequestContextHolder.currentRequestAttributes()).getRequest();
             return new StudioIdentity(new AgentPrincipalContext(req,rpc,p),rpc,req);}
         @Override public String owner(){return actual().owner();}
+        @Override public AuthenticatedPrincipal authenticated(){return actual().authenticated();}
+        @Override public boolean can(String c){return actual().can(c);}
         @Override public void requireVersionedEntry(){actual().requireVersionedEntry();}
         @Override public void require(String c){actual().require(c);}
     }

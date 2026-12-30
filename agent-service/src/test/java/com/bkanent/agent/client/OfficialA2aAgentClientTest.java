@@ -65,6 +65,32 @@ class OfficialA2aAgentClientTest {
     }
 
     @Test
+    void existingMarketingDraftReadRoleAndExplicitSkillDoNotCreateMissingA2aCapability() throws Exception {
+        var properties=new com.bkanent.agent.config.AgentAuthorizationProperties();
+        properties.setEnabled(true);
+        // 现行受管配置只有此 local 映射，即便启用其余已审基础 A2A 仍未登记营销委派。
+        properties.setCapabilityPermissions(Map.of("local:milvusKnowledgeSearch","agent.rag.search"));
+        properties.setBaselineCapabilities(Set.of("a2a:listing-agent","a2a:interview-agent","a2a:platform-operations-agent"));
+        var descriptor=new RegisteredAgentDescriptor("marketing-agent","http://127.0.0.1:1",
+                "/.well-known/agent.json","/a2a",AgentRuntimeType.ALIBABA_A2A,AgentDescriptorSource.DISCOVERED_CARD,null,Map.of());
+        var role=new com.bkanent.agent.service.AgentPermissionService(null,null);
+        role.setAuthorizationProperties(properties);
+        var authority=java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var actual=new com.bkanent.agent.authorization.LocalDraftBoundAuthorization(authority,"123","marketing-read-only-session",
+                List.of("listing.read","marketing.content.read.own"),Map.of("BROKER",41L,"ORG_STORE",8L,"COMPANY",50L));
+        var client=new OfficialA2aAgentClient(null,url->{throw new AssertionError("marketing network must remain closed");},properties);
+        var child=new AgentTaskInvokeRequest("marketing-read-only-session","child","run","trace","supervisor-agent","marketing-agent",null,null,
+                "仅生成文案，不创建业务稿",Map.of("userId","123"),List.of(),List.of(),"json","request",false,
+                new com.bkanent.common.agent.SkillSelection("marketing-draft","1",
+                "41e1839c2c05f7da16443addb23531d690e2b39379ca270fa5dbfdd01b5ea195","marketing"));
+        try(var ignored=actual.open("run","request","a".repeat(64))){
+            assertThat(role.canInvokeChildAgent("123",descriptor)).isFalse();
+            assertThatThrownBy(()->client.invoke(descriptor,child)).isInstanceOfSatisfying(
+                com.bkanent.common.authz.AuthzException.class,e->assertThat(e.code()).isEqualTo(com.bkanent.common.authz.AuthzErrorCode.PERMISSION_DENIED));
+        }
+    }
+
+    @Test
     void restrictedCapabilityStillResolvesOnlyFromItsExplicitPermissionMapping() {
         var properties = new com.bkanent.agent.config.AgentAuthorizationProperties();
         properties.setCapabilityPermissions(Map.of("local:milvusKnowledgeSearch", "agent.rag.search"));

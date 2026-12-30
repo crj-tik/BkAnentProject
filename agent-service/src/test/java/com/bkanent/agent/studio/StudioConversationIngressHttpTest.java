@@ -127,6 +127,21 @@ class StudioConversationIngressHttpTest {
         send(other,req).andExpect(status().isNotFound());assertThat(count("studio_work")).isZero();
         assertThat(payload(send(cid,req)).path("intent").asText()).isEqualTo("CHAT");
     }
+    @Test void pureCopyRequiresExactSourceAndAnInstalledIndependentRoleCapability()throws Exception{
+        var listing=new StudioConversationIngress.RefAdapter(){
+            public boolean accepts(String t){return "LISTING".equals(t);}
+            public Map<String,Object> resolve(String owner,String type,String id,Long version){return Map.of("type","managedListing","id",id,
+                    "sourceSystem","listing-management","sourceRevision","row:"+version,"managedStatus","ON_SALE","label","本人房源");}
+        };
+        var in=new StudioConversationIngress(f.db,f.json,f.conversations,f.workspaces,new StudioConversationIntentGraph(f.model,f.mapper),List.of(listing));
+        mvc=MockMvcBuilders.standaloneSetup(new StudioConversationCommandController(f.identity,in)).setControllerAdvice(new StudioExceptionHandler()).build();
+        f.modelDecision.set("{\"intent\":\"NEW_WORK\",\"reply\":\"\",\"selection\":null,\"goalEvidence\":\"MARKETING_DRAFT_GENERATE\"}");
+        var plain=Map.<String,Object>of("requestId","unspecified-source","content","为选中的房源生成小红书营销文案","businessRefs",List.of());
+        assertThat(payload(send(cid,plain)).path("intent").asText()).isEqualTo("CLARIFY");
+        var specified=Map.<String,Object>of("requestId","closed-capability","content","为选中的房源生成小红书营销文案",
+            "businessRefs",List.of(Map.of("type","LISTING","id","73","version",2)));
+        send(cid,specified).andExpect(status().isServiceUnavailable());assertThat(count("studio_work")).isZero();
+    }
     @Test void marketingGenerationCannotBecomeGenericWriteOrTruncateSelectedVersions()throws Exception{
         var listing=new StudioConversationIngress.RefAdapter(){
             public boolean accepts(String t){return "LISTING".equals(t);}

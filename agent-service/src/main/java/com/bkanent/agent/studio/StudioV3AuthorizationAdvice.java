@@ -12,7 +12,7 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
 @Order(Ordered.HIGHEST_PRECEDENCE)
 @RestControllerAdvice(assignableTypes={StudioConversationController.class,StudioConversationCommandController.class,
         StudioConversationEventController.class,StudioConversationRecommendationController.class,
-        StudioViewingSelectionController.class,StudioViewingHumanSelectionController.class,StudioMarketingDraftController.class})
+        StudioViewingSelectionController.class,StudioViewingHumanSelectionController.class,StudioMarketingGenerationController.class, StudioMarketingDraftController.class})
 public class StudioV3AuthorizationAdvice {
     @ExceptionHandler(AuthzException.class)
     public ResponseEntity<ApiResponse<Void>> authorization(AuthzException denied){
