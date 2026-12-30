@@ -77,7 +77,7 @@ import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
-class MarketingDraftWorkflowTest {
+public class MarketingDraftWorkflowTest {
     private static final String FACT_HASH = "0".repeat(64);
     private static final byte[] SOURCE_PNG = png();
     private static final String SOURCE_HASH = sha256Bytes(SOURCE_PNG);
@@ -206,6 +206,43 @@ class MarketingDraftWorkflowTest {
             com.bkanent.marketing.handoff.MarketingRecoveryBridgeChecks.exercise(jdbc, json, dir);
             prepareColdPendingReview(dir);
         }
+    }
+
+    /** 跨域组合只开放真实营销 JDBC/签名处理器与既有目标授权目录，不预置营销稿或申请成功。 */
+    public static final class StudioProbe implements AutoCloseable {
+        private final MarketingDraftWorkflowTest f=new MarketingDraftWorkflowTest();
+        private final NativeSignedMarketingDispatch signed;
+        private final String target=UUID.randomUUID().toString();
+        public StudioProbe()throws Exception{
+            f.database();f.clock.now=Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+            new ResourceDatabasePopulator(migration("20261026_a2a_task_authorization.sql"),
+                    migration("20261214_marketing_publication_work_grant.sql"),
+                    new org.springframework.core.io.ClassPathResource("campaign/publication-application-ledger-fixture.sql"),
+                    applicationV2TargetFixture(),migration("20261222_marketing_publication_work_grant_authority.sql"),
+                    migration("20261222_marketing_application_body_origin.sql")).execute(f.jdbc.getDataSource());
+            var app=new com.bkanent.marketing.campaign.PublicationApplicationV2(f.jdbc);
+            f.service.bindPublicationApplication(app);f.service.bindPublicationBodyOrigin(new MarketingPublicationBodyOrigin(f.jdbc));
+            f.jdbc.update("INSERT INTO marketing_independent_text_department_target VALUES(?,50,8,1,1)",target);
+            f.jdbc.update("INSERT INTO marketing_independent_text_department_grant VALUES(?,52,1,1,1,1)",target);
+            var controller=new com.bkanent.marketing.campaign.PublicationApplicationAuthorityController(app);
+            var authority=java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+            try(var ignored=f.publicationApplicationIngress(authority,52,8,"marketing.campaign.publish",
+                    "/marketing/publication/channels/8/v2-application-targets/"+target+"/confirmation",50)){
+                f.tx.executeWithoutResult(st->controller.confirmTarget(8,target,f.json.createObjectNode().put("confirm",true)));
+            }
+            signed=f.new NativeSignedMarketingDispatch();
+        }
+        public JsonNode exchange(JsonNode command,String operation,String session)throws Exception{
+            return signed.routed(command,false,"123",operation,session,
+                    Map.of("COMPANY",50L,"ORG_STORE",881L,"BROKER",41L),
+                    actual->f.tx.execute(st->f.handler.handle(f.context(actual))));
+        }
+        public String target(){return target;}
+        public long revisions(){return f.count("revision");}
+        public long approvals(){return f.count("approval");}
+        public long applications(){return f.jdbc.queryForObject("SELECT COUNT(*) FROM marketing_v2_publication_application WHERE state='ACCEPTED'",Long.class);}
+        public long deliveries(){return f.jdbc.queryForObject("SELECT COUNT(*) FROM marketing_publication_delivery_attempt",Long.class);}
+        @Override public void close(){f.jdbc.execute("SHUTDOWN");}
     }
 
     private final class NativeSignedMarketingDispatch {
@@ -593,13 +630,17 @@ class MarketingDraftWorkflowTest {
 
     private com.bkanent.common.authz.AuthzRequestScope.Scope publicationApplicationIngress(
             java.security.KeyPair key,long actor,long department,String op,String path) {
+        return publicationApplicationIngress(key,actor,department,op,path,11L);
+    }
+    private com.bkanent.common.authz.AuthzRequestScope.Scope publicationApplicationIngress(
+            java.security.KeyPair key,long actor,long department,String op,String path,long company) {
         var now=Instant.now();
         long issued=now.getEpochSecond();
         String id=Long.toString(actor),audience="marketing-content-service",keyId="application-fixture",token="synthetic-application-token";
         String nonce=java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(new java.security.SecureRandom().generateSeed(32));
         byte[] body="{\"confirm\":true}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
         String hash=com.bkanent.common.authz.AuthzCanonicalHash.bodyHash(body);
-        var ids=Map.of(AuthzContract.COMPANY_IDENTITY,11L,AuthzContract.DEPARTMENT_IDENTITY,department);
+        var ids=Map.of(AuthzContract.COMPANY_IDENTITY,company,AuthzContract.DEPARTMENT_IDENTITY,department);
         var binding=new com.bkanent.common.authz.RequestBinding("gateway",audience,"PUT",path,path,List.of(),
                 UUID.randomUUID().toString(),null,null,hash,hash,nonce,issued,issued+60);
         var ops=List.of(op);

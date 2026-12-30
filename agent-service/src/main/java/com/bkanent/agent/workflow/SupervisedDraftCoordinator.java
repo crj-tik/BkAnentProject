@@ -134,6 +134,16 @@ public final class SupervisedDraftCoordinator {
     public String commandInputHash(JsonNode command) {
         return canonical.hash(canonical.json(command));
     }
+    /** 仅问原命令是否实际准入。V3 本地摘要不代表领域已获原请求，未准入重试仍核原选择。 */
+    public boolean originalCommandKnown(String actor,String run,String sessionId,String request,String inputHash) {
+        id(run);id(sessionId);id(request);require(actor,WRITE);require(actor,READ_LISTING);
+        var row=store.find(actor,run,false);if(row==null)return false;
+        if(!sessionId.equals(row.session()))throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        var receipt=store.receipt(run,request);if(receipt==null)return false;
+        if(!WRITE.equals(receipt.operation())||!inputHash.equals(receipt.hash()))
+            throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        require(actor,WRITE);require(actor,READ_LISTING);return true;
+    }
     public OriginalCommandReceipt originalCommandReceipt(String actor, String run, String sessionId,
                                                            String request, String inputHash) {
         id(run); id(sessionId); id(request);

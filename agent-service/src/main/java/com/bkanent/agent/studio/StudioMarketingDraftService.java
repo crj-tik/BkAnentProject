@@ -45,8 +45,10 @@ public final class StudioMarketingDraftService implements StudioConversationIngr
         for(String k:List.of("COMPANY","BROKER","ORG_STORE"))if(identities.getOrDefault(k,0L)<=0)throw denied();
         return e;
     }
-    public void requireAllowed(String owner,String goal){entry(owner);if(SAVE.equals(goal))
-        AgentAuthorizationScope.current().session().requirePermission("agent.workflow.artifact.read");}
+    public void requireAllowed(String owner,String goal){entry(owner);if(!isGoal(goal))throw denied();}
+    private void requireGeneratedRead(String owner){
+        var e=entry(owner);e.session().requirePermission("agent.workflow.read");e.session().requirePermission("agent.workflow.artifact.read");
+    }
     private static boolean id(String value){return value!=null&&value.matches("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}");}
     private static boolean listingId(String value){return value!=null&&value.matches("[1-9][0-9]{0,18}");}
     private static boolean hash(String value){return value!=null&&value.matches("[a-f0-9]{64}");}
@@ -61,7 +63,9 @@ public final class StudioMarketingDraftService implements StudioConversationIngr
     private void source(String owner,String id){
         if(!listingId(id))throw changed();
         // 当前可读不等于旧版权或在售用途；真正 SAVE/审核/申请仍由原领域核验。
-        listing.readCurrent(owner,List.of(new ListingRef("legacy-local",id)));
+        var ref=new ListingRef("legacy-local",id);
+        var snapshots=listing.readCurrent(owner,List.of(ref));
+        if(snapshots.size()!=1||!ref.equals(snapshots.get(0).listingRef()))throw changed();
     }
     private JsonNode current(String owner,String run,Long version){
         entry(owner);if(!id(run)||run.startsWith("v3-marketing-"))throw changed();
@@ -83,8 +87,7 @@ public final class StudioMarketingDraftService implements StudioConversationIngr
                 "label","原营销工作稿");
     }
     private Map<String,Object> generated(String owner,String series,long version){
-        requireAllowed(owner,SAVE);
-        entry(owner).session().requirePermission("agent.workflow.read");
+        requireGeneratedRead(owner);
         var result=db.queryForList("""
                 SELECT s.source_artifact_id,r.task_id,w.session_id,w.work_id,l.conversation_id
                 FROM studio_artifact_series s JOIN studio_artifact_revision r ON r.series_id=s.series_id
@@ -126,8 +129,9 @@ public final class StudioMarketingDraftService implements StudioConversationIngr
         };
     }
     private record Scope(String owner,String conversation,String work,String run,String session,long context){}
-    private Scope scope(String owner,String cid,String work,String run){
-        entry(owner);
+    private Scope scope(String owner,String cid,String work,String run){return scope(owner,cid,work,run,false);}
+    private Scope scope(String owner,String cid,String work,String run,boolean originalCommand){
+        var e=entry(owner);
         var rows=db.queryForList("""
                 SELECT w.session_id,w.context_revision,r.context_revision AS run_context FROM studio_run r
                 JOIN studio_work w ON w.owner_id=r.owner_id AND w.work_id=r.work_id
@@ -137,6 +141,9 @@ public final class StudioMarketingDraftService implements StudioConversationIngr
         if(rows.size()!=1)throw StudioException.missing();
         var row=rows.get(0);String session=json.text(row.get("session_id"));
         if(json.number(row.get("context_revision"))!=json.number(row.get("run_context")))throw changed();
+        var signed=e.session().context();
+        if(!originalCommand&&(signed.runId()!=null||signed.sessionId()!=null)
+                &&(!run.equals(signed.runId())||!session.equals(signed.sessionId())))throw denied();
         return new Scope(owner,cid,work,run,session,json.number(row.get("context_revision")));
     }
     private String suffix(Scope a){return json.hash(List.of(a.owner(),a.conversation(),a.work(),a.run()));}
@@ -171,6 +178,8 @@ public final class StudioMarketingDraftService implements StudioConversationIngr
             if(!v.matches("draft:[1-9][0-9]{0,18}"))throw changed();
             var original=current(owner,run,Long.parseLong(v.substring(6)));
             ref=original.at("/draft/ref");session=original.path("sessionId").asText();listingId=listingId(original.path("draft"));
+            String state=original.path("status").asText();
+            if(APPLY.equals(goal)&&!"APPROVED".equals(state)||!APPLY.equals(goal)&&!Set.of("SAVED","FAILED","APPROVAL_EXPIRED").contains(state))throw changed();
             if(!Objects.equals(resolved.get("contentHash"),ref.path("contentHash").asText())||
                !Objects.equals(resolved.get("draftContentId"),ref.path("contentId").asText())||
                !Objects.equals(resolved.get("draftStatus"),original.path("status").asText()))throw changed();
@@ -213,6 +222,7 @@ public final class StudioMarketingDraftService implements StudioConversationIngr
         if(ref==null&&(!SAVE.equals(mode)||version==null||!a.run().equals(run)||!id(sourceTask)
                  ||!id(sourceArtifact)||sourceVersion==null||sourceVersion<1)
                 ||ref!=null&&(!validRef(ref)||version!=null||sourceTask!=null||sourceArtifact!=null||sourceVersion!=null))throw changed();
+        if(sourceArtifact!=null)requireGeneratedRead(a.owner());
         return new Goal(a,mode,run,session,selected,version,ref,request,sourceTask,sourceArtifact,sourceVersion);
     }
     private Goal required(Scope a){var g=goal(a);if(g==null)throw StudioException.missing();return g;}
@@ -245,9 +255,11 @@ public final class StudioMarketingDraftService implements StudioConversationIngr
             var rows=db.queryForList("SELECT work_id,receipt_json FROM studio_command WHERE owner_id=? AND request_id=? AND kind=?",owner,exactKey,KIND);
             if(rows.size()!=1)throw denied();
             var m=json.read(json.text(rows.get(0).get("receipt_json")));
-            var a=scope(owner,json.text(m.get("conversation")),json.text(rows.get(0).get("work_id")),json.text(m.get("run")));
+            var a=scope(owner,json.text(m.get("conversation")),json.text(rows.get(0).get("work_id")),json.text(m.get("run")),true);
             var g=required(a);
             if(!request.equals(g.request())||!run.equals(g.draftRun())||!session.equals(g.draftSession()))throw denied();
+            var signed=e.session().context();
+            if((signed.runId()!=null||signed.sessionId()!=null)&&(!run.equals(signed.runId())||!session.equals(signed.sessionId())))throw denied();
             String type=input.path("type").asText();source(owner,g.listingId());
             var prior=admission(g);
             if("RECOVER".equals(type)){
@@ -257,7 +269,11 @@ public final class StudioMarketingDraftService implements StudioConversationIngr
             if(!actionAllowed(g,type))throw denied();
             String inputHash=drafts.commandInputHash(input);
             var proposed=Map.<String,Object>of("request",request,"action",type,"inputHash",inputHash);
-            if(prior!=null){if(!prior.equals(proposed))throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);return;}
+            if(prior!=null){
+                if(!prior.equals(proposed))throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+                // 本地摘要已登记但旧命令尚未真正准入（例如签发失败）时，不能跳过所选原稿/房源版本的当前核对。
+                if(drafts.originalCommandKnown(owner,run,session,request,inputHash))return;
+            }
             if("SAVE".equals(type)){
                 if(!exactListing(g,input.path("listingRef")))throw denied();
                 if(g.draftRef()==null){
@@ -278,7 +294,14 @@ public final class StudioMarketingDraftService implements StudioConversationIngr
             db.transaction(()->{db.work(owner,a.work(),true);var existing=admission(g);
                 if(existing==null)insert(a,commandKey(g),COMMAND_KIND,proposed);
                 else if(!existing.equals(proposed))throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);return null;});
-        }catch(StudioException failure){throw new AuthzException(failure.status().value()==403||failure.status().value()==404?AuthzErrorCode.PERMISSION_DENIED:AuthzErrorCode.CONTEXT_CONFLICT);}
+        }catch(StudioException failure){
+            throw new AuthzException(switch(failure.status().value()){
+                case 401 -> AuthzErrorCode.EXPIRED;
+                case 403,404 -> AuthzErrorCode.PERMISSION_DENIED;
+                case 400,409 -> AuthzErrorCode.CONTEXT_CONFLICT;
+                default -> AuthzErrorCode.AUTHORIZATION_UNAVAILABLE;
+            });
+        }
     }
     public Map<String,Object> view(String owner,String cid,String work,String run){
         var g=required(scope(owner,cid,work,run));source(owner,g.listingId());
@@ -287,16 +310,23 @@ public final class StudioMarketingDraftService implements StudioConversationIngr
         if(g.sourceArtifact()!=null)result.put("generatedSource",Map.of("taskId",g.sourceTask(),"artifactId",g.sourceArtifact(),"version",g.sourceVersion()));
         else if(g.sourceTask()!=null)result.put("generatedTaskId",g.sourceTask());
         var draft=drafts.get(owner,g.draftRun());
+        boolean sameSelection=g.draftRef()==null&&draft==null;
         if(draft!=null){
             if(!g.draftSession().equals(draft.path("sessionId").textValue())||
                     draft.has("draft")&&!g.listingId().equals(listingId(draft.path("draft"))))throw changed();
-            result.put("draft",draft);
+            sameSelection=g.draftRef()==null||g.draftRef().equals(draft.at("/draft/ref"));
+            // 与原选择不符的当前稿只能在原工作台查看；此目标的 GET 不以最新版本冒充旧受理回执。
+            if(sameSelection)result.put("draft",draft);
         }
-        result.put("submissionState",admission(g)==null?"NOT_SUBMITTED":original(g,admission(g))==null?"UNCONFIRMED":"RECORDED");
+        var mark=admission(g);
+        var actual=original(g,mark);
+        result.put("submissionState",mark==null?"NOT_SUBMITTED":actual==null?"UNCONFIRMED":"RECORDED");
+        result.put("selectedCurrent",sameSelection);
         return result;
     }
     public Map<String,Object> receipt(String owner,String cid,String work,String run,String request){
         var g=required(scope(owner,cid,work,run));if(!g.request().equals(request))throw StudioException.missing();
+        source(owner,g.listingId());
         var mark=admission(g);var result=new LinkedHashMap<String,Object>();result.put("requestId",request);
         var actual=original(g,mark);result.put("state",mark==null?"NOT_SUBMITTED":actual==null?"UNCONFIRMED":"RECORDED");
         if(mark!=null)result.put("action",mark.get("action"));
@@ -320,6 +350,40 @@ public final class StudioMarketingDraftService implements StudioConversationIngr
         var results=read(state.userId,new StudioConversationEvents.Run((String)state.request.context().get("workId"),state.runId,state.sessionId));
         return results.size()==1?results.get(0).summary():null;
     }
+    private StudioConversationEvents.Goal outcome(Goal goal,String objectType,String objectId,Long objectVersion,
+                                                     Long receiptVersion,String status,String summary){
+        var ref=new StudioConversationEvents.BusinessRef("MARKETING_DRAFT_COMMAND",goal.request(),receiptVersion);
+        return new StudioConversationEvents.Goal("marketing:"+goal.request(),receiptVersion==null?1:receiptVersion,
+                Set.of(objectType+":"+objectId),List.of(new StudioConversationEvents.Outcome(objectType,objectId,objectVersion,status,summary,ref)),summary);
+    }
+    /** 只有原命令表已提交的真实失败/业务退回才可报失败；本地摘要、在途或读取失败均不构造失败事实。 */
+    private StudioConversationEvents.Goal confirmedFailure(Goal goal,SupervisedDraftCoordinator.OriginalCommandReceipt actual){
+        var view=actual.view();var ref=view.at("/draft/ref");
+        String accepted=actual.acceptedStatus();
+        if("FAILED".equals(accepted)&&"FAILED".equals(view.path("status").asText())
+                &&view.at("/failure/code").asText().matches("[A-Z][A-Z0-9_]{1,100}")){
+            String summary="本次原营销工作稿办理未成功；请查看原命令回执后重新明确操作。";
+            if(goal.draftRef()==null){
+                // 新稿失败尚无稿号，只展示当次确切来源房源及真实原命令失败，不制造稿件版本。
+                if(view.has("draft"))return null;
+                return outcome(goal,"LISTING",goal.listingId(),goal.listingVersion(),null,"FAILED",summary);
+            }
+            if(!goal.draftRef().equals(ref)||!goal.listingId().equals(listingId(view.path("draft"))))return null;
+            return outcome(goal,"MARKETING_DRAFT",ref.path("contentId").asText(),number(ref.path("revision")),
+                    number(ref.path("revision")),"FAILED",summary);
+        }
+        if(APPLY.equals(goal.goal())&&"SAVED".equals(accepted)&&"SAVED".equals(view.path("status").asText())
+                &&"RETURNED_TO_DRAFT".equals(view.at("/publicationApplication/state").textValue())){
+            // 真正业务退回产生同稿相邻新编辑版；绝不是技术异常或已申请/已发布。原选定批准版仍保留。
+            var working=view.at("/publicationApplication/workingDraft/ref");
+            if(!validRef(ref)||!ref.equals(working)||!goal.draftRef().path("contentId").equals(ref.path("contentId"))
+                    ||number(ref.path("revision"))!=number(goal.draftRef().path("revision"))+1
+                    ||!goal.listingId().equals(listingId(view.path("draft"))))return null;
+            return outcome(goal,"MARKETING_DRAFT",ref.path("contentId").asText(),number(ref.path("revision")),
+                    number(ref.path("revision")),"FAILED","原发布申请未受理，原工作稿已退回新的可编辑版本；没有入队或发布。");
+        }
+        return null;
+    }
     /** 已接受原送审不是已审核，原申请 ACCEPTED 也不是部门申请、入 MQ、渠道发布。 */
     @Override public List<StudioConversationEvents.Goal> read(String owner,StudioConversationEvents.Run run){
         var rows=db.queryForList("SELECT conversation_id FROM studio_v3_work_link WHERE owner_id=? AND work_id=?",owner,run.workId());
@@ -329,11 +393,21 @@ public final class StudioMarketingDraftService implements StudioConversationIngr
             if(g==null||!run.sessionId().equals(g.scope().session()))return List.of();
             var mark=admission(g);var actual=original(g,mark);if(actual==null)return List.of();
             var result=actual.view();var ref=result.at("/draft/ref");
-            if(!validRef(ref)||!g.draftRun().equals(result.path("runId").asText())||
-                    !g.draftSession().equals(result.path("sessionId").asText())||!g.listingId().equals(listingId(result.path("draft"))))return List.of();
+            if(!g.draftRun().equals(result.path("runId").asText())||!g.draftSession().equals(result.path("sessionId").asText()))return List.of();
+            var failed=confirmedFailure(g,actual);
+            if(failed!=null)return List.of(failed);
+            if(!validRef(ref)||!g.listingId().equals(listingId(result.path("draft"))))return List.of();
+            long version=number(ref.path("revision"));
+            if(g.draftRef()!=null){
+                if(!g.draftRef().path("contentId").equals(ref.path("contentId")))return List.of();
+                long selected=number(g.draftRef().path("revision"));
+                if(SAVE.equals(g.goal())&&version!=selected+1||
+                   SUBMIT.equals(g.goal())&&("SUBMIT".equals(mark.get("action"))?!g.draftRef().equals(ref):version!=selected+1)
+                   ||APPLY.equals(g.goal())&&!g.draftRef().equals(ref))return List.of();
+            }else if(version!=1||!("listing-v"+g.listingVersion()).equals(result.at("/draft/listingSnapshot/sourceRevision").textValue()))return List.of();
             String summary;
             switch(g.goal()){
-                case SAVE -> {if(!"SAVED".equals(actual.acceptedStatus()))return List.of();summary="原营销工作稿已保存，未送审、未发布。";}
+                case SAVE -> {if(!"SAVED".equals(actual.acceptedStatus()))return List.of();summary="原营销工作稿已保存；本次保存不含送审或发布。";}
                 case SUBMIT -> {if(!"WAITING_HUMAN".equals(actual.acceptedStatus()))return List.of();summary="原稿送审已受理；本人审核尚属独立操作，不等于批准。";}
                 case APPLY -> {if(!"APPROVED".equals(actual.acceptedStatus())||!"ACCEPTED".equals(result.at("/publicationApplication/state").textValue())
                         ||!g.draftRef().equals(result.at("/publicationApplication/accepted/draft"))
@@ -342,10 +416,7 @@ public final class StudioMarketingDraftService implements StudioConversationIngr
                     summary="原营销发布申请已受理；不是新版部门申请、入队或真实发布。";}
                 default -> {return List.of();}
             }
-            String content=ref.path("contentId").asText();long version=number(ref.path("revision"));
-            var original=new StudioConversationEvents.BusinessRef("MARKETING_DRAFT_COMMAND",g.request(),version);
-            return List.of(new StudioConversationEvents.Goal("marketing:"+g.request(),version,Set.of("MARKETING_DRAFT:"+content),
-                    List.of(new StudioConversationEvents.Outcome("MARKETING_DRAFT",content,version,"SUCCEEDED",summary,original)),summary));
+            return List.of(outcome(g,"MARKETING_DRAFT",ref.path("contentId").asText(),version,version,"SUCCEEDED",summary));
         }catch(StudioException|AuthzException denied){return List.of();}
     }
 }

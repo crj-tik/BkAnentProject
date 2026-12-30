@@ -32,7 +32,7 @@ final class TestGateway implements AutoCloseable {
     String origin(){return "http://127.0.0.1:"+proxy.getAddress().getPort();}
     public void close(){proxy.stop(0);pool.shutdownNow();}
     private void xchg(HttpExchange x,String target)throws Exception{
-        var u=x.getRequestURI();String path=AuthzWireCodec.validatePath(u.getRawPath());boolean agent=path.startsWith("/agent/studio/");
+        var u=x.getRequestURI();String path=AuthzWireCodec.validatePath(u.getRawPath());boolean agent=path.startsWith("/agent/studio/") || Boolean.getBoolean("bkListingGraph.enabled") && (path.equals("/agent/supervisor/workflows/state") || path.equals("/agent/supervisor/approvals/callback"));
         if(!agent&&!path.equals("/listings")&&!path.startsWith("/listings/")){x.sendResponseHeaders(404,-1);return;}
         String header=x.getRequestHeaders().getFirst("Authorization");String actor,tok;
         boolean reduced=("Bearer "+revoked).equals(header);

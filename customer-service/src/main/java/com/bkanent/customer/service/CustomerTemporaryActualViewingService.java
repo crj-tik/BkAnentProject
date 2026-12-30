@@ -18,6 +18,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.UUID;
 
 @Service
@@ -148,6 +149,25 @@ public class CustomerTemporaryActualViewingService {
         }
         owner(CustomerActualViewingService.WRITE);
         return load(accepted);
+    }
+
+    /** 临客先核本人归属；实际发生时点和指定房源版仍以原人登记的领域校验为准。 */
+    @Transactional(readOnly = true)
+    public com.bkanent.common.viewing.StudioViewingHuman.Fact studioActual(com.bkanent.common.viewing.StudioViewingHuman.Request request){
+        var r=request.ref();var caller=owner(CustomerActualViewingService.READ);requireOwned(r.buyer(),caller,false);
+        var original=request.actionRequestId()==null?null:findRequest(caller,request.actionRequestId(),false);
+        if(original==null){
+            boolean write=AuthzRequestScope.hasOperation(CustomerActualViewingService.WRITE)
+                    &&(AuthzRequestScope.hasOperation("listing.read")||AuthzRequestScope.hasOperation("listing.read.all"));
+            return new com.bkanent.common.viewing.StudioViewingHuman.Fact(r,r.listingId(),Long.toString(request.expectedVersion()),false,write,null,null,null);
+        }
+        if(!r.buyer().equals(original.buyerRef())||caller.broker()!=original.broker())throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        var trip=load(original);if(trip.items().size()!=1)throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        var item=trip.items().get(0);String version=Long.toString(item.verifiedListingVersion());
+        if(item.listingId()!=r.listingId()||!Objects.equals(request.frozenListingId(),item.listingId())||!Objects.equals(request.frozenSourceVersion(),version))
+            throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        owner(CustomerActualViewingService.READ);
+        return new com.bkanent.common.viewing.StudioViewingHuman.Fact(r,item.listingId(),version,true,false,item.occurredAt().toEpochMilli(),trip.tripId(),null);
     }
 
     @Transactional(readOnly = true)

@@ -35,6 +35,7 @@ final class ReferenceGateway implements AutoCloseable {
  }
  List<String> grants(long actor){
     if(actor==principal&&didRevoke.get())return List.of("agent.chat.use","agent.workflow.read");
+    if(projectMatch&&Boolean.getBoolean("studioCustomerClosure.loopback"))return List.of("agent.chat.use","agent.workflow.read","customer.read","customer.match.own","listing.read","customer.update.own");
     if(projectMatch)return List.of("agent.chat.use","agent.workflow.read","customer.read","customer.match.own","listing.read");
     return List.of("agent.chat.use","agent.workflow.read","customer.read");
  }
@@ -48,11 +49,13 @@ final class ReferenceGateway implements AutoCloseable {
  private void xchg(HttpExchange x,String target)throws Exception{
     var u=x.getRequestURI();String path=AuthzWireCodec.validatePath(u.getRawPath());String method=x.getRequestMethod();
     boolean agent=path.equals("/agent/studio/v3/conversations")||path.startsWith("/agent/studio/v3/conversations/")
-            ||projectMatch&&method.equals("GET")&&path.matches("/agent/studio/v1/works/[0-9a-f-]{36}");
+            ||projectMatch&&method.equals("GET")&&path.matches("/agent/studio/v1/works/[0-9a-f-]{36}")
+            ||projectMatch&&Boolean.getBoolean("studioCustomerClosure.loopback")&&path.matches("/agent/studio/v1/works/[0-9a-f-]{36}/(?:commands(?:/[A-Za-z0-9._-]+)?|runs|context)");
     boolean customer=path.equals("/customers")||path.startsWith("/customers/");
     if(!(agent&&(method.equals("GET")||method.equals("POST"))||customer&&method.equals("GET"))){x.sendResponseHeaders(404,-1);return;}
     if(!agent&&!path.matches("/customers(?:/[1-9][0-9]{0,18}|/persons(?:/[0-9a-f-]{36})?|/buyer-project-relations(?:/[1-9][0-9]{0,18})?)?")
-            &&!(projectMatch&&method.equals("GET")&&path.matches("/customers/matching-records/[0-9a-f-]{36}"))){
+            &&!(projectMatch&&method.equals("GET")&&path.matches("/customers/matching-records/[0-9a-f-]{36}"))
+            &&!(projectMatch&&Boolean.getBoolean("studioCustomerClosure.loopback")&&method.equals("GET")&&path.matches("/customers/matching-runtime/[0-9a-f-]{36}(?:/closure-preview)?"))){
         x.sendResponseHeaders(404,-1);return;}
     String header=x.getRequestHeaders().getFirst("Authorization");long actor;String access;
     if(("Bearer "+token).equals(header)||("Bearer "+revoked).equals(header)){

@@ -25,8 +25,14 @@ public class StudioConversationIngress {
     private StudioListingSubmissionExecution listingSubmission;
     @org.springframework.beans.factory.annotation.Autowired(required=false)
     void bindListingSubmission(StudioListingSubmissionExecution actual){listingSubmission=actual;}
+    private StudioConversationPresentation presentation;
+    @org.springframework.beans.factory.annotation.Autowired(required=false) void bindPresentation(StudioConversationPresentation value){presentation=value;}
     private StudioMarketingDraftService marketing;
     @org.springframework.beans.factory.annotation.Autowired(required=false) void bindMarketingDraft(StudioMarketingDraftService v){marketing=v;}
+    private StudioViewingHumanGoalSource humanViewing;
+    @org.springframework.beans.factory.annotation.Autowired(required=false) void bindViewingHumanGoal(StudioViewingHumanGoalSource source){humanViewing=source;}
+    private StudioTradeCurrentGoalSource tradeCurrent;
+    @org.springframework.beans.factory.annotation.Autowired(required=false) void bindTradeCurrent(StudioTradeCurrentGoalSource source){tradeCurrent=source;}
     private StudioViewingGoalSource viewing;
     @org.springframework.beans.factory.annotation.Autowired(required=false) void bindViewingGoal(StudioViewingGoalSource source){viewing=source;}
     private StudioInterviewExecution interview;
@@ -37,6 +43,15 @@ public class StudioConversationIngress {
     @org.springframework.beans.factory.annotation.Autowired(required=false) void bindRecommendation(StudioConversationRecommendationService source){recommendation=source;}
     private static boolean recommend(String goal){return StudioConversationRecommendationService.RECOMMEND.equals(goal)||StudioConversationRecommendationService.COMPARE.equals(goal);}
     private static boolean projectGoal(String goal,List<Map<String,Object>> refs){return StudioProjectMatchInput.GOAL.equals(goal)||recommend(goal)&&refs.stream().anyMatch(v->"BUYER_PROJECT_RELATION".equals(v.get("customerRefType")));}
+    // 这里只拦明确指向原工作稿却缺少可信目标的请求。文本匹配本身从不授予调用权限。
+    private static boolean explicitOriginalDraftAction(String text){
+        if(text==null)return false;
+        String prefix="(?:请(?:你)?(?:帮我)?|麻烦(?:你)?(?:帮我)?|帮我)?",draft="(?:选中的|这份|该|本次)(?:原)?营销(?:工作)?(?:草稿|稿件|工作稿)";
+        String action="(?:(?:保存|编辑并保存)"+draft+"|(?:将|把)?"+draft+"(?:提交审核|提交送审|送审)|(?:为|给)"+draft+"(?:申请发布|发起发布申请)"
+                +"|(?:将|把)?(?:选中的|该|这份)(?:原)?(?:生成)?营销(?:文案|产物)(?:保存到|保存为)(?:选中的|这套|该)(?:在售)?房源(?:的)?(?:营销)?(?:工作)?草稿"
+                +"|(?:为|给)(?:选中的|这套|该)(?:在售)?房源生成并保存营销(?:工作)?草稿)";
+        return text.strip().matches(prefix+action+"[。！!]?");
+    }
     record Request(String id,String text,String target,List<Map<String,Object>> refs,String hash){}
     // 不把常见访问凭据放进模型上下文或可见时间线。
     private String safeText(String value) {
@@ -93,12 +108,24 @@ public class StudioConversationIngress {
                     (r.refs.stream().anyMatch(ref->"INTERVIEW_SESSION".equals(ref.get("type")))||!StudioInterviewExecution.preparations(r.text).isEmpty()||StudioInterviewExecution.startInstruction(r.text)))
                 proposed=new StudioConversationIntentGraph.Decision(StudioConversationIntentGraph.Intent.CLARIFY,null,"请说明是准备候选题、发起新访谈，还是启动所选已确认题目的原场次。",null);
             boolean selectedDraft=r.refs.stream().anyMatch(ref->Set.of(StudioMarketingDraftService.TYPE,StudioMarketingDraftService.GENERATED_TYPE).contains(ref.get("type")));
-            if(StudioMarketingDraftService.isGoal(proposed.goalEvidence())||selectedDraft&&proposed.intent()==StudioConversationIntentGraph.Intent.NEW_WORK){
+            if(StudioMarketingDraftService.isGoal(proposed.goalEvidence())||(selectedDraft||explicitOriginalDraftAction(r.text))&&proposed.intent()==StudioConversationIntentGraph.Intent.NEW_WORK){
                 if(StudioMarketingDraftService.SAVE.equals(proposed.goalEvidence())&&r.refs.size()==1&&"LISTING".equals(r.refs.get(0).get("type")))
                     proposed=new StudioConversationIntentGraph.Decision(StudioConversationIntentGraph.Intent.CLARIFY,null,"请先在原营销入口生成文案，再选择本会话的原生成文案和房源保存。",null);
                 else if(!StudioMarketingDraftService.eligible(proposed.goalEvidence(),r.text,r.refs,safeRefs))
                     proposed=new StudioConversationIntentGraph.Decision(StudioConversationIntentGraph.Intent.CLARIFY,null,"请明确选择已生成文案及其房源，或选择原营销工作稿，说明保存、送审还是申请发布。",null);
                 else{if(marketing==null)throw StudioException.unavailable("原营销草稿入口未开放");marketing.requireAllowed(owner,proposed.goalEvidence());}
+            }
+            boolean selectedHumanViewing=r.refs.stream().anyMatch(ref->Set.of(StudioViewingHumanGoalSource.ACTUAL_TYPE,StudioViewingHumanGoalSource.FEEDBACK_TYPE).contains(ref.get("type")));
+            if(StudioViewingHumanGoalSource.isGoal(proposed.goalEvidence())||selectedHumanViewing&&proposed.intent()==StudioConversationIntentGraph.Intent.NEW_WORK){
+                if(!StudioViewingHumanGoalSource.eligible(proposed.goalEvidence(),r.text,r.refs,safeRefs))
+                    proposed=new StudioConversationIntentGraph.Decision(StudioConversationIntentGraph.Intent.CLARIFY,null,"请在原工作台选择一条带看或反馈来源，再明确要由本人登记实看或确认反馈。",null);
+                else{if(humanViewing==null)throw StudioException.unavailable("当前未接入原本人带看表单");humanViewing.requireAllowed(owner,proposed.goalEvidence(),safeRefs.get(0));}
+            }
+            boolean selectedTrade=r.refs.stream().anyMatch(ref->Set.of("SIGNING_REGISTRATION","TRANSFER_EVIDENCE").contains(ref.get("type")));
+            if(StudioTradeCurrentGoalSource.isGoal(proposed.goalEvidence())||selectedTrade&&proposed.intent()==StudioConversationIntentGraph.Intent.NEW_WORK){
+                if(!StudioTradeCurrentGoalSource.eligible(proposed.goalEvidence(),r.text,r.refs,safeRefs))
+                    proposed=new StudioConversationIntentGraph.Decision(StudioConversationIntentGraph.Intent.CLARIFY,null,"请选择准确原单及当前版本再核对；查询不能代为签约、提交材料或确认过户。",null);
+                else{if(tradeCurrent==null)throw StudioException.unavailable("当前未接入原交易状态查询");tradeCurrent.requireAllowed(owner,proposed.goalEvidence());}
             }
             boolean selectedViewing=r.refs.stream().anyMatch(x->StudioViewingGoalSource.TYPE.equals(x.get("type")));
             if(StudioViewingGoalSource.isGoal(proposed.goalEvidence())||selectedViewing&&proposed.intent()==StudioConversationIntentGraph.Intent.NEW_WORK){
@@ -129,13 +156,22 @@ public class StudioConversationIngress {
                     "请在本次消息选择一个买方楼盘关系，并按原匹配条件提供：匹配房源，地区编码 XXXXXX，预算上限 N 元。其他偏好可在原工作台补充。",null);
                 else StudioProjectMatchInput.authorize(owner);
             }
+            // 只有显式打开原页面且有一条当前可读对象时才提示前端；导航自身不是业务工作。
+            Map<String,Object> opening=null;
+            if(r.target==null&&StudioConversationPresentation.explicit(r.text)){
+                if(presentation!=null)opening=presentation.listing(owner,r.id,safeRefs);
+                proposed=new StudioConversationIntentGraph.Decision(opening==null?StudioConversationIntentGraph.Intent.CLARIFY:StudioConversationIntentGraph.Intent.CHAT,null,
+                    opening==null?"未核实可打开的原房源详情，请在房源工作台中明确选择当前可见的一套。":"已定位原房源详情，本次仅查看，不办理业务。",null);
+            }
+            final var hint=opening;
             final var decision=proposed;
             return db.transaction(()->{
                 conversations.requireConversation(owner,cid,true);
                 var row=locked(owner,cid,r.id);if(row.get("result_json")!=null)return json.read(json.text(row.get("result_json")));
                 if(!Objects.equals(row.get("lease_id"),claim.lease)||json.number(row.get("expires_ms"))<System.currentTimeMillis())throw StudioException.conflict("REQUEST_IN_PROGRESS","原请求需重试读取");
                 reauthorize.run();
-                var receipt=apply(owner,cid,r,labels,decision,safeRefs);
+                // 原实看用本人确认的实际时间。选中临客和房源不证明已看，不把私有选择传给模型或当成记忆锚。
+                var receipt=apply(owner,cid,r,labels,decision,selectedHumanViewing?List.of():safeRefs);
                 // 新工作按原指令冻结目标清单；模型给出目标类别，本次真实领域读取给出各自回执，两者不可替代。
                 if(decision.intent()==StudioConversationIntentGraph.Intent.NEW_WORK && "NEW_WORK".equals(receipt.get("intent"))
                         && "MANAGED_LISTING_STATUS".equals(decision.goalEvidence()) && !safeRefs.isEmpty()){
@@ -149,6 +185,10 @@ public class StudioConversationIngress {
                     StudioProjectMatchGoalSource.record(db,json,owner,cid,r.id,receipt,safeRefs.get(0));
                 if(StudioMarketingDraftService.isGoal(decision.goalEvidence())&&"NEW_WORK".equals(receipt.get("intent")))
                     marketing.register(owner,cid,receipt,decision.goalEvidence(),safeRefs);
+                if(StudioViewingHumanGoalSource.isGoal(decision.goalEvidence())&&"NEW_WORK".equals(receipt.get("intent")))
+                    humanViewing.register(owner,cid,r.id,receipt,decision.goalEvidence(),safeRefs.get(0));
+                if(StudioTradeCurrentGoalSource.isGoal(decision.goalEvidence())&&"NEW_WORK".equals(receipt.get("intent")))
+                    tradeCurrent.register(owner,cid,r.id,receipt,decision.goalEvidence(),safeRefs);
                 if(StudioViewingGoalSource.isGoal(decision.goalEvidence())&&"NEW_WORK".equals(receipt.get("intent")))
                     viewing.register(owner,cid,r.id,receipt,decision.goalEvidence(),safeRefs.get(0));
                 if(StudioInterviewExecution.goal(decision.goalEvidence())&&"NEW_WORK".equals(receipt.get("intent")))
@@ -158,10 +198,13 @@ public class StudioConversationIngress {
                 if(recommend(decision.goalEvidence())&&"NEW_WORK".equals(receipt.get("intent")))
                     recommendation.register(owner,cid,receipt,decision.goalEvidence());
                 // 明确给出的复盘事项号仍是待核输入；真人原 prepare 才核实，不混入业务真源锚。
-                if(!reviewInput&&r.refs.size()==safeRefs.size())for(int i=0;i<r.refs.size();i++)anchors.remember(owner,cid,r.id,r.refs.get(i),safeRefs.get(i));
+                if(!reviewInput&&!selectedHumanViewing&&r.refs.size()==safeRefs.size())for(int i=0;i<r.refs.size();i++)anchors.remember(owner,cid,r.id,r.refs.get(i),safeRefs.get(i));
                 // 任何业务写入、消息和回执同事务落账；模型超时或授权撤回不能消费该请求。
                 reauthorize.run();int done=db.update("UPDATE studio_v3_receipt SET result_json=? WHERE owner_id=? AND conversation_id=? AND request_id=? AND lease_id=? AND result_json IS NULL",json.write(receipt),owner,cid,r.id,claim.lease);
-                if(done!=1)throw StudioException.conflict("COMMAND_CONFLICT","请求回执已变化");return receipt;
+                if(done!=1)throw StudioException.conflict("COMMAND_CONFLICT","请求回执已变化");
+                // 工作事实与回执照常持久化；即时打开提示不持久化，重试/恢复不抢占当前界面。
+                if(hint!=null){var immediate=new LinkedHashMap<>(receipt);immediate.put("presentation",hint);return immediate;}
+                return receipt;
             });
         }catch(RuntimeException failed){
             db.update("UPDATE studio_v3_receipt SET expires_ms=0 WHERE owner_id=? AND conversation_id=? AND request_id=? AND lease_id=? AND result_json IS NULL",owner,cid,r.id,claim.lease);throw failed;

@@ -24,6 +24,8 @@ OUT="$(cd "$OUT" && pwd)"
 JAVA="${JAVA_HOME:+$JAVA_HOME/bin/}java"
 printf '原 SDK 初始化后，本轮 ready 文件：%s/ready.json
 ' "$OUT"
+CLOSURE=()
+if [[ "${BK_V3_CUSTOMER_CLOSURE:-0}" == "1" ]];then CLOSURE=(-DstudioCustomerClosure.loopback=true);fi
 cd "$BUILD/worktree/customer-service"
 cat > "$BUILD/CustomerNativeMatchRunner.java" <<'JAVA'
 import org.junit.platform.engine.discovery.DiscoverySelectors;
@@ -46,6 +48,6 @@ class CustomerNativeMatchRunner {
  }
 }
 JAVA
-"$JAVA" -Xmx600m -XX:ActiveProcessorCount=2 -javaagent:"$BB" -DstudioCustomerMatch.loopback=true \
+"$JAVA" -Xmx600m -XX:ActiveProcessorCount=2 -javaagent:"$BB" -DstudioCustomerMatch.loopback=true "${CLOSURE[@]}" \
     "-DstudioCustomerMatch.fixture=$OUT" "-Dmaven.multiModuleProjectDirectory=$BUILD/worktree" \
     -cp "$BUILD/classes:$CP" "$BUILD/CustomerNativeMatchRunner.java"

@@ -60,6 +60,7 @@ class CustomerTemporaryActualViewingTest {
     private JdbcTemplate jdbc;
     private KeyPair keys;
     private MockMvc mvc;
+    private StudioViewingHumanTestSupport studioHuman;
     private final ViewingFeedbackTestClock feedbackClock = new ViewingFeedbackTestClock();
     private volatile ListingDirectActualViewingRpcService source;
 
@@ -123,6 +124,7 @@ class CustomerTemporaryActualViewingTest {
         feedback.addAdvice(new TransactionInterceptor(manager, new AnnotationTransactionAttributeSource()));
         var filter = new AuthzIngressFilter("/customers", "customer-service", AuthzContract.MAX_BODY_BYTES,
                 Map.of("f", ServiceIdentityCrypto.encodePublicKey(keys.getPublic())));
+        studioHuman=new StudioViewingHumanTestSupport(keys,null,(CustomerTemporaryActualViewingService)proxy.getProxy(),(CustomerActualViewingFeedbackService)feedback.getProxy());
         mvc = MockMvcBuilders.standaloneSetup(new CustomerTemporaryActualViewingController(
                         (CustomerTemporaryActualViewingService) proxy.getProxy()),
                         new CustomerTemporaryActualViewingFeedbackController((CustomerActualViewingFeedbackService) feedback.getProxy()),
@@ -135,6 +137,31 @@ class CustomerTemporaryActualViewingTest {
 
     @AfterEach
     void close() { if (database != null) database.shutdown(); }
+
+    @Test
+    void studioTemporaryRegistrationAndFeedbackNeverPromotePendingReferenceOrAnotherKey()throws Exception{
+        var ref=new com.bkanent.common.viewing.StudioViewingHuman.Ref(com.bkanent.common.viewing.StudioViewingHuman.Mode.ACTUAL,
+            com.bkanent.common.viewing.StudioViewingHuman.Source.TEMPORARY,OWN,"11",11);
+        var rights=List.of(CustomerActualViewingService.READ,WRITE,TEMP,"listing.read",CONFIRM);
+        String key="v3-actual-"+"1".repeat(64),feedbackKey="v3-feedback-"+"2".repeat(64);
+        var pending=studioHuman.read(ref,5L,null,null,null,21,41,rights);
+        assertThat(pending.sourceVerified()).isFalse();assertThat(pending.occurredAtMs()).isNull();assertThat(pending.receiptId()).isNull();
+        var saved=data(mvc.perform(signed("POST",path(OWN),command(key,item(11,5,EARLIER)),21,41,WRITES)).andExpect(status().isOk()).andReturn());
+        var same=studioHuman.read(ref,5L,11L,"5",key,21,41,rights);
+        assertThat(same.sourceVerified()).isTrue();assertThat(same.receiptId()).isEqualTo(saved.path("tripId").asText());assertThat(same.occurredAtMs()).isEqualTo(EARLIER.toEpochMilli());
+        assertThat(studioHuman.read(ref,5L,11L,"5","v3-actual-"+"3".repeat(64),21,41,rights).receiptId()).isNull();
+        org.junit.jupiter.api.Assertions.assertThrows(RagException.class,()->studioHuman.read(ref,6L,11L,"6",key,21,41,rights));
+        var feedback=new com.bkanent.common.viewing.StudioViewingHuman.Ref(com.bkanent.common.viewing.StudioViewingHuman.Mode.FEEDBACK,ref.source(),OWN,same.receiptId(),11);
+        var before=studioHuman.read(feedback,0L,null,null,null,21,41,rights);
+        assertThat(before.canSubmit()).isTrue();assertThat(before.receiptId()).isNull();
+        var submitted=data(mvc.perform(signed("POST",feedbackPath(OWN,same.receiptId(),11),
+            json.writeValueAsString(Map.of("requestId",feedbackKey,"expectedVersion",0,"confirmed",true,"concerns","真实反馈")),21,41,FEEDBACK))
+            .andExpect(status().isOk()).andReturn());
+        var after=studioHuman.read(feedback,0L,11L,"0",feedbackKey,21,41,rights);
+        assertThat(after.receiptId()).isEqualTo(submitted.path("revisionId").asText());assertThat(after.receiptVersion()).isEqualTo(1L);
+        org.junit.jupiter.api.Assertions.assertThrows(RagException.class,()->studioHuman.read(feedback,0L,11L,"0",feedbackKey,22,42,rights));
+        org.junit.jupiter.api.Assertions.assertThrows(RagException.class,()->studioHuman.read(feedback,0L,11L,"0",feedbackKey,21,41,List.of(CustomerActualViewingService.READ,CONFIRM)));
+    }
 
     @Test
     void precheckUsesExactSignedSourceAndNeverCreatesViewing() throws Exception {

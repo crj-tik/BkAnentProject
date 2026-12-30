@@ -21,5 +21,12 @@ PY
 OUT="${BK_V3_HTTP_FIXTURE_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/bk-v3-listing-http.XXXXXXXX")}";OUT="$(cd "$OUT" && pwd)"
 JAVA="${JAVA_HOME:+$JAVA_HOME/bin/}java"
 printf '本轮 ready 文件：%s/ready.json\n' "$OUT"
+GRAPH=()
+case "${BK_V3_LISTING_GRAPH_MODE:-}" in
+  "") ;;
+  gate|direct) GRAPH=(-DbkListingGraph.enabled=true) ;;
+  governance) GRAPH=(-DbkListingGraph.enabled=true -DbkListingGraph.governance=true) ;;
+  *) echo "未知 Supervisor 图联验模式" >&2;exit 1 ;;
+esac
 cd "$BUILD/worktree/agent-service"
-"$JAVA" -Xmx384m -XX:ActiveProcessorCount=2 -javaagent:"$BB" -Dmaven.multiModuleProjectDirectory="$BUILD/worktree" -cp "$BUILD/classes:$CP" com.bkanent.agent.studio.NativeListingMain "$OUT" "$BUILD/worktree"
+"$JAVA" -Xmx384m -XX:ActiveProcessorCount=2 -javaagent:"$BB" "${GRAPH[@]}" -Dmaven.multiModuleProjectDirectory="$BUILD/worktree" -cp "$BUILD/classes:$CP" com.bkanent.agent.studio.NativeListingMain "$OUT" "$BUILD/worktree"

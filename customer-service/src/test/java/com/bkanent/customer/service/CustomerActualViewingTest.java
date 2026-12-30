@@ -49,6 +49,7 @@ class CustomerActualViewingTest {
     private JdbcTemplate jdbc;
     private KeyPair keys;
     private MockMvc mvc;
+    private StudioViewingHumanTestSupport studioHuman;
     private final ViewingFeedbackTestClock feedbackClock = new ViewingFeedbackTestClock();
     private volatile ListingActualViewingRpcService listingSource;
     private static final String KEY = "customer-read-current";
@@ -116,6 +117,7 @@ class CustomerActualViewingTest {
         var feedback = new ProxyFactory(new CustomerActualViewingFeedbackService(jdbc,feedbackClock));
         feedback.addAdvice(new TransactionInterceptor(manager, new AnnotationTransactionAttributeSource()));
         keys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        studioHuman=new StudioViewingHumanTestSupport(keys,(CustomerActualViewingService)proxy.getProxy(),null,(CustomerActualViewingFeedbackService)feedback.getProxy());
         var filter = new AuthzIngressFilter("/customers", SERVICE, AuthzContract.MAX_BODY_BYTES,
                 Map.of("f", ServiceIdentityCrypto.encodePublicKey(keys.getPublic())));
         mvc = MockMvcBuilders.standaloneSetup(new CustomerActualViewingController((CustomerActualViewingService) proxy.getProxy()),
@@ -129,6 +131,34 @@ class CustomerActualViewingTest {
     @AfterEach
     void tearDown() {
         if (database != null) database.shutdown();
+    }
+
+    @Test
+    void studioFormalActualAndFeedbackRequireOwnExactOriginalRequestReceipts()throws Exception{
+        var ref=new com.bkanent.common.viewing.StudioViewingHuman.Ref(com.bkanent.common.viewing.StudioViewingHuman.Mode.ACTUAL,
+            com.bkanent.common.viewing.StudioViewingHuman.Source.FORMAL,"9","111",0);
+        String key="v3-actual-"+"a".repeat(64),feedbackKey="v3-feedback-"+"b".repeat(64);
+        var rights=List.of(READ,WRITE,CONFIRM);
+        var pending=studioHuman.read(ref,null,null,null,null,21,41,rights);
+        assertThat(pending.listingId()).isEqualTo(77);assertThat(pending.sourceVersion()).isEqualTo("3");
+        assertThat(pending.receiptId()).isNull();assertThat(pending.occurredAtMs()).isNull();
+        var saved=data(mvc.perform(signed("POST",PATH,payload(key,"111"),21,41,WRITE)).andExpect(status().isOk()).andReturn());
+        var same=studioHuman.read(ref,null,77L,"3",key,21,41,rights);
+        assertThat(same.receiptId()).isEqualTo(saved.path("tripId").asText());
+        assertThat(same.occurredAtMs()).isEqualTo(Instant.parse("2026-12-01T09:00:00Z").toEpochMilli());
+        assertThat(studioHuman.read(ref,null,77L,"3","v3-actual-"+"c".repeat(64),21,41,rights).receiptId()).isNull();
+        var different=new com.bkanent.common.viewing.StudioViewingHuman.Ref(ref.mode(),ref.source(),"9","112",0);
+        org.junit.jupiter.api.Assertions.assertThrows(RagException.class,()->studioHuman.read(different,null,88L,"4",key,21,41,rights));
+        org.junit.jupiter.api.Assertions.assertThrows(RagException.class,()->studioHuman.read(ref,null,77L,"3",key,22,42,rights));
+        var feedback=new com.bkanent.common.viewing.StudioViewingHuman.Ref(com.bkanent.common.viewing.StudioViewingHuman.Mode.FEEDBACK,ref.source(),"9",same.receiptId(),77);
+        var before=studioHuman.read(feedback,0L,null,null,null,21,41,rights);
+        assertThat(before.canSubmit()).isTrue();assertThat(before.receiptId()).isNull();
+        var posted=data(mvc.perform(signed("POST",feedbackPath(same.receiptId(),77),feedback(feedbackKey,0,"本人实际顾虑"),21,41,CONFIRM))
+            .andExpect(status().isOk()).andReturn());
+        var confirmed=studioHuman.read(feedback,0L,77L,"0",feedbackKey,21,41,rights);
+        assertThat(confirmed.receiptId()).isEqualTo(posted.path("revisionId").asText());assertThat(confirmed.receiptVersion()).isEqualTo(1L);
+        org.junit.jupiter.api.Assertions.assertThrows(RagException.class,()->studioHuman.read(feedback,0L,77L,"0","v3-feedback-"+"c".repeat(64),21,41,rights));
+        org.junit.jupiter.api.Assertions.assertThrows(RagException.class,()->studioHuman.read(feedback,0L,77L,"0",feedbackKey,21,41,List.of(CONFIRM)));
     }
 
     @Test

@@ -55,6 +55,12 @@ public class SupervisorToolLoopGraph {
     private com.bkanent.agent.studio.StudioMarketingDraftService studioMarketing;
     @org.springframework.beans.factory.annotation.Autowired(required=false)
     public void bindStudioMarketing(com.bkanent.agent.studio.StudioMarketingDraftService source){studioMarketing=source;}
+    private com.bkanent.agent.studio.StudioViewingHumanGoalSource studioHumanViewing;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    public void bindStudioViewingHuman(com.bkanent.agent.studio.StudioViewingHumanGoalSource source){studioHumanViewing=source;}
+    private com.bkanent.agent.studio.StudioTradeCurrentGoalSource studioTrade;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    public void bindStudioTradeCurrent(com.bkanent.agent.studio.StudioTradeCurrentGoalSource source){studioTrade=source;}
     private com.bkanent.agent.studio.StudioViewingGoalSource studioViewing;
     @org.springframework.beans.factory.annotation.Autowired(required=false)
     public void bindStudioViewing(com.bkanent.agent.studio.StudioViewingGoalSource source){studioViewing=source;}
@@ -245,7 +251,7 @@ public class SupervisorToolLoopGraph {
         ToolLoopState state = stateOf(raw);
         if (!"RUNNING".equals(state.status)) return updates(state, "Model");
         // 已在入口完成的精确核对与必须真人办理的原操作不交给通用工具循环；进展从现行业务记录回读。
-        if((studioReview!=null&&studioReview.admitted(state))||(studioCustomerRead!=null&&studioCustomerRead.admitted(state))||(studioViewing!=null&&studioViewing.admitted(state))||(studioMarketing!=null&&studioMarketing.originalActionOnly(state))){
+        if((studioReview!=null&&studioReview.admitted(state))||(studioCustomerRead!=null&&studioCustomerRead.admitted(state))||(studioHumanViewing!=null&&studioHumanViewing.admitted(state))||(studioTrade!=null&&studioTrade.admitted(state))||(studioViewing!=null&&studioViewing.admitted(state))||(studioMarketing!=null&&studioMarketing.originalActionOnly(state))){
             state.pendingCalls.clear();state.finalAnswer="请查看原业务核验结果。";return updates(state,"Model");
         }
         if (state.rounds > 0 && !checkReplanningAuthorization(state)) return updates(state, "Model");
@@ -739,6 +745,14 @@ public class SupervisorToolLoopGraph {
             String real=studioMarketing.actualCompletion(state);
             state.finalAnswer=real==null?"请在原营销工作稿办理本次操作。尚无本工作原命令回执，未确认保存、获审或发布。":real;
         }
+        if("RUNNING".equals(state.status)&&studioHumanViewing!=null&&studioHumanViewing.admitted(state)){
+            state.finalAnswer="请本人在原表单登记真实发生时间或确认反馈；办理结果以本工作已核实的原回执为准。";
+        }
+        if("RUNNING".equals(state.status)&&studioTrade!=null&&studioTrade.admitted(state)){
+            String verified=studioTrade.actualCompletion(state);
+            if(verified==null)fail(state,"TRADE_CURRENT_NOT_CONFIRMED","原单当前状态未能核实，未办理交易。");
+            else state.finalAnswer=verified;
+        }
         if("RUNNING".equals(state.status)&&studioViewing!=null&&studioViewing.admitted(state)){
             String real=studioViewing.actualCompletion(state);
             state.finalAnswer=real==null?"尚未取得本单原回执。若目标是取消，请在原预约由本人填写原因并确认。":real;
@@ -893,7 +907,7 @@ public class SupervisorToolLoopGraph {
         catch (Exception exception) { throw new IllegalArgumentException("TOOL_ARGUMENTS_INVALID", exception); }
     }
     private Map<String, SupervisorCapability> available(ToolLoopState state) {
-        if((studioReview!=null&&studioReview.admitted(state))||(studioViewing!=null&&studioViewing.admitted(state))||(studioMarketing!=null&&studioMarketing.originalActionOnly(state)))return Map.of();
+        if((studioReview!=null&&studioReview.admitted(state))||(studioHumanViewing!=null&&studioHumanViewing.admitted(state))||(studioTrade!=null&&studioTrade.admitted(state))||(studioViewing!=null&&studioViewing.admitted(state))||(studioMarketing!=null&&studioMarketing.originalActionOnly(state)))return Map.of();
         if(studioInterview!=null){var exact=studioInterview.capability(state);if(exact!=null)return Map.of(exact.capabilityId(),exact);}
         if(studioListing!=null){var exact=studioListing.capability(state);if(exact!=null)return Map.of(exact.capabilityId(),exact);}
         if (CustomerMatchRunProjection.requested(state.request) && customerMatch != null) {

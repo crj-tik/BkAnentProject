@@ -16,6 +16,12 @@ import com.bkanent.common.rag.RagContextAuthorizedMarketingCandidateCheckRequest
 
 /** User-authorized internal transport for the stable Listing source API. */
 public interface ListingBusinessSourceRpcService {
+    /** 签约/过户精确当前态。无写/历史回退；旧制品明确不可用。 */
+    default com.bkanent.common.listing.StudioTradeCurrentRef.Reply readStudioTradeCurrent(
+            com.bkanent.common.listing.StudioTradeCurrentRef.Request request,RagAuthEnvelope caller,AuthzResponse auth){
+        throw new com.bkanent.common.rag.RagException(com.bkanent.common.rag.RagErrorCode.DEPENDENCY_UNAVAILABLE);
+    }
+
     /** 精确重读当前用户该工作的原受理事实；不转发业主明细。 */
     default com.bkanent.common.listing.StudioListingApplicationReceipt.Reply readStudioListingApplicationReceipt(
             com.bkanent.common.listing.StudioListingApplicationReceipt.Request request, RagAuthEnvelope caller, AuthzResponse auth) {

@@ -25,3 +25,11 @@
 - 两个角色均从真实 Auth 测试库读取；工作/执行与独立单操作签发走真实权限仓库和签名。仅调用本轮测试数据，撤权通过原角色变更落账，不增加业务端点。UI 选择令牌仅用于隔离网关选择对应的既有实际测试身份。
 - read-only Work 与申请 Work 不合并；真实受理不代表已在售，只有原审核员单据成功才允许出现 ON_SALE。
 - ready 文件、密钥、日志、classes/、freeze/、classpath、Maven 缓存和测试数据**不入库**。保留复验源码、环境要求以及必要时的去密断言摘要即可。
+
+## 独立真实 Supervisor 图验收（不是上方受控 callback 的浏览器替代）
+
+默认 `gate` 保留候选产品自身的 requireApproval；脚本不修改产品上下文及权限，不绕开 Gate。模型只提议一次确切已授权工具；测试异步调度器在原 Work/Run 事务提交后，携带原 Auth 已持久签发的作用域调用真实 Runner。真实 Graph 执行 PrepareContext/Model/Dispatch/GuardCall/ApprovalGate，数据库保存原 checkpoint、工具调用、独立审批 claim 和事件审计。真实原 AgentController 的状态/审批接口接入相同网关和纯角色校验。若 Gate 等待，原申请/审核必须仍为零；他人/旧版本拒绝不得推进，原本人拒绝应由原恢复链终止，重放只读原决定。
+
+    scripts/acceptance/studio-v3-listing-chain/graph-smoke.sh
+
+当候选产品自身已明确采用确切目的直联时，可用 `BK_V3_LISTING_GRAPH_MODE=direct` 跑同一真实图直到 ExecuteTool、实际受理、原独立审核及 ON_SALE；未采用直联的候选应失败而非更改测试产品逻辑。显式治理审批测试用 `BK_V3_LISTING_GRAPH_MODE=governance` 安装原治理配置中的 a2a:listing-agent，仅等门禁并走真实拒绝，不解除治理。三个模式都由真实原状态/域行数与停机证据双重判定。仅模型、记忆、测试调度、隔离票据以及外部能力/Redis 不在本轮环境内；签名、绑定、图状态机、原审批、Listing/Customer 提供者及原表是真实代码。独立 H2/同 JVM 不代替目标 MySQL、网关、Redis 或 Dubbo 网络部署。

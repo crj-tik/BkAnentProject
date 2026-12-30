@@ -104,6 +104,16 @@ class StudioConversationIngressHttpTest {
         var cap=org.mockito.ArgumentCaptor.<List<Message>>captor();verify(f.model,atLeast(1)).call(cap.capture(),anyList());
         assertThat(cap.getAllValues()).allSatisfy(v->assertThat(v.get(1).getText()).doesNotContain("样例房源14","selection1"));
     }
+    @Test void versionedControllerPreservesEachOriginalAuthorizationStatusWithoutReturningObjectDetail()throws Exception{
+        var controller=new StudioConversationCommandController(f.identity,f.ingress);
+        var http=MockMvcBuilders.standaloneSetup(controller).setControllerAdvice(new StudioV3AuthorizationAdvice(),new StudioExceptionHandler()).build();
+        for(var code:com.bkanent.common.authz.AuthzErrorCode.values()){
+            org.mockito.Mockito.doThrow(new com.bkanent.common.authz.AuthzException(code)).when(f.identity).requireVersionedEntry();
+            http.perform(get(BASE+"/"+cid+"/receipts/nonexistent")).andExpect(status().is(code.httpStatus()))
+                .andExpect(jsonPath("$.code").value(code.name())).andExpect(jsonPath("$.data").doesNotExist());
+        }
+        assertThat(count("studio_work")).isZero();
+    }
     @Test void onlyCurrentConversationOriginalMarketingArtifactMayBeSelectedEvenForChat()throws Exception{
         var original=new StudioConversationIngress.RefAdapter(){
             public boolean accepts(String t){return "MARKETING_GENERATED_ARTIFACT".equals(t);}
@@ -132,6 +142,14 @@ class StudioConversationIngressHttpTest {
         }
         var result=payload(send(cid,Map.of("requestId","clarify-generation","content","为选中的房源生成并保存营销草稿","businessRefs",List.of(Map.of("type","LISTING","id","34","version",1)))));
         assertThat(result.path("intent").asText()).isEqualTo("CLARIFY");assertThat(count("studio_work")).isZero();verify(f.workflows,never()).submitWorkflow(any());
+    }
+    @Test void originalMarketingWriteWithoutSelectedOriginalNeverFallsBackToGenericTools()throws Exception{
+        f.choose("NEW_WORK",null);
+        for(String text:List.of("将选中的原营销工作稿送审","为选中的原营销工作稿申请发布","为选中的房源生成并保存营销草稿")){
+            var receipt=payload(send(cid,req("mkt-"+Integer.toUnsignedString(text.hashCode()),text)));
+            assertThat(receipt.get("intent").asText()).isEqualTo("CLARIFY");
+        }
+        assertThat(count("studio_work")).isZero();verify(f.workflows,never()).submitWorkflow(any());
     }
     @Test void stalledModelDoesNotBlockDifferentGoalAndSameKeyIsNotExecutedTwice()throws Exception{
         var entered=new CountDownLatch(1);var release=new CountDownLatch(1);

@@ -1047,6 +1047,7 @@ class CustomerMatchingA2aTest {
             JsonNode selectedProject;
             var latestProject=new java.util.concurrent.atomic.AtomicReference<JsonNode>();
             var latestReceipt=new java.util.concurrent.atomic.AtomicReference<JsonNode>();
+            var nativeClosureRequest=new java.util.concurrent.atomic.AtomicReference<ObjectNode>();
             if(Boolean.getBoolean("studioCustomerMatch.loopback")||Boolean.getBoolean("studioCustomerRef.composed")||Boolean.getBoolean("customer43.composed")||(Boolean.getBoolean("recommendation12.composed")||Boolean.getBoolean("recommendation13.composed"))){
                 var captured=new java.util.concurrent.atomic.AtomicReference<JsonNode>();
                 var runAndSession=new String[2];
@@ -1059,7 +1060,25 @@ class CustomerMatchingA2aTest {
                         captured.set(result);return result;
                     }catch(Exception e){throw new IllegalStateException(e);}
                 };
-                if(Boolean.getBoolean("studioCustomerMatch.loopback")){
+                if(Boolean.getBoolean("studioCustomerMatch.loopback")&&Boolean.getBoolean("studioCustomerClosure.loopback")){
+                    // 原 SDK 真实落档使用匹配原 run/session；测试 HTTP 网关仅签发隔离测试身份。
+                    java.util.function.Function<Map<String,Object>,JsonNode> finalizeSdk=call->{
+                        try{
+                            var req=(ObjectNode)call.get("request");
+                            assertEquals(runAndSession[0],req.path("workflowId").textValue());assertEquals(runAndSession[1],call.get("sessionId"));
+                            var result=sendOriginal(official,authority,agent,req,"customer.update.own",false,runAndSession[1],(String)call.get("taskId"));
+                            if("SUCCEEDED".equals(result.path("status").asText()))nativeClosureRequest.compareAndSet(null,req.deepCopy());
+                            return result;
+                        }catch(Exception failure){throw new IllegalStateException(failure);}
+                    };
+                    Class.forName("com.bkanent.agent.studio.NativeCustomerProjectMatchMain").getMethod("verify",
+                        com.bkanent.common.rpc.CustomerStudioReferenceRpcService.class,java.util.function.Supplier.class,
+                        KeyPair.class,KeyPair.class,java.util.function.Function.class,String.class,
+                        com.bkanent.customer.service.CustomerBuyerProjectRelationService.class,
+                        com.bkanent.customer.a2a.CustomerMatchRecordService.class,JdbcTemplate.class,
+                        CustomerDemandRuntimeService.class,java.util.function.Function.class)
+                        .invoke(null,refRpc,refCurrent,authority,agent,actualProjectSdk,refSecret,relations,records,jdbc,runtimeProxy,finalizeSdk);
+                }else if(Boolean.getBoolean("studioCustomerMatch.loopback")){
                     Class.forName("com.bkanent.agent.studio.NativeCustomerProjectMatchMain").getMethod("verify",
                         com.bkanent.common.rpc.CustomerStudioReferenceRpcService.class,java.util.function.Supplier.class,
                         KeyPair.class,KeyPair.class,java.util.function.Function.class,String.class,
@@ -1116,6 +1135,28 @@ class CustomerMatchingA2aTest {
                 }
                 assertEquals(1,jdbc.queryForObject("SELECT COUNT(*) FROM customer_match_record WHERE run_id=? AND session_id=?",
                     Integer.class,storedProjectRun,storedProjectSession));
+                if(Boolean.getBoolean("studioCustomerClosure.loopback")){
+                    assertEquals(1,jdbc.queryForObject("SELECT COUNT(*) FROM customer_demand_commit_receipt WHERE source_run_id=? AND session_id=?",
+                        Integer.class,storedProjectRun,storedProjectSession));
+                    var originalClosure=java.util.Objects.requireNonNull(nativeClosureRequest.get());
+                    // 网关受控撤权之外，实际项目转交后让原SDK用本人原档更新权限重放旧结束，仍须由原 Customer 关系拒绝。
+                    com.bkanent.customer.service.CustomerBuyerProjectRelationService.View otherBefore;
+                    try(var current=recordReadScope(authority,"123",41,50,viewScope)){otherBefore=relations.get(101);}
+                    try(var delegate=recordReadScope(authority,"199",99,50,transferOps)){
+                        var current=relations.get(100);relations.transfer(100,new com.bkanent.customer.service.CustomerBuyerProjectRelationService.Command(
+                            "native-closure-project-transfer",Long.parseLong(current.relationVersion()),current.bindingRef(),124));
+                    }
+                    var deniedClosure=sendOriginal(official,authority,agent,originalClosure,"customer.update.own",false,storedProjectSession,"native-closure-replay-after-transfer");
+                    assertEquals("FAILED",deniedClosure.path("status").asText());assertEquals("PERMISSION_DENIED",deniedClosure.at("/payload/code").asText());
+                    try(var own=recordReadScope(authority,"123",41,50,viewScope)){assertEquals(otherBefore,relations.get(101));}
+                    assertEquals(1,jdbc.queryForObject("SELECT COUNT(*) FROM customer_demand_commit_receipt WHERE source_run_id=? AND session_id=?",
+                        Integer.class,storedProjectRun,storedProjectSession));
+                    var evidence=Path.of(System.getProperty("studioCustomerMatch.fixture"),"evidence.json");
+                    if(Files.isRegularFile(evidence)){
+                        var witness=(ObjectNode)json.readTree(Files.readString(evidence));witness.put("projectTransferReplay","PERMISSION_DENIED");witness.put("otherProjectUnchanged",true);
+                        Files.writeString(evidence,witness.toString());
+                    }
+                }
                 return;
             }
             if((Boolean.getBoolean("recommendation12.composed")||Boolean.getBoolean("recommendation13.composed"))){

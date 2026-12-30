@@ -21,6 +21,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.UUID;
 
 /** The initial write path accepts only previously verified Customer inquiry references, not arbitrary Listing IDs. */
@@ -238,6 +239,34 @@ public class CustomerActualViewingService {
     }
 
     @Transactional(readOnly = true)
+    /** 仅本人真实原询问及本工作原登记键。实际时间始终来自原登记结果。 */
+    public com.bkanent.common.viewing.StudioViewingHuman.Fact studioActual(com.bkanent.common.viewing.StudioViewingHuman.Request request){
+        var r=request.ref();long buyer=Long.parseLong(r.buyer()),inquiry=Long.parseLong(r.target());
+        AuthzRequestScope.requireOperation(READ);long actor=AuthzRequestScope.actorId(),broker=AuthzRequestScope.requireBrokerIdentity();
+        return transaction.execute(tx->{
+            requireFormalBuyer(authorizeBuyer(buyer,actor,broker,false));var receipt=request.actionRequestId()==null?null:findRequest(actor,request.actionRequestId(),false);
+            if(receipt!=null){
+                // 同原键必须只有指定真实询问的一套; 原时间/版本只认已落库实际查看事实。
+                if(receipt.buyerId()!=buyer||receipt.actor()!=actor||jdbc.queryForList(
+                        "SELECT broker_id FROM customer_actual_viewing_trip WHERE trip_id=? AND owner_user_id=?",Long.class,receipt.id(),actor).stream().noneMatch(x->x==broker))
+                    throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+                var trip=load(receipt);if(trip.items().size()!=1)throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+                var item=trip.items().get(0);
+                if(item.sourceInquiryId()!=inquiry||!Objects.equals(request.frozenListingId(),item.listingId())
+                        ||!Objects.equals(request.frozenSourceVersion(),item.checkedListingVersion()))throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+                AuthzRequestScope.requireOperation(READ);
+                return new com.bkanent.common.viewing.StudioViewingHuman.Fact(r,item.listingId(),item.checkedListingVersion(),true,false,
+                        item.occurredAt().toEpochMilli(),trip.tripId(),null);
+            }
+            var original=source(buyer,actor,broker,inquiry,false);
+            if(request.frozenListingId()!=null&&(!request.frozenListingId().equals(original.listingId())||!request.frozenSourceVersion().equals(original.version())))
+                throw new com.bkanent.common.rag.RagException(com.bkanent.common.rag.RagErrorCode.SOURCE_VERSION_CONFLICT);
+            AuthzRequestScope.requireOperation(READ);
+            return new com.bkanent.common.viewing.StudioViewingHuman.Fact(r,original.listingId(),original.version(),true,
+                AuthzRequestScope.hasOperation(WRITE),null,null,null);
+        });
+    }
+
     public Trip read(long buyerId, UUID tripId) {
         AuthzRequestScope.requireOperation(READ);
         long actor = AuthzRequestScope.actorId();

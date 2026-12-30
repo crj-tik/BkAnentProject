@@ -35,6 +35,14 @@ public class CustomerStudioReferenceRpcServiceImpl implements CustomerStudioRefe
         this.profiles=profiles;this.relations=relations;this.authority=authority;this.enabled=enabled;this.keyId=keyId;this.secret=secret;
     }
 
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private StudioCustomerViewingRead studioViewing;
+    @Override public com.bkanent.common.viewing.StudioViewingHuman.Reply readStudioViewingHuman(
+            com.bkanent.common.viewing.StudioViewingHuman.Request request,RagAuthEnvelope caller,AuthzResponse authorization){
+        if(studioViewing==null)throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+        return studioViewing.read(request,caller,authorization);
+    }
+
     @Override
     public Reply readStudioCustomerRef(Request req,RagAuthEnvelope caller,AuthzResponse auth){
         if(!enabled||!authority.isEnabled()||keyId==null||secret==null||secret.getBytes(StandardCharsets.UTF_8).length<32)

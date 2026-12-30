@@ -4846,4 +4846,44 @@ class ListingSigningRegistrationTest extends ListingRegistrationHttpFixture {
     }
 
     private long count(String table) { return value("SELECT COUNT(*) FROM listing_signing_" + table); }
+    /** V3 只读联合夹具：真实原签约登记、独立专项批准/原过户动作仍由原 HTTP 执行。 */
+    JsonNode studioRegisterCurrent() throws Exception {
+        reviewScope.setGrants(List.of());reviewScope.setQueueCompanyIds(java.util.Set.of(101L,102L));reviewScope.setApprovalEnabled(true);
+        transferScope.setGrants(List.of());transferScope.setQueueCompanyIds(java.util.Set.of(101L,102L));
+        transferScope.setTerminationEnabled(true);transferScope.setReturnEnabled(true);transferScope.setCompletionEnabled(true);
+        return submitForCompany("studio-trade-current");
+    }
+    JsonNode studioApproveCurrent(JsonNode registration) throws Exception {
+        var reviewer=Map.of("COMPANY",101L);
+        String detail=decisionPath(registration,"approve").replaceFirst("/approve$","");
+        var snapshot=accepted(signing.perform(signedAs(new byte[0],REVIEW,reviewer,detail,false,"775",HttpMethod.GET)).andExpect(status().isOk()).andReturn());
+        byte[] body=json.writeValueAsBytes(Map.of("requestId","studio-trade-approved","holdId",registration.path("holdId").asText(),
+                "expectedRegistrationRevision",snapshot.path("registrationRevision").asLong(),"expectedFactsRevision",snapshot.path("factsRevision").asLong(),
+                "versionDigest",snapshot.path("versionDigest").asText(),"reason","studio-test-original-approval"));
+        return accepted(signing.perform(signedAs(body,APPROVE,reviewer,decisionPath(registration,"approve"),false,"775",HttpMethod.POST))
+                .andExpect(status().isOk()).andReturn());
+    }
+    JsonNode studioSubmitMaterial(JsonNode registration,JsonNode approval) throws Exception {
+        return accepted(signing.perform(transfer(registration,approval,"studio-trade-material",0,"SYNTHETIC_PRIVATE_TRANSFER_TEXT","",
+                "2026-12-02T09:00:00Z","123",TRANSFER)).andExpect(status().isOk()).andReturn());
+    }
+    JsonNode studioReturnMaterial(JsonNode registration) throws Exception {
+        var identity=Map.of("COMPANY",101L);var detail=decisionPath(registration,"transfer-review/current");
+        var material=accepted(signing.perform(signedAs(new byte[0],TRANSFER_RETURN,identity,detail,false,"774",HttpMethod.GET)).andExpect(status().isOk()).andReturn());
+        return accepted(signing.perform(companyTransferDecision(registration,material,"studio-trade-return",identity,"774",TRANSFER_RETURN,"return"))
+                .andExpect(status().isOk()).andReturn());
+    }
+    JsonNode studioTerminateCurrent(JsonNode registration,JsonNode approval) throws Exception {
+        return accepted(signing.perform(companyTermination(registration,approval,"studio-trade-original-termination",Map.of("COMPANY",101L),"774",TERMINATE))
+                .andExpect(status().isOk()).andReturn());
+    }
+    JsonNode studioOwnSigningCurrent(JsonNode registration) throws Exception {return current(registration,OPS,false,"123");}
+    JsonNode studioOwnTransferCurrent(JsonNode registration) throws Exception {
+        return accepted(signing.perform(currentTransfer(registration,"123",TRANSFER)).andExpect(status().isOk()).andReturn());
+    }
+    ListingSigningCurrentVersionService studioSigningSource(){return signingVersionFixture;}
+    ListingTransferEvidenceService studioTransferSource(){return transferService;}
+    ListingTransferCompletionService studioReviewSource(){return transferCompletionFixture;}
+    MockMvc studioOriginalMvc(){return signing;}
+
 }

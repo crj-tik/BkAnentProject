@@ -72,6 +72,7 @@ public class StudioCustomerDemandClosureService {
     /** 同一已结束工作的显式重新开始，只从原冻结事件提取可信业务引用，不携历史材料。 */
     public Map<String,Object> reopenInput(String owner,String work,String priorRun,Map<String,Object> input){
         var last=latest(owner,work);var current=repository.work(owner,work,true);
+        StudioProjectDemandBoundary.requireNoDowngrade(studio,current);
         if(last==null||!"COMPLETED".equals(last.get("state"))||!priorRun.equals(last.get("source_run_id"))
                 ||!priorRun.equals(input.get("previousRunId"))||!last.get("closure_id").equals(input.get("closureId"))
                 ||!Set.of("previousRunId","closureId","criteria","clearFields").containsAll(input.keySet())
@@ -99,6 +100,7 @@ public class StudioCustomerDemandClosureService {
     /** 真实结束冲突后，本人明确选择当前正式版本；不是已完成结束，也不借旧用户材料。 */
     public Map<String,Object> rebaseInput(String owner,String work,String priorRun,Map<String,Object> input){
         var last=latest(owner,work);var current=repository.work(owner,work,true);
+        StudioProjectDemandBoundary.requireNoDowngrade(studio,current);
         if(last==null||!rebaseAvailable(owner,work,priorRun)||!priorRun.equals(input.get("previousRunId"))
                 ||!last.get("closure_id").equals(input.get("closureId"))
                 ||!Set.of("previousRunId","closureId","currentDemandVersion","criteria","clearFields").containsAll(input.keySet())
@@ -215,7 +217,16 @@ public class StudioCustomerDemandClosureService {
                 ||studio.number(body.get("expectedContextRevision"))!=studio.number(current.get("context_revision"))
                 ||studio.number(row.get("context_revision"))!=studio.number(current.get("context_revision"))
                 ||accepted(work)!=studio.number(row.get("accepted_message_sequence")))throw conflict();
-        return event(row);
+        var event=event(row);verifyOriginalProject(current,event);
+        return event;
+    }
+    private void verifyOriginalProject(Map<String,Object> row,Event event){
+        if(!StudioProjectDemandBoundary.marked(studio,row))return;
+        var original=orchestration.originalRequest(event.run());
+        if(original==null||original.context()==null||!event.owner().equals(original.userId())||!event.session().equals(original.sessionId())
+                ||!event.work().equals(original.context().get("workId"))
+                ||!event.payload().path("customerId").asText().equals(original.context().get("customerId")))throw conflict();
+        StudioProjectDemandBoundary.requireOriginal(studio,row,event.run(),original);
     }
     private Event reserve(String owner,String work,Map<String,Object> body,String request,String hash,StudioWorkspaceService works){
         var row=repository.work(owner,work,true);
@@ -228,6 +239,7 @@ public class StudioCustomerDemandClosureService {
             var refs=studio.objects(studio.read(studio.text(row.get("context_json"))).get("refs")).stream()
                     .filter(ref->"customer".equals(ref.get("type"))).toList();
             if(refs.size()!=1||!studio.text(refs.get(0).get("id")).equals(prior.payload().path("customerId").textValue()))throw conflict();
+            verifyOriginalProject(row,prior);
             return prior;
         }
         if(recorded!=null)throw conflict();
@@ -253,6 +265,7 @@ public class StudioCustomerDemandClosureService {
         if(!owner.equals(original.userId())||!session.equals(original.sessionId())
                 ||!work.equals(original.context().get("workId"))||!CustomerMatchRunProjection.requested(original)
                 ||refs.size()!=1||!studio.text(refs.get(0).get("id")).equals(original.context().get("customerId")))throw conflict();
+        StudioProjectDemandBoundary.requireOriginal(studio,row,run,original);
         long sequence=accepted(work);if(sequence<1)throw conflict();
         String closure=id(owner+":"+work+":"+request);
         var payload=json.createObjectNode().put("customerId",studio.text(refs.get(0).get("id"))).put("closureId",closure)

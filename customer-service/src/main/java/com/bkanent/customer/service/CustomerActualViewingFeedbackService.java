@@ -41,6 +41,30 @@ public class CustomerActualViewingFeedbackService {
         this.clock = clock;
     }
 
+    /** 当前实看详情和本人确切原反馈修订；不输出用户评价内容，不替本人确认。 */
+    @Transactional(readOnly=true,isolation=org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
+    public com.bkanent.common.viewing.StudioViewingHuman.Fact studioFeedback(com.bkanent.common.viewing.StudioViewingHuman.Request request){
+        var r=request.ref();var caller=caller(CustomerActualViewingService.READ);
+        Source source=Source.valueOf(r.source().name());UUID trip=UUID.fromString(r.target());long listing=r.listingId();
+        var original=source==Source.FORMAL?formal(Long.parseLong(r.buyer()),trip,listing,caller,false):temporary(UUID.fromString(r.buyer()),trip,listing,caller,false);
+        var receipt=request.actionRequestId()==null?null:byRequest(source,caller.actor(),request.actionRequestId(),false);
+        long expected=request.expectedVersion();
+        if(receipt!=null){
+            if(!trip.equals(receipt.trip())||listing!=receipt.listing()||receipt.version()!=expected+1
+                ||jdbc.queryForList("SELECT broker_id FROM "+source.table+" WHERE revision_id=? AND confirmed_by_user_id=?",Long.class,
+                    receipt.id().toString(),caller.actor()).stream().noneMatch(x->x==caller.broker()))throw conflict();
+            AuthzRequestScope.requireOperation(CustomerActualViewingService.READ);
+            return new com.bkanent.common.viewing.StudioViewingHuman.Fact(r,listing,Long.toString(expected),true,false,
+                original.occurredAt().toEpochMilli(),receipt.id().toString(),receipt.version());
+        }
+        var latest=latest(source,trip,listing);long actual=latest==null?0:latest.version();
+        if(actual!=expected)throw new com.bkanent.common.rag.RagException(com.bkanent.common.rag.RagErrorCode.SOURCE_VERSION_CONFLICT);
+        var edit=editability(source,original);
+        boolean available=edit.ratingAvailable()||edit.intentionAvailable()||edit.concernsAvailable();
+        AuthzRequestScope.requireOperation(CustomerActualViewingService.READ);
+        return new com.bkanent.common.viewing.StudioViewingHuman.Fact(r,listing,Long.toString(expected),true,available,original.occurredAt().toEpochMilli(),null,null);
+    }
+
     @Transactional(readOnly = true, isolation = org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
     public Feedback current(long buyer, UUID trip, long listing) {
         var caller = caller(CustomerActualViewingService.READ);

@@ -44,6 +44,8 @@ public final class NativeCustomerProjectMatchMain {
  static CustomerBuyerProjectRelationService relations;static CustomerMatchRecordService records;
  static CustomerAuthorizationProperties customerPolicy;static StudioCustomerReferenceAdapter adapter;
  static StudioConversationIngress ingress;static AuthPermissionRpcService account;
+ static com.bkanent.customer.a2a.CustomerDemandRuntimeService runtimes;
+ static StudioCommandService commands;static StudioArtifactsService artifacts;
  static final AtomicReference<SupervisorTaskRequest> dispatched=new AtomicReference<>();
  static final AtomicReference<SupervisorWorkflowView> original=new AtomicReference<>();
  static final AtomicReference<Throwable> failure=new AtomicReference<>();
@@ -61,16 +63,27 @@ public final class NativeCustomerProjectMatchMain {
     @Bean StudioConversationCommandController writes(StudioIdentity identity){return new StudioConversationCommandController(identity,ingress);}
     @Bean StudioConversationEventController events(StudioIdentity identity){return new StudioConversationEventController(identity,
         new StudioConversationEvents(f.db,f.json,f.conversations,f.queries,List.of(new StudioProjectMatchGoalSource(f.db,f.json,adapter,f.queries))));}
-    @Bean StudioController originalWorks(StudioIdentity identity){return new StudioController(identity,f.workspaces,null,null,null);}
+    @Bean StudioController originalWorks(StudioIdentity identity){return new StudioController(identity,f.workspaces,artifacts,null,commands);}
     @Bean StudioExceptionHandler se(){return new StudioExceptionHandler();}
     @Bean AuthzRestExceptionHandler ae(){return new AuthzRestExceptionHandler();}
     @Bean CustomerBuyerProjectRelationController projects(){return new CustomerBuyerProjectRelationController(relations);}
     @Bean CustomerMatchRecordController matchingRecords(){return new CustomerMatchRecordController(records);}
+    @Bean @Conditional(ClosureMode.class) CustomerDemandRuntimeController currentRuntime(){return new CustomerDemandRuntimeController(runtimes);}
  }
+ static final class ClosureMode implements org.springframework.context.annotation.Condition {
+    public boolean matches(org.springframework.context.annotation.ConditionContext c,org.springframework.core.type.AnnotatedTypeMetadata m){return Boolean.getBoolean("studioCustomerClosure.loopback");}
+ }
+
  /** Customer 现行 JUnit 真实 SDK fixture 调用此方法；sender 捕获原真实 Customer 结果，而非合成 JSON。 */
  public static void verify(CustomerStudioReferenceRpcService refRpc,Supplier<AuthzResponse> login,KeyPair authority,KeyPair agent,
         Function<Map<String,Object>,JsonNode> sender,String secret,CustomerBuyerProjectRelationService actualRelations,
         CustomerMatchRecordService actualRecords,JdbcTemplate customerJdbc)throws Exception{
+    verify(refRpc,login,authority,agent,sender,secret,actualRelations,actualRecords,customerJdbc,null,null);
+ }
+ public static void verify(CustomerStudioReferenceRpcService refRpc,Supplier<AuthzResponse> login,KeyPair authority,KeyPair agent,
+        Function<Map<String,Object>,JsonNode> sender,String secret,CustomerBuyerProjectRelationService actualRelations,
+        CustomerMatchRecordService actualRecords,JdbcTemplate customerJdbc,
+        com.bkanent.customer.a2a.CustomerDemandRuntimeService actualRuntime,Function<Map<String,Object>,JsonNode> finalizeSender)throws Exception{
     Path dir=Path.of(System.getProperty("studioCustomerMatch.fixture","")).toAbsolutePath();
     if(!Files.getPosixFilePermissions(dir).equals(PosixFilePermissions.fromString("rwx------"))||Files.isSymbolicLink(dir))
         throw new IllegalArgumentException("需要本人私有测试目录");
@@ -78,7 +91,7 @@ public final class NativeCustomerProjectMatchMain {
     gateway=new ReferenceGateway(authority,source.keyId(),secret,actor,124,broker,42,company,881,true);
     var keys=Map.of(source.keyId(),ServiceIdentityCrypto.encodePublicKey(authority.getPublic()));
     customerPolicy=new CustomerAuthorizationProperties();customerPolicy.setEnabled(true);customerPolicy.setAuthorityPublicKeys(keys);
-    relations=actualRelations;records=actualRecords;
+    relations=actualRelations;records=actualRecords;runtimes=actualRuntime;
     var beans=new DefaultListableBeanFactory();beans.registerSingleton("source",refRpc);
     adapter=new StudioCustomerReferenceAdapter(com.bkanent.common.customer.StudioCustomerRef.DEFAULT_KEY_ID,secret,
         beans.getBeanProvider(CustomerStudioReferenceRpcService.class));
@@ -99,12 +112,32 @@ public final class NativeCustomerProjectMatchMain {
     when(transport.exchangeCustomerMatch(anyString(),anyString(),any())).thenAnswer(i->
         sender.apply(Map.of("taskId",i.getArgument(0),"sessionId",i.getArgument(1),"request",i.getArgument(2))));
     var projection=new CustomerMatchRunProjection(transport,f.orchestration,f.mapper);
+    final OrchestrationStore originalStore;
+    if(finalizeSender!=null){
+        // 原命令读取真实持久原运行，而非模型/客户端提供的 customerId 或运行 ID。
+        Path root=Path.of(System.getProperty("maven.multiModuleProjectDirectory"));
+        for(String file:List.of("20261004_supervisor_orchestration.sql","20261227_studio_customer_demand_closure.sql"))
+            new org.springframework.jdbc.datasource.init.ResourceDatabasePopulator(new org.springframework.core.io.FileSystemResource(root.resolve("sql/migrations").resolve(file))).execute(f.ds);
+        originalStore=new OrchestrationStore(f.jdbc,f.mapper);
+        when(f.orchestration.originalRequest(anyString())).thenAnswer(i->originalStore.originalRequest(i.getArgument(0,String.class)));
+        f.workspaces.bindMatchRevisions(mock(CustomerMatchRevisionInputStore.class));
+        var closures=new StudioCustomerDemandClosureService(f.db,f.json,f.mapper,originalStore,f.queries,mock(AgentExecutionBindingCoordinator.class),transport);
+        f.workspaces.bindDemandClosures(closures);
+        artifacts=mock(StudioArtifactsService.class);
+        commands=new StudioCommandService(f.db,f.json,f.workspaces,artifacts,null);commands.bindDemandClosures(closures);
+        when(transport.exchangeCustomerDemandFinalize(anyString(),anyString(),any(),eq("customer.update.own"))).thenAnswer(i->{
+            // Agent Auth 签发和调度同原 native fixture 受控；Customer 的原 SDK 真实验证、角色、关系、事务及回执不替换。
+            var entry=AgentAuthorizationScope.current();entry.requireActor(Long.toString(actor));entry.session().requirePermission("customer.update.own");
+            return finalizeSender.apply(Map.of("taskId",i.getArgument(0),"sessionId",i.getArgument(1),"request",i.getArgument(2)));
+        });
+    }else originalStore=null;
     doAnswer(i->{
         SupervisorTaskRequest req=i.getArgument(0);var active=AgentAuthorizationScope.current();active.requireActor(req.userId());
         // 同一实际原入口已入 Work/Run 事务，提交后才模拟调度；唯一外部动作是原 Customer SDK 匹配。
         if(CustomerMatchRunProjection.requested(req)){
             if(!dispatched.compareAndSet(null,req))throw new IllegalStateException("本隔离用例只运行一次原匹配");
             AuthzResponse ingress=active.response();
+            if(originalStore!=null)originalStore.register(req.requestId(),req);
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization(){
                 @Override public void afterCommit(){worker.execute(()->{
                     try{
@@ -165,8 +198,14 @@ public final class NativeCustomerProjectMatchMain {
             SELECT record_id,run_id,session_id,actor_id,role_version FROM customer_match_record WHERE run_id=? AND session_id=?
             """,expected.requestId(),expected.sessionId());
         if(found.size()!=1)throw new IllegalStateException("原匹配记录不唯一");
-        var witness=Map.of("matchRows",found,"studioRunCount",f.jdbc.queryForObject("SELECT COUNT(*) FROM studio_run",Integer.class),
-                "goalCount",f.jdbc.queryForObject("SELECT COUNT(*) FROM studio_v3_customer_goal",Integer.class),"listingTransport","CONTROLLED_SIGNED_CANDIDATE_SOURCE");
+        var witness=new LinkedHashMap<String,Object>(Map.of("matchRows",found,"studioRunCount",f.jdbc.queryForObject("SELECT COUNT(*) FROM studio_run",Integer.class),
+                "goalCount",f.jdbc.queryForObject("SELECT COUNT(*) FROM studio_v3_customer_goal",Integer.class),"listingTransport","CONTROLLED_SIGNED_CANDIDATE_SOURCE"));
+        if(originalStore!=null){
+            witness.put("agentClosureRows",f.jdbc.queryForList("SELECT work_id,source_run_id,session_id,state,committed_demand_version FROM studio_customer_demand_closure"));
+            witness.put("domainClosureRows",customerJdbc.queryForList("SELECT customer_id,closure_id,source_run_id,session_id,baseline_version,demand_version FROM customer_demand_commit_receipt WHERE source_run_id=? AND session_id=?",expected.requestId(),expected.sessionId()));
+            witness.put("boundProject",customerJdbc.queryForList("SELECT b.relation_id,b.relation_version FROM customer_project_match_binding b JOIN customer_match_record r ON r.record_id=b.record_id WHERE r.run_id=? AND r.session_id=?",expected.requestId(),expected.sessionId()));
+            witness.put("originalRunCount",f.jdbc.queryForObject("SELECT COUNT(*) FROM agent_orchestration_run",Integer.class));
+        }
         Files.writeString(dir.resolve("evidence.json"),f.mapper.writeValueAsString(witness));
     }finally{Files.deleteIfExists(ready);gateway.close();worker.shutdownNow();tomcat.stop();tomcat.destroy();web.close();}
  }

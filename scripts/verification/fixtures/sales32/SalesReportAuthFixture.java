@@ -109,6 +109,10 @@ public final class SalesReportAuthFixture {
         var caller=properties.getTrustedCallers().get("review-scoped-agent");
         caller.setPermissionCodes(permissions);
     }
+    public void allowCustomerViewingFixtureIngress(){
+        var caller=properties.getTrustedCallers().get("sales32-gateway");var allowed=new LinkedHashSet<>(caller.getAudiences());
+        allowed.add("customer-service");caller.setAudiences(allowed);
+    }
     public String token(long actor){
         var account=new UserAccountEntity();account.setId(actor);account.setUsername("synthetic_"+actor);account.setRoleCode("UNKNOWN");account.setTenantCode("test");
         return tokens.issueAccessToken(account);

@@ -24,3 +24,7 @@ Java 17、Python 3、同一候选后端 checkout 中 Agent/Customer 的已成功
 另需中央同候选 CustomerMatchingA2aTest 成功报告。准备私有目录并启动 run-match.sh；原 SDK 初始化（包含完整原长链前置场景）可能耗时数分钟，勿提前报告匹配成功。浏览器依旧只访问原关系、V3 与精确原 Work/匹配记录 GET。固定本合成经办人 123/broker41/company50，原关系100、版本1，本轮明确输入：匹配房源，地区编码 440106，预算上限 100 万元。
 
 这轮使用 CustomerMatchingA2aTest 的实际 CustomerMatchingWorkflowHandler、SDK 签名机制、现存项目关系与 H2 持久化记录；候选 Listing 是原测试的受控签名真源替身，不声称目标 Listing 网络或线上检索。原 Agent ingress/work 真实，调度、模型和测试 Auth 为受控；原固定匹配投影调用真实 SDK，只有原真实 recordId 可以生成结果。浏览器完成后删除 ready，脚本需要原 SDK 回读同 run/session 实际记录与真实响应一致，且唯一持久化记录，才算本轮通过。所有原历史测试数据不开放给浏览器。
+
+### 同工作原明确结束：正式需求是客户源档级（不是楼盘级独立正式需求）
+
+`JAVA_HOME=/path/to/jdk17 scripts/acceptance/studio-v3-customer-reference/closure-smoke.sh` 在原首次匹配真实 SDK fixture 上增加现有 Work GET、Customer matching-runtime/closure-preview、`customer.demand.finalize` 原明确结束命令（六个原输入字段）。仍以现实的客户源档正式需求版本/行数为准，不引入新接口或第二次审批；同一指定楼盘的原匹配事实留存，其他楼盘历史不改，源档全档正式需求新版本可能使其他工作旧基线失效。V3 旧全档修订/重开/历史回退及换锚被拒，原暂未提供项目同一运行态修订；需要新项目条件时应明确重新选择。原只读/普通匹配模式保持不变。受控 Agent 调度、测试网关与签发，不是部署的真实 Auth/Redis/MQ；原 Customer SDK 的角色、关系、签名验证、数据提交及真实转交后同回执拒绝均使用原实际方法/H2。同壳浏览器可以使用 `BK_V3_CUSTOMER_CLOSURE=1` 启动原 run-match.sh，按相同 ready 格式完成真实原界面；不得复制试验凭据。

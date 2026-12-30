@@ -31,6 +31,7 @@ public final class NativeListingMain {
     static StudioManagedListingAdapter adapter;static AgentAuthorizationProperties policy;
     static AgentRagCredentialLeaseStore lease;static StudioListingSubmissionExecution execution;
     static final java.util.concurrent.ExecutorService worker=java.util.concurrent.Executors.newSingleThreadExecutor();
+    static ListingGraphRunFixture graph;
     static BoundRunFixture runs;static AuthPermissionRpcService account;static StudioConversationIntentGraph intents;
     @EnableWebMvc @Configuration(proxyBeanMethods=false)
     @Import(org.springframework.boot.autoconfigure.jackson.JacksonAutoConfiguration.class)
@@ -87,11 +88,12 @@ public final class NativeListingMain {
         Files.writeString(keyFile,"-----BEGIN PRIVATE KEY-----\n"+Base64.getEncoder().encodeToString(gateway.agentPair.getPrivate().getEncoded())+"\n-----END PRIVATE KEY-----\n");
         policy.setPrivateKeyPath(keyFile.toString());policy.setPublicKey(ServiceIdentityCrypto.encodePublicKey(gateway.agentPair.getPublic()));
         execution=new StudioListingSubmissionExecution(f.db,f.json,new StudioListingSubmissionTransport(policy,transport,beans.getBeanProvider(AuthAuthorizationRpcService.class),beans.getBeanProvider(ListingBusinessSourceRpcService.class),runs.store));
+        if(Boolean.getBoolean("bkListingGraph.enabled"))graph=new ListingGraphRunFixture(f,runs,verifier,policy,transport,repo);
         var tomcat=new Tomcat();tomcat.setBaseDir(dir.resolve("container").toString());tomcat.setPort(0);
         var conn=tomcat.getConnector();conn.setProperty("address","127.0.0.1");var ctx=tomcat.addContext("",dir.toString());
         filter(ctx,new AgentRagCredentialFilter(lease,policy,beans.getBeanProvider(AgentAuthorizationConsumer.class)),"agent","/agent/*");
         filter(ctx,new ListingAuthorizationIngressFilter(listing.policy),"listing","/listings/*");
-        var web=new AnnotationConfigWebApplicationContext();web.register(Routes.class);
+        var web=new AnnotationConfigWebApplicationContext();web.register(Routes.class);if(graph!=null)web.register(ListingGraphRunFixture.GraphRoutes.class);
         var servlet=Tomcat.addServlet(ctx,"mvc",new DispatcherServlet(web));servlet.setLoadOnStartup(1);ctx.addServletMappingDecoded("/","mvc");Path ready=dir.resolve("ready.json");
         try{tomcat.start();gateway.start("http://127.0.0.1:"+conn.getLocalPort());
             Path staging=Files.createTempFile(dir,"ready-new-",".json",PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
@@ -101,6 +103,8 @@ public final class NativeListingMain {
             Files.move(staging,ready,StandardCopyOption.ATOMIC_MOVE);long until=System.nanoTime()+Duration.ofMinutes(12).toNanos();
             while(Files.exists(ready)&&System.nanoTime()<until)Thread.sleep(250);
         }finally{Files.deleteIfExists(ready);gateway.close();worker.shutdownNow();Files.deleteIfExists(keyFile);
-            Files.writeString(dir.resolve("evidence.json"),f.mapper.writeValueAsString(listing.witness(seed.path("id").asLong())));tomcat.stop();tomcat.destroy();web.close();listing.rehearsal.close();}
+            var evidence=new LinkedHashMap<String,Object>(listing.witness(seed.path("id").asLong()));
+            if(graph!=null){evidence.put("supervisor",graph.witness());graph.close();}
+            Files.writeString(dir.resolve("evidence.json"),f.mapper.writeValueAsString(evidence));tomcat.stop();tomcat.destroy();web.close();listing.rehearsal.close();}
     }
 }
