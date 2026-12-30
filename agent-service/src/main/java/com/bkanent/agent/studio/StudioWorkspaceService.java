@@ -185,6 +185,13 @@ public class StudioWorkspaceService {
     public void bindMatchRevisions(com.bkanent.agent.orchestration.CustomerMatchRevisionInputStore value){this.matchRevisions=value;}
 
     public Map<String, Object> submit(String owner, String id, Map<String, Object> body) {
+        return submitInternal(owner,id,body,false);
+    }
+    // 仅会话入口已判定的新工作可启动原 Memory 事项目标；手工或旧入口不能提交此控制位。
+    Map<String,Object> submitConversation(String owner,String id,Map<String,Object> body,boolean firstGoal){
+        return submitInternal(owner,id,body,firstGoal);
+    }
+    private Map<String,Object> submitInternal(String owner,String id,Map<String,Object> body,boolean firstGoal){
         return repository.transaction(() -> {
             var work = repository.work(owner, id, true);
             String requestId = json.required(body.get("requestId"), "请求编号", 128); String hash = json.hash(body);
@@ -377,7 +384,13 @@ public class StudioWorkspaceService {
                     context.put(com.bkanent.agent.orchestration.CustomerMatchWaitStore.INPUT_REF,input);
                 }catch(IllegalArgumentException invalid){throw StudioException.conflict("MATCHING_WAIT_CONFLICT","原匹配等待或结构条件已变化，请重新核对");}
             }
-            var request = new SupervisorTaskRequest(json.text(work.get("session_id")), owner, executionRequestId, executionRequestId, message, context, "studio", true, skill, continuation, allowMcp);
+            com.bkanent.common.memory.MemoryMatterIntent matter=null;
+            if(firstGoal){
+                // 只在新 Work 的第一条 NEW 执行启动；后续事项/偏好使用真实 Memory 因果版本。
+                if(!"NEW".equals(mode)||repository.queryForObject("SELECT COUNT(*) FROM studio_run WHERE owner_id=? AND work_id=?",Long.class,owner,id)!=0L)throw StudioException.conflict("CONTEXT_CONFLICT","不是该工作首次执行");
+                var full=json.text(work.get("goal"));matter=new com.bkanent.common.memory.MemoryMatterIntent(com.bkanent.common.memory.MemoryMatterIntent.Action.START,null,0,full.substring(0,Math.min(2000,full.length())));
+            }
+            var request = new SupervisorTaskRequest(json.text(work.get("session_id")), owner, executionRequestId, executionRequestId, message, context, "studio", true, skill, continuation, allowMcp,matter);
             // MyBatis and JdbcTemplate share this transaction: dispatch cannot observe a half-linked submission.
             if (runAdmission != null) request = runAdmission.bind(request);
             else if (com.bkanent.agent.authorization.AgentAuthorizationScope.current() != null)

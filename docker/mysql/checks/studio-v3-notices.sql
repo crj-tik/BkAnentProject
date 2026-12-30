@@ -1,0 +1,2 @@
+SELECT (SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='studio_v3_notice')=10
+AND (SELECT GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='studio_v3_notice' AND INDEX_NAME='uk_sv3_notice_source')='event_id,source_version';

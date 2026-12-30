@@ -57,6 +57,12 @@ public class StudioIdentity {
     public void require(String code) {
         if (!can(code)) throw new StudioException(HttpStatus.FORBIDDEN,"ACTION_NOT_ALLOWED","当前角色未授予此项操作");
     }
+    /** V3 仅接收当前 Gateway 验证过的角色授权；禁用 V2 兼容回退不影响原工作台。 */
+    public void requireVersionedEntry(){
+        var entry=com.bkanent.agent.authorization.AgentAuthorizationScope.current();
+        if(entry==null)throw new StudioException(HttpStatus.UNAUTHORIZED,"AUTH_401","需要当前受权的工作台入口");
+        entry.requireActor(principal.userId());
+    }
     public String owner() { return String.valueOf(current().userId()); }
     public boolean administrator() { return auth.hasPermission(current().userId(), "auth.users.manage"); }
 }

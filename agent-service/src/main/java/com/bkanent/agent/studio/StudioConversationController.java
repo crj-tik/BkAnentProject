@@ -14,7 +14,7 @@ public class StudioConversationController {
     private final StudioConversationService conversations;
     public StudioConversationController(StudioIdentity identity,StudioConversationService conversations){this.identity=identity;this.conversations=conversations;}
     private ApiResponse<Map<String,Object>> guarded(Function<String,Map<String,Object>> action){
-        String owner=identity.owner();var value=action.apply(owner);
+        identity.requireVersionedEntry();String owner=identity.owner();var value=action.apply(owner);
         // 返回前再次核对当前主体及显式角色，不让会话引用成为凭证。
         if(!owner.equals(identity.owner()))throw StudioConversationService.missing();return ApiResponse.ok(value);
     }
