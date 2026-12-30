@@ -1,6 +1,7 @@
 package com.bkanent.customer.service;
 
 import com.bkanent.common.authz.*;
+import com.bkanent.common.customer.StudioCustomerRef;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.List;
@@ -109,6 +110,17 @@ public class CustomerBuyerProjectRelationService {
     @Transactional(readOnly=true,isolation=Isolation.REPEATABLE_READ)
     public View get(long relation){
         var c=resolve(relation,false);requireRead(c);return view(c);
+    }
+    /** 原项目详情的最小只读投影：已明确转交关系可以由当前经办引用，但不可借此读取原客户档案。 */
+    @Transactional(readOnly=true,isolation=Isolation.REPEATABLE_READ)
+    public StudioCustomerRef.Fact studioProjectReference(long relation){
+        var c=resolve(relation,false);
+        requireRead(c);
+        var o=c.original();
+        // 原跨经办全读权限仅能看已有的关系摘要；非当前经办不获得正式项目匹配所需的原源编号。
+        Long source=own(c)?o.source():null;
+        return new StudioCustomerRef.Fact(StudioCustomerRef.BUYER_PROJECT_RELATION,o.relation(),c.version(),
+                null,source,o.project(),c.binding());
     }
     /** 未来具体项目需求写同一事务使用的当前关系门禁；本项不新增需求落档入口。 */
     public void requireCurrentRelationshipWrite(long relation,long expectedVersion,String expectedBinding){

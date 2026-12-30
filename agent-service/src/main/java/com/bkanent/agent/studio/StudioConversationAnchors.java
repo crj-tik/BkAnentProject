@@ -21,6 +21,7 @@ final class StudioConversationAnchors {
         String alias=verified.get("label") instanceof String s&&s.length()<=160?s:null;long at=System.currentTimeMillis();Object v=ref.get("version");
         if(v==null && "listing-management".equals(verified.get("sourceSystem")) && verified.get("sourceRevision") instanceof String revision && revision.matches("row:[0-9]{1,19}"))
             v=Long.parseLong(revision.substring(4));
+        if(v==null&&"customer-role-reference".equals(verified.get("sourceSystem"))&&verified.get("sourceRevision") instanceof String sv && sv.matches("source:[1-9][0-9]{0,18}"))v=Long.parseLong(sv.substring(7));
         var rows=db.queryForList("SELECT ref_id FROM studio_v3_anchor WHERE owner_id=? AND conversation_id=? AND ref_type=? AND ref_id=?",owner,cid,type,id);
         if(rows.isEmpty())db.update("INSERT INTO studio_v3_anchor(owner_id,conversation_id,ref_type,ref_id,last_version,ref_alias,request_id,selected_at_ms) VALUES (?,?,?,?,?,?,?,?)",owner,cid,type,id,v,alias,request,at);
         else db.update("UPDATE studio_v3_anchor SET last_version=?,ref_alias=?,request_id=?,selected_at_ms=? WHERE owner_id=? AND conversation_id=? AND ref_type=? AND ref_id=?",v,alias,request,at,owner,cid,type,id);

@@ -33,7 +33,7 @@ final class StudioV3IngressFixture {
     StudioV3IngressFixture(boolean legacy) throws Exception {
         Path root=Path.of(System.getProperty("maven.multiModuleProjectDirectory",".")).toAbsolutePath();
         if(!Files.isDirectory(root.resolve("sql/migrations")))root=Path.of("..").toAbsolutePath();
-        for(String file:List.of("20261015_studio_workspace.sql","20261230_studio_v3_conversations.sql","20261230_studio_v3_ingress.sql","20261230_studio_v3_notices.sql","20261230_studio_v3_anchors.sql","20261230_studio_v3_listing_read_goal.sql","20261230_studio_v3_listing_submission.sql")){
+        for(String file:List.of("20261015_studio_workspace.sql","20261230_studio_v3_conversations.sql","20261230_studio_v3_ingress.sql","20261230_studio_v3_notices.sql","20261230_studio_v3_anchors.sql","20261230_studio_v3_listing_read_goal.sql","20261230_studio_v3_listing_submission.sql","20261230_studio_v3_customer_goals.sql","20261230_studio_v3_interview_goals.sql")){
             new ResourceDatabasePopulator(new FileSystemResource(root.resolve("sql/migrations").resolve(file))).execute(ds);
             if(legacy && "20261015_studio_workspace.sql".equals(file)){
                 for(var pair:Map.of("old-own","isolated-a","old-other","isolated-b").entrySet()){

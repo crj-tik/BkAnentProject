@@ -41,8 +41,10 @@ public final class StudioReviewDelegationService {
                 ?Map.of(targetKeyId,ServiceIdentityCrypto.decodePublicKey(targetPublicKey)):Map.of();
     }
     private record Anchor(String work,String run,String session,long context,long company,long storeOrg,long store){}
-    private boolean configured(){return enabled&&auth.isEnabled()&&!targetKeys.isEmpty()&&targets.getIfAvailable()!=null;}
-    static boolean privateReceiptKind(String kind){return kind!=null&&(kind.startsWith(PREPARE)||kind.startsWith(CONFIRM));}
+    boolean configured(){return enabled&&auth.isEnabled()&&!targetKeys.isEmpty()&&targets.getIfAvailable()!=null;}
+    static boolean privateReceiptKind(String kind){return kind!=null&&(kind.startsWith(PREPARE)||kind.startsWith(CONFIRM)||StudioReviewGoalSource.SELECTION.equals(kind));}
+    static String prepareKind(String review){return PREPARE+review;}
+    static String confirmKind(String review){return CONFIRM+review;}
     private static void id(String id){if(id==null||!id.matches("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"))throw StudioException.invalid("复盘事项编号无效");}
     private static AgentAuthorizationScope.Entry entry(String owner){
         var e=AgentAuthorizationScope.current();if(e==null)throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
@@ -78,13 +80,25 @@ public final class StudioReviewDelegationService {
         if(rows.isEmpty())return null;var p=meta(rows.get(0));
         return sameScope(p,current,reviewId,owner)?p:null;
     }
+    public Map<String,Object> selection(String owner,String workId){
+        id(workId);if(!configured())throw StudioException.missing();
+        var work=repository.work(owner,workId,false);var s=StudioReviewGoalSource.selection(repository,studio,owner,workId);
+        if(s==null)throw StudioException.missing();
+        try{
+            s.requireMatches(s.review(),studio.text(work.get("session_id")),studio.number(work.get("context_revision")),entry(owner));
+            anchor(owner,workId,work,s.run());
+        }catch(AuthzException|StudioException inaccessible){throw StudioException.missing();}
+        // 这只是用户明确选择过的对象指针。当前状态和版本必须由原复盘工作台读取，不从这里推断。
+        return Map.of("type","REVIEW","id",s.review(),"version",s.version(),"state","PENDING_SOURCE_VERIFICATION","runId",s.run());
+    }
     public Map<String,Object> availability(String owner,String workId,String reviewId){
         id(workId);id(reviewId);var work=repository.work(owner,workId,false);
         var result=new LinkedHashMap<String,Object>();result.put("enabled",enabled);result.put("canPrepare",false);result.put("canConfirm",false);
         result.put("workId",workId);result.put("reviewId",reviewId);result.put("contextRevision",studio.number(work.get("context_revision")));result.put("prepared",null);
         if(!configured())return result;
         try{
-            var a=anchor(owner,workId,work,null);var e=entry(owner);var ctx=e.session().context();var perms=e.session().snapshot().permissions();
+            var selection=StudioReviewGoalSource.checkSelected(repository,studio,owner,workId,work,reviewId);
+            var a=anchor(owner,workId,work,selection==null?null:selection.run());var e=entry(owner);var ctx=e.session().context();var perms=e.session().snapshot().permissions();
             boolean write=AuthzOperationPolicy.allows(ReviewScopedDelegation.WRITE,ctx.allowedOperations(),perms);
             boolean confirm=AuthzOperationPolicy.allows(ReviewScopedDelegation.CONFIRM,ctx.allowedOperations(),perms);
             result.put("canPrepare",write);result.put("canConfirm",confirm);
@@ -100,21 +114,31 @@ public final class StudioReviewDelegationService {
         id(workId);id(reviewId);if(!configured())throw StudioException.unavailable("对话复盘受限委托尚未开放");
         try{
             var input=ReviewDelegationCommand.parse(mapper,op,body);String hash=AuthzCanonicalHash.bodyHash(body);
+            if(input.requestId().startsWith("v3.internal.")||input instanceof ReviewDelegationCommand.Confirm c&&c.prepareRequestId().startsWith("v3.internal."))
+                throw StudioException.invalid("不能使用内部指令编号");
             return repository.transaction(()->{
                 var e=entry(owner);e.session().requirePermission(op);var work=repository.work(owner,workId,true);
                 if(input.expectedContextRevision()!=studio.number(work.get("context_revision")))throw changed();
+                var selected=StudioReviewGoalSource.checkSelected(repository,studio,owner,workId,work,reviewId);
+                if(selected!=null&&input instanceof ReviewDelegationCommand.Prepare p&&p.expectedMatterVersion()!=selected.version())throw changed();
                 String kind=(ReviewScopedDelegation.WRITE.equals(op)?PREPARE:CONFIRM)+reviewId;
                 var existing=repository.command(owner,workId,input.requestId());
                 if(existing!=null&&(!kind.equals(existing.get("kind"))||!hash.equals(existing.get("request_hash"))))
                     throw StudioException.conflict("COMMAND_CONFLICT","同一请求编号不能用于不同复盘操作");
                 Map<String,Object> previous=existing==null?null:meta(existing);Map<String,Object> prep=null;
-                String run=previous==null?null:studio.text(previous.get("runId"));
+                String run=previous==null?(selected==null?null:selected.run()):studio.text(previous.get("runId"));
+                if(selected!=null){
+                    var confirmations=repository.queryForList("SELECT request_id FROM studio_command WHERE owner_id=? AND work_id=? AND kind=? AND status='COMPLETED'",owner,workId,confirmKind(reviewId));
+                    if(!confirmations.isEmpty()&&(confirmations.size()!=1||!confirmations.get(0).get("request_id").equals(input.requestId())||!(input instanceof ReviewDelegationCommand.Confirm)))
+                        throw changed();
+                }
                 if(input instanceof ReviewDelegationCommand.Confirm c){
                     var row=repository.command(owner,workId,c.prepareRequestId());
                     if(row==null||!(PREPARE+reviewId).equals(row.get("kind"))||!"COMPLETED".equals(row.get("status")))throw denied();
                     prep=meta(row);run=studio.text(prep.get("runId"));
                     if(c.expectedPlanVersion()!=studio.number(prep.get("planVersion"))||!c.parameterHash().equals(prep.get("parameterHash")))throw changed();
                 }
+                if(selected!=null&&!selected.run().equals(run))throw changed();
                 var a=anchor(owner,workId,work,run);
                 if(previous!=null&&!sameScope(previous,a,reviewId,owner)||prep!=null&&!sameScope(prep,a,reviewId,owner))throw changed();
                 var intent=new ReviewScopedDelegation.Intent(op,owner,a.company(),a.storeOrg(),a.store(),workId,a.run(),a.session(),reviewId,input.requestId(),hash);
@@ -144,10 +168,21 @@ public final class StudioReviewDelegationService {
                 var response=new LinkedHashMap<String,Object>();response.put("workId",workId);response.put("reviewId",reviewId);response.put("requestId",input.requestId());
                 if(input instanceof ReviewDelegationCommand.Prepare p){
                     validatePlan(result,p,reviewId,owner);metadata.put("planVersion",result.path("version").intValue());
-                    metadata.put("parameterHash",result.path("parameterHash").asText());response.put("plan",result);
+                    metadata.put("parameterHash",result.path("parameterHash").asText());
+                    if(selected!=null){
+                        metadata.put("matterVersion",p.expectedMatterVersion());metadata.put("preparedActionCount",p.actions().size());
+                        metadata.put("preparedResultDigest",AuthzCanonicalHash.bodyHash(reply.resultJson().getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+                    }
+                    response.put("plan",result);
                 }else if(input instanceof ReviewDelegationCommand.Confirm c){
                     validateConfirmation(result,c,intent);metadata.put("planVersion",c.expectedPlanVersion());metadata.put("parameterHash",c.parameterHash());
-                    metadata.put("prepareRequestId",c.prepareRequestId());response.put("prepareRequestId",c.prepareRequestId());response.put("receipt",result);
+                    metadata.put("prepareRequestId",c.prepareRequestId());
+                    if(selected!=null){
+                        if(studio.number(prep.get("matterVersion"))!=selected.version()||studio.number(prep.get("preparedActionCount"))!=result.path("actions").size())throw unavailable();
+                        metadata.put("confirmedActionCount",result.path("actions").size());
+                        metadata.put("confirmedResultDigest",AuthzCanonicalHash.bodyHash(reply.resultJson().getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+                    }
+                    response.put("prepareRequestId",c.prepareRequestId());response.put("receipt",result);
                 }
                 if(previous!=null){
                     for(String field:metadata.keySet())

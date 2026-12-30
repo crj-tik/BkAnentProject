@@ -25,3 +25,5 @@ Base = /agent/studio/v3/conversations。所有子路由都先验证当前用户�
 - 单独“核实所选房源现在的状态”以每套真实 Listing 管理态读取为结果。先按意图冻结所选对象全集，再按服务签入请求的逐项回执核对；收到模型输出、查过房源、Run 已结束均不能证明申请已上架。现行状态通过本域只读入口回读，一套撤权或变版即不还原旧组的成功通知。查看不是送审，送审不是批准上架。
 
 - 每个 `objectOutcomes[].receiptRef` 与 `ref` 同为结构化 `{type,id,version?}`。首条管理读取使用 `LISTING_READ_RECEIPT` 及其原摘要，不以文本猜业务 ID。
+
+各原业务引用、来源和回执见 [业务最小契约](business-sources.md)。

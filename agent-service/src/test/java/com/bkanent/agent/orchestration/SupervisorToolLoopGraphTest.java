@@ -668,6 +668,11 @@ public class SupervisorToolLoopGraphTest {
                             var stale=command.deepCopy().put("requestId","invalid-version-13");stale.withObject("/input/selection/1").put("expectedRevision","listing-v4");
                             mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path+"/"+work+"/commands")
                                 .contentType("application/json").content(stale.toString())).andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isConflict());
+                            if(Boolean.getBoolean("studioRecommendationV3.composed")){
+                                var reader=(com.bkanent.agent.studio.StudioRecommendationSourceReader)org.springframework.test.util.ReflectionTestUtils.getField(artifacts,"pairSourceReader");
+                                com.bkanent.agent.studio.StudioConversationRecommendationFormalFixture.compare(jdbc,repository,artifacts,commands,reader,mapper,
+                                    "123",work,activeRun.get(),activeSession.get(),command);
+                            }
                             var submitted=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path+"/"+work+"/commands")
                                 .contentType("application/json").content(command.toString())).andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn().getResponse();
                             var receipt=mapper.readTree(submitted.getContentAsByteArray()).path("data");

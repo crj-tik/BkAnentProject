@@ -28,3 +28,5 @@
 | 8 经营复盘 | `StudioReviewDelegationController.prepare/confirm` → `StudioReviewDelegationService` → `ScopedReviewDelegationExecutor`，已有 `business.review.plan.write.store`/`business.review.plan.confirm.store`。 | 原真实 Work/Run、门店、月报、复盘号、计划版本和参数摘要可以复用；维持原明确确认，原开关默认关，前端使用原 `ReviewWorkspace`。草拟结果不是治理计划生效。 |
 
 无新业务授权即可推进的顺序：精确客户身份/需求引用和原匹配 → 两套推荐/对比 → 原复盘 prepare/confirm → 普通访谈。需要改变用户直连限制的不同用途集中列出再决策，不逐条开新规范，不把首条房源委托推广到任何其他写动作。
+
+已接通适配的精确阶段与回执见 [业务来源与边界](business-sources.md)；不以受控测试代表目标环境部署。

@@ -102,6 +102,11 @@ public final class SalesReportAuthFixture {
     private static AuthAuthorizationProperties.TrustedCaller caller(String service,KeyPair keys,Set<String> operations,Set<String> audiences){
         var c=new AuthAuthorizationProperties.TrustedCaller();c.setService(service);c.setPublicKey(ServiceIdentityCrypto.encodePublicKey(keys.getPublic()));c.setOperations(operations);c.setAudiences(audiences);return c;
     }
+    /** V3 原受理使用单独明确服务ACL；仅本组合验收，其它夹具仍只允许两项复盘写操作。 */
+    public void allowOriginalAgentIngress(Set<String> permissions){
+        var caller=properties.getTrustedCallers().get("review-scoped-agent");
+        caller.setPermissionCodes(permissions);
+    }
     public String token(long actor){
         var account=new UserAccountEntity();account.setId(actor);account.setUsername("synthetic_"+actor);account.setRoleCode("UNKNOWN");account.setTenantCode("test");
         return tokens.issueAccessToken(account);

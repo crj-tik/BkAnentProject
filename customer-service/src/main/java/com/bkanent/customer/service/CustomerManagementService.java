@@ -43,6 +43,9 @@ public interface CustomerManagementService {
 
     CustomerProfileDTO getProfileForRole(Long sourceProfileId,String roleCode);
 
+    /** 只返回已获准实际角色来源的版本，不返回档案或身份认证材料。 */
+    com.bkanent.common.customer.StudioCustomerRef.Fact studioRoleReference(long sourceProfileId,String type);
+
     /**
      * 业务方法：searchProfiles。
      */

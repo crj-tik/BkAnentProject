@@ -30,9 +30,26 @@ public class StudioArtifactsService {
         var work = repository.work(owner, workId, false);
         var runs = repository.queryForList("SELECT * FROM studio_run WHERE work_id=? AND owner_id=? ORDER BY created_at_ms DESC,request_id DESC LIMIT 1", workId, owner);
         if (runs.isEmpty()) return;
-        var run = runs.get(0); if (json.number(run.get("artifacts_synced")) == 1) return;
+        syncRun(owner,workId,work,runs.get(0),false);
+    }
+
+    // V3 按原 Run 同步推荐，即使其他独立运行之后启动也不读取其成果。
+    void syncRecommendationRun(String owner,String workId,String runId) {
+        var work=repository.work(owner,workId,false);
+        var runs=repository.queryForList("SELECT * FROM studio_run WHERE work_id=? AND owner_id=? AND run_id=?",workId,owner,runId);
+        if(runs.size()!=1)throw StudioException.missing();
+        syncRun(owner,workId,work,runs.get(0),true);
+    }
+    private void syncRun(String owner,String workId,Map<String,Object> work,Map<String,Object> run,boolean recommendationOnly) {
+        if (json.number(run.get("artifacts_synced")) == 1) return;
         String taskId = json.text(run.get("run_id")); var state = queries.findWorkflow(taskId, owner); if (state.isEmpty()) return;
+        if(!taskId.equals(state.get().taskId())||!json.text(work.get("session_id")).equals(state.get().sessionId())) {
+            // V3 精确来源核验；旧工作同步仍保留原接口契约。
+            if(recommendationOnly)throw StudioException.missing();
+        }
         for (var artifact : queries.listArtifacts(taskId, owner)) {
+            if(recommendationOnly&&!"listing.recommendation".equals(artifact.artifactType()))continue;
+            if(recommendationOnly&&!taskId.equals(artifact.taskId()))throw StudioException.missing();
             if (!json.text(work.get("session_id")).equals(artifact.sessionId())) throw StudioException.missing();
             var existing = repository.queryForList("SELECT series_id FROM studio_artifact_series WHERE work_id=? AND source_artifact_id=?", workId, artifact.artifactId());
             if (!existing.isEmpty()) continue;
@@ -79,7 +96,7 @@ public class StudioArtifactsService {
                 create(owner, workId, taskId, artifact.artifactId(), type, json.text(projected.get("title")), finalContent, finalSources, json.number(run.get("context_revision")), "AGENT"); return null;
             });
         }
-        if (Set.of("COMPLETED", "FAILED", "CANCELED", "CANCELLED").contains(state.get().workflowStatus()))
+        if (!recommendationOnly && Set.of("COMPLETED", "FAILED", "CANCELED", "CANCELLED").contains(state.get().workflowStatus()))
             repository.update("UPDATE studio_run SET artifacts_synced=1 WHERE work_id=? AND request_id=?", workId, run.get("request_id"));
     }
     private Map<String, Object> project(String oldType, Map<String, Object> raw) {

@@ -294,6 +294,20 @@ public class InterviewPrepService {
         return session;
     }
 
+    /** 本人确认前的原候选题，不授予新的受访/管理权限；正式卖方另走原绑定入口。 */
+    public List<Map<String,Object>> ordinaryCandidateQuestions(Long caseId){
+        authorizationService.requireInitiatorForCase(caseId,InterviewAuthorizationService.INITIATE);
+        var c=caseMapper.selectById(caseId);
+        if(c==null||!List.of("STORE_MANAGER","AGENT_DEAL","NEW_HOUSE_FIELD","COMMUNITY_EXPERT").contains(c.getScene()))
+            throw new IllegalArgumentException("ordinary interview required");
+        return questionMapper.selectList(new LambdaQueryWrapper<InterviewQuestionEntity>()
+                .eq(InterviewQuestionEntity::getCaseId,caseId).orderByAsc(InterviewQuestionEntity::getSeqNo,InterviewQuestionEntity::getId))
+            .stream().map(q->Map.<String,Object>of("questionId",Long.toString(q.getId()),
+                "content",java.util.Objects.toString(Sanitizer.redactCredentials(q.getContent()),""),
+                "focusLabel",java.util.Objects.toString(Sanitizer.redactCredentials(q.getFocusLabel()),""),
+                "confirmed",Integer.valueOf(1).equals(q.getConfirmed()),"core",Integer.valueOf(1).equals(q.getIsCore()))).toList();
+    }
+
     /** 当前题（按预算序号的第一个未答确认题）。 */
     public InterviewQuestionEntity currentQuestion(Long caseId) {
         return questionMapper.selectList(new LambdaQueryWrapper<InterviewQuestionEntity>()

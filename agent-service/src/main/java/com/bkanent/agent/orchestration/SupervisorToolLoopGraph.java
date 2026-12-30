@@ -52,6 +52,18 @@ public class SupervisorToolLoopGraph {
     private com.bkanent.agent.studio.StudioListingSubmissionExecution studioListing;
     @org.springframework.beans.factory.annotation.Autowired(required=false)
     public void bindStudioListing(com.bkanent.agent.studio.StudioListingSubmissionExecution source){studioListing=source;}
+    private com.bkanent.agent.studio.StudioViewingGoalSource studioViewing;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    public void bindStudioViewing(com.bkanent.agent.studio.StudioViewingGoalSource source){studioViewing=source;}
+    private com.bkanent.agent.studio.StudioInterviewExecution studioInterview;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    public void bindStudioInterview(com.bkanent.agent.studio.StudioInterviewExecution source){studioInterview=source;}
+    private com.bkanent.agent.studio.StudioReviewGoalSource studioReview;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    public void bindStudioReview(com.bkanent.agent.studio.StudioReviewGoalSource source){studioReview=source;}
+    private com.bkanent.agent.studio.StudioCustomerReadGoalSource studioCustomerRead;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    public void bindStudioCustomerRead(com.bkanent.agent.studio.StudioCustomerReadGoalSource source){studioCustomerRead=source;}
     private CustomerMatchRunProjection customerMatch;
     @org.springframework.beans.factory.annotation.Autowired
     public void setCustomerMatch(CustomerMatchRunProjection value) { customerMatch = value; }
@@ -229,6 +241,10 @@ public class SupervisorToolLoopGraph {
     private Map<String, Object> model(OverAllState raw) {
         ToolLoopState state = stateOf(raw);
         if (!"RUNNING".equals(state.status)) return updates(state, "Model");
+        // 已在入口完成的精确核对与必须真人办理的原操作不交给通用工具循环；进展从现行业务记录回读。
+        if((studioReview!=null&&studioReview.admitted(state))||(studioCustomerRead!=null&&studioCustomerRead.admitted(state))||(studioViewing!=null&&studioViewing.admitted(state))){
+            state.pendingCalls.clear();state.finalAnswer="请查看原业务核验结果。";return updates(state,"Model");
+        }
         if (state.rounds > 0 && !checkReplanningAuthorization(state)) return updates(state, "Model");
         var available = currentOrFail(state);
         if (available == null) return updates(state, "Model");
@@ -432,7 +448,7 @@ public class SupervisorToolLoopGraph {
             if(reference!=null)memory.beforeCurrentCustomerReference(state,reference);
             else memory.beforeTools(state, state.pendingCalls.stream()
                     .map(call -> byName(current, call.name())).filter(Objects::nonNull)
-                    .anyMatch(capability -> !capability.capabilityId().startsWith("local:")||com.bkanent.agent.studio.StudioListingSubmissionExecution.CAPABILITY.equals(capability.capabilityId())));
+                    .anyMatch(capability -> !capability.capabilityId().startsWith("local:")||com.bkanent.agent.studio.StudioListingSubmissionExecution.CAPABILITY.equals(capability.capabilityId())||com.bkanent.agent.studio.StudioInterviewExecution.CAPABILITY.equals(capability.capabilityId())));
         } catch (com.bkanent.common.memory.MemoryException exception) {
             failMemory(state, exception, "GuardCall"); state.route = "complete"; return updates(state, "GuardCall");
         } catch(IllegalArgumentException invalid){fail(state,"INVALID_WORKFLOW_REQUEST","本轮匹配引用无法核实。");state.route="complete";return updates(state,"GuardCall");}
@@ -456,7 +472,7 @@ public class SupervisorToolLoopGraph {
         catch (Exception exception) { stopUnsentBatch(state, exception); return updates(state, "ApprovalGate"); }
         boolean required = state.request.context() != null && Boolean.TRUE.equals(state.request.context().get("requireApproval"));
         required |= state.pendingCalls.stream().map(call -> byName(current, call.name()).capabilityId())
-                .anyMatch(id -> properties.getApprovalCapabilities().contains(id) || com.bkanent.agent.studio.StudioListingSubmissionExecution.CAPABILITY.equals(id) && properties.getApprovalCapabilities().contains("a2a:listing-agent"));
+                .anyMatch(id -> properties.getApprovalCapabilities().contains(id) || com.bkanent.agent.studio.StudioListingSubmissionExecution.CAPABILITY.equals(id) && properties.getApprovalCapabilities().contains("a2a:listing-agent") || com.bkanent.agent.studio.StudioInterviewExecution.CAPABILITY.equals(id) && properties.getApprovalCapabilities().contains("a2a:interview-agent"));
         if (required && !batchHash(state, current).equals(state.approvedBatchHash)) {
             List<Map<String, Object>> calls = state.pendingCalls.stream().map(call -> Map.<String, Object>of(
                     "callId", call.id(), "capabilityId", byName(current, call.name()).capabilityId(),
@@ -496,7 +512,7 @@ public class SupervisorToolLoopGraph {
             var reference=customerMatch==null?null:customerMatch.currentReferenceEvidence(state,true);
             if(reference!=null)memory.beforeCurrentCustomerReference(state,reference);
             else memory.beforeTools(state, state.pendingCalls.stream().map(call -> byName(current, call.name()))
-                    .filter(Objects::nonNull).anyMatch(capability -> !capability.capabilityId().startsWith("local:")||com.bkanent.agent.studio.StudioListingSubmissionExecution.CAPABILITY.equals(capability.capabilityId())));
+                    .filter(Objects::nonNull).anyMatch(capability -> !capability.capabilityId().startsWith("local:")||com.bkanent.agent.studio.StudioListingSubmissionExecution.CAPABILITY.equals(capability.capabilityId())||com.bkanent.agent.studio.StudioInterviewExecution.CAPABILITY.equals(capability.capabilityId())));
         } catch (com.bkanent.common.memory.MemoryException exception) { failMemory(state, exception, "ExecuteTool"); return updates(state, "ExecuteTool"); }
         catch(IllegalArgumentException invalid){stopUnsentBatch(state,invalid);return updates(state,"ExecuteTool");}
         try {
@@ -716,6 +732,20 @@ public class SupervisorToolLoopGraph {
 
     private Map<String, Object> complete(OverAllState raw) {
         ToolLoopState state = stateOf(raw);
+        if("RUNNING".equals(state.status)&&studioViewing!=null&&studioViewing.admitted(state)){
+            String real=studioViewing.actualCompletion(state);
+            state.finalAnswer=real==null?"尚未取得本单原回执。若目标是取消，请在原预约由本人填写原因并确认。":real;
+        }
+        if("RUNNING".equals(state.status)&&studioInterview!=null&&studioInterview.admitted(state)){
+            var verified=studioInterview.completion(state);
+            // 调度已结束不等于逐场业务成功；未取得全部原回执时，仅提示核对原场次与人工确认。
+            state.finalAnswer=verified==null?"尚未核实全部场次达到本次目标；请查看各场次进展及原场次的题目确认。":verified;
+        }
+        if("RUNNING".equals(state.status)&&studioReview!=null&&studioReview.admitted(state)){
+            String verified=studioReview.actualCompletion(state);
+            // 当前助手交接结束不等于复盘计划已获准；只有原人工确认真回执能发布业务完成事件。
+            state.finalAnswer=verified==null?"请在原复盘事项拟定计划并由本人确认。当前尚未核实计划已确认。":verified;
+        }
         if ("RUNNING".equals(state.status) && studioListing!=null && studioListing.admitted(state)){
             String result=studioListing.actualCompletion(state);
             // 模型收尾仍须对应实际原申请；未取得回执不能报上架申请已经提交。
@@ -856,6 +886,8 @@ public class SupervisorToolLoopGraph {
         catch (Exception exception) { throw new IllegalArgumentException("TOOL_ARGUMENTS_INVALID", exception); }
     }
     private Map<String, SupervisorCapability> available(ToolLoopState state) {
+        if((studioReview!=null&&studioReview.admitted(state))||(studioViewing!=null&&studioViewing.admitted(state)))return Map.of();
+        if(studioInterview!=null){var exact=studioInterview.capability(state);if(exact!=null)return Map.of(exact.capabilityId(),exact);}
         if(studioListing!=null){var exact=studioListing.capability(state);if(exact!=null)return Map.of(exact.capabilityId(),exact);}
         if (CustomerMatchRunProjection.requested(state.request) && customerMatch != null) {
             var match = customerMatch.capability(state);

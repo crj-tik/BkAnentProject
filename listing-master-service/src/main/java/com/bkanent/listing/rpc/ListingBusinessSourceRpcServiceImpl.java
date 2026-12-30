@@ -24,6 +24,15 @@ import java.util.function.Supplier;
 @DubboService(serialization = "fastjson2ctor", preferSerialization = "fastjson2ctor")
 public class ListingBusinessSourceRpcServiceImpl implements ListingBusinessSourceRpcService {
     @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private StudioViewingAppointmentRead viewingAppointment;
+    @Override
+    public com.bkanent.common.viewing.StudioViewingAppointment.Reply readStudioViewingAppointment(
+            com.bkanent.common.viewing.StudioViewingAppointment.Request request,RagAuthEnvelope caller,AuthzResponse auth){
+        if(viewingAppointment==null)throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+        return viewingAppointment.read(request,caller,auth);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
     private StudioManagedListingRead managedListingRead;
     @Override
     public com.bkanent.common.listing.StudioManagedListingRef.Reply readStudioManagedListing(

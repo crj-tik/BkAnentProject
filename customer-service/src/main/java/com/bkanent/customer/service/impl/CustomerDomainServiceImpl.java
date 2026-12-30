@@ -32,7 +32,12 @@ public class CustomerDomainServiceImpl extends ServiceImpl<CustomerMapper, Custo
 
     @Override
     public void requireCurrentProfileRoleRead(CustomerEntity profile, String operation, String wideOperation) {
-        profileRoles.requireRead(profile, operation, wideOperation);
+        currentProfileRoleReadVersion(profile, operation, wideOperation);
+    }
+
+    @Override
+    public long currentProfileRoleReadVersion(CustomerEntity profile, String operation, String wideOperation) {
+        return profileRoles.requireRead(profile, operation, wideOperation);
     }
 
     @Override

@@ -178,6 +178,7 @@ public class InterviewController {
                 row.put("sessionId", session.getId());
                 row.put("caseId", session.getCaseId());
                 row.put("status", session.getStatus());
+                row.put("version", session.getVersion());
                 row.put("mode", session.getMode());
                 row.put("entrySource", session.getEntrySource());
                 row.put("ownerTrade", "OWNER_TRADE".equals(session.getEntrySource()));
@@ -354,6 +355,30 @@ public class InterviewController {
         }
     }
 
+    /** 普通发起人以原 MANAGE 短票读取候选题，供实际本人逐项选择；读取不推进状态。 */
+    @GetMapping("/{sessionId}/questions")
+    public ResponseEntity<ApiResponse<Map<String,Object>>> candidateQuestions(
+            @PathVariable(name="sessionId") Long sessionId,
+            @RequestHeader(value="x-ticket",required=false) String ticket) {
+        HttpHeaders headers=noStoreHeaders();
+        String failure=sessionAuthorizationFailure(sessionId,ticket,SessionPolicy.INITIATE);
+        if(failure!=null)return ResponseEntity.status(403).headers(headers).body(ApiResponse.fail(failure,"当前身份不能核对候选题"));
+        try {
+            InterviewSessionEntity session=authorizationService.requireSession(sessionId);
+            if(authorizationService.isOwnerTrade(sessionId)||authorizationService.isLegacyUnboundOwnerTrade(sessionId))
+                return ResponseEntity.status(404).headers(headers).body(ApiResponse.fail("INTERVIEW_SESSION_NOT_FOUND","仅普通访谈题单可在此读取"));
+            if(!List.of(InterviewSessionStateMachine.DRAFT,InterviewSessionStateMachine.QUESTIONS_CONFIRMED).contains(session.getStatus()))
+                return ResponseEntity.status(409).headers(headers).body(ApiResponse.fail("INTERVIEW_QUESTION_SHEET_LOCKED","原题单已锁定"));
+            var data=Map.<String,Object>of("sessionId",Long.toString(sessionId),"caseId",Long.toString(session.getCaseId()),
+                    "version",session.getVersion(),"questions",prepService.ordinaryCandidateQuestions(session.getCaseId()));
+            return ResponseEntity.ok().headers(headers).body(ApiResponse.ok(data));
+        }catch(AuthzException denied){
+            return ResponseEntity.status(403).headers(headers).body(ApiResponse.fail(denied.code().name(),"无权核对原题单"));
+        }catch(IllegalArgumentException invalid){
+            return ResponseEntity.status(404).headers(headers).body(ApiResponse.fail("INTERVIEW_SESSION_NOT_FOUND","普通原题单不可用"));
+        }
+    }
+
     /**
      * 表单入口确认题目（题目确认制：只有确认题进入访谈）。
      */
@@ -438,7 +463,8 @@ public class InterviewController {
                 prepService.answeredCount(session.getCaseId()),
                 Integer.valueOf(1).equals(session.getClosingLocked()),
                 "OWNER_TRADE".equals(session.getEntrySource()),
-                authorizationService!=null&&authorizationService.isLegacyUnboundOwnerTrade(sessionId)
+                authorizationService!=null&&authorizationService.isLegacyUnboundOwnerTrade(sessionId),
+                session.getVersion()
         ));
     }
 

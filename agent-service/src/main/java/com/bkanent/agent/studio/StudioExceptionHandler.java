@@ -8,7 +8,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 
-@RestControllerAdvice(assignableTypes = {StudioController.class, StudioReviewDelegationController.class, StudioConversationController.class, StudioConversationCommandController.class, StudioConversationEventController.class})
+@RestControllerAdvice(assignableTypes = {StudioController.class, StudioReviewDelegationController.class, StudioConversationController.class, StudioConversationCommandController.class, StudioConversationEventController.class, StudioConversationRecommendationController.class, StudioViewingSelectionController.class})
 public class StudioExceptionHandler {
     // Without this log the degraded-request trigger is invisible in deployed jars (KI-126).
     private static final org.slf4j.Logger LOGGER = org.slf4j.LoggerFactory.getLogger(StudioExceptionHandler.class);

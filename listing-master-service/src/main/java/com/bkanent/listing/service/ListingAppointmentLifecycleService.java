@@ -48,6 +48,36 @@ public class ListingAppointmentLifecycleService {
                 at(row.createdMs()), row.cancelledMs() == null ? null : at(row.cancelledMs()));
     }
 
+    /** 仅回读原授权详情和本人本次实际取消账；不通过状态猜测取消责任或实看。 */
+    public com.bkanent.common.viewing.StudioViewingAppointment.Fact studioRead(
+            com.bkanent.common.viewing.StudioViewingAppointment.Request request){
+        var ref=request.ref();Source source=Source.valueOf(ref.source().name());var appointment=UUID.fromString(ref.appointmentId());
+        return transaction.execute(tx->{
+            var current=current(source,ref.listingId(),appointment);
+            var versions=jdbc.queryForList("SELECT listing_version FROM "+source.table+" WHERE listing_id=? AND appointment_id=?",
+                    Long.class,ref.listingId(),ref.appointmentId());
+            if(versions.size()!=1||versions.get(0)==null||versions.get(0)<0)throw denied();
+            long version=versions.get(0);
+            if(request.bookedListingVersion()!=null&&request.bookedListingVersion()!=version)
+                throw new com.bkanent.common.rag.RagException(com.bkanent.common.rag.RagErrorCode.SOURCE_VERSION_CONFLICT);
+            String cancellation=null;
+            if(request.cancellationRequestId()!=null){
+                // 手工原键、同预约及当前经纪必须一致；历史自动取消或另一请求不产生本工作回执。
+                long actor=AuthzRequestScope.actorId(),broker=AuthzRequestScope.requireBrokerIdentity();
+                var record=journal(actor,request.cancellationRequestId(),false);
+                if(record!=null){
+                    if(!source.name().equals(record.source())||record.listing()!=ref.listingId()||!ref.appointmentId().equals(record.appointment())
+                            ||broker!=record.broker()||!"CANCELLED".equals(current.status())||current.cancelledAt()==null
+                            ||current.cancelledAt().toEpochMilli()!=record.cancelledMs())throw conflict();
+                    cancellation=record.id();
+                }
+            }
+            AuthzRequestScope.requireOperation(READ);
+            return new com.bkanent.common.viewing.StudioViewingAppointment.Fact(ref,version,current.status(),current.plannedAt().toEpochMilli(),
+                    current.createdAt().toEpochMilli(),current.cancelledAt()==null?null:current.cancelledAt().toEpochMilli(),cancellation);
+        });
+    }
+
     public HistoryPage temporaryHistory(UUID buyerRef, int limit, String after) {
         long broker = authorize(READ);
         long actor = AuthzRequestScope.actorId();

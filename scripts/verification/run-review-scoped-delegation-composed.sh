@@ -29,6 +29,10 @@ PY
 "${JAVA_HOME:+$JAVA_HOME/bin/}javac" -encoding UTF-8 -parameters -cp "$cp_value" -d "$work" \
   scripts/verification/fixtures/sales32/SalesReportAuthFixture.java scripts/verification/fixtures/reviewdelegation/ReviewScopedComposedAcceptance.java
 cd auth-service
-timeout 100s "${JAVA_HOME:+$JAVA_HOME/bin/}java" -XX:ActiveProcessorCount=2 -Xmx1400m "-Dreview.scoped.output=${REVIEW_SCOPED_OUTPUT:-target/review-scoped-composed}" -cp "$work:$cp_value" \
+timeout 100s "${JAVA_HOME:+$JAVA_HOME/bin/}java" "-Dreview.scoped.v3=${REVIEW_SCOPED_V3:-false}" -XX:ActiveProcessorCount=2 -Xmx1400m "-Dreview.scoped.output=${REVIEW_SCOPED_OUTPUT:-target/review-scoped-composed}" -cp "$work:$cp_value" \
   com.bkanent.agent.studio.ReviewScopedComposedAcceptance | tee "$work/result.log"
 grep -qx 'REVIEW_SCOPE31_ISOLATED_SHARED_WORKBENCH_DIALOGUE_DOMAIN_REAL_AUTH_AND_STUDIO_OK' "$work/result.log"
+if [ "${REVIEW_SCOPED_V3:-false}" = true ]; then
+  grep -qx 'REVIEW_V3_ACTUAL_CONVERSATION_INGRESS_BOUND_RUN_PRIVATE_SELECTION_OK' "$work/result.log"
+  grep -qx 'REVIEW_V3_SELECTED_REAL_CONFIRMATION_NO_PREPARE_SUCCESS_OR_CROSS_ACTOR_LEAK_OK' "$work/result.log"
+fi

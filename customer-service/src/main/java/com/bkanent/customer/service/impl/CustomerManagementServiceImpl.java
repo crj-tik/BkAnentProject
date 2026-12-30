@@ -9,6 +9,7 @@ import com.bkanent.common.authz.AuthzErrorCode;
 import com.bkanent.common.authz.AuthzException;
 import com.bkanent.common.authz.AuthzRequestScope;
 import com.bkanent.common.model.CustomerProfileDTO;
+import com.bkanent.common.customer.StudioCustomerRef;
 import com.bkanent.common.model.ListingDTO;
 import com.bkanent.common.rpc.ListingMasterRpcService;
 import com.bkanent.customer.converter.CustomerConverter;
@@ -201,11 +202,35 @@ public class CustomerManagementServiceImpl implements CustomerManagementService 
 
     @Override
     public CustomerProfileDTO getProfileForRole(Long sourceProfileId,String roleCode) {
+        return roleProfile(profileView(readRoleSource(sourceProfileId,roleCode)),roleCode);
+    }
+
+    private CustomerEntity readRoleSource(Long sourceProfileId,String roleCode) {
         requireRoleCode(roleCode);
         requireVisiblePersonRoleSource(sourceProfileId,roleCode);
         CustomerEntity source=requireReadableCustomer(sourceProfileId,ReadAction.PROFILE);
         if(!roleCode.equalsIgnoreCase(source.getProfileType())) deny();
-        return roleProfile(profileView(source),roleCode);
+        return source;
+    }
+
+    @Override
+    @Transactional(readOnly=true,isolation=org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
+    public StudioCustomerRef.Fact studioRoleReference(long sourceProfileId,String type) {
+        String role=StudioCustomerRef.BUYER.equals(type)?"CUSTOMER":StudioCustomerRef.OWNER.equals(type)?"OWNER":null;
+        requireRoleCode(role);
+        // 原手工按角色明细先核当前可见源、原权限、真实角色及 HR 围栏；不查同人其他业务资料。
+        var source=readRoleSource(sourceProfileId,role);
+        String op=ReadAction.PROFILE.requireOperation();
+        long roleVersion=customerDomainService.currentProfileRoleReadVersion(source,op,
+                ReadAction.PROFILE.acrossOwners(op)?ReadAction.PROFILE.all:null);
+        if(source.getId()!=sourceProfileId||roleVersion<1)throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        Long demandVersion=null;
+        if("CUSTOMER".equals(role)&&demandRevisions!=null){
+            // 只读取原档已存在的需求版本头；不据此认定项目正式结束，不触发 observe 或输出需求原文。
+            var existing=demandRevisions.published(sourceProfileId);
+            if(existing!=null)demandVersion=existing.version();
+        }
+        return new StudioCustomerRef.Fact(type,sourceProfileId,roleVersion,demandVersion,null,null,null);
     }
 
     private void requireVisiblePersonRoleSource(Long sourceProfileId,String roleCode){

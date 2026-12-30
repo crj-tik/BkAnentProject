@@ -508,11 +508,13 @@ public class StudioWorkspaceService {
     }
 
     Map<String, Object> receipt(String owner, String id, String requestId, String expectedHash) {
+        if(requestId.startsWith("v3.internal."))throw StudioException.missing();
         var command = repository.command(owner, id, requestId); if (command == null) return null;
         if (expectedHash != null && !expectedHash.equals(command.get("request_hash"))) throw StudioException.conflict("COMMAND_CONFLICT", "同一请求编号不能用于不同操作内容");
         return json.read(json.text(command.get("receipt_json")));
     }
     void recordReceipt(String owner, String id, String requestId, String hash, String kind, String status, Map<String, Object> result) {
+        if(requestId.startsWith("v3.internal."))throw StudioException.invalid("不能使用内部指令编号");
         Map<String, Object> receipt = new LinkedHashMap<>(result); receipt.put("requestId", requestId); receipt.put("workId", id); receipt.put("status", status);
         long now = System.currentTimeMillis();
         repository.update("INSERT INTO studio_command(work_id,owner_id,request_id,request_hash,kind,status,receipt_json,created_at_ms,updated_at_ms) VALUES (?,?,?,?,?,?,?,?,?)", id, owner, requestId, hash, kind, status, json.write(receipt), now, now);

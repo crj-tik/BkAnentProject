@@ -1013,11 +1013,41 @@ class CustomerMatchingA2aTest {
             }
             String binding;
             try(var scope=recordReadScope(authority,"123",41,50,viewScope)){binding=relations.get(100).bindingRef();}
+            // 原 Customer 项目详情和 V3 的签名最小来源从同一实际关系读取，不用伪造 relationId、版本或绑定。
+            var refAuth=new com.bkanent.customer.config.CustomerAuthorizationProperties();
+            refAuth.setEnabled(true);
+            refAuth.setAuthorityPublicKeys(Map.of("fixture-auth",ServiceIdentityCrypto.encodePublicKey(authority.getPublic())));
+            var refSecret=UUID.randomUUID().toString()+UUID.randomUUID();
+            var refTarget=new com.bkanent.customer.rpc.CustomerStudioReferenceRpcServiceImpl(management,relations,refAuth,true,
+                    com.bkanent.common.customer.StudioCustomerRef.DEFAULT_KEY_ID,refSecret);
+            var refProxy=new org.springframework.aop.framework.ProxyFactory(refTarget);
+            refProxy.addAdvice(new org.springframework.transaction.interceptor.TransactionInterceptor(
+                    new org.springframework.jdbc.support.JdbcTransactionManager(jdbc.getDataSource()),
+                    new org.springframework.transaction.annotation.AnnotationTransactionAttributeSource()));
+            var refRpc=(com.bkanent.common.rpc.CustomerStudioReferenceRpcService)refProxy.getProxy();
+            java.util.function.Supplier<AuthzResponse> refCurrent=()->recordReadResponse(authority,"123",41,50,
+                    List.of("customer.read","customer.match.own","listing.read","agent.chat.use","agent.workflow.read","agent.workflow.artifact.read"),"agent-service");
+            var readAuth=refCurrent.get();
+            var readRef=new com.bkanent.common.customer.StudioCustomerRef.Request(UUID.randomUUID().toString(),
+                    com.bkanent.common.customer.StudioCustomerRef.BUYER_PROJECT_RELATION,100,1L,AuthzCanonicalHash.signedResponseHash(readAuth));
+            long readAt=Instant.now().getEpochSecond();
+            var refEnvelope=com.bkanent.common.rag.RagRequestSigner.sign(new com.bkanent.common.rag.RagAuthEnvelope(
+                    1,com.bkanent.common.customer.StudioCustomerRef.DEFAULT_KEY_ID,"customer-service","agent-service",
+                    com.bkanent.common.rag.RagOperation.READ,readRef.requestId(),readRef.digest(),com.bkanent.common.rag.RagActorMode.USER,"123",
+                    readAt,Math.min(readAt+12,readAuth.freshness().notAfterEpochSecond()),null,null),refSecret.getBytes(StandardCharsets.UTF_8));
+            var refResult=refRpc.readStudioCustomerRef(readRef,refEnvelope,readAuth);
+            com.bkanent.common.rag.RagRequestSigner.verify(refResult.proof(),
+                    com.bkanent.common.customer.StudioCustomerRef.responseDigest(readRef,refResult.fact()),"agent-service",
+                    com.bkanent.common.rag.RagOperation.READ,readRef.requestId(),null,new com.bkanent.common.rag.RagSigningKey(
+                    com.bkanent.common.customer.StudioCustomerRef.DEFAULT_KEY_ID,"customer-service",null,
+                    Set.of(com.bkanent.common.rag.RagOperation.READ),refSecret.getBytes(StandardCharsets.UTF_8)),Instant.now());
+            assertEquals(binding,refResult.fact().bindingRef());assertEquals(1L,refResult.fact().sourceProfileId());
+            assertNull(refResult.fact().demandVersion()); // 本轮原项目条件不能借整档版本。
             explicit.withObject("/payload").putObject("projectRelation").put("relationId","100").put("expectedVersion","1").put("bindingRef",binding);
             JsonNode selectedProject;
             var latestProject=new java.util.concurrent.atomic.AtomicReference<JsonNode>();
             var latestReceipt=new java.util.concurrent.atomic.AtomicReference<JsonNode>();
-            if(Boolean.getBoolean("customer43.composed")||(Boolean.getBoolean("recommendation12.composed")||Boolean.getBoolean("recommendation13.composed"))){
+            if(Boolean.getBoolean("studioCustomerMatch.loopback")||Boolean.getBoolean("studioCustomerRef.composed")||Boolean.getBoolean("customer43.composed")||(Boolean.getBoolean("recommendation12.composed")||Boolean.getBoolean("recommendation13.composed"))){
                 var captured=new java.util.concurrent.atomic.AtomicReference<JsonNode>();
                 var runAndSession=new String[2];
                 java.util.function.Function<Map<String,Object>,JsonNode> actualProjectSdk=call->{
@@ -1029,7 +1059,19 @@ class CustomerMatchingA2aTest {
                         captured.set(result);return result;
                     }catch(Exception e){throw new IllegalStateException(e);}
                 };
-                if(Boolean.getBoolean("recommendation13.composed")){
+                if(Boolean.getBoolean("studioCustomerMatch.loopback")){
+                    Class.forName("com.bkanent.agent.studio.NativeCustomerProjectMatchMain").getMethod("verify",
+                        com.bkanent.common.rpc.CustomerStudioReferenceRpcService.class,java.util.function.Supplier.class,
+                        KeyPair.class,KeyPair.class,java.util.function.Function.class,String.class,
+                        com.bkanent.customer.service.CustomerBuyerProjectRelationService.class,
+                        com.bkanent.customer.a2a.CustomerMatchRecordService.class,JdbcTemplate.class)
+                        .invoke(null,refRpc,refCurrent,authority,agent,actualProjectSdk,refSecret,relations,records,jdbc);
+                }else if(Boolean.getBoolean("studioCustomerRef.composed")){
+                    Class.forName("com.bkanent.agent.studio.StudioCustomerV3ComposedTest").getMethod("verify",
+                        com.bkanent.common.rpc.CustomerStudioReferenceRpcService.class,java.util.function.Supplier.class,
+                        KeyPair.class,KeyPair.class,java.util.function.Function.class,String.class)
+                        .invoke(null,refRpc,refCurrent,authority,agent,actualProjectSdk,refSecret);
+                }else if(Boolean.getBoolean("recommendation13.composed")){
                     var pairKeys=new A2aAuthorizationProperties();pairKeys.setEnabled(true);
                     pairKeys.setAuthorityPublicKeys(Map.of("fixture-auth",ServiceIdentityCrypto.encodePublicKey(authority.getPublic())));
                     pairKeys.setTrustedCallerPublicKeys(Map.of("fixture-agent",ServiceIdentityCrypto.encodePublicKey(agent.getPublic())));
@@ -1066,6 +1108,16 @@ class CustomerMatchingA2aTest {
             }else selectedProject=sendOriginal(official,authority,agent,explicit,"customer.match.own",true,projectSession,"project-first-sdk");
             final String storedProjectRun=projectRun,storedProjectSession=projectSession;
             assertEquals("SUCCEEDED",selectedProject.path("status").asText(),selectedProject.toString());
+            if(Boolean.getBoolean("studioCustomerMatch.loopback")){
+                // 独立浏览器本轮只完成原匹配，未要求后续正式结束或改变关系。
+                try(var owner=recordReadScope(authority,"123",41,50,viewScope)){
+                    var recorded=records.readCurrent(storedProjectRun,storedProjectSession);
+                    assertEquals(selectedProject.path("payload"),recorded);
+                }
+                assertEquals(1,jdbc.queryForObject("SELECT COUNT(*) FROM customer_match_record WHERE run_id=? AND session_id=?",
+                    Integer.class,storedProjectRun,storedProjectSession));
+                return;
+            }
             if((Boolean.getBoolean("recommendation12.composed")||Boolean.getBoolean("recommendation13.composed"))){
                 try(var owner=recordReadScope(authority,"123",41,50,viewScope)){
                     var current=records.readCurrent(storedProjectRun,storedProjectSession);

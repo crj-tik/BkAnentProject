@@ -10,23 +10,30 @@ import java.util.function.Function;
 
 /** 现行对话Work内的两个人工明确操作；原专业工作台HTTP入口仍各自独立。 */
 @RestController
-@RequestMapping("/agent/studio/v1/works/{workId}/review-plans/{reviewId}")
+@RequestMapping("/agent/studio/v1/works/{workId}")
 public final class StudioReviewDelegationController {
     private final StudioIdentity identity;
     private final StudioReviewDelegationService service;
     public StudioReviewDelegationController(StudioIdentity identity,StudioReviewDelegationService service){this.identity=identity;this.service=service;}
-    @GetMapping("/delegation")
+    /** 回读本人指定的待核对象，不是复盘详情或当前业务授权。 */
+    @GetMapping("/review-selection")
+    public ApiResponse<Map<String,Object>> selection(@PathVariable("workId") String workId,HttpServletResponse response){
+        response.setHeader(HttpHeaders.CACHE_CONTROL,"no-store");
+        String owner=identity.owner();var result=service.selection(owner,workId);
+        if(!owner.equals(identity.owner()))throw StudioException.missing();return ApiResponse.ok(result);
+    }
+    @GetMapping("/review-plans/{reviewId}/delegation")
     public ApiResponse<Map<String,Object>> delegation(@PathVariable("workId") String workId,@PathVariable("reviewId") String reviewId,HttpServletResponse response){
         response.setHeader(HttpHeaders.CACHE_CONTROL,"no-store");
         String owner=identity.owner();var result=service.availability(owner,workId,reviewId);
         if(!owner.equals(identity.owner()))throw StudioException.missing();return ApiResponse.ok(result);
     }
-    @PostMapping(value="/prepare",consumes=MediaType.APPLICATION_JSON_VALUE)
+    @PostMapping(value="/review-plans/{reviewId}/prepare",consumes=MediaType.APPLICATION_JSON_VALUE)
     public ApiResponse<Map<String,Object>> prepare(@PathVariable("workId") String workId,@PathVariable("reviewId") String reviewId,@RequestBody byte[] body,HttpServletResponse response){
         response.setHeader(HttpHeaders.CACHE_CONTROL,"no-store");
         return actual(owner->service.prepare(owner,workId,reviewId,body));
     }
-    @PostMapping(value="/confirm",consumes=MediaType.APPLICATION_JSON_VALUE)
+    @PostMapping(value="/review-plans/{reviewId}/confirm",consumes=MediaType.APPLICATION_JSON_VALUE)
     public ApiResponse<Map<String,Object>> confirm(@PathVariable("workId") String workId,@PathVariable("reviewId") String reviewId,@RequestBody byte[] body,HttpServletResponse response){
         response.setHeader(HttpHeaders.CACHE_CONTROL,"no-store");
         return actual(owner->service.confirm(owner,workId,reviewId,body));

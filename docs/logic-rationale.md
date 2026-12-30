@@ -4877,3 +4877,11 @@
 **原因**：工作台登记不依赖对话，入口可互换但身份与真实业务校验不可互换；经纪人的提交权限既不属于模型也不包括审核员的权限。同一目标的重放应回原单；历史结果是否可见要重新查当时的真实申请和当前的访问权限。案件后续审核不改写提交时的事实。
 
 **代码位置与关联**：StudioListingSubmissionExecution、StudioListingSubmissionTransport、AuthAuthorizationRpcServiceImpl.bindStudioListingSubmission、CustomerProfileVerifyRpcServiceImpl.verifyStudioListingApplicationOwner、ListingApplicationService.submitStudio、原 ListingApplicationController。见 LR-557、V3 listing-submission.md 和受管迁移 4000/4010。原直接用户核验、RAG 和 V2 保持不变；这项用途不用于其他业务域。
+
+
+## LR-559 V3 客户引用只认现行角色源或实际楼盘关系
+
+- BUYER/OWNER 只接受明确的原 sourceProfileId，先沿原按角色明细验证 Person 链接、实际角色、权限及交接可见性；Person 标识不能替代原档。原角色版本与原档需求版本独立，缺需求不初始化版本，也不从版本号推断本项目正式结束或身份已认证。
+- BUYER_PROJECT_RELATION 沿原详情确认同公司、真实首位事实和当前经办。仅当前经办可得到明确原源引用供原匹配使用，已有跨经办读取权限不等于有权办理或读取原档。现有关系版本与 bindingRef 均有独立含义。
+- V3 typed RPC 只读一次明确对象，独立双层服务/用户签名绑定，最短当前授权有效期；回执不含名字、联系人、需求正文、身份原文或 Person UUID，不能获得写权限。
+- 代码：StudioCustomerRef、CustomerStudioReferenceRpcServiceImpl、CustomerManagementServiceImpl、CustomerBuyerProjectRelationService；关联 LR-201、LR-555 及 KI-296。原正式鉴权/业务入口不改。

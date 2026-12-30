@@ -44,6 +44,7 @@ public final class ReviewScopedComposedAcceptance {
     static final String BASE="/platform-operations/reviews",AG="/agent/studio/v1/works";
     static final long CO=300, ORG=310, STORE=510, MANAGER=113, MANAGER2=114, OWNER=117, OUTSIDE=119;
     static final String PREPARE="10000000-0000-4000-8000-000000000001",CONFIRM="10000000-0000-4000-8000-000000000002";
+    static final boolean V3=Boolean.getBoolean("review.scoped.v3");
     static final Clock CLOCK=Clock.systemUTC();
     static final Path OUTPUT=Path.of(System.getProperty("review.scoped.output","target/review-scoped-composed"));
     static void output(String name,JsonNode value)throws Exception{
@@ -98,6 +99,7 @@ public final class ReviewScopedComposedAcceptance {
             return new StudioIdentity(new AgentPrincipalContext(request,identity,auth),identity,request);
         }
         @Override public String owner(){return currentIdentity().owner();}
+        @Override public void requireVersionedEntry(){currentIdentity().requireVersionedEntry();}
         @Override public AuthenticatedPrincipal authenticated(){return currentIdentity().authenticated();}
     }
     static OrchestrationStore orchestration()throws Exception{
@@ -111,7 +113,7 @@ public final class ReviewScopedComposedAcceptance {
         if(owner==MANAGER&&!Files.exists(OUTPUT.resolve("dialogue-work.json")))output("dialogue-work",JSON.valueToTree(w));
         long context=((Number)w.get("contextRevision")).longValue();
         original.register(run,new SupervisorTaskRequest(session,Long.toString(owner),run,run,"对话明确复盘计划",Map.of(
-                "workId",id,"contextRevision",context,"reviewId",review),"studio",true));
+                "workId",id,"contextRevision",context),"studio",true));
         repo.update("INSERT INTO studio_run(work_id,request_id,owner_id,run_id,async_workflow_id,context_revision,input_json,created_at_ms) VALUES(?,?,?,?,?,?,?,?)",
                 id,UUID.randomUUID().toString(),Long.toString(owner),run,UUID.randomUUID().toString(),context,"{}",System.currentTimeMillis());
         return id;
@@ -131,10 +133,12 @@ public final class ReviewScopedComposedAcceptance {
     public static void main(String[] args)throws Exception{
         var k=KeyPairGenerator.getInstance("Ed25519");var gateway=k.generateKeyPair();var sales=k.generateKeyPair();var direct=k.generateKeyPair();var scoped=k.generateKeyPair();var agent=k.generateKeyPair();
         var manager=new ArrayList<>(List.of(CREATE,READ,PLAN_WRITE,PLAN_CONFIRM,OBSERVATION_READ,SalesReportScopeReceipt.STORE,ReviewScopedDelegation.WORK_READ));
+        if(V3)manager.add("agent.chat.use");
         var actionRole=List.of(ACTION_READ_OWN,ACTION_FEEDBACK_OWN);
         var fx=new SalesReportAuthFixture(gateway,sales,direct,agent,scoped,List.of(
                 new Actor(MANAGER,null,CO,ORG,STORE,manager),new Actor(MANAGER2,null,CO,ORG,STORE,manager),
                 new Actor(OWNER,217L,CO,ORG,STORE,actionRole),new Actor(OUTSIDE,null,CO,ORG+1,STORE+1,manager)));
+        if(V3)fx.allowOriginalAgentIngress(Set.copyOf(manager));
         var auth=fx.provider;var identity=fx.identity();var keys=Map.of("sales32-auth",fx.authority.getPublic());
         var encoded=Map.of("sales32-auth",ServiceIdentityCrypto.encodePublicKey(fx.authority.getPublic()));
         var ds=new DriverManagerDataSource("jdbc:h2:mem:review-scoped-platform-"+UUID.randomUUID()+";MODE=MySQL;DB_CLOSE_DELAY=-1","sa","");
@@ -168,11 +172,16 @@ public final class ReviewScopedComposedAcceptance {
         var sj=new JdbcTemplate(studioDb);
         for(String sql:Files.readString(Path.of("../sql/migrations/20261015_studio_workspace.sql")).split(";"))
             if(!sql.isBlank()&&!sql.stripLeading().startsWith("USE "))sj.execute(sql);
+        if(V3)for(String migration:List.of("20261230_studio_v3_conversations.sql","20261230_studio_v3_notices.sql","20261230_studio_v3_ingress.sql","20261230_studio_v3_anchors.sql"))
+            new org.springframework.jdbc.datasource.init.ResourceDatabasePopulator(
+                new org.springframework.core.io.FileSystemResource(Path.of("../sql/migrations/"+migration))).execute(studioDb);
         var sr=new StudioRepository(sj,new DataSourceTransactionManager(studioDb));var json=new StudioJson(JSON);var original=orchestration();
-        var works=new StudioWorkspaceService(sr,json,null,null,original,null);
-        String work=work(works,sr,original,MANAGER,review),otherWork=work(works,sr,original,MANAGER,review),
+        var async=org.mockito.Mockito.mock(com.bkanent.agent.service.SupervisorAsyncWorkflowService.class);
+        var mockQueries=org.mockito.Mockito.mock(com.bkanent.agent.service.SupervisorWorkflowQueryService.class);
+        org.mockito.Mockito.when(mockQueries.findWorkflow(org.mockito.ArgumentMatchers.anyString(),org.mockito.ArgumentMatchers.anyString())).thenReturn(Optional.empty());
+        var works=new StudioWorkspaceService(sr,json,async,mockQueries,original,null);
+        String selectedWork=V3?null:work(works,sr,original,MANAGER,review),otherWork=work(works,sr,original,MANAGER,review),
                 outsiderWork=work(works,sr,original,OUTSIDE,review),manager2Work=work(works,sr,original,MANAGER2,review);
-        String pathAgent=AG+"/"+work+"/review-plans/"+review;
         var ap=new AgentAuthorizationProperties(){@Override public PrivateKey signingKey(){return agent.getPrivate();}};
         ap.setEnabled(true);ap.setKeyId("review-scoped-agent");ap.setAuthorityPublicKeys(encoded);
         var consumer=new AgentAuthorizationConsumer(ap,new AuthorizationCache(20,1_000_000,Duration.ofMinutes(5),4),
@@ -197,11 +206,78 @@ public final class ReviewScopedComposedAcceptance {
         var closed=new StudioReviewDelegationService(sr,works,json,JSON,original,binding,beans.getBeanProvider(ReviewScopedDelegationRpcService.class),ap,false,"","");
         var filter=new AgentRagCredentialFilter(new AgentRagCredentialLeaseStore(config,beans.getBeanProvider(AuthPermissionRpcService.class),CLOCK),ap,
                 beans.getBeanProvider(AgentAuthorizationConsumer.class),beans.getBeanProvider(AuthAuthorizationRpcService.class),CLOCK);
-        var studio=new Http(MockMvcBuilders.standaloneSetup(new StudioReviewDelegationController(proxyIdentity,service)).setControllerAdvice(new StudioExceptionHandler(),new AuthzRestExceptionHandler()).addFilters(filter).build(),fx,gateway,ReviewScopedDelegation.AGENT);
+        var conversations=new StudioConversationService(sr,json);
+        var reviewGoal=new StudioReviewGoalSource(sr,json,service);
+        var notices=new StudioConversationEvents(sr,json,conversations,mockQueries,List.of(reviewGoal));
+        var model=org.mockito.Mockito.mock(com.bkanent.agent.orchestration.SupervisorModelTurn.class);
+        var classification=new java.util.concurrent.atomic.AtomicReference<>("{\"intent\":\"NEW_WORK\",\"selection\":null,\"reply\":\"转原复盘事项\",\"reference\":null,\"goalEvidence\":\"REVIEW_PLAN_CONFIRM\"}");
+        org.mockito.Mockito.when(model.call(org.mockito.ArgumentMatchers.anyList(),org.mockito.ArgumentMatchers.anyList())).thenAnswer(i->{
+            var messages=i.getArgument(0,java.util.List.class);
+            assertFalse(messages.toString().contains(review)); // 模型只见类型，不见待核事项编号或组织信息。
+            return new org.springframework.ai.chat.messages.AssistantMessage(classification.get());
+        });
+        var ingress=new StudioConversationIngress(sr,json,conversations,works,new StudioConversationIntentGraph(model,JSON),List.of());
+        ingress.bindReviewGoal(reviewGoal);
+        var studio=new Http(MockMvcBuilders.standaloneSetup(new StudioReviewDelegationController(proxyIdentity,service),
+            new StudioConversationEventController(proxyIdentity,notices),new StudioConversationCommandController(proxyIdentity,ingress),
+            new StudioConversationController(proxyIdentity,conversations)).setControllerAdvice(new StudioExceptionHandler(),new AuthzRestExceptionHandler())
+            .addFilters(filter).build(),fx,gateway,ReviewScopedDelegation.AGENT);
+        String cid=null;String eventPath=null;
+        if(V3){
+            // 使用原工作入口真实绑定 Auth/OrchestrationStore；仅替换异步排队与模型分类，不合成业务写入和结果。
+            var sessionMemory=new java.util.concurrent.ConcurrentHashMap<String,com.bkanent.common.agent.SessionMemoryResponse>();
+            var memory=org.mockito.Mockito.mock(com.bkanent.agent.memory.MemoryStoreClient.class);
+            org.mockito.Mockito.when(memory.getSessionMemory(org.mockito.ArgumentMatchers.anyString())).thenAnswer(i->Optional.ofNullable(sessionMemory.get(i.getArgument(0,String.class))));
+            org.mockito.Mockito.doAnswer(i->{com.bkanent.common.agent.SessionMemoryUpsertRequest req=i.getArgument(0);sessionMemory.putIfAbsent(req.sessionId(),
+                new com.bkanent.common.agent.SessionMemoryResponse(req.sessionId(),req.userId(),Map.of(),null,null,1));return null;
+            }).when(memory).upsertSessionMemory(org.mockito.ArgumentMatchers.any());
+            var governance=org.mockito.Mockito.mock(com.bkanent.agent.service.SupervisorGovernanceService.class);
+            org.mockito.Mockito.when(governance.applyGrayContext(org.mockito.ArgumentMatchers.any())).thenAnswer(i->i.getArgument(0));
+            var runner=org.mockito.Mockito.mock(com.bkanent.agent.orchestration.SupervisorToolLoopRunner.class);
+            org.mockito.Mockito.doAnswer(i->{SupervisorTaskRequest req=i.getArgument(0);
+                AgentAuthorizationScope.current().requireActor(req.userId());return null;
+            }).when(runner).assertRequestIdentity(org.mockito.ArgumentMatchers.any());
+            works.setRunAdmission(runner,new com.bkanent.agent.service.SupervisorSessionOwnershipService(memory),governance,binding);
+            org.mockito.Mockito.when(async.submitWorkflow(org.mockito.ArgumentMatchers.any())).thenAnswer(i->{
+                SupervisorTaskRequest req=i.getArgument(0);var admitted=AgentAuthorizationScope.current();admitted.requireRunAssociation();
+                assertEquals(req.sessionId(),admitted.session().context().sessionId());assertEquals(req.requestId(),admitted.session().context().runId());
+                assertEquals(req.requestId(),original.originalRequest(req.requestId()).requestId());
+                assertFalse(req.context().toString().contains(review));
+                return new com.bkanent.agent.model.distributed.SupervisorAsyncWorkflowCreateResponse(req.sessionId(),req.requestId(),UUID.randomUUID().toString(),"ACCEPTED",req.traceId());
+            });
+            cid=studio.post(MANAGER,"/agent/studio/v3/conversations",Map.of("requestId","v3-review-conversation","title","复盘对话")).path("conversationId").asText();
+            String msgPath="/agent/studio/v3/conversations/"+cid+"/messages";eventPath="/agent/studio/v3/conversations/"+cid+"/events";
+            var explicit=List.of(Map.of("type","REVIEW","id",review,"version",1));
+            var denied=studio.post(MANAGER,msgPath,Map.of("requestId","review-negative","content","不要拟定计划","businessRefs",explicit));
+            assertEquals("CLARIFY",denied.path("intent").asText());assertTrue(denied.path("workId").isNull());
+            var bodySelection=Map.of("requestId","review-select","content","请为选中的经营复盘事项拟定行动计划并由我确认","businessRefs",explicit);
+            var accepted=studio.post(MANAGER,msgPath,bodySelection);
+            assertEquals("NEW_WORK",accepted.path("intent").asText());selectedWork=accepted.path("workId").asText();
+            assertFalse(selectedWork.isBlank());assertEquals(accepted,studio.post(MANAGER,msgPath,bodySelection));
+            assertEquals(accepted,studio.get(MANAGER,"/agent/studio/v3/conversations/"+cid+"/receipts/review-select"));
+            assertFalse(sr.work(Long.toString(MANAGER),selectedWork,false).get("context_json").toString().contains(review));
+            output("v3-ingress-accepted",accepted);
+            System.out.println("REVIEW_V3_ACTUAL_CONVERSATION_INGRESS_BOUND_RUN_PRIVATE_SELECTION_OK");
+        }
+        final String work=selectedWork;
+        String pathAgent=AG+"/"+work+"/review-plans/"+review;
         var disabled=new Http(MockMvcBuilders.standaloneSetup(new StudioReviewDelegationController(proxyIdentity,closed)).setControllerAdvice(new StudioExceptionHandler(),new AuthzRestExceptionHandler()).addFilters(filter).build(),fx,gateway,ReviewScopedDelegation.AGENT);
         var opening=studio.get(MANAGER,pathAgent+"/delegation");assertTrue(opening.path("enabled").asBoolean());assertTrue(opening.path("canPrepare").asBoolean());
         assertTrue(opening.path("canConfirm").asBoolean());assertTrue(opening.path("prepared").isNull());assertEquals(1,opening.path("contextRevision").asInt());
         output("dialogue-before",opening);output("dialogue-disabled",disabled.get(MANAGER,pathAgent+"/delegation"));
+        if(V3){
+            assertEquals(review,studio.get(MANAGER,AG+"/"+work+"/review-selection").path("id").asText());
+            String internal="v3.internal.review:"+json.hash(List.of(Long.toString(MANAGER),cid,"review-select"));
+            var commands=new StudioCommandService(sr,json,works,null,null);
+            assertThrows(StudioException.class,()->commands.receipt(Long.toString(MANAGER),work,internal));
+            studio.call(MANAGER,"POST",pathAgent+"/prepare",prepare(1,1,internal,OWNER),400);
+            assertTrue(platform.get(MANAGER,path+"/plans").isEmpty());
+            studio.call(OUTSIDE,"GET",AG+"/"+work+"/review-selection",null,404);
+            assertTrue(studio.get(MANAGER,eventPath).path("items").isEmpty());
+            String unrelated=UUID.randomUUID().toString();
+            studio.call(MANAGER,"POST",AG+"/"+work+"/review-plans/"+unrelated+"/prepare",prepare(1,1,"changed-selection",OWNER),409);
+            studio.call(MANAGER,"POST",pathAgent+"/prepare",prepare(2,1,"changed-version",OWNER),409);
+        }
         var body=prepare(1,1,PREPARE,OWNER);
         assertEquals("CAPABILITY_UNAVAILABLE",disabled.call(MANAGER,"POST",pathAgent+"/prepare",body,503).path("code").asText());
         output("dialogue-prepare-command",JSON.valueToTree(body));
@@ -235,6 +311,7 @@ public final class ReviewScopedComposedAcceptance {
         String stored=privateReceipt.get("receipt_json").toString();assertFalse(stored.contains("核对合成签约来源"));assertFalse(stored.contains("Bearer"));
         assertTrue(platform.get(MANAGER,path+"/actions").isEmpty());
         System.out.println("REVIEW_SCOPE21_PREPARE_REAL_ORIGINAL_PLAN_PENDING_RECEIPT_REPORT_OWNER_DEADLINE_HASH_RECOVER_SAME_KEY_OK");
+        if(V3)assertTrue(studio.get(MANAGER,eventPath).path("items").isEmpty());
         var approval=confirm(CONFIRM,PREPARE,plan,true);
         output("dialogue-confirm-command",JSON.valueToTree(approval));
         output("dialogue-not-approved",studio.call(MANAGER,"POST",pathAgent+"/confirm",confirm("not-approved",PREPARE,plan,false),403));
@@ -245,12 +322,24 @@ public final class ReviewScopedComposedAcceptance {
         assertTrue(platform.get(MANAGER,path+"/actions").isEmpty());
         loseReply.set(true);output("dialogue-confirm-unknown",studio.call(MANAGER,"POST",pathAgent+"/confirm",approval,503));
         assertEquals(1,platform.get(MANAGER,path+"/actions").size());
+        if(V3)assertTrue(studio.get(MANAGER,eventPath).path("items").isEmpty()); // 实际提交但丢失签名回执，未核实不得报完成。
         var confirmed=studio.post(MANAGER,pathAgent+"/confirm",approval);var receipt=confirmed.path("receipt");
         assertEquals(confirmed,studio.post(MANAGER,pathAgent+"/confirm",approval));assertEquals(CONFIRM,confirmed.path("requestId").asText());
         assertNotEquals(CONFIRM,receipt.path("requestId").asText());assertEquals(MANAGER,receipt.path("confirmedByActorId").asLong());
         assertEquals(plan.path("parameterHash"),receipt.path("parameterHash"));assertEquals(1,receipt.path("actions").size());
         assertEquals("CONFIRMED",platform.get(MANAGER,path+"/plans").get(0).path("status").asText());
         assertEquals(receipt.at("/actions/0/actionId"),platform.get(MANAGER,path+"/actions").get(0).path("actionId"));
+        if(V3){
+            var event=studio.get(MANAGER,eventPath).path("items").get(0);
+            assertNotNull(event);assertEquals("WORK_RESULT",event.path("kind").asText());assertEquals("SUCCEEDED",event.path("status").asText());
+            assertEquals("REVIEW_CONFIRMATION",event.at("/objectOutcomes/0/receiptRef/type").asText());
+            assertEquals(receipt.path("requestId"),event.at("/objectOutcomes/0/receiptRef/id"));
+            assertEquals(work,event.path("workId").asText());assertEquals(1,studio.get(MANAGER,eventPath).path("items").size());
+            studio.call(OUTSIDE,"GET",eventPath,null,404);
+            output("v3-confirmed-event",event);
+
+            System.out.println("REVIEW_V3_SELECTED_REAL_CONFIRMATION_NO_PREPARE_SUCCESS_OR_CROSS_ACTOR_LEAK_OK");
+        }
         output("dialogue-confirmed",confirmed);output("dialogue-after-confirm",studio.get(MANAGER,pathAgent+"/delegation"));
         output("workbench-confirmed-plans",platform.get(MANAGER,path+"/plans"));output("workbench-actions",platform.get(MANAGER,path+"/actions"));
         output("workbench-confirmed-matter",platform.get(MANAGER,path));
@@ -274,6 +363,9 @@ public final class ReviewScopedComposedAcceptance {
         assertEquals("STALE",platform.get(MANAGER2,path+"/plans").get(0).path("status").asText());
         assertEquals(report,reports.version(reportKey,1));
         System.out.println("REVIEW_SCOPE22_EXPLICIT_SAME_ACTOR_PLAN_HASH_ORIGINAL_RECEIPT_LOST_REPLY_REPLAY_REVOKE_NO_DUPLICATE_OK");
+        if(V3){
+            fx.revoke(MANAGER,READ);assertTrue(studio.get(MANAGER,eventPath).path("items").isEmpty());
+        }
         assertFalse(ScopedReviewExecutionScope.active());assertNull(AgentAuthorizationScope.current());
         System.out.println("REVIEW_SCOPE31_ISOLATED_SHARED_WORKBENCH_DIALOGUE_DOMAIN_REAL_AUTH_AND_STUDIO_OK");
     }

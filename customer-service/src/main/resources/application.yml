@@ -73,6 +73,8 @@ customer:
   studio:
     v3:
       enabled: ${CUSTOMER_STUDIO_V3_ENABLED:false}
+      reference-key-id: ${CUSTOMER_STUDIO_REF_RPC_KEY_ID:agent-customer-studio-ref-current}
+      reference-signing-secret: ${CUSTOMER_STUDIO_REF_RPC_SECRET:}
   viewing-history:
     enabled: ${CUSTOMER_VIEWING_HISTORY_ENABLED:false}
     caller-key-id: ${CUSTOMER_VIEWING_HISTORY_AUTH_KEY_ID:customer-viewing-history-current}

@@ -20,6 +20,9 @@ public interface CustomerDomainService extends IService<CustomerEntity> {
 
     void requireCurrentProfileRoleRead(CustomerEntity profile, String operation, String wideOperation);
 
+    /** 与正式原档读使用同一角色及公司核验，仅附带实际角色源版本。 */
+    long currentProfileRoleReadVersion(CustomerEntity profile, String operation, String wideOperation);
+
     long requireWorkflowMatchRole(CustomerEntity profile);
     long requireMemoryMatchRole(CustomerEntity profile,com.bkanent.common.authz.AuthorizationContext context);
 

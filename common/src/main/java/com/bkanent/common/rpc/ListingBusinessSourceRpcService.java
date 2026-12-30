@@ -30,6 +30,12 @@ public interface ListingBusinessSourceRpcService {
     }
 
     /** 只读单套管理态房源；旧服务或未启用 V3 的环境不回退到在售检索。 */
+    /** 预约读取/原人工取消的定向回执；旧服务默认不可用。 */
+    default com.bkanent.common.viewing.StudioViewingAppointment.Reply readStudioViewingAppointment(
+            com.bkanent.common.viewing.StudioViewingAppointment.Request request,RagAuthEnvelope caller,AuthzResponse auth){
+        throw new com.bkanent.common.rag.RagException(com.bkanent.common.rag.RagErrorCode.DEPENDENCY_UNAVAILABLE);
+    }
+
     default com.bkanent.common.listing.StudioManagedListingRef.Reply readStudioManagedListing(
             com.bkanent.common.listing.StudioManagedListingRef.Request request, RagAuthEnvelope caller, AuthzResponse auth) {
         throw new com.bkanent.common.rag.RagException(com.bkanent.common.rag.RagErrorCode.DEPENDENCY_UNAVAILABLE);

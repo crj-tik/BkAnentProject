@@ -25,6 +25,16 @@ public class StudioConversationIngress {
     private StudioListingSubmissionExecution listingSubmission;
     @org.springframework.beans.factory.annotation.Autowired(required=false)
     void bindListingSubmission(StudioListingSubmissionExecution actual){listingSubmission=actual;}
+    private StudioViewingGoalSource viewing;
+    @org.springframework.beans.factory.annotation.Autowired(required=false) void bindViewingGoal(StudioViewingGoalSource source){viewing=source;}
+    private StudioInterviewExecution interview;
+    @org.springframework.beans.factory.annotation.Autowired(required=false) void bindInterview(StudioInterviewExecution v){interview=v;}
+    private StudioReviewGoalSource reviewGoal;
+    @org.springframework.beans.factory.annotation.Autowired(required=false) void bindReviewGoal(StudioReviewGoalSource source){reviewGoal=source;}
+    private StudioConversationRecommendationService recommendation;
+    @org.springframework.beans.factory.annotation.Autowired(required=false) void bindRecommendation(StudioConversationRecommendationService source){recommendation=source;}
+    private static boolean recommend(String goal){return StudioConversationRecommendationService.RECOMMEND.equals(goal)||StudioConversationRecommendationService.COMPARE.equals(goal);}
+    private static boolean projectGoal(String goal,List<Map<String,Object>> refs){return StudioProjectMatchInput.GOAL.equals(goal)||recommend(goal)&&refs.stream().anyMatch(v->"BUYER_PROJECT_RELATION".equals(v.get("customerRefType")));}
     record Request(String id,String text,String target,List<Map<String,Object>> refs,String hash){}
     // 不把常见访问凭据放进模型上下文或可见时间线。
     private String safeText(String value) {
@@ -64,11 +74,32 @@ public class StudioConversationIngress {
             var input=new LinkedHashMap<String,Object>();input.put("instruction",r.text);input.put("works",items);input.put("userSelectedWork",r.target==null?"":"W1");input.put("selectedTypes",r.refs.stream().map(v->v.get("type")).toList());
             var proposed=intents.understand(input);
             // 模型只见本轮声明的引用类型；耗时分类结束后才读取当前版本，不缓存分类前的旧权限和状态。
-            reauthorize.run();for(var ref:r.refs)safeRefs.add(resolve(owner,ref));
+            reauthorize.run();
+            boolean reviewInput=r.refs.stream().anyMatch(ref->"REVIEW".equals(ref.get("type")));
+            if(reviewInput||StudioReviewGoalSource.GOAL.equals(proposed.goalEvidence())){
+                if(proposed.intent()!=StudioConversationIntentGraph.Intent.NEW_WORK||r.target!=null||!StudioReviewGoalSource.GOAL.equals(proposed.goalEvidence())||!StudioReviewGoalSource.eligible(r.text,r.refs))
+                    proposed=new StudioConversationIntentGraph.Decision(StudioConversationIntentGraph.Intent.CLARIFY,null,"请从原复盘事项选择一个明确版本，并说明是否拟定行动计划交由本人确认。",null);
+                else{if(reviewGoal==null)throw StudioException.unavailable("原复盘事项入口未开放");reviewGoal.requireAllowed(owner);}
+            }else for(var ref:r.refs)safeRefs.add(resolve(owner,ref));
             if(r.refs.isEmpty()&&proposed.reference()!=null){
                 var remembered=anchors.lookup(owner,cid,proposed.reference(),r.text);
                 if(remembered==null)proposed=new StudioConversationIntentGraph.Decision(StudioConversationIntentGraph.Intent.CLARIFY,null,"请明确选择本次要办理的业务对象。",null);
                 else safeRefs.add(resolve(owner,remembered));
+            }
+            // 已锁定普通访谈目标时，分类有歧义必须澄清；不能退回通用工具并绕过原题目确认。
+            if(proposed.intent()==StudioConversationIntentGraph.Intent.NEW_WORK&&!StudioInterviewExecution.goal(proposed.goalEvidence())&&
+                    (r.refs.stream().anyMatch(ref->"INTERVIEW_SESSION".equals(ref.get("type")))||!StudioInterviewExecution.preparations(r.text).isEmpty()||StudioInterviewExecution.startInstruction(r.text)))
+                proposed=new StudioConversationIntentGraph.Decision(StudioConversationIntentGraph.Intent.CLARIFY,null,"请说明是准备候选题、发起新访谈，还是启动所选已确认题目的原场次。",null);
+            boolean selectedViewing=r.refs.stream().anyMatch(x->StudioViewingGoalSource.TYPE.equals(x.get("type")));
+            if(StudioViewingGoalSource.isGoal(proposed.goalEvidence())||selectedViewing&&proposed.intent()==StudioConversationIntentGraph.Intent.NEW_WORK){
+                if(!StudioViewingGoalSource.isGoal(proposed.goalEvidence())||!StudioViewingGoalSource.eligible(proposed.goalEvidence(),r.text,r.refs,safeRefs))
+                    proposed=new StudioConversationIntentGraph.Decision(StudioConversationIntentGraph.Intent.CLARIFY,null,"请选择唯一原预约并说明是核对详情还是由本人取消。实看和反馈不是预约。",null);
+                else{if(viewing==null)throw StudioException.unavailable("当前环境未开放原预约核对");viewing.requireAllowed(owner,proposed.goalEvidence());}
+            }
+            if(StudioInterviewExecution.goal(proposed.goalEvidence())){
+                if(!StudioInterviewExecution.eligible(proposed.goalEvidence(),r.text,safeRefs,r.refs))
+                    proposed=new StudioConversationIntentGraph.Decision(StudioConversationIntentGraph.Intent.CLARIFY,null,"请明确访谈场景、受访角色与目的；启动现有场次需选择原场次及版本，题目仍由发起人确认。",null);
+                else{if(interview==null)throw StudioException.unavailable("当前环境未开放普通访谈办理");interview.requireAllowed(owner);}
             }
             if(StudioListingSubmissionExecution.GOAL.equals(proposed.goalEvidence())){
                 if(!StudioListingSubmissionExecution.eligible(r.text,safeRefs,r.refs)){
@@ -77,6 +108,16 @@ public class StudioConversationIngress {
                     if(listingSubmission==null)throw StudioException.unavailable("当前环境未开放对话上架申请，未办理。");
                     listingSubmission.requireAllowed(owner);
                 }
+            }
+            if(StudioCustomerReadGoalSource.GOAL.equals(proposed.goalEvidence())&&(!StudioCustomerReadGoalSource.supports(safeRefs)||!StudioCustomerReadGoalSource.affirmativeRead(r.text)))
+                proposed=new StudioConversationIntentGraph.Decision(StudioConversationIntentGraph.Intent.CLARIFY,null,"请明确选择要核对的买方、业主源档或买方楼盘关系。",null);
+            if(recommend(proposed.goalEvidence())&&recommendation==null)throw StudioException.unavailable("推荐成果入口尚未就绪");
+            if(recommend(proposed.goalEvidence())&&safeRefs.stream().anyMatch(v->"customer-role-reference".equals(v.get("sourceSystem"))&&!"BUYER_PROJECT_RELATION".equals(v.get("customerRefType"))))
+                proposed=new StudioConversationIntentGraph.Decision(StudioConversationIntentGraph.Intent.CLARIFY,null,"正式推荐请明确选择一个买方楼盘关系，不能只凭姓名或买卖方档案推断。",null);
+            if(projectGoal(proposed.goalEvidence(),safeRefs)){
+                if(StudioProjectMatchInput.prepare(r.text,safeRefs)==null)proposed=new StudioConversationIntentGraph.Decision(StudioConversationIntentGraph.Intent.CLARIFY,null,
+                    "请在本次消息选择一个买方楼盘关系，并按原匹配条件提供：匹配房源，地区编码 XXXXXX，预算上限 N 元。其他偏好可在原工作台补充。",null);
+                else StudioProjectMatchInput.authorize(owner);
             }
             final var decision=proposed;
             return db.transaction(()->{
@@ -90,9 +131,22 @@ public class StudioConversationIngress {
                         && "MANAGED_LISTING_STATUS".equals(decision.goalEvidence()) && !safeRefs.isEmpty()){
                     StudioManagedListingGoalSource.record(db,json,owner,cid,r.id,receipt,safeRefs);
                 }
+                if(StudioCustomerReadGoalSource.GOAL.equals(decision.goalEvidence())&&"NEW_WORK".equals(receipt.get("intent")))
+                    StudioCustomerReadGoalSource.record(db,json,owner,cid,r.id,receipt,safeRefs);
                 if(StudioListingSubmissionExecution.GOAL.equals(decision.goalEvidence())&&"NEW_WORK".equals(receipt.get("intent")))
                     listingSubmission.register(owner,cid,r.id,receipt,safeRefs.get(0));
-                for(int i=0;i<r.refs.size();i++)anchors.remember(owner,cid,r.id,r.refs.get(i),safeRefs.get(i));
+                if(StudioProjectMatchInput.GOAL.equals(decision.goalEvidence())&&"NEW_WORK".equals(receipt.get("intent")))
+                    StudioProjectMatchGoalSource.record(db,json,owner,cid,r.id,receipt,safeRefs.get(0));
+                if(StudioViewingGoalSource.isGoal(decision.goalEvidence())&&"NEW_WORK".equals(receipt.get("intent")))
+                    viewing.register(owner,cid,r.id,receipt,decision.goalEvidence(),safeRefs.get(0));
+                if(StudioInterviewExecution.goal(decision.goalEvidence())&&"NEW_WORK".equals(receipt.get("intent")))
+                    interview.register(owner,cid,r.id,receipt,decision.goalEvidence(),r.text,safeRefs);
+                if(StudioReviewGoalSource.GOAL.equals(decision.goalEvidence())&&"NEW_WORK".equals(receipt.get("intent")))
+                    reviewGoal.register(owner,cid,r.id,receipt,r.refs.get(0));
+                if(recommend(decision.goalEvidence())&&"NEW_WORK".equals(receipt.get("intent")))
+                    recommendation.register(owner,cid,receipt,decision.goalEvidence());
+                // 明确给出的复盘事项号仍是待核输入；真人原 prepare 才核实，不混入业务真源锚。
+                if(!reviewInput&&r.refs.size()==safeRefs.size())for(int i=0;i<r.refs.size();i++)anchors.remember(owner,cid,r.id,r.refs.get(i),safeRefs.get(i));
                 // 任何业务写入、消息和回执同事务落账；模型超时或授权撤回不能消费该请求。
                 reauthorize.run();int done=db.update("UPDATE studio_v3_receipt SET result_json=? WHERE owner_id=? AND conversation_id=? AND request_id=? AND lease_id=? AND result_json IS NULL",json.write(receipt),owner,cid,r.id,claim.lease);
                 if(done!=1)throw StudioException.conflict("COMMAND_CONFLICT","请求回执已变化");return receipt;
@@ -152,7 +206,10 @@ public class StudioConversationIngress {
             conversations.touch(owner,cid,now+1);
         }else{
             if(intent==StudioConversationIntentGraph.Intent.NEW_WORK){
-                var created=workspaces.create(owner,Map.of("requestId",commandKey,"goal",r.text,"context",Map.of("refs",refs)));
+                var selectedRefs=refs;
+                if(projectGoal(answer.goalEvidence(),refs))
+                    selectedRefs=List.of(refs.get(0),StudioProjectMatchInput.scopedCustomer(refs.get(0)));
+                var created=workspaces.create(owner,Map.of("requestId",commandKey,"goal",r.text,"context",Map.of("refs",selectedRefs)));
                 work=json.text(created.get("workId"));conversations.linkCreatedWork(owner,cid,work);
             }else{
                 work=selected;targets(owner,cid,work);
@@ -174,7 +231,13 @@ public class StudioConversationIngress {
                 }
                 data.put("mode","NEW");
             }
-            var submitted=workspaces.submitConversation(owner,work,data,intent==StudioConversationIntentGraph.Intent.NEW_WORK);run=json.required(submitted.get("runId"),"受理的运行编号",128);
+            if(intent==StudioConversationIntentGraph.Intent.NEW_WORK&&projectGoal(answer.goalEvidence(),refs)){
+                StudioProjectMatchInput.authorize(owner);var input=StudioProjectMatchInput.prepare(r.text,refs);
+                if(input==null)throw StudioException.invalid("本次楼盘匹配条件不完整");
+                data.put("action","customer.listings.match");data.put("matchingProject",input);
+            }
+            // 原项目匹配是固定客户工作流，绑定的是精确关系和原匹配 Run；不塞入通用跨事项 Memory.START。
+            var submitted=workspaces.submitConversation(owner,work,data,intent==StudioConversationIntentGraph.Intent.NEW_WORK&&!projectGoal(answer.goalEvidence(),refs));run=json.required(submitted.get("runId"),"受理的运行编号",128);
             var rows=db.queryForList("SELECT message_id FROM studio_message WHERE work_id=? AND request_id=? AND role='user'",work,commandKey);
             if(rows.size()!=1)throw StudioException.unavailable("原工作未返回可核验的用户消息");mid=json.text(rows.get(0).get("message_id"));
             conversations.touch(owner,cid,System.currentTimeMillis());
