@@ -26,6 +26,8 @@ public class SupervisorWorkflowQueryService {
     private final ObjectMapper objectMapper;
     private OriginalAuthorizationStopProjection authorizationStops;
     @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private com.bkanent.agent.studio.StudioMarketingGenerationReadGuard marketingGenerationGuard;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
     private com.bkanent.agent.studio.StudioListingReader recommendationSources;
     @org.springframework.beans.factory.annotation.Autowired
     void setAuthorizationStops(OriginalAuthorizationStopProjection projection) { this.authorizationStops = projection; }
@@ -49,6 +51,11 @@ public class SupervisorWorkflowQueryService {
                 .map(state -> {
                     agentPermissionService.assertCanReadWorkflow(userId, state.userId(), state.sessionId(), state.taskId(), state.traceId());
                     var view = toView(state);
+                    if(marketingGenerationGuard!=null&&!marketingGenerationGuard.visibleRun(userId,state.taskId())){
+                        // 原Work状态保留，原缓存正文、子响应和工件指针不再投影；不回写历史。
+                        return new SupervisorWorkflowView(state.sessionId(),state.taskId(),state.traceId(),state.workflowStatus().name(),
+                                state.selectedAgentId(),List.of(),List.of(),null,null,null,null,java.util.Map.of());
+                    }
                     return authorizationStops == null ? view : authorizationStops.project(userId, state, view);
                 });
     }
@@ -63,6 +70,7 @@ public class SupervisorWorkflowQueryService {
                 .map(state -> memoryStoreClient.listArtifactsByTask(taskId, state.sessionId()))
                 .stream()
                 .flatMap(List::stream)
+                .filter(item->marketingGenerationGuard==null||marketingGenerationGuard.visibleArtifact(userId,item.meta().taskId(),item.meta().sessionId(),item.meta().artifactId(),item.meta().version()))
                 .filter(item->{
                     if(!"listing.recommendation".equals(item.meta().artifactType()))return true;
                     // 旧工作归属不自动授予推荐读取。
@@ -86,6 +94,27 @@ public class SupervisorWorkflowQueryService {
                 .toList();
     }
 
+    public Optional<com.bkanent.agent.studio.StudioMarketingGenerationReadGuard.Ref> marketingGenerationSource(String actor,String session,String task,String artifactId,int version){
+        return marketingGenerationGuard==null?Optional.empty():marketingGenerationGuard.requireArtifact(actor,task,session,null,artifactId,version);
+    }
+    public boolean marketingSessionHidden(String actor,String session,String task){
+        return marketingGenerationGuard!=null&&!marketingGenerationGuard.visibleSession(actor,session,task);
+    }
+    public boolean marketingRunHidden(String actor,String task){return marketingGenerationGuard!=null&&!marketingGenerationGuard.visibleRun(actor,task);}
+    public boolean marketingArtifactVisible(String actor,ArtifactQueryResponse artifact){
+        var m=artifact.meta();return marketingGenerationGuard==null||marketingGenerationGuard.visibleArtifact(actor,m.taskId(),m.sessionId(),m.artifactId(),m.version());
+    }
+    public void requireMarketingArtifact(String actor,ArtifactQueryResponse artifact){
+        if(!marketingArtifactVisible(actor,artifact))throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.PERMISSION_DENIED);
+    }
+    /** 原营销保存仍需自己的经办写权；新纯生成文本不得改绑不同房源。 */
+    public Optional<String> savedMarketingCopyForListing(String actor,String session,String task,String artifactId,int version,String listingSystem,String listingId){
+        try{
+            var source=marketingGenerationSource(actor,session,task,artifactId,version);
+            if(source.isPresent()&&(!"legacy-local".equals(listingSystem)||!source.get().listingId().equals(listingId)))return Optional.empty();
+        }catch(RuntimeException denied){return Optional.empty();}
+        return savedMarketingCopy(actor,session,task,artifactId,version);
+    }
     public Optional<String> savedMarketingCopy(String actor, String session, String task, String artifactId, int version) {
         var state = checkpointStore.load(task).orElse(null);
         // 只从本人、同一会话、已完成任务的确切产物读取，模型自报的业务稿号或发布状态不是凭证。
@@ -94,6 +123,7 @@ public class SupervisorWorkflowQueryService {
                 || state.artifactIds() == null || !state.artifactIds().contains(artifactId)) return Optional.empty();
         var artifact = memoryStoreClient.findTaskArtifact(task, session, artifactId).orElse(null);
         if (artifact == null || artifact.meta() == null) return Optional.empty();
+        if(!marketingArtifactVisible(actor,artifact))return Optional.empty();
         var meta = artifact.meta();
         if (!artifactId.equals(meta.artifactId()) || !task.equals(meta.taskId()) || !session.equals(meta.sessionId())
                 || !Objects.equals(version, meta.version())

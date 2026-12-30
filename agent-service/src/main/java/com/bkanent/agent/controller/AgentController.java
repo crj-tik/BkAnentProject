@@ -800,6 +800,8 @@ public class AgentController {
                                                 @RequestHeader(value = "Last-Event-ID", required = false) String lastEventId) {
         String authenticatedUserId = authenticatedPrincipal.userId();
         supervisorSessionOwnershipService.assertOwned(sessionId, authenticatedUserId);
+        if(supervisorWorkflowQueryService.marketingSessionHidden(authenticatedUserId,sessionId,taskId))
+            throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.PERMISSION_DENIED);
         return sessionStreamService.subscribe(sessionId, taskId, firstNonBlank(afterEventId, lastEventId), afterSequence);
     }
 

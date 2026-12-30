@@ -348,8 +348,12 @@ public class StudioWorkspaceService {
                 if (refs.size() > 20) throw StudioException.invalid("引用成果过多");
                 for (var ref : refs) {
                     String series = json.required(ref.get("seriesId"), "成果引用", 64); long version = json.number(ref.get("version"));
-                    var found = repository.queryForList("SELECT r.*,s.artifact_type,s.title FROM studio_artifact_series s JOIN studio_artifact_revision r ON r.series_id=s.series_id WHERE s.series_id=? AND s.work_id=? AND s.owner_id=? AND r.version_no=?", series, id, owner, version);
+                    var found = repository.queryForList("SELECT r.*,s.artifact_type,s.title,s.source_artifact_id FROM studio_artifact_series s JOIN studio_artifact_revision r ON r.series_id=s.series_id WHERE s.series_id=? AND s.work_id=? AND s.owner_id=? AND r.version_no=?", series, id, owner, version);
                     if (found.isEmpty()) throw StudioException.missing(); var saved = found.get(0);
+                    // 原V1新运行的基底工件快照同样是真正文读取，新可信纯生成不可经此绕过当前授权。
+                    try{queries.marketingGenerationSource(owner,json.text(work.get("session_id")),json.text(saved.get("task_id")),
+                            json.text(saved.get("source_artifact_id")),1);}
+                    catch(com.bkanent.common.authz.AuthzException denied){throw StudioException.missing();}
                     if (ref.get("revisionId") != null && !ref.get("revisionId").equals(saved.get("revision_id"))) throw StudioException.conflict("VERSION_CONFLICT", "引用成果的版本身份不一致");
                     var sources = json.objects(json.read(json.text(saved.get("sources_json"))).get("refs"));
                     List<Map<String, Object>> listingSources = sources.stream()
@@ -428,7 +432,7 @@ public class StudioWorkspaceService {
     public Map<String, Object> messages(String owner, String id, String cursor, int limit) {
         repository.work(owner, id, false);
         return pageRows(id, "studio_message", "message_id", cursor, limit, row -> {
-            Map<String, Object> result = new LinkedHashMap<>(); result.put("messageId", row.get("message_id")); result.put("role", row.get("role")); result.put("content", row.get("content")); result.put("taskId", row.get("task_id")); result.put("createdAt", json.instant(json.number(row.get("created_at_ms")))); return result;
+            Map<String, Object> result = new LinkedHashMap<>(); result.put("messageId", row.get("message_id")); result.put("role", row.get("role")); result.put("content", "assistant".equals(row.get("role"))&&queries.marketingRunHidden(owner,json.text(row.get("task_id")))?StudioMarketingGenerationReadGuard.HIDDEN:row.get("content")); result.put("taskId", row.get("task_id")); result.put("createdAt", json.instant(json.number(row.get("created_at_ms")))); return result;
         });
     }
     private Map<String, Object> pageRows(String id, String table, String key, String cursor, int requestedLimit, java.util.function.Function<Map<String, Object>, Map<String, Object>> map) {

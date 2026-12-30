@@ -6,7 +6,10 @@ import org.springframework.stereotype.Service;
 
 @Service
 @ConditionalOnProperty(name="agent.studio.v3.enabled",havingValue="true")
-public class StudioConversationIngress {
+public class StudioConversationIngress implements org.springframework.context.EnvironmentAware {
+    static final String ACCEPT_NEW_RUNS="agent.studio.v3.accept-new-runs";
+    private org.springframework.core.env.Environment deployment;
+    @Override public void setEnvironment(org.springframework.core.env.Environment env){deployment=env;}
     public interface RefAdapter {
         boolean accepts(String type);
         Map<String,Object> resolve(String owner,String type,String id,Long version);
@@ -269,6 +272,10 @@ public class StudioConversationIngress {
             if(r.target!=null && selected==null && answer.selection()==null)selected=r.target;
             if(selected==null||(r.target!=null&&!r.target.equals(selected))){intent=StudioConversationIntentGraph.Intent.CLARIFY;reply="请明确选择要继续的工作。";}
         }
+        // 停收只管新执行（含在原工作另开 Run）。原键重放已在事务前返回，原 WAIT 仍按原运行授权续办。
+        if(switch(intent){case NEW_WORK,NEW_RUN,CONTINUE_WORK -> true;default -> false;}
+                && deployment!=null && !"true".equalsIgnoreCase(deployment.getProperty(ACCEPT_NEW_RUNS,"true")))
+            throw new StudioException(org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE,"V3_ADMISSION_PAUSED","暂停受理新工作或新执行；已受理的原工作仍可核对及续办。");
         String commandKey="v3-"+json.hash(List.of(owner,cid,r.id));
         if(intent==StudioConversationIntentGraph.Intent.CHAT||intent==StudioConversationIntentGraph.Intent.CLARIFY){
             long now=System.currentTimeMillis();mid=json.id();String assistant=json.id();

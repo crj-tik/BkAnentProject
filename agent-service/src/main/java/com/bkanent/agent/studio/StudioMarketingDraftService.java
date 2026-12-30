@@ -101,9 +101,14 @@ public final class StudioMarketingDraftService implements StudioConversationIngr
         var refs=queries.listArtifacts(task,owner).stream().filter(x->artifact.equals(x.artifactId())&&task.equals(x.taskId())&&session.equals(x.sessionId())).toList();
         if(refs.size()!=1||refs.get(0).versionNo()==null||refs.get(0).versionNo()<1||
                 queries.savedMarketingCopy(owner,session,task,artifact,refs.get(0).versionNo()).isEmpty())throw StudioException.missing();
-        return Map.of("type","marketingGeneratedArtifact","sourceSystem","agent-marketing-generated","id",series,
+        var resultRef=new LinkedHashMap<String,Object>(Map.of("type","marketingGeneratedArtifact","sourceSystem","agent-marketing-generated","id",series,
                 "sourceRevision","artifact:"+version,"label","原生成营销产物","conversationId",json.text(row.get("conversation_id")),
-                "sourceTask",task,"sourceSession",session,"sourceArtifact",artifact,"sourceVersion",refs.get(0).versionNo());
+                "sourceTask",task,"sourceSession",session,"sourceArtifact",artifact,"sourceVersion",refs.get(0).versionNo()));
+        queries.marketingGenerationSource(owner,session,task,artifact,refs.get(0).versionNo()).ifPresent(source->{
+            if(!row.get("work_id").equals(source.workId())||!row.get("conversation_id").equals(source.conversationId()))throw changed();
+            resultRef.put("generatedListingId",source.listingId());resultRef.put("generatedListingVersion",source.listingVersion());
+        });
+        return Map.copyOf(resultRef);
     }
     public static boolean eligible(String goal,String text,List<Map<String,Object>> refs,List<Map<String,Object>> verified){
         if(!isGoal(goal)||text==null||refs.isEmpty()||refs.size()!=verified.size()||refs.size()>2)return false;
@@ -168,6 +173,8 @@ public final class StudioMarketingDraftService implements StudioConversationIngr
                 if(!v.matches("artifact:[1-9][0-9]{0,18}"))throw changed();
                 var actual=generated(owner,json.text(previousSource.get("id")),Long.parseLong(v.substring("artifact:".length())));
                 if(!cid.equals(actual.get("conversationId"))||!json.hash(previousSource).equals(json.hash(actual)))throw changed();
+                if(actual.containsKey("generatedListingId")&&(!listingId.equals(actual.get("generatedListingId"))||
+                        listingVersion!=json.number(actual.get("generatedListingVersion"))))throw changed();
                 sourceTask=json.text(actual.get("sourceTask"));sourceArtifact=json.text(actual.get("sourceArtifact"));
                 sourceVersion=json.number(actual.get("sourceVersion"));session=json.text(actual.get("sourceSession"));
             }

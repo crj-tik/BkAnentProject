@@ -17,7 +17,7 @@ import static com.bkanent.common.marketing.StudioMarketingGeneration.*;
 @ConditionalOnExpression("${agent.studio.v3.enabled:false} and ${agent.studio.v3.marketing-generation-enabled:false}")
 public final class StudioMarketingGenerationAdmission {
     public static final String GOAL="MARKETING_DRAFT_GENERATE";
-    private static final String KIND="V3_MARKETING_GENERATION_GOAL",PREFIX="v3.internal.marketing-generation:",
+    static final String KIND="V3_MARKETING_GENERATION_GOAL",PREFIX="v3.internal.marketing-generation:",
             CALL_KIND="V3_MARKETING_GENERATION_CALL",CALL_PREFIX="v3.internal.marketing-generation-call:";
     private final StudioRepository db;private final StudioJson json;private final ObjectMapper mapper;
     private final StudioManagedListingAdapter management;
@@ -48,7 +48,8 @@ public final class StudioMarketingGenerationAdmission {
     public void requireAllowed(String owner){require(owner);}
     public record Anchor(String owner,String cid,String work,String run,String session,long context,String listing,long rowVersion,String platform,
                          String sourceRevision,String contentHash,long company,long store,long broker){}
-    private String key(String run){return PREFIX+json.hash(run);}
+    private String key(String run){return goalKey(json,run);}
+    static String goalKey(StudioJson json,String run){return PREFIX+json.hash(run);}
     private String callKey(Anchor a){return CALL_PREFIX+json.hash(a.run());}
     private Map<String,Object> scope(String owner,String cid,String work,String run,String session){
         var rows=db.queryForList("""
@@ -70,11 +71,11 @@ public final class StudioMarketingGenerationAdmission {
                 json.number(mark.get("rowVersion")),json.text(mark.get("platform")),json.text(mark.get("sourceRevision")),json.text(mark.get("contentHash")),
                 json.number(mark.get("company")),json.number(mark.get("store")),json.number(mark.get("broker")));
     }
-    private void signed(Anchor a,boolean mustBound){
+    private void signed(Anchor a,boolean mustBound,boolean reference){
         var e=require(a.owner());var c=e.session().context();var ids=c.businessIdentities();
         if(!Long.valueOf(a.company()).equals(ids.get("COMPANY"))||!Long.valueOf(a.store()).equals(ids.get("ORG_STORE"))
                 ||!Long.valueOf(a.broker()).equals(ids.get("BROKER")))throw deny();
-        if((mustBound||c.runId()!=null||c.sessionId()!=null)&&(!a.run().equals(c.runId())||!a.session().equals(c.sessionId())))throw deny();
+        if(!reference&&(mustBound||c.runId()!=null||c.sessionId()!=null)&&(!a.run().equals(c.runId())||!a.session().equals(c.sessionId())))throw deny();
     }
     private Source facts(String owner,String work,String run,String session,String listing,long rowVersion,String platform){
         var before=management.resolveOwn(owner,listing,rowVersion);
@@ -110,11 +111,14 @@ public final class StudioMarketingGenerationAdmission {
         var old=stored(owner,work,key(run),KIND);if(old!=null){if(!json.hash(old).equals(json.hash(value)))throw changed();return;}
         insert(owner,work,key(run),KIND,"ACCEPTED",value);
     }
-    public Source source(Anchor a,boolean bound){
-        signed(a,bound);
+    public Source source(Anchor a,boolean bound){return source(a,bound,false);}
+    /** 本人以现有成果权限明确读取原工件，允许同会话新工作只读引用，不授原运行执行权限。 */
+    Source referenceSource(Anchor a){return source(a,false,true);}
+    private Source source(Anchor a,boolean bound,boolean reference){
+        signed(a,bound,reference);
         var s=facts(a.owner(),a.work(),a.run(),a.session(),a.listing(),a.rowVersion(),a.platform());
         if(!a.sourceRevision().equals(s.sourceRevision())||!a.contentHash().equals(s.contentHash()))throw changed();
-        signed(a,bound);return s;
+        signed(a,bound,reference);return s;
     }
     public void requireCard(RegisteredAgentDescriptor descriptor){
         if(descriptor==null||!AGENT.equals(descriptor.agentId())||descriptor.agentCard()==null)throw deny();

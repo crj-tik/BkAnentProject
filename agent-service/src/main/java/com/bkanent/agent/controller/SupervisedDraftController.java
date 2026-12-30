@@ -84,6 +84,7 @@ public class SupervisedDraftController {
         };
         require(entry, operation);
         boolean generated = command.input().has("generatedDraft");
+        boolean pureGeneration=false;
         if (generated) requireGeneratedRead(entry);
         try {
             governance.assertRateLimit("supervisor.tasks", new SupervisorTaskRequest(command.sessionId(), actor,
@@ -107,6 +108,13 @@ public class SupervisedDraftController {
         if (generated) {
             ownership.assertOwned(command.sessionId(), actor);
             var source = input.path("generatedDraft");
+            var selected=input.path("listingRef");
+            try{
+                var pure=queries.marketingGenerationSource(actor,command.sessionId(),source.path("taskId").textValue(),source.path("artifactId").textValue(),source.path("version").intValue());
+                pureGeneration=pure.isPresent();
+                if(pureGeneration&&(!"legacy-local".equals(selected.path("sourceSystem").textValue())
+                        ||!pure.get().listingId().equals(selected.path("sourceId").textValue())))return failure(404,"DRAFT_GENERATED_SOURCE_NOT_FOUND");
+            }catch(RuntimeException denied){return failure(404,"DRAFT_GENERATED_SOURCE_NOT_FOUND");}
             var copy = queries.savedMarketingCopy(actor, command.sessionId(), source.path("taskId").textValue(),
                     source.path("artifactId").textValue(), source.path("version").intValue());
             requireGeneratedRead(entry);
@@ -132,7 +140,8 @@ public class SupervisedDraftController {
             if (studioMarketing == null) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
             studioMarketing.admit(actor, runId, command.sessionId(), command.requestId(), input);
         }
-        execution.bindSupervisedDraft(actor, runId, command.sessionId(), command.requestId(), input, operation);
+        if(pureGeneration)execution.bindSupervisedDraft(actor,runId,command.sessionId(),command.requestId(),input,operation,true);
+        else execution.bindSupervisedDraft(actor, runId, command.sessionId(), command.requestId(), input, operation);
         entry.requireRunAssociation();
         var bound = entry.session().context();
         if (!runId.equals(bound.runId()) || !command.sessionId().equals(bound.sessionId())) {
@@ -144,6 +153,14 @@ public class SupervisedDraftController {
         require(entry, operation);
         if (needsListing) require(entry, "listing.read");
         if (generated) requireGeneratedRead(entry);
+        if(pureGeneration){
+            entry.session().requirePermission(com.bkanent.common.marketing.StudioMarketingGeneration.OPERATION);
+            var source=input.path("generatedDraft");
+            try{
+                var same=queries.marketingGenerationSource(actor,command.sessionId(),source.path("taskId").textValue(),source.path("artifactId").textValue(),source.path("version").intValue());
+                if(same.isEmpty()||!same.get().listingId().equals(input.path("listingRef").path("sourceId").textValue()))return failure(404,"DRAFT_GENERATED_SOURCE_NOT_FOUND");
+            }catch(RuntimeException denied){return failure(404,"DRAFT_GENERATED_SOURCE_NOT_FOUND");}
+        }
         JsonNode result = drafts.command(actor, runId, command.sessionId(), command.requestId(), input);
         require(entry, operation);
         return ok(SupervisedDraftHttp.runView(result));

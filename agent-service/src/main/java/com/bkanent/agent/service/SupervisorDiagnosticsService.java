@@ -54,7 +54,7 @@ public class SupervisorDiagnosticsService {
         if (taskId != null && !taskId.isBlank()) {
             SupervisorWorkflowView workflow = supervisorWorkflowQueryService.findWorkflow(taskId, userId).orElse(null);
             List<TaskArtifactView> artifacts = workflow == null ? List.of() : supervisorWorkflowQueryService.listArtifacts(taskId, userId);
-            List<Object> handoffs = workflow == null ? List.of() : memoryStoreClient.listHandoffsByTask(taskId).stream().map(HandoffRelationQueryResponse::packet).map(Object.class::cast).toList();
+            List<Object> handoffs = workflow == null||supervisorWorkflowQueryService.marketingRunHidden(userId,taskId) ? List.of() : memoryStoreClient.listHandoffsByTask(taskId).stream().map(HandoffRelationQueryResponse::packet).map(Object.class::cast).toList();
             return new SupervisorDiagnosticsView("taskId", taskId, workflow, null, artifacts, handoffs, null, null);
         }
         if (traceId != null && !traceId.isBlank()) {
@@ -73,6 +73,7 @@ public class SupervisorDiagnosticsService {
                     response.meta().taskId(),
                     response.meta().traceId()
             );
+            supervisorWorkflowQueryService.requireMarketingArtifact(userId,response);
             return new SupervisorDiagnosticsView(
                     "artifactId",
                     artifactId,
@@ -106,7 +107,7 @@ public class SupervisorDiagnosticsService {
             }
             SupervisorWorkflowView workflow = supervisorWorkflowQueryService.findWorkflow(matchedTaskId, userId).orElse(null);
             List<TaskArtifactView> artifacts = workflow == null ? List.of() : supervisorWorkflowQueryService.listArtifacts(matchedTaskId, userId);
-            List<Object> handoffs = workflow == null ? List.of() : memoryStoreClient.listHandoffsByTask(matchedTaskId).stream().map(HandoffRelationQueryResponse::packet).map(Object.class::cast).toList();
+            List<Object> handoffs = workflow == null||supervisorWorkflowQueryService.marketingRunHidden(userId,matchedTaskId) ? List.of() : memoryStoreClient.listHandoffsByTask(matchedTaskId).stream().map(HandoffRelationQueryResponse::packet).map(Object.class::cast).toList();
             return new SupervisorDiagnosticsView("grayStrategyVersion", grayStrategyVersion, workflow, null, artifacts, handoffs, null, null);
         }
         throw new IllegalArgumentException("At least one diagnostics key is required");
@@ -123,7 +124,7 @@ public class SupervisorDiagnosticsService {
         agentPermissionService.assertCanReadWorkflow(userId, state.userId(), state.sessionId(), state.taskId(), state.traceId());
         SupervisorWorkflowView workflow = supervisorWorkflowQueryService.findWorkflow(state.taskId(), userId).orElse(null);
         List<TaskArtifactView> artifacts = supervisorWorkflowQueryService.listArtifacts(state.taskId(), userId);
-        List<Object> handoffs = memoryStoreClient.listHandoffsByTask(state.taskId()).stream().map(HandoffRelationQueryResponse::packet).map(Object.class::cast).toList();
+        List<Object> handoffs = supervisorWorkflowQueryService.marketingRunHidden(userId,state.taskId())?List.of():memoryStoreClient.listHandoffsByTask(state.taskId()).stream().map(HandoffRelationQueryResponse::packet).map(Object.class::cast).toList();
         return new SupervisorDiagnosticsView(lookupType, lookupValue, workflow, null, artifacts, handoffs, null, null);
     }
 

@@ -32,6 +32,8 @@ public class InMemorySessionStreamService implements SessionStreamService {
     private final SessionEventBus sessionEventBus;
     private final SessionSubscriberRegistry subscriberRegistry;
     private final SessionEventAuditService sessionEventAuditService;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private com.bkanent.agent.studio.StudioMarketingGenerationReadGuard marketingGenerationGuard;
     private final Object[] sessionLocks = new Object[64];
     private final ScheduledExecutorService heartbeatExecutor = Executors.newScheduledThreadPool(1, runnable -> {
         Thread thread = new Thread(runnable, "session-stream-heartbeat");
@@ -65,6 +67,8 @@ public class InMemorySessionStreamService implements SessionStreamService {
                                 String afterEventId,
                                 Long afterSequence) {
         SseEmitter emitter = createEmitter();
+        var deliveryGuard=marketingGenerationGuard==null?(java.util.function.Predicate<SessionStreamEvent>)(event->true)
+                :marketingGenerationGuard.streamGuard(sessionId,taskId);
         String subscriberId = UUID.randomUUID().toString();
         AtomicLong lastDeliveredSequence = new AtomicLong(afterSequence == null ? 0L : afterSequence);
         AtomicLong replayCursor = new AtomicLong(afterSequence == null
@@ -96,23 +100,23 @@ public class InMemorySessionStreamService implements SessionStreamService {
                                 return;
                             }
                             boolean replayComplete = replayPersistedEvents(
-                                    sessionId, taskId, emitter, replayCursor, lastDeliveredSequence, closed, cleanup);
+                                    sessionId, taskId, emitter, replayCursor, lastDeliveredSequence, closed, cleanup, deliveryGuard);
                             if (replayComplete && (event.sequence() == null || event.sequence() > replayCursor.get())) {
-                                sendEvent(taskId, emitter, event, lastDeliveredSequence, closed, cleanup);
+                                sendEvent(taskId, emitter, event, lastDeliveredSequence, closed, cleanup, deliveryGuard);
                             }
                         }
                     });
             synchronized (subscriptionGate) {
                 replayPersistedEvents(sessionId, taskId, emitter,
-                        replayCursor, lastDeliveredSequence, closed, cleanup);
+                        replayCursor, lastDeliveredSequence, closed, cleanup, deliveryGuard);
                 replaying.set(false);
                 while (!pendingLiveEvents.isEmpty()) {
                     SessionStreamEvent event = pendingLiveEvents.poll();
                     boolean replayComplete = replayPersistedEvents(
-                            sessionId, taskId, emitter, replayCursor, lastDeliveredSequence, closed, cleanup);
+                            sessionId, taskId, emitter, replayCursor, lastDeliveredSequence, closed, cleanup, deliveryGuard);
                     if (event != null && replayComplete
                             && (event.sequence() == null || event.sequence() > replayCursor.get())) {
-                        sendEvent(taskId, emitter, event, lastDeliveredSequence, closed, cleanup);
+                        sendEvent(taskId, emitter, event, lastDeliveredSequence, closed, cleanup, deliveryGuard);
                     }
                 }
             }
@@ -126,7 +130,7 @@ public class InMemorySessionStreamService implements SessionStreamService {
                         long now = System.currentTimeMillis();
                         if (!closed.get() && now - lastNotificationAtMs.get() >= IDLE_REPLAY_INTERVAL_MS) {
                             replayPersistedEvents(sessionId, taskId, emitter,
-                                    replayCursor, lastDeliveredSequence, closed, cleanup);
+                                    replayCursor, lastDeliveredSequence, closed, cleanup, deliveryGuard);
                             lastNotificationAtMs.set(now);
                         }
                     }
@@ -156,7 +160,7 @@ public class InMemorySessionStreamService implements SessionStreamService {
                                          AtomicLong replayCursor,
                                          AtomicLong lastDeliveredSequence,
                                          AtomicBoolean closed,
-                                         Runnable cleanup) {
+                                         Runnable cleanup,java.util.function.Predicate<SessionStreamEvent> deliveryGuard) {
         for (int page = 0; page < MAX_REPLAY_PAGES_PER_PASS && !closed.get(); page++) {
             long cursor = replayCursor.get();
             List<SessionStreamEvent> events = sessionEventAuditService.replay(
@@ -174,7 +178,7 @@ public class InMemorySessionStreamService implements SessionStreamService {
                     replayCursor.set(sequence);
                     advanced = true;
                 }
-                sendEvent(taskId, emitter, event, lastDeliveredSequence, closed, cleanup);
+                sendEvent(taskId, emitter, event, lastDeliveredSequence, closed, cleanup, deliveryGuard);
             }
             if (events.size() < REPLAY_PAGE_SIZE || !advanced) {
                 return true;
@@ -188,7 +192,7 @@ public class InMemorySessionStreamService implements SessionStreamService {
                            SessionStreamEvent event,
                            AtomicLong lastDeliveredSequence,
                            AtomicBoolean closed,
-                           Runnable cleanup) {
+                           Runnable cleanup,java.util.function.Predicate<SessionStreamEvent> deliveryGuard) {
         if (closed.get() || !SessionStreamVisibility.isVisibleToTask(event, taskId)) {
             return;
         }
@@ -196,6 +200,9 @@ public class InMemorySessionStreamService implements SessionStreamService {
             Long sequence = event.sequence();
             if (sequence != null && sequence > 0 && sequence <= lastDeliveredSequence.get()) {
                 return;
+            }
+            if(!deliveryGuard.test(event)){
+                cleanup.run();emitter.complete();return;
             }
             try {
                 SseEmitter.SseEventBuilder builder = SseEmitter.event()

@@ -576,7 +576,7 @@ class SupervisedDraftHttpBoundaryTest {
             var principal = mock(AgentPrincipalContext.class);
             when(principal.userId()).thenAnswer(call -> AgentAuthorizationScope.current().requireActor(null));
             var oldController = new AgentController(null, null, null, null, null, null, null, null, null, null,
-                    null, null, null, null, null, null, stream, null, null, null, principal, ownership);
+                    null, queries, null, null, null, null, stream, null, null, null, principal, ownership);
             var draftController = new SupervisedDraftController(drafts, execution, ownership,
                     mock(com.bkanent.agent.service.SupervisorGovernanceService.class), json, queries);
             org.springframework.test.util.ReflectionTestUtils.setField(draftController,"v2Application",v2Application);

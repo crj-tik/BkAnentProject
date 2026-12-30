@@ -75,6 +75,15 @@ public class SupervisorAsyncWorkflowService {
         this.executor = supervisorAsyncExecutor;
     }
 
+    @Autowired(required=false)
+    private com.bkanent.agent.studio.StudioMarketingGenerationReadGuard marketingGenerationGuard;
+
+    private SupervisorAsyncWorkflowStatusResponse authorizedProjection(String actor,SupervisorAsyncWorkflowStatusResponse response){
+        if(response==null||marketingGenerationGuard==null||marketingGenerationGuard.visibleRun(actor,response.taskId()))return response;
+        return new SupervisorAsyncWorkflowStatusResponse(response.sessionId(),response.taskId(),response.asyncWorkflowId(),response.status(),null,
+                com.bkanent.agent.studio.StudioMarketingGenerationReadGuard.HIDDEN,response.traceId());
+    }
+
     @Autowired
     public void setDurableRunProjection(SupervisorDurableRunProjection projection) {
         this.durableRunProjection = projection;
@@ -155,7 +164,7 @@ public class SupervisorAsyncWorkflowService {
         if (entity == null) {
             return null;
         }
-        return queryAuthorizedStatus(entity, userId, "async workflow query");
+        return authorizedProjection(userId,queryAuthorizedStatus(entity, userId, "async workflow query"));
     }
 
     public SupervisorAsyncWorkflowView queryView(String asyncWorkflowId, String userId) {
@@ -164,7 +173,7 @@ public class SupervisorAsyncWorkflowService {
             return null;
         }
         assertCanQuery(entity, userId, "async workflow view");
-        var status = toStatusResponse(entity);
+        var status = authorizedProjection(userId,toStatusResponse(entity));
         return new SupervisorAsyncWorkflowView(
                 status.sessionId(),
                 status.taskId(),
@@ -261,7 +270,7 @@ public class SupervisorAsyncWorkflowService {
                 "async workflow cancel"
         );
         if (isTerminal(entity.getStatus())) {
-            return toStatusResponse(entity);
+            return authorizedProjection(userId,toStatusResponse(entity));
         }
         boolean versioned = com.bkanent.agent.authorization.AgentAuthorizationScope.current() != null;
         if (versioned && (toolLoopRunner == null || !toolLoopRunner.hasRun(entity.getTaskId())))
@@ -273,7 +282,7 @@ public class SupervisorAsyncWorkflowService {
                 var current = readCurrent(entity);
                 if (current == null || !current.terminal())
                     throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.CONTEXT_CONFLICT);
-                return queryAuthorizedStatus(entity, userId, "original async workflow cancel completed");
+                return authorizedProjection(userId,queryAuthorizedStatus(entity, userId, "original async workflow cancel completed"));
             }
         }
         long now = System.currentTimeMillis();
@@ -291,7 +300,7 @@ public class SupervisorAsyncWorkflowService {
         );
         if (updated == 0) {
             entity = findEntity(asyncWorkflowId);
-            return entity == null ? null : toStatusResponse(entity);
+            return entity == null ? null : authorizedProjection(userId,toStatusResponse(entity));
         }
         entity.setCancelRequested(1);
         entity.setStatus("CANCELLED");
@@ -305,7 +314,7 @@ public class SupervisorAsyncWorkflowService {
                 "durationMs", elapsed(entity)
         ), entity.getTraceId());
         agentMetricsService.recordAsyncWorkflow("CANCELLED", elapsed(entity));
-        return toStatusResponse(entity);
+        return authorizedProjection(userId,toStatusResponse(entity));
     }
 
     public SupervisorAsyncWorkflowCreateResponse retryWorkflow(String asyncWorkflowId, String userId) {
@@ -369,6 +378,8 @@ public class SupervisorAsyncWorkflowService {
                 entity.getTraceId(),
                 "async workflow stream subscribe"
         );
+        if(marketingGenerationGuard!=null&&!marketingGenerationGuard.visibleRun(userId,entity.getTaskId()))
+            throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.PERMISSION_DENIED);
         return sessionStreamService.subscribe(entity.getSessionId(), entity.getTaskId(), afterEventId, afterSequence);
     }
 

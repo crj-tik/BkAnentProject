@@ -76,8 +76,12 @@ class StudioV3ColdRecoveryTest {
         }finally{jdbc.execute("SHUTDOWN");}
     }
     static void schema(Path root,DriverManagerDataSource ds,String name)throws Exception{
-        String sql=Files.readString(root.resolve("sql/migrations").resolve(name)).replace("USE bk_agent;","").replace("ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci","");
-        new ResourceDatabasePopulator(new ByteArrayResource(sql.getBytes(java.nio.charset.StandardCharsets.UTF_8))).execute(ds);
+        var source=root.resolve("sql/migrations").resolve(name).toRealPath();
+        String sql=Files.readString(source,java.nio.charset.StandardCharsets.UTF_8).replace("USE bk_agent;","").replace("ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci","");
+        // 保持仓内 SQL 的现有 H2 兼容处理，只把资源路径和 UTF-8 编码显式化，报告可定位原文件。
+        var populator=new ResourceDatabasePopulator(new ByteArrayResource(sql.getBytes(java.nio.charset.StandardCharsets.UTF_8),source.toString()));
+        populator.setSqlScriptEncoding(java.nio.charset.StandardCharsets.UTF_8.name());
+        populator.execute(ds);
     }
     static List<?> oldRows(JdbcTemplate jdbc,String w){
         return List.of(

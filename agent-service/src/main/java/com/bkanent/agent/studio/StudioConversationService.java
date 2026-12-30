@@ -14,6 +14,8 @@ import org.springframework.stereotype.Service;
 public class StudioConversationService {
     private final StudioRepository db;
     private final StudioJson json;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private StudioMarketingGenerationReadGuard marketingGenerationGuard;
     StudioConversationService(StudioRepository db,StudioJson json){this.db=db;this.json=json;}
 
     public Map<String,Object> create(String owner,Map<String,Object> body){
@@ -100,7 +102,7 @@ public class StudioConversationService {
         // 历史消息就地读，关联同一工作、本人、原请求；不复制审批、产物或模型记忆。
         String sql="SELECT p.* FROM (SELECT m.message_id,m.role,m.content,m.created_at_ms,m.work_id,r.run_id FROM studio_v3_work_link l JOIN studio_work w ON w.owner_id=l.owner_id AND w.work_id=l.work_id JOIN studio_message m ON m.work_id=w.work_id LEFT JOIN studio_run r ON r.owner_id=l.owner_id AND r.work_id=m.work_id AND r.request_id=m.request_id WHERE l.owner_id=? AND l.conversation_id=? UNION ALL SELECT m.message_id,m.role,m.content,m.created_at_ms,NULL AS work_id,NULL AS run_id FROM studio_v3_message m WHERE m.owner_id=? AND m.conversation_id=?) p";
         return page(db.queryForList(sql+filter+" ORDER BY p.created_at_ms,p.message_id LIMIT "+(l+1),args.toArray()),l,"created_at_ms","message_id",r->{
-            Map<String,Object> out=new LinkedHashMap<>();out.put("messageId",r.get("message_id"));out.put("role",r.get("role"));out.put("content",r.get("content"));out.put("createdAt",json.instant(json.number(r.get("created_at_ms"))));out.put("workId",r.get("work_id"));out.put("runId",r.get("run_id"));return out;
+            Map<String,Object> out=new LinkedHashMap<>();out.put("messageId",r.get("message_id"));out.put("role",r.get("role"));out.put("content","assistant".equals(r.get("role"))&&marketingGenerationGuard!=null?marketingGenerationGuard.assistantText(owner,json.text(r.get("run_id")),json.text(r.get("content"))):r.get("content"));out.put("createdAt",json.instant(json.number(r.get("created_at_ms"))));out.put("workId",r.get("work_id"));out.put("runId",r.get("run_id"));return out;
         });
     }
 }

@@ -14,7 +14,7 @@ public final class StudioManagedListingRef {
         public Request(String requestId,long listingId,Long expectedVersion,String authorizationHash){this(requestId,listingId,expectedVersion,authorizationHash,false);}
         public Request {
             if(requestId==null || !requestId.matches("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
-                    || listingId<=0 || expectedVersion!=null && expectedVersion<0
+                    || listingId<=0 || expectedVersion!=null && expectedVersion<0 || ownOnly && expectedVersion==null
                     || authorizationHash==null || !authorizationHash.matches("[0-9a-f]{64}")) throw new IllegalArgumentException("房源引用请求无效");
         }
         public String digest(){return hash(ownOnly?"v3.managed-listing.own-generation.read.request.1":"v3.managed-listing.read.request.1",requestId,Long.toString(listingId),
@@ -40,6 +40,7 @@ public final class StudioManagedListingRef {
                 ||!"ON_SALE".equals(s.facts().attributes().get("status"))
                 ||!java.util.Set.of("layout","status").containsAll(s.facts().attributes().keySet())||!s.facts().unknownFields().isEmpty()
                 ||!(s.dataMode()==ListingDataMode.UNKNOWN||s.dataMode()==ListingDataMode.REAL)
+                ||s.facts().totalPrice()!=null&&(!"CNY".equals(s.facts().totalPrice().currency())||s.facts().totalPrice().unit()!=ListingMoney.Unit.YUAN)
                 ||!s.contentHash().equals(ListingSnapshotFactory.contentHash(s.listingRef(),s.dataMode(),s.datasetId(),s.facts())))
             throw new IllegalArgumentException("纯生成事实未绑定原管理行");
         return hash("v3.managed-listing.own-generation.read.response.1",r.digest(),Long.toString(f.listingId()),Long.toString(f.rowVersion()),

@@ -75,6 +75,46 @@ class StudioConversationIngressHttpTest {
         assertThat(b.path("intent").asText()).isEqualTo("WAIT_INPUT");assertThat(b.path("workId").asText()).isEqualTo(work);assertThat(b.path("runId").asText()).isEqualTo(run);
         verify(f.workflows).submitWorkflow(argThat(r->run.equals(r.continueRunId())&&session.equals(r.sessionId())));
     }
+    @Test void admissionDrainKeepsReplayAndOriginalWaitButStartsNoNewWorkOrRun()throws Exception{
+        var deployment=new org.springframework.mock.env.MockEnvironment();f.ingress.setEnvironment(deployment);
+        f.choose("NEW_WORK",null);var first=payload(send(cid,req("opening","找房")));
+        String wid=first.path("workId").asText(),rid=first.path("runId").asText(),session=(String)f.db.work("isolated-a",wid,false).get("session_id");
+        deployment.setProperty(StudioConversationIngress.ACCEPT_NEW_RUNS,"false");
+        assertThat(payload(send(cid,req("opening","找房")))).isEqualTo(first);
+        assertThat(payload(mvc.perform(get(BASE+"/"+cid+"/receipts/opening")))).isEqualTo(first);
+        for(String intent:List.of("NEW_WORK","NEW_RUN","CONTINUE_WORK")){
+            boolean create="NEW_WORK".equals(intent);f.choose(intent,create?null:"W1");
+            var input=new LinkedHashMap<>(req("stopped-"+intent,"做新的工作"));if(!create)input.put("targetWorkId",wid);
+            send(cid,input).andExpect(status().isServiceUnavailable()).andExpect(jsonPath("$.code").value("V3_ADMISSION_PAUSED"));
+        }
+        assertThat(count("studio_work")).isOne();assertThat(count("studio_run")).isOne();assertThat(f.issued.get()).isOne();
+        f.choose("WAIT_INPUT","W1");
+        when(f.queries.findWorkflow(rid,"isolated-a")).thenReturn(Optional.of(new SupervisorWorkflowView(session,rid,"trace","WAITING_USER_INPUT",null,List.of(),List.of(),null,null,null,null)));
+        when(f.orchestration.originalRequest(rid)).thenReturn(new SupervisorTaskRequest(session,"isolated-a",rid,"trace","原目标",Map.of("contextRevision",1,"workId",wid),"studio",true));
+        var reply=payload(send(cid,Map.of("requestId","wait","content","预算三百万","targetWorkId",wid)));
+        assertThat(reply.path("runId").asText()).isEqualTo(rid);assertThat(reply.path("workId").asText()).isEqualTo(wid);
+        verify(f.workflows).submitWorkflow(argThat(v->rid.equals(v.continueRunId())));
+        f.choose("CHAT",null);assertThat(payload(send(cid,req("info","解释一下"))).path("workId").isNull()).isTrue();
+        f.choose("NEW_WORK",null);deployment.setProperty(StudioConversationIngress.ACCEPT_NEW_RUNS,"invalid");
+        send(cid,req("stopped-NEW_WORK","做新的工作")).andExpect(status().isServiceUnavailable());
+        deployment.setProperty(StudioConversationIngress.ACCEPT_NEW_RUNS,"true");
+        var after=payload(send(cid,req("stopped-NEW_WORK","做新的工作")));assertThat(after.path("runId").asText()).isNotEqualTo(rid);
+        assertThat(payload(send(cid,req("stopped-NEW_WORK","做新的工作")))).isEqualTo(after);
+    }
+    @Test void turningOffAdmissionWhileIntentIsInFlightDoesNotDispatchANewRun()throws Exception{
+        var deployment=new org.springframework.mock.env.MockEnvironment();f.ingress.setEnvironment(deployment);
+        f.choose("NEW_WORK",null);
+        var started=new CountDownLatch(1);var release=new CountDownLatch(1);
+        when(f.model.call(anyList(),anyList())).thenAnswer(call->{started.countDown();
+            if(!release.await(8,TimeUnit.SECONDS))throw new IllegalStateException("未收到测试放行");return new AssistantMessage(f.modelDecision.get());});
+        var pool=Executors.newSingleThreadExecutor();
+        try{
+            var result=pool.submit(()->send(cid,req("in-flight","找房")));
+            assertThat(started.await(5,TimeUnit.SECONDS)).isTrue();deployment.setProperty(StudioConversationIngress.ACCEPT_NEW_RUNS,"false");release.countDown();
+            result.get(8,TimeUnit.SECONDS).andExpect(status().isServiceUnavailable()).andExpect(jsonPath("$.code").value("V3_ADMISSION_PAUSED"));
+            assertThat(count("studio_work")).isZero();assertThat(count("studio_run")).isZero();verify(f.workflows,never()).submitWorkflow(any());
+        }finally{release.countDown();pool.shutdownNow();}
+    }
     @Test void noCredentialInIntentPromptAndSelectedWorkIsNotForked()throws Exception{
         f.choose("CHAT",null);payload(send(cid,req("s","Bearer nopriv.example 请解释")));
         var messages=org.mockito.ArgumentCaptor.<List<Message>>captor();verify(f.model).call(messages.capture(),anyList());

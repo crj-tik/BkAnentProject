@@ -25,6 +25,8 @@ public class StudioArtifactsService {
     @org.springframework.beans.factory.annotation.Autowired(required=false)
     private StudioRecommendationSourceReader pairSourceReader;
     @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private StudioMarketingGenerationReadGuard marketingGenerationGuard;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
     private com.bkanent.agent.client.SupervisedWorkflowTransport pairTransport;
     public void syncLatest(String owner, String workId) {
         var work = repository.work(owner, workId, false);
@@ -143,7 +145,7 @@ public class StudioArtifactsService {
         }
         var rows = repository.queryForList("SELECT * FROM studio_artifact_series WHERE work_id=? AND owner_id=? AND (created_at_ms>? OR (created_at_ms=? AND series_id>?)) ORDER BY created_at_ms,series_id LIMIT " + (limit + 1), workId, owner, after, after, afterId);
         boolean more = rows.size() > limit; if (more) rows = rows.subList(0, limit);
-        List<Map<String, Object>> items = rows.stream().map(row -> get(owner, json.text(row.get("series_id")), null)).toList();
+        List<Map<String, Object>> items = rows.stream().filter(row->marketingGenerationGuard==null||marketingGenerationGuard.visibleProjection(owner,json.text(row.get("series_id")))).map(row -> get(owner, json.text(row.get("series_id")), null)).toList();
         String next = null; if (more && !rows.isEmpty()) { var last = rows.get(rows.size() - 1); next = Base64.getUrlEncoder().withoutPadding().encodeToString((last.get("created_at_ms") + ":" + last.get("series_id")).getBytes(StandardCharsets.UTF_8)); }
         return json.page(items, next);
     }
@@ -154,6 +156,8 @@ public class StudioArtifactsService {
         long version = requestedVersion == null ? json.number(series.get("current_version")) : requestedVersion;
         var revisions = repository.queryForList("SELECT * FROM studio_artifact_revision WHERE series_id=? AND version_no=?", seriesId, version);
         if (revisions.isEmpty()) throw StudioException.missing(); var revision = revisions.get(0);
+        if(marketingGenerationGuard!=null)marketingGenerationGuard.requireProjection(owner,json.text(series.get("work_id")),
+                json.text(revision.get("task_id")),json.text(work.get("session_id")),json.text(series.get("source_artifact_id")));
         List<Map<String, Object>> sources = json.objects(json.read(json.text(revision.get("sources_json"))).get("refs"));
         boolean staleSource = false;
         boolean comparison="listing.comparison".equals(series.get("artifact_type"));
@@ -301,6 +305,7 @@ public class StudioArtifactsService {
     }
     public Map<String, Object> save(String owner, String seriesId, Map<String, Object> body) {
         var metadata = series(owner, seriesId, false); String workId = json.text(metadata.get("work_id"));
+        if(marketingGenerationGuard!=null&&!marketingGenerationGuard.visibleProjection(owner,seriesId))throw StudioException.missing();
         return repository.transaction(() -> {
             repository.work(owner, workId, true); var series = series(owner, seriesId, true);
             String requestId = json.required(body.get("requestId"), "请求编号", 128); String hash = json.hash(body);

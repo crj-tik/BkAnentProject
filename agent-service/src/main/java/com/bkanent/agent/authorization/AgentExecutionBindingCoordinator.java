@@ -174,6 +174,10 @@ public final class AgentExecutionBindingCoordinator {
     /** Fixed typed workflow admission; no legacy fallback or registration in the generic run store. */
     public void bindSupervisedDraft(String actor, String runId, String sessionId, String requestId,
                                     JsonNode command, String operation) {
+        bindSupervisedDraft(actor,runId,sessionId,requestId,command,operation,false);
+    }
+    /** 只由原控制器在真实纯生成工件查证后附加当前生成用途权；原普通SAVE签发范围不变。 */
+    public void bindSupervisedDraft(String actor,String runId,String sessionId,String requestId,JsonNode command,String operation,boolean pureGeneration){
         if (!properties.isEnabled()) throw new AuthzException(AuthzErrorCode.AUTHENTICATION_REQUIRED);
         if (!"marketing.draft.write.own".equals(operation) && !"marketing.draft.review.own".equals(operation))
             throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
@@ -185,11 +189,13 @@ public final class AgentExecutionBindingCoordinator {
         if (generated && (!"SAVE".equals(commandType) || !"marketing.draft.write.own".equals(operation))) {
             throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
         }
+        if(pureGeneration&&!generated)throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
         // 在专用的新本人确认请求里一并验既有写权，不用旧确认身份，也不改变普通工作流的签发。
         boolean hrReview=com.bkanent.common.authz.HrHandoffStoreContinuation.reserved(runId)
                 && "marketing.draft.review.own".equals(operation);
         bindTuple(actor, runId, sessionId, supervisedDraftExecutionHash(actor, runId, sessionId, requestId, command),
-                generated ? java.util.List.of("listing.read", operation, "agent.workflow.read", "agent.workflow.artifact.read")
+                pureGeneration ? java.util.List.of("listing.read", operation, "agent.workflow.read", "agent.workflow.artifact.read",com.bkanent.common.marketing.StudioMarketingGeneration.OPERATION)
+                        : generated ? java.util.List.of("listing.read", operation, "agent.workflow.read", "agent.workflow.artifact.read")
                         : adjustsImages ? java.util.List.of(operation) : hrReview
                         ? java.util.List.of("listing.read", operation, "marketing.draft.write.own") : java.util.List.of("listing.read", operation));
     }
