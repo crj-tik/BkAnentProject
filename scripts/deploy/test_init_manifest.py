@@ -154,7 +154,8 @@ def main() -> None:
             ('r01-t05-permission', 'r01-t05-lock-20261229-v1', 'bk_memory', 'sql/migrations/20261229_r01_t05_lock.sql'),
             ('r01-t05-permission', 'r01-t05-sample-20261229-v2', 'bk_memory', 'sql/migrations/20261229_r01_t05_sample.sql'),
             ('r01-t05-addresses', 'r01-t05-addresses-20261230-v1', 'bk_memory', 'sql/migrations/20261230_r01_t05_addresses.sql'),
-            ('r01-t05-qwen', 'r01-t05-qwen-20261230-v1', 'bk_rag', 'sql/migrations/20261230_r01_t05_qwen.sql')]:
+            ('r01-t05-qwen', 'r01-t05-qwen-20261230-v1', 'bk_rag', 'sql/migrations/20261230_r01_t05_qwen.sql'),
+            ('r01-t05-permission', 'r01-t05-region-20261230-v1', 'bk_memory', 'sql/migrations/20261230_r01_t05_region.sql')]:
         fail('r01 synthetic Listing reconciliation must be opt-in')
     local_only = [(phase, database, path) for _, phase, _, database, path, *_ in rows
                   if phase == "rag-dev" or path.endswith("_rag_dev_runtime.sql")]
@@ -241,10 +242,13 @@ def main() -> None:
             if not reviewed_promotion and not reviewed_contract and not reviewed_platform_legacy:
                 fail(f"unreviewed database retirement or missing empty-database guard: {relative}")
         delete_statements = re.findall(r"(?ims)^\s*DELETE\s+FROM\s+([a-z0-9_]+)(.*?);", migration)
-        if relative == "sql/migrations/20261229_r01_t05_sample.sql":
+        sample_hashes = {
+            "sql/migrations/20261229_r01_t05_sample.sql": "3e18b61fba87e05ba7650e57eea63eb6d91d04e0f6c375a37016a862f600cfea",
+            "sql/migrations/20261230_r01_t05_region.sql": "dad509bcc7f6a0e1b4e384d2f7d3367a00e2fa52b45d591e31e7dd3c0cddce35",
+        }
+        if relative in sample_hashes:
             # 仅允许逐行核对原值的七条合成样本清理，改动任何谓词都要重新复核。
-            if (hashlib.sha256(migration.encode()).hexdigest() !=
-                    "3e18b61fba87e05ba7650e57eea63eb6d91d04e0f6c375a37016a862f600cfea"
+            if (hashlib.sha256(migration.encode()).hexdigest() != sample_hashes[relative]
                     or len(delete_statements) != 7 or migration.count("ROW_COUNT()=1") != 7):
                 fail("unreviewed r01 synthetic sample cleanup")
         elif delete_statements:

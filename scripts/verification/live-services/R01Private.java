@@ -31,21 +31,24 @@ public final class R01Private {
     private final MemoryContextKey context;
     private final Instant time;
     private final String run;
+    private final boolean regional;
     private RagIndexEvent projection;
 
     private R01Private(JsonNode input) {
         this.input = input;
         run = UUID.fromString(input.required("run").asText()).toString();
         time = Instant.parse(input.required("time").asText()).truncatedTo(ChronoUnit.MICROS);
-        String domain = "marketing".equals(input.required("action").asText()) ? "marketing" : "listing";
-        context = new MemoryContextKey("t05-" + run, domain, domain + "-agent", "c-" + run);
+        regional = "region".equals(input.required("action").asText());
+        String owner = regional ? UUID.fromString(input.required("base").asText()).toString() : run;
+        String domain = regional || "marketing".equals(input.required("action").asText()) ? "marketing" : "listing";
+        context = new MemoryContextKey("t05-" + owner, domain, domain + "-agent", "c-" + run);
     }
 
     private MemoryMessage message(String hash) {
         var ref = new MemorySourceRef(MemorySourceRef.Kind.MESSAGE, context, "m-" + run, "e-" + run, 1L,
                 new MemoryRevision(1, hash, "message.v2"));
         return new MemoryMessage(ref.sourceId(), context, 1, new MemoryAssociation("matter-1", "run-1", "task-1", null),
-                MemoryMessage.Role.USER, "合成偏好：预算100万", List.of(), List.of(), ref);
+                MemoryMessage.Role.USER, regional ? "合成偏好：城北" : "合成偏好：预算100万", List.of(), List.of(), ref);
     }
 
     private Map<String, Object> fixture() {
@@ -53,11 +56,11 @@ public final class R01Private {
         var message = message(MemoryCanonicalHash.messageHash(message(ZERO)));
         var dep = new MemorySourceDependency(message.source(), null);
         var key = new PreferenceBlockKey(context.ownerId(), context.ownerId(), MemoryScope.privateScope(
-                context.domainId(), context.agentId()), "budget");
+                context.domainId(), context.agentId()), regional ? "region" : "budget");
         String id = "p-" + key.identityHash();
         phase = "PREFERENCE";
-        var candidate = new MemoryPreferenceAssessment("budget", PreferenceTransition.Assessment.PREFERENCE,
-                PreferenceTransition.Change.OBSERVATION, PreferenceTransition.Polarity.AFFIRMATIVE, MemoryJsonValue.string("100万"),
+        var candidate = new MemoryPreferenceAssessment(regional ? "region" : "budget", PreferenceTransition.Assessment.PREFERENCE,
+                PreferenceTransition.Change.OBSERVATION, PreferenceTransition.Polarity.AFFIRMATIVE, MemoryJsonValue.string(regional ? "城北" : "100万"),
                 null, null, null, null, List.of(), .9, "t05-v1", dep);
         String tid = "t-" + MemoryCanonicalHash.contentHash(List.of(id, context, message.source().sourceEventId()));
         var transition = new PreferenceTransition(tid, 1, 1, candidate.assessment(), candidate.change(),
@@ -163,7 +166,7 @@ public final class R01Private {
             var job = new R01Private(JSON.readTree(System.in));
             var data = job.fixture();
             Object result = switch (job.input.required("action").asText()) {
-                case "fixture", "marketing" -> data;
+                case "fixture", "marketing", "region" -> data;
                 case "absent" -> job.probe(false);
                 case "present" -> job.probe(true);
                 default -> throw new IllegalArgumentException();

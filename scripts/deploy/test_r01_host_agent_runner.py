@@ -44,6 +44,9 @@ class R01HostAgentRunnerTest(unittest.TestCase):
             ('r01-t05-services', 'r01-t05-services-20261229-v1', 'bk_memory', 'sql/ordinary.sql'),
             ('r01-t05-permission', 'r01-t05-lock-20261229-v1', 'bk_memory', 'sql/ordinary.sql'),
             ('r01-t05-permission', 'r01-t05-sample-20261229-v2', 'bk_memory', 'sql/ordinary.sql'),
+            ('r01-t05-addresses', 'r01-t05-addresses-20261230-v1', 'bk_memory', 'sql/ordinary.sql'),
+            ('r01-t05-qwen', 'r01-t05-qwen-20261230-v1', 'bk_rag', 'sql/ordinary.sql'),
+            ('r01-t05-permission', 'r01-t05-region-20261230-v1', 'bk_memory', 'sql/ordinary.sql'),
         ], 1):
             check = 'docker/mysql/checks/r01.sql'
             rows.append('\t'.join((f'{number:03d}', phase, version, db, sql, digest(sql), check, digest(check))))
@@ -84,11 +87,18 @@ esac
         self.assertEqual(['008 r01-t05-services-20261229-v1 -> bk_memory [r01-t05-services]'], services.stdout.splitlines())
         permission = self.call('r01-t05-permission', dry=True)
         self.assertEqual(['009 r01-t05-lock-20261229-v1 -> bk_memory [r01-t05-permission]',
-                          '010 r01-t05-sample-20261229-v2 -> bk_memory [r01-t05-permission]'], permission.stdout.splitlines())
+                          '010 r01-t05-sample-20261229-v2 -> bk_memory [r01-t05-permission]',
+                          '013 r01-t05-region-20261230-v1 -> bk_memory [r01-t05-permission]'], permission.stdout.splitlines())
+        self.assertEqual(['011 r01-t05-addresses-20261230-v1 -> bk_memory [r01-t05-addresses]'],
+                         self.call('r01-t05-addresses', dry=True).stdout.splitlines())
+        self.assertEqual(['012 r01-t05-qwen-20261230-v1 -> bk_rag [r01-t05-qwen]'],
+                         self.call('r01-t05-qwen', dry=True).stdout.splitlines())
         for mode in ('fresh', 'upgrade', 'r01-host-agent', 'r01-t05', 'r01-t05-reader'):
             text = self.call(mode, dry=True).stdout
             self.assertNotIn('r01-t05-services', text)
             self.assertNotIn('r01-t05-permission', text)
+            self.assertNotIn('r01-t05-addresses', text)
+            self.assertNotIn('r01-t05-qwen', text)
 
     def test_only_opt_in_and_no_legacy_mode_weakening(self):
         self.assertEqual('004 ' + VERSION + ' -> bk_agent [r01-host-agent]', self.call(dry=True).stdout.strip())

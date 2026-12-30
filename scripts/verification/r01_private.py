@@ -58,6 +58,8 @@ def plan():
         if "\tr01-t05-permission\t" not in line:
             continue
         _, _, version, db, path, sha, check, check_sha = line.split("\t")
+        if version == "r01-t05-region-20261230-v1":
+            continue  # 仅双记录流程读取第二个维度。
         name = version.split("-")[2]
         versions = {"lock": "r01-t05-lock-20261229-v1", "sample": "r01-t05-sample-20261229-v2"}
         require(name in versions and name not in rows and db == "bk_memory"
@@ -70,7 +72,7 @@ def plan():
     return rows
 
 
-def lock(rows, ip, enable):
+def lock(rows, ip, enable, *, verify_accounts=None):
     sql, verify = rows["lock"]
     grant, revoke = [s for s in sql.splitlines() if not s.startswith(b"--") and s.strip()]
     host = ip.encode("ascii")
@@ -79,7 +81,7 @@ def lock(rows, ip, enable):
         P["admin"]((grant if enable else revoke).replace(b"{{HOST}}", host))
     require(P["admin"](check.replace(b"{{EXPECTED}}", b"1" if enable else b"0")) == b"1", "LOCK_PERMISSION")
     if not enable:
-        P["check_accounts"](ip)
+        (verify_accounts or P["check_accounts"])(ip)
 
 
 def sample(rows, data, action):

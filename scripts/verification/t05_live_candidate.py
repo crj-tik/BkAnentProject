@@ -60,6 +60,9 @@ COMPOSE_FILES = [f for k in ("addresses", "qwen") for f in
                  (f"sql/migrations/20261230_r01_t05_{k}.sql", f"docker/mysql/checks/r01-t05-{k}.sql")]
 
 
+REGION_FILE = "sql/migrations/20261230_r01_t05_region.sql"
+
+
 def digest(file):
     with file.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -109,14 +112,14 @@ def prepare(out):
     fixture.write_text(text.replace(selector,
         "WHERE SQL_STATEMENT LIKE 'SELECT % FROM rag_document_state WHERE space_id=? AND document_id%'"
         " AND SQL_STATEMENT NOT LIKE '%INFORMATION_SCHEMA.QUERY_STATISTICS%'"), encoding="utf-8", newline="\n")
-    for name in FILES + READER_FILES + SERVICE_FILES + PERMISSION_FILES + COMPOSE_FILES:
+    for name in FILES + READER_FILES + SERVICE_FILES + PERMISSION_FILES + COMPOSE_FILES + [REGION_FILE]:
         dest = out / name
         dest.parent.mkdir(exist_ok=True, parents=True)
         dest.write_bytes((ROOT / name).read_bytes().replace(b"\r\n", b"\n"))
     verify_manifest(out)
     return {"gate": GATE, "parent": BASE, "status": "REVIEW_REQUIRED", "authorized": False,
             "sourceDigest": source_digest(out),
-            "adapters": {name: digest(out / name) for name in FILES + READER_FILES + SERVICE_FILES + PERMISSION_FILES + COMPOSE_FILES}}
+            "adapters": {name: digest(out / name) for name in FILES + READER_FILES + SERVICE_FILES + PERMISSION_FILES + COMPOSE_FILES + [REGION_FILE]}}
 
 
 def inventory(out):
@@ -131,6 +134,8 @@ def inventory(out):
         inputs += PERMISSION_FILES
     if "\tr01-t05-addresses\t" in manifest:
         inputs += COMPOSE_FILES
+    if "r01-t05-region-20261230-v1" in manifest:
+        inputs.append(REGION_FILE)
     if (metadata["gate"] != GATE or metadata["parent"] != BASE
             or metadata["status"] != "REVIEW_REQUIRED" or metadata["authorized"] is not False
             or metadata["sourceDigest"] != source_digest(out)

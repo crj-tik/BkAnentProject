@@ -21,7 +21,7 @@
 | milvus-minio | 是 | minio | 14cea493d9a3 | 保留原实例 |
 | minio | 是 | minio | 14cea493d9a3 | 保留原实例 |
 | mysql | 是 | mysql:8.4.11 | 0f51e63e537a | 保留原实例 |
-| mysql-mcp | 是 | bk-rag-infra-r01-mysql-mc | d6ac0bc5ea61 | 保留原实例 |
+| mysql-mcp | 是 | bk-rag-infra-r01-mysql-mcp:dd1cb724 | d6ac0bc5ea61 | 保留原实例 |
 | nacos | 是 | nacos-server:v3.1.0 | 259157f92e97 | 保留原实例 |
 | rag-workbench | 是 | maven:3.9.9-eclipse-temur | f58d59b6273e | 保留原实例 |
 | redis | 是 | redis:7.4.11-alpine | d9436322172a | 保留原实例 |
@@ -76,3 +76,49 @@
 | 端到端 | 成功的 23 题按最近排名法 P50 685.125、P95 2519.624、P99 5576.505 毫秒，成功样本无超时 | 包括 Docker 调用端。早期失败另存，不推断整体超时率 |
 
 未冻结预算。仍缺请求级 SQL 与 RPC 次数、耗时、应用与 SDK 重试分层、Milvus 物理耗时、队列与并发上限及独立四阶段全序列。返回接口会移除内部阶段信息。独立日志和成功返回无法代替 DOMAIN 全池及拒绝证据。正式核定、R04 READY 和二种授权各两轮 120 题均未完成。未改算法、质量阈值或重试上限。
+
+## 12 月 30 日追加复验
+
+部署工具提交 43398c0c。重新从 A 及允许文件提取源码，源码摘要和五份 JAR 全部与上述构建相符。差异为清单、执行器、地址、账本和临时第二维度的受管 SQL。候选状态仍为 REVIEW_REQUIRED。Agent 桥摘要 db80207ef3c02ed3fe06693c88dc5bdb3c98ceaec1daadb362dae49791ba31fe。千问房源启动扩展摘要 c3d772d1feaf2aa953e265e66db7b096f122e3ebc391930a367046696aead028。
+
+### 领域回查
+
+执行 python -I -B -X utf8 scripts/verification/r01_readback.py，退出 0。只在 Listing 容器内测试进程复用已实测的首题 5 条有序提示。实际调用 Auth Dubbo、候选 ListingRagFacade、只读 TLS MySQL、MyBatis 和投影修订校验。没有新增模型调用。
+
+| 场景 | 实测行为 | 证据边界 |
+|---|---|---|
+| 一条版本不一致 | 第一次每路 100，第二次每路 150，三次身份核验，补检一次后五条与原顺序和字段一致 | 两个检索请求号不同。提示由测试端回放，未实发第二次检索 RPC |
+| 领域连接失败 | 只关闭专用回查连接，依赖不可用，零补检 | 保留修订查询连接；未中断常驻服务 |
+| 中途撤销 | 检索返回前注销本次新会话，第二次核验身份失败，无补检 | 真实会话失效，未修改真实角色或授权修订 |
+
+### 私有许可
+
+运行 R01_T05_ACTION=pool bash scripts/deploy/run-init-manifest.sh --mode r01-t05-permission --container bk-rag-dev-r01-mysql-1。第 1 次退出 1，KI-450。第 2 次退出 0。只使用 r01 的工作台与常驻 Memory、MySQL、ES、Milvus。新建的营销私有目标仅存本轮样本。工作台临时检索 JVM 运行上述 RAG 包，账本是 H2，20998 直连端口仅在测试窗口导出。Memory 容器内独立调用端使用候选原版 MemoryRagSearchFacade、PrivatePreferencePolicy 和签名，访问真实 MemoryRagRetrievalRpcService，经 20891 回调常驻 Memory。按部署策略分进程调用。没有用 HTTP 冒充许可。未从上游 MemoryV2RpcService.searchPreferences 登录身份跑完整业务流程。
+
+两条同主体、不同维度的合成记录有独立来源、修订和投影。每份正文嵌入前再次远程核准。查询向量仅使用固定维度 budget。部分撤回时按主键、七项原值和版本先清除 region，全部撤回时再清除 budget，物理候选池维持两条。仅在测试回调返回边界注入丢失和池外响应，真实 Memory 服务一直在线。
+
+| 许可情形 | STRICT | ALLOW_DEGRADED | 实际派发 |
+|---|---|---|---|
+| 部分撤回 | 融合 2，许可 1，返回 1 | 融合 2，许可 1，返回 1 | 各重排 1 条，相同原分 |
+| 响应丢失 | DEPENDENCY_UNAVAILABLE | DEPENDENCY_UNAVAILABLE | 两次均无重排，Memory 均报 MEMORY_UNAVAILABLE |
+| 池外编号 | DEPENDENCY_UNAVAILABLE | DEPENDENCY_UNAVAILABLE | 两次均无重排，Memory 均报 MEMORY_UNAVAILABLE |
+| 全部撤回 | 融合 2，许可 0，返回 0 | 融合 2，许可 0，返回 0 | 无重排 |
+
+完成批次有 8 个独立请求号、8 次自动回调和 14 次有回执的模型派发。固定探针 2 次，正文向量 2 次，查询向量 8 次，重排 2 次。查询向量累计 4.233 秒、收发 111616 字节。重排累计 3.494 秒、收发 1110 字节。房源侧 166 次，私有侧 14 次，另保守计入首次两次探针，预算共占 182 / 1300。窗口于北京时间 11 时 32 分结束。房源进程 CLOSE，未向常驻服务开放私有内容外发。
+
+清理后两个临时目标都不存在，偏好、投影、发件箱和临时锁权各 0。只重启 Memory 以释放旧数据库连接 1 条。复核六个应用、18 个健康容器和四组七条订阅。房源账本摘要 aa0b3f1085e3b900bb5230a9bc94919a3bb33da28b45cf2bfa4b1d40421f6617 保持不变。下午复核时无新增模型派发。
+
+### 证据索引和放行
+
+本机 diagnostics/2026-12-30/live-compose 下的 final-audit.json 记录服务、网络、挂载、配置、端口、制品、订阅及逐文件摘要。敏感展开配置、令牌和密钥不入库。原始模型计量在 sessions 对应目录的 qwen/calls.log 和下列私有回执。
+
+| 文件 | SHA-256 |
+|---|---|
+| final-audit.json | bd96d5f53f91b0183aa2e1ec76db5367aa8fafc86ad901e32a6f70af44ddce85 |
+| summary-1798595808319237600.json | 49deff259aa2091aceb9715a2542e3452c26119a39ea3c567cc6657d9e3373cb |
+| readback-1798596793793944800.json | 11f97d4c4140c44a8ef9dc067772f3cb3b2f9f3a6461ab6851e8891806b7899f |
+| pool-1798596490746601700.attempt | fd8c1c84852a0ff3875a5c0f171457f1bf6a1342a5969f8d956adfc852c6a39c |
+| audited-pool.json | 90eca02227f7c12624fb5a678c46e887181a0392ed2db8897790d77d6aad906a |
+| qwen/calls.log | e75c137b0d6359a07e8fe2d12c897ec5992d87b88562b982795418aef67eccb3 |
+
+补测后 Python 单测合计 82 项。含 test_r01_pool 9 项，前表其余 73 项。迁移脚本单独核对 282 项。更新旧测试清单后重跑，退出 0。OpenSpec 严格校验退出 0。数据库 performance_schema 为 0，未重启数据库开启计量。物理预算仍不得冻结。正式恢复条件包括另行核定基线、R04 READY、千问混合水位恢复、完整角色及真实 V2 和补检链路、四阶段全池证据、物理预算及有效模型执行窗口。

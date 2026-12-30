@@ -90,7 +90,7 @@ while IFS=$'\t' read -r order phase version db file checksum check check_checksu
   fi
 done < "$MANIFEST"
 if [ "$MODE" = r01-t05-permission ]; then
-  [ "$permission_entries" = 'r01-t05-lock-20261229-v1 r01-t05-sample-20261229-v2 ' ] || exit 65
+  [ "$permission_entries" = 'r01-t05-lock-20261229-v1 r01-t05-sample-20261229-v2 r01-t05-region-20261230-v1 ' ] || exit 65
 elif [ "$MODE" = r01-t05-services ]; then
   [ "$service_entries" = 1 ] || exit 65
 elif [ "$MODE" = r01-t05-reader ]; then
@@ -137,6 +137,9 @@ fi
 # 临时加锁和定向样本必须成对恢复，不能作为一次性结构迁移记入永久账本。
 if [ "$MODE" = r01-t05-permission ] && [ "$DRY_RUN" = 0 ]; then
   cd "$ROOT"
+  if [ "${R01_T05_ACTION:-}" = pool ] || [ "${R01_T05_ACTION:-}" = recover-pool ]; then
+    exec python -I -B -X utf8 scripts/verification/r01_pool.py --managed
+  fi
   exec python -I -B -X utf8 scripts/verification/r01_private.py --managed
 fi
 mysql_sql() {

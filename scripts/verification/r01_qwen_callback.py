@@ -72,12 +72,16 @@ def configuration():
     return yaml.safe_dump(template, allow_unicode=True).encode()
 
 
-def packet(cid, data, live):
-    jar = (P["BASE"] / "review/rag-service/target/rag-service-1.0.0-SNAPSHOT.jar").read_bytes()
-    require(P["fingerprint"](jar) == P["artifacts"]()["jars"]["rag-service"], "JAR")
+def packet(cid, data, live, *, pool=None):
+    if pool is None:
+        jar = (P["BASE"] / "review/rag-service/target/rag-service-1.0.0-SNAPSHOT.jar").read_bytes()
+        require(P["fingerprint"](jar) == P["artifacts"]()["jars"]["rag-service"], "JAR")
+    else:
+        jar = pool["jar"]
     h2 = (Path.home() / ".m2/repository/com/h2database/h2/2.3.232/h2-2.3.232.jar").read_bytes()
     require(P["fingerprint"](h2) == "8dae62d22db8982c3dcb3826edb9c727c5d302063a67eef7d63d82de401f07d3", "H2")
-    addon = P["build_extension"](jar, ["R01Candidate.java"])
+    files = ["R01Candidate.java"] + (["R01Pool.java", "R01Live.java"] if pool else [])
+    addon = P["build_extension"](jar, files)
     props = configuration()
     contents = [jar, h2, addon, props, schema(), json.dumps(data["projection"], ensure_ascii=False).encode()]
     hashes = [P["fingerprint"](v) for v in contents]
@@ -89,9 +93,14 @@ def packet(cid, data, live):
     env.update(EXPECTED_TARGET=DEST, RAG_MODEL_PROVIDER="qwen", RAG_QWEN_EMBEDDING_PROFILE="base64-2560",
                RAG_QWEN_VERIFIED_PAIR=proof, RAG_QWEN_LEDGER_MODE="fresh", LIVE_CALLBACK="1" if live else "0",
                RAG_QWEN_API_KEY=P["compose"](["RAG_QWEN_API_KEY"])["RAG_QWEN_API_KEY"] if live else "offline-placeholder")
+    launch = RUN
+    if pool:
+        env.update(T05_DEADLINE=str(pool["deadline"]), T05_PRIOR=json.dumps(pool["prior"]))
+        launch = (RUN.replace("127.0.0.1:20891", "memory-service:20891")
+                  .replace("verify.R01Candidate", "verify.R01Pool").replace("timeout 150", "timeout 340"))
     require(all("\0" not in value for value in env.values()), "INVALID_SETTING")
     raw = b"".join(contents) + b"".join((k + "=" + v).encode() + b"\0" for k, v in env.items())
-    args = ["docker", "exec", "-i", cid, "bash", "-c", RUN, "r01", STAGE]
+    args = ["docker", "exec", "-i", cid, "bash", "-c", launch, "r01", STAGE]
     for asset, digest in zip(contents, hashes, strict=True):
         args.extend([str(len(asset)), digest])
     return args, raw, dict(zip(("jar", "h2", "addon", "config", "schema", "event"), hashes, strict=True))
@@ -161,26 +170,35 @@ def verify_metadata(metadata, event):
 
 def inspect_documents(cid, targets, event, complete):
     # 清理前必须检查两个实际存储中的身份和基数，拒绝删除来源不明的任何数据。
+    events = event if isinstance(event, list) else [event]
+    expected = {e["documentId"]: e for e in events}
+    require(1 <= len(expected) == len(events) <= 2, "TARGET_SIZE")
     counts = {}
     if targets["es"]:
         result = json.loads(LIVE["internal"](cid, "elasticsearch:9200/" + DEST + "/_search?size=2&track_total_hits=true"))
         hits = result["hits"]["hits"]
         require(not result["timed_out"] and not result["_shards"]["failed"]
                 and result["hits"]["total"] == {"relation": "eq", "value": len(hits)}
-                and len(hits) <= 1, "ES_SCOPE")
+                and len(hits) <= len(expected), "ES_SCOPE")
+        require(len({hit["_id"] for hit in hits}) == len(hits), "ES_ID")
         for hit in hits:
-            require(hit["_id"] == event["documentId"], "ES_ID")
-            verify_metadata(hit["_source"]["metadata"], event)
+            require(hit["_id"] in expected, "ES_ID")
+            verify_metadata(hit["_source"]["metadata"], expected[hit["_id"]])
         counts["es"] = len(hits)
     if targets["milvus"]:
-        hits = milvus(cid, "entities/query", dict(filter="", limit=2, consistencyLevel="Strong",
+        hits = milvus(cid, "entities/query", dict(filter="", limit=len(expected)+1, consistencyLevel="Strong",
                                                    outputFields=["doc_id", "metadata"]))
-        require(isinstance(hits, list) and len(hits) <= 1, "MILVUS_SCOPE")
+        require(isinstance(hits, list) and len(hits) <= len(expected), "MILVUS_SCOPE")
+        seen = set()
         for hit in hits:
-            verify_metadata(hit["metadata"], event)
+            meta = hit["metadata"]
+            key = (json.loads(meta) if isinstance(meta, str) else meta)["documentId"]
+            require(key in expected and key not in seen, "MILVUS_ID")
+            seen.add(key)
+            verify_metadata(meta, expected[key])
         counts["milvus"] = len(hits)
     if complete:
-        require(counts == {"es": 1, "milvus": 1}, "PHYSICAL_ROWS")
+        require(counts == {"es": len(expected), "milvus": len(expected)}, "PHYSICAL_ROWS")
     return counts
 
 
