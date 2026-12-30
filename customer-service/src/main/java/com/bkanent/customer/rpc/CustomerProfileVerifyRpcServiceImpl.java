@@ -1,6 +1,7 @@
 package com.bkanent.customer.rpc;
 
 import com.bkanent.common.authz.AuthzResponse;
+import com.bkanent.common.listing.StudioListingApplication;
 import com.bkanent.common.rag.ListingOwnerBindingVerifyRequest;
 import com.bkanent.common.rag.ListingApprovalOwnerCheckRequest;
 import com.bkanent.common.rpc.ListingApprovalOwnerCheckReceipt;
@@ -76,6 +77,20 @@ public class CustomerProfileVerifyRpcServiceImpl implements CustomerProfileVerif
         return new CustomerProfileVerifyResponse(request.request().requestId(),
                 CustomerProfileVerifyResponse.VERIFIED, profile.getId(), profile.getProfileType(),
                 profile.getBrokerId(), epochSecond(profile.getUpdatedAt()));
+    }
+
+    @Override
+    public StudioListingApplication.OwnerReply verifyStudioListingApplicationOwner(
+            StudioListingApplication.OwnerCheck request, RagAuthEnvelope outer, StudioListingApplication.Delegation delegation) {
+        return identity.studioSubmissionCaller(request, outer, delegation, caller -> {
+            // 与直接送审共用同一次权威档案读取、正式 OWNER 角色、经办范围、身份修订及交接围栏。
+            var result = currentListingOwner(ListingSubmissionOwnerVerifyRequest.VERSION, request.requestId(), request.ownerCustomerId(),
+                    true, caller, outer, delegation.ingress());
+            boolean verified = result.result() == ListingSubmissionOwnerVerifyReceipt.Result.VERIFIED;
+            Long revision = result.ownerIdentityRevision();
+            return new StudioListingApplication.OwnerReply(verified, revision,
+                    identity.signStudioOwnerResult(request, outer, verified, revision));
+        });
     }
 
     @Override
@@ -188,7 +203,13 @@ public class CustomerProfileVerifyRpcServiceImpl implements CustomerProfileVerif
             AuthzResponse authorization) {
         var caller = identity.verifyListingCommandCaller(requestId, requestHash, evidenceHash,
                 operation, authentication, authorization);
-        boolean submission = ListingSubmissionOwnerVerifyRequest.SUBMIT_OPERATION.equals(operation);
+        return currentListingOwner(version, requestId, ownerId, ListingSubmissionOwnerVerifyRequest.SUBMIT_OPERATION.equals(operation),
+                caller, authentication, authorization);
+    }
+
+    private ListingSubmissionOwnerVerifyReceipt currentListingOwner(int version, String requestId, long ownerId,
+            boolean submission, CustomerRpcIdentity.VerifiedProfileCaller caller, RagAuthEnvelope authentication,
+            AuthzResponse authorization) {
         CustomerEntity profile;
         try {
             // 同一次权威档案读取返回身份修订和归属，不能用时间戳或者二次读取拼接版本。

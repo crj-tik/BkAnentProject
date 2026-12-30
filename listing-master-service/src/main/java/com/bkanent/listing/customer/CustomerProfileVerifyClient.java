@@ -156,6 +156,42 @@ public class CustomerProfileVerifyClient {
         return new SubmissionOwnerEvidence(receipt.expiresAtEpochSecond(), receipt.ownerIdentityRevision());
     }
 
+    /** 仅核对本单首次提审所读的真实业主；不冒充原直连，也不返回档案明细。 */
+    public SubmissionOwnerEvidence verifyStudioSubmissionOwner(
+            com.bkanent.common.listing.StudioListingApplication.Command command,
+            com.bkanent.common.listing.StudioListingApplication.Delegation delegation,
+            long ownerCustomerId, long callerDeadline) {
+        var scope = AuthzRequestScope.requireCurrent();
+        AuthzRequestScope.requireOperation("listing.status.update.own");
+        if (scope != delegation.bound() || customerProfileVerify == null || !StringUtils.hasText(keyId)
+                || !StringUtils.hasText(secret) || secret.getBytes(StandardCharsets.UTF_8).length < 32)
+            throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+        long issued = Instant.now().getEpochSecond();
+        long expiry = Math.min(Math.min(callerDeadline, delegation.deadline()), issued + 30);
+        if (expiry <= issued) throw new RagException(RagErrorCode.AUTHENTICATION_EXPIRED);
+        var check = new com.bkanent.common.listing.StudioListingApplication.OwnerCheck(
+                UUID.randomUUID().toString(), command, ownerCustomerId);
+        byte[] key = secret.getBytes(StandardCharsets.UTF_8);
+        String actor = scope.context().actorId();
+        var envelope = RagRequestSigner.sign(new RagAuthEnvelope(1, keyId, AUDIENCE, CALLER, RagOperation.READ,
+                check.requestId(), check.digest(), RagActorMode.USER, actor, issued, expiry, null, null), key);
+        try {
+            var reply = customerProfileVerify.verifyStudioListingApplicationOwner(check, envelope, delegation);
+            if (reply == null || reply.proof() == null || reply.proof().actorMode() != RagActorMode.USER
+                    || !actor.equals(reply.proof().actorId()) || reply.proof().issuedAtEpochSecond() < issued
+                    || reply.proof().expiresAtEpochSecond() != expiry) throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+            RagRequestSigner.verify(reply.proof(), com.bkanent.common.listing.StudioListingApplication.ownerResponseDigest(
+                            check, reply.verified(), reply.ownerIdentityRevision()), CALLER, RagOperation.READ, check.requestId(), null,
+                    new RagSigningKey(keyId, AUDIENCE, null, Set.of(RagOperation.READ), key), Instant.now());
+            if (!reply.verified() || reply.ownerIdentityRevision() == null) throw new RagException(RagErrorCode.FORBIDDEN);
+            return new SubmissionOwnerEvidence(reply.proof().expiresAtEpochSecond(), reply.ownerIdentityRevision());
+        } catch (RagException failure) {
+            throw failure;
+        } catch (RuntimeException unavailable) {
+            throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+        }
+    }
+
     private ListingSubmissionOwnerVerifyReceipt submissionReceipt(long listingId, long listingVersion,
                                                                    long ownerCustomerId, String requestId) {
         return verifyForListingCommand(ListingSubmissionOwnerVerifyRequest.SUBMIT_OPERATION,

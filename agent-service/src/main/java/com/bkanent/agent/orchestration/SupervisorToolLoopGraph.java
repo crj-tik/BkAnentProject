@@ -49,6 +49,9 @@ public class SupervisorToolLoopGraph {
     private final ExecutorService workers;
     private final ExecutorService modelWorkers;
     private RemoteTaskReconciler reconciler;
+    private com.bkanent.agent.studio.StudioListingSubmissionExecution studioListing;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    public void bindStudioListing(com.bkanent.agent.studio.StudioListingSubmissionExecution source){studioListing=source;}
     private CustomerMatchRunProjection customerMatch;
     @org.springframework.beans.factory.annotation.Autowired
     public void setCustomerMatch(CustomerMatchRunProjection value) { customerMatch = value; }
@@ -429,7 +432,7 @@ public class SupervisorToolLoopGraph {
             if(reference!=null)memory.beforeCurrentCustomerReference(state,reference);
             else memory.beforeTools(state, state.pendingCalls.stream()
                     .map(call -> byName(current, call.name())).filter(Objects::nonNull)
-                    .anyMatch(capability -> !capability.capabilityId().startsWith("local:")));
+                    .anyMatch(capability -> !capability.capabilityId().startsWith("local:")||com.bkanent.agent.studio.StudioListingSubmissionExecution.CAPABILITY.equals(capability.capabilityId())));
         } catch (com.bkanent.common.memory.MemoryException exception) {
             failMemory(state, exception, "GuardCall"); state.route = "complete"; return updates(state, "GuardCall");
         } catch(IllegalArgumentException invalid){fail(state,"INVALID_WORKFLOW_REQUEST","本轮匹配引用无法核实。");state.route="complete";return updates(state,"GuardCall");}
@@ -453,7 +456,7 @@ public class SupervisorToolLoopGraph {
         catch (Exception exception) { stopUnsentBatch(state, exception); return updates(state, "ApprovalGate"); }
         boolean required = state.request.context() != null && Boolean.TRUE.equals(state.request.context().get("requireApproval"));
         required |= state.pendingCalls.stream().map(call -> byName(current, call.name()).capabilityId())
-                .anyMatch(properties.getApprovalCapabilities()::contains);
+                .anyMatch(id -> properties.getApprovalCapabilities().contains(id) || com.bkanent.agent.studio.StudioListingSubmissionExecution.CAPABILITY.equals(id) && properties.getApprovalCapabilities().contains("a2a:listing-agent"));
         if (required && !batchHash(state, current).equals(state.approvedBatchHash)) {
             List<Map<String, Object>> calls = state.pendingCalls.stream().map(call -> Map.<String, Object>of(
                     "callId", call.id(), "capabilityId", byName(current, call.name()).capabilityId(),
@@ -493,7 +496,7 @@ public class SupervisorToolLoopGraph {
             var reference=customerMatch==null?null:customerMatch.currentReferenceEvidence(state,true);
             if(reference!=null)memory.beforeCurrentCustomerReference(state,reference);
             else memory.beforeTools(state, state.pendingCalls.stream().map(call -> byName(current, call.name()))
-                    .filter(Objects::nonNull).anyMatch(capability -> !capability.capabilityId().startsWith("local:")));
+                    .filter(Objects::nonNull).anyMatch(capability -> !capability.capabilityId().startsWith("local:")||com.bkanent.agent.studio.StudioListingSubmissionExecution.CAPABILITY.equals(capability.capabilityId())));
         } catch (com.bkanent.common.memory.MemoryException exception) { failMemory(state, exception, "ExecuteTool"); return updates(state, "ExecuteTool"); }
         catch(IllegalArgumentException invalid){stopUnsentBatch(state,invalid);return updates(state,"ExecuteTool");}
         try {
@@ -713,6 +716,12 @@ public class SupervisorToolLoopGraph {
 
     private Map<String, Object> complete(OverAllState raw) {
         ToolLoopState state = stateOf(raw);
+        if ("RUNNING".equals(state.status) && studioListing!=null && studioListing.admitted(state)){
+            String result=studioListing.actualCompletion(state);
+            // 模型收尾仍须对应实际原申请；未取得回执不能报上架申请已经提交。
+            if(result==null)fail(state,"LISTING_SUBMISSION_NOT_CONFIRMED","未核实原上架申请受理回执。");
+            else state.finalAnswer=result;
+        }
         try { if ("RUNNING".equals(state.status)) memory.finish(state); }
         catch (com.bkanent.common.memory.MemoryException exception) { failMemory(state, exception, "Complete"); }
         try { memory.authorizeStoredOutput(state); }
@@ -847,6 +856,7 @@ public class SupervisorToolLoopGraph {
         catch (Exception exception) { throw new IllegalArgumentException("TOOL_ARGUMENTS_INVALID", exception); }
     }
     private Map<String, SupervisorCapability> available(ToolLoopState state) {
+        if(studioListing!=null){var exact=studioListing.capability(state);if(exact!=null)return Map.of(exact.capabilityId(),exact);}
         if (CustomerMatchRunProjection.requested(state.request) && customerMatch != null) {
             var match = customerMatch.capability(state);
             return Map.of(match.capabilityId(),match);

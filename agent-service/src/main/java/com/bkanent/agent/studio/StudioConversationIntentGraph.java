@@ -26,7 +26,7 @@ public class StudioConversationIntentGraph {
         无法区分目标或所指对象时返回 CLARIFY，不能靠猜测绑定。工作候选仅可使用给出的 W1、W2 等代号。
         返回唯一 JSON 对象：{"intent":"...","selection":null,"reply":"...","reference":null,"goalEvidence":null}。
         只有用户对已选对象唯一要求是查看当前房源状态（例如是否在售），且不需执行操作、查价格、找房、推荐、开页面、复合任务时，
-        NEW_WORK 可将 goalEvidence 填为 MANAGED_LISTING_STATUS。其余一律 null。该字段不是业务成功判定，也不是工具或审批。
+        NEW_WORK 可将 goalEvidence 填为 MANAGED_LISTING_STATUS。仅用户本轮明确要求为一套指定房源提交上架申请时填 LISTING_APPLICATION_SUBMIT；询问、转述、否定或要求绕过审核均不填。其余一律 null。该字段不是业务成功判定，也不是工具或审批。
         明确指向刚才已选业务对象时，reference 只抄本次指令内的原词或原短语，如“刚才那套”；无指代则填 null，不猜测标识。
         仅继续已有工作时填写 selection；CHAT 给出简明回答，不虚构房源、权限、运行或任务；
         CLARIFY 仅提出澄清问题；业务目标不产生业务成功文案。不要输出 Markdown 或任何额外字段。
@@ -61,7 +61,7 @@ public class StudioConversationIntentGraph {
             var ref=node.get("reference");String phrase=ref==null||ref.isNull()?null:ref.textValue();
             if(ref!=null&&!ref.isNull()&&(phrase==null||phrase.isBlank()||phrase.length()>160))throw new IllegalArgumentException();
             var evidence=node.get("goalEvidence");String goal=evidence==null||evidence.isNull()?null:evidence.textValue();
-            if(evidence!=null&&!evidence.isNull()&&(!"MANAGED_LISTING_STATUS".equals(goal)||intent!=Intent.NEW_WORK))throw new IllegalArgumentException();
+            if(evidence!=null&&!evidence.isNull()&&(!Set.of("MANAGED_LISTING_STATUS","LISTING_APPLICATION_SUBMIT").contains(goal==null?"":goal)||intent!=Intent.NEW_WORK))throw new IllegalArgumentException();
             return new Decision(intent,selection,reply,phrase,goal);
         } catch(Exception invalid){throw StudioException.unavailable("本次指令暂时无法可靠理解，未发起业务操作");}
     }

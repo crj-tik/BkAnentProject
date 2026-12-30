@@ -1,6 +1,7 @@
 package com.bkanent.customer.rpc;
 
 import com.bkanent.common.authz.AuthzCanonicalHash;
+import com.bkanent.common.listing.StudioListingApplication;
 import com.bkanent.common.authz.AuthzDeadlines;
 import com.bkanent.common.authz.AuthzRequestScope;
 import com.bkanent.common.authz.AuthzResponse;
@@ -127,6 +128,53 @@ public class CustomerRpcIdentity {
         } catch (AuthzException failure) {
             throw toRagException(failure);
         }
+    }
+
+    @org.springframework.beans.factory.annotation.Value("${customer.studio.v3.enabled:false}")
+    private boolean studioV3;
+    void setStudioV3(boolean enabled) { this.studioV3 = enabled; }
+
+    <T> T studioSubmissionCaller(StudioListingApplication.OwnerCheck check, RagAuthEnvelope outer,
+                                 StudioListingApplication.Delegation delegation,
+                                 java.util.function.Function<VerifiedProfileCaller,T> action) {
+        try {
+            if (!studioV3 || !authorizationProperties.isEnabled())
+                throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+            if (check == null || delegation == null || outer == null || outer.keyId() == null
+                    || outer.actorMode() != RagActorMode.USER || !StudioListingApplication.LISTING.equals(outer.callerService()))
+                throw new AuthzException(AuthzErrorCode.AUTHENTICATION_FAILED);
+            var peer = trustedCaller(outer);
+            if (!StudioListingApplication.LISTING.equals(peer.getCallerService())) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+            Instant now = Instant.now();
+            // Listing 的服务签名只证明当前具体业主和房源命令来自 Listing，不授予任何用户权限。
+            RagRequestSigner.verify(outer, check.digest(), SERVICE, RagOperation.READ, check.requestId(), null,
+                    new RagSigningKey(outer.keyId(), StudioListingApplication.LISTING, null, Set.of(RagOperation.READ),
+                            peer.getSecret().getBytes(StandardCharsets.UTF_8)), now);
+            var authority = decodedAuthorityPublicKeys();
+            delegation.verify(check.command(), authority, now);
+            var ctx = delegation.bound().context();
+            // 当前管理行读取须在本次专用委托签发之后，签发前准备的业主查询不可补票。
+            if (!ctx.actorId().equals(outer.actorId()) || outer.issuedAtEpochSecond() < delegation.issuerProof().issued()
+                    || outer.expiresAtEpochSecond() > delegation.deadline()) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+
+            // 只在精确委托通过后取原入口已授权的客户读范围，不能用经纪身份、服务签名或本单写权限代替。
+            try (var ignored = AuthzRequestScope.verifyAndOpenForwarded(delegation.ingress(), StudioListingApplication.AGENT, authority, now)) {
+                AuthzRequestScope.requireOperation(StudioListingApplication.OPERATION);
+                boolean wide = AuthzRequestScope.hasOperation(BUSINESS_WIDE_OPERATION);
+                if (!wide) AuthzRequestScope.requireOperation(OWN_OPERATION);
+                return action.apply(new VerifiedProfileCaller(AuthzRequestScope.actorId(), wide, AuthzRequestScope.requireBrokerIdentity()));
+            }
+        } catch (AuthzException failure) { throw toRagException(failure); }
+    }
+
+    RagAuthEnvelope signStudioOwnerResult(StudioListingApplication.OwnerCheck check, RagAuthEnvelope outer,
+                                          boolean verified, Long revision) {
+        long now = Instant.now().getEpochSecond();
+        if (now >= outer.expiresAtEpochSecond()) throw new RagException(RagErrorCode.AUTHENTICATION_EXPIRED);
+        return RagRequestSigner.sign(new RagAuthEnvelope(1, outer.keyId(), StudioListingApplication.LISTING, SERVICE,
+                RagOperation.READ, check.requestId(), StudioListingApplication.ownerResponseDigest(check, verified, revision),
+                RagActorMode.USER, outer.actorId(), now, outer.expiresAtEpochSecond(), null, null),
+                trustedCaller(outer).getSecret().getBytes(StandardCharsets.UTF_8));
     }
 
     /** Listing 管理命令的 v2 核验。操作码由调用此方法的 RPC 提供方固定。 */

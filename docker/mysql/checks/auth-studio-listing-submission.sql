@@ -1,0 +1,4 @@
+SELECT (SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='auth_studio_listing_submission')=5
+AND (SELECT GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='auth_studio_listing_submission' AND INDEX_NAME='PRIMARY')='actor_id,run_id'
+AND (SELECT GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='auth_studio_listing_submission' AND INDEX_NAME='uk_auth_studio_listing_work' AND NON_UNIQUE=0)='actor_id,work_id'
+AND EXISTS (SELECT 1 FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='auth_studio_listing_submission' AND COLUMN_NAME='ingress_hash' AND REFERENCED_TABLE_NAME='auth_authorization_execution_binding' AND REFERENCED_COLUMN_NAME='ingress_request_hash');

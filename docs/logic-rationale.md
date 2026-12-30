@@ -4869,3 +4869,11 @@
 **根因**：复用同一执行 session 会混合并行工作的授权和 Decision；仅按最后更新时间选取当前工作会让迟到的通知抢占新目标。
 
 **代码位置**：StudioConversationService、受管迁移 3950；见 implement-isolated-studio-conversation-v3。
+
+## LR-558 对话代经纪人申请上架不等于直接用户上架，更不等于审核通过
+
+**结论**：原 Gateway 入站绑定及通用父运行账只能用原语义绑定一次，不改写、不重复绑定。Auth 仅为原用户、原 Work/Run、原已选房源及管理行版本这一项首次提审签发独立的短时用途证明。业务原申请与工作关联的证据由 Listing 的同一写事务产生。不能仅凭请求编号推断来源，不能把通用运行票换作专用授权，不能把“已受理”当在售。
+
+**原因**：工作台登记不依赖对话，入口可互换但身份与真实业务校验不可互换；经纪人的提交权限既不属于模型也不包括审核员的权限。同一目标的重放应回原单；历史结果是否可见要重新查当时的真实申请和当前的访问权限。案件后续审核不改写提交时的事实。
+
+**代码位置与关联**：StudioListingSubmissionExecution、StudioListingSubmissionTransport、AuthAuthorizationRpcServiceImpl.bindStudioListingSubmission、CustomerProfileVerifyRpcServiceImpl.verifyStudioListingApplicationOwner、ListingApplicationService.submitStudio、原 ListingApplicationController。见 LR-557、V3 listing-submission.md 和受管迁移 4000/4010。原直接用户核验、RAG 和 V2 保持不变；这项用途不用于其他业务域。

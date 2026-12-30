@@ -79,6 +79,16 @@ public class ListingApplicationService {
     void bindHrScopeAdmission(ListingHrScopeAdmission actual){hrIntake=actual;}
 
     public ListingApplicationResponse submit(long id, ListingApplicationRequest request) {
+        return submit(id, request, null);
+    }
+
+    ListingApplicationResponse submitStudio(StudioListingApplicationSubmit.Verified grant) {
+        var cmd = grant.command();
+        return submit(cmd.listingId(), new ListingApplicationRequest(grant.businessKey(), cmd.expectedVersion(), null), grant);
+    }
+
+    private ListingApplicationResponse submit(long id, ListingApplicationRequest request,
+                                              StudioListingApplicationSubmit.Verified grant) {
         AuthzRequestScope.requireOperation(SUBMIT);
         validate(id, request);
         // A caller's outer transaction could still hold locks during the RPC, even if suspended. Refuse it.
@@ -89,20 +99,28 @@ public class ListingApplicationService {
         var prepared = read.execute(tx -> {
             delists.requireOwnedListing(id, SUBMIT, false);
             // Fixed order and an impossible ID (0) for an absent cycle; independent of JSON property/nullable settings.
-            byte[] hash = receipts.requestHash(List.of(id, request.requestId(), request.expectedVersion(),
+            if (grant != null) grant.requireCurrentOwner(jdbc);
+            byte[] hash = grant != null ? receipts.requestHash(grant.intent())
+                    : receipts.requestHash(List.of(id, request.requestId(), request.expectedVersion(),
                     request.expectedDelistRecordId() == null ? 0L : request.expectedDelistRecordId()));
             var previous = store.replay(id, actor, request.requestId(), hash);
-            if (previous != null) return new Preparation(hash, previous, null);
+            if (previous != null) {
+                if (grant != null) grant.requireBoundReceipt(receipts,previous.applicationId());
+                return new Preparation(hash, previous, null);
+            }
             store.rejectPending(id);
             requirePhysicalIdentity(id);
             var row = delists.readDraftFacts(id, SUBMIT);
-            submissionType(id, request, row);
+            String type = submissionType(id, request, row);
+            if (grant != null) grant.requireFirst(row, type);
             return new Preparation(hash, null, row);
         });
         if (prepared.replay() != null) return prepared.replay();
 
-        var proof = customers.verifyForListingSubmissionEvidence(id, prepared.row().version(),
-                prepared.row().draft().ownerCustomerId(), request.requestId());
+        var owner = prepared.row().draft().ownerCustomerId();
+        // 业主只取自原域刚读到的本版草稿；委托不接受客户端自报的业主或其核验结论。
+        var proof = grant == null ? customers.verifyForListingSubmissionEvidence(id, prepared.row().version(),
+                owner, request.requestId()) : customers.verifyStudioSubmissionOwner(grant.command(), grant.delegation(), owner, grant.expires());
         try {
             return write.execute(tx -> {
                 var scope=hrIntake==null?null:hrIntake.original(actor);
@@ -110,22 +128,29 @@ public class ListingApplicationService {
                 // InnoDB must not establish a consistent-read snapshot until BOTH writer locks have been acquired.
                 outbox.lock(id);
                 delists.requireOwnedListing(id, SUBMIT, true);
+                if (grant != null) grant.requireCurrentOwner(jdbc);
                 var previous = store.replay(id, actor, request.requestId(), prepared.hash());
-                if (previous != null) return previous;
+                if (previous != null) {
+                    if (grant != null) grant.requireBoundReceipt(receipts,previous.applicationId());
+                    return previous;
+                }
                 store.rejectPending(id);
                 requirePhysicalIdentity(id);
                 var current = delists.readDraftFacts(id, SUBMIT);
                 String type = submissionType(id, request, current);
+                if (grant != null) grant.requireFirst(current, type);
                 if (!current.equals(prepared.row())) throw ListingDelistConflict.LISTING_VERSION_CONFLICT.failure();
                 Instant now = Instant.now();
                 requireLive(actor, proof.expiresAt(), now);
                 if(scope!=null)hrIntake.allowCreation(scope);
                 var accepted = store.insert(id, actor, request, prepared.hash(), type, current, now, proof.ownerIdentityRevision(),
                         AuthzRequestScope.requireCurrent().context().companyId());
+                if (grant != null) grant.bindReceipt(receipts, accepted.applicationId());
                 if(hrOriginal!=null)hrOriginal.record(id,accepted,actor,prepared.hash());
                 if(scope!=null)hrIntake.record(scope,ListingHrScopeAdmission.Kind.APPLICATION,accepted.applicationId());
                 // The unique-key insert itself can wait. Never commit after that wait with an expired proof.
                 requireLive(actor, proof.expiresAt(), Instant.now());
+                if (grant != null) grant.requireLive();
                 return accepted;
             });
         } catch (DuplicateKeyException duplicate) {
@@ -133,8 +158,12 @@ public class ListingApplicationService {
             // in a fresh authorized snapshot, never from the losing transaction's earlier read view.
             return read.execute(tx -> {
                 delists.requireOwnedListing(id, SUBMIT, false);
+                if (grant != null) grant.requireCurrentOwner(jdbc);
                 var previous = store.replay(id, actor, request.requestId(), prepared.hash());
-                if (previous != null) return previous;
+                if (previous != null) {
+                    if (grant != null) grant.requireBoundReceipt(receipts,previous.applicationId());
+                    return previous;
+                }
                 store.rejectPending(id);
                 throw duplicate; // Not an idempotency or pending collision (e.g. a UUID collision).
             });
@@ -144,6 +173,32 @@ public class ListingApplicationService {
     private void requirePhysicalIdentity(long id) {
         // 旧已受理申请原回执优先，新的正式申请必须先有真实固定结构标识。
         if(!ListingDelistService.hasPhysicalIdentity(jdbc,id)) throw ListingDelistConflict.PHYSICAL_IDENTITY_REQUIRED.failure();
+    }
+
+    com.bkanent.common.listing.StudioListingApplication.Fact readStudioReceipt(
+            com.bkanent.common.listing.StudioListingApplicationReceipt.Request request) {
+        validateTarget(request.listingId(), request.applicationId());
+        return read.execute(tx -> {
+            // 与原申请 get 使用完全相同的现权判定；下面只投影本工作原受理的必要列。
+            authorizeApplicationRead(request.listingId(), request.applicationId());
+            long actor = AuthzRequestScope.actorId();
+            Long company = AuthzRequestScope.requireCurrent().context().companyId();
+            if (company == null) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+            String key = StudioListingApplicationSubmit.businessKey(request.workId(),request.runId());
+            var own = receipts.find(actor, StudioListingApplicationSubmit.RECEIPT, key);
+            byte[] expected = receipts.requestHash(StudioListingApplicationSubmit.receiptBinding(request.workId(),
+                    request.runId(),request.listingId(),request.applicationId(),request.submittedVersion(),actor,company));
+            if (own.isEmpty() || !Long.valueOf(request.listingId()).equals(own.get().listingId())
+                    || !"COMPLETED".equals(own.get().status()) || !java.util.Arrays.equals(expected,own.get().requestHash()))
+                throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+            var matched = jdbc.queryForObject("""
+                    SELECT COUNT(*) FROM listing_application WHERE application_id=? AND listing_id=? AND submitted_version=?
+                       AND actor_user_id=? AND submitted_company_id=? AND request_id=? AND type='FIRST'
+                    """,Integer.class,request.applicationId(),request.listingId(),request.submittedVersion(),actor,company,key);
+            if (!Integer.valueOf(1).equals(matched)) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+            return new com.bkanent.common.listing.StudioListingApplication.Fact(request.applicationId(),
+                    request.listingId(),request.submittedVersion(),"PENDING");
+        });
     }
 
     public ListingApplicationResponse get(long id, String applicationId) {

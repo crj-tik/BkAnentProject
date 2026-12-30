@@ -22,6 +22,9 @@ public class StudioConversationIngress {
                                      StudioWorkspaceService workspaces,StudioConversationIntentGraph intents,List<RefAdapter> adapters){
         this.db=db;this.json=json;this.conversations=conversations;this.workspaces=workspaces;this.intents=intents;this.adapters=List.copyOf(adapters);this.anchors=new StudioConversationAnchors(db,json);
     }
+    private StudioListingSubmissionExecution listingSubmission;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindListingSubmission(StudioListingSubmissionExecution actual){listingSubmission=actual;}
     record Request(String id,String text,String target,List<Map<String,Object>> refs,String hash){}
     // 不把常见访问凭据放进模型上下文或可见时间线。
     private String safeText(String value) {
@@ -67,6 +70,14 @@ public class StudioConversationIngress {
                 if(remembered==null)proposed=new StudioConversationIntentGraph.Decision(StudioConversationIntentGraph.Intent.CLARIFY,null,"请明确选择本次要办理的业务对象。",null);
                 else safeRefs.add(resolve(owner,remembered));
             }
+            if(StudioListingSubmissionExecution.GOAL.equals(proposed.goalEvidence())){
+                if(!StudioListingSubmissionExecution.eligible(r.text,safeRefs,r.refs)){
+                    proposed=new StudioConversationIntentGraph.Decision(StudioConversationIntentGraph.Intent.CLARIFY,null,"请明确选中一套房源及其当前版本，并说明是否申请提交上架。",null);
+                }else{
+                    if(listingSubmission==null)throw StudioException.unavailable("当前环境未开放对话上架申请，未办理。");
+                    listingSubmission.requireAllowed(owner);
+                }
+            }
             final var decision=proposed;
             return db.transaction(()->{
                 conversations.requireConversation(owner,cid,true);
@@ -79,6 +90,8 @@ public class StudioConversationIngress {
                         && "MANAGED_LISTING_STATUS".equals(decision.goalEvidence()) && !safeRefs.isEmpty()){
                     StudioManagedListingGoalSource.record(db,json,owner,cid,r.id,receipt,safeRefs);
                 }
+                if(StudioListingSubmissionExecution.GOAL.equals(decision.goalEvidence())&&"NEW_WORK".equals(receipt.get("intent")))
+                    listingSubmission.register(owner,cid,r.id,receipt,safeRefs.get(0));
                 for(int i=0;i<r.refs.size();i++)anchors.remember(owner,cid,r.id,r.refs.get(i),safeRefs.get(i));
                 // 任何业务写入、消息和回执同事务落账；模型超时或授权撤回不能消费该请求。
                 reauthorize.run();int done=db.update("UPDATE studio_v3_receipt SET result_json=? WHERE owner_id=? AND conversation_id=? AND request_id=? AND lease_id=? AND result_json IS NULL",json.write(receipt),owner,cid,r.id,claim.lease);

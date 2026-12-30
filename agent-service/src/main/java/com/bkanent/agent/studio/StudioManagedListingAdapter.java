@@ -32,8 +32,14 @@ public final class StudioManagedListingAdapter implements StudioConversationIngr
         long numeric;try{numeric=Long.parseLong(id);}catch(NumberFormatException e){throw StudioException.invalid("无效房源编号");}
         var entry=AgentAuthorizationScope.current();
         if(entry==null)throw new StudioException(HttpStatus.UNAUTHORIZED,"AUTH_401","请重新登录");
-        entry.requireActor(actor);var session=entry.session();
-        session.requirePermission(session.context().allowedOperations().contains("listing.read.all")?"listing.read.all":"listing.read");
+        var session=entry.session();
+        try{
+            entry.requireActor(actor);session.requirePermission(session.context().allowedOperations().contains("listing.read.all")?"listing.read.all":"listing.read");
+        }catch(AuthzException rejected){
+            if(rejected.code()==AuthzErrorCode.PERMISSION_DENIED)throw new StudioException(HttpStatus.FORBIDDEN,"ACTION_NOT_ALLOWED","当前角色无房源读取权限");
+            if(rejected.code().httpStatus()==401)throw new StudioException(HttpStatus.UNAUTHORIZED,"AUTH_401","登录授权已失效");
+            throw unavailable();
+        }
         var rpc=listing.getIfAvailable();var secret=transport.getSigningSecret();
         if(rpc==null || transport.getKeyId()==null || secret==null || secret.getBytes(StandardCharsets.UTF_8).length<32)throw unavailable();
         var key=secret.getBytes(StandardCharsets.UTF_8);

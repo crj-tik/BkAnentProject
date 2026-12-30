@@ -11,6 +11,7 @@ import com.bkanent.auth.authorization.ReviewAssigneeScopeAdmission;
 import com.bkanent.auth.config.AuthAuthorizationProperties;
 import com.bkanent.auth.service.AuthTokenService;
 import com.bkanent.common.authz.*;
+import com.bkanent.common.listing.StudioListingApplication;
 import com.bkanent.common.security.ServiceIdentityCrypto;
 import org.apache.dubbo.config.annotation.DubboService;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -188,6 +189,72 @@ public class AuthAuthorizationRpcServiceImpl implements AuthAuthorizationRpcServ
         } catch (RuntimeException exception) {
             throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
         }
+    }
+
+    @Override
+    public StudioListingApplication.SubmissionGrant bindStudioListingSubmission(StudioListingApplication.Command command,
+            StudioListingApplication.Delegation parent, ExecutionBinding child, CallerProof proof) {
+        require(properties.isStudioListingSubmissionEnabled(), AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        require(command != null && parent != null && child != null && proof != null, AuthzErrorCode.AUTHENTICATION_REQUIRED);
+        try {
+            String callerHash = StudioListingApplication.submissionBindingHash(command, parent, child);
+            var gateway = parent.ingress();
+            var original = parent.execution();
+            var caller = verifyProof(proof, StudioListingApplication.AGENT, AUTH_AUDIENCE, StudioListingApplication.BIND_RPC,
+                    child.requestId(), callerHash, child.nonce(), clock.instant());
+            require(caller.getAudiences().contains(StudioListingApplication.AGENT)
+                    && caller.getPermissionCodes().contains(StudioListingApplication.OPERATION)
+                    && !authorityKeys.containsValue(ServiceIdentityCrypto.decodePublicKey(caller.getPublicKey())),
+                    AuthzErrorCode.PERMISSION_DENIED);
+            // 仅首次普通运行绑定可作父；专用操作、其他主体/作用域和待送审房源版本均不能替换。
+            require(parent.issuerProof() == null && StudioListingApplication.AGENT.equals(original.callerService())
+                    && original.callerService().equals(child.callerService()) && original.actorId().equals(child.actorId())
+                    && original.runId().equals(child.runId()) && original.sessionId().equals(child.sessionId())
+                    && command.runId().equals(original.runId())
+                    && command.authHash().equals(AuthzCanonicalHash.signedResponseHash(gateway))
+                    && !original.executionHash().equals(child.executionHash()) && command.digest().equals(child.executionHash())
+                    && original.operations().equals(gateway.context().allowedOperations())
+                    && original.operations().contains(StudioListingApplication.OPERATION)
+                    && List.of(StudioListingApplication.OPERATION).equals(child.operations())
+                    && !original.requestId().equals(child.requestId()) && !original.nonce().equals(child.nonce()),
+                    AuthzErrorCode.PERMISSION_DENIED);
+            return repository.withWriterLock(() -> {
+                var checkedAt = clock.instant();
+                AuthzSignature.verifyExecutionBindingResponse(gateway, original, parent.bound(), authorityKeys, checkedAt);
+                AuthzSignature.verifyExecutionBinding(gateway, child, authorityKeys, checkedAt);
+                var ctx = parent.bound().context(); long actor = Long.parseLong(ctx.actorId());
+                var facts = load(actor, checkedAt);
+                requireCurrent(facts);
+                require(facts.roleOnlyMode() && facts.permissionRevision() == ctx.permissionRevision()
+                        && facts.credentialEpoch() == ctx.credentialEpoch()
+                        && AuthzCanonicalHash.snapshotHash(snapshot(facts)).equals(ctx.permissionHash())
+                        && facts.hasPermission(StudioListingApplication.OPERATION, checkedAt)
+                        && ctx.businessIdentities().getOrDefault("BROKER", 0L) > 0
+                        && ctx.companyId() != null && ctx.orgStoreId() != null
+                        && repository.hasUniqueCurrentStore(actor, ctx.companyId(), ctx.orgStoreId(), checkedAt),
+                        AuthzErrorCode.PERMISSION_DENIED);
+                long until = Math.min(parent.deadline(), Math.min(child.expiresAtEpochSecond(), proof.expiresAtEpochSecond()));
+                if (deadline(facts) != null) until = Math.min(until, deadline(facts));
+                require(checkedAt.getEpochSecond() < until, AuthzErrorCode.EXPIRED);
+                require(repository.recordStudioListingSubmission(actor, original.runId(), command.workId(),
+                        original.ingressRequestHash(), AuthzCanonicalHash.executionBindingTupleHash(gateway, original),
+                        command.digest()), AuthzErrorCode.CONTEXT_CONFLICT);
+                // 子票仍关联最初入口与原硬截止，不续期，不覆盖通用绑定，不创建新入口。
+                var bound = response(facts, child.operations(), child.callerService(), child.requestId(), child.runId(),
+                        child.sessionId(), child.policyDigest(), AuthzCanonicalHash.executionBindingRequestHash(gateway, child),
+                        child.nonce(), checkedAt, until, ctx.runHardDeadlineEpochSecond());
+                var completed = clock.instant();
+                verifyProof(proof, StudioListingApplication.AGENT, AUTH_AUDIENCE, StudioListingApplication.BIND_RPC,
+                        child.requestId(), callerHash, child.nonce(), completed);
+                consume(proof, completed);
+                var grant = StudioListingApplication.issue(command, gateway, child, bound, completed, until,
+                        properties.getResponseKeyId(), signingKey);
+                new StudioListingApplication.Delegation(gateway, child, bound, grant.issuerProof())
+                        .verify(command, authorityKeys, clock.instant());
+                return grant;
+            });
+        } catch (AuthzException failure) { throw failure; }
+        catch (RuntimeException unavailable) { throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE); }
     }
 
     @Override

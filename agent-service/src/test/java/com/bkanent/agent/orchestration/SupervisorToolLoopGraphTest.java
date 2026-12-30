@@ -1566,6 +1566,33 @@ public class SupervisorToolLoopGraphTest {
         assertThat(headReads).hasValue(1);
     }
 
+
+    @Test
+    void scopedListingUsesOriginalApprovalAndNeverTreatsModelAnswerAsApplicationFact() {
+        var source=mock(com.bkanent.agent.studio.StudioListingSubmissionExecution.class);
+        var count=new AtomicInteger();var id=com.bkanent.agent.studio.StudioListingSubmissionExecution.CAPABILITY;
+        ToolCallback cb=new ToolCallback(){
+            public ToolDefinition getToolDefinition(){return ToolDefinition.builder().name("submitSelectedListingApplication").description("原指定房源送审").inputSchema("{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}").build();}
+            public String call(String in){throw new AssertionError("不能丢失原工作上下文");}
+            public String call(String in,org.springframework.ai.chat.model.ToolContext ctx){
+                assertThat(ctx.getContext()).containsEntry("userId","1").containsEntry("runId","submit-approved");count.incrementAndGet();return "{\"submissionStatus\":\"PENDING\"}";
+            }
+        };
+        when(source.capability(any())).thenReturn(new SupervisorCapability(id,"studio-scoped","listing-master-service","1",cb));
+        when(source.admitted(any())).thenReturn(true);
+        when(source.actualCompletion(any())).thenAnswer(i->count.get()==1?"原申请已受理，等待真实性审核。":null);
+        factory.bindStudioListing(source);properties.setApprovalCapabilities(Set.of("a2a:listing-agent"));
+        when(model.call(anyList(),anyList())).thenReturn(new AssistantMessage("已上架"));
+        assertThat(runner.execute(request("claim-only",null,null,"请为这套房源申请上架")).governanceMetadata()).containsEntry("errorCode","LISTING_SUBMISSION_NOT_CONFIRMED");
+        assertThat(count).hasValue(0);
+        when(model.call(anyList(),anyList())).thenReturn(calls(call("orig","submitSelectedListingApplication","{}")),new AssistantMessage("已上架"));
+        assertThat(runner.execute(request("submit-approved",null,null,"请为这套房源申请上架")).status()).isEqualTo("WAITING_USER_APPROVAL");
+        assertThat(count).hasValue(0);
+        var gate=state("submit-approved").pendingApproval;
+        var res=runner.resume(new com.bkanent.common.agent.ApprovalCallbackRequest(gate.approvalId(),"submit-approved","session",com.bkanent.common.agent.ApprovalStatus.APPROVED,"1",null,"trace",gate.subjectVersion()));
+        assertThat(res.status()).isEqualTo("COMPLETED");assertThat(res.finalAnswer()).contains("等待真实性审核").doesNotContain("已上架");
+        assertThat(count).hasValue(1);assertThat(store.find("submit-approved","orig").status()).isEqualTo("COMPLETED");
+    }
     @Test
     void waitingAndActualResultEventsCarryOwnerSkillIdentityAndRemainReplayable() {
         when(skills.getByName("find")).thenReturn(SkillDefinition.builder().name("find").description("find").domain("supervisor")

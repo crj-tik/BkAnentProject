@@ -32,6 +32,46 @@ public class ListingBusinessSourceRpcServiceImpl implements ListingBusinessSourc
         return managedListingRead.read(request,caller,auth);
     }
 
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private com.bkanent.listing.service.StudioListingApplicationSubmit applicationSubmit;
+
+    @Override
+    public com.bkanent.common.listing.StudioListingApplicationReceipt.Reply readStudioListingApplicationReceipt(
+            com.bkanent.common.listing.StudioListingApplicationReceipt.Request request, RagAuthEnvelope caller, AuthzResponse auth) {
+        if (applicationSubmit == null) throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+        return applicationSubmit.readReceipt(request, caller, auth);
+    }
+
+    @Override
+    public com.bkanent.common.listing.StudioListingApplication.Reply submitStudioListingApplication(
+            com.bkanent.common.listing.StudioListingApplication.Command command, RagAuthEnvelope caller,
+            com.bkanent.common.listing.StudioListingApplication.Delegation delegation) {
+        if (applicationSubmit == null) throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+        try {
+            return applicationSubmit.submit(command, caller, delegation);
+        } catch (com.bkanent.listing.service.ListingDelistConflict.Failure conflict) {
+            // 新 RPC 只外送稳定原因，不序列化原域异常、查询内容或客户事实。
+            throw switch (conflict.getMessage()) {
+                case "LISTING_VERSION_CONFLICT" -> new RagException(RagErrorCode.SOURCE_VERSION_CONFLICT, "expectedVersion");
+                case "REQUEST_ID_CONFLICT" -> new RagException(RagErrorCode.SOURCE_VERSION_CONFLICT, "requestId");
+                case "LISTING_APPLICATION_PENDING" -> new RagException(RagErrorCode.SOURCE_VERSION_CONFLICT, "pendingApplication");
+                case "PHYSICAL_IDENTITY_REQUIRED", "FORMAL_OWNER_REQUIRED", "HISTORY_INSUFFICIENT", "DELIST_CYCLE_CONFLICT" ->
+                        new RagException(RagErrorCode.INVALID_ARGUMENT, "firstSubmissionPrerequisite");
+                case "OWNER_VERIFICATION_EXPIRED" -> new RagException(RagErrorCode.AUTHENTICATION_EXPIRED);
+                default -> new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+            };
+        } catch (com.bkanent.listing.service.ListingApplicationConflict rejected) {
+            throw switch (rejected.getMessage()) {
+                case "LISTING_APPLICATION_PENDING" -> new RagException(RagErrorCode.SOURCE_VERSION_CONFLICT, "pendingApplication");
+                case "STUDIO_FIRST_APPLICATION_REQUIRED", "CURRENT_FACTS_INVALID", "DELIST_CYCLE_CONFLICT",
+                        "HISTORY_INSUFFICIENT", "NOT_APPLICABLE", "FIRST_APPLICATION_REQUIRED", "OWNER_ADJUSTMENT_REQUIRED" ->
+                        new RagException(RagErrorCode.INVALID_ARGUMENT, "firstSubmissionPrerequisite");
+                case "OWNER_VERIFICATION_EXPIRED" -> new RagException(RagErrorCode.AUTHENTICATION_EXPIRED);
+                default -> new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+            };
+        }
+    }
+
     private final com.bkanent.listing.rag.ListingRagIdentity identity;
     private final ListingAuthorizationProperties authorizationProperties;
     private final ListingBusinessSourceService source;

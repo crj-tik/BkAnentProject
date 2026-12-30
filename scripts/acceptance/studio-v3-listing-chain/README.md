@@ -1,0 +1,27 @@
+# V3 房源登记、核对、提审与独立审核：仅测试回环
+
+需要 Java 17、Python 3、Bash，及同一候选版本四域成功编译后的 test/classes 和 Surefire XML。真实 Auth/Agent/Listing/Customer 分别使用隔离 H2；本机 Tomcat 接收 V3 与原 Listing 管理 HTTP。受控前端会话菜单、业主选择、模型和异步调度不代表生产。原 Agent 普通入口需要签发并持久绑定 Run；原目标事务提交后才在单独工作线程使用该 Run 的短租约，调用产品的无参数 capability callback。完整 Supervisor 图的 Guard/ApprovalGate/ExecuteTool 由另项图级回归验证，本组合不表示该图的每一节点在浏览器轮次均运行。RPC 使用同 JVM 真实服务实现与正式签名/验签方式，不声称发出了 Dubbo 网络包，无生产账号、外部模型或 MySQL 部署。
+
+## 前置
+
+在同一候选的独立 checkout 从仓库根运行。四个报告均须实际通过，补齐所有模块的测试类（不选跨服务 IT，跨域在随后原生组合中运行）。需要不能自附加的 JVM 时，先确定本地 Maven 使用的 Byte Buddy Agent 路径，再设 `-DargLine="-javaagent:/.../byte-buddy-agent-....jar"`。
+
+    mvn -pl agent-service,listing-master-service,customer-service,auth-service -am \
+      -Dtest=StudioListingSubmissionExecutionTest,StudioListingApplicationSubmitTest,StudioListingOwnerProofTest,StudioListingSubmissionBindingTest \
+      -Dsurefire.failIfNoSpecifiedTests=false test
+
+## 复跑
+
+    export JAVA_HOME=/path/to/jdk17
+    scripts/acceptance/studio-v3-listing-chain/smoke.sh
+
+默认以脚本所在 Git 工作树顶层为根；也可显式传仓库根路径或 `BK_V3_REPO`。每轮只读同树中四个**指定且通过**的报告、指定主类/测试类及已解析依赖；构建与受管迁移均冻结到本轮新建的 0700 临时目录，不复用旧类，不改源码或 Maven 缓存。结束后仅回收本轮临时构建。prepare.sh 可独立打印新冻结目录供检查；独立运行时其目录应由调用者自行回收。
+
+若需与前端同轮联验，将本目录的服务与前端 Chromium 在**同一网络命名空间**启动。先创建 0700 私有目录，通过 BK_V3_HTTP_FIXTURE_DIR 指定；等待其 0600 ready.json 出现后，把这一路径交给前端的 V3_LOOPBACK_FIXTURE。另需设置前端静态服务地址 STUDIO_TEST_ORIGIN，并按前端仓库说明启动 tests/studio-conversation-v3-listing.loopback.mjs。ready.json 有两个不同角色的临时凭据及模拟撤权触发票据，不应打印或复制。测试结束后删除 ready.json；服务清理临时私钥，写出仅包含真实行数与状态的 evidence.json，然后自行停止。完整浏览器正向+负例期望：两套受控登记（其中一套仅用于撤权负例）、1 个申请、1 个审核记录、撤权目标 0 申请；同一编号申请人 123，独立审核员 456，结果 APPROVED/ON_SALE。纯 HTTP smoke 只用一套登记，不是浏览器验收。
+
+## 实证边界
+
+- 房源由原登记 Controller/Service/MyBatis 分配编号、管理版本。首次登记的业主选择和初验为受控；提交申请的正式 OWNER 核对与批准复核均落到真实 Customer Provider 的 H2 角色事实。
+- 两个角色均从真实 Auth 测试库读取；工作/执行与独立单操作签发走真实权限仓库和签名。仅调用本轮测试数据，撤权通过原角色变更落账，不增加业务端点。UI 选择令牌仅用于隔离网关选择对应的既有实际测试身份。
+- read-only Work 与申请 Work 不合并；真实受理不代表已在售，只有原审核员单据成功才允许出现 ON_SALE。
+- ready 文件、密钥、日志、classes/、freeze/、classpath、Maven 缓存和测试数据**不入库**。保留复验源码、环境要求以及必要时的去密断言摘要即可。

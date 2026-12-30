@@ -1,5 +1,7 @@
 package com.bkanent.common.authz;
 
+import com.bkanent.common.listing.StudioListingApplication;
+
 /**
  * Versioned native RPC contract only. Implementations must authenticate current user authority,
  * enforce caller-operation ACLs, consume nonces durably and correlate the signed response.
@@ -17,6 +19,12 @@ public interface AuthAuthorizationRpcService {
     /** Binds an unbound, fully signed ingress once; never refreshes or replaces an existing execution. */
     AuthzResponse bindExecution(AuthzResponse ingress, ExecutionBinding binding, CallerProof proof)
             throws AuthzException;
+
+    /** 仅已受理原运行的一次房源送审；不重绑入口，旧 Auth 默认关闭。 */
+    default StudioListingApplication.SubmissionGrant bindStudioListingSubmission(StudioListingApplication.Command command,
+            StudioListingApplication.Delegation parent, ExecutionBinding child, CallerProof proof) {
+        throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+    }
 
     /**
      * Refreshes a still-valid run with real access credentials, never a new audience, scope or deadline.

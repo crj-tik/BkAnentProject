@@ -16,6 +16,19 @@ import com.bkanent.common.rag.RagContextAuthorizedMarketingCandidateCheckRequest
 
 /** User-authorized internal transport for the stable Listing source API. */
 public interface ListingBusinessSourceRpcService {
+    /** 精确重读当前用户该工作的原受理事实；不转发业主明细。 */
+    default com.bkanent.common.listing.StudioListingApplicationReceipt.Reply readStudioListingApplicationReceipt(
+            com.bkanent.common.listing.StudioListingApplicationReceipt.Request request, RagAuthEnvelope caller, AuthzResponse auth) {
+        throw new com.bkanent.common.rag.RagException(com.bkanent.common.rag.RagErrorCode.DEPENDENCY_UNAVAILABLE);
+    }
+
+    /** 只接受一次首上架送审委托；没有实现时不转发到通用写接口。 */
+    default com.bkanent.common.listing.StudioListingApplication.Reply submitStudioListingApplication(
+            com.bkanent.common.listing.StudioListingApplication.Command command, RagAuthEnvelope caller,
+            com.bkanent.common.listing.StudioListingApplication.Delegation delegation) {
+        throw new com.bkanent.common.rag.RagException(com.bkanent.common.rag.RagErrorCode.DEPENDENCY_UNAVAILABLE);
+    }
+
     /** 只读单套管理态房源；旧服务或未启用 V3 的环境不回退到在售检索。 */
     default com.bkanent.common.listing.StudioManagedListingRef.Reply readStudioManagedListing(
             com.bkanent.common.listing.StudioManagedListingRef.Request request, RagAuthEnvelope caller, AuthzResponse auth) {

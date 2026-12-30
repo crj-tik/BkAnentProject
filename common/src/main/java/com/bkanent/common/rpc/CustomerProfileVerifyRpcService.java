@@ -1,6 +1,7 @@
 package com.bkanent.common.rpc;
 
 import com.bkanent.common.authz.AuthzResponse;
+import com.bkanent.common.listing.StudioListingApplication;
 import com.bkanent.common.rag.ListingOwnerBindingVerifyRequest;
 import com.bkanent.common.rag.ListingApprovalOwnerCheckRequest;
 import com.bkanent.common.rag.ListingRegistrationOwnerVerifyRequest;
@@ -12,6 +13,13 @@ import com.bkanent.common.rag.RagContextAuthorizedCustomerProfileVerifyRequest;
 
 /** Listing-side verification of an owner profile before registering a listing. */
 public interface CustomerProfileVerifyRpcService {
+    /** 仅可核验当前房源管理行上读出的业主；绝不回退到原 HTTP 或通用档案读。 */
+    default StudioListingApplication.OwnerReply verifyStudioListingApplicationOwner(
+            StudioListingApplication.OwnerCheck request, RagAuthEnvelope listingEnvelope,
+            StudioListingApplication.Delegation delegation) {
+        throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+    }
+
     /** 只核实原正式卖方证明，不返回客户身份原文。 */
     default com.bkanent.common.interview.OwnerTradeInterview.OwnerReply verifyOwnerTradeInterview(
             com.bkanent.common.interview.OwnerTradeInterview.OwnerRequest request,RagAuthEnvelope authentication,AuthzResponse authorization){

@@ -561,6 +561,29 @@ public final class AuthorizationRepository {
         });
     }
 
+    /** 单目标专账；与已存在的不可变父绑定共同核验，不得向通用入口绑定账写入第二条记录。 */
+    public boolean recordStudioListingSubmission(long actor, String run, String work, String ingress, String parentTuple,
+                                                String command) {
+        requireExecutionId(run); requireExecutionId(work);
+        requireExecutionDigest(ingress); requireExecutionDigest(parentTuple); requireExecutionDigest(command);
+        return withWriterLock(() -> {
+            var parents = jdbc.queryForList("""
+                    SELECT tuple_hash FROM auth_authorization_execution_binding
+                    WHERE ingress_request_hash=? AND actor_id=? AND caller='agent-service' AND run_id=?
+                    """, String.class, ingress, actor, run);
+            if (!parents.equals(List.of(parentTuple))) return false;
+            var commands = jdbc.queryForList("""
+                    SELECT command_digest FROM auth_studio_listing_submission
+                    WHERE actor_id=? AND (run_id=? OR work_id=?)
+                    """, String.class, actor, run, work);
+            if (!commands.isEmpty()) return commands.equals(List.of(command));
+            return jdbc.update("""
+                    INSERT INTO auth_studio_listing_submission(actor_id,run_id,work_id,ingress_hash,command_digest)
+                    VALUES(?,?,?,?,?)
+                    """, actor, run, work, ingress, command) == 1;
+        });
+    }
+
     private static void requireExecutionDigest(String digest) {
         if (digest == null || !digest.matches("[a-f0-9]{64}")) {
             throw new IllegalArgumentException("Invalid execution binding digest");

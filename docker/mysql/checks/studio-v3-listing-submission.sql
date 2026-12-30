@@ -1,0 +1,2 @@
+SELECT (SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='studio_v3_listing_submission')=11
+AND (SELECT GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='studio_v3_listing_submission' AND INDEX_NAME='PRIMARY')='owner_id,work_id,run_id';

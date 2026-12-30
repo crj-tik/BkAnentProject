@@ -12,6 +12,10 @@ import java.util.Set;
 @ConfigurationProperties(prefix = "auth.authorization")
 public class AuthAuthorizationProperties {
     private boolean enabled;
+    // 独立房源送审派生默认关闭；业务角色与服务调用 ACL 都必须另外配置。
+    private boolean studioListingSubmissionEnabled;
+    public boolean isStudioListingSubmissionEnabled() { return studioListingSubmissionEnabled; }
+    public void setStudioListingSubmissionEnabled(boolean enabled) { studioListingSubmissionEnabled = enabled; }
     // 独立复盘委托仅在隔离联验显式打开，原HTTP不受影响。
     private boolean reviewListingSourceEnabled;
     public boolean isReviewListingSourceEnabled(){return reviewListingSourceEnabled;}

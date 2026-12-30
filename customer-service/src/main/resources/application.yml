@@ -70,6 +70,9 @@ agent:
         agent-service-current: ${AGENT_SERVICE_IDENTITY_PUBLIC_KEY:}
 
 customer:
+  studio:
+    v3:
+      enabled: ${CUSTOMER_STUDIO_V3_ENABLED:false}
   viewing-history:
     enabled: ${CUSTOMER_VIEWING_HISTORY_ENABLED:false}
     caller-key-id: ${CUSTOMER_VIEWING_HISTORY_AUTH_KEY_ID:customer-viewing-history-current}

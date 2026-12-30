@@ -21,6 +21,9 @@ public final class AgentAuthorizationScope {
         private volatile AuthorizationSession session;
         private String executionTupleHash;
         private ExecutionBinding executionBinding;
+        // 原绑定只在进程内留作精确子授权证明；不持久化、不暴露给模型或用户。
+        private AuthzResponse initialBoundResponse;
+        public synchronized AuthzResponse initialBoundResponse(){return initialBoundResponse;}
         private String defaultRequestId;
         private java.util.function.Consumer<AuthorizationSession> registrationRelease = ignored -> { };
         private boolean leaseCaptured;
@@ -45,6 +48,7 @@ public final class AgentAuthorizationScope {
         public synchronized ExecutionBinding executionBinding() { return executionBinding; }
         synchronized void installBoundSession(AuthorizationSession bound, ExecutionBinding binding, String tupleHash) {
             if (executionTupleHash != null) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+            initialBoundResponse = new AuthzResponse(bound.snapshot(),bound.context(),bound.freshness());
             session = bound;
             executionBinding = binding;
             executionTupleHash = tupleHash;
