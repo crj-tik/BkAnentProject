@@ -21,6 +21,10 @@ import java.util.List;
  * ListingManagementService 服务接口。
  */
 public interface ListingManagementService {
+    /** 复用管理详情同一判定，只返回当前任务需要的四个字段。 */
+    default com.bkanent.common.listing.StudioManagedListingRef.Fact managedStudioRef(long listingId){
+        throw new com.bkanent.common.rag.RagException(com.bkanent.common.rag.RagErrorCode.DEPENDENCY_UNAVAILABLE);
+    }
 
     /**
      * 创建房源。

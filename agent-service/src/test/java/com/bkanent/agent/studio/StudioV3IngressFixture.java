@@ -29,14 +29,25 @@ final class StudioV3IngressFixture {
     final AtomicReference<String> modelDecision=new AtomicReference<>("{\"intent\":\"CHAT\",\"selection\":null,\"reply\":\"隔离测试答复\"}");
     final AtomicInteger issued=new AtomicInteger();
     final StudioConversationIngress ingress;
-    StudioV3IngressFixture() throws Exception {
+    StudioV3IngressFixture() throws Exception {this(false);}
+    StudioV3IngressFixture(boolean legacy) throws Exception {
         Path root=Path.of(System.getProperty("maven.multiModuleProjectDirectory",".")).toAbsolutePath();
         if(!Files.isDirectory(root.resolve("sql/migrations")))root=Path.of("..").toAbsolutePath();
-        for(String file:List.of("20261015_studio_workspace.sql","20261230_studio_v3_conversations.sql","20261230_studio_v3_ingress.sql","20261230_studio_v3_notices.sql","20261230_studio_v3_anchors.sql"))
+        for(String file:List.of("20261015_studio_workspace.sql","20261230_studio_v3_conversations.sql","20261230_studio_v3_ingress.sql","20261230_studio_v3_notices.sql","20261230_studio_v3_anchors.sql","20261230_studio_v3_listing_read_goal.sql")){
             new ResourceDatabasePopulator(new FileSystemResource(root.resolve("sql/migrations").resolve(file))).execute(ds);
+            if(legacy && "20261015_studio_workspace.sql".equals(file)){
+                for(var pair:Map.of("old-own","isolated-a","old-other","isolated-b").entrySet()){
+                    String work=pair.getKey(),owner=pair.getValue();boolean mine="old-own".equals(work);
+                    jdbc.update("INSERT INTO studio_work(work_id,owner_id,session_id,creation_request_id,creation_hash,title,goal,context_json,ui_json,created_at_ms,updated_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        work,owner,mine?"old-session":"old-private-session","original:"+work,"a".repeat(64),mine?"迁移前的原工作":"隔离他人工作","历史目标","{}","{}",100L,100L);
+                    jdbc.update("INSERT INTO studio_run(work_id,request_id,owner_id,run_id,async_workflow_id,context_revision,input_json,created_at_ms) VALUES (?,?,?,?,?,?,?,?)",work,"old-command",owner,mine?"old-run":"old-secret-run","old-async:"+work,1,"{}",101L);
+                    jdbc.update("INSERT INTO studio_message(message_id,work_id,request_id,task_id,role,content,created_at_ms) VALUES (?,?,?,?,?,?,?)",mine?"old-message":"old-secret-message",work,"old-command",mine?"old-run":"old-secret-run","user",mine?"历史消息原文":"其他账号的历史",102L);
+                }
+            }
+        }
         when(identity.owner()).thenReturn("isolated-a");
         when(model.call(anyList(),anyList())).thenAnswer(i->new AssistantMessage(modelDecision.get()));
-        when(workflows.submitWorkflow(any())).thenAnswer(i->{SupervisorTaskRequest req=i.getArgument(0);int n=issued.incrementAndGet();return new SupervisorAsyncWorkflowCreateResponse(req.sessionId(),"run-"+n,"async-"+n,"ACCEPTED","trace-"+n);});
+        when(workflows.submitWorkflow(any())).thenAnswer(i->{SupervisorTaskRequest req=i.getArgument(0);int n=issued.incrementAndGet();return new SupervisorAsyncWorkflowCreateResponse(req.sessionId(),req.continueRunId()==null?"run-"+n:req.continueRunId(),"async-"+n,"ACCEPTED","trace-"+n);});
         when(workflows.queryStatus(anyString(),anyString())).thenReturn(new SupervisorAsyncWorkflowStatusResponse("s","r","a","RUNNING",null,null,"t"));
         ingress=new StudioConversationIngress(db,json,conversations,workspaces,new StudioConversationIntentGraph(model,mapper),List.of());
     }

@@ -23,6 +23,15 @@ import java.util.function.Supplier;
 /** Internal stable-source transport; every method opens the same verified user scope as the HTTP ingress. */
 @DubboService(serialization = "fastjson2ctor", preferSerialization = "fastjson2ctor")
 public class ListingBusinessSourceRpcServiceImpl implements ListingBusinessSourceRpcService {
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private StudioManagedListingRead managedListingRead;
+    @Override
+    public com.bkanent.common.listing.StudioManagedListingRef.Reply readStudioManagedListing(
+            com.bkanent.common.listing.StudioManagedListingRef.Request request, RagAuthEnvelope caller, AuthzResponse auth){
+        if(managedListingRead==null)throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+        return managedListingRead.read(request,caller,auth);
+    }
+
     private final com.bkanent.listing.rag.ListingRagIdentity identity;
     private final ListingAuthorizationProperties authorizationProperties;
     private final ListingBusinessSourceService source;

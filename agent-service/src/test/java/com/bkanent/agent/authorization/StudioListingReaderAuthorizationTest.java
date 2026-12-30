@@ -29,7 +29,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
-class StudioListingReaderAuthorizationTest {
+public class StudioListingReaderAuthorizationTest {
     private static final long NOW = 1_800_000_000L;
     private static final String OWNER = "73";
     private static final String SECRET = "studio-listing-rag-signing-secret-at-least-32-bytes";
@@ -134,6 +134,27 @@ class StudioListingReaderAuthorizationTest {
         verify(source, never()).batchRead(any(), any(), any());
     }
 
+    @Test void selectedManualDraftReturnsMinimalExactRefAndRequiresCurrentPermission()throws Exception {
+        var rpc=mock(ListingBusinessSourceRpcService.class);var beans=new DefaultListableBeanFactory();beans.registerSingleton("managed",rpc);
+        var config=new AgentRagConsumerProperties();config.setKeyId("studio-test-key");config.setSigningSecret(SECRET);
+        var adapter=new com.bkanent.agent.studio.StudioManagedListingAdapter(config,beans.getBeanProvider(ListingBusinessSourceRpcService.class));
+        when(rpc.readStudioManagedListing(any(),any(),any())).thenAnswer(inv->{
+            com.bkanent.common.listing.StudioManagedListingRef.Request q=inv.getArgument(0);RagAuthEnvelope proof=inv.getArgument(1);AuthzResponse auth=inv.getArgument(2);
+            assertThat(q.authorizationHash()).isEqualTo(AuthzCanonicalHash.signedResponseHash(auth));
+            var secret=SECRET.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            RagRequestSigner.verify(proof,q.digest(),"listing-master-service",RagOperation.READ,q.requestId(),null,new RagSigningKey("studio-test-key","agent-service",null,Set.of(RagOperation.READ),secret),Instant.now());
+            var f=new com.bkanent.common.listing.StudioManagedListingRef.Fact(q.listingId(),9L,"PENDING_REVIEW","本人房源");
+            return new com.bkanent.common.listing.StudioManagedListingRef.Reply(f,RagRequestSigner.sign(new RagAuthEnvelope(1,proof.keyId(),"agent-service","listing-master-service",RagOperation.READ,q.requestId(),
+                com.bkanent.common.listing.StudioManagedListingRef.responseDigest(q,f),RagActorMode.USER,OWNER,proof.issuedAtEpochSecond(),proof.expiresAtEpochSecond(),null,null),secret));
+        });
+        try(var ignored=AgentAuthorizationScope.open(liveEntry(List.of("listing.read")))){
+            var ref=adapter.resolve(OWNER,"LISTING","130",9L);assertThat(ref.get("readReceipt").toString()).matches("[a-f0-9]{64}");
+            assertThat(ref).hasSize(7).containsAllEntriesOf(Map.of("type","managedListing","id","130","label","本人房源","sourceSystem","listing-management","sourceRevision","row:9","managedStatus","PENDING_REVIEW"));
+        }
+        try(var ignored=AgentAuthorizationScope.open(liveEntry(List.of("agent.chat.use")))){assertThatThrownBy(()->adapter.resolve(OWNER,"LISTING","130",9L)).isInstanceOf(AuthzException.class);}
+        verify(rpc).readStudioManagedListing(any(),any(),any());verifyNoMoreInteractions(rpc);
+    }
+
     private static StudioListingReader reader(ListingBusinessSourceRpcService source) {
         AgentRagConsumerProperties properties = new AgentRagConsumerProperties();
         properties.setVersionedAuthorizationRequired(true);
@@ -157,24 +178,26 @@ class StudioListingReaderAuthorizationTest {
         assertThat(authorization.context().allowedOperations()).contains("listing.read");
     }
 
-    private static AgentAuthorizationScope.Entry entry(List<String> permissions) throws Exception {
+    private static AgentAuthorizationScope.Entry entry(List<String> permissions) throws Exception {return entryAt(permissions,NOW);}
+    public static AgentAuthorizationScope.Entry liveEntry(List<String> permissions) throws Exception {return entryAt(permissions,Instant.now().getEpochSecond());}
+    private static AgentAuthorizationScope.Entry entryAt(List<String> permissions,long now) throws Exception {
         KeyPair authority = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
-        Clock clock = Clock.fixed(Instant.ofEpochSecond(NOW), ZoneOffset.UTC);
+        Clock clock = Clock.fixed(Instant.ofEpochSecond(now), ZoneOffset.UTC);
         byte[] body = "{}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
         String nonce = nonce((byte) 4);
         RequestBinding binding = new RequestBinding("gateway", "agent-service", "POST", "/agent/studio/v1/works",
                 "/agent/studio/v1/works", List.of(), "studio-request", "studio-run", "studio-session",
-                AuthzCanonicalHash.bodyHash(body), "c".repeat(64), nonce, NOW - 1, NOW + 59);
+                AuthzCanonicalHash.bodyHash(body), "c".repeat(64), nonce, now - 1, now + 59);
         AuthorizationSnapshot snapshot = AuthzSignature.sign(new AuthorizationSnapshot(OWNER, 4, 1, false,
                 permissions, null, AuthzContract.ALGORITHM, "auth-key", null), authority.getPrivate());
         String requestHash = AuthzCanonicalHash.resolveRequestHash("verified-access-token", binding);
         AuthorizationContext context = AuthzSignature.sign(new AuthorizationContext(OWNER, 4, 2,
                 AuthzCanonicalHash.snapshotHash(snapshot), snapshot.permissions(), "agent-service",
                 binding.requestId(), binding.runId(), binding.sessionId(), binding.policyDigest(), requestHash,
-                binding.nonce(), NOW - 1, NOW + 200, NOW + 200, AuthzContract.ALGORITHM, "auth-key", null),
+                binding.nonce(), now - 1, now + 200, now + 200, AuthzContract.ALGORITHM, "auth-key", null),
                 authority.getPrivate());
         AuthzFreshness freshness = AuthzSignature.sign(new AuthzFreshness(OWNER, 4, 2,
-                AuthorizationStatus.ACTIVE, AuthzCanonicalHash.snapshotHash(snapshot), NOW - 1, NOW + 29,
+                AuthorizationStatus.ACTIVE, AuthzCanonicalHash.snapshotHash(snapshot), now - 1, now + 29,
                 nonce((byte) 5), AuthzContract.ALGORITHM, "auth-key", null), authority.getPrivate());
         AuthzResponse response = new AuthzResponse(snapshot, context, freshness);
         AuthorizationSession.ResponseCorrelation correlation = new AuthorizationSession.ResponseCorrelation(

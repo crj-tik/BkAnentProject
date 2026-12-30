@@ -624,6 +624,15 @@ public class ListingManagementServiceImpl implements ListingManagementService {
     @Override
     public void requireManagedListingRead(Long listingId){managedListingForRead(listingId);}
 
+    @Override
+    public com.bkanent.common.listing.StudioManagedListingRef.Fact managedStudioRef(long listingId){
+        var row=managedListingForRead(listingId);
+        var title=row.getTitle()==null?"":row.getTitle().replaceAll("\\p{Cc}"," ").strip();
+        if(title.length()>160)title=title.substring(0,160);
+        if(row.getVersion()==null)throw new com.bkanent.common.rag.RagException(com.bkanent.common.rag.RagErrorCode.DEPENDENCY_UNAVAILABLE);
+        return new com.bkanent.common.listing.StudioManagedListingRef.Fact(row.getId(),row.getVersion(),row.getStatus(),title);
+    }
+
     private ListingEntity managedListingForRead(Long listingId){
         AuthzRequestScope.requireCurrent();
         ListingEntity entity = requireOwnedListingForRead(listingId);

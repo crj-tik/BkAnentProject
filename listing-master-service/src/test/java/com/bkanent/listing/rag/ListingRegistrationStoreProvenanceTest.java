@@ -147,6 +147,29 @@ class ListingRegistrationStoreProvenanceTest extends ListingRegistrationHttpFixt
         assertEmpty();
     }
 
+    @Test void manualRegistrationCanBeReadFromIsolatedAgentWithoutOriginalConversationOrNewWork() throws Exception {
+        install(this::issue, Clock.systemUTC());
+        var manual=accepted(send(json.writeValueAsBytes(request("manual-then-dialog",null))));
+        long id=manual.path("id").longValue(),version=manual.path("version").longValue();
+        var keys=new com.bkanent.listing.config.ListingRagProperties();var callerKey=new com.bkanent.listing.config.ListingRagProperties.TrustedCaller();
+        String secret=java.util.UUID.randomUUID().toString();callerKey.setCallerService("agent-service");callerKey.setSecret(secret);
+        keys.setTrustedCallers(Map.of("fixture",callerKey));var rights=new com.bkanent.listing.config.ListingAuthorizationProperties();rights.setEnabled(true);
+        rights.setAuthorityPublicKeys(Map.of("auth",com.bkanent.common.security.ServiceIdentityCrypto.encodePublicKey(authKey.getPublic())));
+        var now=Instant.now().getEpochSecond();String nonce=java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]),hash="c".repeat(64);
+        var ops=List.of("listing.read");var snap=AuthzSignature.sign(new AuthorizationSnapshot("123",9,3,false,ops,null,IDENTITIES,AuthzContract.ALGORITHM,"auth",null),authKey.getPrivate());
+        var sh=AuthzCanonicalHash.snapshotHash(snap);var context=AuthzSignature.sign(new AuthorizationContext("123",9,0,sh,ops,"agent-service","new-conversation-read",null,null,
+                hash,hash,nonce,now-1,now+60,now+120,IDENTITIES,AuthzContract.ALGORITHM,"auth",null),authKey.getPrivate());
+        var fresh=AuthzSignature.sign(new AuthzFreshness("123",9,0,AuthorizationStatus.ACTIVE,sh,now-1,now+29,nonce,AuthzContract.ALGORITHM,"auth",null),authKey.getPrivate());
+        var auth=new AuthzResponse(snap,context,fresh);var request=new com.bkanent.common.listing.StudioManagedListingRef.Request("verify-manual",id,version,AuthzCanonicalHash.signedResponseHash(auth));
+        byte[] key=secret.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        var caller=com.bkanent.common.rag.RagRequestSigner.sign(new com.bkanent.common.rag.RagAuthEnvelope(1,"fixture","listing-master-service","agent-service",
+                com.bkanent.common.rag.RagOperation.READ,request.requestId(),request.digest(),com.bkanent.common.rag.RagActorMode.USER,"123",now,now+15,null,null),key);
+        var reader=new com.bkanent.listing.rpc.StudioManagedListingRead(management,keys,rights);
+        var observed=reader.read(request,caller,auth);assertEquals(id,observed.fact().listingId());assertEquals(version,observed.fact().rowVersion());
+        assertEquals(manual.path("status").asText(),observed.fact().status());assertEquals("PENDING_REVIEW",observed.fact().status());
+        assertNotNull(observed.proof());assertEquals(0,jdbc.queryForObject("SELECT COUNT(*) FROM listing_application WHERE listing_id=?",Integer.class,id));
+    }
+
     private int count(String table) { return jdbc.queryForObject("SELECT COUNT(*) FROM " + table, Integer.class); }
 
     private void assertEmpty() {

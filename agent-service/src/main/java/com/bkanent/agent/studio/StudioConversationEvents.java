@@ -11,7 +11,8 @@ import org.springframework.stereotype.Service;
 @ConditionalOnProperty(name="agent.studio.v3.enabled",havingValue="true")
 public class StudioConversationEvents {
     public record Run(String workId,String runId,String sessionId){}
-    public record Outcome(String type,String id,Long version,String status,String summary,String receiptRef){}
+    public record BusinessRef(String type,String id,Long version){}
+    public record Outcome(String type,String id,Long version,String status,String summary,BusinessRef receiptRef){}
     public record Goal(String key,long version,Set<String> expectedRefs,List<Outcome> outcomes,String summary){}
     /** 仅由服务端领域适配提供：必须核对原工作目标、目标全集、实有回执及当前角色。 */
     public interface GoalSource { List<Goal> read(String owner,Run run); }
@@ -82,9 +83,13 @@ public class StudioConversationEvents {
         Set<String> found=new HashSet<>();var results=new ArrayList<Map<String,Object>>();int pass=0,pending=0;
         for(var o:goal.outcomes){
             if(o.type==null||!o.type.matches("[A-Z][A-Z0-9_]{0,63}")||o.id==null||o.id.isBlank()||o.id.length()>128||o.version!=null&&o.version<0||!found.add(o.type+":"+o.id)||!Set.of("SUCCEEDED","FAILED","PENDING").contains(o.status))throw StudioException.unavailable("逐项回执无效或重复");
-            if(!"PENDING".equals(o.status)&&(o.receiptRef==null||o.receiptRef.isBlank()))throw StudioException.unavailable("缺少业务事实原回执");
+            if(!"PENDING".equals(o.status)&&o.receiptRef==null)throw StudioException.unavailable("缺少业务事实原回执");
             var ref=new LinkedHashMap<String,Object>();ref.put("type",o.type);ref.put("id",o.id);if(o.version!=null)ref.put("version",o.version);
-            var item=new LinkedHashMap<String,Object>();item.put("ref",ref);item.put("status",o.status);item.put("summary",o.summary);if(o.receiptRef!=null)item.put("receiptRef",o.receiptRef);
+            var item=new LinkedHashMap<String,Object>();item.put("ref",ref);item.put("status",o.status);item.put("summary",o.summary);if(o.receiptRef!=null){
+                var r=o.receiptRef;
+                if(r.type==null||!r.type.matches("[A-Z][A-Z0-9_]{0,63}")||r.id==null||r.id.isBlank()||r.id.length()>128||r.version!=null&&r.version<0)throw StudioException.unavailable("业务回执引用无效");
+                var original=new LinkedHashMap<String,Object>();original.put("type",r.type);original.put("id",r.id);if(r.version!=null)original.put("version",r.version);item.put("receiptRef",original);
+            }
             results.add(item);if("SUCCEEDED".equals(o.status))pass++;if("PENDING".equals(o.status))pending++;
         }
         if(!found.equals(goal.expectedRefs))throw StudioException.unavailable("逐对象结果未覆盖原始目标清单");

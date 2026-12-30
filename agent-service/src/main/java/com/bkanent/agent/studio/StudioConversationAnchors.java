@@ -19,6 +19,8 @@ final class StudioConversationAnchors {
     void remember(String owner,String cid,String request,Map<String,Object> ref,Map<String,Object> verified){
         String type=json.text(ref.get("type")),id=json.text(ref.get("id"));if(!id.equals(json.text(verified.get("id"))))throw StudioException.unavailable("业务真源返回了其他对象");
         String alias=verified.get("label") instanceof String s&&s.length()<=160?s:null;long at=System.currentTimeMillis();Object v=ref.get("version");
+        if(v==null && "listing-management".equals(verified.get("sourceSystem")) && verified.get("sourceRevision") instanceof String revision && revision.matches("row:[0-9]{1,19}"))
+            v=Long.parseLong(revision.substring(4));
         var rows=db.queryForList("SELECT ref_id FROM studio_v3_anchor WHERE owner_id=? AND conversation_id=? AND ref_type=? AND ref_id=?",owner,cid,type,id);
         if(rows.isEmpty())db.update("INSERT INTO studio_v3_anchor(owner_id,conversation_id,ref_type,ref_id,last_version,ref_alias,request_id,selected_at_ms) VALUES (?,?,?,?,?,?,?,?)",owner,cid,type,id,v,alias,request,at);
         else db.update("UPDATE studio_v3_anchor SET last_version=?,ref_alias=?,request_id=?,selected_at_ms=? WHERE owner_id=? AND conversation_id=? AND ref_type=? AND ref_id=?",v,alias,request,at,owner,cid,type,id);

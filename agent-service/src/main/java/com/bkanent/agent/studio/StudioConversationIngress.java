@@ -56,11 +56,12 @@ public class StudioConversationIngress {
         if(claim.replay!=null)return claim.replay;
         try{
             var safeRefs=new ArrayList<Map<String,Object>>();
-            for(var ref:r.refs)safeRefs.add(resolve(owner,ref));
             var labels=new LinkedHashMap<String,String>();var items=new ArrayList<Map<String,Object>>();
             for(var w:choices){String label="W"+(labels.size()+1);labels.put(label,json.text(w.get("work_id")));items.add(Map.of("label",label,"title",safeText(json.text(w.get("title")))));}
             var input=new LinkedHashMap<String,Object>();input.put("instruction",r.text);input.put("works",items);input.put("userSelectedWork",r.target==null?"":"W1");input.put("selectedTypes",r.refs.stream().map(v->v.get("type")).toList());
             var proposed=intents.understand(input);
+            // 模型只见本轮声明的引用类型；耗时分类结束后才读取当前版本，不缓存分类前的旧权限和状态。
+            reauthorize.run();for(var ref:r.refs)safeRefs.add(resolve(owner,ref));
             if(r.refs.isEmpty()&&proposed.reference()!=null){
                 var remembered=anchors.lookup(owner,cid,proposed.reference(),r.text);
                 if(remembered==null)proposed=new StudioConversationIntentGraph.Decision(StudioConversationIntentGraph.Intent.CLARIFY,null,"请明确选择本次要办理的业务对象。",null);
@@ -73,6 +74,11 @@ public class StudioConversationIngress {
                 if(!Objects.equals(row.get("lease_id"),claim.lease)||json.number(row.get("expires_ms"))<System.currentTimeMillis())throw StudioException.conflict("REQUEST_IN_PROGRESS","原请求需重试读取");
                 reauthorize.run();
                 var receipt=apply(owner,cid,r,labels,decision,safeRefs);
+                // 新工作按原指令冻结目标清单；模型给出目标类别，本次真实领域读取给出各自回执，两者不可替代。
+                if(decision.intent()==StudioConversationIntentGraph.Intent.NEW_WORK && "NEW_WORK".equals(receipt.get("intent"))
+                        && "MANAGED_LISTING_STATUS".equals(decision.goalEvidence()) && !safeRefs.isEmpty()){
+                    StudioManagedListingGoalSource.record(db,json,owner,cid,r.id,receipt,safeRefs);
+                }
                 for(int i=0;i<r.refs.size();i++)anchors.remember(owner,cid,r.id,r.refs.get(i),safeRefs.get(i));
                 // 任何业务写入、消息和回执同事务落账；模型超时或授权撤回不能消费该请求。
                 reauthorize.run();int done=db.update("UPDATE studio_v3_receipt SET result_json=? WHERE owner_id=? AND conversation_id=? AND request_id=? AND lease_id=? AND result_json IS NULL",json.write(receipt),owner,cid,r.id,claim.lease);

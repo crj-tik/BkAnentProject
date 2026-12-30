@@ -72,7 +72,7 @@ class StudioConversationIngressHttpTest {
         when(f.queries.findWorkflow(run,"isolated-a")).thenReturn(Optional.of(wait));
         when(f.orchestration.originalRequest(run)).thenReturn(new SupervisorTaskRequest(session,"isolated-a",run,"trace","原目标",Map.of("contextRevision",1,"workId",work),"studio",true));
         var b=payload(send(cid,Map.of("requestId","answer","content","预算三百万","targetWorkId",work)));
-        assertThat(b.path("intent").asText()).isEqualTo("WAIT_INPUT");assertThat(b.path("workId").asText()).isEqualTo(work);
+        assertThat(b.path("intent").asText()).isEqualTo("WAIT_INPUT");assertThat(b.path("workId").asText()).isEqualTo(work);assertThat(b.path("runId").asText()).isEqualTo(run);
         verify(f.workflows).submitWorkflow(argThat(r->run.equals(r.continueRunId())&&session.equals(r.sessionId())));
     }
     @Test void noCredentialInIntentPromptAndSelectedWorkIsNotForked()throws Exception{

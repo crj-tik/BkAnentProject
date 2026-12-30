@@ -11,3 +11,5 @@
 | 访谈 | InterviewController、InterviewTools、InterviewMcpTools | 多场访谈属单目标时逐对象返回；发起成功不等于访谈完成 |
 | 经营复盘 | StudioReviewDelegationController、StudioReviewDelegationService 与平台经营域 | 复盘工作台与对话授权一致，不恢复旧 RPC 或扩张跨域源 |
 真实领域方法缺失的 Agent 写入口不得通过拼 token/伪造工作来源绕过；仅“列在清单”不能成为权限授予依据。工作台通用管理员配置、RAG、外部支付、真实外部渠道、五层组织均排除。
+
+**已验分界：** 原工作台登记产生的待审核房源可以在与原会话无关的管理态读取链中按 ID、行版本复核。登记原 HTTP（Spring MVC/MyBatis/H2）与返回的已签入领域事实有同数据行证据。核对当前状态有逐对象读回执；这一结果不是“已提交上架”。原 Listing→Customer 写链仍拒绝持 Run/session 的直接核业主请求；2026-12-30 已确认本 Work/Run 对指定单套、指定版本一次申请的独立受限委托；待写链单独实施与验收，旧接口限制不变。

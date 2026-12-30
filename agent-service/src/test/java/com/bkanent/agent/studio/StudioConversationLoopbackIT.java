@@ -26,18 +26,32 @@ class StudioConversationLoopbackIT {
     @Configuration(proxyBeanMethods=false) @EnableWebMvc
     static class FixtureWeb {
         @Bean StudioV3IngressFixture fixture()throws Exception {
-            var f=new StudioV3IngressFixture();
+            var f=new StudioV3IngressFixture(true);
             when(f.identity.owner()).thenAnswer(i->{
                 var r=((ServletRequestAttributes)RequestContextHolder.currentRequestAttributes()).getRequest();
                 String actual=r.getHeader("Authorization");
                 if(!("Bearer "+key).equals(actual))throw new StudioException(org.springframework.http.HttpStatus.UNAUTHORIZED,"AUTH_401","受控测试身份无效");
                 return "isolated-a";
             });
+            var waiting=new ConcurrentHashMap<String,com.bkanent.agent.model.distributed.SupervisorTaskRequest>();
+            doAnswer(i->{
+                com.bkanent.agent.model.distributed.SupervisorTaskRequest req=i.getArgument(0);
+                int serial=f.issued.incrementAndGet();String run=req.continueRunId()==null?"run-"+serial:req.continueRunId();
+                if("查房待补预算".equals(req.userMessage()))waiting.put(run,req);
+                if(req.continueRunId()!=null)waiting.remove(run);
+                return new com.bkanent.agent.model.distributed.SupervisorAsyncWorkflowCreateResponse(req.sessionId(),run,"async-"+serial,"ACCEPTED","trace-"+serial);
+            }).when(f.workflows).submitWorkflow(any());
+            when(f.queries.findWorkflow(anyString(),eq("isolated-a"))).thenAnswer(i->{String run=i.getArgument(0);
+                var original=waiting.get(run);return original==null?Optional.empty():Optional.of(new com.bkanent.agent.model.distributed.SupervisorWorkflowView(
+                     original.sessionId(),run,"fixture","WAITING_USER_INPUT",null,List.of(),List.of(),null,null,null,null));
+            });
+            when(f.orchestration.originalRequest(anyString())).thenAnswer(i->waiting.get(i.getArgument(0,String.class)));
             when(f.model.call(anyList(),anyList())).thenAnswer(i->{
                 List<Message> msgs=i.getArgument(0);String instruction=f.mapper.readTree(msgs.get(1).getText()).path("instruction").asText();
                 // 精确匹配仅用于可重复的测试边界；生产意图由 LangGraph 调用实际模型确定。
                 return new AssistantMessage(switch(instruction){
-                    case "找房","发起访谈" -> "{\"intent\":\"NEW_WORK\",\"selection\":null,\"reply\":\"\"}";
+                    case "找房","发起访谈","查房待补预算" -> "{\"intent\":\"NEW_WORK\",\"selection\":null,\"reply\":\"\"}";
+                    case "补充预算三百万" -> "{\"intent\":\"WAIT_INPUT\",\"selection\":\"W1\",\"reply\":\"\"}";
                     default -> "{\"intent\":\"CHAT\",\"selection\":null,\"reply\":\"隔离测试答复\"}";
                 });
             });
@@ -59,6 +73,11 @@ class StudioConversationLoopbackIT {
         try{server.start();String origin="http://127.0.0.1:"+conn.getLocalPort();var uri=URI.create(origin+"/agent/studio/v3/conversations");
             HttpClient client=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
             assertThat(client.send(HttpRequest.newBuilder(uri).GET().build(),HttpResponse.BodyHandlers.ofString()).statusCode()).isEqualTo(401);
+            var history=HttpRequest.newBuilder(URI.create(uri+"/legacy:old-own/messages")).header("Authorization","Bearer "+key).GET().build();
+            var old=client.send(history,HttpResponse.BodyHandlers.ofString());assertThat(old.statusCode()).isEqualTo(200);
+            assertThat(old.body()).contains("old-message","old-run","old-own").doesNotContain("old-secret-message");
+            var other=HttpRequest.newBuilder(URI.create(uri+"/legacy:old-other/messages")).header("Authorization","Bearer "+key).GET().build();
+            assertThat(client.send(other,HttpResponse.BodyHandlers.ofString()).statusCode()).isEqualTo(404);
             var create=HttpRequest.newBuilder(uri).header("Authorization","Bearer "+key).header("Content-Type","application/json").POST(HttpRequest.BodyPublishers.ofString("{\"requestId\":\"native-smoke\"}")).build();
             var response=client.send(create,HttpResponse.BodyHandlers.ofString());assertThat(response.statusCode()).isEqualTo(200);
             String id=web.getBean(StudioV3IngressFixture.class).mapper.readTree(response.body()).at("/data/conversationId").textValue();assertThat(id).isNotBlank();

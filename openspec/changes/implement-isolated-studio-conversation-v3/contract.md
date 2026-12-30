@@ -20,3 +20,8 @@ Base = /agent/studio/v3/conversations。所有子路由都先验证当前用户�
 - 仅当用户本轮明确要求打开专业页面且服务端核实对应能力时，Receipt 可选含 presentation={mode:"OPEN_SURFACE",capabilityId,ref?,requestId}；缺少可信证明则省略，不能由模型 URL/text 自行开面。只在当前会话的原请求立即消费；恢复回执不抢焦点。
 
 - 通知无事件时仍返回独立 watermark；读不到 /events 不等同会话不存在。终态从原业务回执还原；原决策 nodeId="ApprovalGate" 表示图节点名，decisionRef.runId 对应实际待办 taskId。源已撤权、已处理待办不恢复过时按钮。
+
+- 管理态房源引用：`{type:"LISTING",id:"130",version:0}` 的 version 是管理行版本，不是检索源摘要。受权者可从任何入口指定本人可管理的待审核房源。重新查当前管理范围和行版本，跨账号/下架前越权不暴露存在性，旧版本返回 409。固有业务权限、送审与原审查不变。引用只需类型/编号/版本；标题、是否在售及版本来自 Listing，身份证、精确地址、业主资料、认证凭证均不进对话下游。
+- 单独“核实所选房源现在的状态”以每套真实 Listing 管理态读取为结果。先按意图冻结所选对象全集，再按服务签入请求的逐项回执核对；收到模型输出、查过房源、Run 已结束均不能证明申请已上架。现行状态通过本域只读入口回读，一套撤权或变版即不还原旧组的成功通知。查看不是送审，送审不是批准上架。
+
+- 每个 `objectOutcomes[].receiptRef` 与 `ref` 同为结构化 `{type,id,version?}`。首条管理读取使用 `LISTING_READ_RECEIPT` 及其原摘要，不以文本猜业务 ID。

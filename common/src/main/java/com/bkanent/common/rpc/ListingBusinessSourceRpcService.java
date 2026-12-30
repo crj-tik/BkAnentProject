@@ -16,6 +16,11 @@ import com.bkanent.common.rag.RagContextAuthorizedMarketingCandidateCheckRequest
 
 /** User-authorized internal transport for the stable Listing source API. */
 public interface ListingBusinessSourceRpcService {
+    /** 只读单套管理态房源；旧服务或未启用 V3 的环境不回退到在售检索。 */
+    default com.bkanent.common.listing.StudioManagedListingRef.Reply readStudioManagedListing(
+            com.bkanent.common.listing.StudioManagedListingRef.Request request, RagAuthEnvelope caller, AuthzResponse auth) {
+        throw new com.bkanent.common.rag.RagException(com.bkanent.common.rag.RagErrorCode.DEPENDENCY_UNAVAILABLE);
+    }
     /** 仅由 Interview 走本次签入的原交易资格读取；旧服务明确不可用。 */
     default com.bkanent.common.interview.OwnerTradeInterview.TradeReply ownerTradeInterview(
             com.bkanent.common.interview.OwnerTradeInterview.TradeRequest request,
