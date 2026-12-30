@@ -262,6 +262,12 @@ def compose(values, args, *, snapshot=None):
         env["R01_LIVE_IMAGE"] = "bk-rag-live:" + snapshot["revision"]
         env["R01_REVIEW"] = str(snapshot["review"])
         cmd[-len(args)-2:-len(args)-2] = ["-f", "docker-compose.r01-snapshot.yml"]
+        if "meter" in snapshot:
+            env["R01_METER"] = snapshot["meter"]
+            cmd[-len(args)-2:-len(args)-2] = ["-f", "docker-compose.r01-meter.yml"]
+        elif "closed_log" in snapshot:
+            overlay["services"]["rag-service"]["volumes"] = [
+                dict(type="bind", source=snapshot["closed_log"], target="/run/t05-log", bind=dict(create_host_path=False))]
     result = subprocess.run(cmd, cwd=ROOT, capture_output=True, input=json.dumps(overlay).encode(), env=env, timeout=240)
     if result.returncode:
         # 不输出展开配置和凭据。
@@ -349,8 +355,11 @@ def runtime(app, info, expected, inv, *, revision=REV, gateway_sha=None):
         return dict(id=cid, image=info["Image"], jar=gateway_sha, env=hash_object(sorted(info["Config"]["Env"])),
                     healthy=True, start=state["StartedAt"], config=GW_CONFIG)
     if "T05_EXTENSION" in expected:
+        launcher = b"-Dloader.main=verify.R01Live" if revision == REV else b"-Dloader.main=verify.R01Resume"
+        if "R01_METER_SCOPE" in expected:
+            launcher = b"-Dloader.main=verify.R01MeterMain"
         require(any(m["Destination"] == "/run/t05" and not m["RW"] for m in info["Mounts"])
-                and (b"-Dloader.main=verify.R01Live" if revision == REV else b"-Dloader.main=verify.R01Resume") in cmd, "EXTENSION_MOUNT")
+                and launcher in cmd, "EXTENSION_MOUNT")
         for name in ("events", "queries", "routes", "extension"):
             resource = "live.jar" if name == "extension" else name + ".json"
             actual = docker("exec", cid, "sha256sum", "/run/t05/" + resource).decode().split()[0]

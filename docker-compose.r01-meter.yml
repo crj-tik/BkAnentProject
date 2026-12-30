@@ -1,0 +1,53 @@
+# 只作为千问只读快照的附加层。记录文件按本次启动独占，旧回执不重新挂载为可写。
+x-probe: &probe
+  type: bind
+  source: ${R01_METER:?}/bin
+  target: /run/r01-probe
+  read_only: true
+  bind: {create_host_path: false}
+x-metrics: &metrics
+  type: bind
+  source: ${R01_METER:?}/events
+  target: /run/r01-meter
+  bind: {create_host_path: false}
+services:
+  auth-service:
+    volumes: [*probe, *metrics]
+  memory-service:
+    volumes: [*probe, *metrics]
+  gateway:
+    volumes: [*probe, *metrics]
+  agent-service:
+    volumes: [*probe, *metrics]
+  rag-service:
+    volumes:
+      - *probe
+      - *metrics
+      - {type: bind, source: "${R01_METER:?}/assets", target: /run/t05, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: "${R01_METER:?}/qwen", target: /run/t05-log, bind: {create_host_path: false}}
+    entrypoint: !override
+      - bash
+      - -ec
+      - |
+        set -o pipefail
+        cd /app
+        sha256sum --status -c checksums
+        echo "$$T05_EXTENSION  /run/t05/live.jar" | sha256sum -c -
+        curl -fsS --max-time 3 'http://nacos:8848/nacos/v1/cs/configs?tenant=BK-AGENT&group=DEFAULT_GROUP&dataId=rag-service.yaml' | tr -d '\r' | sha256sum | grep -q "^$$R01_CONFIG_SHA "
+        cd /app/runtime
+        umask 077
+        exec java $$JAVA_OPTS -Duser.home="$$PWD" -Djava.io.tmpdir="$$PWD" -Ddubbo.application.qos-enable=false -Dloader.path=/run/t05/live.jar -Dloader.main=verify.R01MeterMain -cp "/app/$$SERVICE_ARTIFACT" org.springframework.boot.loader.launch.PropertiesLauncher
+  listing-master-service:
+    volumes: [*probe, *metrics]
+    entrypoint: !override
+      - bash
+      - -ec
+      - |
+        set -o pipefail
+        cd /app
+        sha256sum --status -c checksums
+        echo "$$T05_READER  /run/r01-probe/reader.jar" | sha256sum -c -
+        curl -fsS --max-time 3 'http://nacos:8848/nacos/v1/cs/configs?tenant=BK-AGENT&group=DEFAULT_GROUP&dataId=listing-master-service.yaml' | tr -d '\r' | sha256sum | grep -q "^$$R01_CONFIG_SHA "
+        cd /app/runtime
+        umask 077
+        exec java $$JAVA_OPTS -Duser.home="$$PWD" -Djava.io.tmpdir="$$PWD" -Ddubbo.application.qos-enable=false -Dloader.path=/run/r01-probe/reader.jar -cp "/app/$$SERVICE_ARTIFACT" org.springframework.boot.loader.launch.PropertiesLauncher

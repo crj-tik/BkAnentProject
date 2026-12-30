@@ -103,8 +103,8 @@ def prepare(review):
     return cid, values, cfg, config, inv
 
 
-def verify(review):
-    cid, _, _, config, inv = prepare(review)
+def verify(review, *, metered=None):
+    cid, _, _, config, inv = metered or prepare(review)
     rows = json.loads(docker("inspect", *(C["container"](name) for name in APPS)))
     apps = {name: C["runtime"](name, row, config["services"][name]["environment"], inv, revision=inv["revision"],
                               gateway_sha=inv["gateway"]) for name, row in zip(APPS, rows, strict=True)}
@@ -117,7 +117,11 @@ def verify(review):
     require(provider["ip"] == C["IPS"]["memory-service"] and provider["port"] == 20891 and provider["healthy"]
             and provider["enabled"] and provider["metadata"]["serialization"] == "fastjson2ctor", "INDEX_RPC")
     result.update(indexProvider=provider["ip"], qwen=audit(cid), times=C["starts"]())
-    require((" READY " + SEAL) in (LOG / "calls.log").read_text(), "RAG_NOT_READY")
+    folder = LOG
+    if metered:
+        cfg = metered[2]
+        folder = Path(cfg["closed_log"]) if "closed_log" in cfg else Path(cfg["meter"]) / "qwen"
+    require((" READY " + SEAL) in (folder / "calls.log").read_text(), "RAG_NOT_READY")
     return result
 
 

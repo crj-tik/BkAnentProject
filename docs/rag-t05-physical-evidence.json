@@ -1,0 +1,882 @@
+{
+  "attempts": {
+    "dubbo": {
+      "attempts": 264,
+      "logical": 264,
+      "outside": 0,
+      "retries": 0
+    },
+    "es": {
+      "methodEntries": 44,
+      "nested": 22,
+      "outer": 22
+    },
+    "grpc": {
+      "calls": 24,
+      "retriesWithPriorAttempts": 0,
+      "streams": 24
+    },
+    "http": {
+      "attempts": 40,
+      "logical": 40,
+      "outside": 0,
+      "retries": 0
+    },
+    "milvus": {
+      "attempts": 24,
+      "logical": 24,
+      "outside": 0,
+      "retries": 0
+    },
+    "spring": {
+      "attempts": 0,
+      "logical": 0,
+      "outside": 0,
+      "retries": 0
+    }
+  },
+  "budgetFrozen": false,
+  "clients": {
+    "DOMAIN": {
+      "100": 6123726,
+      "50": 4334846,
+      "95": 5900686,
+      "99": 6123726
+    },
+    "ES_SEARCH": {
+      "100": 151348722,
+      "50": 16540425,
+      "95": 148202982,
+      "99": 151348722
+    },
+    "MV_CALL": {
+      "100": 441726278,
+      "50": 255586981,
+      "95": 406272163,
+      "99": 441726278
+    },
+    "MV_SEARCH": {
+      "100": 828438473,
+      "50": 421892368,
+      "95": 753318928,
+      "99": 828438473
+    }
+  },
+  "deployment": {
+    "business": {
+      "agent-service": "7614f4f501dd642fafb00db71495f942b2b4137aa504c101abc26af2257bfadc",
+      "auth-service": "db9f0bc811833c8d56b7dfa99906186abb694b3cc8942029413f0e918fc82258",
+      "gateway": "9656d10fb4938570458a00a8a8f48009bf8d6d841e9778985cf187e68b4c3d37",
+      "listing-master-service": "f88dd9cfd57654c006e2d7e6b9c68721f5ff67e84a5536d0ead0036758fe186c",
+      "memory-service": "9c759d314209948880ab679757dd5821c1149150ae8c2d517501fc0292eaf45f",
+      "rag-service": "3c3ada85eb5d009398ca4f5780d9590bdee25066a54307cf11e8712e60d219ee"
+    },
+    "candidate": "6af7f08b23c5fd3b765caad74e4c5c31e288d214",
+    "commandLogs": {
+      "run06-build-203830.log": "85202e8cbe2090d3971b5741f5b2927c19f2b1418b207fc66382580544ab1b03",
+      "run06-deploy-203839.log": "ec2a8f8ac12dd3bfbcd15dc7ae20a02ca19354aa71ce0b9b7a59543c64599890",
+      "run06-restore-204252.log": "afd42528056f108d01fe674a0b94539a02f9b26b31fdb98f1628f1a6604fe302",
+      "run06-restored-204412.log": "026207a08e7017c7195990866a42e5c15934246dfd73d364c0b4a82d08d11478",
+      "run06-scenario-204027.log": "7282ae0c0490e0043187fdfcd4f842c200f03be6903684c09e3134ec7e2458ab",
+      "run06-verify-203957.log": "f2aa75cc534725b057cee529137d63472ca781719ab702a2b1df07dbf3c2e21d"
+    },
+    "compose": "ed056d3c2f51f5391b08da73c71bc7dd969418f81b0dd4ac8730ece6cbaa9587",
+    "config": {
+      "agent-service": "33727229563e5a7583708d396d0a36e8301c8ac41bf7cbd60da1ef69bef67f2f",
+      "auth-service": "b0d45d1bcce4cef1cb752cc788ec9ad6dbc76bfaf27796767fe30e550b994bfd",
+      "listing-master-service": "0328258284286bd4d43265f9202698a68638bdd3a3661404e3187a8a8d92d342",
+      "memory-service": "d6aa5ca68dc2d7922a6583c29036de6cc3e9a3e59382ad2f2299448428736122",
+      "rag-service": "48dc8b74f44e8da02152ededc0b4fd96879d712b65f9db6c78f14482e08d94d3"
+    },
+    "image": "sha256:1fa927ae12b5558ddcf68213659e2b88c35695cc8192278e2b0247cbd5cba3e1",
+    "launcher": "53ccb2cb199415f8dc5bb43f3640c25ea05b2ac9e7813f4c94cbd0f98257a71b",
+    "meter": {
+      "asm-commons.jar": "72eee9fbafb9de8d9463f20dd584a48ceeb7e5152ad4c987bfbe17dd4811c9ae",
+      "asm.jar": "b62e84b5980729751b0458c534cf1366f727542bb8d158621335682a460f0353",
+      "meter.jar": "4c2f8c103b1c71925c98b40fc0e8d03833cc4f86e15cc9d7d2276ebe8e2ea75d",
+      "reader.jar": "1a2b26dc95126511c0f5a042ed720f4ffe8817c13426dc2dbd391e653e3687a5"
+    },
+    "receipts": {
+      "completed.json": "47041fb4f0dfa30a8389df9a955389baedd352447ecdb63639c6efd704256f58",
+      "restored.json": "28930b8a3bae4568aedafe9ee064921e9fd26166b00500acabdf01e556796a61",
+      "restored/calls.log": "1eb1f020e15119cc2e2b760b824810375a2aeecc5f034340339c9156914729bf"
+    },
+    "seal": "30d68720052c783d91b7db6b15ca2521cbde9874c8185adf1a7c897578aa0d0d",
+    "source": {
+      "MeterAgent.java": "a3628ad2d35522bf2a463f72f85fff8ab140e5a645bf9b18e7edb0e9b044fb73",
+      "Probe.java": "fd270583df4bd74df4867fffeaac2ceb37adc6b89eb819a16db14095ed58910b",
+      "ProbeTest.java": "3a063a6d65bf470d7e796e32c7b14448c3d953e417c8e85dd8fe50d4f8e18ecb",
+      "R01MeterMain.java": "2e26a8eb9bc58d4b80958595fefe290cb61cd52f1a48de3d4e7c8a077869f507",
+      "R01MeterRead.java": "2257d6940d19b99d6f0c3523f5e120f8315f727f59b7d4690b73ae8ea6489ddf"
+    }
+  },
+  "detailsSha256": "c204fbf572c53a9412be853ba682a32051c8b86f10dd169c6c13827e05d1359c",
+  "earlyEvidence": {
+    "continuation": "08a64b2738ed94b18d10c22047e525b307b27772e6327fe7d660289b7d813420",
+    "run01Inputs": "5d2b7c4b21b5044144e81b6df9b51fa28ae73d0daaa5913fe458227190bf5dbd",
+    "run01Log": "e56724cfbd8b0faaa63ae8be441dfcbc2100063f89230887360b123b651b16b3",
+    "run02": "a131d99c1645560a80a6e0882d1c171993c24b4f5b8f14cef2f9a47eed81d9e5",
+    "window": "fadc620c07d85dda5972996b85000d1cfab3cfb0ddd1b84233bad1f8d94e07f7"
+  },
+  "fingerprint": "36e1dbde4febfab5ecdbf5ba522c6b8972ee9024b84ba9d0a373c221ef57f0c3",
+  "formalRounds": 0,
+  "minRemainingNs": 4170625311,
+  "missing": [
+    "BASELINE_REVIEW",
+    "R04_READY",
+    "BOTH_AUTHORIZATIONS_120X2",
+    "PRIVATE_MATRIX",
+    "FOUR_STAGES",
+    "WIRE_ATTRIBUTION",
+    "RETRY_FAILURE_COVERAGE",
+    "CONCURRENCY_LIMIT",
+    "FIRST_MILVUS_COUNTER",
+    "ROUTE_CANDIDATES",
+    "EARLY_PROBE_ACCOUNTING"
+  ],
+  "model": {
+    "accountedWithReserve": 58,
+    "cap": 60,
+    "current": 46,
+    "earlyIncomplete": true,
+    "earlyUncorrelatedAttempts": 2,
+    "prior": 6,
+    "reserved": 6
+  },
+  "modelBodies": {
+    "QUERY": {
+      "count": 22,
+      "elapsedNs": {
+        "100": 393779740,
+        "50": 159627919,
+        "95": 271717217,
+        "99": 393779740
+      },
+      "received": 304788,
+      "sent": 3274
+    },
+    "RANK": {
+      "count": 18,
+      "elapsedNs": {
+        "100": 544954415,
+        "50": 306814619,
+        "95": 544954415,
+        "99": 544954415
+      },
+      "received": 59284,
+      "sent": 330994
+    }
+  },
+  "observed": {
+    "activePeak": {
+      "100": 2,
+      "50": 2,
+      "95": 2,
+      "99": 2
+    },
+    "bodyBytes": {
+      "100": 41697,
+      "50": 41593,
+      "95": 41697,
+      "99": 41697
+    },
+    "dispatch": {
+      "100": 2,
+      "50": 2,
+      "95": 2,
+      "99": 2
+    },
+    "dispatchNs": {
+      "100": 852956858,
+      "50": 431902082,
+      "95": 797196375,
+      "99": 852956858
+    },
+    "es": {
+      "100": 1,
+      "50": 1,
+      "95": 1,
+      "99": 1
+    },
+    "gatewayNs": {
+      "100": 2200393100,
+      "50": 932511300,
+      "95": 1487482100,
+      "99": 2200393100
+    },
+    "ledger": {
+      "100": 180,
+      "50": 180,
+      "95": 180,
+      "99": 180
+    },
+    "milvus": {
+      "100": 1,
+      "50": 1,
+      "95": 1,
+      "99": 1
+    },
+    "queueNs": {
+      "100": 543375,
+      "50": 262037,
+      "95": 388611,
+      "99": 543375
+    },
+    "queuedPeak": {
+      "100": 2,
+      "50": 2,
+      "95": 2,
+      "99": 2
+    },
+    "rerankCandidates": {
+      "100": 80,
+      "50": 80,
+      "95": 80,
+      "99": 80
+    },
+    "returned": {
+      "100": 5,
+      "50": 5,
+      "95": 5,
+      "99": 5
+    },
+    "rpcBytes": {
+      "100": 32918,
+      "50": 32406,
+      "95": 32918,
+      "99": 32918
+    },
+    "rpcCount": {
+      "100": 12,
+      "50": 12,
+      "95": 12,
+      "99": 12
+    },
+    "rpcNs": {
+      "100": 2950306772,
+      "50": 1641874434,
+      "95": 2724038925,
+      "99": 2950306772
+    },
+    "sqlCount": {
+      "100": 202,
+      "50": 202,
+      "95": 202,
+      "99": 202
+    },
+    "sqlNs": {
+      "100": 63485696,
+      "50": 34014500,
+      "95": 47627121,
+      "99": 63485696
+    }
+  },
+  "pilotFingerprint": "b7cd1da7f331537fc156346961ad8aed38a7c01b4693510fab7b4ffd41d3efc7",
+  "release": false,
+  "requests": 22,
+  "routeCounts": {
+    "agent-service->auth-service": 110,
+    "agent-service->listing-master-service": 22,
+    "gateway->auth-service": 22,
+    "listing-master-service->auth-service": 44,
+    "listing-master-service->rag-service": 22,
+    "rag-service->auth-service": 44
+  },
+  "routeLatencyNs": {
+    "agent-service->auth-service": {
+      "100": 12526433,
+      "50": 3549739,
+      "95": 7004123,
+      "99": 12361807
+    },
+    "agent-service->listing-master-service": {
+      "100": 1460767783,
+      "50": 812416026,
+      "95": 1353000243,
+      "99": 1460767783
+    },
+    "gateway->auth-service": {
+      "100": 13317587,
+      "50": 4791228,
+      "95": 7236525,
+      "99": 13317587
+    },
+    "listing-master-service->auth-service": {
+      "100": 10108782,
+      "50": 4755552,
+      "95": 6909257,
+      "99": 10108782
+    },
+    "listing-master-service->rag-service": {
+      "100": 1402000022,
+      "50": 792744575,
+      "95": 1330980913,
+      "99": 1402000022
+    },
+    "rag-service->auth-service": {
+      "100": 8140230,
+      "50": 5036802,
+      "95": 6540680,
+      "99": 8140230
+    }
+  },
+  "rpcFrames": {
+    "received": 375137,
+    "sent": 224002
+  },
+  "sample": [
+    {
+      "activePeak": 2,
+      "candidates": 80,
+      "elapsedNs": 2200393100,
+      "id": "0-00",
+      "milvusCountDelta": null,
+      "models": 2,
+      "queuedPeak": 1,
+      "returned": 5,
+      "rpc": 12,
+      "rpcBytes": 32077,
+      "sql": 202
+    },
+    {
+      "activePeak": 2,
+      "candidates": 1,
+      "elapsedNs": 768636400,
+      "id": "0-01",
+      "milvusCountDelta": 1,
+      "models": 2,
+      "queuedPeak": 2,
+      "returned": 1,
+      "rpc": 12,
+      "rpcBytes": 18926,
+      "sql": 24
+    },
+    {
+      "activePeak": 2,
+      "candidates": 80,
+      "elapsedNs": 1064088600,
+      "id": "0-02",
+      "milvusCountDelta": 1,
+      "models": 2,
+      "queuedPeak": 2,
+      "returned": 5,
+      "rpc": 12,
+      "rpcBytes": 32510,
+      "sql": 202
+    },
+    {
+      "activePeak": 2,
+      "candidates": 80,
+      "elapsedNs": 1480749200,
+      "id": "0-03",
+      "milvusCountDelta": 1,
+      "models": 2,
+      "queuedPeak": 2,
+      "returned": 5,
+      "rpc": 12,
+      "rpcBytes": 32877,
+      "sql": 202
+    },
+    {
+      "activePeak": 2,
+      "candidates": 80,
+      "elapsedNs": 888115000,
+      "id": "0-04",
+      "milvusCountDelta": 1,
+      "models": 2,
+      "queuedPeak": 2,
+      "returned": 5,
+      "rpc": 12,
+      "rpcBytes": 32539,
+      "sql": 202
+    },
+    {
+      "activePeak": 2,
+      "candidates": 0,
+      "elapsedNs": 693006500,
+      "id": "0-05",
+      "milvusCountDelta": 1,
+      "models": 1,
+      "queuedPeak": 2,
+      "returned": 0,
+      "rpc": 12,
+      "rpcBytes": 15148,
+      "sql": 20
+    },
+    {
+      "activePeak": 2,
+      "candidates": 80,
+      "elapsedNs": 1487482100,
+      "id": "0-06",
+      "milvusCountDelta": 1,
+      "models": 2,
+      "queuedPeak": 2,
+      "returned": 5,
+      "rpc": 12,
+      "rpcBytes": 32406,
+      "sql": 202
+    },
+    {
+      "activePeak": 2,
+      "candidates": 2,
+      "elapsedNs": 920039500,
+      "id": "0-07",
+      "milvusCountDelta": 1,
+      "models": 2,
+      "queuedPeak": 2,
+      "returned": 2,
+      "rpc": 12,
+      "rpcBytes": 22238,
+      "sql": 26
+    },
+    {
+      "activePeak": 2,
+      "candidates": 80,
+      "elapsedNs": 1402468800,
+      "id": "0-08",
+      "milvusCountDelta": 1,
+      "models": 2,
+      "queuedPeak": 2,
+      "returned": 5,
+      "rpc": 12,
+      "rpcBytes": 32783,
+      "sql": 202
+    },
+    {
+      "activePeak": 2,
+      "candidates": 80,
+      "elapsedNs": 1014500300,
+      "id": "0-09",
+      "milvusCountDelta": 1,
+      "models": 2,
+      "queuedPeak": 2,
+      "returned": 5,
+      "rpc": 12,
+      "rpcBytes": 32918,
+      "sql": 202
+    },
+    {
+      "activePeak": 2,
+      "candidates": 0,
+      "elapsedNs": 558252700,
+      "id": "0-11",
+      "milvusCountDelta": 1,
+      "models": 1,
+      "queuedPeak": 2,
+      "returned": 0,
+      "rpc": 12,
+      "rpcBytes": 15148,
+      "sql": 20
+    },
+    {
+      "activePeak": 2,
+      "candidates": 80,
+      "elapsedNs": 951274500,
+      "id": "1-00",
+      "milvusCountDelta": 1,
+      "models": 2,
+      "queuedPeak": 2,
+      "returned": 5,
+      "rpc": 12,
+      "rpcBytes": 32077,
+      "sql": 202
+    },
+    {
+      "activePeak": 2,
+      "candidates": 1,
+      "elapsedNs": 670056300,
+      "id": "1-01",
+      "milvusCountDelta": 1,
+      "models": 2,
+      "queuedPeak": 2,
+      "returned": 1,
+      "rpc": 12,
+      "rpcBytes": 18925,
+      "sql": 24
+    },
+    {
+      "activePeak": 2,
+      "candidates": 80,
+      "elapsedNs": 932511300,
+      "id": "1-02",
+      "milvusCountDelta": 1,
+      "models": 2,
+      "queuedPeak": 2,
+      "returned": 5,
+      "rpc": 12,
+      "rpcBytes": 32510,
+      "sql": 202
+    },
+    {
+      "activePeak": 2,
+      "candidates": 80,
+      "elapsedNs": 1003677400,
+      "id": "1-03",
+      "milvusCountDelta": 1,
+      "models": 2,
+      "queuedPeak": 2,
+      "returned": 5,
+      "rpc": 12,
+      "rpcBytes": 32877,
+      "sql": 202
+    },
+    {
+      "activePeak": 2,
+      "candidates": 80,
+      "elapsedNs": 955361800,
+      "id": "1-04",
+      "milvusCountDelta": 1,
+      "models": 2,
+      "queuedPeak": 2,
+      "returned": 5,
+      "rpc": 12,
+      "rpcBytes": 32539,
+      "sql": 202
+    },
+    {
+      "activePeak": 2,
+      "candidates": 0,
+      "elapsedNs": 654779500,
+      "id": "1-05",
+      "milvusCountDelta": 1,
+      "models": 1,
+      "queuedPeak": 2,
+      "returned": 0,
+      "rpc": 12,
+      "rpcBytes": 15149,
+      "sql": 20
+    },
+    {
+      "activePeak": 2,
+      "candidates": 80,
+      "elapsedNs": 888796800,
+      "id": "1-06",
+      "milvusCountDelta": 1,
+      "models": 2,
+      "queuedPeak": 2,
+      "returned": 5,
+      "rpc": 12,
+      "rpcBytes": 32406,
+      "sql": 202
+    },
+    {
+      "activePeak": 2,
+      "candidates": 2,
+      "elapsedNs": 715523500,
+      "id": "1-07",
+      "milvusCountDelta": 1,
+      "models": 2,
+      "queuedPeak": 2,
+      "returned": 2,
+      "rpc": 12,
+      "rpcBytes": 22238,
+      "sql": 26
+    },
+    {
+      "activePeak": 2,
+      "candidates": 80,
+      "elapsedNs": 971235600,
+      "id": "1-08",
+      "milvusCountDelta": 1,
+      "models": 2,
+      "queuedPeak": 2,
+      "returned": 5,
+      "rpc": 12,
+      "rpcBytes": 32783,
+      "sql": 202
+    },
+    {
+      "activePeak": 2,
+      "candidates": 80,
+      "elapsedNs": 1104210300,
+      "id": "1-09",
+      "milvusCountDelta": 1,
+      "models": 2,
+      "queuedPeak": 2,
+      "returned": 5,
+      "rpc": 12,
+      "rpcBytes": 32918,
+      "sql": 202
+    },
+    {
+      "activePeak": 2,
+      "candidates": 0,
+      "elapsedNs": 505446000,
+      "id": "1-11",
+      "milvusCountDelta": 1,
+      "models": 1,
+      "queuedPeak": 2,
+      "returned": 0,
+      "rpc": 12,
+      "rpcBytes": 15147,
+      "sql": 20
+    }
+  ],
+  "socketSample": {
+    "es": {
+      "RX": 1390240,
+      "TX": 14808
+    },
+    "milvus": {
+      "RX": 1173409,
+      "TX": 234517
+    },
+    "model": {
+      "RX": 219079,
+      "TX": 354768
+    },
+    "mysql": {
+      "RX": 3587713,
+      "TX": 1360891
+    },
+    "redis": {
+      "RX": 5148,
+      "TX": 24354
+    }
+  },
+  "sql": {
+    "agent-service": {
+      "commandNs": 0,
+      "elapsedNs": 0,
+      "failures": 0,
+      "leaseNs": 0,
+      "leases": 0,
+      "mysqlCommands": 0,
+      "otherSql": 0,
+      "socketRx": 0,
+      "socketTx": 0,
+      "sql": 0
+    },
+    "auth-service": {
+      "commandNs": 141791716,
+      "elapsedNs": 173970371,
+      "failures": 0,
+      "leaseNs": 11939704,
+      "leases": 440,
+      "mysqlCommands": 461,
+      "otherSql": 0,
+      "socketRx": 231693,
+      "socketTx": 77463,
+      "sql": 440
+    },
+    "gateway": {
+      "commandNs": 0,
+      "elapsedNs": 0,
+      "failures": 0,
+      "leaseNs": 0,
+      "leases": 0,
+      "mysqlCommands": 0,
+      "otherSql": 0,
+      "socketRx": 0,
+      "socketTx": 0,
+      "sql": 0
+    },
+    "listing-master-service": {
+      "commandNs": 25675668,
+      "elapsedNs": 23905738,
+      "failures": 0,
+      "leaseNs": 8878725,
+      "leases": 36,
+      "mysqlCommands": 54,
+      "otherSql": 0,
+      "socketRx": 86730,
+      "socketTx": 20168,
+      "sql": 36
+    },
+    "memory-service": {
+      "commandNs": 0,
+      "elapsedNs": 0,
+      "failures": 0,
+      "leaseNs": 0,
+      "leases": 0,
+      "mysqlCommands": 0,
+      "otherSql": 0,
+      "socketRx": 0,
+      "socketTx": 0,
+      "sql": 0
+    },
+    "rag-service": {
+      "commandNs": 397280942,
+      "elapsedNs": 442978264,
+      "failures": 0,
+      "leaseNs": 10570896,
+      "leases": 2532,
+      "mysqlCommands": 2549,
+      "otherSql": 4,
+      "socketRx": 3257161,
+      "socketTx": 1259135,
+      "sql": 2532
+    }
+  },
+  "sqlPerRequest": {
+    "auth-service": {
+      "elapsedNs": {
+        "100": 13260907,
+        "50": 7523520,
+        "95": 11363373,
+        "99": 13260907
+      },
+      "leaseNs": {
+        "100": 1161449,
+        "50": 527924,
+        "95": 753820,
+        "99": 1161449
+      },
+      "mysqlCommands": {
+        "100": 22,
+        "50": 21,
+        "95": 22,
+        "99": 22
+      },
+      "sql": {
+        "100": 20,
+        "50": 20,
+        "95": 20,
+        "99": 20
+      }
+    },
+    "listing-master-service": {
+      "elapsedNs": {
+        "100": 3417023,
+        "50": 1177129,
+        "95": 1546757,
+        "99": 3417023
+      },
+      "leaseNs": {
+        "100": 667819,
+        "50": 452923,
+        "95": 632442,
+        "99": 667819
+      },
+      "mysqlCommands": {
+        "100": 3,
+        "50": 3,
+        "95": 3,
+        "99": 3
+      },
+      "sql": {
+        "100": 2,
+        "50": 2,
+        "95": 2,
+        "99": 2
+      }
+    },
+    "rag-service": {
+      "elapsedNs": {
+        "100": 50575566,
+        "50": 26150975,
+        "95": 35642828,
+        "99": 50575566
+      },
+      "leaseNs": {
+        "100": 1158728,
+        "50": 522594,
+        "95": 887282,
+        "99": 1158728
+      },
+      "mysqlCommands": {
+        "100": 181,
+        "50": 181,
+        "95": 181,
+        "99": 181
+      },
+      "sql": {
+        "100": 180,
+        "50": 180,
+        "95": 180,
+        "99": 180
+      }
+    }
+  },
+  "stages": {
+    "KEYWORD": {
+      "attempts": 22,
+      "count": 22,
+      "elapsedNs": {
+        "100": 151381228,
+        "50": 16570484,
+        "95": 148232016,
+        "99": 151381228
+      },
+      "queueNs": {
+        "100": 192727,
+        "50": 69310,
+        "95": 130059,
+        "99": 192727
+      }
+    },
+    "LEDGER": {
+      "attempts": 22,
+      "count": 22,
+      "elapsedNs": {
+        "100": 75783498,
+        "50": 34285294,
+        "95": 53563286,
+        "99": 75783498
+      },
+      "queueNs": {
+        "100": 122449,
+        "50": 68932,
+        "95": 112922,
+        "99": 122449
+      }
+    },
+    "RERANK": {
+      "attempts": 18,
+      "count": 18,
+      "elapsedNs": {
+        "100": 596799307,
+        "50": 360861026,
+        "95": 596799307,
+        "99": 596799307
+      },
+      "queueNs": {
+        "100": 88988,
+        "50": 52193,
+        "95": 88988,
+        "99": 88988
+      }
+    },
+    "VECTOR": {
+      "attempts": 22,
+      "count": 22,
+      "elapsedNs": {
+        "100": 828477674,
+        "50": 421907413,
+        "95": 753335220,
+        "99": 828477674
+      },
+      "queueNs": {
+        "100": 196181,
+        "50": 71040,
+        "95": 134216,
+        "99": 196181
+      }
+    }
+  },
+  "status": "BLOCKED",
+  "threadPeaks": {
+    "agent-service": 1,
+    "auth-service": 1,
+    "gateway": 1,
+    "listing-master-service": 1,
+    "memory-service": 0,
+    "rag-service": 3
+  },
+  "total": {
+    "appRetries": 0,
+    "bodyBytes": 698340,
+    "dispatch": 40,
+    "dispatchNs": 9596635529,
+    "es": 22,
+    "ledger": 2532,
+    "milvus": 22,
+    "rerankCandidates": 1126,
+    "returned": 76,
+    "rpcBytes": 599139,
+    "rpcNs": 37191797978,
+    "sdkRetries": 0,
+    "sqlCount": 3008,
+    "sqlNs": 640854373
+  }
+}
