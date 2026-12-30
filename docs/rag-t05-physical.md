@@ -4,6 +4,8 @@
 
 ## 运行范围与恢复
 
+本轮计量工具和脱敏回执提交为 `7b5cc21de46b4b0767babcd6cd51e8724b6661cd`。已逐文件核对该提交中的诊断包 Java 源文件、Compose 附加层与 run06 构建输入摘要。
+
 - 冻结 A 仍为 `b2b838bb7adfc2950cf6f6fca618a9c596b05bc8`。使用独立候选 `6af7f08b23c5fd3b765caad74e4c5c31e288d214` 的 review3 构建，业务源码组合摘要 `c9ee5e3074d010ecd3e42800ea56a84cd9a795f1001b3fc1510b077ce9d45d00`。当晚工具从 `e93a07d6` 接续。未重编或替换业务 JAR。
 - 同一 Compose 项目 `bk-rag-dev-r01`，五服务及网关使用 `sha256:1fa927ae12b5558ddcf68213659e2b88c35695cc8192278e2b0247cbd5cba3e1`。使用附加层 `docker-compose.r01-meter.yml` 和 Java 17 诊断包临时重建应用容器。运行时只读核对 JAR、挂载、配置和 Nacos 注册与订阅。计量包、启动器、6 个业务 JAR、Nacos 配置及命令日志的完整摘要见回执 deployment。
 - 只读复用 120 行房源、140 个事件、110 个向量及原旧版和滞后负例，未改索引、账本或数据库权限。每轮后及卸载前后逐项比对，封存值 `30d68720052c783d91b7db6b15ca2521cbde9874c8185adf1a7c897578aa0d0d`。未发送私有记忆，未压测或注入故障。
