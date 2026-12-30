@@ -1,0 +1,108 @@
+# 与 docker-compose.r01.yml 叠加。只部署本轮五个应用，底层网络和持久卷保持原状。
+name: bk-rag-dev-r01
+x-live: &live
+  image: ${R01_LIVE_IMAGE:?}
+  pull_policy: never
+  restart: unless-stopped
+  stop_grace_period: 45s
+  # 引擎重启不会重放 Compose 的 depends_on。等到本服务的配置正文可读再启动 JVM。
+  entrypoint:
+    - bash
+    - -ec
+    - |
+      set -o pipefail
+      for i in {1..90}; do
+        if curl -fsS --max-time 3 "http://nacos:8848/nacos/v1/cs/configs?tenant=BK-AGENT&group=DEFAULT_GROUP&dataId=$${SERVICE_ARTIFACT%-1.0.0-SNAPSHOT.jar}.yaml" | tr -d '\r' | sha256sum | grep -q "^$$R01_CONFIG_SHA "; then
+          exec bash /app/launch.sh
+        fi
+        sleep 2
+      done
+      exit 69
+  tmpfs: ['/app/runtime:uid=10001,gid=10001,mode=0700,size=128m']
+  security_opt: [no-new-privileges:true]
+x-business: &business
+  <<: *live
+  # 每个服务独立绑定受管账号的单一地址，冷启动时不跟随工作台动态地址。
+  mem_limit: 768m
+  healthcheck:
+    test: [CMD-SHELL, 'curl --fail --silent http://127.0.0.1:$$R01_HTTP_PORT/actuator/health/readiness | grep -q UP']
+    interval: 5s
+    timeout: 3s
+    retries: 30
+    start_period: 30s
+services:
+  gateway:
+    <<: *live
+    networks: [bk]
+    entrypoint:
+      - bash
+      - -ec
+      - |
+        echo "$$GATEWAY_SHA  /app/gateway.jar" | sha256sum -c -
+        exec java -Xms48m -Xmx256m -XX:ActiveProcessorCount=2 -Ddubbo.application.qos-enable=false -jar /app/gateway.jar
+    environment:
+      SPRING_PROFILES_ACTIVE: distributed
+      NACOS_SERVER: nacos:8848
+      NACOS_NAMESPACE: BK-AGENT
+      AUTH_ROUTE_URI: http://auth-service:9101
+      SERVICE_READINESS_MODE: distributed
+      A2A_PUBLIC_BASE_URL: http://gateway:5010
+      GATEWAY_SHA: f7aa1ce4dcae6407e51821228e67938b4d87b21e5056b752cae388ad456e7712
+    volumes:
+      - {type: bind, source: ./.work/2026-12-29/live-compose/review/gateway/target/gateway-1.0.0-SNAPSHOT.jar, target: /app/gateway.jar, read_only: true, bind: {create_host_path: false}}
+    mem_limit: 512m
+    healthcheck:
+      test: [CMD-SHELL, 'curl --fail --silent http://127.0.0.1:5010/actuator/health/readiness | grep -q UP']
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 25s
+  auth-service:
+    <<: *live
+    volumes: !override
+      - {type: bind, source: ./.secrets/service-identities/auth-service/private-key.pem, target: /run/secrets/service-identity.pem, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: ./.secrets/rag-auth-r01/tls/truststore.jks, target: /run/secrets/redis-truststore.jks, read_only: true, bind: {create_host_path: false}}
+  rag-service:
+    <<: *live
+    build: !reset null
+    environment:
+      RAG_INDEX_WORKER_ENABLED: 'false'
+      SILICONFLOW_API_KEY: ''
+      RAG_QWEN_API_KEY: ''
+      RAG_MODEL_PROVIDER: ''
+      RAG_QWEN_VERIFIED_PAIR: ''
+      RAG_QWEN_EMBEDDING_PROFILE: ''
+  listing-master-service:
+    <<: *business
+    networks: {bk: {ipv4_address: 172.24.0.204}}
+    environment:
+      R01_HTTP_PORT: '9004'
+      SERVICE_ARTIFACT: listing-master-service-1.0.0-SNAPSHOT.jar
+      T05_LISTING_SOURCE: /app/source.json
+  memory-service:
+    <<: *business
+    networks: {bk: {ipv4_address: 172.24.0.211}}
+    environment:
+      R01_HTTP_PORT: '9011'
+      SERVICE_ARTIFACT: memory-service-1.0.0-SNAPSHOT.jar
+  agent-service:
+    <<: *business
+    networks: {bk: {ipv4_address: 172.24.0.202}}
+    entrypoint:
+      - bash
+      - -ec
+      - |
+        set -o pipefail
+        umask 077
+        cd /app
+        sha256sum --status -c checksums
+        echo "$$T05_BRIDGE  /app/agent-bridge.jar" | sha256sum -c -
+        curl -fsS --max-time 3 'http://nacos:8848/nacos/v1/cs/configs?tenant=BK-AGENT&group=DEFAULT_GROUP&dataId=agent-service.yaml' | tr -d '\r' | sha256sum | grep -q "^$$R01_CONFIG_SHA "
+        cd /app/runtime
+        exec java $$JAVA_OPTS -Duser.home="$$PWD" -Djava.io.tmpdir="$$PWD" -Ddubbo.application.qos-enable=false -Dloader.path=/app/agent-bridge.jar,/app/$$SERVICE_ARTIFACT.ext.jar -cp "/app/$$SERVICE_ARTIFACT" org.springframework.boot.loader.launch.PropertiesLauncher
+    environment:
+      R01_HTTP_PORT: '9002'
+      SERVICE_ARTIFACT: agent-service-1.0.0-SNAPSHOT.jar
+    volumes:
+      - {type: bind, source: ./.secrets/rag-auth-r01/tls/ca.crt, target: /app/ca.crt, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: ./.work/2026-12-30/live-compose/agent-bridge.jar, target: /app/agent-bridge.jar, read_only: true, bind: {create_host_path: false}}

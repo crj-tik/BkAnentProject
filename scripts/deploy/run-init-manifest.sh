@@ -9,7 +9,7 @@ CONTAINER=""
 DRY_RUN=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --mode) [ "$#" -ge 2 ] || { printf '%s\n' '--mode requires fresh|upgrade|r01-host-agent|r01-t05|r01-t05-reader|r01-t05-services|r01-t05-permission' >&2; exit 64; }; MODE="$2"; shift 2 ;;
+    --mode) [ "$#" -ge 2 ] || { printf '%s\n' '--mode requires fresh|upgrade|r01-host-agent|r01-t05|r01-t05-reader|r01-t05-services|r01-t05-permission|r01-t05-addresses|r01-t05-qwen' >&2; exit 64; }; MODE="$2"; shift 2 ;;
     --container) [ "$#" -ge 2 ] || { printf '%s\n' '--container requires a name' >&2; exit 64; }; CONTAINER="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     *) printf 'Unknown option: %s\n' "$1" >&2; exit 64 ;;
@@ -18,7 +18,7 @@ done
 agent_version=r01-host-agent-runtime-20261221-v1
 case "$MODE" in
   fresh|upgrade) ;;
-  r01-host-agent|r01-t05|r01-t05-reader|r01-t05-services|r01-t05-permission) [ "$CONTAINER" = bk-rag-dev-r01-mysql-1 ] || { printf '%s\n' 'Expected existing r01 MySQL container' >&2; exit 64; } ;;
+  r01-host-agent|r01-t05|r01-t05-reader|r01-t05-services|r01-t05-permission|r01-t05-addresses|r01-t05-qwen) [ "$CONTAINER" = bk-rag-dev-r01-mysql-1 ] || { printf '%s\n' 'Expected existing r01 MySQL container' >&2; exit 64; } ;;
   *) printf '%s\n' 'Invalid initialization mode' >&2; exit 64 ;;
 esac
 agent_entries=0
@@ -26,6 +26,8 @@ t05_entries=0
 reader_entries=0
 service_entries=0
 permission_entries=""
+address_entries=0
+qwen_entries=0
 binding_entries=0
 agent_history=()
 [ -f "$MANIFEST" ] || { printf '%s\n' 'Initialization manifest missing' >&2; exit 66; }
@@ -49,6 +51,12 @@ while IFS=$'\t' read -r order phase version db file checksum check check_checksu
   [ "$((10#$order))" -gt "$last" ] || { printf '%s\n' 'Manifest order must be unique and increasing' >&2; exit 65; }
   last="$((10#$order))"
   case "$phase:$db" in
+    r01-t05-qwen:bk_rag)
+      [ "$version" = r01-t05-qwen-20261230-v1 ] || exit 65
+      qwen_entries=$((qwen_entries+1)) ;;
+    r01-t05-addresses:bk_memory)
+      [ "$version" = r01-t05-addresses-20261230-v1 ] || exit 65
+      address_entries=$((address_entries+1)) ;;
     r01-t05-permission:bk_memory)
       permission_entries+="$version " ;;
     r01-t05-services:bk_memory)
@@ -112,6 +120,20 @@ if [ "$DRY_RUN" -eq 0 ] && [ -n "$CONTAINER" ]; then
     [ "$owner" = bk-anent-dev:mysql ] || { printf '%s\n' 'Refusing non-project MySQL container' >&2; exit 64; }
   fi
 fi
+if [ "$MODE" = r01-t05-qwen ]; then
+  [ "$qwen_entries" = 1 ] || exit 65
+  if [ "$DRY_RUN" = 0 ]; then
+    cd "$ROOT"
+    exec python -I -B -X utf8 scripts/verification/r01_compose.py ledger --managed
+  fi
+fi
+if [ "$MODE" = r01-t05-addresses ]; then
+  [ "$address_entries" = 1 ] || exit 65
+  if [ "$DRY_RUN" = 0 ]; then
+    cd "$ROOT"
+    exec python -I -B -X utf8 scripts/verification/r01_compose.py addresses --managed
+  fi
+fi
 # 临时加锁和定向样本必须成对恢复，不能作为一次性结构迁移记入永久账本。
 if [ "$MODE" = r01-t05-permission ] && [ "$DRY_RUN" = 0 ]; then
   cd "$ROOT"
@@ -171,6 +193,11 @@ while IFS=$'\t' read -r order phase version db file checksum check check_checksu
     continue
   fi
   [ "$phase" != r01-host-agent ] || continue
+  if [ "$MODE" = r01-t05-addresses ] || [ "$MODE" = r01-t05-qwen ]; then
+    if [ "$phase" = "$MODE" ]; then printf '%s %s -> %s [%s]\n' "$order" "$version" "$db" "$phase"; fi
+    continue
+  fi
+  [ "$phase" != r01-t05-addresses ] && [ "$phase" != r01-t05-qwen ] || continue
   if [ "$MODE" = r01-t05-permission ]; then
     if [ "$phase" = "$MODE" ]; then printf '%s %s -> %s [%s]\n' "$order" "$version" "$db" "$phase"; fi
     continue

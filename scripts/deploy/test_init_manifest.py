@@ -109,7 +109,7 @@ def main() -> None:
     target_case = re.search(r'case "\$phase:\$db" in(.*?)\n  esac', runner, re.S)
     if not target_case:
         fail("deployment runner target allowlist was not found")
-    allowed = set(re.findall(r"(?:fresh|upgrade|rag-dev|r01-host-agent|r01-t05|r01-t05-reader|r01-t05-services|r01-t05-permission):bk_[a-z0-9_]+", target_case.group(1)))
+    allowed = set(re.findall(r"(?:fresh|upgrade|rag-dev|r01-host-agent|r01-t05|r01-t05-reader|r01-t05-services|r01-t05-permission|r01-t05-addresses|r01-t05-qwen):bk_[a-z0-9_]+", target_case.group(1)))
 
     applied_migration_branch = re.search(
         r'if \[ -n "\$\{previous:-\}" \]; then(.*?)\n  fi', runner, re.S
@@ -152,7 +152,9 @@ def main() -> None:
             ('r01-t05-reader', 'r01-t05-reader-20261229-v1', 'bk_listing', 'sql/migrations/20261229_r01_t05_reader.sql'),
             ('r01-t05-services', 'r01-t05-services-20261229-v1', 'bk_memory', 'sql/migrations/20261229_r01_t05_services.sql'),
             ('r01-t05-permission', 'r01-t05-lock-20261229-v1', 'bk_memory', 'sql/migrations/20261229_r01_t05_lock.sql'),
-            ('r01-t05-permission', 'r01-t05-sample-20261229-v2', 'bk_memory', 'sql/migrations/20261229_r01_t05_sample.sql')]:
+            ('r01-t05-permission', 'r01-t05-sample-20261229-v2', 'bk_memory', 'sql/migrations/20261229_r01_t05_sample.sql'),
+            ('r01-t05-addresses', 'r01-t05-addresses-20261230-v1', 'bk_memory', 'sql/migrations/20261230_r01_t05_addresses.sql'),
+            ('r01-t05-qwen', 'r01-t05-qwen-20261230-v1', 'bk_rag', 'sql/migrations/20261230_r01_t05_qwen.sql')]:
         fail('r01 synthetic Listing reconciliation must be opt-in')
     local_only = [(phase, database, path) for _, phase, _, database, path, *_ in rows
                   if phase == "rag-dev" or path.endswith("_rag_dev_runtime.sql")]

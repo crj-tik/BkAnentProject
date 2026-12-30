@@ -1,0 +1,22 @@
+# 仅由 r01_compose.py 为本轮有界千问联调叠加。临时扩展不进入五个受核定的业务包。
+services:
+  rag-service:
+    networks:
+      bk: {ipv4_address: 172.24.0.218}
+    restart: "no"
+    command: !reset []
+    entrypoint: !override
+      - bash
+      - -ec
+      - |
+        set -o pipefail
+        cd /app
+        sha256sum --status -c checksums
+        echo "$$T05_EXTENSION  /run/t05/live.jar" | sha256sum -c -
+        curl -fsS --max-time 3 'http://nacos:8848/nacos/v1/cs/configs?tenant=BK-AGENT&group=DEFAULT_GROUP&dataId=rag-service.yaml' | tr -d '\r' | sha256sum | grep -q "^$$R01_CONFIG_SHA "
+        cd /app/runtime
+        umask 077
+        exec java $$JAVA_OPTS -Duser.home="$$PWD" -Djava.io.tmpdir="$$PWD" -Ddubbo.application.qos-enable=false -Dloader.path=/run/t05/live.jar -Dloader.main=verify.R01Live -cp "/app/$$SERVICE_ARTIFACT" org.springframework.boot.loader.launch.PropertiesLauncher
+    volumes:
+      - {type: bind, source: ./.work/2026-12-30/live-compose/assets, target: /run/t05, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: ./runtime-logs/sessions/2026-12-30/live-compose/qwen, target: /run/t05-log, bind: {create_host_path: false}}

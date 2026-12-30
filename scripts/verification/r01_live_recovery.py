@@ -212,19 +212,19 @@ def record(path, data):
         json.dump(data, out, sort_keys=True, indent=2)
 
 
-def restart(folder):
+def restart(folder, *, read_evidence=evidence, read_times=service_times):
     require(folder.resolve().is_relative_to(ROOT / "runtime-logs") and folder.is_dir(), "OUTPUT")
     permit = folder / "before-restart.json"
     receipt = folder / "recovery.json"
     require(not permit.exists() and not receipt.exists(), "ALREADY_ATTEMPTED")
-    starts = service_times()
-    before = evidence(starts)
+    starts = read_times()
+    before = read_evidence(starts)
     cid = before["existing"]["rag-service"]["container"]
     prior = resources(cid)
     for _ in range(3):
         idle(cid)
         time.sleep(1)
-    require(service_times() == starts and subscriptions() == before["matrix"], "NOT_STABLE")
+    require(read_times() == starts and subscriptions() == before["matrix"], "NOT_STABLE")
     # 在唯一一次重启之前独占落盘。即使超时或进程中断也不能自动重发。
     record(permit, dict(before=before, resources=prior, authorized=False))
     started = time.monotonic()
@@ -244,9 +244,9 @@ def restart(folder):
     require(samples and samples[-1]["health"] == "healthy", "TIMEOUT")
     times = dict(starts)
     times["rag-service"] = new_time
-    after = evidence(times)
+    after = read_evidence(times)
     stable(before, after)
-    require(service_times() == times, "LATE_RESTART")
+    require(read_times() == times, "LATE_RESTART")
     record(receipt, dict(beforeSha=P["fingerprint"](permit.read_bytes()), snapshot=after, samples=samples,
                          final=resources(cid), requestedRestarts=1, recoverySeconds=samples[-1]["seconds"],
                          verifiedSeconds=round(time.monotonic() - started, 3), authorized=False, status="BLOCKED"))

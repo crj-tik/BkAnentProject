@@ -68,14 +68,14 @@ def registration(cid, name):
     return sorted((host["ip"], host["port"], host["healthy"] is True and host["enabled"] is True) for host in hosts)
 
 
-def providers(cid, ip):
+def providers(cid, ip, *, listing_ip=None, memory_ip=None):
     addresses = json.loads(docker("network", "inspect", R01["NETWORK"]))[0]["Containers"]
     hosts = {v["Name"]: v["IPv4Address"].split("/")[0] for v in addresses.values()}
     auth = hosts[LIVE["PROJECT"] + "-auth-service-1"]
     rag = hosts[LIVE["PROJECT"] + "-rag-service-1"]
     expected = {"AuthPermissionRpcService": (auth, 20881, False), "RagPrincipalRpcService": (auth, 20881, True),
-                "ListingMasterRpcService": (ip, 20884, False), "MemoryRagRpcService": (ip, 20891, True),
-                "RagCandidateAuthorizationRpcService": (ip, 20891, True)}
+                "ListingMasterRpcService": (listing_ip or ip, 20884, False), "MemoryRagRpcService": (memory_ip or ip, 20891, True),
+                "RagCandidateAuthorizationRpcService": (memory_ip or ip, 20891, True)}
     exported = {"RagRetrievalRpcService": ["search"], "MemoryRagRetrievalRpcService": ["search"],
                 "RagIndexRpcService": ["getStatus", "submit"],
                 "RagSpaceAdminRpcService": ["inspect", "provision", "replay"]}
@@ -129,7 +129,11 @@ def check_accounts(ip):
 def configuration(cid, name, ip):
     if name != "listing-master-service":
         check_accounts(ip)
-    dbuser, password = account(cid, name)
+    return service_environment(name, ip, account(cid, name))
+
+
+def service_environment(name, ip, identity):
+    dbuser, password = identity
     http, dubbo = PORTS[name]
     env = dict(SPRING_PROFILES_ACTIVE="distributed,t05-live-candidate", MYSQL_HOST="mysql", MYSQL_PORT="3306",
                MYSQL_USER=dbuser, MYSQL_PASSWORD=password, MYSQL_PARAMS="sslMode=REQUIRED&serverTimezone=Asia/Shanghai&characterEncoding=UTF-8",
