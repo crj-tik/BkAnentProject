@@ -122,3 +122,16 @@
 | qwen/calls.log | e75c137b0d6359a07e8fe2d12c897ec5992d87b88562b982795418aef67eccb3 |
 
 补测后 Python 单测合计 82 项。含 test_r01_pool 9 项，前表其余 73 项。迁移脚本单独核对 282 项。更新旧测试清单后重跑，退出 0。OpenSpec 严格校验退出 0。数据库 performance_schema 为 0，未重启数据库开启计量。物理预算仍不得冻结。正式恢复条件包括另行核定基线、R04 READY、千问混合水位恢复、完整角色及真实 V2 和补检链路、四阶段全池证据、物理预算及有效模型执行窗口。
+
+### 只读重验
+
+私有许可和回查测试提交 32974cf1。运行下列命令可重新核对本机封存证据。第二条还读取 Docker、Nacos、MySQL、ES 和 Milvus 的当前状态，不重新登录开发账号，不调用模型或改变控制开关。
+
+```powershell
+python -I -B -X utf8 scripts/verification/r01_live_audit.py
+python -I -B -X utf8 scripts/verification/r01_live_audit.py --runtime
+```
+
+两次均于 2026-12-30 下午执行。前者重算原始回执和请求关联，后者还核实 18 个健康实例、五个服务与网关的运行身份、订阅和存储水位。退出 2 表示证据一致，T05-LIVE 仍然阻塞。证据缺失、文件被改写或运行条件变化时核对失败，不能沿用本次结论。本工具没有签发 READY 的能力。结果在本机 diagnostics/2026-12-30/live-compose/recheck-151951.json。输出按房源、私有记忆、操作分组列出模型 HTTP 的次数、正文收发字节、纳秒 P50/P95/P99 和最大值。各类样本量不同，不据此冻结上限。
+
+新增 test_r01_live_audit.py 四项离线检查，覆盖文件变化、缺失或重复派发、分位数及订阅漂移。与上述 82 项合计 86 项通过。
