@@ -2,6 +2,11 @@ package verify;
 
 import com.bkanent.common.rag.*;
 import com.bkanent.common.rpc.MemoryRagRetrievalRpcService;
+import com.bkanent.common.rpc.RagIndexAuthorizationRpcService;
+import com.bkanent.rag.index.IndexDocument;
+import com.bkanent.rag.index.MemoryIndexPermit;
+import com.bkanent.rag.storage.ElasticsearchProjectionStore;
+import com.bkanent.rag.storage.SpringAiMilvusDocumentStore;
 import com.bkanent.rag.RagApplication;
 import com.bkanent.rag.config.ManagedRagSpaceRegistry;
 import com.bkanent.rag.index.RagIndexWorker;
@@ -33,6 +38,42 @@ public class R01Pool {
     static volatile boolean ranked, failed, returned, queried;
     static volatile String permitted;
     static int physical;
+    static final Set<String> issued = new HashSet<>();
+
+    // 只在临时探针进程包裹原始 Dubbo 引用。请求、响应和异常均原样传递。
+    static void observeIndex(MemoryIndexPermit permit) throws Exception {
+        var field = MemoryIndexPermit.class.getDeclaredField("memory");
+        field.setAccessible(true);
+        var remote = (RagIndexAuthorizationRpcService) field.get(permit);
+        check(remote != null);
+        field.set(permit, (RagIndexAuthorizationRpcService) (req, auth) -> {
+            check(issued.add(req.requestId()) && Set.of(ref(event), ref(second)).contains(req.reference()));
+            long start = System.nanoTime();
+            String key = req.requestId() + " " + req.reference().contentHash() + " " + req.target();
+            try {
+                var receipt = remote.authorizeIndex(req, auth);
+                note("ISSUE " + key + " " + (System.nanoTime() - start));
+                return receipt;
+            } catch (RagException e) {
+                note("DENY " + key + " " + (System.nanoTime() - start) + " " + e.code());
+                throw e;
+            }
+        });
+    }
+
+    static void rejectReplay(org.springframework.context.ApplicationContext app, RagIndexEvent e) {
+        int calls = physical;
+        var replay = new IndexDocument(e, "");
+        for (var store : List.<com.bkanent.rag.index.IndexSink>of(app.getBean(ElasticsearchProjectionStore.class),
+                app.getBean(SpringAiMilvusDocumentStore.class))) {
+            try {
+                store.upsert(replay);
+                throw new IllegalStateException("已撤回的事件不得重放");
+            } catch (RagException denied) {
+                check(denied.code() == RagErrorCode.FORBIDDEN && physical == calls && !failed);
+            }
+        }
+    }
 
     // 与房源联调共用请求格式、白名单和数值校验口径。建索引前也必须对本次正文取得真实许可。
     static synchronized ClientHttpResponse send(org.springframework.http.HttpRequest request, byte[] body,
@@ -199,6 +240,7 @@ public class R01Pool {
                     && jdbc.queryForObject("SELECT COUNT(*) FROM rag_document_state", Integer.class) == 0);
             var rpc = app.getBean(MemoryRagRetrievalRpcServiceImpl.class);
             var actual = app.getBean(RagMemoryCandidateAuthorizer.class);
+            observeIndex(app.getBean(MemoryIndexPermit.class));
             phase = "ROUTE";
             route(actual);
             var service = new ServiceConfig<MemoryRagRetrievalRpcService>();
@@ -243,8 +285,12 @@ public class R01Pool {
                         .indexOps(org.springframework.data.elasticsearch.core.mapping.IndexCoordinates.of(space.elasticsearchIndex())).refresh();
                 R01Live.phase = "SEARCH";
                 waitFor("PARTIAL");
+                rejectReplay(app, second);
                 for (String mode : List.of("PARTIAL", "DOWN", "OUTSIDE", "EMPTY")) {
-                    if (mode.equals("EMPTY")) waitFor("WITHDRAW");
+                    if (mode.equals("EMPTY")) {
+                        waitFor("WITHDRAW");
+                        rejectReplay(app, event);
+                    }
                     for (String policy : List.of("STRICT", "ALLOW_DEGRADED")) {
                         phase = mode + "_" + policy;
                         trace = permitted = null;
@@ -254,7 +300,7 @@ public class R01Pool {
                         check(!ticket.get() && returned && !failed);
                     }
                 }
-                check(CALLBACKS.size() == 8);
+                check(CALLBACKS.size() == 8 && issued.size() == 8);
                 note("VERIFIED");
             } finally {
                 enabled = false;

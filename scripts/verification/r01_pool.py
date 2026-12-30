@@ -22,6 +22,7 @@ PENDING = T["RECOVERY"].with_name("pool.json")
 RUN = C["RUN"]
 LOG = C["LOG"]
 SERVER = C["container"](MEM)
+RESUME = None
 LAUNCH = r"""
 set -eu
 umask 077
@@ -54,6 +55,11 @@ def plans():
 
 
 def jar(name):
+    if RESUME:
+        env, inv = RESUME
+        content = (env["WORK"] / inv["review"] / name / "target" / C["jar"](name)).read_bytes()
+        require(h(content) == inv["jars"][name], "RESUME_JAR")
+        return content
     content = (C["BASE"] / "review" / name / "target" / C["jar"](name)).read_bytes()
     require(h(content) == C["load"]("build.json")["jars"][name], "COMPOSE_JAR")
     return content
@@ -286,6 +292,54 @@ def audit(lines):
     return dict(cases=cases, model=totals, frozen=False)
 
 
+def index_audit(lines):
+    requests, proofs, revoked, order = set(), {}, set(), []
+    current, withdrawn = None, None
+    denies, applied = [], set()
+    for line in lines:
+        op, *fields = line.split()
+        if op == "WAIT" and fields[0] in ("PARTIAL", "WITHDRAW"):
+            require(len(applied) == len(order) == 2, "INDEX_FIRST")
+            withdrawn = order[1] if fields[0] == "PARTIAL" else order[0]
+        elif op in ("ISSUE", "DENY"):
+            req, content, target, elapsed, *code = fields
+            require(str(uuid.UUID(req)) == req and req not in requests and int(elapsed) > 0
+                    and re.fullmatch("[a-f0-9]{64}", content) and target in ("KEYWORD", "VECTOR"), "INDEX_ID")
+            requests.add(req)
+            key = content, target
+            if op == "ISSUE":
+                require(content == current and key not in proofs and not withdrawn and not code, "REUSED")
+                proofs[key] = int(elapsed)
+            else:
+                require(content == withdrawn and key in proofs and key not in revoked and code == ["FORBIDDEN"], "DENIAL")
+                denies.append(int(elapsed))
+                revoked.add(key)
+        elif op == "APPROVED":
+            current = fields[1]
+        elif op == "SEND" and fields[1] == "DOCUMENT":
+            require((current, "VECTOR") in proofs and current not in order and not withdrawn, "EARLY_EMBEDDING")
+            order.append(current)
+        elif op == "INDEX":
+            require(order and order[-1] == fields[0] and fields[0] not in applied
+                    and (fields[0], "KEYWORD") in proofs, "MISSING_ES")
+            applied.add(fields[0])
+    require(len(order) == len(applied) == 2 and len(proofs) == 4 and set(proofs) == revoked, "INCOMPLETE_INDEX")
+    return dict(issued=4, denied=4, rpcNs=list(proofs.values()), documents=order, denialNs=denies)
+
+
+def window(review):
+    global RESUME
+    env = runpy.run_path(str(HERE / "r01_restart.py"))
+    inv = env["inventory"](review)
+    recorded = json.loads((env["RUN"] / "restart.json").read_bytes())
+    require(recorded["revision"] == inv["revision"] and recorded["times"] == C["starts"](), "EPOCH")
+    # 共用本轮计数。仅在房源窗口已经关闭并核清全部响应后启动，避免并行或重置预算。
+    count, known = env["closed"]()
+    require(count + 32 <= 60 and time.time() + 360 < env["DEADLINE"], "NO_BUDGET")
+    RESUME = env, inv
+    return count, known, env["RUN"], inv["revision"], env["DEADLINE"]
+
+
 def run():
     rows = plans()
     target = P["target"]()
@@ -298,6 +352,12 @@ def run():
     require(os.environ.get("R01_T05_ACTION") == "pool" and not PENDING.exists() and not T["RECOVERY"].exists()
             and not any(Q["stores"](cid).values()), "COLLISION")
     normal(IP)
+    revision = os.environ.get("R01_T05_REVIEW")
+    if revision:
+        count, seen, directory, candidate, deadline = window(revision)
+    else:
+        count, seen = prior()
+        directory, candidate, deadline = RUN, C["REV"], C["DEADLINE"]
     require(docker("exec", SERVER, "getent", "hosts", "rag-workbench").decode().split() == [addr,"rag-workbench"]
             and docker("exec", cid, "getent", "hosts", MEM).decode().split() == [IP, MEM], "ROUTE")
     docker("exec", cid, "test", "!", "-e", Q["STAGE"])
@@ -306,13 +366,12 @@ def run():
     data = [call("marketing"), call("region")]
     for plan, obj in zip(rows, data, strict=True):
         T["sample"](plan, serialize(obj), "empty")
-    count, seen = prior()
     events = [v["projection"] for v in data]
     args, raw, hashes = Q["packet"](cid, {"projection":events}, True, pool=dict(
-        jar=jar("rag-service"), deadline=C["DEADLINE"], prior=seen))
+        jar=jar("rag-service"), deadline=deadline, prior=seen))
     require(target == P["target"]() and not any(Q["stores"](cid).values()), "TARGET")
     targets = {}
-    out = RUN / ("pool-" + str(time.time_ns()) + ".attempt")
+    out = directory / ("pool-" + str(time.time_ns()) + ".attempt")
     launched = False
     with out.open("x", encoding="ascii") as journal:
         LOCAL["backup"](PENDING.parent, PENDING.name, serialize(data), True)
@@ -340,7 +399,9 @@ def run():
                         Q["remove_stage"](cid, hashes["event"])
     lines = out.read_text().splitlines()
     result = audit(lines)
-    C["R"]["record"](out.with_suffix(".json"), dict(status="BLOCKED", candidate=C["REV"], authorized=False,
+    if revision:
+        result["index"] = index_audit(lines)
+    C["R"]["record"](out.with_suffix(".json"), dict(status="BLOCKED", candidate=candidate, authorized=False,
                      client=client_sha, hashes=hashes, initialCalls=count, targets=targets, ledger="H2",
                      modelCalls=sum(x.startswith("SEND ") for x in lines), evidence=h(out.read_bytes()), audit=result))
     print("SIGNED_POOL_VERIFIED CLEANED REVOKED LIVE_BLOCKED")

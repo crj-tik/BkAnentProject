@@ -5171,3 +5171,9 @@
 - 结论：RAG 在每个私有 UPSERT 的实际存储边界向 Memory 发送带签名的事件、目标、版本与摘要。Memory 从投影取得主体，按原有锁顺序复核当前真源，签发限时回执。每次重试使用独立请求号，拒绝跨事件、跨后端复用。删除仍能执行。
 - 根因：提交时允许不意味着积压任务执行时仍然允许。检索候选回调保护不了更早的向量化和 ES 写入。该检查只保证签发时有效，不能撤回已经发出的请求。
 - 位置与关联：MemoryIndexPermit、RagIndexAuthorizationRpcServiceImpl、MemoryRagCandidateAuthorizationService、ElasticsearchProjectionStore、SpringAiMilvusDocumentStore。关联 KI-451、LR-597。
+
+## LR-600 重启后的试测独立记账，按实际派发和请求窗口归属组件计量
+
+- 结论：常驻候选启动封闭，只允许单次开启房源检索。关闭并核清全部请求后才可串行验证私有样本。两段合计受同一时限和总额限制，先查封存原值，缺回执、超限或漂移都拒绝继续。
+- 根因：首次真实请求可能再次触发固定就绪探测，按题数估计会漏计。MySQL 全局读数、进程线程采样、容器收发差值也含其他活动，不能折算成单请求预算。
+- 位置与关联：R01Resume、r01_restart.py、r01_restart_audit.py 和 r01_pool.py。见 LR-598、LR-599、T05-LIVE。

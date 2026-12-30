@@ -1,5 +1,6 @@
 """r01 千问带数据重启。受核定的只读负例快照，禁止建库、装载或补偿。"""
 import json
+import re
 import runpy
 import struct
 import subprocess
@@ -133,10 +134,176 @@ def deploy(review):
     C["compose"](values, ["up", "-d", "--no-deps", "--no-build", "--pull", "never", *APPS], snapshot=cfg)
 
 
+def restart(review):
+    before = json.loads(max(RUN.glob("verified-*.json")).read_bytes())
+    entry = before["apps"][RAG]
+    require(entry["image"] == inventory(review)["image"] and before["times"] == C["starts"]()
+            and not (LOG / "opened").exists(), "EPOCH")
+    require(before["qwen"] == audit(P["target"]()[0]), "BEFORE")
+    start = time.monotonic_ns()
+    docker("restart", "--time", "45", entry["id"], timeout=75)
+    while True:
+        state, = json.loads(docker("inspect", entry["id"]))
+        elapsed = time.monotonic_ns() - start
+        require(state["State"]["Running"] and elapsed < 180_000_000_000, "RAG_RESTART")
+        if state["State"]["Health"]["Status"] == "healthy":
+            break
+        time.sleep(1)
+    after = verify(review)
+    changed = {name for name, t in after["times"].items() if before["times"][name] != t}
+    require(changed == {RAG} and before["times"].keys() == after["times"].keys()
+            and before["qwen"] == after["qwen"] and before["matrix"] == after["matrix"]
+            and before["providers"] == after["providers"], "RECOVERY")
+    for name in APPS:
+        for key in ("id", "image", "jar", "env"):
+            require(before["apps"][name][key] == after["apps"][name][key], "ARTIFACT")
+    lines = (LOG / "calls.log").read_text().splitlines()
+    require(len(lines) == 2 and all(x.endswith(" READY " + SEAL) for x in lines), "STARTUP_EGRESS")
+    after.update(restartNs=elapsed, modelCallsAtStartup=0)
+    R["record"](RUN / "restart.json", after)
+
+
+def counters(cid):
+    result = D["counters"](cid)
+    metrics = L["internal"](cid, "milvus:9091/metrics").decode().splitlines()
+    for suffix in ("count", "sum"):
+        prefix = "milvus_proxy_collection_sq_latency_" + suffix
+        rows = [x for x in metrics if x.startswith(prefix + "{") and 'query_type="search"' in x
+                and 'collection_name="' + D["TARGET"] + '"' in x]
+        require(len(rows) == 1, "MILVUS_METRIC")
+        result[prefix] = int(float(rows[0].split()[-1]))
+    return result
+
+
+def correlate(lines, known):
+    calls, refs = {}, set()
+    for row in lines:
+        op, *fields = row.split()
+        require(op not in ("STOP", "BLOCKED", "ERROR", "CAUSE"), "MODEL_STOP")
+        if op == "SEND":
+            n, kind, key, sent, *tail = fields
+            require(n not in calls and re.fullmatch("[0-9a-f]{64}", key) and int(sent) > 0, "DUPLICATE_SEND")
+            calls[n] = dict(kind=kind, key=key, sent=int(sent), values={},
+                            candidates=int(tail[0]) if tail and tail[0].isdigit() else None)
+        elif op == "REPLY":
+            n, status, received, elapsed, ref = fields
+            require(status == "200" and int(received) > 0 and ref not in refs and re.fullmatch("[a-f0-9]{64}", ref)
+                    and int(elapsed) > 0 and "ns" not in calls[n], "MISSING_RESPONSE")
+            refs.add(ref)
+            calls[n].update(received=int(received), ns=int(elapsed), ref=ref)
+        elif op == "VALUE":
+            n, pos, digest = fields
+            require("ns" in calls[n] and int(pos) not in calls[n]["values"], "POSITION")
+            calls[n]["values"][int(pos)] = digest
+    for item in calls.values():
+        count = dict(PROBE_VECTOR=3, PROBE_RANK=2, DOCUMENT=1, QUERY=1, RANK=item["candidates"] or 1)[item["kind"]]
+        values = item["values"]
+        require("ns" in item and set(values) == set(range(count)), "INCOMPLETE")
+        raw = "{" + ", ".join(f"{k}={values[k]}" for k in sorted(values)) + "}"
+        require(known.setdefault(item["key"], raw) == raw, "DRIFT")
+    return calls
+
+
+def closed():
+    lines = [x.split(" ", 1)[1] for x in (LOG / "calls.log").read_text().splitlines()]
+    require(lines[-1] == "CLOSED" and (LOG / "STOP").exists(), "NOT_CLOSED")
+    known = json.loads((WORK / "assets/prior.json").read_bytes())
+    calls = correlate(lines, known)
+    require([int(x) for x in calls] == [1, 2, 3, 4, *range(1289, 1289 + len(calls) - 4)], "SEQUENCE")
+    require(4 <= len(calls) <= 16 and [v["kind"] for v in list(calls.values())[:4]] ==
+            ["PROBE_VECTOR", "PROBE_RANK"] * 2 and all(c["kind"] != "DOCUMENT" for c in calls.values()), "SCOPE")
+    count = len(calls)
+    for path in sorted(RUN.glob("pool-*.attempt")):
+        private = path.read_text().splitlines()
+        require(private[-1] in ("TEMPORARY_TARGETS_REMOVED", "REVOKED CLEANED"), "CLEANUP")
+        extra = correlate(private, known)
+        require([int(x) for x in extra] == list(range(1, len(extra) + 1)), "POOL_SEQUENCE")
+        count += len(extra)
+    require(count <= 60, "CAP")
+    return count, known
+
+
+def restore(review):
+    pool = runpy.run_path(str(HERE / "r01_pool.py"))
+    cid = P["target"]()[0]
+    service = "memory-service"
+    name = C["container"](service)
+    row, = json.loads(docker("inspect", name))
+    before = C["starts"]()
+    require(before == json.loads((RUN / "restart.json").read_bytes())["times"]
+            and row["Config"]["Labels"]["com.docker.compose.project"] == C["PROJECT"]
+            and row["Image"] == inventory(review)["image"], "MEMORY_ID")
+
+    def sessions():
+        return set(P["admin"](b"SELECT id FROM information_schema.processlist WHERE user='r01_t05_memory'").splitlines())
+
+    def cleaned():
+        pool["normal"](C["IPS"][service])
+        require(not any(pool["Q"]["stores"](cid).values()) and not pool["PENDING"].exists()
+                and not pool["T"]["RECOVERY"].exists(), "CLEANUP")
+
+    # MySQL 已建立的连接可能保留会话权限。只轮换本次 Memory 容器并复查旧连接全部离开。
+    cleaned()
+    old = sessions()
+    docker("restart", "--time", "45", row["Id"], timeout=80)
+    for _ in range(100):
+        if docker("inspect", "--format", "{{.State.Health.Status}}", name).strip() == b"healthy" and P["registration"](
+                cid, service) == [(C["IPS"][service], p, True) for p in P["PORTS"][service]]:
+            break
+        time.sleep(1)
+    else:
+        raise ValueError("RESTORE_TIMEOUT")
+    after = C["starts"]()
+    require({k for k in before if before[k] != after[k]} == {service} and not old.intersection(sessions()), "RESTORE")
+    cleaned()
+    R["record"](RUN / "memory-restored.json", dict(oldSessions=len(old), oldRemaining=0, before=before,
+                after=after, revoke=True, temporaryTargets=0))
+
+
+def pilot(review):
+    before = json.loads((RUN / "restart.json").read_bytes())
+    cid, _ = P["target"]()
+    require(C["starts"]() == before["times"] and before["revision"] == inventory(review)["revision"]
+            and audit(cid) == before["qwen"] and time.time() + 360 < DEADLINE, "RECOVERY")
+    log = LOG / "calls.log"
+    require(not (LOG / "opened").exists() and not (LOG / "STOP").exists()
+            and len(log.read_text().splitlines()) == 2, "ONCE")
+    def control(action):
+        reply = docker("exec", "-i", before["apps"][RAG]["id"], "java", "-cp", "/run/t05/live.jar",
+                       "R01Socket", data=action, timeout=70)
+        require(reply == b"OK", "CONTROL")
+    fixtures = L["fixtures"](P["BASE"] / "verified")
+    data = (D["EVAL"] / "dev/queries.json").read_bytes()
+    require(h(data) == "312fee720694157b5c63ebe7f9179ad0b691e20a41131fe3172d389e64fc7965", "DATA")
+    auth = {}
+    try:
+        require(L["identity"](auth, login=True)["user"] == "VERIFIED", "LOGIN")
+        control(b"OPEN")
+        for index in (0, 5, 1, 2, 11):
+            request = json.loads(data)[index]["request"]
+            require(time.time() < DEADLINE and not (LOG / "STOP").exists(), "WINDOW")
+            row = dict(status="PILOT", authorized=False, before=counters(cid), seal=SEAL)
+            offset = len(log.read_text().splitlines())
+            row["trace"] = D["ask"](cid, request, auth["token"])
+            row["after"] = counters(cid)
+            evidence = [x.split(" ", 1)[1] for x in log.read_text().splitlines()[offset:]]
+            row["model"] = correlate(evidence, {})
+            R["record"](RUN / f"domain-{index}.json", row)
+            D["truth"](row["trace"], request, fixtures)
+            print("DOMAIN", index, len(row["trace"]["matches"]), len(row["model"]), flush=True)
+    finally:
+        auth.clear()
+        (LOG / "STOP").touch(exist_ok=True)
+        control(b"CLOSE")
+    require(audit(cid) == before["qwen"], "DRIFT")
+    print("CLOSED", closed()[0])
+
+
 if __name__ == "__main__":
     action, review = sys.argv[1:]
     if action == "verify":
         R["record"](RUN / f"verified-{time.time_ns()}.json", verify(review))
     else:
-        {"build": build, "prepare": prepare, "deploy": deploy}[action](review)
+        {"build": build, "prepare": prepare, "deploy": deploy, "restart": restart, "pilot": pilot,
+         "restore": restore}[action](review)
     print(action, "OK LIVE_BLOCKED")

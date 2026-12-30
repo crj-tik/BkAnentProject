@@ -97,6 +97,9 @@ def packet(cid, data, live, *, pool=None):
     if pool:
         env.update(T05_DEADLINE=str(pool["deadline"]), T05_PRIOR=json.dumps(pool["prior"]))
         launch = (RUN.replace("127.0.0.1:20891", "memory-service:20891")
+                  .replace("-Dloader.path=dev.jar,h2.jar", "-Dcom.bkanent.common.rpc.RagIndexAuthorizationRpcService="
+                           "'dubbo://memory-service:20891?serialization=fastjson2ctor&prefer.serialization=fastjson2ctor' "
+                           "-Dloader.path=dev.jar,h2.jar")
                   .replace("verify.R01Candidate", "verify.R01Pool").replace("timeout 150", "timeout 340"))
     require(all("\0" not in value for value in env.values()), "INVALID_SETTING")
     raw = b"".join(contents) + b"".join((k + "=" + v).encode() + b"\0" for k, v in env.items())
