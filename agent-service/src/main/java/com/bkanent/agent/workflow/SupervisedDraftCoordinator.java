@@ -129,6 +129,27 @@ public final class SupervisedDraftCoordinator {
         }
     }
 
+    /** V3 仅核对本次原命令收据；不续租、不重新下发、不从当前稿替代历史结果。 */
+    public record OriginalCommandReceipt(String acceptedStatus, JsonNode view) { }
+    public String commandInputHash(JsonNode command) {
+        return canonical.hash(canonical.json(command));
+    }
+    public OriginalCommandReceipt originalCommandReceipt(String actor, String run, String sessionId,
+                                                           String request, String inputHash) {
+        id(run); id(sessionId); id(request);
+        require(actor, WRITE); require(actor, READ_LISTING);
+        var row = store.find(actor, run, false);
+        if (row == null) return null;
+        if (!sessionId.equals(row.session())) throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        var receipt = store.receipt(run, request);
+        if (receipt == null) return null;
+        if (!WRITE.equals(receipt.operation()) || !receipt.hash().equals(inputHash))
+            throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+        require(actor, WRITE); require(actor, READ_LISTING);
+        if (receipt.result() == null) return null;
+        return new OriginalCommandReceipt(receipt.result().path("status").asText(), receiptView(receipt.result(), row.state()));
+    }
+
     public String existingSession(String actor, String runId) {
         id(runId);
         requireAnyDraftPermission(actor);

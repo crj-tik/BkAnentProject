@@ -51,7 +51,9 @@ public final class SalesReportAuthFixture {
         for(var code:codes){
             long role=nextRole++;roleCodes.put(code,role);
             jdbc.update("INSERT INTO auth_role(id,role_code,role_name,role_type,active,assignable,deleted) VALUES(?,?,?,'MANAGEMENT',1,1,0)",role,"SYNTHETIC_"+role,code);
-            jdbc.update("INSERT INTO auth_permission(permission_code,domain,operation,active,version) VALUES(?,?,?,1,1)",code,code.substring(0,code.indexOf('.')),code.substring(code.indexOf('.')+1));
+            // 预置目录中已有的权限代码沿用原事实，不重复种入或更改权限版本。
+            if(jdbc.queryForObject("SELECT COUNT(*) FROM auth_permission WHERE permission_code=?",Integer.class,code)==0)
+                jdbc.update("INSERT INTO auth_permission(permission_code,domain,operation,active,version) VALUES(?,?,?,1,1)",code,code.substring(0,code.indexOf('.')),code.substring(code.indexOf('.')+1));
             jdbc.update("INSERT INTO auth_role_permission(role_id,permission_code) VALUES(?,?)",role,code);
         }
         for(var a:actors){

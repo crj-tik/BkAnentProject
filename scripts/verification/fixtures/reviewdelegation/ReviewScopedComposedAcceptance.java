@@ -69,8 +69,16 @@ public final class ReviewScopedComposedAcceptance {
         final MockMvc mvc;final SalesReportAuthFixture fx;final KeyPair gateway;final String audience;
         Http(MockMvc mvc,SalesReportAuthFixture fx,KeyPair gateway,String audience){this.mvc=mvc;this.fx=fx;this.gateway=gateway;this.audience=audience;}
         JsonNode call(long actor,String method,String path,Object body,int status)throws Exception{
-            byte[] raw=body==null?new byte[0]:JSON.writeValueAsBytes(body);URI uri=URI.create(path);
-            long now=CLOCK.instant().getEpochSecond();String token=fx.token(actor),hash=AuthzCanonicalHash.bodyHash(raw);
+            byte[] raw=body==null?new byte[0]:JSON.writeValueAsBytes(body);
+            var response=raw(actor,fx.token(actor),method,path,raw);
+            assertEquals(status,response.getStatus(),response.getContentAsString());var json=JSON.readTree(response.getContentAsByteArray());
+            assertEquals(status==200,json.path("success").asBoolean(),json.toString());
+            if(status!=200)assertTrue(json.path("data").isNull()||json.path("data").isMissingNode());
+            return status==200?json.path("data"):json;
+        }
+        org.springframework.mock.web.MockHttpServletResponse raw(long actor,String token,String method,String path,byte[] raw)throws Exception{
+            var uri=URI.create(path);
+            long now=CLOCK.instant().getEpochSecond();String hash=AuthzCanonicalHash.bodyHash(raw);
             var binding=new RequestBinding("gateway",audience,method,uri.getPath(),uri.getPath(),AuthzWireCodec.parseQuery(uri.getRawQuery()),
                     UUID.randomUUID().toString(),null,null,hash,"c".repeat(64),nonce(),now,now+30);
             var proof=AuthzSignature.sign(new CallerProof("gateway","auth-service",AuthzRpcOperation.RESOLVE_REQUEST_AUTHORIZATION,
@@ -81,12 +89,7 @@ public final class ReviewScopedComposedAcceptance {
                     .header(AuthzTransportHeaders.REQUEST_BINDING_HEADER,AuthzWireCodec.encodeBinding(binding))
                     .header(AuthzTransportHeaders.RESPONSE_HEADER,AuthzWireCodec.encodeResponse(signed));
             if(raw.length>0)http.contentType(MediaType.APPLICATION_JSON).content(raw);
-            var response=mvc.perform(http).andReturn().getResponse();
-            assertEquals(status,response.getStatus(),response.getContentAsString());
-            var json=JSON.readTree(response.getContentAsString());
-            assertEquals(status==200,json.path("success").asBoolean(),json.toString());
-            if(status!=200)assertTrue(json.path("data").isNull()||json.path("data").isMissingNode());
-            return status==200?json.path("data"):json;
+            return mvc.perform(http).andReturn().getResponse();
         }
         JsonNode get(long actor,String path)throws Exception{return call(actor,"GET",path,null,200);}
         JsonNode post(long actor,String path,Object body)throws Exception{return call(actor,"POST",path,body,200);}
@@ -175,6 +178,8 @@ public final class ReviewScopedComposedAcceptance {
         if(V3)for(String migration:List.of("20261230_studio_v3_conversations.sql","20261230_studio_v3_notices.sql","20261230_studio_v3_ingress.sql","20261230_studio_v3_anchors.sql"))
             new org.springframework.jdbc.datasource.init.ResourceDatabasePopulator(
                 new org.springframework.core.io.FileSystemResource(Path.of("../sql/migrations/"+migration))).execute(studioDb);
+        if(System.getProperty("review.scoped.ready")!=null)
+            sj.execute("CREATE TABLE agent_event_audit(id BIGINT AUTO_INCREMENT PRIMARY KEY,event_id VARCHAR(64),session_id VARCHAR(64))");
         var sr=new StudioRepository(sj,new DataSourceTransactionManager(studioDb));var json=new StudioJson(JSON);var original=orchestration();
         var async=org.mockito.Mockito.mock(com.bkanent.agent.service.SupervisorAsyncWorkflowService.class);
         var mockQueries=org.mockito.Mockito.mock(com.bkanent.agent.service.SupervisorWorkflowQueryService.class);
@@ -218,7 +223,12 @@ public final class ReviewScopedComposedAcceptance {
         });
         var ingress=new StudioConversationIngress(sr,json,conversations,works,new StudioConversationIntentGraph(model,JSON),List.of());
         ingress.bindReviewGoal(reviewGoal);
+        var registry=org.mockito.Mockito.mock(com.bkanent.agent.registry.AgentRegistry.class);
+        var card=new com.bkanent.common.agent.AgentCard("platform-operations-agent","平台经营","经营复盘能力","1.0.0",List.of(),List.of("platform-operations"),true,true,"http://platform-operations-service/a2a",List.of("text"),List.of("text"));
+        org.mockito.Mockito.when(registry.listDescriptors()).thenReturn(List.of(new com.bkanent.agent.registry.RegisteredAgentDescriptor("platform-operations-agent","http://platform-operations-service","/.well-known/agent.json","/a2a",com.bkanent.agent.registry.AgentRuntimeType.ALIBABA_A2A,com.bkanent.agent.registry.AgentDescriptorSource.STATIC_CONFIG,card,Map.of())));
+        var artifacts=new StudioArtifactsService(sr,json,mockQueries,works,null);
         var studio=new Http(MockMvcBuilders.standaloneSetup(new StudioReviewDelegationController(proxyIdentity,service),
+            new StudioController(proxyIdentity,works,artifacts,new StudioCapabilityService(registry),new StudioCommandService(sr,json,works,artifacts,null)),
             new StudioConversationEventController(proxyIdentity,notices),new StudioConversationCommandController(proxyIdentity,ingress),
             new StudioConversationController(proxyIdentity,conversations)).setControllerAdvice(new StudioExceptionHandler(),new AuthzRestExceptionHandler())
             .addFilters(filter).build(),fx,gateway,ReviewScopedDelegation.AGENT);
@@ -238,13 +248,19 @@ public final class ReviewScopedComposedAcceptance {
                 AgentAuthorizationScope.current().requireActor(req.userId());return null;
             }).when(runner).assertRequestIdentity(org.mockito.ArgumentMatchers.any());
             works.setRunAdmission(runner,new com.bkanent.agent.service.SupervisorSessionOwnershipService(memory),governance,binding);
+            var queued=new java.util.concurrent.ConcurrentHashMap<String,com.bkanent.agent.model.distributed.SupervisorAsyncWorkflowStatusResponse>();
+            org.mockito.Mockito.when(async.queryStatus(org.mockito.ArgumentMatchers.anyString(),org.mockito.ArgumentMatchers.anyString())).thenAnswer(i->queued.get(i.getArgument(0,String.class)));
             org.mockito.Mockito.when(async.submitWorkflow(org.mockito.ArgumentMatchers.any())).thenAnswer(i->{
                 SupervisorTaskRequest req=i.getArgument(0);var admitted=AgentAuthorizationScope.current();admitted.requireRunAssociation();
                 assertEquals(req.sessionId(),admitted.session().context().sessionId());assertEquals(req.requestId(),admitted.session().context().runId());
                 assertEquals(req.requestId(),original.originalRequest(req.requestId()).requestId());
                 assertFalse(req.context().toString().contains(review));
-                return new com.bkanent.agent.model.distributed.SupervisorAsyncWorkflowCreateResponse(req.sessionId(),req.requestId(),UUID.randomUUID().toString(),"ACCEPTED",req.traceId());
+                String asyncId=UUID.randomUUID().toString();
+                queued.put(asyncId,new com.bkanent.agent.model.distributed.SupervisorAsyncWorkflowStatusResponse(req.sessionId(),req.requestId(),asyncId,"ACCEPTED",null,null,req.traceId()));
+                return new com.bkanent.agent.model.distributed.SupervisorAsyncWorkflowCreateResponse(req.sessionId(),req.requestId(),asyncId,"ACCEPTED",req.traceId());
             });
+            String ready=System.getProperty("review.scoped.ready");
+            if(ready!=null){ReviewScopedLoopbackGateway.serve(Path.of(ready),studio,platform,review,matter.path("version").asLong(),OWNER,month,STORE);return;}
             cid=studio.post(MANAGER,"/agent/studio/v3/conversations",Map.of("requestId","v3-review-conversation","title","复盘对话")).path("conversationId").asText();
             String msgPath="/agent/studio/v3/conversations/"+cid+"/messages";eventPath="/agent/studio/v3/conversations/"+cid+"/events";
             var explicit=List.of(Map.of("type","REVIEW","id",review,"version",1));

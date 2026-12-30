@@ -104,6 +104,35 @@ class StudioConversationIngressHttpTest {
         var cap=org.mockito.ArgumentCaptor.<List<Message>>captor();verify(f.model,atLeast(1)).call(cap.capture(),anyList());
         assertThat(cap.getAllValues()).allSatisfy(v->assertThat(v.get(1).getText()).doesNotContain("样例房源14","selection1"));
     }
+    @Test void onlyCurrentConversationOriginalMarketingArtifactMayBeSelectedEvenForChat()throws Exception{
+        var original=new StudioConversationIngress.RefAdapter(){
+            public boolean accepts(String t){return "MARKETING_GENERATED_ARTIFACT".equals(t);}
+            public Map<String,Object> resolve(String owner,String t,String id,Long v){return Map.of("type","marketingGeneratedArtifact","id",id,"conversationId",cid,
+                "sourceRevision","artifact:1","sourceSystem","agent-marketing-generated","label","原生成文案","sourceSession","private-source-session");}
+        };
+        var in=new StudioConversationIngress(f.db,f.json,f.conversations,f.workspaces,new StudioConversationIntentGraph(f.model,f.mapper),List.of(original));
+        mvc=MockMvcBuilders.standaloneSetup(new StudioConversationCommandController(f.identity,in)).setControllerAdvice(new StudioExceptionHandler()).build();
+        var other=(String)f.conversations.create("isolated-a",Map.of("requestId","other")).get("conversationId");
+        var req=Map.<String,Object>of("requestId","choose-artifact","content","选择此文案","businessRefs",List.of(Map.of("type","MARKETING_GENERATED_ARTIFACT","id","series1","version",1)));
+        send(other,req).andExpect(status().isNotFound());assertThat(count("studio_work")).isZero();
+        assertThat(payload(send(cid,req)).path("intent").asText()).isEqualTo("CHAT");
+    }
+    @Test void marketingGenerationCannotBecomeGenericWriteOrTruncateSelectedVersions()throws Exception{
+        var listing=new StudioConversationIngress.RefAdapter(){
+            public boolean accepts(String t){return "LISTING".equals(t);}
+            public Map<String,Object> resolve(String owner,String type,String id,Long v){return Map.of("type","managedListing","id",id,"sourceSystem","listing-management",
+                    "sourceRevision","row:"+v,"managedStatus","ON_SALE","label","在售房源");}
+        };
+        var in=new StudioConversationIngress(f.db,f.json,f.conversations,f.workspaces,new StudioConversationIntentGraph(f.model,f.mapper),List.of(listing));
+        mvc=MockMvcBuilders.standaloneSetup(new StudioConversationCommandController(f.identity,in)).setControllerAdvice(new StudioExceptionHandler()).build();
+        f.modelDecision.set("{\"intent\":\"NEW_WORK\",\"reply\":\"\",\"selection\":null,\"goalEvidence\":\"MARKETING_DRAFT_SAVE\"}");
+        for(Object version:List.of(1.5,0.1,"1")){
+            send(cid,Map.of("requestId","invalid-version","content","为选中的房源生成并保存营销草稿","businessRefs",List.of(Map.of("type","LISTING","id","34","version",version))))
+                    .andExpect(status().isBadRequest());
+        }
+        var result=payload(send(cid,Map.of("requestId","clarify-generation","content","为选中的房源生成并保存营销草稿","businessRefs",List.of(Map.of("type","LISTING","id","34","version",1)))));
+        assertThat(result.path("intent").asText()).isEqualTo("CLARIFY");assertThat(count("studio_work")).isZero();verify(f.workflows,never()).submitWorkflow(any());
+    }
     @Test void stalledModelDoesNotBlockDifferentGoalAndSameKeyIsNotExecutedTwice()throws Exception{
         var entered=new CountDownLatch(1);var release=new CountDownLatch(1);
         when(f.model.call(anyList(),anyList())).thenAnswer(i->{List<Message> msgs=i.getArgument(0);String input=msgs.get(1).getText();if(input.contains("请等待")){entered.countDown();if(!release.await(8,TimeUnit.SECONDS))throw new IllegalStateException();}return new AssistantMessage(f.modelDecision.get());});

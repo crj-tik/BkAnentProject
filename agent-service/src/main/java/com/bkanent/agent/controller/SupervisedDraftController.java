@@ -51,6 +51,9 @@ public class SupervisedDraftController {
     private final ObjectReader commands;
     @org.springframework.beans.factory.annotation.Value("${marketing.publication.application-v2.enabled:false}")
     private boolean v2Application;
+    private com.bkanent.agent.studio.StudioMarketingDraftService studioMarketing;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void bindStudioMarketing(com.bkanent.agent.studio.StudioMarketingDraftService v){studioMarketing=v;}
 
     public SupervisedDraftController(SupervisedDraftCoordinator drafts, AgentExecutionBindingCoordinator execution,
                                      SupervisorSessionOwnershipService ownership, SupervisorGovernanceService governance,
@@ -124,6 +127,11 @@ public class SupervisedDraftController {
         if (input.has("bodyProvenance"))
             ((com.fasterxml.jackson.databind.node.ObjectNode)input.path("bodyProvenance"))
                     .put("bodySha256",bodyHash(input.path("body").textValue()));
+        // V3 仍使用真实原 HTTP 路径和原授权绑定；保留请求号只允许本次已登记目标。
+        if (command.requestId().startsWith("v3-marketing-")) {
+            if (studioMarketing == null) throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
+            studioMarketing.admit(actor, runId, command.sessionId(), command.requestId(), input);
+        }
         execution.bindSupervisedDraft(actor, runId, command.sessionId(), command.requestId(), input, operation);
         entry.requireRunAssociation();
         var bound = entry.session().context();

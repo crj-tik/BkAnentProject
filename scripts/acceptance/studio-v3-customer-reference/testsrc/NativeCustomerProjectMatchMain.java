@@ -82,7 +82,10 @@ public final class NativeCustomerProjectMatchMain {
     var beans=new DefaultListableBeanFactory();beans.registerSingleton("source",refRpc);
     adapter=new StudioCustomerReferenceAdapter(com.bkanent.common.customer.StudioCustomerRef.DEFAULT_KEY_ID,secret,
         beans.getBeanProvider(CustomerStudioReferenceRpcService.class));
-    f=new StudioV3IngressFixture();var intents=new StudioConversationIntentGraph(f.model,f.mapper);
+    f=new StudioV3IngressFixture();
+    // 原工作详情先读事件 watermark；受控调度未产生审计事件，保留真实空表而不伪造序号。
+    f.jdbc.execute("CREATE TABLE IF NOT EXISTS agent_event_audit(id BIGINT PRIMARY KEY,event_id VARCHAR(128),session_id VARCHAR(128))");
+    var intents=new StudioConversationIntentGraph(f.model,f.mapper);
     when(f.model.call(anyList(),anyList())).thenAnswer(i->{List<Message> m=i.getArgument(0);String text=f.mapper.readTree(m.get(1).getText()).path("instruction").asText();
         return new AssistantMessage("匹配房源，地区编码 440106，预算上限 100 万元".equals(text)
                 ?"{\"intent\":\"NEW_WORK\",\"selection\":null,\"reply\":\"\",\"goalEvidence\":\"BUYER_PROJECT_MATCH\"}"
