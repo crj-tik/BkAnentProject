@@ -32,7 +32,7 @@ Base = /agent/studio/v3/conversations。所有子路由都先验证当前用户�
 ### 原执行如何界定能力范围
 - 由本次已提交的 `/messages` 原回执、原用户消息、命令及 Work/Run 关系证明这是 V3 执行，不以客户端标签、请求号前缀或“旧工作已移入会话”为准。私有范围记录只收紧原权限，不授予或复制权限。
 - 同一 Work 的新 Run 重新核实目标；在原 Run 补充输入不换 Run，也不能打开其他能力。没有可验证的目标，原图只请求补充，不回退旧通用角色目录；只读和须由本人办理的原权威结果不由模型猜定。
-- 对已核准的推荐，只给出原 `prepareRecommendation` 的参数分支，不开放整个 Listing Agent。每次展示、校验、原审批和执行仍依现行授权；默认审批的语义变更单独确认。
+- 对已核准的推荐，只给出原 `prepareRecommendation` 的参数分支，不开放整个 Listing Agent。每次展示、校验、原审批和执行仍依现行授权；默认审批最终按用户最新确认：仅可信冻结 V3 取消通用默认确认，原显式安全批准及业务人工确认保持，V2不变。
 - 历史 V2 Work/Run 可继续读回，普通 V2 的原工具目录不变。实际切换或回滚前须处理未终结的 V3 Run，不得把它们降为 V2 执行。
 
 
@@ -41,3 +41,7 @@ Base = /agent/studio/v3/conversations。所有子路由都先验证当前用户�
 - 通过现有角色显式配置 `marketing.draft.generate.own`；目录迁移不默认授给任何账号或角色。原建稿权、送审权及全量客户读取均不能替代；同时核实本人真实房源事实与原 Work 工件权限。
 - 仅允许本次原 `marketing-draft@1`、冻结版本及当前来源的调用。成功以已存在的本 Work/Run `copy_draft` 工件为准，回执引用 `ARTIFACT(seriesId,version)`；保存、送审、申请发布是另一次显式业务操作。
 - 读取：`GET /agent/studio/v3/conversations/{cid}/works/{workId}/runs/{runId}/marketing-generation`；精确版本 `/{seriesId}/{version}?revisionId=...`，当前权限或来源不能证实则不返回原工件。
+
+
+### 已确认的四类精确办理与原批准恢复
+在同一 V3 消息 HTTP 契约接入八个明确目标，真实引用和回执类型见[业务最小契约第10节](business-sources.md)。不新增外部业务提交接口。显式安全批准仍由原 `DECISION_REQUIRED` / `ApprovalGate`、原 Work 与 Run 的待办及旧 `/agent/supervisor/approvals/callback` 办理，原 approvalId、taskId、sessionId、subjectVersion 必须由同一原待办绑定；不可把另一会话/另一批准当本次。审批前无领域结果，接受/预检/草稿、原人工批准/实际结果分别投影。无新通用确认按钮，原显式安全配置仍可需要真实确认。
