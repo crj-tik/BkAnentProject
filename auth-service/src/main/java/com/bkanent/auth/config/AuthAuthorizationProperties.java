@@ -14,6 +14,10 @@ public class AuthAuthorizationProperties {
     private boolean enabled;
     // 独立房源送审派生默认关闭；业务角色与服务调用 ACL 都必须另外配置。
     private boolean studioListingSubmissionEnabled;
+    // 四类专项默认关闭，实际角色与签发ACL仍须单独配置。
+    private boolean studioScopedActionEnabled;
+    public boolean isStudioScopedActionEnabled(){return studioScopedActionEnabled;}
+    public void setStudioScopedActionEnabled(boolean enabled){studioScopedActionEnabled=enabled;}
     public boolean isStudioListingSubmissionEnabled() { return studioListingSubmissionEnabled; }
     public void setStudioListingSubmissionEnabled(boolean enabled) { studioListingSubmissionEnabled = enabled; }
     // 独立复盘委托仅在隔离联验显式打开，原HTTP不受影响。

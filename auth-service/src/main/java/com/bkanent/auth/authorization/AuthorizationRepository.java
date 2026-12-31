@@ -584,6 +584,31 @@ public final class AuthorizationRepository {
         });
     }
 
+    /** 原工作专账：同一个真实Run、Work只准一个确定命令，重放不扩大授权。 */
+    public boolean recordStudioScopedAction(long actor,String run,String work,String ingress,String parentTuple,String command){
+        requireExecutionId(run);requireExecutionId(work);requireExecutionDigest(ingress);requireExecutionDigest(parentTuple);requireExecutionDigest(command);
+        return withWriterLock(()->{
+            var parents=jdbc.queryForList("""
+                SELECT tuple_hash FROM auth_authorization_execution_binding
+                WHERE ingress_request_hash=? AND actor_id=? AND caller='agent-service' AND run_id=?
+                """,String.class,ingress,actor,run);
+            if(!parents.equals(List.of(parentTuple)))return false;
+            var commands=jdbc.queryForList("""
+                SELECT command_digest FROM auth_studio_scoped_action WHERE actor_id=? AND (work_id=? OR run_id=?)
+                """,String.class,actor,work,run);
+            if(!commands.isEmpty())return commands.equals(List.of(command));
+            return jdbc.update("""
+                INSERT INTO auth_studio_scoped_action(actor_id,run_id,work_id,ingress_hash,command_digest) VALUES(?,?,?,?,?)
+                """,actor,run,work,ingress,command)==1;
+        });
+    }
+    /** 只有 Auth 目录锁内的真实历史任职事件能确定原归属。 */
+    public StudioScopedDay studioScopedDay(long actor,long company,Instant original,Instant observed){
+        var result=new WorkStoreDayAttribution(this).read(actor,company,original,observed);
+        return new StudioScopedDay(new com.bkanent.common.authz.StudioScopedAction.DayStore(result.day().toString(),result.attributed(),result.current()),result.until());
+    }
+    public record StudioScopedDay(com.bkanent.common.authz.StudioScopedAction.DayStore proof,long until){}
+
     private static void requireExecutionDigest(String digest) {
         if (digest == null || !digest.matches("[a-f0-9]{64}")) {
             throw new IllegalArgumentException("Invalid execution binding digest");

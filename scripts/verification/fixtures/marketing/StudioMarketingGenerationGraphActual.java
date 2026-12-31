@@ -171,7 +171,9 @@ public final class StudioMarketingGenerationGraphActual {
         });
         var memory=mock(SupervisorMemoryLifecycle.class);doAnswer(i->{ToolLoopState s=i.getArgument(0);s.memoryMode="V2";s.memoryDeliveryAccepted=true;s.memoryStatus="LOADED";return null;}).when(memory).prepare(any());
         when(memory.applies(any())).thenReturn(true);when(memory.beforeModel(any(),anyString())).thenAnswer(i->((ToolLoopState)i.getArgument(0)).messages.stream().map(StoredModelMessage::message).toList());
+        boolean safety=Boolean.getBoolean("bk.v3.explicitSafety");
         var defaults=new SupervisorOrchestrationProperties();
+        if(safety)defaults.setApprovalCapabilities(Set.of("a2a:marketing-agent"));
         var graph=new SupervisorToolLoopGraph(catalog,supervisorModel,mock(SkillRegistry.class),store,f.f.mapper,defaults,events,new OfficialSupervisorGraphSchema(),new DatabaseCheckpointSaverFactory(checkpoint,f.f.mapper));
         graph.setMemory(memory);graph.setRagPolicy(transport);graph.setRagCredentials(lease);graph.setAuthorizationProperties(props);graph.setAuthorizationConsumer(verifier);
         graph.bindStudioV3ExecutableScope(new StudioV3RunScope(f.f.db,f.f.json));graph.bindStudioMarketingGeneration(execution);
@@ -201,9 +203,10 @@ public final class StudioMarketingGenerationGraphActual {
             }
             var original=scheduled.get();assertNotNull(original);String run=original.requestId(),session=original.sessionId(),work=receipt.get("workId").toString();
             assertEquals(run,receipt.get("runId"));assertEquals("NEW_WORK",receipt.get("intent"));
-            assertEquals(Boolean.TRUE,original.context().get("requireApproval")); // 未改默认策略
+            assertEquals(Boolean.TRUE,original.context().get("requireApproval")); // 原 V2 默认字段保留
             SupervisorTaskResponse waiting;
             try(var bound=lease.openLease(run,OWNER)){waiting=runner.execute(original);}
+            if(safety){
             assertEquals("WAITING_USER_APPROVAL",waiting.status(),waiting.toString());assertEquals(0,calls.get());assertEquals(0L,f.f.jdbc.queryForObject("SELECT COUNT(*) FROM task_artifact_memory",Long.class));noBusiness(f,marketing);
             var checkpointWaiting=actualCheckpoint.load(run).orElseThrow();var pending=checkpointWaiting.pendingApproval();assertNotNull(pending);
             assertEquals("WAITING_USER_APPROVAL",checkpointWaiting.workflowStatus().name());assertEquals(1,proposed.get());
@@ -230,6 +233,12 @@ public final class StudioMarketingGenerationGraphActual {
             assertNotNull(completed.latestApprovalDecision());assertEquals(ApprovalStatus.APPROVED,completed.latestApprovalDecision().status());
             assertEquals(pending.approvalId(),completed.latestApprovalDecision().approvalId());assertEquals(OWNER,completed.latestApprovalDecision().reviewerId());
             assertEquals(1L,f.f.jdbc.queryForObject("SELECT COUNT(*) FROM agent_workflow_approval_claim WHERE task_id=? AND approval_id=? AND decision_status='COMPLETED'",Long.class,run,pending.approvalId()));
+            }else{
+                assertEquals("COMPLETED",waiting.status(),waiting.toString());assertEquals(1,calls.get());
+                var completed=actualCheckpoint.load(run).orElseThrow();assertNull(completed.latestApprovalDecision());assertNull(completed.pendingApproval());
+                assertEquals(0L,f.f.jdbc.queryForObject("SELECT COUNT(*) FROM agent_workflow_approval_claim WHERE task_id=?",Long.class,run));
+                System.out.println("V3_GENERATION_REAL_GRAPH_NO_DEFAULT_APPROVAL: one real SDK call, no approval claim");
+            }
             assertEquals(1L,f.f.jdbc.queryForObject("SELECT COUNT(*) FROM agent_tool_invocation WHERE run_id=? AND capability_id='a2a:marketing-agent' AND status='COMPLETED'",Long.class,run));
             assertEquals(1L,f.f.jdbc.queryForObject("SELECT COUNT(*) FROM task_artifact_memory WHERE task_id=? AND session_id=? AND artifact_type='copy_draft' AND version_no=1",Long.class,run,session));
             var primary=realMemory.listByTaskId(run,session).stream().filter(a->"copy_draft".equals(a.meta().artifactType())).findFirst().orElseThrow();
@@ -243,7 +252,7 @@ public final class StudioMarketingGenerationGraphActual {
                 assertEquals(work,items.get(0).get("workId"));assertEquals(run,items.get(0).get("runId"));
             }
             verifyNoInteractions(oldTools,forbiddenGeneric);noBusiness(f,marketing);
-            System.out.println("V3_GENERATION_REAL_GRAPH_APPROVED_ONCE: original callback, real SDK/Memory, original WORK_RESULT, 0 draft approval application delivery");
+            System.out.println("V3_GENERATION_REAL_GRAPH_"+(safety?"EXPLICIT_SAFETY_APPROVED_ONCE":"DIRECT_WITHOUT_DEFAULT_APPROVAL")+": real SDK/Memory, original WORK_RESULT, 0 draft approval application delivery");
         }finally{runner.close();graph.close();}
     }
     public static void main(String[] args)throws Exception{

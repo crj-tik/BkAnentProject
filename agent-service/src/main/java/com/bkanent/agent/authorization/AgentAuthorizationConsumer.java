@@ -48,7 +48,8 @@ public final class AgentAuthorizationConsumer {
         monitor.registry().register(session);
         // 仅此两条显式委托入口保留不可用于登录的摘要，不改变其他执行的凭证处理。
         String scopedReviewDigest = "POST".equals(method) && path != null
-                && path.matches("/agent/studio/v1/works/[^/]+/review-plans/[^/]+/(prepare|confirm)")
+                && (path.matches("/agent/studio/v1/works/[^/]+/review-plans/[^/]+/(prepare|confirm)")
+                    || path.matches("/agent/studio/v3/conversations/[A-Za-z0-9._:-]{1,128}/messages"))
                 ? AuthzCanonicalHash.credentialDigest(token) : null;
         var entry = new AgentAuthorizationScope.Entry(response,binding,session,scopedReviewDigest);
         entry.registrationRelease(monitor.registry()::unregister);

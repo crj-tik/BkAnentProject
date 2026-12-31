@@ -258,6 +258,65 @@ public class AuthAuthorizationRpcServiceImpl implements AuthAuthorizationRpcServ
     }
 
     @Override
+    public StudioScopedAction.Grant bindStudioScopedAction(StudioScopedAction.Command c,StudioScopedAction.Delegation parent,
+            ExecutionBinding child,RequestBinding ingress,String credentialDigest,CallerProof proof){
+        require(properties.isStudioScopedActionEnabled(),AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+        require(c!=null&&parent!=null&&child!=null&&ingress!=null&&credentialDigest!=null&&proof!=null,AuthzErrorCode.AUTHENTICATION_REQUIRED);
+        try{
+            var op=c.action();var gateway=parent.ingress();var original=parent.execution();
+            String callerHash=StudioScopedAction.bindingHash(c,parent,child,ingress,credentialDigest);
+            var caller=verifyProof(proof,StudioScopedAction.AGENT,AUTH_AUDIENCE,StudioScopedAction.BIND_RPC,child.requestId(),callerHash,child.nonce(),clock.instant());
+            require(caller.getAudiences().contains(StudioScopedAction.AGENT)&&caller.getPermissionCodes().containsAll(op.permissions())
+                &&!authorityKeys.containsValue(ServiceIdentityCrypto.decodePublicKey(caller.getPublicKey())),AuthzErrorCode.PERMISSION_DENIED);
+            // 必须是当前原 V3 /messages 与首次执行，不能用审批或其他路径代替原办理指令。
+            require(parent.issuerProof()==null&&StudioScopedAction.AGENT.equals(original.callerService())
+                &&"gateway".equals(ingress.callerService())&&StudioScopedAction.AGENT.equals(ingress.audience())
+                &&"POST".equals(ingress.method())&&ingress.targetPath().matches("/agent/studio/v3/conversations/[A-Za-z0-9._:-]{1,128}/messages")
+                &&ingress.query().isEmpty()&&ingress.runId()==null&&ingress.sessionId()==null
+                &&gateway.context().requestHash().equals(AuthzCanonicalHash.resolveRequestHashFromDigest(credentialDigest,ingress))
+                &&original.callerService().equals(child.callerService())&&original.actorId().equals(child.actorId())
+                &&original.runId().equals(child.runId())&&original.sessionId().equals(child.sessionId())
+                &&c.runId().equals(original.runId())&&c.sessionId().equals(original.sessionId())
+                &&c.authHash().equals(AuthzCanonicalHash.signedResponseHash(gateway))&&!original.executionHash().equals(child.executionHash())
+                &&c.digest().equals(child.executionHash())&&original.operations().equals(gateway.context().allowedOperations())
+                &&original.operations().containsAll(op.permissions())&&op.permissions().equals(child.operations())
+                &&!original.requestId().equals(child.requestId())&&!original.nonce().equals(child.nonce()),AuthzErrorCode.PERMISSION_DENIED);
+            return repository.withWriterLock(()->{
+                var at=clock.instant();AuthzSignature.verifyExecutionBindingResponse(gateway,original,parent.bound(),authorityKeys,at);
+                AuthzSignature.verifyExecutionBinding(gateway,child,authorityKeys,at);
+                var ctx=parent.bound().context();long actor=Long.parseLong(ctx.actorId());var facts=load(actor,at);requireCurrent(facts);
+                require(facts.roleOnlyMode()&&facts.permissionRevision()==ctx.permissionRevision()&&facts.credentialEpoch()==ctx.credentialEpoch()
+                    &&AuthzCanonicalHash.snapshotHash(snapshot(facts)).equals(ctx.permissionHash())&&op.permissions().stream().allMatch(permission->facts.hasPermission(permission,at))
+                    &&ctx.companyId()!=null&&ctx.companyId()>0,AuthzErrorCode.PERMISSION_DENIED);
+                if(op.requiresBroker())require(ctx.businessIdentities().getOrDefault("BROKER",0L)>0&&ctx.orgStoreId()!=null
+                    &&repository.hasUniqueCurrentStore(actor,ctx.companyId(),ctx.orgStoreId(),at),AuthzErrorCode.PERMISSION_DENIED);
+                // 原读取前提照常核验，不转授给下游写入口。
+                if(Set.of(StudioScopedAction.Action.SIGNING_PRECHECK,StudioScopedAction.Action.SIGNING_DRAFT,StudioScopedAction.Action.VIEWING_FORMAL_BOOK,StudioScopedAction.Action.VIEWING_TEMPORARY_BOOK).contains(op))
+                    require(java.util.stream.Stream.of("customer.read","customer.read.all").anyMatch(x->original.operations().contains(x)&&facts.hasPermission(x,at)),AuthzErrorCode.PERMISSION_DENIED);
+                if(op==StudioScopedAction.Action.VIEWING_FORMAL_BOOK||op==StudioScopedAction.Action.VIEWING_TEMPORARY_BOOK)
+                    require(java.util.stream.Stream.of("listing.read","listing.read.all").anyMatch(x->original.operations().contains(x)&&facts.hasPermission(x,at))
+                        &&original.operations().contains("listing.viewing.appointment.read.own")&&facts.hasPermission("listing.viewing.appointment.read.own",at),AuthzErrorCode.PERMISSION_DENIED);
+                long until=Math.min(parent.deadline(),Math.min(child.expiresAtEpochSecond(),Math.min(proof.expiresAtEpochSecond(),ingress.expiresAtEpochSecond())));
+                if(deadline(facts)!=null)until=Math.min(until,deadline(facts));
+                StudioScopedAction.DayStore dayStore=null;
+                if(op.requiresDayStore()){
+                    var d=repository.studioScopedDay(actor,ctx.companyId(),Instant.ofEpochSecond(ingress.issuedAtEpochSecond()),at);
+                    dayStore=d.proof();until=Math.min(until,Math.min(d.until(),at.plusSeconds(5).getEpochSecond()));
+                    require(Long.valueOf(dayStore.current().business()).equals(ctx.businessIdentities().get("STORE"))&&Long.valueOf(dayStore.current().organization()).equals(ctx.orgStoreId()),AuthzErrorCode.PERMISSION_DENIED);
+                }
+                require(at.getEpochSecond()<until,AuthzErrorCode.EXPIRED);
+                require(repository.recordStudioScopedAction(actor,original.runId(),c.workId(),original.ingressRequestHash(),
+                    AuthzCanonicalHash.executionBindingTupleHash(gateway,original),c.digest()),AuthzErrorCode.CONTEXT_CONFLICT);
+                var bound=response(facts,child.operations(),child.callerService(),child.requestId(),child.runId(),child.sessionId(),child.policyDigest(),
+                    AuthzCanonicalHash.executionBindingRequestHash(gateway,child),child.nonce(),at,until,ctx.runHardDeadlineEpochSecond());
+                var done=clock.instant();verifyProof(proof,StudioScopedAction.AGENT,AUTH_AUDIENCE,StudioScopedAction.BIND_RPC,child.requestId(),callerHash,child.nonce(),done);
+                consume(proof,done);var grant=StudioScopedAction.issue(c,gateway,child,bound,done,until,properties.getResponseKeyId(),signingKey,dayStore,ingress.bodyHash());
+                new StudioScopedAction.Delegation(gateway,child,bound,grant.issuerProof()).verify(c,authorityKeys,clock.instant());return grant;
+            });
+        }catch(AuthzException failure){throw failure;}catch(RuntimeException unavailable){throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);}
+    }
+
+    @Override
     public AuthzResponse refreshAuthorization(String token, AuthorizationContext original,
                                               RequestBinding binding, CallerProof proof) {
         try {

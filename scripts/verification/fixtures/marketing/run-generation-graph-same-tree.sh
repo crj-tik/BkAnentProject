@@ -38,7 +38,7 @@ quote=lambda x:'"'+str(x).replace('\\','\\\\').replace('"','\\"')+'"'
 (out/'javac.args').write_text('\n'.join(map(quote,['-encoding','UTF-8','-parameters','-proc:none','-cp',base,'-d',overlay,*sources])))
 agent=next(p for name,p in jars.items() if name.startswith('byte-buddy-agent-'))
 work=out/'worktree';shutil.copytree(r/'sql',work/'sql');(work/'agent-service'/'target').mkdir(parents=True)
-(out/'java.args').write_text('\n'.join(map(quote,['-Xmx1100m','-XX:ActiveProcessorCount=3','-javaagent:'+str(agent),'-Dmaven.multiModuleProjectDirectory='+str(work),'-cp',str(overlay)+os.pathsep+base,'com.bkanent.agent.studio.StudioMarketingGenerationGraphActual'])))
+(out/'java.args').write_text('\n'.join(map(quote,['-Xmx1100m','-XX:ActiveProcessorCount=3','-javaagent:'+str(agent),'-Dmaven.multiModuleProjectDirectory='+str(work),'-Dbk.v3.explicitSafety='+os.environ.get('BK_V3_EXPLICIT_SAFETY','false'),'-cp',str(overlay)+os.pathsep+base,'com.bkanent.agent.studio.StudioMarketingGenerationGraphActual'])))
 PY
 printf 'same-tree graph candidate: %s\n' "$(git -C "$repo" rev-parse HEAD)"
 "${JAVA_HOME:+$JAVA_HOME/bin/}javac" -J-XX:ActiveProcessorCount=2 "@$private/javac.args"

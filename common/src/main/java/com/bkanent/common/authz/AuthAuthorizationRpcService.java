@@ -26,6 +26,11 @@ public interface AuthAuthorizationRpcService {
         throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
     }
 
+    /** 仅已受理 V3 原工作精确受限业务命令；服务 ACL、现授权和原执行均须核实。 */
+    default StudioScopedAction.Grant bindStudioScopedAction(StudioScopedAction.Command command, StudioScopedAction.Delegation parent, ExecutionBinding child, RequestBinding original, String credentialDigest, CallerProof proof) {
+        throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+    }
+
     /**
      * Refreshes a still-valid run with real access credentials, never a new audience, scope or deadline.
      * Caller signs REFRESH_AUTHORIZATION over refreshRequestHash(token, originalContext, binding).
