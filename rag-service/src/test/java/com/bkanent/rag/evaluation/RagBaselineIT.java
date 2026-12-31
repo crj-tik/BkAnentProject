@@ -37,7 +37,7 @@ class RagBaselineIT {
             throw new IllegalArgumentException("未开放异常样本窗口");
         }
         if (step == Step.RETURN && (!"true".equals(env.get("T05_ALLOW_SEARCH"))
-                || !Set.of("legacy", "versioned").contains(env.getOrDefault("T05_AUTH_MODE", ""))
+                || !"versioned".equals(env.getOrDefault("T05_AUTH_MODE", ""))
                 || !env.getOrDefault("T05_CONDITIONS", "").matches("[0-9a-f]{64}"))) {
             throw new IllegalArgumentException("缺少检索许可、授权模式或运行摘要");
         }
@@ -87,6 +87,7 @@ class RagBaselineIT {
             if (actor <= 0) throw new IllegalArgumentException("无效测试身份");
             var authKey = new RagSigningKey(required("AUTH_RAG_RPC_RESPONSE_KEY_ID"), "auth-service", null,
                     Set.of(RagOperation.RESOLVE_PRINCIPAL_RESPONSE), secret("AUTH_RAG_RPC_RESPONSE_SECRET"));
+            if (!"versioned".equals(env.get("T05_AUTH_MODE"))) throw new IllegalArgumentException("RAG requires versioned authorization");
             reader = new RagBaselineClient.Reader(connect(RagPrincipalRpcService.class, port("T05_AUTH_PORT"), app),
                     connect(RagRetrievalRpcService.class, rag, app), authKey,
                     new RagCredentialContext(required("T05_BROKER_TOKEN")), actor, "versioned".equals(env.get("T05_AUTH_MODE")));

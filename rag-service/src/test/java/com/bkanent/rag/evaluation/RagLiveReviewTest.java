@@ -44,10 +44,10 @@ class RagLiveReviewTest {
         for (var c : Component.values()) meters.put(c, METER);
         var proofs = new EnumMap<Stage, String>(Stage.class);
         for (var stage : Stage.values()) proofs.put(stage, DIGEST);
-        for (String auth : List.of("legacy", "versioned")) {
+        for (String auth : List.of("versioned")) {
             for (int n : List.of(1, 2)) {
                 String run = auth + "-" + n;
-                String conditions = auth.equals("legacy") ? ENV : EXEC;
+                String conditions = EXEC;
                 var traces = new ArrayList<Trace>();
                 var outcomes = new ArrayList<Outcome>();
                 for (var query : queries) {
@@ -89,7 +89,7 @@ class RagLiveReviewTest {
     }
 
     @Test
-    void allFourStagesBothAuthorizationsAndEveryWatermarkAreRequired(@TempDir Path work) throws Exception {
+    void allFourStagesAndEveryWatermarkAreRequired(@TempDir Path work) throws Exception {
         assertEquals(110, loaded.stream().filter(s -> s.es() != null && s.milvus() != null).count());
         assertEquals(80, loaded.stream().filter(State::visible).count());
         assertEquals(5, loaded.stream().filter(s -> s.milvus() != null && s.es().revision() == 2
@@ -97,7 +97,7 @@ class RagLiveReviewTest {
         var file = work.resolve("synthetic.json");
         JSON.writeValue(file.toFile(), sample());
         var summary = review.review(read(file), ENV, EXEC);
-        assertEquals(2, summary.size());
+        assertEquals(1, summary.size());
         for (var row : summary.values()) {
             assertEquals(8, row.size());
             assertEquals(240, row.get(Component.AUTH).samples());
@@ -110,7 +110,7 @@ class RagLiveReviewTest {
     @Test
     void rejectsCopiedRunsUnobservedStagesAndWrongProvenance() {
         var first = rounds.get(0);
-        var duplicate = List.of(first, first, rounds.get(2), rounds.get(3));
+        var duplicate = List.of(first, first);
         rejects(duplicate, "runId");
         var stages = new EnumMap<>(first.stages());
         stages.remove(Stage.DOMAIN);
@@ -196,12 +196,12 @@ class RagLiveReviewTest {
 
     @Test
     void rejectsUnexecutedCompatibilityAndUnauthorizedRerankInputs() {
-        for (var incomplete : List.of(cases.subList(0, 52), Collections.nCopies(53, cases.get(0)))) {
+        for (var incomplete : List.of(cases.subList(0, 40), Collections.nCopies(41, cases.get(0)))) {
             assertThrows(IllegalArgumentException.class, () -> review.review(new Snapshot("T05-LIVE", BASE, ENV, EXEC,
                     loaded, rounds, incomplete, permits), ENV, EXEC));
         }
         assertThrows(IllegalArgumentException.class, () -> review.review(new Snapshot("T05-LIVE", BASE, ENV, EXEC,
-                loaded, rounds, cases, permits.subList(0, 15)), ENV, EXEC));
+                loaded, rounds, cases, permits.subList(0, 7)), ENV, EXEC));
         for (var permit : permits) {
             var bad = new Permit(permit.authorization(), permit.scenario(), permit.policy(), PRIVATE, "REAL",
                     permit.requestSha(), permit.requestSha(), permit.pool(), permit.permitted(), List.of(EXEC),

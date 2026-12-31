@@ -134,7 +134,7 @@ public class MemoryRagSearchFacade {
 
     private RagSearchResponse call(RagSearchRequest request, AuthRagPrincipal principal, RagCredentialContext credentials) {
         try {
-            RagCredentialContext retrievalCredentials = principal.versionedAuthorization() ? null : credentials;
+            RagCredentialContext retrievalCredentials = null;
             var result = retrieval.search(request, security.searchAuthentication(request, principal, retrievalCredentials),
                     retrievalCredentials, security.scope(request, principal));
             if (result == null || !request.requestId().equals(result.requestId()) || !request.spaceId().equals(result.spaceId()) || result.candidates().size() > request.candidateLimit()) throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);

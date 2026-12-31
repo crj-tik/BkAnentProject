@@ -107,7 +107,6 @@ memory:
       max-token-budget: ${MEMORY_V2_EXPERIENCE_MAX_TOKEN_BUDGET:2048}
       half-life-days: ${MEMORY_V2_EXPERIENCE_HALF_LIFE_DAYS:180}
   rag:
-    versioned-authorization-required: ${MEMORY_RAG_VERSIONED_AUTHORIZATION_REQUIRED:false}
     key-id: memory-current
     signing-secret: ${MEMORY_RAG_RPC_SECRET:}
     auth-key-id: ${AUTH_RAG_RPC_RESPONSE_KEY_ID:auth-current}
@@ -117,8 +116,6 @@ memory:
         caller-service: agent-service
         secret: ${AGENT_RAG_RPC_SECRET:}
     policy-version: memory-v1
-    constraint-read-roles: [ADMIN, BROKER]
-    constraint-admin-roles: [ADMIN]
     # LR-43: deploy only the exact verified scoringVersion; missing registration fails closed.
     semantic-scoring-versions: ${MEMORY_RAG_SEMANTIC_SCORING_VERSIONS:}
     dispatcher-enabled: ${MEMORY_RAG_DISPATCHER_ENABLED:false}

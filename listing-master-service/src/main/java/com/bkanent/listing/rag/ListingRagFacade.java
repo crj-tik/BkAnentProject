@@ -58,7 +58,7 @@ public class ListingRagFacade {
             usedBudget += request.recall().keywordCandidates() + request.recall().vectorCandidates();
             if (usedBudget > totalBudget) { break; }
             RagAuthorizationScope scope = grants.scope(principal, request);
-            RagCredentialContext retrievalCredentials = principal.versionedAuthorization() ? null : credentials;
+            RagCredentialContext retrievalCredentials = null;
             try {
                 response = provider.search(request, identity.sign("rag-service", RagOperation.SEARCH, request.requestId(),
                         RagCanonicalHash.requestHash(request), RagActorMode.USER, String.valueOf(principal.userId()), retrievalCredentials),

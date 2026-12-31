@@ -52,14 +52,11 @@ public class ListingRagIdentity {
                         Set.of(RagOperation.RESOLVE_PRINCIPAL_RESPONSE), bytes(properties.getAuthResponseSecret())), Instant.now());
         if (principal.attestation().actorMode() != RagActorMode.USER
                 || !String.valueOf(principal.userId()).equals(principal.attestation().actorId())
-                || !principal.accountActive() || !principal.versionedAuthorization() && !principal.roleActive()) {
+                || !principal.accountActive() || !principal.versionedAuthorization()) {
             throw new RagException(RagErrorCode.FORBIDDEN);
         }
         if (principal.expiresAtEpochSecond() <= Instant.now().getEpochSecond()) {
             throw new RagException(RagErrorCode.AUTHENTICATION_EXPIRED);
-        }
-        if (properties.isVersionedAuthorizationRequired() && !principal.versionedAuthorization()) {
-            throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
         }
         requireCurrent(principal);
         return principal;
@@ -72,8 +69,9 @@ public class ListingRagIdentity {
             return scopedPrincipal();
         }
         AuthRagPrincipal p = resolve(credentials);
-        if (p.versionedAuthorization() ? !p.hasPermission("listing.read")
-                : !properties.getReadRoleCodes().contains(p.roleCode())) { throw new RagException(RagErrorCode.FORBIDDEN); }
+        if (!p.versionedAuthorization() || !p.hasPermission("listing.read")) {
+            throw new RagException(RagErrorCode.FORBIDDEN);
+        }
         return p;
     }
     public AuthRagPrincipal requireAdmin(RagCredentialContext credentials) {
@@ -82,8 +80,7 @@ public class ListingRagIdentity {
             return scopedPrincipal();
         }
         AuthRagPrincipal p = resolve(credentials);
-        if (p.versionedAuthorization() ? !p.hasPermission("agent.vector-store.manage")
-                : !"ADMIN".equals(p.roleCode()) || !properties.getAdminRoleCodes().contains(p.roleCode())) {
+        if (!p.versionedAuthorization() || !p.hasPermission("agent.vector-store.manage")) {
             throw new RagException(RagErrorCode.FORBIDDEN);
         }
         return p;
@@ -105,20 +102,17 @@ public class ListingRagIdentity {
     }
     public static void requireCurrent(AuthRagPrincipal principal) {
         if (principal == null || principal.userId() == null || principal.userId() <= 0
-                || !principal.accountActive() || !principal.versionedAuthorization() && !principal.roleActive()) {
+                || !principal.accountActive() || !principal.versionedAuthorization()) {
             throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
         }
         if (principal.expiresAtEpochSecond() <= Instant.now().getEpochSecond()) {
             throw new RagException(RagErrorCode.AUTHENTICATION_EXPIRED);
         }
-        if (!principal.versionedAuthorization() && !"ADMIN".equals(principal.roleCode()) && !"BROKER".equals(principal.roleCode())) {
-            throw new RagException(RagErrorCode.FORBIDDEN);
-        }
     }
     /** 保留现有签名范围的编码，全量读取身份与候选的在售条件相互独立。 */
     public static boolean activeOnly(AuthRagPrincipal principal) {
         requireCurrent(principal);
-        return principal.versionedAuthorization() ? !principal.hasPermission("listing.read.all") : !"ADMIN".equals(principal.roleCode());
+        return !principal.hasPermission("listing.read.all");
     }
     public static boolean canRead(AuthRagPrincipal principal, ListingEntity entity) {
         if (entity == null || !Integer.valueOf(0).equals(entity.getDeleted())) return false;

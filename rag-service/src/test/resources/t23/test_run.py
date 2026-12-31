@@ -28,8 +28,8 @@ class GateTest(unittest.TestCase):
 
     def test_rehearsal_only_accepts_full_evidence_and_does_not_issue_release(self):
         decision = self.check([bundle()], "WOULD_ALLOW_T24")
-        self.assertEqual({"legacy", "versioned"}, set(decision["quality"]))
-        self.assertGreater(decision["quality"]["legacy"]["lower95"], 0)
+        self.assertEqual({"versioned"}, set(decision["quality"]))
+        self.assertGreater(decision["quality"]["versioned"]["lower95"], 0)
         self.assertEqual(decision, self.check([bundle()], "WOULD_ALLOW_T24"))
 
     def test_missing_duplicate_order_round_and_identity_mismatches(self):
@@ -59,8 +59,8 @@ class GateTest(unittest.TestCase):
             del b["reports"][index]["results"]["versioned"]
             self.check([b], "BLOCKED")
         b = bundle()
-        b["reports"][0]["results"]["legacy"]["skipped"] = 1
-        self.check([b], "CORRECT_ONCE", "T20_EXECUTION_legacy")
+        b["reports"][0]["results"]["versioned"]["skipped"] = 1
+        self.check([b], "CORRECT_ONCE", "T20_EXECUTION_versioned")
 
     def test_shared_environment_requires_restoration_and_nonoverlap(self):
         for key, value in (("restored", False), ("isolated", False), ("contended", True), ("after", "c"*64)):
@@ -81,46 +81,46 @@ class GateTest(unittest.TestCase):
             b["reports"][0]["results"]["versioned"]["violations"][key] = 1
             self.check([b], "CORRECT_ONCE", "T20_HARD_VIOLATION_versioned")
         b = bundle()
-        b["reports"][0]["results"]["legacy"]["permitBeforeRerank"] = False
+        b["reports"][0]["results"]["versioned"]["permitBeforeRerank"] = False
         b["request"]["withinScope"] = False
-        self.check([b], "STOP", "T20_permitBeforeRerank_legacy")
+        self.check([b], "STOP", "T20_permitBeforeRerank_versioned")
 
     def test_quality_needs_positive_lower_bound_and_both_target_groups(self):
         b = bundle()
-        groups = b["reports"][1]["results"]["legacy"]["groups"]
+        groups = b["reports"][1]["results"]["versioned"]["groups"]
         for name in ("same", "independent"):
             for i, row in enumerate(groups[name]["families"]):
                 row["F"] = 2 if i == 0 else 1
-        result = self.check([b], "CORRECT_ONCE", "T21_CI_LOWER_legacy")
-        self.assertNotIn("T21_GAIN_legacy", result["reasons"])
+        result = self.check([b], "CORRECT_ONCE", "T21_CI_LOWER_versioned")
+        self.assertNotIn("T21_GAIN_versioned", result["reasons"])
         groups["same"]["families"][0]["F"] = 0
-        result = self.check([b], "CORRECT_ONCE", "T21_same_LOSS_legacy")
-        self.assertIn("T21_GAIN_legacy", result["reasons"])
+        result = self.check([b], "CORRECT_ONCE", "T21_same_LOSS_versioned")
+        self.assertIn("T21_GAIN_versioned", result["reasons"])
         groups["same"]["families"].pop()
         self.check([b], "BLOCKED", "T21_DENOMINATOR")
 
     def test_rank_tolerance_ceiling_and_dropped_samples(self):
         b = bundle()
-        groups = b["reports"][1]["results"]["legacy"]["groups"]
+        groups = b["reports"][1]["results"]["versioned"]["groups"]
         groups["filter"]["recall5"]["F"] = .789999
-        self.check([b], "CORRECT_ONCE", "T21_filter_recall5_legacy")
+        self.check([b], "CORRECT_ONCE", "T21_filter_recall5_versioned")
         for name in ("same", "independent"):
             for row in groups[name]["families"]:
                 row.update(A=2, F=2)
-        self.check([b], "STOP", "T21_CEILING_legacy")
+        self.check([b], "STOP", "T21_CEILING_versioned")
         groups["same"]["failed"] = 1
         self.check([b], "BLOCKED")
 
     def test_latency_budgets_timeouts_and_failures(self):
         self.check(scenario("correct"), "CORRECT_ONCE", "T22_memory_p99Ns_versioned")
         b = bundle()
-        metrics = b["reports"][2]["results"]["legacy"]
+        metrics = b["reports"][2]["results"]["versioned"]
         metrics["used"]["sql"] += 1
         metrics["listing"]["F"].update(errors=1, timeouts=1, p95Ns=11001)
         metrics["faults"]["permit"] = False
         decision = self.check([b], "CORRECT_ONCE")
         for reason in ("BUDGET_sql", "listing_timeouts", "listing_errors", "listing_p95Ns", "permit"):
-            self.assertIn("T22_" + reason + "_legacy", decision["reasons"])
+            self.assertIn("T22_" + reason + "_versioned", decision["reasons"])
         metrics["memory"]["rounds"][0] = 99
         self.check([b], "BLOCKED", "T22_LOAD_INCOMPLETE")
 

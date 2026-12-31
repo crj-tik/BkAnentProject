@@ -23,12 +23,11 @@ public final class RagScopeSigner {
                               RagOperation operation, String requestHash, String ownerDomain,
                               String policyVersion, Instant now) {
         RagSignatureSupport.authenticate(scope != null && key != null && scope.contractVersion() == RagContract.VERSION);
+        RagSignatureSupport.authenticate(scope.versionedAuthorization());
         RagSignatureSupport.equal(key.keyId(), scope.keyId());
         RagSignatureSupport.equal(key.callerService(), scope.issuerService());
         RagSignatureSupport.verify(RagCanonicalHash.scopeBytes(scope), scope.signature(), key.secret());
-        if (scope.versionedAuthorization()) {
-            RagSignatureSupport.authorize((scope.authPrincipal() == null) != (scope.authorizationContext() == null));
-        }
+        RagSignatureSupport.authorize((scope.authPrincipal() == null) != (scope.authorizationContext() == null));
         // Trust only the registered ownerDomain of the managed key, never a consumer's assertion.
         RagSignatureSupport.authorize(ownerDomain != null && Objects.equals(ownerDomain, key.ownerDomain())
                 && Objects.equals(ownerDomain, scope.ownerDomain()) && key.allowedOperations().contains(operation));

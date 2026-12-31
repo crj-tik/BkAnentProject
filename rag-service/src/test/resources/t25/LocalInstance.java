@@ -141,8 +141,8 @@ final class LocalInstance implements AutoCloseable {
         }
     }
 
-    RagBaselineClient client(boolean versioned) {
-        return caller.client(fixture, ledger, service, versioned, 7);
+    RagBaselineClient client() {
+        return caller.client(fixture, ledger, service, true, 7);
     }
 
     private RagSearchRequest request() {
@@ -152,50 +152,46 @@ final class LocalInstance implements AutoCloseable {
 
     int ranks() { return ranks.get(); }
 
-    RagSearchResponse search(boolean versioned) {
-        return client(versioned).search(request());
+    RagSearchResponse search() {
+        return client().search(request());
     }
 
-    Map<String, Object> dualAuth() throws Exception {
-        var results = new TreeMap<String, Object>();
-        for (boolean versioned : List.of(false, true)) {
-            calls.values().forEach(List::clear);
-            int before = ranks();
-            var response = search(versioned);
-            assertEquals(enhanced ? "listing-gap-v1" : "rrf-v1", response.strategyVersion());
-            assertEquals(RagSearchMode.HYBRID_RERANK, response.effectiveMode());
-            assertTrue(response.failedStages().isEmpty());
-            assertFalse(response.degraded());
-            assertFalse(response.candidates().isEmpty());
-            var keywords = calls.get(RagRecallMode.KEYWORD);
-            assertEquals(keywords, calls.get(RagRecallMode.VECTOR));
-            assertEquals(sample.query(), keywords.get(0));
-            // 冻结样本 dev-same-11 有三项需求，首轮四个分支后应恰好追加一次补检。
-            assertEquals(enhanced ? 5 : 1, keywords.size());
-            assertEquals(1, ranks() - before);
-            int branches = keywords.size();
-            String hash = digest(JSON.writeValueAsBytes(response.candidates()));
-            // 先拒绝错绑主体，再在已执行检索之后使调用方的第二次身份复核失效。
-            var wrong = caller.client(fixture, ledger, service, versioned, 8);
-            assertEquals(RagErrorCode.FORBIDDEN, assertThrows(RagException.class, () -> wrong.search(request())).code());
-            assertEquals(1, ranks() - before);
-            for (var route : calls.values()) assertEquals(branches, route.size());
-            revokeAtReturn(versioned);
-            assertEquals(2, ranks() - before);
-            for (var route : calls.values()) assertEquals(branches * 2, route.size());
-            results.put(versioned ? "versioned" : "legacy", Map.of("strategy", response.strategyVersion(),
-                    "branchesPerRoute", branches, "orderedCandidates", hash, "rejectedBeforeAndAfter", true));
-        }
-        return results;
+    Map<String, Object> currentAuthorization() throws Exception {
+        calls.values().forEach(List::clear);
+        int before = ranks();
+        var response = search();
+        assertEquals(enhanced ? "listing-gap-v1" : "rrf-v1", response.strategyVersion());
+        assertEquals(RagSearchMode.HYBRID_RERANK, response.effectiveMode());
+        assertTrue(response.failedStages().isEmpty());
+        assertFalse(response.degraded());
+        assertFalse(response.candidates().isEmpty());
+        var keywords = calls.get(RagRecallMode.KEYWORD);
+        assertEquals(keywords, calls.get(RagRecallMode.VECTOR));
+        assertEquals(sample.query(), keywords.get(0));
+        // 冻结样本 dev-same-11 有三项需求，首轮四个分支后应恰好追加一次补检。
+        assertEquals(enhanced ? 5 : 1, keywords.size());
+        assertEquals(1, ranks() - before);
+        int branches = keywords.size();
+        String hash = digest(JSON.writeValueAsBytes(response.candidates()));
+        // 先拒绝错绑主体，再在已执行检索之后使调用方的第二次身份复核失效。
+        var wrong = caller.client(fixture, ledger, service, true, 8);
+        assertEquals(RagErrorCode.FORBIDDEN, assertThrows(RagException.class, () -> wrong.search(request())).code());
+        assertEquals(1, ranks() - before);
+        for (var route : calls.values()) assertEquals(branches, route.size());
+        revokeAtReturn();
+        assertEquals(2, ranks() - before);
+        for (var route : calls.values()) assertEquals(branches * 2, route.size());
+        return Map.of("versioned", Map.of("strategy", response.strategyVersion(),
+                "branchesPerRoute", branches, "orderedCandidates", hash, "rejectedBeforeAndAfter", true));
     }
 
-    private void revokeAtReturn(boolean versioned) {
-        var reader = (RagBaselineClient.Reader) Objects.requireNonNull(ReflectionTestUtils.getField(client(versioned), "reader"));
+    private void revokeAtReturn() {
+        var reader = (RagBaselineClient.Reader) Objects.requireNonNull(ReflectionTestUtils.getField(client(), "reader"));
         var checks = new AtomicInteger();
         var expired = new RagBaselineClient.Reader((token, signature) -> {
             if (checks.incrementAndGet() == 2) throw new RagException(RagErrorCode.FORBIDDEN);
             return reader.auth().resolveRagPrincipal(token, signature);
-        }, reader.search(), reader.authKey(), reader.credentials(), reader.actor(), versioned);
+        }, reader.search(), reader.authKey(), reader.credentials(), reader.actor(), true);
         var client = new RagBaselineClient(null, "listing-current",
                 com.bkanent.rag.config.RagSecurityProperties.bytes(caller.key), expired);
         assertEquals(RagErrorCode.FORBIDDEN, assertThrows(RagException.class, () -> client.search(request())).code());

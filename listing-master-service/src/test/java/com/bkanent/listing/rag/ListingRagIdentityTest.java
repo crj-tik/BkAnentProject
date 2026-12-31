@@ -42,14 +42,18 @@ class ListingRagIdentityTest {
     }
     static AuthRagPrincipal response(RagCredentialContext credentials, RagAuthEnvelope request, String role, boolean active) {
         long now = Instant.now().getEpochSecond();
-        AuthRagPrincipal base = new AuthRagPrincipal(7L, role, active, true, now + 3600);
+        boolean admin = "ADMIN".equals(role);
+        List<String> permissions = admin
+                ? List.of("listing.read", "listing.read.all", "agent.vector-store.manage") : List.of("listing.read");
+        AuthRagPrincipal base = new AuthRagPrincipal(7L, role, active, true, now + 3600,
+                AuthRagPrincipal.VERSIONED_AUTHORIZATION_VERSION, 17, 4, admin, List.of(role), permissions, null);
         RagAuthEnvelope proof = RagRequestSigner.sign(new RagAuthEnvelope(1, "auth-response-current", "listing-master-service",
                 "auth-service", RagOperation.RESOLVE_PRINCIPAL_RESPONSE, request.requestId(), RagCanonicalHash.principalHash(base),
                 RagActorMode.USER, "7", now, now + 60, RagCanonicalHash.credentialDigest(credentials), null), AUTH.getBytes(StandardCharsets.UTF_8));
-        return new AuthRagPrincipal(base.userId(), base.roleCode(), base.accountActive(), base.roleActive(), base.expiresAtEpochSecond(), proof);
+        return base.withAttestation(proof);
     }
     @Test void requestUsesIndependentDomainKeyAndCredentialHashAndRealRole() {
-        var p = properties(); p.setReadRoleCodes(Set.of("BROKER"));
+        var p = properties();
         var factory = new StaticListableBeanFactory();
         factory.addBean("auth", (RagPrincipalRpcService) (credentials, request) -> {
             assertEquals("listing-master-service", request.callerService());
@@ -220,7 +224,6 @@ class ListingRagIdentityTest {
         RagErrorCode principalFailure;
 
         WiringFixture() throws Exception {
-            properties.setReadRoleCodes(Set.of("BROKER"));
             var source = new JdbcDataSource();
             source.setURL("jdbc:h2:mem:" + UUID.randomUUID() + ";MODE=MySQL;DB_CLOSE_DELAY=-1");
             jdbc = new JdbcTemplate(source);

@@ -12,9 +12,8 @@ DIGEST = "a" * 64
 
 
 def auth(enabled=False):
-    return {mode: dict(strategy="listing-gap-v1" if enabled else "rrf-v1", branchesPerRoute=5 if enabled else 1,
-                       orderedCandidates="b" * 64 if enabled else DIGEST, rejectedBeforeAndAfter=True)
-            for mode in ("legacy", "versioned")}
+    return {"versioned": dict(strategy="listing-gap-v1" if enabled else "rrf-v1", branchesPerRoute=5 if enabled else 1,
+                              orderedCandidates="b" * 64 if enabled else DIGEST, rejectedBeforeAndAfter=True)}
 
 
 def index(n, applied):
@@ -28,8 +27,7 @@ class RollbackTest(unittest.TestCase):
         self.details = dict(manifest=DIGEST, t23Manifest="c" * 64, candidate="d" * 64,
                             backup="e" * 64, watermarks=DIGEST, auth=auth())
         jars = [f"T19 jar={m} sha256={DIGEST}" for m in RUN["TOOLS"]["SUITES"]]
-        records = [f"T19 versioned={flag} strategy=rrf-v1 listingCalls=2 privateRanks=1 admin=inspect,provision,replay PASS"
-                   for flag in ("false", "true")]
+        records = ["T19 versioned=true strategy=rrf-v1 listingCalls=2 privateRanks=1 admin=inspect,provision,replay PASS"]
 
         def stage(name, **data):
             return dict(stage=name, jar=self.details["backup" if name == "rollback" else "candidate"],
@@ -90,14 +88,11 @@ class RollbackTest(unittest.TestCase):
                 with patch.dict(row, orderedCandidates="0" * 64), self.assertRaisesRegex(RuntimeError, "CLOSED_RESULT_DRIFT"):
                     self.audit()
 
-    def test_two_auth_modes_and_rejection_required(self):
+    def test_current_authorization_is_rechecked(self):
         enabled = self.stages["switch"]["enabled"]
         for mode in enabled:
             with patch.dict(enabled[mode], rejectedBeforeAndAfter=False), self.assertRaisesRegex(RuntimeError, "AUTH_NOT"):
                 self.audit()
-        enabled.pop("versioned")
-        with self.assertRaisesRegex(RuntimeError, "AUTH_COVERAGE"):
-            self.audit()
 
     def test_cancel_does_not_count_as_termination(self):
         drain = self.stages["switch"]["drain"]

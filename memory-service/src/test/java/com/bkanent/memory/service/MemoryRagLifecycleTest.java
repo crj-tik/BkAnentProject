@@ -235,10 +235,6 @@ class MemoryRagLifecycleTest {
         f.tx.executeWithoutResult(tx -> { backfill.backfill(null, 500, f.credentials); tx.setRollbackOnly(); });
         assertEquals(1, f.count("memory_rag_outbox"));
         assertEquals(1, f.latest(RagDocumentIds.preference("42", "live")).revision());
-        f.properties.setConstraintAdminRoles(java.util.Set.of());
-        assertEquals(RagErrorCode.FORBIDDEN, assertThrows(RagException.class,
-                () -> f.tx.execute(tx -> backfill.backfill(null, 1, f.credentials))).code());
-        assertEquals(1, f.count("memory_rag_outbox"));
     }
 
     @Test

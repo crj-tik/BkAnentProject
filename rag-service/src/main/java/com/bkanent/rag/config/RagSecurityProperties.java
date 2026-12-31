@@ -12,16 +12,10 @@ import org.springframework.boot.context.properties.bind.ConstructorBinding;
 @ConfigurationProperties("rag.security")
 public record RagSecurityProperties(Map<String, TrustedKey> trustedKeys, String authRequestKeyId,
         String authRequestSecret, String authResponseKeyId, String authResponseSecret,
-        boolean versionedAuthorizationEnabled, Map<String, String> authzAuthorityPublicKeys) {
+        Map<String, String> authzAuthorityPublicKeys) {
     public RagSecurityProperties(Map<String, TrustedKey> trustedKeys, String authRequestKeyId,
             String authRequestSecret, String authResponseKeyId, String authResponseSecret) {
-        this(trustedKeys, authRequestKeyId, authRequestSecret, authResponseKeyId, authResponseSecret, false, Map.of());
-    }
-    public RagSecurityProperties(Map<String, TrustedKey> trustedKeys, String authRequestKeyId,
-            String authRequestSecret, String authResponseKeyId, String authResponseSecret,
-            boolean versionedAuthorizationEnabled) {
-        this(trustedKeys, authRequestKeyId, authRequestSecret, authResponseKeyId, authResponseSecret,
-                versionedAuthorizationEnabled, Map.of());
+        this(trustedKeys, authRequestKeyId, authRequestSecret, authResponseKeyId, authResponseSecret, Map.of());
     }
     @ConstructorBinding
     public RagSecurityProperties {

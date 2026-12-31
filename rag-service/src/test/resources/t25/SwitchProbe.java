@@ -36,20 +36,20 @@ public final class SwitchProbe {
         try (var initial = start(false); var pilot = start(true); var closed = start(false)) {
             var active = new AtomicReference<>(initial);
             initial.checkSwitch(false);
-            result.put("initial", active.get().dualAuth());
-            index.submit(initial.client(false), 1);
+            result.put("initial", active.get().currentAuthorization());
+            index.submit(initial.client(), 1);
             index.apply();
-            result.put("insert", index.observe(initial.client(true), 1, 1));
+            result.put("insert", index.observe(initial.client(), 1, 1));
             pilot.checkSwitch(false);
             assertTrue(active.compareAndSet(initial, pilot));
             initial.stop();
             assertTrue(initial.workers.awaitTermination(5, TimeUnit.SECONDS));
-            result.put("enabled", active.get().dualAuth());
-            index.submit(pilot.client(true), 2);
-            result.put("pendingUpdate", index.observe(pilot.client(false), 2, 1));
+            result.put("enabled", active.get().currentAuthorization());
+            index.submit(pilot.client(), 2);
+            result.put("pendingUpdate", index.observe(pilot.client(), 2, 1));
             closed.checkSwitch(false);
             drain(active, pilot, closed);
-            result.put("beforeRollback", index.observe(closed.client(true), 2, 1));
+            result.put("beforeRollback", index.observe(closed.client(), 2, 1));
         }
     }
 
@@ -60,12 +60,12 @@ public final class SwitchProbe {
         int capacity = pilot.workers.getMaximumPoolSize() - 1;
         var callers = Executors.newSingleThreadExecutor();
         try {
-            var request = callers.submit(() -> active.get().search(true));
+            var request = callers.submit(() -> active.get().search());
             assertTrue(slow.entered.await(5, TimeUnit.SECONDS));
             // 请求已经派发，关闭入口只影响后续请求，不能把在途请求重新送到新实例。
             assertFalse(request.isDone());
             assertTrue(active.compareAndSet(pilot, closed));
-            result.put("disabled", active.get().dualAuth());
+            result.put("disabled", active.get().currentAuthorization());
             assertEquals(1, slow.exited.getCount());
             var failure = assertThrows(ExecutionException.class, () -> request.get(12, TimeUnit.SECONDS));
             var error = assertInstanceOf(RagException.class, failure.getCause());
@@ -96,17 +96,17 @@ public final class SwitchProbe {
         try (var instance = start(false)) {
             instance.checkSwitch(original);
             int revision = original ? 2 : 3;
-            result.put("received", index.observe(instance.client(false), revision, revision - 1));
+            result.put("received", index.observe(instance.client(), revision, revision - 1));
             index.apply();
-            result.put("applied", index.observe(instance.client(true), revision, revision));
-            result.put("closed", instance.dualAuth());
+            result.put("applied", index.observe(instance.client(), revision, revision));
+            result.put("closed", instance.currentAuthorization());
             if (original) {
-                index.submit(instance.client(false), 3);
-                result.put("pendingDelete", index.observe(instance.client(true), 3, 2));
+                index.submit(instance.client(), 3);
+                result.put("pendingDelete", index.observe(instance.client(), 3, 2));
             } else {
                 // 已应用的删除再次交给工作器不能重写、丢失或复活。
                 index.apply();
-                assertEquals(result.get("applied"), index.observe(instance.client(false), 3, 3));
+                assertEquals(result.get("applied"), index.observe(instance.client(), 3, 3));
             }
         }
     }

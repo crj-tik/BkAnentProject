@@ -87,11 +87,11 @@ final class RagLiveReview {
                 && sha(executionSha) && executionSha.equals(snapshot.executionSha()), "binding");
         var watermark = Set.copyOf(expected(listings));
         checkWatermark(watermark, snapshot.loaded());
-        require(snapshot.rounds().size() == 4, "rounds");
+        require(snapshot.rounds().size() == 2, "rounds");
         var runs = new HashSet<String>();
         var rpcIds = new HashSet<String>();
         var summary = new TreeMap<String, Map<Component, Distribution>>();
-        for (String auth : List.of("legacy", "versioned")) {
+        for (String auth : List.of("versioned")) {
             var rounds = snapshot.rounds().stream().filter(r -> auth.equals(r.authorization())).toList();
             require(rounds.size() == 2 && rounds.get(0).conditions().equals(rounds.get(1).conditions())
                     && sha(rounds.get(0).conditions()), "conditions");
@@ -154,7 +154,7 @@ final class RagLiveReview {
             meters.forEach((key, rows) -> group.put(key, summarize(rows)));
             summary.put(auth, group);
         }
-        require(snapshot.rounds().stream().map(Round::conditions).distinct().count() == 2, "authorizationBinding");
+        require(snapshot.rounds().stream().map(Round::conditions).distinct().count() == 1, "authorizationBinding");
         RagLiveCompatibility.review(scenarios, snapshot.scenarios(), snapshot.permits());
         return summary;
     }

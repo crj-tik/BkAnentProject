@@ -39,23 +39,10 @@ class RagAccessControlTest {
         return access(space(id), role, signedResponse);
     }
     private RagAccessControl access(RagSpaceDefinition definition, String role, boolean signedResponse) {
-        String id = definition.spaceId();
-        ManagedRagSpaceRegistry registry = new ManagedRagSpaceRegistry(new RagProperties(Map.of(id, definition)), List::of, CLOCK);
-        RagPrincipalRpcService auth = (credential, request) -> {
-            authCalls.incrementAndGet();
-            assertThat(request.actorMode()).isEqualTo(RagActorMode.USER);
-            assertThat(request.audience()).isEqualTo("auth-service");
-            String digest = RagCanonicalHash.credentialDigest(credential);
-            RagRequestSigner.verify(request, digest, "auth-service", RagOperation.RESOLVE_PRINCIPAL, request.requestId(), credential,
-                    new RagSigningKey("rag-current", "rag-service", null, Set.of(RagOperation.RESOLVE_PRINCIPAL), RagSecurityProperties.bytes(AUTH_SECRET)), NOW);
-            AuthRagPrincipal facts = new AuthRagPrincipal(7L, role, !inactive, !inactiveRole, NOW.plusSeconds(300).getEpochSecond());
-            RagAuthEnvelope attestation = signedResponse ? RagRequestSigner.sign(new RagAuthEnvelope(1, "auth-response", responseAudience, "auth-service",
-                    RagOperation.RESOLVE_PRINCIPAL_RESPONSE, request.requestId(), RagCanonicalHash.principalHash(facts), RagActorMode.USER,
-                    responseActor, NOW.getEpochSecond(), NOW.plusSeconds(60).getEpochSecond(), digest, null), RagSecurityProperties.bytes(responseSecret)) : null;
-            return new AuthRagPrincipal(7L, role, !inactive, !inactiveRole, facts.expiresAtEpochSecond(), attestation);
-        };
-        principalResolver = auth;
-        return new RagAccessControl(registry, properties, () -> auth, CLOCK);
+        boolean admin = "ADMIN".equals(role);
+        List<String> roles = inactiveRole || "DISALLOWED".equals(role) ? List.of() : List.of(role);
+        List<String> permissions = inactiveRole ? List.of() : rolePermissions(role);
+        return versionedAccess(definition, role, admin, roles, permissions, signedResponse);
     }
     private RagAuthEnvelope envelope(Object request, RagOperation operation, String requestId, RagActorMode actorMode, String key) {
         return envelope(request, operation, requestId, actorMode, key, credentials);
@@ -72,19 +59,51 @@ class RagAccessControlTest {
     }
     private RagAuthorizationScope scope(RagSearchRequest request, String owner, List<String> resources, Boolean active, String key) {
         boolean ownerKey = key.equals("owner-current");
-        return RagScopeSigner.sign(new RagAuthorizationScope(1, key, ownerKey ? "memory-service" : "agent-service", "memory",
-                request.spaceId(), "7", RagOperation.SEARCH, RagCanonicalHash.requestHash(request), "policy-v1", NOW.getEpochSecond(),
-                NOW.plusSeconds(60).getEpochSecond(), owner, resources, active, null), RagSecurityProperties.bytes(ownerKey ? OWNER_SECRET : CALLER_SECRET));
+        String caller = ownerKey ? "memory-service" : key.equals("listing-current") ? "listing-master-service" : "agent-service";
+        String ownerDomain = "listing.knowledge".equals(request.spaceId()) ? "listing"
+                : "supervisor.knowledge".equals(request.spaceId()) ? "agent-service" : "memory";
+        String permission = searchPermission(request.spaceId());
+        List<String> granted = inactiveRole || permission == null ? List.of() : List.of(permission);
+        return versionedScope(request, key, caller, ownerDomain, owner, active, false, false, permission,
+                "BROKER", inactiveRole ? List.of() : List.of("BROKER"), granted, resources, !inactive, 60);
     }
 
-    @Test void preferenceAlwaysGetsResolvedOwnerAndActiveFilters() {
+    private RagAuthorizationScope legacyScope(RagSearchRequest request, String owner, List<String> resources,
+            Boolean active, String key) {
+        boolean ownerKey = key.equals("owner-current");
+        String caller = ownerKey ? "memory-service" : "agent-service";
+        String secret = ownerKey ? OWNER_SECRET : CALLER_SECRET;
+        return RagScopeSigner.sign(new RagAuthorizationScope(1, key, caller, "memory", request.spaceId(), "7",
+                RagOperation.SEARCH, RagCanonicalHash.requestHash(request), "policy-v1", NOW.getEpochSecond(),
+                NOW.plusSeconds(60).getEpochSecond(), owner, resources, active, null), RagSecurityProperties.bytes(secret));
+    }
+
+    private static List<String> rolePermissions(String role) {
+        if ("ADMIN".equals(role)) return List.of("listing.read", "listing.read.all", "memory.search",
+                "memory.constraint.read", "memory.constraint.manage", "rag.space.manage");
+        if ("BROKER".equals(role)) return List.of("listing.read", "memory.search", "memory.constraint.read");
+        if ("MANAGER".equals(role)) return List.of("listing.read");
+        return List.of();
+    }
+
+    private static String searchPermission(String spaceId) {
+        return switch (spaceId) {
+            case "listing.knowledge" -> "listing.read";
+            case "memory.preference" -> "memory.search";
+            case "memory.constraint" -> "memory.constraint.read";
+            case "supervisor.knowledge" -> "agent.rag.search";
+            default -> null;
+        };
+    }
+
+    @Test void preferenceScopeGetsOwnerAndActiveFilters() {
         RagSearchRequest request = RagSearchRequest.defaults("req", "memory.preference", "deployment");
         List<RagFilter> mandatory = access(request.spaceId(), "BROKER", true).search(request,
                 envelope(request, RagOperation.SEARCH, "req", RagActorMode.USER, "consumer-current"), credentials,
                 scope(request, "7", List.of(), true, "owner-current"));
         assertThat(mandatory).containsExactly(new RagFilter("userId", RagFilterOperator.EQ, RagValue.string("7")),
                 new RagFilter("active", RagFilterOperator.EQ, RagValue.bool(true)));
-        assertThat(authCalls.get()).isEqualTo(1);
+        assertThat(authCalls.get()).isZero();
     }
     @Test void preferenceCrossUserScopeFails() {
         RagSearchRequest request = RagSearchRequest.defaults("req", "memory.preference", "query");
@@ -99,10 +118,10 @@ class RagAccessControlTest {
                 scope(request, "7", List.of(), true, "consumer-current")), RagErrorCode.FORBIDDEN);
     }
     @Test void missingAuthAttestationFailsClosed() {
-        RagSearchRequest request = RagSearchRequest.defaults("req", "memory.preference", "query");
-        denied(() -> access(request.spaceId(), "BROKER", false).search(request,
-                envelope(request, RagOperation.SEARCH, "req", RagActorMode.USER, "consumer-current"), credentials,
-                scope(request, "7", List.of(), true, "owner-current")), RagErrorCode.AUTHENTICATION_FAILED);
+        var request = new RagInspectRequest(1, "req", "memory.preference");
+        denied(() -> access(request.spaceId(), "ADMIN", false).admin(request, request.spaceId(), request.requestId(),
+                RagOperation.INSPECT, envelope(request, RagOperation.INSPECT, "req", RagActorMode.USER,
+                        "consumer-current"), credentials), RagErrorCode.AUTHENTICATION_FAILED);
     }
     @Test void forgedAuthResponseAudienceActorAndSignatureAreRejected() {
         RagSearchRequest request = RagSearchRequest.defaults("req", "memory.preference", "query");
@@ -130,11 +149,15 @@ class RagAccessControlTest {
         denied(() -> access(request.spaceId(), "BROKER", true).search(request, expired, credentials, null), RagErrorCode.AUTHENTICATION_EXPIRED);
         assertThat(authCalls.get()).isZero();
     }
-    @Test void realRoleMustIntersectConfiguredRoles() {
+    @Test void versionedSearchRequiresExplicitPermission() {
         RagSearchRequest request = RagSearchRequest.defaults("req", "memory.preference", "query");
-        denied(() -> access(request.spaceId(), "DISALLOWED", true).search(request,
-                envelope(request, RagOperation.SEARCH, "req", RagActorMode.USER, "consumer-current"), credentials,
-                scope(request, "7", List.of(), true, "owner-current")), RagErrorCode.FORBIDDEN);
+        var noPermission = versionedScope(request, "owner-current", "memory-service", "memory", "7",
+                true, false, false, "memory.search", "BROKER", List.of("BROKER"), List.of());
+        var noPermissionAccess = versionedAccess(space(request.spaceId()), "BROKER", false,
+                List.of("BROKER"), List.of());
+        denied(() -> noPermissionAccess.search(request,
+                envelope(request, RagOperation.SEARCH, "req", RagActorMode.USER, "consumer-current", null), null,
+                noPermission), RagErrorCode.FORBIDDEN);
     }
     @Test void serviceSearchRejectedBeforeAuthAndBackend() {
         RagSearchRequest request = RagSearchRequest.defaults("req", "memory.preference", "query");
@@ -191,19 +214,19 @@ class RagAccessControlTest {
         requests.forEach((operation, request) -> denied(() -> access.admin(request, inspect.spaceId(), "req", operation,
                 envelope(request, operation, "req", RagActorMode.SERVICE, "owner-current"), null), RagErrorCode.FORBIDDEN));
         assertThat(authCalls.get()).isZero();
-        // The same explicitly granted caller is allowed only with a signed user token and resolved admin role.
+        // 管理权限来自 Auth 的版本化授权，不由服务身份或旧角色名推导。
         requests.forEach((operation, request) -> access.admin(request, inspect.spaceId(), "req", operation,
                 envelope(request, operation, "req", RagActorMode.USER, "owner-current"), credentials));
         assertThat(authCalls.get()).isEqualTo(3);
     }
-    @Test void emptyAdminRolesDenyEvenAResolvedAdminWithExplicitOperationGrant() {
+    @Test void explicitManagementPermissionDoesNotDependOnLegacyRoleLists() {
         var original = space("memory.preference");
         var noAdmins = new RagSpaceDefinition(original.spaceId(), original.ownerDomain(), original.policyVersion(), original.schemaVersion(),
                 original.elasticsearchIndex(), original.vectorSchema(), original.fields(), original.returnFields(), original.searchRoles(), Set.of(),
                 original.allowedClients(), original.limits(), original.rerankProfile());
         var request = new RagInspectRequest(1, "req", original.spaceId());
-        denied(() -> access(noAdmins, "ADMIN", true).admin(request, request.spaceId(), request.requestId(), RagOperation.INSPECT,
-                envelope(request, RagOperation.INSPECT, "req", RagActorMode.USER, "owner-current"), credentials), RagErrorCode.FORBIDDEN);
+        access(noAdmins, "ADMIN", true).admin(request, request.spaceId(), request.requestId(), RagOperation.INSPECT,
+                envelope(request, RagOperation.INSPECT, "req", RagActorMode.USER, "owner-current"), credentials);
         assertThat(authCalls.get()).isEqualTo(1);
     }
     @Test void unknownKeyAndNoPoliciesCannotFallback() {
@@ -220,7 +243,7 @@ class RagAccessControlTest {
                 Map.of("agent-service", EnumSet.allOf(RagOperation.class),
                         "listing-master-service", EnumSet.allOf(RagOperation.class)), original.limits(), original.rerankProfile());
         var listingKey = new RagSecurityProperties.TrustedKey("listing-master-service", "listing",
-                EnumSet.allOf(RagOperation.class), OWNER_SECRET);
+                EnumSet.allOf(RagOperation.class), LISTING_SECRET);
         var configured = new RagSecurityProperties(Map.of(
                 "consumer-current", properties.trustedKeys().get("consumer-current"),
                 "listing-current", listingKey), "rag-current", AUTH_SECRET, "auth-response", RESPONSE_SECRET);
@@ -229,15 +252,20 @@ class RagAccessControlTest {
         return new RagAccessControl(new ManagedRagSpaceRegistry(new RagProperties(Map.of(definition.spaceId(), definition)),
                 List::of, CLOCK), configured, () -> resolver, CLOCK);
     }
-    private RagAuthorizationScope listingScope(RagSearchRequest request, boolean businessWide, Boolean active) {
-        return RagScopeSigner.sign(new RagAuthorizationScope(1, "listing-current", "listing-master-service", "listing",
-                request.spaceId(), "7", RagOperation.SEARCH, RagCanonicalHash.requestHash(request), "listing-v2",
-                NOW.getEpochSecond(), NOW.plusSeconds(60).getEpochSecond(), null, List.of(), active, businessWide, null),
-                RagSecurityProperties.bytes(OWNER_SECRET));
+    private RagAuthorizationScope listingScope(RagSearchRequest request, String role, boolean businessWide, Boolean active) {
+        boolean admin = "ADMIN".equals(role);
+        String permission = admin && businessWide ? "listing.read.all" : "listing.read";
+        return versionedScope(request, "listing-current", "listing-master-service", "listing", null, active,
+                businessWide, admin, permission, role, List.of(role), List.of(permission));
     }
 
     private RagAccessControl versionedAccess(RagSpaceDefinition definition, String roleCode, boolean admin,
             List<String> roles, List<String> permissions) {
+        return versionedAccess(definition, roleCode, admin, roles, permissions, true);
+    }
+
+    private RagAccessControl versionedAccess(RagSpaceDefinition definition, String roleCode, boolean admin,
+            List<String> roles, List<String> permissions, boolean signedResponse) {
         var configured = new RagSecurityProperties(Map.of(
                 "consumer-current", new RagSecurityProperties.TrustedKey("agent-service", "agent-service",
                         EnumSet.allOf(RagOperation.class), CALLER_SECRET),
@@ -245,7 +273,7 @@ class RagAccessControlTest {
                         EnumSet.allOf(RagOperation.class), OWNER_SECRET),
                 "listing-current", new RagSecurityProperties.TrustedKey("listing-master-service", "listing-master-service",
                         EnumSet.allOf(RagOperation.class), LISTING_SECRET)),
-                "rag-current", AUTH_SECRET, "auth-response", RESPONSE_SECRET, true, AUTHZ_PUBLIC_KEYS);
+                "rag-current", AUTH_SECRET, "auth-response", RESPONSE_SECRET, AUTHZ_PUBLIC_KEYS);
         var registry = new ManagedRagSpaceRegistry(new RagProperties(Map.of(definition.spaceId(), definition)), List::of, CLOCK);
         RagPrincipalRpcService auth = (credential, request) -> {
             authCalls.incrementAndGet();
@@ -253,13 +281,13 @@ class RagAccessControlTest {
             RagRequestSigner.verify(request, digest, "auth-service", RagOperation.RESOLVE_PRINCIPAL,
                     request.requestId(), credential, new RagSigningKey("rag-current", "rag-service", null,
                             Set.of(RagOperation.RESOLVE_PRINCIPAL), RagSecurityProperties.bytes(AUTH_SECRET)), NOW);
-            var facts = new AuthRagPrincipal(7L, roleCode, true, !roles.isEmpty(), NOW.plusSeconds(300).getEpochSecond(),
+            var facts = new AuthRagPrincipal(7L, roleCode, !inactive, !roles.isEmpty(), NOW.plusSeconds(300).getEpochSecond(),
                     AuthRagPrincipal.VERSIONED_AUTHORIZATION_VERSION, 17, 4, admin, roles, permissions, null);
             var proof = RagRequestSigner.sign(new RagAuthEnvelope(1, "auth-response", "rag-service", "auth-service",
                     RagOperation.RESOLVE_PRINCIPAL_RESPONSE, request.requestId(), RagCanonicalHash.principalHash(facts),
                     RagActorMode.USER, "7", NOW.getEpochSecond(), NOW.plusSeconds(60).getEpochSecond(), digest, null),
                     RagSecurityProperties.bytes(RESPONSE_SECRET));
-            return facts.withAttestation(proof);
+            return signedResponse ? facts.withAttestation(proof) : facts;
         };
         principalResolver = auth;
         return new RagAccessControl(registry, configured, () -> auth, CLOCK);
@@ -268,19 +296,29 @@ class RagAccessControlTest {
     private RagAuthorizationScope versionedScope(RagSearchRequest request, String keyId, String caller, String ownerDomain,
             String owner, Boolean activeOnly, boolean businessWide, boolean businessAdmin, String operationCode,
             String roleCode, List<String> roles, List<String> permissions) {
-        var facts = new AuthRagPrincipal(7L, roleCode, true, !roles.isEmpty(), NOW.plusSeconds(300).getEpochSecond(),
+        return versionedScope(request, keyId, caller, ownerDomain, owner, activeOnly, businessWide, businessAdmin,
+                operationCode, roleCode, roles, permissions, List.of(), true, 60);
+    }
+
+    private RagAuthorizationScope versionedScope(RagSearchRequest request, String keyId, String caller, String ownerDomain,
+            String owner, Boolean activeOnly, boolean businessWide, boolean businessAdmin, String operationCode,
+            String roleCode, List<String> roles, List<String> permissions, List<String> resources,
+            boolean accountActive, long ttlSeconds) {
+        var facts = new AuthRagPrincipal(7L, roleCode, accountActive, !roles.isEmpty(), NOW.plusSeconds(300).getEpochSecond(),
                 AuthRagPrincipal.VERSIONED_AUTHORIZATION_VERSION, 17, 4, businessAdmin, roles, permissions, null);
-        String attestationAudience = "listing.knowledge".equals(request.spaceId()) ? "listing-master-service" : "memory-service";
+        String expectedAudience = "listing.knowledge".equals(request.spaceId()) ? "listing-master-service" : "memory-service";
+        String attestationAudience = "rag-service".equals(responseAudience) ? expectedAudience : responseAudience;
         var attestation = RagRequestSigner.sign(new RagAuthEnvelope(1, "auth-response", attestationAudience,
-                "auth-service", RagOperation.RESOLVE_PRINCIPAL_RESPONSE, "principal-evidence",
-                RagCanonicalHash.principalHash(facts), RagActorMode.USER, "7", NOW.getEpochSecond(),
-                NOW.plusSeconds(60).getEpochSecond(), "test-credential-digest", null), RagSecurityProperties.bytes(RESPONSE_SECRET));
+                "auth-service", RagOperation.RESOLVE_PRINCIPAL_RESPONSE, request.requestId(),
+                RagCanonicalHash.principalHash(facts), RagActorMode.USER, responseActor, NOW.getEpochSecond(),
+                NOW.plusSeconds(60).getEpochSecond(), "test-credential-digest", null), RagSecurityProperties.bytes(responseSecret));
         facts = facts.withAttestation(attestation);
-        String ownerSecret = "listing-current".equals(keyId) ? LISTING_SECRET : OWNER_SECRET;
+        String ownerSecret = "listing-current".equals(keyId) ? LISTING_SECRET
+                : "owner-current".equals(keyId) ? OWNER_SECRET : CALLER_SECRET;
         String policyVersion = "listing.knowledge".equals(request.spaceId()) ? "listing-v2" : "policy-v1";
         return RagScopeSigner.sign(new RagAuthorizationScope(1, keyId, caller, ownerDomain, request.spaceId(), "7",
                 RagOperation.SEARCH, RagCanonicalHash.requestHash(request), policyVersion, NOW.getEpochSecond(),
-                NOW.plusSeconds(60).getEpochSecond(), owner, List.of(), activeOnly, businessWide,
+                NOW.plusSeconds(ttlSeconds).getEpochSecond(), owner, resources, activeOnly, businessWide,
                 AuthRagPrincipal.VERSIONED_AUTHORIZATION_VERSION, 17, 4, businessAdmin, operationCode,
                 facts, null, null), RagSecurityProperties.bytes(ownerSecret));
     }
@@ -458,8 +496,8 @@ class RagAccessControlTest {
         var request = RagSearchRequest.defaults("req", "memory.preference", "query");
         var access = versionedAccess(space(request.spaceId()), "BROKER", false, List.of("BROKER"), List.of("memory.search"));
         denied(() -> access.search(request, envelope(request, RagOperation.SEARCH, "req", RagActorMode.USER,
-                "consumer-current", null), null, scope(request, "7", List.of(), true, "owner-current")),
-                RagErrorCode.FORBIDDEN);
+                "consumer-current", null), null, legacyScope(request, "7", List.of(), true, "owner-current")),
+                RagErrorCode.AUTHENTICATION_FAILED);
 
         var unknown = new RagSpaceDefinition("unknown.space", "memory", "policy-v1", "schema-v1", "rag_unknown",
                 space("memory.preference").vectorSchema(), space("memory.preference").fields(), Set.of("userId", "active"),
@@ -475,10 +513,9 @@ class RagAccessControlTest {
     }
     @Test void signedScopeCanShortenButNeverExtendTheSearchWindow() {
         var request = RagSearchRequest.defaults("req", "listing.knowledge", "query");
-        var scope = RagScopeSigner.sign(new RagAuthorizationScope(1, "listing-current", "listing-master-service",
-                "listing", request.spaceId(), "7", RagOperation.SEARCH, RagCanonicalHash.requestHash(request),
-                "listing-v2", NOW.getEpochSecond(), NOW.plusSeconds(2).getEpochSecond(), null, List.of(),
-                true, true, null), RagSecurityProperties.bytes(OWNER_SECRET));
+        var scope = versionedScope(request, "listing-current", "listing-master-service", "listing", null,
+                true, true, false, "listing.read", "BROKER", List.of("BROKER"), List.of("listing.read"),
+                List.of(), true, 2);
         var decision = listingAccess("BROKER").authorizeSearch(request,
                 envelope(request, RagOperation.SEARCH, "req", RagActorMode.USER, "consumer-current"), credentials, scope);
         long duration = Duration.ofSeconds(2).toNanos();
@@ -491,27 +528,27 @@ class RagAccessControlTest {
         var request = RagSearchRequest.defaults("req", "listing.knowledge", "query");
         assertThat(listingAccess("ADMIN").search(request,
                 envelope(request, RagOperation.SEARCH, "req", RagActorMode.USER, "consumer-current"), credentials,
-                listingScope(request, true, false)))
+                listingScope(request, "ADMIN", true, false)))
                 .containsExactly(new RagFilter("active", RagFilterOperator.EQ, RagValue.bool(true)));
     }
     @Test void memberBusinessScopeAlwaysRestrictsBothRoutesToActiveListings() {
         var request = RagSearchRequest.defaults("req", "listing.knowledge", "query");
         assertThat(listingAccess("BROKER").search(request,
                 envelope(request, RagOperation.SEARCH, "req", RagActorMode.USER, "consumer-current"), credentials,
-                listingScope(request, true, true)))
+                listingScope(request, "BROKER", true, true)))
                 .containsExactly(new RagFilter("active", RagFilterOperator.EQ, RagValue.bool(true)));
         denied(() -> listingAccess("BROKER").search(request,
                 envelope(request, RagOperation.SEARCH, "req", RagActorMode.USER, "consumer-current"), credentials,
-                listingScope(request, true, false)), RagErrorCode.FORBIDDEN);
+                listingScope(request, "BROKER", true, false)), RagErrorCode.FORBIDDEN);
         denied(() -> listingAccess("ADMIN").search(request,
                 envelope(request, RagOperation.SEARCH, "req", RagActorMode.USER, "consumer-current"), credentials,
-                listingScope(request, false, false)), RagErrorCode.FORBIDDEN);
+                listingScope(request, "ADMIN", false, false)), RagErrorCode.FORBIDDEN);
     }
-    @Test void configuredLegacyManagerCannotGainBusinessReadOrManagement() {
+    @Test void managerWithoutAllListingsPermissionCannotGainBusinessReadOrManagement() {
         var request = RagSearchRequest.defaults("req", "listing.knowledge", "query");
         denied(() -> listingAccess("MANAGER").search(request,
                 envelope(request, RagOperation.SEARCH, "req", RagActorMode.USER, "consumer-current"), credentials,
-                listingScope(request, true, false)), RagErrorCode.FORBIDDEN);
+                listingScope(request, "MANAGER", true, false)), RagErrorCode.FORBIDDEN);
         var inspect = new RagInspectRequest(1, "req", request.spaceId());
         denied(() -> listingAccess("MANAGER").admin(inspect, inspect.spaceId(), "req", RagOperation.INSPECT,
                 envelope(inspect, RagOperation.INSPECT, "req", RagActorMode.USER, "consumer-current"), credentials),
@@ -526,16 +563,16 @@ class RagAccessControlTest {
                 envelope(request, RagOperation.SEARCH, "req", RagActorMode.USER, "consumer-current"), credentials,
                 scope(request, "7", List.of(), false, "owner-current")), RagErrorCode.FORBIDDEN);
     }
-    @Test void revokedRoleCannotSearchOrAdministerEvenWithAdministratorAttestation() {
+    @Test void revokedPermissionCannotSearchOrAdministerEvenWithAdministratorAttestation() {
         inactiveRole = true;
         var request = RagSearchRequest.defaults("req", "memory.preference", "query");
         denied(() -> access(request.spaceId(), "ADMIN", true).search(request,
                 envelope(request, RagOperation.SEARCH, "req", RagActorMode.USER, "consumer-current"), credentials,
-                scope(request, "7", List.of(), true, "owner-current")), RagErrorCode.AUTHENTICATION_FAILED);
+                scope(request, "7", List.of(), true, "owner-current")), RagErrorCode.FORBIDDEN);
         var inspect = new RagInspectRequest(1, "req", request.spaceId());
         denied(() -> access(request.spaceId(), "ADMIN", true).admin(inspect, inspect.spaceId(), "req", RagOperation.INSPECT,
                 envelope(inspect, RagOperation.INSPECT, "req", RagActorMode.USER, "consumer-current"), credentials),
-                RagErrorCode.AUTHENTICATION_FAILED);
+                RagErrorCode.FORBIDDEN);
     }
     private static void denied(Runnable action, RagErrorCode code) {
         assertThatThrownBy(action::run).isInstanceOfSatisfying(RagException.class, e -> assertThat(e.code()).isEqualTo(code));

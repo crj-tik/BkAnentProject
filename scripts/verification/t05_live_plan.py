@@ -21,10 +21,6 @@ SCORE = "qwen3.7-text-rerank-relevance-v1"
 SOURCE_SHA = "c22fe38f0fcd7a75428cf33854e504fb45d226f454294ec8f9f0561c24677ebc"
 TARGET = "/run/t05/listing-source.json"
 IDS = " ".join(name + ".yaml" for name in APPS)
-VERSIONS = {"agent-service": "AGENT_RAG_VERSIONED_AUTHORIZATION_REQUIRED",
-            "listing-master-service": "LISTING_RAG_VERSIONED_AUTHORIZATION_REQUIRED",
-            "memory-service": "MEMORY_RAG_VERSIONED_AUTHORIZATION_REQUIRED",
-            "rag-service": "RAG_VERSIONED_AUTHORIZATION_ENABLED"}
 PRIVATE = tuple(ipaddress.ip_network(block) for block in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 
 
@@ -32,17 +28,16 @@ def required(key):
     return "$" + "{" + key + ":?LIVE requires " + key + "}"
 
 
-def definition(root, project, subnet, auth, ledger, image, policy="STRICT"):
+def definition(root, project, subnet, ledger, image, policy="STRICT"):
     network = ipaddress.IPv4Network(subnet)
     if (not re.fullmatch(r"bk-rag-live-[a-z][a-z0-9-]{2,24}", project)
             or network.prefixlen != 24 or not any(network.subnet_of(cidr) for cidr in PRIVATE)
-            or auth not in ("legacy", "versioned")
             or policy not in ("STRICT", "ALLOW_DEGRADED")
             or ledger not in ("fresh", "resume") or not re.fullmatch("live-[a-f0-9]{64}", image)):
         raise ValueError("隔离范围或运行模式不合法")
     base = yaml.safe_load((root / "docker-compose.yml").read_text(encoding="utf-8"))
     services = {name: base["services"][name] for name in APPS + INFRA + ("config-init",)}
-    enabled = str(auth == "versioned").lower()
+    enabled = "true"
     volumes = {}
     for name, service in services.items():
         for key in ("profiles", "ports", "build", "extra_hosts"):
@@ -61,8 +56,6 @@ def definition(root, project, subnet, auth, ledger, image, policy="STRICT"):
             service["pull_policy"] = "never"
             env.update(MYSQL_HOST="mysql", MYSQL_PORT="3306", MYSQL_USER=required("MYSQL_USER"),
                        MYSQL_PASSWORD=required("MYSQL_PASSWORD"))
-        if name in VERSIONS:
-            env[VERSIONS[name]] = enabled
         for key in env:
             if key in ("NACOS_SERVER", "NACOS_SERVER_ADDR"):
                 env[key] = "nacos:8848"
@@ -210,7 +203,7 @@ def checked_source(file):
 
 def main():
     parser = argparse.ArgumentParser()
-    for key in ("project", "subnet", "auth", "ledger"):
+    for key in ("project", "subnet", "ledger"):
         parser.add_argument("--" + key, required=True)
     parser.add_argument("--candidate", type=Path, required=True)
     parser.add_argument("--source", type=Path, required=True)
@@ -222,7 +215,7 @@ def main():
     if json.loads((root / "inventory.json").read_text(encoding="utf-8")) != inventory:
         raise ValueError("候选制品已变更")
     image = "live-" + hashlib.sha256(json.dumps(inventory["jars"], sort_keys=True).encode()).hexdigest()
-    config = definition(root, args.project, args.subnet, args.auth, args.ledger, image, args.policy)
+    config = definition(root, args.project, args.subnet, args.ledger, image, args.policy)
     source = checked_source(args.source)
     selected = templates(root, args.subnet)
     validate(config, render(root, config))
@@ -247,7 +240,7 @@ def main():
         directory.mkdir()
         for name, content in selected.items():
             (directory / name).write_bytes(content.encode("utf-8"))
-    filename = "-".join((args.project, args.auth, args.ledger, args.policy)) + ".json"
+    filename = "-".join((args.project, args.ledger, args.policy)) + ".json"
     with (root / filename).open("x", encoding="utf-8") as stream:
         json.dump(config, stream, indent=2, sort_keys=True)
     print("REVIEW_REQUIRED", filename, image, "pair=" + PAIR, "deployed=false")

@@ -153,7 +153,7 @@ class RagLocalReplayTest {
         for (var failure : RagFailurePolicy.values()) {
             var req = request(mode, failure);
             Trace trace = new RagLocalReplay(fixture, Fault.NONE).mode(req).trace();
-            for (boolean versioned : List.of(false, true)) {
+            for (boolean versioned : List.of(true)) {
                 String key = "mode/" + mode + "-" + failure + "-" + versioned;
                 assertTrue(cases.contains(key), key);
                 var auth = new RagReplayAuthorization(versioned);
@@ -181,7 +181,7 @@ class RagLocalReplayTest {
         var req = request(RagSearchMode.HYBRID_RERANK, RagFailurePolicy.ALLOW_DEGRADED);
         boolean withdraw = scenario == RagReplayAuthorization.Scenario.WITHDRAW;
         // 只有旧版需要二次访问身份服务，随请求的版本证明在本地复验。
-        for (boolean versioned : withdraw ? List.of(false) : List.of(false, true)) {
+        for (boolean versioned : List.of(true)) {
             long before = fixture.ledgerReads();
             var auth = new RagReplayAuthorization(versioned);
             var replay = new RagLocalReplay(fixture, Fault.NONE);
@@ -203,7 +203,7 @@ class RagLocalReplayTest {
         var req = new RagSearchRequest(1, "dev-mode-" + key, q.spaceId(), empty ? "开发组无此小区" : q.query(),
                 q.filters(), new RagRecallOptions(true, null, recall, recall), q.fusion(), true, pool, limit,
                 q.failurePolicy()).normalized();
-        for (boolean versioned : List.of(false, true)) {
+        for (boolean versioned : List.of(true)) {
             var auth = new RagReplayAuthorization(versioned);
             var trace = new RagLocalReplay(fixture, Fault.NONE)
                     .authorized(req, auth, RagReplayAuthorization.Scenario.VALID).trace();

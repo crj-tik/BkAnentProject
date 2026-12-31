@@ -141,7 +141,6 @@ public final class R01ListingStatus {
             properties.setSecret(input.required("signing").textValue());
             properties.setAuthResponseKeyId(input.required("responseKeyId").textValue());
             properties.setAuthResponseSecret(input.required("response").textValue());
-            properties.setReadRoleCodes(Set.of("ADMIN", "BROKER"));
             var source = new ListingProjectionSource("source.json");
             var outbox = new ListingRagOutbox(null, null, JSON, new ListingConverter(),
                     new ListingKnowledgeDocumentAssembler(), properties);

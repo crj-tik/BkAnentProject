@@ -117,7 +117,6 @@ class StudioListingReaderAuthorizationTest {
 
     private static StudioListingReader reader(ListingBusinessSourceRpcService source) {
         AgentRagConsumerProperties properties = new AgentRagConsumerProperties();
-        properties.setVersionedAuthorizationRequired(true);
         properties.setKeyId("studio-test-key");
         properties.setSigningSecret(SECRET);
         DefaultListableBeanFactory beans = new DefaultListableBeanFactory();

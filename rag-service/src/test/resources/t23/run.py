@@ -45,12 +45,11 @@ def matrix(receipt):
         if module != "rag-service":
             require(sum(bool(re.fullmatch("T19 jar=" + module + " sha256=[a-f0-9]{64}", line))
                         for line in checks) == 1, "T20_CLIENT")
-    for versioned, service in (("false", "rag-service"), ("true", "listing-master-service")):
-        require(checks.count(f"T19 versioned={versioned} strategy=rrf-v1 listingCalls=2 privateRanks=1 "
-                             "admin=inspect,provision,replay PASS") == 1, "T19_INCOMPLETE")
-        require(checks.count(f"T20 versioned={versioned} modes=12 rejectedBeforeRecall=4 gapRequests=6 "
-                             f"faults=6 revokedAt={service} PASS") == 1, "T20_INCOMPLETE")
-    require(len(checks) == 13, "T20_UNEXPECTED_RECORD")
+    require(checks.count("T19 versioned=true strategy=rrf-v1 listingCalls=2 privateRanks=1 "
+                         "admin=inspect,provision,replay PASS") == 1, "T19_INCOMPLETE")
+    require(checks.count("T20 versioned=true modes=12 rejectedBeforeRecall=4 gapRequests=6 "
+                         "faults=6 revokedAt=listing-master-service PASS") == 1, "T20_INCOMPLETE")
+    require(len(checks) == 5 + len(LOAD["TOOLS"]["SUITES"]) * 2, "T20_UNEXPECTED_RECORD")
 
 
 def replay(folder, receipt):

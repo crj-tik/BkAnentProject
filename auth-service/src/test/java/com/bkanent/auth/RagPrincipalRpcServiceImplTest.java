@@ -2,13 +2,14 @@ package com.bkanent.auth;
 
 import com.bkanent.auth.config.AuthRagRpcProperties;
 import com.bkanent.auth.config.AuthTokenProperties;
+import com.bkanent.auth.authorization.AuthAccountMutationService;
+import com.bkanent.auth.authorization.EffectivePermissionService;
 import com.bkanent.auth.entity.UserAccountEntity;
 import com.bkanent.auth.rpc.RagPrincipalRpcServiceImpl;
 import com.bkanent.auth.service.AuthTokenService;
 import com.bkanent.auth.service.InMemoryTokenRevocationStore;
 import com.bkanent.auth.service.TokenRevocationStore;
 import com.bkanent.auth.service.UserAccountService;
-import com.bkanent.auth.service.UserManagementService;
 import com.bkanent.common.rag.AuthRagPrincipal;
 import com.bkanent.common.rag.RagActorMode;
 import com.bkanent.common.rag.RagAuthEnvelope;
@@ -24,10 +25,12 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.beans.factory.support.StaticListableBeanFactory;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Map;
+import java.util.List;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -37,7 +40,6 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.doReturn;
-import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
@@ -48,7 +50,7 @@ class RagPrincipalRpcServiceImplTest {
     private AuthRagRpcProperties rpcProperties;
     private AuthTokenProperties tokenProperties;
     private UserAccountService accounts;
-    private UserManagementService users;
+    private AuthAccountMutationService authorization;
     private AuthTokenService tokens;
     private RagPrincipalRpcServiceImpl provider;
     private UserAccountEntity account;
@@ -61,19 +63,20 @@ class RagPrincipalRpcServiceImplTest {
         tokens = new AuthTokenService(tokenProperties, new InMemoryTokenRevocationStore());
         tokens.initialize();
         accounts = mock(UserAccountService.class);
-        users = mock(UserManagementService.class);
+        authorization = mock(AuthAccountMutationService.class);
+        when(authorization.authorizationInfo(7L)).thenReturn(authorizationInfo("ACTIVE", List.of("BROKER"),
+                List.of("listing.read", "memory.search", "memory.constraint.read", "rag.space.manage")));
         rpcProperties = new AuthRagRpcProperties();
         rpcProperties.setTrustedKeys(Map.of("rag-current", trusted("rag-service", RAG_SECRET)));
         rpcProperties.setResponseKeyId("auth-current");
         rpcProperties.setResponseSecret(AUTH_SECRET);
-        provider = new RagPrincipalRpcServiceImpl(tokens, accounts, users, rpcProperties);
+        provider = provider(tokens);
         account = new UserAccountEntity();
         account.setId(7L);
         account.setRoleCode("BROKER");
         account.setAccountStatus("ACTIVE");
         account.setDeleted(0);
         when(accounts.getById(7L)).thenReturn(account);
-        when(users.isActiveRole("BROKER")).thenReturn(true);
         credentials = new RagCredentialContext(tokens.issueAccessToken(account));
     }
 
@@ -99,22 +102,24 @@ class RagPrincipalRpcServiceImplTest {
         assertFalse(credentials.toString().contains(credentials.accessToken()));
         assertFalse(rpcProperties.toString().contains(RAG_SECRET));
         assertFalse(rpcProperties.toString().contains(AUTH_SECRET));
-        verify(users).isActiveRole("BROKER");
+        org.mockito.Mockito.verify(authorization).authorizationInfo(7L);
     }
 
     @Test
-    void usesCurrentDatabaseRoleInsteadOfAnyCallerRoleOrTokenSnapshot() {
+    void databaseRoleLabelDoesNotReplaceVersionedPermissionFacts() {
         account.setRoleCode("ADMIN");
-        when(users.isActiveRole("ADMIN")).thenReturn(true);
-        assertEquals("ADMIN", resolve().roleCode());
-        verify(users).isActiveRole("ADMIN");
+        AuthRagPrincipal principal = resolve();
+        assertEquals("ADMIN", principal.roleCode());
+        assertTrue(principal.versionedAuthorization());
+        assertEquals(List.of("BROKER"), principal.roles());
+        assertTrue(principal.hasPermission("memory.search"));
     }
 
     @Test
     void defaultNoKeysRejectsEvenOtherwiseValidUserAndSignature() {
         rpcProperties.setTrustedKeys(Map.of());
         assertCode(RagErrorCode.AUTHENTICATION_FAILED, this::resolve);
-        verifyNoInteractions(accounts, users);
+        verifyNoInteractions(accounts, authorization);
     }
 
     @ParameterizedTest
@@ -123,7 +128,7 @@ class RagPrincipalRpcServiceImplTest {
     void missingResponseKeyRejectsWithoutReadingUser(String secret) {
         rpcProperties.setResponseSecret(secret);
         assertCode(RagErrorCode.AUTHENTICATION_FAILED, this::resolve);
-        verifyNoInteractions(accounts, users);
+        verifyNoInteractions(accounts, authorization);
     }
 
     @Test
@@ -133,21 +138,21 @@ class RagPrincipalRpcServiceImplTest {
         rpcProperties.setTrustedKeys(Map.of("rag-current", trusted("rag-service", RAG_SECRET)));
         rpcProperties.setResponseSecret("too-short");
         assertCode(RagErrorCode.AUTHENTICATION_FAILED, this::resolve);
-        verifyNoInteractions(accounts, users);
+        verifyNoInteractions(accounts, authorization);
     }
 
     @Test
     void missingResponseKeyIdRejects() {
         rpcProperties.setResponseKeyId(null);
         assertCode(RagErrorCode.AUTHENTICATION_FAILED, this::resolve);
-        verifyNoInteractions(accounts, users);
+        verifyNoInteractions(accounts, authorization);
     }
 
     @Test
     void nullAuthenticationOrCredentialsRejects() {
         assertCode(RagErrorCode.AUTHENTICATION_FAILED, () -> provider.resolveRagPrincipal(credentials, null));
         assertCode(RagErrorCode.AUTHENTICATION_FAILED, () -> provider.resolveRagPrincipal(null, signed(credentials)));
-        verifyNoInteractions(accounts, users);
+        verifyNoInteractions(accounts, authorization);
     }
 
     @ParameterizedTest
@@ -156,7 +161,7 @@ class RagPrincipalRpcServiceImplTest {
         RagAuthEnvelope forged = request(credentials, "rag-current", RAG_SECRET, "auth-service", caller,
                 RagOperation.RESOLVE_PRINCIPAL, RagActorMode.USER, "7", 30);
         assertCode(RagErrorCode.AUTHENTICATION_FAILED, () -> provider.resolveRagPrincipal(credentials, forged));
-        verifyNoInteractions(accounts, users);
+        verifyNoInteractions(accounts, authorization);
     }
 
     @Test
@@ -167,7 +172,7 @@ class RagPrincipalRpcServiceImplTest {
         RagAuthEnvelope unknownKey = request(credentials, "unknown", RAG_SECRET, "auth-service", "rag-service",
                 RagOperation.RESOLVE_PRINCIPAL, RagActorMode.USER, "7", 30);
         assertCode(RagErrorCode.AUTHENTICATION_FAILED, () -> provider.resolveRagPrincipal(credentials, unknownKey));
-        verifyNoInteractions(accounts, users);
+        verifyNoInteractions(accounts, authorization);
     }
 
     @Test
@@ -178,7 +183,7 @@ class RagPrincipalRpcServiceImplTest {
                 RagOperation.SEARCH, RagActorMode.USER, "7", 30);
         assertCode(RagErrorCode.AUTHENTICATION_FAILED, () -> provider.resolveRagPrincipal(credentials, wrongAudience));
         assertCode(RagErrorCode.AUTHENTICATION_FAILED, () -> provider.resolveRagPrincipal(credentials, wrongOperation));
-        verifyNoInteractions(accounts, users);
+        verifyNoInteractions(accounts, authorization);
     }
 
     @Test
@@ -186,7 +191,7 @@ class RagPrincipalRpcServiceImplTest {
         RagAuthEnvelope forged = request(credentials, "rag-current", RAG_SECRET, "auth-service", "rag-service",
                 RagOperation.RESOLVE_PRINCIPAL, RagActorMode.USER, "8", 30);
         assertCode(RagErrorCode.AUTHENTICATION_FAILED, () -> provider.resolveRagPrincipal(credentials, forged));
-        verifyNoInteractions(accounts, users);
+        verifyNoInteractions(accounts, authorization);
     }
 
     @Test
@@ -197,7 +202,7 @@ class RagPrincipalRpcServiceImplTest {
                 null, null);
         RagAuthEnvelope signed = RagRequestSigner.sign(service, bytes(RAG_SECRET));
         assertCode(RagErrorCode.AUTHENTICATION_FAILED, () -> provider.resolveRagPrincipal(credentials, signed));
-        verifyNoInteractions(accounts, users);
+        verifyNoInteractions(accounts, authorization);
     }
 
     @Test
@@ -224,7 +229,7 @@ class RagPrincipalRpcServiceImplTest {
                 original.credentialDigest(), null);
         RagAuthEnvelope signedWrongHash = RagRequestSigner.sign(wrongHash, bytes(RAG_SECRET));
         assertCode(RagErrorCode.AUTHENTICATION_FAILED, () -> provider.resolveRagPrincipal(credentials, signedWrongHash));
-        verifyNoInteractions(accounts, users);
+        verifyNoInteractions(accounts, authorization);
     }
 
     @Test
@@ -232,7 +237,7 @@ class RagPrincipalRpcServiceImplTest {
         RagAuthEnvelope expired = request(credentials, "rag-current", RAG_SECRET, "auth-service", "rag-service",
                 RagOperation.RESOLVE_PRINCIPAL, RagActorMode.USER, "7", -1);
         assertCode(RagErrorCode.AUTHENTICATION_EXPIRED, () -> provider.resolveRagPrincipal(credentials, expired));
-        verifyNoInteractions(accounts, users);
+        verifyNoInteractions(accounts, authorization);
     }
 
     @Test
@@ -258,7 +263,7 @@ class RagPrincipalRpcServiceImplTest {
         assertCode(RagErrorCode.AUTHENTICATION_EXPIRED, () -> provider.resolveRagPrincipal(expired, signed(expired)));
         tokens.revoke(credentials.accessToken());
         assertCode(RagErrorCode.AUTHENTICATION_FAILED, this::resolve);
-        verifyNoInteractions(accounts, users);
+        verifyNoInteractions(accounts, authorization);
     }
 
     @Test
@@ -273,36 +278,39 @@ class RagPrincipalRpcServiceImplTest {
         account.setDeleted(0);
         account.setAccountStatus("DISABLED");
         assertCode(RagErrorCode.AUTHENTICATION_FAILED, this::resolve);
-        verifyNoInteractions(users);
+        verifyNoInteractions(authorization);
     }
 
     @ParameterizedTest
     @NullAndEmptySource
     @ValueSource(strings = " ")
-    void missingRoleCannotBeTreatedAsActive(String role) {
+    void missingRoleLabelDoesNotCreateLegacyPermission(String role) {
         account.setRoleCode(role);
-        assertCode(RagErrorCode.AUTHENTICATION_FAILED, this::resolve);
-        verifyNoInteractions(users);
+        when(authorization.authorizationInfo(7L)).thenReturn(authorizationInfo("ACTIVE", List.of(), List.of()));
+        AuthRagPrincipal principal = resolve();
+        assertTrue(principal.versionedAuthorization());
+        assertFalse(principal.roleActive());
+        assertTrue(principal.permissions().isEmpty());
     }
 
     @Test
-    void inactiveRoleAndMismatchedDatabaseIdentityFailClosed() {
-        when(users.isActiveRole("BROKER")).thenReturn(false);
+    void inactiveVersionedAuthorizationAndMismatchedDatabaseIdentityFailClosed() {
+        when(authorization.authorizationInfo(7L)).thenReturn(authorizationInfo("DISABLED", List.of(), List.of()));
         assertCode(RagErrorCode.AUTHENTICATION_FAILED, this::resolve);
         account.setId(8L);
         assertCode(RagErrorCode.AUTHENTICATION_FAILED, this::resolve);
     }
 
     @Test
-    void databaseOrRoleDependencyFailureCannotLeakCauseOrProducePrincipal() {
+    void databaseOrAuthorizationDependencyFailureCannotLeakCauseOrProducePrincipal() {
         when(accounts.getById(7L)).thenThrow(new IllegalStateException(credentials.accessToken() + AUTH_SECRET));
         RagException accountFailure = assertCode(RagErrorCode.DEPENDENCY_UNAVAILABLE, this::resolve);
         assertEquals(null, accountFailure.getCause());
         assertFalse(accountFailure.toString().contains(credentials.accessToken()));
         doReturn(account).when(accounts).getById(7L);
-        when(users.isActiveRole("BROKER")).thenThrow(new IllegalStateException(RAG_SECRET));
-        RagException roleFailure = assertCode(RagErrorCode.DEPENDENCY_UNAVAILABLE, this::resolve);
-        assertFalse(roleFailure.toString().contains(RAG_SECRET));
+        when(authorization.authorizationInfo(7L)).thenThrow(new IllegalStateException(RAG_SECRET));
+        RagException authorizationFailure = assertCode(RagErrorCode.DEPENDENCY_UNAVAILABLE, this::resolve);
+        assertFalse(authorizationFailure.toString().contains(RAG_SECRET));
     }
 
     @Test
@@ -312,14 +320,29 @@ class RagPrincipalRpcServiceImplTest {
                 .thenThrow(new IllegalStateException(credentials.accessToken()));
         AuthTokenService brokenTokens = new AuthTokenService(tokenProperties, brokenStore);
         brokenTokens.initialize();
-        provider = new RagPrincipalRpcServiceImpl(brokenTokens, accounts, users, rpcProperties);
+        provider = provider(brokenTokens);
         RagException failure = assertCode(RagErrorCode.DEPENDENCY_UNAVAILABLE, this::resolve);
         assertFalse(failure.toString().contains(credentials.accessToken()));
-        verifyNoInteractions(accounts, users);
+        verifyNoInteractions(accounts, authorization);
     }
 
     private AuthRagPrincipal resolve() {
         return provider.resolveRagPrincipal(credentials, signed(credentials));
+    }
+
+    private RagPrincipalRpcServiceImpl provider(AuthTokenService tokenService) {
+        var result = new RagPrincipalRpcServiceImpl(tokenService, accounts, rpcProperties);
+        var beans = new StaticListableBeanFactory();
+        beans.addBean("authAccountMutationService", authorization);
+        result.setVersionedAuthorization(beans.getBeanProvider(AuthAccountMutationService.class));
+        return result;
+    }
+
+    private static AuthAccountMutationService.AuthorizationInfo authorizationInfo(String status,
+            List<String> roles, List<String> permissions) {
+        var snapshot = new EffectivePermissionService.Snapshot(7L, 17, 4, status, false, 1,
+                permissions, null);
+        return new AuthAccountMutationService.AuthorizationInfo(snapshot, roles);
     }
 
     private RagAuthEnvelope signed(RagCredentialContext context) {
@@ -367,7 +390,7 @@ class RagPrincipalRpcServiceImplTest {
         RagAuthEnvelope request = request(credentials, "gateway", RAG_SECRET, "auth-service", "gateway",
                 RagOperation.RESOLVE_PRINCIPAL, RagActorMode.USER, "7", 30);
         assertCode(RagErrorCode.AUTHENTICATION_FAILED, () -> provider.resolveRagPrincipal(credentials, request));
-        verifyNoInteractions(accounts, users);
+        verifyNoInteractions(accounts, authorization);
     }
 
     private AuthRagRpcProperties.TrustedKey trusted(String caller, String secret) {

@@ -55,7 +55,7 @@ final class RagDevRun {
     }
 
     void load(JdbcRagIndexRepository repo, IndexSink keyword, IndexSink vector) throws IOException {
-        var client = caller.client(registry, ledger, null, false, 7);
+        var client = caller.client(registry, ledger, null, true, 7);
         var flow = new RagBaselineFlow(data, client, stores);
         Set<String> lag = new HashSet<>();
         for (var home : JSON.readValue(data.resolve("dev/listings.json").toFile(), RagDataset.Listing[].class)) {

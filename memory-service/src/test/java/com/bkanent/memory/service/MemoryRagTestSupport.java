@@ -50,17 +50,21 @@ class MemoryRagTestSupport {
         properties.setSigningSecret(MEMORY_SECRET);
         properties.setAuthKeyId("auth-response");
         properties.setAuthSigningSecret(AUTH_SECRET);
-        properties.setConstraintAdminRoles(java.util.Set.of("ADMIN", "MANAGER"));
-        properties.setConstraintReadRoles(java.util.Set.of("ADMIN"));
         properties.setSemanticScoringVersions(java.util.Set.of("semantic-test-v1"));
         security = new MemoryRagSecurity(properties, (cred, request) -> {
             AuthRagPrincipal principal = principal("ADMIN");
             var response = new RagAuthEnvelope(1, "auth-response", "memory-service", "auth-service", RagOperation.RESOLVE_PRINCIPAL_RESPONSE, request.requestId(), RagCanonicalHash.principalHash(principal), RagActorMode.USER, "42", Instant.now().getEpochSecond(), Instant.now().getEpochSecond() + 60, RagCanonicalHash.credentialDigest(cred), null);
-            return new AuthRagPrincipal(principal.userId(), principal.roleCode(), true, true, principal.expiresAtEpochSecond(), RagRequestSigner.sign(response, AUTH_SECRET.getBytes(StandardCharsets.UTF_8)));
+            return principal.withAttestation(RagRequestSigner.sign(response, AUTH_SECRET.getBytes(StandardCharsets.UTF_8)));
         });
     }
 
-    static AuthRagPrincipal principal(String role) { return new AuthRagPrincipal(42L, role, true, true, Instant.now().getEpochSecond() + 3600); }
+    static AuthRagPrincipal principal(String role) {
+        List<String> permissions = "ADMIN".equals(role)
+                ? List.of("memory.search", "memory.constraint.read", "memory.constraint.manage")
+                : "BROKER".equals(role) ? List.of("memory.search") : List.of();
+        return new AuthRagPrincipal(42L, role, true, true, Instant.now().getEpochSecond() + 3600,
+                AuthRagPrincipal.VERSIONED_AUTHORIZATION_VERSION, 1, 1, "ADMIN".equals(role), List.of(role), permissions, null);
+    }
     static UserPreferenceRecord preference(String key, String confidence, LocalDateTime observed) { return new UserPreferenceRecord("42", key, "value " + key, "deployment", new BigDecimal(confidence), "private evidence", "private session", observed, 1); }
     void upsert(UserPreferenceRecord record) { tx.executeWithoutResult(status -> preferences.upsert(record)); }
     RagIndexEvent latest(String id) { return projection.decode(jdbc.queryForObject("SELECT event_payload FROM memory_rag_projection WHERE document_id=?", String.class, id)); }

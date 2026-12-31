@@ -71,7 +71,7 @@
 
 [Java 身份生成器](../scripts/security/ServiceIdentityKeygen.java)（Windows 可用 [PowerShell 包装脚本](../scripts/security/New-ServiceIdentities.ps1)限制私钥 ACL）生成或核对密钥对；完整已有对复用，缺半对或不匹配则拒绝。生成范围为 `auth-service`、`gateway`、`agent-service`、`listing-master-service`、`customer-service`、`marketing-content-service`、`platform-operations-service`、`notification-service`、`media-worker-service`、`interview-service`。每对文件位于 `.secrets/service-identities/<服务名>/` 下，名为 `private-key.pem`、`public-key.pem`；汇总文件 `.secrets/service-identities/public-keys.env` 只含公钥变量。
 
-在 RAG 链路中，**Auth 用私钥签发版本化授权上下文，RAG 用公钥验签**。Auth 的 keyId 默认为 `auth-service-current`（`AUTH_SERVICE_IDENTITY_KEY_ID`）；Auth 使用自己的 `auth-service/private-key.pem`，在 Auth 容器内只读挂载为 `/run/secrets/service-identity.pem`。RAG 仅通过 `env_file` 导入公钥，模板将 `AUTH_SERVICE_IDENTITY_PUBLIC_KEY` 绑定到 `rag.security.authz-authority-public-keys.auth-service-current`，用于校验授权快照、上下文及新鲜度证明。不需要为 RAG 生成或挂载签名私钥。`RAG_VERSIONED_AUTHORIZATION_ENABLED` 默认为 `false`；提供公钥本身不会启用该模式。
+在 RAG 链路中，**Auth 用私钥签发版本化授权上下文，RAG 用公钥验签**。Auth 的 keyId 默认为 `auth-service-current`（`AUTH_SERVICE_IDENTITY_KEY_ID`）；Auth 使用自己的 `auth-service/private-key.pem`，在 Auth 容器内只读挂载为 `/run/secrets/service-identity.pem`。RAG 仅通过 `env_file` 导入公钥，模板将 `AUTH_SERVICE_IDENTITY_PUBLIC_KEY` 绑定到 `rag.security.authz-authority-public-keys.auth-service-current`，用于校验授权快照、上下文及新鲜度证明。不需要为 RAG 生成或挂载签名私钥。RAG 入口始终要求版本化授权上下文，没有模式开关和角色回退。
 
 ## 33 项逻辑空间与物理目标
 

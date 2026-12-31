@@ -33,13 +33,8 @@ public class MemoryRagSecurity {
         RagSigningKey key = new RagSigningKey(properties.getAuthKeyId(), "auth-service", null, Set.of(RagOperation.RESOLVE_PRINCIPAL_RESPONSE), secret(properties.getAuthSigningSecret()));
         RagRequestSigner.verify(principal.attestation(), RagCanonicalHash.principalHash(principal), "memory-service", RagOperation.RESOLVE_PRINCIPAL_RESPONSE, id, credentials, key, Instant.now());
         if (principal.userId() <= 0 || principal.attestation().actorMode() != RagActorMode.USER
-                || !principal.accountActive() || !principal.versionedAuthorization() && !principal.roleActive()
+                || !principal.accountActive() || !principal.versionedAuthorization()
                 || !principal.userId().toString().equals(principal.attestation().actorId())) throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
-        if (properties.isVersionedAuthorizationRequired() && !principal.versionedAuthorization()) {
-            throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
-        }
-        if (!principal.versionedAuthorization() && !"ADMIN".equals(principal.roleCode()) && !"BROKER".equals(principal.roleCode()))
-            throw new RagException(RagErrorCode.FORBIDDEN);
         if (principal.expiresAtEpochSecond() <= Instant.now().getEpochSecond()) throw new RagException(RagErrorCode.AUTHENTICATION_EXPIRED);
         return principal;
     }
@@ -58,13 +53,9 @@ public class MemoryRagSecurity {
 
     private void requireCurrent(AuthRagPrincipal principal) {
         if (principal == null || principal.userId() == null || principal.userId() <= 0
-                || !principal.accountActive() || !principal.versionedAuthorization() && !principal.roleActive())
+                || !principal.accountActive() || !principal.versionedAuthorization())
             throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
         if (principal.expiresAtEpochSecond() <= Instant.now().getEpochSecond()) throw new RagException(RagErrorCode.AUTHENTICATION_EXPIRED);
-        if (properties.isVersionedAuthorizationRequired() && !principal.versionedAuthorization())
-            throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
-        if (!principal.versionedAuthorization() && !"ADMIN".equals(principal.roleCode()) && !"BROKER".equals(principal.roleCode()))
-            throw new RagException(RagErrorCode.FORBIDDEN);
     }
 
     public void requireOwner(AuthRagPrincipal principal, String ownerId) {
@@ -74,14 +65,12 @@ public class MemoryRagSecurity {
 
     public void requireConstraintRead(AuthRagPrincipal principal) {
         requireCurrent(principal);
-        if (principal.versionedAuthorization() ? !principal.hasPermission("memory.constraint.read")
-                : !properties.getConstraintReadRoles().contains(principal.roleCode())) throw new RagException(RagErrorCode.FORBIDDEN);
+        if (!principal.hasPermission("memory.constraint.read")) throw new RagException(RagErrorCode.FORBIDDEN);
     }
 
     public void requireAdmin(AuthRagPrincipal principal) {
         requireCurrent(principal);
-        if (principal.versionedAuthorization() ? !principal.hasPermission("memory.constraint.manage")
-                : !"ADMIN".equals(principal.roleCode()) || !properties.getConstraintAdminRoles().contains(principal.roleCode()))
+        if (!principal.hasPermission("memory.constraint.manage"))
             throw new RagException(RagErrorCode.FORBIDDEN);
     }
 
@@ -92,7 +81,7 @@ public class MemoryRagSecurity {
         if (MemoryRagProjectionService.PREFERENCE.equals(request.spaceId())) {
             owner = principal.userId().toString();
             operationCode = "memory.search";
-            if (principal.versionedAuthorization() && !principal.hasPermission(operationCode)) throw new RagException(RagErrorCode.FORBIDDEN);
+            if (!principal.hasPermission(operationCode)) throw new RagException(RagErrorCode.FORBIDDEN);
         }
         else if (MemoryRagProjectionService.CONSTRAINT.equals(request.spaceId())) {
             requireConstraintRead(principal);
@@ -100,16 +89,13 @@ public class MemoryRagSecurity {
         }
         else throw new RagException(RagErrorCode.FORBIDDEN);
         long now = Instant.now().getEpochSecond();
-        if (principal.versionedAuthorization()) {
-            return RagScopeSigner.sign(new RagAuthorizationScope(1, properties.getKeyId(), "memory-service", "memory-service",
-                    request.spaceId(), principal.userId().toString(), RagOperation.SEARCH, RagCanonicalHash.requestHash(request),
-                    properties.getPolicyVersion(), now, Math.min(now + 60, principal.expiresAtEpochSecond()), owner,
-                    List.of(), true, false, AuthRagPrincipal.VERSIONED_AUTHORIZATION_VERSION,
-                    principal.permissionRevision(), principal.credentialEpoch(), principal.businessAdmin(), operationCode,
-                    principal, null, null),
-                    secret(properties.getSigningSecret()));
-        }
-        return RagScopeSigner.sign(new RagAuthorizationScope(1, properties.getKeyId(), "memory-service", "memory-service", request.spaceId(), principal.userId().toString(), RagOperation.SEARCH, RagCanonicalHash.requestHash(request), properties.getPolicyVersion(), now, Math.min(now + 60, principal.expiresAtEpochSecond()), owner, List.of(), true, null), secret(properties.getSigningSecret()));
+        return RagScopeSigner.sign(new RagAuthorizationScope(1, properties.getKeyId(), "memory-service", "memory-service",
+                request.spaceId(), principal.userId().toString(), RagOperation.SEARCH, RagCanonicalHash.requestHash(request),
+                properties.getPolicyVersion(), now, Math.min(now + 60, principal.expiresAtEpochSecond()), owner,
+                List.of(), true, false, AuthRagPrincipal.VERSIONED_AUTHORIZATION_VERSION,
+                principal.permissionRevision(), principal.credentialEpoch(), principal.businessAdmin(), operationCode,
+                principal, null, null),
+                secret(properties.getSigningSecret()));
     }
 
     public RagAuthEnvelope searchAuthentication(RagSearchRequest request, AuthRagPrincipal principal, RagCredentialContext credentials) {

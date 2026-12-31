@@ -44,7 +44,6 @@ public final class LegacyConsumers {
     static final String SCORING = "siliconflow-bge-reranker-v2-m3-relevance-v1";
     private final Map<String, String> config;
     private final ListingRagProperties properties = new ListingRagProperties();
-    private final boolean versioned;
     private final boolean enhanced;
     private final MemoryRagTestSupport memory = new MemoryRagTestSupport();
     private final MemoryArchiveStore archive = new MemoryArchiveStore(memory.jdbc,
@@ -56,14 +55,12 @@ public final class LegacyConsumers {
 
     public LegacyConsumers(Map<String, String> config) {
         this.config = config;
-        versioned = Boolean.parseBoolean(config.get("versioned"));
         enhanced = Boolean.parseBoolean(config.get("enhanced"));
         token = new RagCredentialContext(config.get("token"));
         memory.properties.setSigningSecret(config.get("memory-service"));
         memory.properties.setAuthSigningSecret(config.get("auth"));
         memory.properties.setCandidateAuthorizationKeyId("contract-callback");
         memory.properties.setCandidateAuthorizationSecret(config.get("callback"));
-        memory.properties.setVersionedAuthorizationRequired(versioned);
         memory.properties.setDomainSearchEnabled(true);
         memory.properties.setDomainProjectionEnabled(true);
         memory.properties.setSemanticScoringVersions(Set.of(SCORING));
@@ -111,8 +108,6 @@ public final class LegacyConsumers {
         properties.setSecret(config.get("listing-master-service"));
         properties.setAuthResponseKeyId("auth-response");
         properties.setAuthResponseSecret(config.get("auth"));
-        properties.setReadRoleCodes(Set.of("BROKER"));
-        properties.setVersionedAuthorizationRequired(versioned);
         var caller = new ListingRagProperties.TrustedCaller();
         caller.setCallerService("agent-service");
         caller.setSecret(config.get("agent-service"));
@@ -125,8 +120,8 @@ public final class LegacyConsumers {
     private void listing(ListingRagIdentity identity, RagRetrievalRpcService endpoint) throws Exception {
         var calls = new ArrayList<RagSearchRequest>();
         RagRetrievalRpcService retrieval = (req, signature, credentials, scope) -> {
-            assertEquals(versioned, scope.versionedAuthorization());
-            assertEquals(versioned, credentials == null);
+            assertTrue(scope.versionedAuthorization());
+            assertNull(credentials);
             calls.add(req);
             var result = endpoint.search(req, signature, credentials, scope);
             assertEquals(req.requestId(), result.requestId());

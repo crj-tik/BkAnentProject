@@ -6,7 +6,6 @@ import com.bkanent.auth.authorization.EffectivePermissionService;
 import com.bkanent.auth.entity.UserAccountEntity;
 import com.bkanent.auth.service.AuthTokenService;
 import com.bkanent.auth.service.UserAccountService;
-import com.bkanent.auth.service.UserManagementService;
 import com.bkanent.common.rag.AuthRagPrincipal;
 import com.bkanent.common.rag.RagActorMode;
 import com.bkanent.common.rag.RagAuthEnvelope;
@@ -27,7 +26,7 @@ import java.util.Set;
 
 /**
  * Minimal RAG principal facts (KI-55/D3), not a resource-permission or token-issuing endpoint.
- * Both RPC directions use independent service keys; the existing auth RPC is unchanged.
+ * Both RPC directions use independent service keys; user facts come only from the current Auth authorization snapshot.
  * Credentials are dedicated RPC arguments, never logged or copied into the response.
  */
 @DubboService(serialization = "fastjson2ctor", preferSerialization = "fastjson2ctor")
@@ -49,16 +48,13 @@ public class RagPrincipalRpcServiceImpl implements RagPrincipalRpcService {
 
     private final AuthTokenService authTokenService;
     private final UserAccountService userAccountService;
-    private final UserManagementService userManagementService;
     private final AuthRagRpcProperties properties;
 
     public RagPrincipalRpcServiceImpl(AuthTokenService authTokenService,
                                       UserAccountService userAccountService,
-                                      UserManagementService userManagementService,
                                       AuthRagRpcProperties properties) {
         this.authTokenService = authTokenService;
         this.userAccountService = userAccountService;
-        this.userManagementService = userManagementService;
         this.properties = properties;
     }
 
@@ -85,10 +81,12 @@ public class RagPrincipalRpcServiceImpl implements RagPrincipalRpcService {
         // This RPC has no business payload: its request hash is the canonical credential digest.
         RagRequestSigner.verify(authentication, credentialDigest, AUTH_SERVICE, RagOperation.RESOLVE_PRINCIPAL,
                 authentication.requestId(), credentials, incomingKey, Instant.now());
+        if (versionedAuthorization == null) throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
 
         if (credentials.beacon() != null) {
             if (beacons == null) throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
             AuthRagPrincipal principal = beacons.principal(credentials, incomingKey.callerService());
+            if (!principal.versionedAuthorization()) throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
             Instant now = Instant.now();
             RagAuthEnvelope response = RagRequestSigner.sign(new RagAuthEnvelope(CONTRACT_VERSION,
                     properties.getResponseKeyId(), incomingKey.callerService(), AUTH_SERVICE,
@@ -119,24 +117,14 @@ public class RagPrincipalRpcServiceImpl implements RagPrincipalRpcService {
                     || !"ACTIVE".equalsIgnoreCase(account.getAccountStatus())) {
                 throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
             }
-            if (versionedAuthorization != null) {
-                AuthAccountMutationService.AuthorizationInfo info = versionedAuthorization.authorizationInfo(account.getId());
-                EffectivePermissionService.Snapshot snapshot = info.snapshot();
-                if (!"ACTIVE".equals(snapshot.status())) throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
-                roleActive = snapshot.businessAdmin() || !info.roles().isEmpty();
-                principal = new AuthRagPrincipal(account.getId(), account.getRoleCode(), true, roleActive,
-                        tokenPrincipal.expiresAt(), AuthRagPrincipal.VERSIONED_AUTHORIZATION_VERSION,
-                        snapshot.permissionRevision(), snapshot.credentialEpoch(), snapshot.businessAdmin(),
-                        info.roles(), snapshot.permissions(), null);
-            } else {
-                if (!UserManagementService.isSupportedRole(account.getRoleCode())) {
-                    throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
-                }
-                roleActive = userManagementService.isActiveRole(account.getRoleCode());
-                if (!roleActive) throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
-                principal = new AuthRagPrincipal(account.getId(), account.getRoleCode(), true, true,
-                        tokenPrincipal.expiresAt());
-            }
+            AuthAccountMutationService.AuthorizationInfo info = versionedAuthorization.authorizationInfo(account.getId());
+            EffectivePermissionService.Snapshot snapshot = info.snapshot();
+            if (!"ACTIVE".equals(snapshot.status())) throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
+            roleActive = snapshot.businessAdmin() || !info.roles().isEmpty();
+            principal = new AuthRagPrincipal(account.getId(), account.getRoleCode(), true, roleActive,
+                    tokenPrincipal.expiresAt(), AuthRagPrincipal.VERSIONED_AUTHORIZATION_VERSION,
+                    snapshot.permissionRevision(), snapshot.credentialEpoch(), snapshot.businessAdmin(),
+                    info.roles(), snapshot.permissions(), null);
         } catch (RagException exception) {
             throw exception;
         } catch (RuntimeException exception) {

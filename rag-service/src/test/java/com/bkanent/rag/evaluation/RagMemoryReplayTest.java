@@ -178,7 +178,7 @@ class RagMemoryReplayTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
+    @ValueSource(booleans = {true})
     void onlyActivePreferenceForSignedUser(boolean versioned) {
         var attempt = new Attempt();
         var response = attempt.run(PREFERENCE, versioned, 7, null, RagFailurePolicy.STRICT);
@@ -187,7 +187,7 @@ class RagMemoryReplayTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
+    @ValueSource(booleans = {true})
     void crossOwnerRejectedBeforeRecall(boolean versioned) {
         var attempt = new Attempt();
         long reads = fixture.ledgerReads();
@@ -200,7 +200,7 @@ class RagMemoryReplayTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
+    @ValueSource(booleans = {true})
     void constraintDoesNotExerciseCandidateGrant(boolean versioned) {
         assertFalse(fixture.require(CONSTRAINT).candidateAuthorizationRequired());
         var attempt = new Attempt();
@@ -216,7 +216,7 @@ class RagMemoryReplayTest {
         var expected = contract.expected(id);
         var bodies = new HashMap<String, String>();
         for (var block : contract.privateMemory().required("blocks")) bodies.put(block.required("id").asText(), block.required("body").asText());
-        for (boolean versioned : List.of(false, true)) {
+        for (boolean versioned : List.of(true)) {
             for (var policy : RagFailurePolicy.values()) {
                 var attempt = new Attempt();
                 RagErrorCode error = null;

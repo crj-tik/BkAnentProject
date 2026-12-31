@@ -75,7 +75,7 @@ class RagBaselineFlowTest {
                         .mapToObj(i -> new RerankValidator.RankedIndex(i, 1.0 / (1 + i))).toList(), profile),
                 ledger::visible, 2);
 
-        var flow = new RagBaselineFlow(root, client(false, 7), stores);
+        var flow = new RagBaselineFlow(root, client(true, 7), stores);
         assertThrows(IllegalStateException.class, () -> flow.submit(Step.TOMBSTONES));
         assertEquals(120, flow.submit(Step.SEED));
         assertThrows(IllegalStateException.class, () -> flow.submit(Step.SEED));
@@ -118,7 +118,7 @@ class RagBaselineFlowTest {
             assertEquals(vector.rows, milvus.rows);
             assertThrows(IllegalStateException.class, () -> runner.load(repo, keyword, milvus));
             Set<String> ids = new HashSet<>();
-            for (boolean versioned : List.of(false, true)) {
+            for (boolean versioned : List.of(true)) {
                 var capture = new RagDevCapture(models);
                 var observed = capture.observe(fixture,
                         (s, q, f, l, t) -> fixture.recall(RagRecallMode.KEYWORD, q, f, l),
@@ -175,7 +175,7 @@ class RagBaselineFlowTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {true, false})
+    @ValueSource(booleans = {true})
     void signedReplayWithPhysicalChecksAndRedactedTraces(boolean versioned) throws Exception {
         var flow = new RagBaselineFlow(root, client(versioned, 7), stores);
         var result = flow.replay("test-round", "test-condition", versioned ? "versioned" : "legacy");
@@ -197,11 +197,11 @@ class RagBaselineFlowTest {
 
     @Test
     void refusesChangedWatermarksAndUnknownPhysicalRecords() throws IOException {
-        var client = client(false, 7);
+        var client = client(true, 7);
         var stale = new HashMap<>(vector.rows);
         stale.put("outside", new Stored(1, "a".repeat(64)));
         var flow = new RagBaselineFlow(root, client, route -> route == RagRecallMode.VECTOR ? stale : es.rows);
-        assertThrows(IllegalStateException.class, () -> flow.replay("test", "env", "legacy"));
+        assertThrows(IllegalStateException.class, () -> flow.replay("test", "env", "versioned"));
         stale.remove("outside");
         String id = stale.keySet().iterator().next();
         stale.put(id, new Stored(1, "0".repeat(64)));

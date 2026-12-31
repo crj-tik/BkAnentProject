@@ -82,7 +82,6 @@ rag:
     model: BAAI/bge-reranker-v2-m3
     protocol: siliconflow
   security:
-    versioned-authorization-enabled: ${RAG_VERSIONED_AUTHORIZATION_ENABLED:false}
     auth-request-key-id: rag-current
     auth-request-secret: ${RAG_AUTH_RPC_SECRET:}
     auth-response-key-id: ${AUTH_RAG_RPC_RESPONSE_KEY_ID:auth-current}

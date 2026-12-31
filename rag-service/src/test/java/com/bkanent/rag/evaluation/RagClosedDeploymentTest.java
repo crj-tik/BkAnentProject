@@ -182,7 +182,7 @@ class RagClosedDeploymentTest {
                 assertNull(ReflectionTestUtils.getField(visibility, "batch"));
             }
             var observations = new TreeMap<String, Object>();
-            for (boolean versioned : List.of(false, true)) {
+            for (boolean versioned : List.of(true)) {
                 clearInvocations(es, vector, rank);
                 hits.set(0);
                 long reads = fixture.pointReads();

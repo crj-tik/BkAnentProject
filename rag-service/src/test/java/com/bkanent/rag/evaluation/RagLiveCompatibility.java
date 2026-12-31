@@ -36,7 +36,7 @@ final class RagLiveCompatibility {
         var expected = new HashMap<>(EXPECTED);
         for (var mode : RagSearchMode.values()) {
             for (var policy : RagFailurePolicy.values()) {
-                for (boolean versioned : List.of(false, true)) {
+                for (boolean versioned : List.of(true)) {
                     expected.put("mode/" + mode + "-" + policy + "-" + versioned, mode.name());
                 }
             }
@@ -46,7 +46,7 @@ final class RagLiveCompatibility {
 
     static void review(List<RagDataset.Scenario> scenarios, List<Case> cases, List<Permit> permits) {
         var expected = expectations();
-        require(scenarios.size() == 53 && expected.keySet().equals(new HashSet<>(scenarios.stream()
+        require(scenarios.size() == 41 && expected.keySet().equals(new HashSet<>(scenarios.stream()
                 .map(row -> row.category() + "/" + row.key()).toList())), "scenarioManifest");
         for (var row : cases) {
             String key = row.category() + "/" + row.key();
@@ -56,7 +56,7 @@ final class RagLiveCompatibility {
         }
         require(expected.isEmpty(), "missingScenarios");
         var remaining = new HashSet<String>();
-        for (var auth : List.of("legacy", "versioned")) {
+        for (var auth : List.of("versioned")) {
             for (var scenario : List.of("partial", "revoked", "unavailable", "outside")) {
                 for (var policy : RagFailurePolicy.values()) remaining.add(auth + "/" + scenario + "/" + policy);
             }

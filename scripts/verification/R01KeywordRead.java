@@ -228,7 +228,6 @@ public final class R01KeywordRead {
         props.setSecret(input.required("signing").textValue());
         props.setAuthResponseKeyId(input.required("responseKeyId").textValue());
         props.setAuthResponseSecret(input.required("response").textValue());
-        props.setReadRoleCodes(Set.of("ADMIN", "BROKER"));
         var caller = new ListingRagProperties.TrustedCaller();
         caller.setCallerService("agent-service");
         caller.setSecret(input.required("agent").textValue());

@@ -36,7 +36,6 @@ class AgentRagContextPropagationTest {
         KeyPair authority = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var entry = entry(authority, clock, now);
         var properties = new AgentRagConsumerProperties();
-        properties.setVersionedAuthorizationRequired(true);
         properties.setKnowledgeEnabled(true);
         properties.setSupervisorOwnerConfirmed(true);
         properties.setSupervisorOwnerDomain("agent-service");

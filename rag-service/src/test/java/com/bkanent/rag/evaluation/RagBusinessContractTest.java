@@ -175,7 +175,7 @@ class RagBusinessContractTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
+    @ValueSource(booleans = {true})
     void injectableListingBoundaryUsesOriginalRetrieval(boolean versioned) {
         var req = dto(contract.input("agent.listing"), RagListingSearchRequest.class);
         var rows = List.of(dto(contract.input("listing.readback").required("current"), Current[].class));
@@ -187,7 +187,7 @@ class RagBusinessContractTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"auth.legacy", "auth.versioned", "auth.tampered", "auth.expired", "auth.withdrawn"})
+    @ValueSource(strings = {"auth.versioned", "auth.tampered", "auth.expired", "auth.withdrawn"})
     void listingCallsSignedRetrievalWithTheExpectedAuthorization(String id) {
         var input = contract.input(id);
         var expected = contract.expected(id);

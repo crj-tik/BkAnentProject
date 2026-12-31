@@ -209,7 +209,7 @@ def launch(verify, guarded=False):
         # Spring AI 构造器需要非空值。真实 Key 不传入；没有可用模型账本时，连诊断请求也不能出站。
         env.update(BK_HOST_DUBBO_ENABLED='true', BK_HOST_DUBBO_MAP=str(MAP), SPRING_PROFILES_ACTIVE='host-r01',
                    SILICONFLOW_API_KEY='host-debug-no-provider-credential', RAG_MODEL_BUDGET_FILE=str(Path(tmp)/'disabled-model-budget'),
-                   RAG_INDEX_WORKER_ENABLED='false', RAG_VERSIONED_AUTHORIZATION_ENABLED='false')
+                   RAG_INDEX_WORKER_ENABLED='false')
         args = [java, '-Xms96m', '-Xmx448m', '-XX:ActiveProcessorCount=2', '-Dfile.encoding=UTF-8', '-Duser.home='+tmp,
                 '-Ddubbo.application.migration.step=FORCE_INTERFACE', '-Ddubbo.registry.enable-empty-protection=false',
                 '-Ddubbo.registry.register=false', '-Ddubbo.application.register-consumer=false', '-Ddubbo.provider.export=false',

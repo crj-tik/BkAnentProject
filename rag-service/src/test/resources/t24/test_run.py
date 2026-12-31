@@ -94,8 +94,7 @@ class PreflightTest(unittest.TestCase):
     def test_rejects_missing_duplicate_and_enhanced_client_records(self):
         frozen = {name: SHA for name in RUN["CLIENTS"]["MODULES"]}
         records = [f"T19 jar={name} sha256={SHA}" for name in RUN["TOOLS"]["SUITES"]]
-        records.extend(f"T19 versioned={flag} strategy=rrf-v1 listingCalls=2 privateRanks=1 admin=inspect,provision,replay PASS"
-                       for flag in ("false", "true"))
+        records.append("T19 versioned=true strategy=rrf-v1 listingCalls=2 privateRanks=1 admin=inspect,provision,replay PASS")
         validate = RUN["CLIENTS"]["validate"]
         validate(frozen, records)
         for changed in (records[:-1], records + [records[-1]], records + ["T20 PASS"], records[1:]):

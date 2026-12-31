@@ -33,7 +33,7 @@ import static com.bkanent.rag.config.RagSecurityProperties.bytes;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
-/** 两种授权下分别验证默认路径和本地增强路径。跨版本调用只传递方法签名与二进制消息。 */
+/** 当前版本化授权下验证默认路径和本地增强路径。跨版本调用只传递方法签名与二进制消息。 */
 public final class CurrentProvider {
     private static final String LISTING = "listing-master-service";
     private static final String MEMORY = "memory-service";
@@ -42,7 +42,6 @@ public final class CurrentProvider {
             MemoryRagRecordType.PREFERENCE_HISTORY, "marketing", "marketing-agent");
     private final Map<String, String> config = new HashMap<>();
     private final RagReplayFixture fixture;
-    private final boolean versioned;
     private final ListingTrace trace;
     private final Map<String, List<Map<RagRecallMode, RecallHit>>> data = new HashMap<>();
     private final AtomicInteger privateRanks = new AtomicInteger();
@@ -59,22 +58,18 @@ public final class CurrentProvider {
             assertNotSame(RagSearchRequest.class, legacy.loadClass(RagSearchRequest.class.getName()));
             assertThrows(ClassNotFoundException.class, () -> legacy.loadClass(RagRetrievalService.class.getName()));
             for (boolean enhanced : args[2].equals("t20") ? List.of(false, true) : List.of(false)) {
-                for (boolean versioned : List.of(false, true)) {
-                    try (var fixture = new RagReplayFixture(root)) {
-                        new CurrentProvider(fixture, versioned, enhanced, root).run(legacy);
-                    }
+                try (var fixture = new RagReplayFixture(root)) {
+                    new CurrentProvider(fixture, enhanced, root).run(legacy);
                 }
             }
         }
     }
 
-    private CurrentProvider(RagReplayFixture fixture, boolean versioned, boolean enhanced, Path root) throws Exception {
+    private CurrentProvider(RagReplayFixture fixture, boolean enhanced, Path root) throws Exception {
         this.fixture = fixture;
-        this.versioned = versioned;
         for (String name : List.of("token", "admin", "auth", "callback", "agent-service", "rag-service", LISTING, MEMORY)) {
             config.put(name, UUID.randomUUID().toString());
         }
-        config.put("versioned", Boolean.toString(versioned));
         config.put("enhanced", Boolean.toString(enhanced));
         var homes = RagDataset.JSON.readValue(root.resolve("dev/listings.json").toFile(), RagDataset.Listing[].class);
         String neighborhood = Arrays.stream(homes).filter(h -> "VISIBLE".equals(h.state())).findFirst().orElseThrow()
@@ -124,10 +119,9 @@ public final class CurrentProvider {
         boolean active = trace == null || trace.accountActive(caller);
         long now = Instant.now().getEpochSecond();
         String role = admin ? "ADMIN" : "BROKER";
-        var principal = versioned
-                ? new AuthRagPrincipal(42L, role, active, true, now + 300, AuthRagPrincipal.VERSIONED_AUTHORIZATION_VERSION,
-                        7, 3, admin, List.of(role), admin ? List.of("rag.space.manage") : List.of("listing.read", "memory.search"), null)
-                : new AuthRagPrincipal(42L, role, active, true, now + 300);
+        var principal = new AuthRagPrincipal(42L, role, active, true, now + 300,
+                AuthRagPrincipal.VERSIONED_AUTHORIZATION_VERSION, 7, 3, admin, List.of(role),
+                admin ? List.of("rag.space.manage") : List.of("listing.read", "memory.search"), null);
         var proof = new RagAuthEnvelope(1, "auth-response", caller, "auth-service",
                 RagOperation.RESOLVE_PRINCIPAL_RESPONSE, envelope.requestId(), RagCanonicalHash.principalHash(principal),
                 RagActorMode.USER, "42", now, now + 60, RagCanonicalHash.credentialDigest(token), null);
@@ -155,7 +149,7 @@ public final class CurrentProvider {
                         Set.of(RagOperation.SEARCH, RagOperation.MEMORY_SEARCH, RagOperation.SUBMIT, RagOperation.GET_STATUS),
                         config.get(MEMORY)));
         var properties = new RagSecurityProperties(keys, "rag-request", config.get("rag-service"),
-                "auth-response", config.get("auth"), versioned);
+                "auth-response", config.get("auth"));
         var access = new RagAccessControl(fixture, properties, () -> this::authenticate, Clock.systemUTC());
         var old = Thread.currentThread().getContextClassLoader();
         Class<?> type = legacy.loadClass("com.bkanent.memory.service.LegacyConsumers");
@@ -220,10 +214,10 @@ public final class CurrentProvider {
             assertEquals(1, privateRanks.get());
             if (trace == null) {
                 assertEquals(2, listingCalls.size());
-                System.out.printf("T19 versioned=%s strategy=rrf-v1 listingCalls=%d privateRanks=%d admin=inspect,provision,replay PASS%n",
-                        versioned, listingCalls.size(), privateRanks.get());
+                System.out.printf("T19 versioned=true strategy=rrf-v1 listingCalls=%d privateRanks=%d admin=inspect,provision,replay PASS%n",
+                        listingCalls.size(), privateRanks.get());
             } else {
-                trace.verify(versioned);
+                trace.verify();
             }
         } finally {
             registry.close();

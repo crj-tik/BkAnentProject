@@ -1,4 +1,4 @@
-"""在独立进程复用 T19 的关闭路径。只把核对过的客户端摘要和两种授权的断言结果写入回执。"""
+"""在独立进程复用 T19 的关闭路径。只把核对过的客户端摘要和当前授权断言写入回执。"""
 import io
 import json
 from pathlib import Path
@@ -24,8 +24,7 @@ def build(work):
 
 def validate(frozen, records):
     expected = [f"T19 jar={module} sha256={frozen[module]}" for module in TOOLS["SUITES"]]
-    expected += [f"T19 versioned={value} strategy=rrf-v1 listingCalls=2 privateRanks=1 admin=inspect,provision,replay PASS"
-                 for value in ("false", "true")]
+    expected += ["T19 versioned=true strategy=rrf-v1 listingCalls=2 privateRanks=1 admin=inspect,provision,replay PASS"]
     TOOLS["check"](records == expected, "LEGACY_RPC_INCOMPLETE")
 
 

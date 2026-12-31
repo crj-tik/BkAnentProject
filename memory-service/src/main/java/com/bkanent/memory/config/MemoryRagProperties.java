@@ -4,7 +4,6 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.stereotype.Component;
 
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
 
@@ -19,15 +18,12 @@ public class MemoryRagProperties {
     private String candidateAuthorizationSecret;
     private String policyVersion = "memory-v1";
     private Map<String, TrustedCaller> trustedCallers = new LinkedHashMap<>();
-    private Set<String> constraintReadRoles = new LinkedHashSet<>();
-    private Set<String> constraintAdminRoles = new LinkedHashSet<>();
     private Set<String> semanticScoringVersions = new LinkedHashSet<>();
     private boolean dispatcherEnabled;
     /** Writes versioned private memory documents into the registered v2 spaces. Disabled by default. */
     private boolean domainProjectionEnabled;
     /** Uses authorized RAG candidates for memory v2 reads. Dependency failures never fall back to SQL scans. */
     private boolean domainSearchEnabled;
-    private boolean versionedAuthorizationRequired;
     private int dispatchBatchSize = 25;
     private int maxAttempts = 5;
     private long retryDelayMs = 1000;
@@ -48,10 +44,6 @@ public class MemoryRagProperties {
     public void setPolicyVersion(String value) { policyVersion = value; }
     public Map<String, TrustedCaller> getTrustedCallers() { return trustedCallers; }
     public void setTrustedCallers(Map<String, TrustedCaller> value) { trustedCallers = value == null ? new LinkedHashMap<>() : new LinkedHashMap<>(value); }
-    public Set<String> getConstraintReadRoles() { return constraintReadRoles; }
-    public void setConstraintReadRoles(Set<String> value) { constraintReadRoles = value == null ? Set.of() : Set.copyOf(value); }
-    public Set<String> getConstraintAdminRoles() { return constraintAdminRoles; }
-    public void setConstraintAdminRoles(Set<String> value) { constraintAdminRoles = value == null ? Set.of() : Set.copyOf(value); }
     public Set<String> getSemanticScoringVersions() { return semanticScoringVersions; }
     public void setSemanticScoringVersions(Set<String> value) { semanticScoringVersions = value == null ? Set.of() : Set.copyOf(value); }
     public boolean isDispatcherEnabled() { return dispatcherEnabled; }
@@ -60,8 +52,6 @@ public class MemoryRagProperties {
     public void setDomainProjectionEnabled(boolean value) { domainProjectionEnabled = value; }
     public boolean isDomainSearchEnabled() { return domainSearchEnabled; }
     public void setDomainSearchEnabled(boolean value) { domainSearchEnabled = value; }
-    public boolean isVersionedAuthorizationRequired() { return versionedAuthorizationRequired; }
-    public void setVersionedAuthorizationRequired(boolean value) { versionedAuthorizationRequired = value; }
     public int getDispatchBatchSize() { return dispatchBatchSize; }
     public void setDispatchBatchSize(int value) { if (value < 1 || value > 100) throw new IllegalArgumentException("dispatchBatchSize"); dispatchBatchSize = value; }
     public int getMaxAttempts() { return maxAttempts; }

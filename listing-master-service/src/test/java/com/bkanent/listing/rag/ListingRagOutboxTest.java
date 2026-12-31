@@ -123,7 +123,11 @@ class ListingRagOutboxTest {
         var scopes = new ListingRagGrantService(jdbc, mock(ListingRagIdentity.class), outbox, properties);
         var request = ListingRagFacade.request(ListingRagFacadeTest.input(null, null, null));
         for (String role : List.of("ADMIN", "BROKER")) {
-            var principal = new AuthRagPrincipal(7L, role, true, true, java.time.Instant.now().getEpochSecond() + 3600);
+            boolean admin = "ADMIN".equals(role);
+            long now = java.time.Instant.now().getEpochSecond();
+            var principal = new AuthRagPrincipal(7L, role, true, true, now + 3600,
+                    AuthRagPrincipal.VERSIONED_AUTHORIZATION_VERSION, 1, 1, admin, List.of(role),
+                    admin ? List.of("listing.read", "listing.read.all") : List.of("listing.read"), null);
             var scope = scopes.scope(principal, request);
             RagScopeSigner.verify(scope, new RagSigningKey("listing-current", "listing-master-service", "listing-master-service",
                     Set.of(RagOperation.SEARCH), ListingRagIdentityTest.DOMAIN.getBytes(java.nio.charset.StandardCharsets.UTF_8)),

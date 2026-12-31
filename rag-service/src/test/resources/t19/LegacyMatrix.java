@@ -72,7 +72,7 @@ final class LegacyMatrix {
     }
 
     private RagSearchResponse search(RagSearchRequest request, RagSearchRequest signed, RagAuthorizationScope scope) {
-        var credentials = principal.versionedAuthorization() ? null : token;
+        var credentials = (RagCredentialContext) null;
         var signature = identity.sign("rag-service", RagOperation.SEARCH, signed.requestId(),
                 RagCanonicalHash.requestHash(signed), RagActorMode.USER, "42", credentials);
         return endpoint.search(request, signature, credentials, scope);
@@ -201,9 +201,8 @@ final class LegacyMatrix {
         var request = new RagListingSearchRequest(1, "t20-withdraw", config.get("query"),
                 null, null, null, null, null, null, 20, 20, 2);
         var failure = assertThrows(RagException.class, () -> facade.search(request, token, "42"));
-        // 旧授权在 RAG 的第二次身份查询拒绝。版本化证明仍在有效期内，由 Listing 回查前复验拒绝。
-        assertEquals(principal.versionedAuthorization() ? RagErrorCode.FORBIDDEN
-                : RagErrorCode.AUTHENTICATION_FAILED, failure.code());
+        // 返回前的主体复核失败时，领域回查和索引读取都不得继续。
+        assertEquals(RagErrorCode.FORBIDDEN, failure.code());
         verifyNoInteractions(outbox, listings);
     }
 }

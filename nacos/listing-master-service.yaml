@@ -123,7 +123,6 @@ listing:
     report:
       storage-dir: ${LISTING_COMPARISON_STORAGE_DIR:/app/runtime/reports}
   rag:
-    versioned-authorization-required: ${LISTING_RAG_VERSIONED_AUTHORIZATION_REQUIRED:false}
     space-id: listing.knowledge
     schema-version: "1"
     policy-version: listing-v2
@@ -131,8 +130,6 @@ listing:
     secret: ${LISTING_RAG_RPC_SECRET:}
     auth-response-key-id: ${AUTH_RAG_RPC_RESPONSE_KEY_ID:auth-current}
     auth-response-secret: ${AUTH_RAG_RPC_RESPONSE_SECRET:}
-    read-role-codes: [ADMIN, BROKER]
-    admin-role-codes: [ADMIN]
     dispatcher-enabled: false
     trusted-callers:
       agent-current:

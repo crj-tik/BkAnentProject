@@ -101,7 +101,7 @@ def collect(work, output, prior, identity):
     paths, after = probe("candidate", ROOT, work, output, current)
     check(same(before, after), "CLOSED_BEHAVIOR_DRIFT")
     check(sha(output / "candidate.jar") != backup["A.jar"], "CANDIDATE_MISSING")
-    # 只走 T19 原客户端分支，两个身份模式下四组 RPC 断言任何一处失败即中止。
+    # 只走 T19 原客户端分支，当前版本化授权下四组 RPC 断言任何一处失败即中止。
     rpc = CLIENTS["replay"](work, legacy, paths, frozen)
     check(frozen == {module: sha(path) for module, path in clients.items()}, "CONSUMER_DRIFT")
     check(backup == {name: sha(output / name) for name in backup}, "BACKUP_DRIFT")

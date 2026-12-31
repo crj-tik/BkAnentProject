@@ -75,7 +75,7 @@ class RagListingFlowTest {
             verifyModelChain(fixture, homes, missing, "gap-v1",
                     List.of(sample.query(), place + " 交通", place + " 学区", place + " 装修", place + " 划片学校"),
                     List.of(45, 15, 15, 15, 10));
-            for (boolean versioned : List.of(false, true)) {
+            for (boolean versioned : List.of(true)) {
                 var reference = client(fixture, original, versioned);
                 var selected = client(fixture, batched, versioned);
                 var fixed = client(fixture, scheduled, versioned);
@@ -155,7 +155,7 @@ class RagListingFlowTest {
                                   List<String> inputs, List<Integer> limits) throws Exception {
         var model = new RagVectorFlowFixture(fixture, homes, query, inputs, limits);
         try (var ctx = context(fixture, "batch-v1", dispatch, model.store())) {
-            for (boolean versioned : List.of(false, true)) {
+            for (boolean versioned : List.of(true)) {
                 var result = run(fixture, client(fixture, ctx, versioned), query);
                 if (dispatch.equals("gap-v1")) assertEquals(2, result.reads());
                 var hit = result.candidates().stream().filter(c -> c.documentId().equals(model.documentId()))

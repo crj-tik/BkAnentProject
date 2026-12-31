@@ -122,7 +122,7 @@ final class RagDevBaseline {
                 stage = "WATERMARK";
                 try (var stores = new RagBaselineStores(ctx.getBean(ElasticsearchDeadlineReader.class),
                         ctx.getBean("ragActualMilvusClient", MilvusServiceClient.class), data)) {
-                    var client = new RagDevCaller().client(registry, ctx.getBean(RagIndexService.class), null, false, 7);
+                    var client = new RagDevCaller().client(registry, ctx.getBean(RagIndexService.class), null, true, 7);
                     var flow = new RagBaselineFlow(data, client, stores);
                     // 已装载复核只查账本与物理存储，不触发能力续期、重派或补偿。
                     var before = flow.inspect(loaded ? RagBaselineFlow.Step.VERIFY : RagBaselineFlow.Step.SEED);
@@ -181,7 +181,7 @@ final class RagDevBaseline {
                 "RERANK", "重排输出", "RETURN", "原版 RPC 提供者经 fastjson2ctor 编解码返回",
                 "Auth", "合成 BROKER 双协议签名替身", "DOMAIN", "未实测，业务契约另见离线套件",
                 "Memory", "仅离线许可与撤回契约", "SQL", "只计可见性校验，不计驱动重试"));
-        for (boolean versioned : List.of(false, true)) {
+        for (boolean versioned : List.of(true)) {
             var capture = new RagDevCapture(models);
             var service = capture.observe(registry, es::search, (s, q, f, n, t) -> milvus.search(s, q, f, n),
                     ctx.getBean(BgeRerankService.class)::rerank, ledger);

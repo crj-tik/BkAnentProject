@@ -100,7 +100,6 @@ memory:
       max-token-budget: ${MEMORY_V2_EXPERIENCE_MAX_TOKEN_BUDGET:2048}
       half-life-days: ${MEMORY_V2_EXPERIENCE_HALF_LIFE_DAYS:180}
   rag:
-    versioned-authorization-required: ${MEMORY_RAG_VERSIONED_AUTHORIZATION_REQUIRED:false}
     key-id: ${MEMORY_RAG_RPC_KEY_ID:memory-current}
     signing-secret: ${MEMORY_RAG_RPC_SECRET:}
     auth-key-id: ${AUTH_RAG_RPC_RESPONSE_KEY_ID:}
@@ -109,9 +108,6 @@ memory:
     dispatcher-enabled: ${MEMORY_RAG_DISPATCHER_ENABLED:false}
     domain-projection-enabled: ${MEMORY_RAG_DOMAIN_PROJECTION_ENABLED:false}
     domain-search-enabled: ${MEMORY_RAG_DOMAIN_SEARCH_ENABLED:false}
-    # Explicit deployment-managed registration, never seed every active role.
-    constraint-read-roles: ${MEMORY_RAG_CONSTRAINT_READ_ROLES:}
-    constraint-admin-roles: ${MEMORY_RAG_CONSTRAINT_ADMIN_ROLES:}
     # LR-43: empty by default; deployment must explicitly register verified scoringVersion(s).
     semantic-scoring-versions: ${MEMORY_RAG_SEMANTIC_SCORING_VERSIONS:}
     trusted-callers: {}

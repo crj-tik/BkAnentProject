@@ -64,7 +64,7 @@ public class RagLocalLoadTest {
     void dependencyFailuresStopAtTheirOwnStageAndRecover(@TempDir Path temp) throws Exception {
         var root = temp.resolve("data");
         RagDataset.main(new String[]{root.toString(), "dev"});
-        for (boolean versioned : List.of(false, true)) {
+        for (boolean versioned : List.of(true)) {
             boolean enhanced = Boolean.parseBoolean(System.getProperty("t22.enhanced", "true"));
             try (var session = new RagLoadSession(root, enhanced, versioned)) {
                 var steps = new ArrayList<Step>();
@@ -199,7 +199,7 @@ public class RagLocalLoadTest {
     private static void warmService(Path root, boolean enhanced, List<Step> steps, boolean pooled,
                                     List<Map<String, Object>> startup) throws Exception {
         // 两版固定执行相同的启动负载，保留每段统计，禁止按耗时挑选计分起点。测量另建会话。
-        for (boolean versioned : List.of(false, true)) {
+        for (boolean versioned : List.of(true)) {
             try (var session = new RagLoadSession(root, enhanced, versioned, pooled)) {
                 for (int cycle = 1; cycle <= 10; cycle++) {
                     var start = Jvm.sample();
@@ -225,8 +225,7 @@ public class RagLocalLoadTest {
         // 长样本按原顺序完整重复，故障和冷启动后的第一组数据都保留。
         var load = Collections.nCopies(cycles, steps).stream().flatMap(List::stream).toList();
         // 反序对照只交换混合测量块，保留 JVM 启动负载、每块顺序和串行对照。
-        boolean first = Boolean.getBoolean("t22.versionedFirst");
-        for (boolean versioned : List.of(first, !first)) {
+        for (boolean versioned : List.of(true)) {
             try (var session = new RagLoadSession(root, enhanced, versioned, pooled)) {
                 session.warmLedger(preheat);
                 long before = session.pointReads();
@@ -259,7 +258,7 @@ public class RagLocalLoadTest {
     private static List<Map<String, Object>> memoryOnly(Path root, boolean enhanced, boolean pooled, int preheat) throws Exception {
         // 串行对照在两种混合负载结束后执行，或在全新进程单独执行，结果始终分开计数。
         var isolated = new ArrayList<Map<String, Object>>();
-        for (boolean versioned : List.of(false, true)) {
+        for (boolean versioned : List.of(true)) {
             try (var session = new RagLoadSession(root, enhanced, versioned, pooled)) {
                 session.warmLedger(preheat);
                 var request = new Step(1, 1, "private", "none");

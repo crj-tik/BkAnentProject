@@ -39,12 +39,13 @@ final class RagReplayAuthorization {
     }
 
     private RagReplayAuthorization(boolean versioned, String issuer, long actor, RagOperation operation) {
+        if (!versioned) throw new IllegalArgumentException("RAG only supports versioned authorization");
         this.versioned = versioned;
         this.issuer = issuer;
         this.actor = actor;
         var trusted = new RagSecurityProperties.TrustedKey(issuer, issuer, Set.of(operation), ownerKey);
         security = new RagSecurityProperties(Map.of("owner", trusted), "request", UUID.randomUUID().toString(),
-                "response", UUID.randomUUID().toString(), versioned);
+                "response", UUID.randomUUID().toString());
     }
 
     int resolutions() {

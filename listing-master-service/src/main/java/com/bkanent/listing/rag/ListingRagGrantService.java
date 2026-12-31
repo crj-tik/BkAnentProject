@@ -18,27 +18,20 @@ public class ListingRagGrantService {
     }
 
     public RagAuthorizationScope scope(AuthRagPrincipal principal, RagSearchRequest request) {
+        if (!principal.versionedAuthorization()) throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
         boolean activeOnly = ListingRagIdentity.activeOnly(principal);
-        if (principal.versionedAuthorization()) {
-            String operation = principal.hasPermission("listing.read.all") ? "listing.read.all" : "listing.read";
-            if (!principal.hasPermission(operation)) throw new RagException(RagErrorCode.FORBIDDEN);
-            long now = Instant.now().getEpochSecond();
-            long expiry = Math.min(now + 60, principal.expiresAtEpochSecond());
-            var authzResponse = com.bkanent.common.authz.AuthzRequestScope.present()
-                    ? com.bkanent.common.authz.AuthzRequestScope.requireCurrent() : null;
-            return RagScopeSigner.sign(new RagAuthorizationScope(1, properties.getKeyId(), ListingRagIdentity.SERVICE,
-                    ListingRagIdentity.SERVICE, ListingRagIdentity.SPACE, String.valueOf(principal.userId()), RagOperation.SEARCH,
-                    RagCanonicalHash.requestHash(request), properties.getPolicyVersion(), now, expiry,
-                    null, List.of(), activeOnly, true, AuthRagPrincipal.VERSIONED_AUTHORIZATION_VERSION,
-                    principal.permissionRevision(), principal.credentialEpoch(), principal.businessAdmin(), operation,
-                    authzResponse == null ? principal : null, authzResponse, null),
-                    ListingRagIdentity.bytes(properties.getSecret()));
-        }
+        String operation = principal.hasPermission("listing.read.all") ? "listing.read.all" : "listing.read";
+        if (!principal.hasPermission(operation)) throw new RagException(RagErrorCode.FORBIDDEN);
         long now = Instant.now().getEpochSecond();
         long expiry = Math.min(now + 60, principal.expiresAtEpochSecond());
+        var authzResponse = com.bkanent.common.authz.AuthzRequestScope.present()
+                ? com.bkanent.common.authz.AuthzRequestScope.requireCurrent() : null;
         return RagScopeSigner.sign(new RagAuthorizationScope(1, properties.getKeyId(), ListingRagIdentity.SERVICE,
                 ListingRagIdentity.SERVICE, ListingRagIdentity.SPACE, String.valueOf(principal.userId()), RagOperation.SEARCH,
                 RagCanonicalHash.requestHash(request), properties.getPolicyVersion(), now, expiry,
-                null, List.of(), activeOnly, true, null), ListingRagIdentity.bytes(properties.getSecret()));
+                null, List.of(), activeOnly, true, AuthRagPrincipal.VERSIONED_AUTHORIZATION_VERSION,
+                principal.permissionRevision(), principal.credentialEpoch(), principal.businessAdmin(), operation,
+                authzResponse == null ? principal : null, authzResponse, null),
+                ListingRagIdentity.bytes(properties.getSecret()));
     }
 }

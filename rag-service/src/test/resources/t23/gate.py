@@ -10,7 +10,7 @@ BASE = "b2b838bb7adfc2950cf6f6fca618a9c596b05bc8"
 DEV = "56160bc5ce5edfed6eca5cd975408d8c3288302a089dd03b056287f8dba4d277"
 SEALED = {"first": "2a3786b24ed314fe073ae867e021caa5d5414e7898bce9973091e4aa4aa572f6",
           "reserve": "761a655667e61d7266df4de566f1196bb2f916a5bdc7ce46c18b0ac10f1c2939"}
-AUTH = ("legacy", "versioned")
+AUTH = ("versioned",)
 TASKS = ("T20", "T21", "T22")
 GROUPS = ("single", "filter", "same", "independent", "unclear", "access")
 LIMITS = {"memory": 105, "listing": 110}

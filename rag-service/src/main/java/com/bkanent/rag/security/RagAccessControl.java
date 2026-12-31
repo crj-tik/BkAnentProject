@@ -48,7 +48,7 @@ public final class RagAccessControl {
             RagCredentialContext credentials, RagAuthorizationScope scope) {
         long started = System.nanoTime();
         RagSpaceDefinition space = registry.require(request.spaceId());
-        require(!space.candidateAuthorizationRequired()); // v2 memory spaces have no legacy/user-scope route.
+        require(!space.candidateAuthorizationRequired());
         String hash = RagCanonicalHash.requestHash(request);
         verify(space, envelope, credentials, RagOperation.SEARCH, request.requestId(), hash);
         require(envelope.actorMode() == RagActorMode.USER);
@@ -56,32 +56,22 @@ public final class RagAccessControl {
         RagScopeSigner.verify(scope, owner, space.spaceId(), envelope.actorId(), RagOperation.SEARCH,
                 hash, space.ownerDomain(), space.policyVersion(), clock.instant());
         require(space.allowedClients().getOrDefault(owner.callerService(), Set.of()).contains(RagOperation.SEARCH));
-        if (properties.versionedAuthorizationEnabled()) require(scope.versionedAuthorization());
-        else require(!scope.versionedAuthorization());
-        AuthRagPrincipal principal = properties.versionedAuthorizationEnabled()
-                ? versionedSearchPrincipal(envelope, scope) : principal(envelope, credentials);
+        require(scope.versionedAuthorization());
+        AuthRagPrincipal principal = versionedSearchPrincipal(envelope, scope);
         require(String.valueOf(principal.userId()).equals(envelope.actorId()));
-        if (properties.versionedAuthorizationEnabled()) {
-            require(principal.versionedAuthorization() && scope.versionedAuthorization());
-            require(scope.permissionRevision() == principal.permissionRevision()
-                    && scope.credentialEpoch() == principal.credentialEpoch()
-                    && scope.businessAdmin() == principal.businessAdmin());
-            boolean businessWidePermission = "listing.read.all".equals(scope.operationCode());
-            String requiredOperation = requiredSearchPermission(space.spaceId(), businessWidePermission);
-            require(requiredOperation != null && requiredOperation.equals(scope.operationCode())
-                    && principal.hasPermission(requiredOperation));
-        } else {
-            require(!principal.versionedAuthorization() && scope != null && !scope.versionedAuthorization());
-            require(Set.of("ADMIN", "BROKER").contains(principal.roleCode())
-                    && space.searchRoles().contains(principal.roleCode()));
-        }
+        require(principal.versionedAuthorization() && scope.permissionRevision() == principal.permissionRevision()
+                && scope.credentialEpoch() == principal.credentialEpoch()
+                && scope.businessAdmin() == principal.businessAdmin());
+        boolean businessWidePermission = "listing.read.all".equals(scope.operationCode());
+        String requiredOperation = requiredSearchPermission(space.spaceId(), businessWidePermission);
+        require(requiredOperation != null && requiredOperation.equals(scope.operationCode())
+                && principal.hasPermission(requiredOperation));
         List<RagFilter> mandatory = new ArrayList<>();
         boolean listingSearch = "listing.knowledge".equals(space.spaceId());
         if (listingSearch) {
             if (scope.businessWideRead()) {
                 require(scope.ownerId() == null && scope.allowedResourceIds().isEmpty());
-                boolean businessWidePermission = principal.versionedAuthorization()
-                        ? "listing.read.all".equals(scope.operationCode()) : "ADMIN".equals(principal.roleCode());
+                boolean businessWidePermission = "listing.read.all".equals(scope.operationCode());
                 require(businessWidePermission ? Boolean.FALSE.equals(scope.activeOnly()) : Boolean.TRUE.equals(scope.activeOnly()));
             } else {
                 require(!scope.allowedResourceIds().isEmpty() && Boolean.TRUE.equals(scope.activeOnly()));
@@ -100,15 +90,13 @@ public final class RagAccessControl {
         } else {
             // General content is not public just because it has no per-resource scope.
             require(!scope.businessWideRead() && Boolean.TRUE.equals(scope.activeOnly()));
-            if (properties.versionedAuthorizationEnabled()) {
-                require("supervisor.knowledge".equals(space.spaceId()) && scope.allowedResourceIds().isEmpty()
-                        && principal.userId().toString().equals(scope.ownerId()));
-                requiredField(space, "ownerId", RagValueType.STRING);
-                mandatory.add(new RagFilter("ownerId", RagFilterOperator.EQ,
-                        RagValue.string(principal.userId().toString())));
-            }
+            require("supervisor.knowledge".equals(space.spaceId()) && scope.allowedResourceIds().isEmpty()
+                    && principal.userId().toString().equals(scope.ownerId()));
+            requiredField(space, "ownerId", RagValueType.STRING);
+            mandatory.add(new RagFilter("ownerId", RagFilterOperator.EQ,
+                    RagValue.string(principal.userId().toString())));
         }
-        // 房源检索只收录可选的在售候选。兼容旧版全量读取范围的签名编码。
+        // 房源检索只收录可选的在售候选。
         if (listingSearch || Boolean.TRUE.equals(scope.activeOnly())) {
             requiredField(space, "active", RagValueType.BOOLEAN);
             mandatory.add(new RagFilter("active", RagFilterOperator.EQ, RagValue.bool(true)));
@@ -198,12 +186,7 @@ public final class RagAccessControl {
         // Granting management operations to a domain writer never upgrades its SERVICE actor.
         require(envelope.actorMode() == RagActorMode.USER);
         AuthRagPrincipal principal = principal(envelope, credentials);
-        if (properties.versionedAuthorizationEnabled()) {
-            require(principal.versionedAuthorization() && principal.hasPermission("rag.space.manage"));
-        } else {
-            require(!principal.versionedAuthorization()
-                    && "ADMIN".equals(principal.roleCode()) && space.adminRoles().contains(principal.roleCode()));
-        }
+        require(principal.versionedAuthorization() && principal.hasPermission("rag.space.manage"));
     }
 
     private RagSigningKey verify(RagSpaceDefinition space, RagAuthEnvelope envelope, RagCredentialContext credentials,
@@ -227,9 +210,7 @@ public final class RagAccessControl {
         catch (RagException failure) { throw failure; }
         catch (RuntimeException failure) { throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE, "authentication"); }
         if (principal == null || principal.userId() == null || principal.userId() <= 0 || !principal.accountActive()
-                || properties.versionedAuthorizationEnabled() != principal.versionedAuthorization()
-                || !principal.versionedAuthorization() && (principal.roleCode() == null
-                || principal.roleCode().isBlank() || !principal.roleActive())
+                || !principal.versionedAuthorization()
                 || principal.attestation() == null) throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
         if (principal.expiresAtEpochSecond() <= clock.instant().getEpochSecond()) throw new RagException(RagErrorCode.AUTHENTICATION_EXPIRED);
         RagSigningKey responseKey = new RagSigningKey(properties.authResponseKeyId(), "auth-service", null,

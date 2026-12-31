@@ -18,16 +18,14 @@ import static org.mockito.Mockito.*;
 
 class MemoryRagSecurityTest {
     @Test
-    void signedAuthResponseProvidesRealOwnerAndManagedRolesOnly() {
+    void signedAuthResponseProvidesCurrentPermissionsOnly() {
         var f = new MemoryRagTestSupport();
         var principal = f.security.authenticate(f.credentials);
         assertEquals(42L, principal.userId());
         assertThrows(RagException.class, () -> f.security.requireOwner(principal, "43"));
         assertThrows(RagException.class, () -> f.security.requireAdmin(MemoryRagTestSupport.principal("AGENT")));
-        f.properties.setConstraintAdminRoles(Set.of());
-        assertThrows(RagException.class, () -> f.security.requireAdmin(principal));
-        f.properties.setConstraintReadRoles(Set.of());
-        assertThrows(RagException.class, () -> f.security.requireConstraintRead(principal));
+        assertDoesNotThrow(() -> f.security.requireAdmin(principal));
+        assertDoesNotThrow(() -> f.security.requireConstraintRead(principal));
     }
     @Test
     void ownerIsAbsoluteAndThirdRoleOrInactivePrincipalCannotOperate() {
@@ -37,7 +35,6 @@ class MemoryRagSecurityTest {
             assertDoesNotThrow(() -> f.security.requireOwner(principal, "42"));
             assertEquals(RagErrorCode.FORBIDDEN, assertThrows(RagException.class, () -> f.security.requireOwner(principal, "43")).code());
         }
-        f.properties.setConstraintAdminRoles(Set.of("ADMIN", "BROKER", "MANAGER"));
         for (String role : List.of("BROKER", "MANAGER")) {
             assertThrows(RagException.class, () -> f.security.requireAdmin(MemoryRagTestSupport.principal(role)));
         }
@@ -75,25 +72,18 @@ class MemoryRagSecurityTest {
     void defaultsAndNullAllowedSetsRemainFailClosed() {
         var properties = new MemoryRagProperties();
         assertTrue(properties.getSemanticScoringVersions().isEmpty());
-        assertTrue(properties.getConstraintReadRoles().isEmpty());
-        assertTrue(properties.getConstraintAdminRoles().isEmpty());
         assertTrue(properties.getTrustedCallers().isEmpty());
         assertNull(properties.getSigningSecret());
         assertNull(properties.getAuthSigningSecret());
         assertFalse(properties.isDispatcherEnabled());
         var security = new MemoryRagSecurity(properties, (c, a) -> { fail("no principal RPC"); return null; });
-        var principal = MemoryRagTestSupport.principal("ADMIN");
+        long now = Instant.now().getEpochSecond();
+        var principal = versionedPrincipal(now, false, List.of(), List.of());
         assertEquals(RagErrorCode.FORBIDDEN, assertThrows(RagException.class, () -> security.requireConstraintRead(principal)).code());
         assertEquals(RagErrorCode.FORBIDDEN, assertThrows(RagException.class, () -> security.requireAdmin(principal)).code());
         properties.setSemanticScoringVersions(Set.of("test-only-version"));
-        properties.setConstraintReadRoles(Set.of("ADMIN"));
-        properties.setConstraintAdminRoles(Set.of("ADMIN"));
         properties.setSemanticScoringVersions(null);
-        properties.setConstraintReadRoles(null);
-        properties.setConstraintAdminRoles(null);
         assertTrue(properties.getSemanticScoringVersions().isEmpty());
-        assertTrue(properties.getConstraintReadRoles().isEmpty());
-        assertTrue(properties.getConstraintAdminRoles().isEmpty());
         assertEquals(RagErrorCode.FORBIDDEN, assertThrows(RagException.class, () -> security.requireConstraintRead(principal)).code());
         assertEquals(RagErrorCode.FORBIDDEN, assertThrows(RagException.class, () -> security.requireAdmin(principal)).code());
     }
@@ -101,7 +91,6 @@ class MemoryRagSecurityTest {
     @Test
     void versionedScopesCarryAuthEvidenceButNeverWidenPersonalMemoryForBusinessAdmins() {
         var f = new MemoryRagTestSupport();
-        f.properties.setVersionedAuthorizationRequired(true);
         long now = Instant.now().getEpochSecond();
         var personalRequest = RagSearchRequest.defaults("versioned-memory", "memory.preference", "q");
         var personalPrincipal = versionedPrincipal(now, true, List.of(), List.of("memory.search"));

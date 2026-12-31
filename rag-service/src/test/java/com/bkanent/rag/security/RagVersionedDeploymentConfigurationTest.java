@@ -12,24 +12,23 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 class RagVersionedDeploymentConfigurationTest {
     @Test
-    void composeAndBothConfigurationLayersUseOneVersionedProtocolSwitch() throws Exception {
+    void composeAndBothConfigurationLayersDoNotExposeAuthorizationModeSwitches() throws Exception {
         Path root = Path.of(System.getProperty("maven.multiModuleProjectDirectory"));
         var loader = new YamlPropertySourceLoader();
         PropertySource<?> compose = loader.load("compose", new FileSystemResource(root.resolve("docker-compose.yml"))).get(0);
-        Map<String, String[]> settings = Map.of(
-                "agent-service", new String[]{"AGENT_RAG_VERSIONED_AUTHORIZATION_REQUIRED", "agent.rag-consumer.versioned-authorization-required"},
-                "listing-master-service", new String[]{"LISTING_RAG_VERSIONED_AUTHORIZATION_REQUIRED", "listing.rag.versioned-authorization-required"},
-                "memory-service", new String[]{"MEMORY_RAG_VERSIONED_AUTHORIZATION_REQUIRED", "memory.rag.versioned-authorization-required"},
-                "rag-service", new String[]{"RAG_VERSIONED_AUTHORIZATION_ENABLED", "rag.security.versioned-authorization-enabled"});
-        settings.forEach((service, values) -> {
-            assertThat(compose.getProperty("services." + service + ".environment." + values[0]))
-                    .as("Compose switch for %s", service).isEqualTo("${RAG_VERSIONED_AUTHORIZATION_ENABLED:-false}");
+        Map<String, String> settings = Map.of(
+                "agent-service", "AGENT_RAG_VERSIONED_AUTHORIZATION_REQUIRED",
+                "listing-master-service", "LISTING_RAG_VERSIONED_AUTHORIZATION_REQUIRED",
+                "memory-service", "MEMORY_RAG_VERSIONED_AUTHORIZATION_REQUIRED",
+                "rag-service", "RAG_VERSIONED_AUTHORIZATION_ENABLED");
+        settings.forEach((service, removedKey) -> {
+            assertThat(compose.getProperty("services." + service + ".environment." + removedKey)).isNull();
             try {
-                for (Path path : new Path[]{root.resolve("nacos/" + service + ".yaml"),
-                        root.resolve(service + "/src/main/resources/application.yml")}) {
+                for (Path path : new Path[]{root.resolve("nacos/" + service + ".yaml"), root.resolve(service + "/src/main/resources/application.yml")}) {
                     PropertySource<?> config = loader.load(path.toString(), new FileSystemResource(path)).get(0);
-                    assertThat(config.getProperty(values[1])).as("%s in %s", values[1], path)
-                            .isEqualTo("${" + values[0] + ":false}");
+                    assertThat(config.getProperty(removedKey)).as("removed switch in %s", path).isNull();
+                    assertThat(config.getProperty("rag.security.versioned-authorization-enabled")).isNull();
+                    assertThat(config.getProperty("rag.versioned-authorization-required")).isNull();
                 }
             } catch (java.io.IOException e) {
                 throw new java.io.UncheckedIOException(e);

@@ -47,11 +47,12 @@ final class RagDevCaller {
 
     RagBaselineClient client(RagSpaceRegistry registry, RagIndexService ledger, RagRetrievalService retrieval,
                              boolean versioned, long actor) {
+        if (!versioned) throw new IllegalArgumentException("RAG only supports versioned authorization");
         var token = new RagCredentialContext(UUID.randomUUID().toString());
         var trust = new RagSecurityProperties.TrustedKey(LISTING, LISTING, Set.of(RagOperation.SEARCH,
                 RagOperation.SUBMIT, RagOperation.GET_STATUS), key);
         var config = new RagSecurityProperties(Map.of("listing-current", trust), "request", requestSecret,
-                "auth", authSecret, versioned);
+                "auth", authSecret);
         RagPrincipalRpcService auth = (credentials, envelope) -> {
             if (!token.equals(credentials)) throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
             boolean domain = LISTING.equals(envelope.callerService());

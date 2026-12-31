@@ -167,15 +167,15 @@ final class ListingTrace {
         return false;
     }
 
-    void verify(boolean versioned) {
-        assertEquals(List.of(versioned ? "listing-master-service" : "rag-service"), revocationChecks);
+    void verify() {
+        assertEquals(List.of("listing-master-service"), revocationChecks);
         assertEquals(12, modes);
         assertEquals(4, rejected);
         assertEquals(6, faults);
         // 两次领域检索、一个模式、受限及空交集、返回前撤权。
         assertEquals(6, expanded);
-        System.out.printf("T20 versioned=%s modes=%d rejectedBeforeRecall=%d gapRequests=%d faults=%d revokedAt=%s PASS%n",
-                versioned, modes, rejected, expanded, faults, revocationChecks.get(0));
+        System.out.printf("T20 versioned=true modes=%d rejectedBeforeRecall=%d gapRequests=%d faults=%d revokedAt=%s PASS%n",
+                modes, rejected, expanded, faults, revocationChecks.get(0));
     }
 
     private record Branch(RagRecallMode mode, String text, int limit, Set<String> excluded) { }

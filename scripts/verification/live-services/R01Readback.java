@@ -85,7 +85,6 @@ public final class R01Readback {
         props.setSecret(System.getenv("LISTING_RAG_RPC_SECRET"));
         props.setAuthResponseKeyId(System.getenv("AUTH_RAG_RPC_RESPONSE_KEY_ID"));
         props.setAuthResponseSecret(System.getenv("AUTH_RAG_RPC_RESPONSE_SECRET"));
-        props.setReadRoleCodes(Set.of("ADMIN", "BROKER"));
         var identity = new ListingRagIdentity(props, beans.getBeanProvider(RagPrincipalRpcService.class));
         try (var control = open(); var read = open()) {
             var mapper = mapper(read);

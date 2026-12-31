@@ -16,7 +16,12 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class ListingBusinessAuthorizationTest {
-    private AuthRagPrincipal principal(String role) { return new AuthRagPrincipal(7L, role, true, true, Long.MAX_VALUE); }
+    private AuthRagPrincipal principal(String role) {
+        boolean admin = "ADMIN".equals(role);
+        return new AuthRagPrincipal(7L, role, true, true, Long.MAX_VALUE,
+                AuthRagPrincipal.VERSIONED_AUTHORIZATION_VERSION, 1, 1, admin, List.of(role),
+                admin ? List.of("listing.read", "listing.read.all") : "BROKER".equals(role) ? List.of("listing.read") : List.of(), null);
+    }
     private ListingEntity row(String status, int deleted) {
         var row = new ListingEntity(); row.setId(11L); row.setStatus(status); row.setDeleted(deleted); return row;
     }

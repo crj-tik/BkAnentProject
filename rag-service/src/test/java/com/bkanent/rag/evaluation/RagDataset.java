@@ -305,7 +305,7 @@ public final class RagDataset {
         List<Scenario> rows = new ArrayList<>();
         for (RagSearchMode mode : RagSearchMode.values()) {
             for (RagFailurePolicy policy : RagFailurePolicy.values()) {
-                for (boolean versioned : List.of(false, true)) {
+                for (boolean versioned : List.of(true)) {
                     String key = mode.name() + "-" + policy + "-" + versioned;
                     rows.add(new Scenario("mode", key, "dev-same-11，按模式启用路各100，重排池100或空，K=5",
                             "旧请求可解析，健康且有候选时实际模式=" + mode + "，原分及版本保留"));
