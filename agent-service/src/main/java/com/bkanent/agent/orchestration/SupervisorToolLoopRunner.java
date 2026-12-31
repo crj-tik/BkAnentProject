@@ -228,12 +228,20 @@ public class SupervisorToolLoopRunner {
         if (request.status() == null || request.status() == ApprovalStatus.PENDING)
             throw new IllegalArgumentException("approval decision required");
         store.assertOwner(request.taskId(), request.reviewerId());
-        FixedApproval original = fixedApproval(request, snapshot(request.taskId()));
+        var originalSnapshot=snapshot(request.taskId());
+        FixedApproval original = fixedApproval(request, originalSnapshot);
         if (executionBinding != null) {
             // 授权始终绑定原待办事实，不能用稍后出现的待办解释旧决定。
             executionBinding.bindApproval(request.reviewerId(), request.taskId(), original.request().sessionId(),
                     Map.of("decisionHash", original.decisionHash(), "subjectHash", original.subjectHash(),
                            "subjectVersion", original.request().approvalVersion()));
+            // 精确原图批准证据，仅 V3 已受理受限目标使用，不改变原有批准签名。
+            var scopedEntry=com.bkanent.agent.authorization.AgentAuthorizationScope.current();
+            var scopedState=factory.stateOf(originalSnapshot.state());
+            if(scopedEntry!=null&&factory.scopedV3Action(scopedState)&&request.status()==ApprovalStatus.APPROVED){
+                scopedEntry.captureScopedApproval(new com.bkanent.common.authz.StudioScopedAction.ApprovalAnchor(original.request().approvalId(),
+                        original.subjectHash(),original.request().approvalVersion()),original.decisionHash());
+            }
         } else requireNoUnboundEntry();
         if (ragCredentials != null) ragCredentials.capture(request.taskId(), request.reviewerId());
         return leased(request.taskId(), token -> {

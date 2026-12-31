@@ -13,6 +13,8 @@ import java.util.Map;
 public final class StudioScopedAction {
     public static final String AGENT="agent-service";
     public static final AuthzRpcOperation BIND_RPC=AuthzRpcOperation.BIND_STUDIO_SCOPED_ACTION;
+    public static final AuthzRpcOperation ADMIT_RPC=AuthzRpcOperation.ADMIT_STUDIO_SCOPED_APPROVAL;
+    public static final AuthzRpcOperation RESUME_RPC=AuthzRpcOperation.BIND_STUDIO_SCOPED_APPROVED_ACTION;
     private static final String DOMAIN="bkanent:auth:studio-scoped-action:v1";
     private StudioScopedAction(){}
     public enum Action {
@@ -33,8 +35,23 @@ public final class StudioScopedAction {
     }
     public record Command(String requestId,String workId,String runId,String sessionId,Action action,String targetId,long version,String payloadHash,String authHash) implements Serializable {
         public Command{require(id(requestId)&&id(workId)&&id(runId)&&id(sessionId)&&action!=null&&id(targetId)&&version>=0&&hex(payloadHash)&&hex(authHash));}
+        public String intentHash(){return hash(DOMAIN,"intent",requestId,workId,runId,sessionId,action.name(),action.provider(),targetId,Long.toString(version),payloadHash);}
         public String digest(){return hash(DOMAIN,"command",requestId,workId,runId,sessionId,action.name(),action.provider(),targetId,Long.toString(version),payloadHash,authHash);}
         @Override public String toString(){return "StudioScopedCommand[受限]";}
+    }
+    /** 原图明确安全门冻结的单一批次。不是一个新增业务审批。 */
+    public record ApprovalAnchor(String approvalId,String subjectHash,long subjectVersion) implements Serializable{
+        public ApprovalAnchor{require(id(approvalId)&&hex(subjectHash)&&subjectVersion>=0);}
+        public String digest(){return hash(DOMAIN,"approval",approvalId,subjectHash,Long.toString(subjectVersion));}
+    }
+    /** 仅实际原批准回调已重验固定批次才产生；须与独立原受理账和当前父绑定一致。 */
+    public record ApprovalResume(ApprovalAnchor original,String decisionHash,String approvalExecutionHash) implements Serializable{
+        public ApprovalResume{require(original!=null&&hex(decisionHash)&&hex(approvalExecutionHash));}
+        public String digest(){return hash(DOMAIN,"approval-resume",original.digest(),decisionHash,approvalExecutionHash);}
+    }
+    public static String approvalBindingHash(Command c,Delegation parent,ExecutionBinding child,RequestBinding request,String credentialDigest,ApprovalAnchor admitted,ApprovalResume resume){
+        require((admitted==null)!=(resume==null));
+        return hash(DOMAIN,"approval-bind",bindingHash(c,parent,child,request,credentialDigest),admitted==null?"-":admitted.digest(),resume==null?"-":resume.digest());
     }
     public record DayStore(String day,ListingRegistrationDayStoreReceipt.Store attributed,ListingRegistrationDayStoreReceipt.Store current) implements Serializable{
         public DayStore{require(day!=null&&day.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}")&&attributed!=null&&current!=null);}

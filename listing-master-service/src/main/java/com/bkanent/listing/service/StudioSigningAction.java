@@ -57,7 +57,7 @@ public class StudioSigningAction implements StudioSigningPreparationRpc{
         var rows=jdbc.queryForList("SELECT buyer_profile_id FROM listing_signing_draft WHERE draft_id=? AND listing_id=? AND listing_version=? AND actor_user_id=? AND broker_id=?",Long.class,draft.toString(),listing,version,AuthzRequestScope.actorId(),AuthzRequestScope.requireBrokerIdentity());
         if(rows.size()!=1)throw denied();var t=new Target(work,run,StudioScopedAction.Action.SIGNING_DRAFT,listing,version,rows.get(0));
         owner(jdbc,t);var f=fact(t,draft.toString());receipt(jdbc,t,f);
-        identities.preview(listing,new ListingSigningPrecheckService.Input(t.buyerProfileId(),version,t.businessKey()));owner(jdbc,t);return f;}
+        var exact=new Read(UUID.randomUUID().toString(),t,AuthzCanonicalHash.signedResponseHash(a));identities.studioRead(exact,a,deadline(a)-1);owner(jdbc,t);return f;}
     static Reply reply(Target t,Fact f,RagAuthEnvelope env,byte[] key,String challenge){return new Reply(f,sign(env.keyId(),key,AGENT,LISTING,env.operation(),env.requestId(),hash(challenge,f.digest(t)),env.actorId(),env.expiresAtEpochSecond()));}
     static Fact fact(Target t,String draft){return new Fact(t.listingId(),t.listingVersion(),t.buyerProfileId(),draft==null?"IDENTITIES_PRECHECKED":"DRAFT",draft);}
     static final String LEDGER="studio.signing.prepare";

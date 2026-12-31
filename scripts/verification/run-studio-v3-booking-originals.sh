@@ -18,6 +18,7 @@ print(os.pathsep.join([str(Path('customer-service/target/classes').resolve()),ne
 PY
  )"
 fi
-"${JAVA_HOME:+$JAVA_HOME/bin/}javac" -encoding UTF-8 -parameters -cp "$cpv" -d "$w" scripts/verification/fixtures/viewing/StudioBookingOriginalChain.java
-timeout 100s "${JAVA_HOME:+$JAVA_HOME/bin/}java" -Xmx480m -XX:ActiveProcessorCount=2 -cp "$w:$cpv" com.bkanent.listing.rag.StudioBookingOriginalChain "$root" | tee "$w/booking.log"
+"${JAVA_HOME:+$JAVA_HOME/bin/}javac" -encoding UTF-8 -parameters -cp "$cpv" -d "$w" scripts/verification/fixtures/viewing/StudioBooking{OriginalChain,WorkbenchFixture}.java
+agentjar="$(printf '%s' "$cpv" | tr ':' '\n' | grep '/byte-buddy-agent-[0-9][^/]*\.jar$' | head -1)"
+timeout 100s "${JAVA_HOME:+$JAVA_HOME/bin/}java" "-javaagent:$agentjar" -Xmx480m -XX:ActiveProcessorCount=2 -cp "$w:$cpv" com.bkanent.listing.rag.StudioBookingOriginalChain "$root" | tee "$w/booking.log"
 grep -qx 'STUDIO_V3_BOOKING_FORMAL_TEMPORARY_ORIGINALS_H2_READBACK_DENIALS_OK' "$w/booking.log"

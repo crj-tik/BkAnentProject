@@ -524,6 +524,10 @@ public class SupervisorToolLoopGraph {
                     "TOOL_CALL", "TOOL_BATCH", batchHash(state, current), state.toolCalls,
                     "工具调用审批", "批准后执行所列调用和参数", Map.of("calls", calls),
                     "ExecuteTool", "Complete", "Complete", 0, 0, state.traceId);
+            if(v3Scope(state)&&studioScopedActions!=null&&studioScopedActions.admitted(state)){
+                try{studioScopedActions.admitApproval(state,state.pendingApproval);}
+                catch(Exception invalid){state.pendingApproval=null;stopUnsentBatch(state,invalid);return updates(state,"ApprovalGate");}
+            }
             state.status = "WAITING_USER_APPROVAL"; state.finalAnswer = "等待用户审批工具调用。"; state.route = "pending";
             publish(state, "supervisor.waiting_user_approval", Map.of("approvalId", state.pendingApproval.approvalId(), "calls", calls));
         } else state.route = "execute";
@@ -570,6 +574,7 @@ public class SupervisorToolLoopGraph {
         catch(IllegalArgumentException invalid){stopUnsentBatch(state,invalid);return updates(state,"ExecuteTool");}
         try {
             for (var call : state.pendingCalls) validateCall(state, call, current);
+            if(v3Scope(state)&&studioScopedActions!=null)studioScopedActions.verifyScopeBeforeDispatch(state);
             if (state.pendingApproval != null) {
                 if (!state.pendingApproval.subjectId().equals(batchHash(state, current)))
                     throw new IllegalStateException("APPROVAL_PARAMETERS_CHANGED");
@@ -701,6 +706,8 @@ public class SupervisorToolLoopGraph {
         Map<String, Object> context = new LinkedHashMap<>();
         context.put("userId", state.userId); context.put("runId", state.runId); context.put("sessionId", state.sessionId);
         context.put("callId", call.id()); context.put("traceId", state.traceId); context.put("stream", Boolean.TRUE.equals(state.request.stream()));
+        if(approved!=null&&capability.capabilityId().startsWith(com.bkanent.agent.studio.StudioScopedActionExecution.CAPABILITY_PREFIX))
+            context.put("studioOriginalApproval",new com.bkanent.common.authz.StudioScopedAction.ApprovalAnchor(approved.approvalId(),approved.subjectId(),approved.subjectVersion()));
         context.put("parentSkill", state.skillSnapshot == null ? Map.of() : Map.of("name", state.skillSnapshot.definition().name(),
                 "version", state.skillSnapshot.definition().version(), "contentHash", state.skillSnapshot.contentHash(), "owner", "supervisor"));
         context.put("acceptedTaskRecorder", (java.util.function.Consumer<com.bkanent.agent.client.AcceptedA2aTask>)
@@ -985,6 +992,7 @@ public class SupervisorToolLoopGraph {
         if (state.skillSnapshot != null) current.keySet().retainAll(state.skillSnapshot.capabilityIds());
         return current;
     }
+    boolean scopedV3Action(ToolLoopState state){return v3Scope(state)&&studioScopedActions!=null&&studioScopedActions.admitted(state);}
     boolean v3Scope(ToolLoopState state){
         try{return studioScope!=null&&studioScope.isV3Run(state);}
         catch(RuntimeException unavailable){throw new SkillExecutionException("V3_RUN_SCOPE_UNAVAILABLE","当前执行的已授权范围无法核实。");}

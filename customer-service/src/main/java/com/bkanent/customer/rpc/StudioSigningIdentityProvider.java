@@ -18,25 +18,33 @@ import java.util.stream.Collectors;
 @DubboService(serialization="fastjson2ctor",preferSerialization="fastjson2ctor")
 public class StudioSigningIdentityProvider implements StudioSigningIdentityRpc{
     private final boolean enabled; private final CustomerAuthorizationProperties authority;private final CustomerProfileVerifyProperties peers;
-    private final CustomerIdentityAttestationService identity;private final org.springframework.jdbc.core.JdbcTemplate jdbc;
+    private final CustomerRpcIdentity original;private final CustomerIdentityAttestationService identity;private final org.springframework.jdbc.core.JdbcTemplate jdbc;
     public StudioSigningIdentityProvider(@Value("${customer.studio.v3.enabled:false}") boolean enabled,CustomerAuthorizationProperties authority,CustomerProfileVerifyProperties peers,CustomerIdentityAttestationService identity,org.springframework.jdbc.core.JdbcTemplate jdbc){
-        this.enabled=enabled;this.authority=authority;this.peers=peers;this.identity=identity;this.jdbc=jdbc;}
+        this.enabled=enabled;this.authority=authority;this.peers=peers;this.identity=identity;this.jdbc=jdbc;this.original=new CustomerRpcIdentity(peers,authority);}
     private Map<String,PublicKey> keys(){if(!enabled||!authority.isEnabled())throw unavailable();return authority.getAuthorityPublicKeys().entrySet().stream().collect(Collectors.toUnmodifiableMap(Map.Entry::getKey,e->ServiceIdentityCrypto.decodePublicKey(e.getValue())));}
     public PairReply check(Parties p,StudioScopedAction.Command c,StudioScopedAction.Delegation grant,RagAuthEnvelope caller){
         if(p==null||grant==null||c==null||!c.digest().equals(p.challenge()))throw denied();p.target().bind(c);
         var keys=keys();grant.verify(c,keys,Instant.now());requireCustomerRead(grant.ingress());
         if(!HrRolePolicyEvidence.permitsBoundVerified(grant.ingress(),grant.bound().context(),grant.bound().snapshot()))throw denied();
-        return active(p,caller,grant.bound(),keys,grant.issuerProof().issued(),grant.deadline());}
+        return active(p,caller,grant.bound(),AGENT,keys,grant.issuerProof().issued(),grant.deadline());}
     public PairReply read(Parties p,Read q,AuthzResponse auth,RagAuthEnvelope caller){
         if(p==null||q==null||auth==null||!p.target().equals(q.target())||!p.challenge().equals(q.digest())||!q.authHash().equals(AuthzCanonicalHash.signedResponseHash(auth)))throw denied();
-        var keys=keys();try(var scope=AuthzRequestScope.verifyAndOpenForwarded(auth,AGENT,keys,Instant.now())){
+        var keys=keys();boolean fromOriginal=LISTING.equals(auth.context().audience());
+        // 工作台读原草稿仍走原直接入口验证；它绝不用于办理或替换 Agent 的执行授权。
+        if(fromOriginal){
+            if(p.target().action()!=StudioScopedAction.Action.SIGNING_DRAFT)throw denied();
+            try{original.verifyListingCommandCaller(p.requestId(),p.digest(),q.authHash(),"listing.signing.precheck.own","customer.signing.identity.own",caller,auth);}
+            catch(RagException e){throw denied();}
+        }
+        String audience=fromOriginal?LISTING:AGENT;
+        try(var scope=AuthzRequestScope.verifyAndOpenForwarded(auth,audience,keys,Instant.now())){
             requireCustomerRead(auth);if(!HrRolePolicyEvidence.permitsVerified(auth))throw denied();
-            return active(p,caller,auth,keys,auth.context().issuedAtEpochSecond(),deadline(auth));}}
-    private PairReply active(Parties p,RagAuthEnvelope caller,AuthzResponse auth,Map<String,PublicKey> keys,long since,long until){
-        var ctx=auth.context();if(caller==null||!AGENT.equals(ctx.audience())||ctx.companyId()==null)throw denied();
+            return active(p,caller,auth,audience,keys,auth.context().issuedAtEpochSecond(),deadline(auth));}}
+    private PairReply active(Parties p,RagAuthEnvelope caller,AuthzResponse auth,String audience,Map<String,PublicKey> keys,long since,long until){
+        var ctx=auth.context();if(caller==null||!audience.equals(ctx.audience())||ctx.companyId()==null)throw denied();
         var peer=peers.getTrustedCallers().get(caller.keyId());if(peer==null||!LISTING.equals(peer.getCallerService())||peer.getSecret()==null)throw denied();
         var key=peer.getSecret().getBytes(StandardCharsets.UTF_8);verify(caller,key,CUSTOMER,LISTING,RagOperation.READ,p.requestId(),p.digest(),ctx.actorId(),since,until);
-        try(var s=AuthzRequestScope.verifyAndOpenForwarded(auth,AGENT,keys,Instant.now())){
+        try(var s=AuthzRequestScope.verifyAndOpenForwarded(auth,audience,keys,Instant.now())){
             p.target().action().permissions().forEach(AuthzRequestScope::requireOperation);
             currentSource(p.target().buyerProfileId(),"CUSTOMER",ctx.companyId());currentSource(p.seller(),"OWNER",ctx.companyId());
             var pair=identity.requirePairForVerifiedListing(p.target().buyerProfileId(),p.seller(),AuthzRequestScope.actorId(),AuthzRequestScope.requireBrokerIdentity(),ctx.companyId());

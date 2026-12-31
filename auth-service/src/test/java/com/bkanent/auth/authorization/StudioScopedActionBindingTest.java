@@ -65,6 +65,45 @@ class StudioScopedActionBindingTest {
         var p2=parent("revoke");var c2=command(p2,Action.SIGNING_PRECHECK,"listing-a",3,"w2");
         f.repository.mutateRole(702,"TEST_STUDIO_ROLE_CHANGE",db->db.update("DELETE FROM auth_role_permission WHERE role_id=702 AND permission_code='customer.read'"));assertThrows(AuthzException.class,()->bind(p2,c2));assertEquals(0,count());
     }
+
+    private void admit(Parent p,Command c,ApprovalAnchor anchor){
+        var b=execution(p.d.ingress(),c.action().permissions(),c.digest(),c.runId());
+        assertTrue(f.provider.admitStudioScopedApproval(c,p.d,b,p.request,p.credential,anchor,proof(b,ADMIT_RPC,approvalBindingHash(c,p.d,b,p.request,p.credential,anchor,null))));
+    }
+    private Delegation approved(Parent p,Command c,ApprovalResume resume){
+        var b=execution(p.d.ingress(),c.action().permissions(),c.digest(),c.runId());
+        var grant=f.provider.bindStudioScopedApprovedAction(c,p.d,b,p.request,p.credential,resume,proof(b,RESUME_RPC,approvalBindingHash(c,p.d,b,p.request,p.credential,null,resume)));
+        return new Delegation(p.d.ingress(),b,grant.bound(),grant.issuerProof());
+    }
+    @Test void originalApprovalLedgerMustMatchFullIntentAndCurrentCallbackAndDoesNotIssueBeforeApproval(){
+        String run="review-run",work="review-work";
+        var p=parent(run);var c=command(p,Action.SIGNING_DRAFT,"listing-a",3,work);var anchor=new ApprovalAnchor("review-1","e".repeat(64),1);
+        admit(p,c,anchor);admit(p,c,anchor);assertEquals(0,count());
+        assertThrows(AuthzException.class,()->bind(p,c));
+        var cb=parent(run,"/agent/supervisor/approvals/callback");var cc=command(cb,c.action(),c.targetId(),3,work);
+        var resume=new ApprovalResume(anchor,"f".repeat(64),cb.d.execution().executionHash());
+        assertThrows(AuthzException.class,()->bind(cb,cc));
+        for(var changed:List.of(command(cb,c.action(),"listing-b",3,work),command(cb,c.action(),c.targetId(),4,work),
+                command(cb,Action.SIGNING_PRECHECK,c.targetId(),3,work),command(cb,c.action(),c.targetId(),3,"bad-work"))){
+            assertThrows(AuthzException.class,()->approved(cb,changed,resume));}
+        assertThrows(AuthzException.class,()->approved(cb,cc,new ApprovalResume(new ApprovalAnchor(anchor.approvalId(),anchor.subjectHash(),2),resume.decisionHash(),resume.approvalExecutionHash())));
+        assertThrows(AuthzException.class,()->approved(cb,cc,new ApprovalResume(anchor,resume.decisionHash(),"0".repeat(64))));
+        assertThrows(AuthzException.class,()->approved(p,c,new ApprovalResume(anchor,resume.decisionHash(),p.d.execution().executionHash())));
+        assertEquals(0,count());
+        var d=approved(cb,cc,resume);d.verify(cc,keys,Instant.now());
+        assertEquals(p.request.bodyHash(),d.issuerProof().ingressBodyHash());assertEquals(1900,d.issuerProof().dayStore().attributed().business());
+        approved(cb,cc,resume).verify(cc,keys,Instant.now());assertEquals(1,count());
+    }
+    @Test void approvalCannotRestoreRevokedRolesOrUnadmittedOriginalWork(){
+        var p=parent("lost-run");var c=command(p,Action.SIGNING_PRECHECK,"listing-a",3,"lost-work");
+        var anchor=new ApprovalAnchor("review-2","e".repeat(64),1);admit(p,c,anchor);
+        var cb=parent("lost-run","/agent/supervisor/approvals/callback");var cc=command(cb,c.action(),c.targetId(),3,c.workId());
+        var resume=new ApprovalResume(anchor,"f".repeat(64),cb.d.execution().executionHash());
+        var foreign=parent("not-admitted","/agent/supervisor/approvals/callback");
+        assertThrows(AuthzException.class,()->approved(foreign,command(foreign,c.action(),c.targetId(),3,c.workId()),resume));
+        f.repository.mutateRole(702,"TEST_STUDIO_ROLE_REVOKE",db->db.update("DELETE FROM auth_role_permission WHERE role_id=702 AND permission_code='customer.read'"));
+        assertThrows(AuthzException.class,()->approved(cb,cc,resume));assertEquals(0,count());
+    }
     @Test void genericBindingCannotBeReplayedAsScopedGrantAndDisabledOptInFails(){
         var p=parent("one");var c=command(p,Action.SIGNING_PRECHECK,"listing",0,"work");assertThrows(AuthzException.class,()->p.d.verify(c,keys,Instant.now()));
         f.properties.setStudioScopedActionEnabled(false);assertThrows(AuthzException.class,()->bind(p,c));assertEquals(0,count());

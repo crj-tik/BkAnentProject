@@ -25,3 +25,12 @@ rm "$fixture/ready.json"; wait "$pid"
 - 旧 SAVE 模式前置 `0,0,0,0`，原浏览器本人保存后 `1,0,0,0`。
 
 `ready.json` 私有 0600，删除它即正常关闭，最多15分钟。`evidence.json` 私有0600只含 mode 与四项原库前后计数。不要提交临时票据、缓存、日志或冻结类目录。
+
+
+### 工作台独立原文：两种 V3 受限委托
+
+独立原文不是已有 Agent 营销工作稿。使用原登记回执中的 `{type: "MARKETING_INDEPENDENT_TEXT", id: "<workId>:<contentSha256>", version: 1}`；不要传正文、期望审批结论、权限或目标部门。具体指令“请将这份独立原文送审”只产生 `SUBMITTED` 原送审回执；“请为这份已审核原文申请部门发布”只产生 `ACCEPTED` 站内申请回执。后者需要原稿已有真实人工通过决定及本人当前部门/目标授权；没有最终入队或对外发布。
+
+回读位于 `/marketing/drafts/independent-text/v1/{workId}/reviews/{revision}/{sha256}/receipts` 下的 `/submissions/{reviewId}` 或 `/department-applications/{applicationId}`。原用户及当前权限、同公司原稿版本和摘要或原部门授权仍须匹配。生成、登记、审核及最终入队保留各自的原方法与权限。
+
+开发验收使用 `StudioIndependentTextCapabilityTest` 和 `StudioIndependentTextProviderTest`，兼验原 `IndependentTextDraftControllerTest`、`IndependentTextReviewControllerTest`、`IndependentTextDepartmentApplicationControllerTest`。真实图可复用后者同一套 H2 账源：`StudioIndependentTextProviderTest.graphProbe(repo,authorityKeys,keyId,secret,actor,company,department,epoch)`，将其 `provider()` 交给原适配器；两条命令之间由 `approve(reviewId)` 通过原人工签入入口作出决定。本次合成部门授权由 `enableTarget()` 安装，最终 `counts()` 须为原稿/送审/原决定/部门申请各一、入队零。合成签入和 H2/进程内 RPC 不能替代正式环境验证。

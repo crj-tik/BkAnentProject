@@ -38,7 +38,7 @@ public final class StudioSigningOriginalChain extends ListingRegistrationHttpFix
  public StudioSigningAction writer;public StudioSigningDraftOriginalController original; public StudioManagedListingRead reader;
  public StudioCustomerReferenceRehearsal buyers;
  public final String transportKey=UUID.randomUUID().toString(); public final Map<String,Long> ids=Map.of("BROKER",41L,"STORE",8L,"COMPANY",100L,"ORG_STORE",88L);
- private JdbcTemplate customerDb;private MockMvc originalMvc;
+ private JdbcTemplate customerDb;public MockMvc originalMvc,customerMvc;
  public static StudioSigningOriginalChain open(Path root,Map<String,String> authority)throws Exception{
   var f=new StudioSigningOriginalChain();try{f.initialize(root,authority);return f;}catch(Exception|AssertionError e){f.close();throw e;}}
  @Override public void close(){if(buyers!=null)buyers.close();if(jdbc!=null)super.close();}
@@ -69,7 +69,10 @@ public final class StudioSigningOriginalChain extends ListingRegistrationHttpFix
   ReflectionTestUtils.setField(client,"customers",new ListingSigningIdentityRpcServiceImpl(new CustomerRpcIdentity(channel,ca),identity));ReflectionTestUtils.setField(client,"studioParties",new StudioSigningIdentityProvider(true,ca,channel,identity,customerDb));
   var pre=new ListingSigningPrecheckService(domain,client);var drafts=new ListingSigningRegistrationService(jdbc,tx.getTransactionManager(),pre);
   writer=new StudioSigningAction(true,la,ch,jdbc,tx.getTransactionManager(),drafts,pre);original=new StudioSigningDraftOriginalController(writer);
-  originalMvc=MockMvcBuilders.standaloneSetup(original).setControllerAdvice(new AuthzRestExceptionHandler()).addFilters(new ListingAuthorizationIngressFilter(la)).build();
+  var cmgmt=(com.bkanent.customer.service.CustomerManagementService)ReflectionTestUtils.getField(buyers,"management");
+  customerMvc=MockMvcBuilders.standaloneSetup(new com.bkanent.customer.controller.CustomerController(cmgmt,null)).setControllerAdvice(new AuthzRestExceptionHandler())
+    .addFilters(new AuthzIngressFilter("/customers",CUSTOMER,AuthzContract.MAX_BODY_BYTES,keys)).build();
+  originalMvc=MockMvcBuilders.standaloneSetup(original,new ListingController(management)).setControllerAdvice(new AuthzRestExceptionHandler()).addFilters(new ListingAuthorizationIngressFilter(la)).build();
   reader=new StudioManagedListingRead(management,ch,la);}
  private static String synthetic(int s){var base="99999919900101"+s;int[] w={7,9,10,5,8,4,2,1,6,3,7,9,10,5,8,4,2};int sum=0;for(int i=0;i<w.length;i++)sum+=(base.charAt(i)-'0')*w[i];return base+"10X98765432".charAt(sum%11);}
  public int draftCount(){return Math.toIntExact(value("SELECT COUNT(*) FROM listing_signing_draft"));}
@@ -94,6 +97,8 @@ public final class StudioSigningOriginalChain extends ListingRegistrationHttpFix
  private Fact read(Call f){var a=f.d.ingress();var req=new Read(UUID.randomUUID().toString(),f.t,AuthzCanonicalHash.signedResponseHash(a));var env=sign("studio",transportKey.getBytes(StandardCharsets.UTF_8),LISTING,AGENT,RagOperation.READ,req.requestId(),req.digest(),"123",deadline(a));return writer.read(req,env,a).fact();}
  static List<String> rights(StudioScopedAction.Action a){var r=new ArrayList<>(a.permissions());r.add("customer.read");return List.copyOf(r);}
  void verifyOriginal()throws Exception{
+  var lr=accepted(originalMvc.perform(signedFor(LISTING,new byte[0],List.of("listing.read"),ids,"/listings/11",false,"123",HttpMethod.GET)).andReturn());assertEquals(11,lr.path("id").asLong());
+  var cr=accepted(customerMvc.perform(signedFor(CUSTOMER,new byte[0],List.of("customer.read"),ids,"/customers/800",false,"123",HttpMethod.GET,List.of(new RequestBinding.QueryParameter("profileType","CUSTOMER")))).andReturn());assertEquals(800,cr.path("profile").path("id").asLong());
   var pre=StudioScopedAction.Action.SIGNING_PRECHECK;var draft=StudioScopedAction.Action.SIGNING_DRAFT;
   var t=new Target("work-check","run-check",pre,11,5,800);var call=bind(t,rights(pre));
   assertEquals("IDENTITIES_PRECHECKED",execute(call).status());assertEquals(read(call),execute(call));assertEquals(0,draftCount());
@@ -107,11 +112,25 @@ public final class StudioSigningOriginalChain extends ListingRegistrationHttpFix
   assertNotEquals(200,original(f.draftId(),dt.workId(),dt.runId(),5,"321",rights(draft)));
   assertThrows(AuthzException.class,()->execute(bind(dt,draft.permissions())));
   var outdated=new Target("work-old","run-old",draft,11,4,800);assertThrows(AuthzException.class,()->execute(bind(outdated,rights(draft))));
+  // 模拟原件记录失败：原草稿、日归属与受限回执必须全部回滚，再用同一原请求继续。
+  var rollbackTarget=new Target("work-rollback","run-rollback",draft,11,5,800);
+  jdbc.execute("ALTER TABLE listing_signing_draft_day_store_origin ADD CONSTRAINT deny_this_origin CHECK(command_id<>'"+rollbackTarget.businessKey()+"')");
+  assertThrows(org.springframework.dao.DataIntegrityViolationException.class,()->execute(bind(rollbackTarget,rights(draft))));
+  assertEquals(1,draftCount());assertEquals(0,value("SELECT COUNT(*) FROM listing_command_receipt WHERE request_id='"+rollbackTarget.businessKey()+"'"));
+  jdbc.execute("ALTER TABLE listing_signing_draft_day_store_origin DROP CONSTRAINT deny_this_origin");
+  var pool=java.util.concurrent.Executors.newFixedThreadPool(2);var start=new java.util.concurrent.CountDownLatch(1);
+  try{
+   var c1=bind(rollbackTarget,rights(draft));var c2=bind(rollbackTarget,rights(draft));
+   var first=pool.submit(()->{start.await();return execute(c1);});var second=pool.submit(()->{start.await();return execute(c2);});start.countDown();
+   assertEquals(first.get(12,java.util.concurrent.TimeUnit.SECONDS),second.get(12,java.util.concurrent.TimeUnit.SECONDS));
+   assertEquals(2,draftCount());assertEquals(0,primaryCount());assertEquals(0,registrationCount());
+  }finally{pool.shutdownNow();}
   customerDb.update("UPDATE customer_profile_creation_origin SET company_id=900 WHERE profile_id=800");
   assertThrows(AuthzException.class,()->execute(bind(dt,rights(draft))));assertThrows(AuthzException.class,()->read(dc));
+  assertNotEquals(200,original(f.draftId(),dt.workId(),dt.runId(),5,"123",rights(draft)));
   customerDb.update("UPDATE customer_profile_creation_origin SET company_id=100 WHERE profile_id=800");
   customerDb.update("UPDATE customer_profile SET identity_revision=1 WHERE id=800");
   assertThrows(AuthzException.class,()->execute(bind(dt,rights(draft))));assertThrows(AuthzException.class,()->read(dc));
-  assertNotEquals(200,original(f.draftId(),dt.workId(),dt.runId(),5,"123",rights(draft)));assertEquals(1,draftCount());assertEquals(0,primaryCount());}
+  assertNotEquals(200,original(f.draftId(),dt.workId(),dt.runId(),5,"123",rights(draft)));assertEquals(2,draftCount());assertEquals(0,primaryCount());}
  public static void main(String[] args)throws Exception{try(var f=open(Path.of(args[0]).toAbsolutePath(),Map.of())){f.verifyOriginal();}System.out.println("STUDIO_V3_SIGNING_TWO_REAL_DOMAINS_PRECHECK_DRAFT_REPLAY_ORIGINAL_HTTP_BEIJING_DAY_NO_HOLD_OK");}
 }

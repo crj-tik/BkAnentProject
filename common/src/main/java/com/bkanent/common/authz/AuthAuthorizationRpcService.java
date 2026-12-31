@@ -31,6 +31,15 @@ public interface AuthAuthorizationRpcService {
         throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
     }
 
+    /** 等待安全确认前，仅登记原命令与原批次，无可执行授权。 */
+    default boolean admitStudioScopedApproval(StudioScopedAction.Command command,StudioScopedAction.Delegation parent,ExecutionBinding child,RequestBinding request,String credentialDigest,StudioScopedAction.ApprovalAnchor approval,CallerProof proof){
+        throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+    }
+    /** 已批准的原批次只能在实际原回调的当前授权下续接该确定目标。 */
+    default StudioScopedAction.Grant bindStudioScopedApprovedAction(StudioScopedAction.Command command,StudioScopedAction.Delegation parent,ExecutionBinding child,RequestBinding request,String credentialDigest,StudioScopedAction.ApprovalResume resume,CallerProof proof){
+        throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+    }
+
     /**
      * Refreshes a still-valid run with real access credentials, never a new audience, scope or deadline.
      * Caller signs REFRESH_AUTHORIZATION over refreshRequestHash(token, originalContext, binding).

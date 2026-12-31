@@ -27,6 +27,9 @@ public class StudioIndependentTextProviderTest{
     private static byte[] utf(String s){return s.getBytes(StandardCharsets.UTF_8);}
     @BeforeEach void setup()throws Exception{secret=utf(id());init(Path.of(".."),USER,null,KID,secret);}
     private void init(Path repo,String actor,Map<String,PublicKey> authority,String kid,byte[] mac)throws Exception{
+        init(repo,actor,authority,kid,mac,true);
+    }
+    private void init(Path repo,String actor,Map<String,PublicKey> authority,String kid,byte[] mac,boolean seedOriginal)throws Exception{
         signer=KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var ds=new DriverManagerDataSource("jdbc:h2:mem:"+id()+";MODE=MySQL;DB_CLOSE_DELAY=-1","sa","");
         db=new JdbcTemplate(ds);var manager=new DataSourceTransactionManager(ds);tx=new TransactionTemplate(manager);
@@ -38,6 +41,7 @@ public class StudioIndependentTextProviderTest{
         review=new IndependentTextReviewController(db);receipts=new StudioIndependentTextReceiptController(db);
         provider=new StudioIndependentTextProvider(db,manager,review,new IndependentTextDepartmentApplicationController(db),receipts,
             authority==null?Map.of(KEY,signer.getPublic()):authority,kid,mac);
+        if(!seedOriginal)return;
         var cmd=id();var body=utf("{\"title\":\"隔离原稿\",\"text\":\"合成正文\"}");
         var saved=direct(actor,WRITE,"PUT",IndependentTextDraftController.PATH+cmd,body,()->new IndependentTextDraftController(db).create(cmd,body).data());
         work=saved.workId().toString();sha=saved.contentSha256();path=IndependentTextDraftController.PATH+work+"/reviews/1/"+sha;
@@ -47,6 +51,14 @@ public class StudioIndependentTextProviderTest{
         var t=new StudioIndependentTextProviderTest();t.ids=Map.of("COMPANY",company,"DEPARTMENT",department);t.epoch=epoch;
         t.init(repo,Long.toString(actor),Map.copyOf(authority),macId,mac);return new GraphProbe(t,Long.toString(actor));
     }
+    /** 浏览器必须从原保存入口建立稿件；只预置合成部门目标，不预置稿件、审核或申请。 */
+    public static GraphProbe browserProbe(Path repo,Map<String,PublicKey> authority,String macId,byte[] mac,
+            long actor,long company,long department,long epoch)throws Exception{
+        if(actor<=0||company<=0||department<=0||epoch<=0)throw new IllegalArgumentException("合成身份无效");
+        var t=new StudioIndependentTextProviderTest();t.ids=Map.of("COMPANY",company,"DEPARTMENT",department);t.epoch=epoch;
+        t.init(repo,Long.toString(actor),Map.copyOf(authority),macId,mac,false);
+        t.enableTarget(Long.toString(actor));return new GraphProbe(t,Long.toString(actor));
+    }
     public static final class GraphProbe{
         private final StudioIndependentTextProviderTest t;private final String actor;
         private GraphProbe(StudioIndependentTextProviderTest t,String actor){this.t=t;this.actor=actor;}
@@ -55,6 +67,23 @@ public class StudioIndependentTextProviderTest{
         public long version(){return 1L;}
         public String approve(String reviewId){return t.approve(actor,reviewId);}
         public void enableTarget(){t.enableTarget(actor);}
+        public org.springframework.test.web.servlet.MockMvc originalMvc(Map<String,String> keys){
+            // 原控制器仍从同一签入校验和数据库事务办理，浏览器没有额外写入特权。
+            var props=new com.bkanent.marketing.config.MarketingAuthorizationProperties();props.setEnabled(true);props.setAuthorityPublicKeys(keys);
+            var tm=new org.springframework.jdbc.datasource.DataSourceTransactionManager(t.db.getDataSource());
+            var draft=transactional(new IndependentTextDraftController(t.db),tm);
+            var review=transactional(t.review,tm);
+            var application=transactional(new IndependentTextDepartmentApplicationController(t.db),tm);
+            var read=transactional(t.receipts,tm);
+            return org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(draft,review,application,read)
+                .setControllerAdvice(new AuthzRestExceptionHandler())
+                .addFilters(new com.bkanent.marketing.security.MarketingAuthorizationIngressFilter(props)).build();
+        }
+        private static Object transactional(Object controller,org.springframework.transaction.PlatformTransactionManager tm){
+            var factory=new org.springframework.aop.framework.ProxyFactory(controller);factory.setProxyTargetClass(true);
+            factory.addAdvice(new org.springframework.transaction.interceptor.TransactionInterceptor(tm,
+                new org.springframework.transaction.annotation.AnnotationTransactionAttributeSource()));return factory.getProxy();
+        }
         public Map<String,Integer> counts(){
             return Map.of("originals",t.count("draft"),"reviews",t.count("review"),"decisions",t.count("review_decision"),
                 "applications",t.count("department_application"),"enqueues",t.count("department_enqueue"));
@@ -134,6 +163,33 @@ public class StudioIndependentTextProviderTest{
         assertEquals(0,count("review"));var f=execute(a);var r=f.receiptId();
         assertThrows(AuthzException.class,()->read(grant(c.action(),USER),f));
         assertThrows(AuthzException.class,()->direct(USER,"marketing.draft.review.own","GET",path+"/receipts/submissions/"+r,new byte[0],()->receipts.review(work,"1",sha,r)));
+    }
+    @Test void browserFixtureStartsEmptyAndRequiresOriginalHumanDecision()throws Exception{
+        var probe=browserProbe(Path.of(".."),Map.of(KEY,signer.getPublic()),KID,secret,Long.parseLong(USER),41,42,1);
+        assertEquals(Map.of("originals",0,"reviews",0,"decisions",0,"applications",0,"enqueues",0),probe.counts());
+        var mvc=probe.originalMvc(Map.of(KEY,com.bkanent.common.security.ServiceIdentityCrypto.encodePublicKey(signer.getPublic())));
+        var draft=browserRequest(mvc,USER,WRITE,"PUT",IndependentTextDraftController.PATH+id(),utf("{\"title\":\"合成标题\",\"text\":\"合成正文\"}"),200);
+        String root=IndependentTextDraftController.PATH+draft.path("workId").asText()+"/reviews/1/"+draft.path("contentSha256").asText();
+        var sent=browserRequest(mvc,USER,WRITE,"PUT",root+"/submissions/"+id(),utf("{}"),200);
+        String packet=root+"/packets/"+sent.path("reviewId").asText();
+        var decision=packet+"/decisions/"+id();var approve=utf("{\"decision\":\"APPROVE\"}");String reviewOp="marketing.draft.review.own";
+        browserRequest(mvc,"72",reviewOp,"GET",packet,new byte[0],403);browserRequest(mvc,"72",reviewOp,"PUT",decision,approve,403);
+        assertEquals(0,probe.counts().get("decisions"));
+        browserRequest(mvc,USER,reviewOp,"GET",packet,new byte[0],200);
+        assertEquals("APPROVE",browserRequest(mvc,USER,reviewOp,"PUT",decision,approve,200).path("outcome").asText());
+        assertEquals(Map.of("originals",1,"reviews",1,"decisions",1,"applications",0,"enqueues",0),probe.counts());
+    }
+    private com.fasterxml.jackson.databind.JsonNode browserRequest(org.springframework.test.web.servlet.MockMvc mvc,String actor,String op,String method,
+            String path,byte[] body,int expected)throws Exception{
+        long n=Instant.now().getEpochSecond();String token="synthetic-browser-unit";
+        var b=new RequestBinding("gateway",DOMAIN,method,path,path,List.of(),id(),null,null,AuthzCanonicalHash.bodyHash(body),POLICY,nonce(),n,n+30);
+        var a=auth(DOMAIN,actor,List.of(op),b.requestId(),null,null,AuthzCanonicalHash.resolveRequestHash(token,b),b.nonce(),n);
+        var h=new org.springframework.http.HttpHeaders();h.set("Authorization","Bearer "+token);h.set(AuthzTransportHeaders.REQUEST_BINDING_HEADER,AuthzWireCodec.encodeBinding(b));
+        h.set(AuthzTransportHeaders.RESPONSE_HEADER,AuthzWireCodec.encodeResponse(a));
+        var req=org.springframework.test.web.servlet.request.MockMvcRequestBuilders.request(org.springframework.http.HttpMethod.valueOf(method),path)
+            .contentType("application/json").content(body).headers(h);
+        var result=mvc.perform(req).andReturn().getResponse();assertEquals(expected,result.getStatus(),"原浏览器入口状态不符");
+        return expected==200?new com.fasterxml.jackson.databind.ObjectMapper().readTree(result.getContentAsByteArray()).path("data"):null;
     }
     @Test void originalMvcRequiresSignedExactReceiptAndNeverReturnsText()throws Exception{
         var props=new com.bkanent.marketing.config.MarketingAuthorizationProperties();props.setEnabled(true);

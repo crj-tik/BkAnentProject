@@ -1,4 +1,7 @@
 package com.bkanent.auth.authorization;
+import com.bkanent.common.authz.RequestBinding;
+import com.bkanent.common.authz.AuthzException;
+import com.bkanent.common.authz.AuthzErrorCode;
 
 import com.bkanent.common.authz.AuthzContract;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -601,6 +604,39 @@ public final class AuthorizationRepository {
                 INSERT INTO auth_studio_scoped_action(actor_id,run_id,work_id,ingress_hash,command_digest) VALUES(?,?,?,?,?)
                 """,actor,run,work,ingress,command)==1;
         });
+    }
+    /** 原审批只有真实原入口的原执行能冻结；同批准批次重试不得变更目标或请求。 */
+    public boolean recordStudioScopedApproval(long actor,String ingress,String parentTuple,com.bkanent.common.authz.StudioScopedAction.Command c,
+            com.bkanent.common.authz.StudioScopedAction.ApprovalAnchor approval,RequestBinding request){
+        var parents=jdbc.queryForList("""
+            SELECT tuple_hash FROM auth_authorization_execution_binding WHERE ingress_request_hash=? AND actor_id=? AND caller='agent-service' AND run_id=? AND session_id=?
+            """,String.class,ingress,actor,c.runId(),c.sessionId());
+        if(!parents.equals(List.of(parentTuple)))return false;
+        var rows=jdbc.queryForList("""
+            SELECT work_id,run_id,session_id,ingress_hash,intent_hash,approval_hash,body_hash,original_at FROM auth_studio_scoped_approval
+            WHERE actor_id=? AND (work_id=? OR run_id=?)""",actor,c.workId(),c.runId());
+        if(!rows.isEmpty()){
+            if(rows.size()!=1)return false;var r=rows.get(0);
+            return c.workId().equals(r.get("work_id"))&&c.runId().equals(r.get("run_id"))&&c.sessionId().equals(r.get("session_id"))
+                &&ingress.equals(r.get("ingress_hash"))&&c.intentHash().equals(r.get("intent_hash"))&&approval.digest().equals(r.get("approval_hash"))
+                &&request.bodyHash().equals(r.get("body_hash"))&&((Number)r.get("original_at")).longValue()==request.issuedAtEpochSecond();
+        }
+        return jdbc.update("""
+            INSERT INTO auth_studio_scoped_approval(actor_id,run_id,work_id,session_id,ingress_hash,intent_hash,approval_hash,body_hash,original_at)
+            VALUES(?,?,?,?,?,?,?,?,?)""",actor,c.runId(),c.workId(),c.sessionId(),ingress,c.intentHash(),approval.digest(),request.bodyHash(),request.issuedAtEpochSecond())==1;
+    }
+    public record StudioScopedOriginal(String bodyHash,long at){}
+    /** 原待批账及确切已批准批次必须同时匹配；不存在即拒绝，不以当前回调替代原命令。 */
+    public StudioScopedOriginal studioScopedApprovalOriginal(long actor,com.bkanent.common.authz.StudioScopedAction.Command c,
+            com.bkanent.common.authz.StudioScopedAction.ApprovalAnchor approval){
+        var rows=jdbc.queryForList("""
+            SELECT body_hash,original_at FROM auth_studio_scoped_approval WHERE actor_id=? AND work_id=? AND run_id=? AND session_id=? AND intent_hash=? AND approval_hash=?
+            """,actor,c.workId(),c.runId(),c.sessionId(),c.intentHash(),approval.digest());
+        if(rows.size()!=1)throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);var row=rows.get(0);
+        return new StudioScopedOriginal((String)row.get("body_hash"),((Number)row.get("original_at")).longValue());
+    }
+    public boolean hasStudioScopedApproval(long actor,String work,String run){
+        return jdbc.queryForObject("SELECT COUNT(*) FROM auth_studio_scoped_approval WHERE actor_id=? AND (work_id=? OR run_id=?)",Integer.class,actor,work,run)>0;
     }
     /** 只有 Auth 目录锁内的真实历史任职事件能确定原归属。 */
     public StudioScopedDay studioScopedDay(long actor,long company,Instant original,Instant observed){

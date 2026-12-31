@@ -260,18 +260,38 @@ public class AuthAuthorizationRpcServiceImpl implements AuthAuthorizationRpcServ
     @Override
     public StudioScopedAction.Grant bindStudioScopedAction(StudioScopedAction.Command c,StudioScopedAction.Delegation parent,
             ExecutionBinding child,RequestBinding ingress,String credentialDigest,CallerProof proof){
+        return scopedIssue(c,parent,child,ingress,credentialDigest,null,null,proof);
+    }
+    @Override
+    public boolean admitStudioScopedApproval(StudioScopedAction.Command c,StudioScopedAction.Delegation parent,
+            ExecutionBinding child,RequestBinding ingress,String credentialDigest,StudioScopedAction.ApprovalAnchor approval,CallerProof proof){
+        require(approval!=null,AuthzErrorCode.INVALID_ARGUMENT);
+        scopedIssue(c,parent,child,ingress,credentialDigest,approval,null,proof);
+        return true;
+    }
+    @Override
+    public StudioScopedAction.Grant bindStudioScopedApprovedAction(StudioScopedAction.Command c,StudioScopedAction.Delegation parent,
+            ExecutionBinding child,RequestBinding ingress,String credentialDigest,StudioScopedAction.ApprovalResume resume,CallerProof proof){
+        require(resume!=null,AuthzErrorCode.INVALID_ARGUMENT);
+        return scopedIssue(c,parent,child,ingress,credentialDigest,null,resume,proof);
+    }
+    private StudioScopedAction.Grant scopedIssue(StudioScopedAction.Command c,StudioScopedAction.Delegation parent,
+            ExecutionBinding child,RequestBinding ingress,String credentialDigest,StudioScopedAction.ApprovalAnchor admitted,StudioScopedAction.ApprovalResume resume,CallerProof proof){
         require(properties.isStudioScopedActionEnabled(),AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
         require(c!=null&&parent!=null&&child!=null&&ingress!=null&&credentialDigest!=null&&proof!=null,AuthzErrorCode.AUTHENTICATION_REQUIRED);
         try{
             var op=c.action();var gateway=parent.ingress();var original=parent.execution();
-            String callerHash=StudioScopedAction.bindingHash(c,parent,child,ingress,credentialDigest);
-            var caller=verifyProof(proof,StudioScopedAction.AGENT,AUTH_AUDIENCE,StudioScopedAction.BIND_RPC,child.requestId(),callerHash,child.nonce(),clock.instant());
+            var rpc=admitted!=null?StudioScopedAction.ADMIT_RPC:resume!=null?StudioScopedAction.RESUME_RPC:StudioScopedAction.BIND_RPC;
+            String callerHash=admitted==null&&resume==null?StudioScopedAction.bindingHash(c,parent,child,ingress,credentialDigest):
+                StudioScopedAction.approvalBindingHash(c,parent,child,ingress,credentialDigest,admitted,resume);
+            var caller=verifyProof(proof,StudioScopedAction.AGENT,AUTH_AUDIENCE,rpc,child.requestId(),callerHash,child.nonce(),clock.instant());
             require(caller.getAudiences().contains(StudioScopedAction.AGENT)&&caller.getPermissionCodes().containsAll(op.permissions())
                 &&!authorityKeys.containsValue(ServiceIdentityCrypto.decodePublicKey(caller.getPublicKey())),AuthzErrorCode.PERMISSION_DENIED);
-            // 必须是当前原 V3 /messages 与首次执行，不能用审批或其他路径代替原办理指令。
+            // 仅允许首次原 V3 指令，或已登记原批次且与当前真实原批准回调绑定的执行。
             require(parent.issuerProof()==null&&StudioScopedAction.AGENT.equals(original.callerService())
                 &&"gateway".equals(ingress.callerService())&&StudioScopedAction.AGENT.equals(ingress.audience())
-                &&"POST".equals(ingress.method())&&ingress.targetPath().matches("/agent/studio/v3/conversations/[A-Za-z0-9._:-]{1,128}/messages")
+                &&"POST".equals(ingress.method())&&(resume==null?ingress.targetPath().matches("/agent/studio/v3/conversations/[A-Za-z0-9._:-]{1,128}/messages"):
+                    "/agent/supervisor/approvals/callback".equals(ingress.targetPath())&&resume.approvalExecutionHash().equals(original.executionHash()))
                 &&ingress.query().isEmpty()&&ingress.runId()==null&&ingress.sessionId()==null
                 &&gateway.context().requestHash().equals(AuthzCanonicalHash.resolveRequestHashFromDigest(credentialDigest,ingress))
                 &&original.callerService().equals(child.callerService())&&original.actorId().equals(child.actorId())
@@ -298,19 +318,28 @@ public class AuthAuthorizationRpcServiceImpl implements AuthAuthorizationRpcServ
                         &&original.operations().contains("listing.viewing.appointment.read.own")&&facts.hasPermission("listing.viewing.appointment.read.own",at),AuthzErrorCode.PERMISSION_DENIED);
                 long until=Math.min(parent.deadline(),Math.min(child.expiresAtEpochSecond(),Math.min(proof.expiresAtEpochSecond(),ingress.expiresAtEpochSecond())));
                 if(deadline(facts)!=null)until=Math.min(until,deadline(facts));
+                var origin=resume==null?new AuthorizationRepository.StudioScopedOriginal(ingress.bodyHash(),ingress.issuedAtEpochSecond()):
+                    repository.studioScopedApprovalOriginal(actor,c,resume.original());
+                if(admitted==null&&resume==null)
+                    require(!repository.hasStudioScopedApproval(actor,c.workId(),c.runId()),AuthzErrorCode.PERMISSION_DENIED);
                 StudioScopedAction.DayStore dayStore=null;
                 if(op.requiresDayStore()){
-                    var d=repository.studioScopedDay(actor,ctx.companyId(),Instant.ofEpochSecond(ingress.issuedAtEpochSecond()),at);
+                    var d=repository.studioScopedDay(actor,ctx.companyId(),Instant.ofEpochSecond(origin.at()),at);
                     dayStore=d.proof();until=Math.min(until,Math.min(d.until(),at.plusSeconds(5).getEpochSecond()));
                     require(Long.valueOf(dayStore.current().business()).equals(ctx.businessIdentities().get("STORE"))&&Long.valueOf(dayStore.current().organization()).equals(ctx.orgStoreId()),AuthzErrorCode.PERMISSION_DENIED);
                 }
                 require(at.getEpochSecond()<until,AuthzErrorCode.EXPIRED);
+                if(admitted!=null){
+                    require(repository.recordStudioScopedApproval(actor,original.ingressRequestHash(),AuthzCanonicalHash.executionBindingTupleHash(gateway,original),c,admitted,ingress),AuthzErrorCode.CONTEXT_CONFLICT);
+                    var done=clock.instant();verifyProof(proof,StudioScopedAction.AGENT,AUTH_AUDIENCE,rpc,child.requestId(),callerHash,child.nonce(),done);
+                    consume(proof,done);return null; // 只登记原确认批次，不签发可执行子凭证。
+                }
                 require(repository.recordStudioScopedAction(actor,original.runId(),c.workId(),original.ingressRequestHash(),
                     AuthzCanonicalHash.executionBindingTupleHash(gateway,original),c.digest()),AuthzErrorCode.CONTEXT_CONFLICT);
                 var bound=response(facts,child.operations(),child.callerService(),child.requestId(),child.runId(),child.sessionId(),child.policyDigest(),
                     AuthzCanonicalHash.executionBindingRequestHash(gateway,child),child.nonce(),at,until,ctx.runHardDeadlineEpochSecond());
-                var done=clock.instant();verifyProof(proof,StudioScopedAction.AGENT,AUTH_AUDIENCE,StudioScopedAction.BIND_RPC,child.requestId(),callerHash,child.nonce(),done);
-                consume(proof,done);var grant=StudioScopedAction.issue(c,gateway,child,bound,done,until,properties.getResponseKeyId(),signingKey,dayStore,ingress.bodyHash());
+                var done=clock.instant();verifyProof(proof,StudioScopedAction.AGENT,AUTH_AUDIENCE,rpc,child.requestId(),callerHash,child.nonce(),done);
+                consume(proof,done);var grant=StudioScopedAction.issue(c,gateway,child,bound,done,until,properties.getResponseKeyId(),signingKey,dayStore,origin.bodyHash());
                 new StudioScopedAction.Delegation(gateway,child,bound,grant.issuerProof()).verify(c,authorityKeys,clock.instant());return grant;
             });
         }catch(AuthzException failure){throw failure;}catch(RuntimeException unavailable){throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);}

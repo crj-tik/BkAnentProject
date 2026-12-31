@@ -24,6 +24,14 @@ public final class AgentAuthorizationScope {
         // 原绑定只在进程内留作精确子授权证明；不持久化、不暴露给模型或用户。
         private AuthzResponse initialBoundResponse;
         public synchronized AuthzResponse initialBoundResponse(){return initialBoundResponse;}
+        private StudioScopedAction.ApprovalResume scopedApproval;
+        /** 仅在原批准链真实校验及绑定后登记进程内证据，禁止持久化或外部传入。 */
+        public synchronized void captureScopedApproval(StudioScopedAction.ApprovalAnchor original,String decisionHash){
+            if(scopedApproval!=null||executionBinding==null||!"/agent/supervisor/approvals/callback".equals(binding.targetPath()))
+                throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
+            scopedApproval=new StudioScopedAction.ApprovalResume(original,decisionHash,executionBinding.executionHash());
+        }
+        public synchronized StudioScopedAction.ApprovalResume scopedApproval(){return scopedApproval;}
         private String defaultRequestId;
         private java.util.function.Consumer<AuthorizationSession> registrationRelease = ignored -> { };
         private boolean leaseCaptured;

@@ -39,6 +39,7 @@ public final class StudioOwnerTradeRealFixture implements AutoCloseable{
     public StudioOwnerTradeRpcService provider(){return provider;}
     public StudioOwnerTrade.Target target(){return target;}
     public OwnerTradeInterviewController originalController(){return f.mvc.getDispatcherServlet().getWebApplicationContext().getBean(OwnerTradeInterviewController.class);}
+    public org.springframework.test.web.servlet.MockMvc originalMvc(){return f.mvc;}
     public InterviewAuthorizationProperties originalPolicy(){return f.authorizationProperties;}
     public Map<String,Integer> counts(){return Map.of("sessions",count("interview_session"),"bindings",count("interview_owner_trade_binding"),"invitations",count("interview_owner_invitation"),"respondLeases",count("interview_owner_respond_lease"));}
     private int count(String table){return f.jdbc.queryForObject("SELECT COUNT(*) FROM "+table,Integer.class);}

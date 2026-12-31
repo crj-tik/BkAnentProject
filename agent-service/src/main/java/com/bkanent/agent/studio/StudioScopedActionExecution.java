@@ -66,6 +66,15 @@ public class StudioScopedActionExecution implements GoalSource {
         return find(state.userId,new Run(work,state.runId,state.sessionId));
     }
     public boolean admitted(ToolLoopState state){return actual(state)!=null;}
+    public void verifyScopeBeforeDispatch(ToolLoopState state){
+        var saved=actual(state);if(saved!=null)transport.requirePermission(saved.anchor.owner(),saved.anchor.prepared().action());
+    }
+    public void admitApproval(ToolLoopState state,com.bkanent.common.agent.ApprovalRequest approval){
+        var saved=actual(state);if(saved==null)return;
+        if(state.pendingCalls.size()!=1||!state.pendingCalls.get(0).name().equals("studioScoped_"+saved.anchor.prepared().action().name())
+                ||!state.pendingCalls.get(0).arguments().matches("\\s*\\{\\s*}\\s*"))throw conflict();
+        transport.admitApproval(saved.anchor,new StudioScopedAction.ApprovalAnchor(approval.approvalId(),approval.subjectId(),approval.subjectVersion()));
+    }
     public SupervisorCapability capability(ToolLoopState state){
         var saved=actual(state);if(saved==null)return null;var a=saved.anchor;
         String name="studioScoped_"+a.prepared().action().name();
@@ -80,7 +89,9 @@ public class StudioScopedActionExecution implements GoalSource {
                 if(current.outcome!=null){if(verified(domain,current)==null)throw StudioException.unavailable("原回执不能核实");return result(current.outcome);}
                 // 派发前独占本命令；超时或未知结果不允许再次发送。
                 if(!"ACCEPTED".equals(current.status))throw StudioException.conflict("OUTCOME_UNKNOWN","原命令可能已受理，请核对原单");
-                var ticket=transport.issue(a);
+                var proof=context.getContext().get("studioOriginalApproval");
+                if(proof!=null&&!(proof instanceof StudioScopedAction.ApprovalAnchor))throw conflict();
+                var ticket=transport.issue(a,(StudioScopedAction.ApprovalAnchor)proof);
                 if(db.update("UPDATE studio_command SET status='RUNNING',updated_at_ms=? WHERE owner_id=? AND work_id=? AND request_id=? AND kind=? AND status='ACCEPTED'",System.currentTimeMillis(),a.owner(),a.work(),current.recordKey,KIND)!=1)throw StudioException.conflict("OUTCOME_UNKNOWN","原命令可能已受理，请核对原单");
                 var outcome=domain.invoke(a,ticket.command(),ticket.delegation());validate(outcome,a);
                 var body=new LinkedHashMap<>(current.raw);body.put("outcome",outcome);var encoded=json.read(json.write(body));
