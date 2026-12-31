@@ -36,9 +36,7 @@ final class RagLiveCompatibility {
         var expected = new HashMap<>(EXPECTED);
         for (var mode : RagSearchMode.values()) {
             for (var policy : RagFailurePolicy.values()) {
-                for (boolean versioned : List.of(true)) {
-                    expected.put("mode/" + mode + "-" + policy + "-" + versioned, mode.name());
-                }
+                expected.put("mode/" + mode + "-" + policy + "-true", mode.name());
             }
         }
         return expected;
@@ -46,7 +44,12 @@ final class RagLiveCompatibility {
 
     static void review(List<RagDataset.Scenario> scenarios, List<Case> cases, List<Permit> permits) {
         var expected = expectations();
-        require(scenarios.size() == 41 && expected.keySet().equals(new HashSet<>(scenarios.stream()
+        // 先校验冻结清单全部 53 个唯一键，再只接收 41 项现行证据，不能用历史记录抵数。
+        var frozen = new HashSet<>(expected.keySet());
+        for (var mode : RagSearchMode.values()) {
+            for (var policy : RagFailurePolicy.values()) frozen.add("mode/" + mode + "-" + policy + "-false");
+        }
+        require(scenarios.size() == 53 && expected.size() == 41 && frozen.equals(new HashSet<>(scenarios.stream()
                 .map(row -> row.category() + "/" + row.key()).toList())), "scenarioManifest");
         for (var row : cases) {
             String key = row.category() + "/" + row.key();

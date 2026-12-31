@@ -245,7 +245,7 @@ class ListingLiveFixtureIT {
     private void readback(Set<Long> ids) {
         // 只做领域防线试验。模拟各编号的首版提示，真实 SQL 读取 H2，身份和召回是替身。
         var identity = mock(ListingRagIdentity.class);
-        when(identity.requireReader(any())).thenReturn(new AuthRagPrincipal(7L, "BROKER", true, true, Long.MAX_VALUE));
+        when(identity.requireReader(any())).thenReturn(ListingRagIdentityTest.reader("BROKER"));
         when(mapper.selectProspectReadback(anyCollection())).thenAnswer(call -> {
             Collection<Long> keys = call.getArgument(0);
             return jdbc.query("SELECT * FROM listing_info WHERE deleted=0 AND status='ON_SALE' AND id IN ("
@@ -281,7 +281,7 @@ class ListingLiveFixtureIT {
         properties.getTrustedCallers().put("entry", caller);
         var identity = spy(new ListingRagIdentity(properties, null));
         var token = new RagCredentialContext(UUID.randomUUID().toString());
-        doReturn(new AuthRagPrincipal(7L, "BROKER", true, true, Long.MAX_VALUE)).when(identity).requireReader(token);
+        doReturn(ListingRagIdentityTest.reader("BROKER")).when(identity).requireReader(token);
         var seen = new HashSet<Long>();
         RagRetrievalRpcService retrieval = (request, auth, credentials, scope) -> {
             long id = RagListingIdFilter.require(request);

@@ -99,6 +99,11 @@ services:
         echo "$$T05_BRIDGE  /app/agent-bridge.jar" | sha256sum -c -
         curl -fsS --max-time 3 'http://nacos:8848/nacos/v1/cs/configs?tenant=BK-AGENT&group=DEFAULT_GROUP&dataId=agent-service.yaml' | tr -d '\r' | sha256sum | grep -q "^$$R01_CONFIG_SHA "
         cd /app/runtime
+        if [[ -n "$${R01_AGENT_TRUST_PASSWORD:-}" ]]; then
+          printf '%s\n' "-Djavax.net.ssl.trustStorePassword=$$R01_AGENT_TRUST_PASSWORD" > .redis.args
+          unset R01_AGENT_TRUST_PASSWORD
+          JAVA_OPTS="$$JAVA_OPTS @.redis.args"
+        fi
         exec java $$JAVA_OPTS -Duser.home="$$PWD" -Djava.io.tmpdir="$$PWD" -Ddubbo.application.qos-enable=false -Dloader.path=/app/agent-bridge.jar,/app/$$SERVICE_ARTIFACT.ext.jar -cp "/app/$$SERVICE_ARTIFACT" org.springframework.boot.loader.launch.PropertiesLauncher
     environment:
       R01_HTTP_PORT: '9002'

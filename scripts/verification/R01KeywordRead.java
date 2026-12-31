@@ -239,7 +239,7 @@ public final class R01KeywordRead {
         long actor = input.required("actor").longValue();
         var credentials = new RagCredentialContext(input.required("token").textValue());
         var principal = identity.requireReader(credentials);
-        check(principal.userId() == actor && !principal.versionedAuthorization());
+        check(principal.userId() == actor && principal.versionedAuthorization());
         phase = "FILTERS";
         Set<Long> excluded = new HashSet<>();
         for (var pair : input.required("filtered")) {
@@ -255,9 +255,9 @@ public final class R01KeywordRead {
         var scope = grants.scope(principal, q);
         var service = rpc(RagRetrievalRpcService.class, "rag-service:20898");
         var auth = identity.sign("rag-service", RagOperation.SEARCH, q.requestId(),
-                RagCanonicalHash.requestHash(q), RagActorMode.USER, Long.toString(actor), credentials);
+                RagCanonicalHash.requestHash(q), RagActorMode.USER, Long.toString(actor), null);
         phase = "SEARCH";
-        var response = service.search(q, auth, credentials, scope);
+        var response = service.search(q, auth, null, scope);
         phase = "RESPONSE";
         check(response.contractVersion() == 1 && q.requestId().equals(response.requestId())
                 && SPACE.equals(response.spaceId()) && response.requestedMode() == RagSearchMode.KEYWORD
@@ -275,7 +275,7 @@ public final class R01KeywordRead {
         }
         phase = "DOMAIN";
         var current = identity.requireReader(credentials);
-        check(current.userId() == actor && !current.versionedAuthorization());
+        check(current.userId() == actor && current.versionedAuthorization());
         var facade = new ListingRagFacade(identity, grants, beans.getBeanProvider(RagRetrievalRpcService.class),
                 mapper, converter, assembler, outbox);
         var search = new RagListingSearchRequest(1, q.requestId(), q.query(), null, null, null, null, null, null, 100, null, 100);

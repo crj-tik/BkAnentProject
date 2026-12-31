@@ -49,11 +49,10 @@
       "input":{"domainCase":"agent.listing","rowsCase":"listing.readback","returnIds":["listing:539010002","listing:539010000"]},
       "expected":{"orderedIds":["listing:539010000"],"titles":["澄川云居·1栋"]}
     },
-    "auth.legacy": {"input":{"devQueryId":"dev-filter-0","versioned":false,"scenario":"VALID"},"expected":{"error":null,"resolutions":2,"bearerForwarded":true,"ids":["listing:539010000"]}},
     "auth.versioned": {"input":{"devQueryId":"dev-filter-0","versioned":true,"scenario":"VALID"},"expected":{"error":null,"resolutions":0,"bearerForwarded":false,"ids":["listing:539010000"]}},
     "auth.tampered": {"input":{"devQueryId":"dev-filter-0","versioned":true,"scenario":"TAMPER"},"expected":{"error":"AUTHENTICATION_FAILED","resolutions":0,"bearerForwarded":false,"ids":[]}},
-    "auth.expired": {"input":{"devQueryId":"dev-filter-0","versioned":false,"scenario":"EXPIRED"},"expected":{"error":"AUTHENTICATION_EXPIRED","resolutions":0,"bearerForwarded":true,"ids":[]}},
-    "auth.withdrawn": {"input":{"devQueryId":"dev-filter-0","versioned":false,"scenario":"WITHDRAW"},"expected":{"error":"AUTHENTICATION_FAILED","resolutions":2,"bearerForwarded":true,"ids":[]}},
+    "auth.expired": {"input":{"devQueryId":"dev-filter-0","versioned":true,"scenario":"EXPIRED"},"expected":{"error":"AUTHENTICATION_EXPIRED","resolutions":0,"bearerForwarded":false,"ids":[]}},
+    "auth.withdrawn": {"input":{"devQueryId":"dev-filter-0","versioned":true,"scenario":"WITHDRAW"},"expected":{"error":"AUTHENTICATION_FAILED","resolutions":0,"bearerForwarded":false,"ids":[]}},
     "memory.partial": {"input":{"requestId":"permit-partial","readable":["a"],"fault":"NONE"},"expected":{"error":null,"steps":["permit","rerank"],"rerankSources":["a"],"returnSources":["a"]}},
     "memory.withdrawn": {"input":{"requestId":"permit-withdrawn","readable":[],"fault":"NONE"},"expected":{"error":null,"steps":["permit"],"rerankSources":[],"returnSources":[]}},
     "memory.wrongRequest": {"input":{"requestId":"permit-bound","readable":["a"],"fault":"WRONG_REQUEST"},"expected":{"error":"DEPENDENCY_UNAVAILABLE","steps":["permit"],"rerankSources":[],"returnSources":[]}},

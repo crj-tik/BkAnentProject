@@ -24,7 +24,6 @@ final class RagReplayAuthorization {
     private final String issuer;
     private final long actor;
     private final RagCredentialContext credentials = new RagCredentialContext(UUID.randomUUID().toString(), null);
-    private final boolean versioned;
     private final RagSecurityProperties security;
     private final String ownerKey = UUID.randomUUID().toString();
     private int resolutions;
@@ -40,7 +39,6 @@ final class RagReplayAuthorization {
 
     private RagReplayAuthorization(boolean versioned, String issuer, long actor, RagOperation operation) {
         if (!versioned) throw new IllegalArgumentException("RAG only supports versioned authorization");
-        this.versioned = versioned;
         this.issuer = issuer;
         this.actor = actor;
         var trusted = new RagSecurityProperties.TrustedKey(issuer, issuer, Set.of(operation), ownerKey);
@@ -61,13 +59,7 @@ final class RagReplayAuthorization {
 
     private AuthRagPrincipal resolve(RagCredentialContext token, RagAuthEnvelope envelope) {
         resolutions++;
-        RagRequestSigner.verify(envelope, RagCanonicalHash.credentialDigest(token), "auth-service",
-                RagOperation.RESOLVE_PRINCIPAL, envelope.requestId(), token,
-                new RagSigningKey("request", "rag-service", null, Set.of(RagOperation.RESOLVE_PRINCIPAL),
-                        bytes(security.authRequestSecret())), RagDataset.CLOCK);
-        // 模拟旧版复验时账号停用。版本授权直接核验随请求提供的证明，不调用该接口。
-        boolean active = !withdraw || resolutions == 1;
-        return attest(new AuthRagPrincipal(actor, "BROKER", active, true, NOW + 300), "rag-service", envelope.requestId());
+        throw new AssertionError("版本化检索不应转发令牌到 Auth");
     }
 
     private RagAuthorizationScope scope(RagSearchRequest request) {
@@ -82,17 +74,11 @@ final class RagReplayAuthorization {
             case "memory.constraint" -> "memory.constraint.read";
             default -> throw new IllegalArgumentException("不支持的开发组空间");
         };
-        RagAuthorizationScope scope;
-        if (versioned) {
-            var user = new AuthRagPrincipal(actor, "BROKER", true, true, NOW + 300, VERSION, 17, 4,
-                    false, List.of("BROKER"), List.of(permission), null);
-            scope = new RagAuthorizationScope(1, "owner", issuer, issuer, request.spaceId(), Long.toString(actor),
-                    RagOperation.SEARCH, hash, policy, NOW, NOW + 60, owner, List.of(), true, listing,
-                    VERSION, 17, 4, false, permission, attest(user, issuer, request.requestId()), null, null);
-        } else {
-            scope = new RagAuthorizationScope(1, "owner", issuer, issuer, request.spaceId(), Long.toString(actor),
-                    RagOperation.SEARCH, hash, policy, NOW, NOW + 60, owner, List.of(), true, listing, null);
-        }
+        var user = new AuthRagPrincipal(actor, "BROKER", !withdraw, true, NOW + 300, VERSION, 17, 4,
+                false, List.of("BROKER"), List.of(permission), null);
+        var scope = new RagAuthorizationScope(1, "owner", issuer, issuer, request.spaceId(), Long.toString(actor),
+                RagOperation.SEARCH, hash, policy, NOW, NOW + 60, owner, List.of(), true, listing,
+                VERSION, 17, 4, false, permission, attest(user, issuer, request.requestId()), null, null);
         return RagScopeSigner.sign(scope, bytes(ownerKey));
     }
 
@@ -124,11 +110,10 @@ final class RagReplayAuthorization {
 
     RagSearchResponse search(RagRetrievalRpcService rpc, RagSearchRequest request, Scenario scenario) {
         withdraw = scenario == Scenario.WITHDRAW;
-        var token = versioned ? null : credentials;
         long issued = scenario == Scenario.EXPIRED ? NOW - 120 : NOW;
         var envelope = new RagAuthEnvelope(1, "owner", "rag-service", issuer, RagOperation.SEARCH,
                 request.requestId(), RagCanonicalHash.requestHash(request), RagActorMode.USER, Long.toString(actor), issued,
-                issued + 60, RagCanonicalHash.credentialDigest(token), null);
+                issued + 60, null, null);
         var signature = RagRequestSigner.sign(envelope, bytes(ownerKey));
         var authorization = scope(request);
         var actual = scenario == Scenario.TAMPER
@@ -136,6 +121,6 @@ final class RagReplayAuthorization {
                         request.filters(), request.recall(), request.fusion(), request.semanticRerank(),
                         request.rerankCandidates(), request.candidateLimit(), request.failurePolicy())
                 : request;
-        return rpc.search(actual, signature, token, authorization);
+        return rpc.search(actual, signature, null, authorization);
     }
 }

@@ -71,7 +71,7 @@ class RagFilteredListingTest {
         var mapper = mock(ListingMapper.class);
         var grants = mock(ListingRagGrantService.class);
         var token = new RagCredentialContext("test");
-        when(identity.requireReader(token)).thenReturn(new AuthRagPrincipal(7L, "BROKER", true, true, Long.MAX_VALUE));
+        when(identity.requireReader(token)).thenReturn(ListingRagIdentityTest.reader("BROKER"));
         var row = new ListingEntity();
         row.setId(1L);
         row.setDeleted(0);

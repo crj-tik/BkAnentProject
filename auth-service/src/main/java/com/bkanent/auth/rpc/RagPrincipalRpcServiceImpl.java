@@ -26,7 +26,7 @@ import java.util.Set;
 
 /**
  * Minimal RAG principal facts (KI-55/D3), not a resource-permission or token-issuing endpoint.
- * Both RPC directions use independent service keys; user facts come only from the current Auth authorization snapshot.
+ * 双向使用独立服务密钥，只签发当前授权快照中的用户信息。
  * Credentials are dedicated RPC arguments, never logged or copied into the response.
  */
 @DubboService(serialization = "fastjson2ctor", preferSerialization = "fastjson2ctor")

@@ -28,7 +28,7 @@ class MemoryRagSecurityTest {
         assertDoesNotThrow(() -> f.security.requireConstraintRead(principal));
     }
     @Test
-    void ownerIsAbsoluteAndThirdRoleOrInactivePrincipalCannotOperate() {
+    void ownerIsAbsoluteAndRoleAloneNeverGrantsAdministration() {
         var f = new MemoryRagTestSupport();
         for (String role : List.of("ADMIN", "BROKER")) {
             var principal = MemoryRagTestSupport.principal(role);
@@ -38,7 +38,7 @@ class MemoryRagSecurityTest {
         for (String role : List.of("BROKER", "MANAGER")) {
             assertThrows(RagException.class, () -> f.security.requireAdmin(MemoryRagTestSupport.principal(role)));
         }
-        assertThrows(RagException.class, () -> f.security.requireOwner(MemoryRagTestSupport.principal("MANAGER"), "42"));
+        f.security.requireOwner(MemoryRagTestSupport.principal("MANAGER"), "42");
         for (var invalid : List.of(new AuthRagPrincipal(42L,"ADMIN",false,true,Long.MAX_VALUE),
                 new AuthRagPrincipal(42L,"ADMIN",true,false,Long.MAX_VALUE),new AuthRagPrincipal(42L,"ADMIN",true,true,1))) {
             assertThrows(RagException.class, () -> f.security.requireOwner(invalid,"42"));

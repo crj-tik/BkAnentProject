@@ -139,7 +139,8 @@ class RagSigningTest {
                 "listing.knowledge", "1", RagOperation.SEARCH, HASH, "listing-master", "p1", NOW));
         RagAuthorizationScope tampered = new RagAuthorizationScope(1, scope.keyId(), scope.issuerService(), scope.ownerDomain(), scope.spaceId(),
                 scope.actorId(), scope.operation(), scope.requestHash(), scope.policyVersion(), scope.issuedAtEpochSecond(), scope.expiresAtEpochSecond(),
-                scope.ownerId(), List.of("3"), scope.activeOnly(), scope.signature());
+                scope.ownerId(), List.of("3"), scope.activeOnly(), false, scope.authorizationVersion(),
+                scope.permissionRevision(), scope.credentialEpoch(), false, scope.operationCode(), scope.authPrincipal(), null, scope.signature());
         error(RagErrorCode.AUTHENTICATION_FAILED, () -> RagScopeSigner.verify(tampered, owner, "listing.knowledge", "1", RagOperation.SEARCH, HASH, "listing-master", "p1", NOW));
         error(RagErrorCode.AUTHENTICATION_EXPIRED, () -> RagScopeSigner.verify(scope, owner, "listing.knowledge", "1", RagOperation.SEARCH, HASH, "listing-master", "p1", Instant.ofEpochSecond(1060)));
     }
@@ -213,15 +214,18 @@ class RagSigningTest {
     @Test
     void businessWideReadIsExplicitSignedAndListingSearchOnly() {
         var wide = RagScopeSigner.sign(new RagAuthorizationScope(1, "listing-1", "listing-master-service", "listing-master",
-                "listing.knowledge", "1", RagOperation.SEARCH, HASH, "p1", 1000, 1060, null, List.of(), false, true, null), SECRET);
+                "listing.knowledge", "1", RagOperation.SEARCH, HASH, "p1", 1000, 1060, null, List.of(), false, true,
+                AuthRagPrincipal.VERSIONED_AUTHORIZATION_VERSION, 17, 4, false, "listing.read.all", facts("listing.read.all"), null, null), SECRET);
         RagScopeSigner.verify(wide, ownerKey(), "listing.knowledge", "1", RagOperation.SEARCH, HASH, "listing-master", "p1", NOW);
         assertThat(scope("listing.knowledge", "1", HASH, "p1", null, List.of("1"), true).businessWideRead()).isFalse();
         var tampered = new RagAuthorizationScope(1, wide.keyId(), wide.issuerService(), wide.ownerDomain(), wide.spaceId(),
-                wide.actorId(), wide.operation(), wide.requestHash(), wide.policyVersion(), 1000, 1060, null, List.of(), false, false, wide.signature());
+                wide.actorId(), wide.operation(), wide.requestHash(), wide.policyVersion(), 1000, 1060, null, List.of(), false, false,
+                wide.authorizationVersion(), 17, 4, false, wide.operationCode(), wide.authPrincipal(), null, wide.signature());
         error(RagErrorCode.AUTHENTICATION_FAILED, () -> RagScopeSigner.verify(tampered, ownerKey(), "listing.knowledge", "1",
                 RagOperation.SEARCH, HASH, "listing-master", "p1", NOW));
         var memory = RagScopeSigner.sign(new RagAuthorizationScope(1, "memory-1", "memory-service", "memory", "memory.preference",
-                "1", RagOperation.SEARCH, HASH, "p1", 1000, 1060, "1", List.of(), true, true, null), SECRET);
+                "1", RagOperation.SEARCH, HASH, "p1", 1000, 1060, "1", List.of(), true, true,
+                AuthRagPrincipal.VERSIONED_AUTHORIZATION_VERSION, 17, 4, false, "memory.search", facts("memory.search"), null, null), SECRET);
         error(RagErrorCode.FORBIDDEN, () -> RagScopeSigner.verify(memory,
                 new RagSigningKey("memory-1", "memory-service", "memory", Set.of(RagOperation.SEARCH), SECRET),
                 "memory.preference", "1", RagOperation.SEARCH, HASH, "memory", "p1", NOW));
@@ -262,12 +266,25 @@ class RagSigningTest {
     private static RagAuthorizationScope scope(String space, String actor, String hash, String policy, String owner,
                                               List<String> ids, Boolean active) {
         return new RagAuthorizationScope(1, "listing-1", "listing-master-service", "listing-master", space, actor,
-                RagOperation.SEARCH, hash, policy, 1000, 1060, owner, ids, active, null);
+                RagOperation.SEARCH, hash, policy, 1000, 1060, owner, ids, active, false,
+                AuthRagPrincipal.VERSIONED_AUTHORIZATION_VERSION, 17, 4, false, "listing.read", facts("listing.read"), null, null);
+    }
+
+    private static AuthRagPrincipal facts(String operation) {
+        var principal = new AuthRagPrincipal(1L, "BROKER", true, true, 1100,
+                AuthRagPrincipal.VERSIONED_AUTHORIZATION_VERSION, 17, 4, false, List.of("BROKER"), List.of(operation), null);
+        String audience = operation.startsWith("listing.") ? "listing-master-service" : "memory-service";
+        return principal.withAttestation(RagRequestSigner.sign(new RagAuthEnvelope(1, "auth-key", audience,
+                "auth-service", RagOperation.RESOLVE_PRINCIPAL_RESPONSE, "principal-req",
+                RagCanonicalHash.principalHash(principal), RagActorMode.USER, "1", 1000, 1060,
+                "d".repeat(64), null), SECRET));
     }
 
     private static RagAuthorizationScope memoryScope(String space, String actor, String owner, Boolean active) {
+        String op = "memory.preference".equals(space) ? "memory.search" : "memory.constraint.read";
         return RagScopeSigner.sign(new RagAuthorizationScope(1, "memory-1", "memory-service", "memory", space, actor,
-                RagOperation.SEARCH, HASH, "p1", 1000, 1060, owner, List.of(), active, null), SECRET);
+                RagOperation.SEARCH, HASH, "p1", 1000, 1060, owner, List.of(), active, false,
+                AuthRagPrincipal.VERSIONED_AUTHORIZATION_VERSION, 17, 4, false, op, facts(op), null, null), SECRET);
     }
 
     private static void error(RagErrorCode code, Runnable operation) {

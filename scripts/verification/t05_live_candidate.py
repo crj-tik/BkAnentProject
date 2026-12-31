@@ -73,6 +73,31 @@ SNAPSHOT_FILES = [
     "memory-service/src/main/java/com/bkanent/memory/service/MemoryRagCandidateAuthorizationService.java",
     "memory-service/src/main/java/com/bkanent/memory/service/MemoryRagSecurity.java",
 ]
+# 只覆盖授权边界和对应的验证代码，检索实现仍从冻结 A 提取。
+VERSIONED_FILES = [
+    "common/src/main/java/com/bkanent/common/rag/RagScopeSigner.java",
+    "agent-service/src/main/java/com/bkanent/agent/config/AgentRagConsumerProperties.java",
+    "agent-service/src/main/java/com/bkanent/agent/security/AgentRagRequestAuthentication.java",
+    "auth-service/src/main/java/com/bkanent/auth/rpc/RagPrincipalRpcServiceImpl.java",
+    "listing-master-service/src/main/java/com/bkanent/listing/config/ListingRagProperties.java",
+    "listing-master-service/src/main/java/com/bkanent/listing/rag/ListingRagGrantService.java",
+    "listing-master-service/src/main/java/com/bkanent/listing/rag/ListingRagIdentity.java",
+    "memory-service/src/main/java/com/bkanent/memory/config/MemoryRagProperties.java",
+    RAG + "config/RagSecurityProperties.java",
+    RAG + "security/RagAccessControl.java",
+    *(app + "/src/main/resources/application.yml" for app in
+      ("agent-service", "listing-master-service", "memory-service")),
+    "common/src/test/java/com/bkanent/common/rag/RagSigningTest.java",
+    "agent-service/src/test/java/com/bkanent/agent/authorization/AgentRagContextPropagationTest.java",
+    "agent-service/src/test/java/com/bkanent/agent/authorization/StudioListingReaderAuthorizationTest.java",
+    "auth-service/src/test/java/com/bkanent/auth/RagPrincipalRpcServiceImplTest.java",
+    *("listing-master-service/src/test/java/com/bkanent/listing/rag/" + name + ".java" for name in
+      ("ListingRagIdentityTest", "ListingBusinessAuthorizationTest", "ListingRagFacadeTest", "ListingRagOutboxTest")),
+    *("memory-service/src/test/java/com/bkanent/memory/service/" + name + ".java" for name in
+      ("MemoryRagTestSupport", "MemoryRagSecurityTest", "MemoryRagLifecycleTest")),
+    "rag-service/src/test/java/com/bkanent/rag/security/RagAccessControlTest.java",
+    "rag-service/src/test/java/com/bkanent/rag/evaluation/RagReplayAuthorization.java",
+]
 REGION_FILE = "sql/migrations/20261230_r01_t05_region.sql"
 
 
@@ -125,14 +150,15 @@ def prepare(out):
     fixture.write_text(text.replace(selector,
         "WHERE SQL_STATEMENT LIKE 'SELECT % FROM rag_document_state WHERE space_id=? AND document_id%'"
         " AND SQL_STATEMENT NOT LIKE '%INFORMATION_SCHEMA.QUERY_STATISTICS%'"), encoding="utf-8", newline="\n")
-    for name in FILES + READER_FILES + SERVICE_FILES + PERMISSION_FILES + COMPOSE_FILES + [REGION_FILE] + SNAPSHOT_FILES:
+    inputs = FILES + READER_FILES + SERVICE_FILES + PERMISSION_FILES + COMPOSE_FILES + [REGION_FILE] + SNAPSHOT_FILES + VERSIONED_FILES
+    for name in inputs:
         dest = out / name
         dest.parent.mkdir(exist_ok=True, parents=True)
         dest.write_bytes((ROOT / name).read_bytes().replace(b"\r\n", b"\n"))
     verify_manifest(out)
     return {"gate": GATE, "parent": BASE, "status": "REVIEW_REQUIRED", "authorized": False,
-            "sourceDigest": source_digest(out),
-            "adapters": {name: digest(out / name) for name in FILES + READER_FILES + SERVICE_FILES + PERMISSION_FILES + COMPOSE_FILES + [REGION_FILE] + SNAPSHOT_FILES}}
+            "authorization": "versioned", "sourceDigest": source_digest(out),
+            "adapters": {name: digest(out / name) for name in inputs}}
 
 
 def inventory(out):
@@ -151,6 +177,10 @@ def inventory(out):
         inputs.append(REGION_FILE)
     if (out / SNAPSHOT_FILES[0]).exists():
         inputs += SNAPSHOT_FILES
+    if "authorization" in metadata:
+        if metadata["authorization"] != "versioned":
+            raise ValueError("候选只支持版本化授权")
+        inputs += VERSIONED_FILES
     if (metadata["gate"] != GATE or metadata["parent"] != BASE
             or metadata["status"] != "REVIEW_REQUIRED" or metadata["authorized"] is not False
             or metadata["sourceDigest"] != source_digest(out)

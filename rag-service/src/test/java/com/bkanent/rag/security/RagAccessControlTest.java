@@ -150,9 +150,9 @@ class RagAccessControlTest {
         assertThat(authCalls.get()).isZero();
     }
     @Test void versionedSearchRequiresExplicitPermission() {
-        RagSearchRequest request = RagSearchRequest.defaults("req", "memory.preference", "query");
-        var noPermission = versionedScope(request, "owner-current", "memory-service", "memory", "7",
-                true, false, false, "memory.search", "BROKER", List.of("BROKER"), List.of());
+        RagSearchRequest request = RagSearchRequest.defaults("req", "memory.constraint", "query");
+        var noPermission = versionedScope(request, "owner-current", "memory-service", "memory", null,
+                true, false, false, "memory.constraint.read", "BROKER", List.of("BROKER"), List.of());
         var noPermissionAccess = versionedAccess(space(request.spaceId()), "BROKER", false,
                 List.of("BROKER"), List.of());
         denied(() -> noPermissionAccess.search(request,
@@ -565,10 +565,10 @@ class RagAccessControlTest {
     }
     @Test void revokedPermissionCannotSearchOrAdministerEvenWithAdministratorAttestation() {
         inactiveRole = true;
-        var request = RagSearchRequest.defaults("req", "memory.preference", "query");
+        var request = RagSearchRequest.defaults("req", "memory.constraint", "query");
         denied(() -> access(request.spaceId(), "ADMIN", true).search(request,
                 envelope(request, RagOperation.SEARCH, "req", RagActorMode.USER, "consumer-current"), credentials,
-                scope(request, "7", List.of(), true, "owner-current")), RagErrorCode.FORBIDDEN);
+                scope(request, null, List.of(), true, "owner-current")), RagErrorCode.FORBIDDEN);
         var inspect = new RagInspectRequest(1, "req", request.spaceId());
         denied(() -> access(request.spaceId(), "ADMIN", true).admin(inspect, inspect.spaceId(), "req", RagOperation.INSPECT,
                 envelope(inspect, RagOperation.INSPECT, "req", RagActorMode.USER, "consumer-current"), credentials),

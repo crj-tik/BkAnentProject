@@ -76,7 +76,7 @@ class ListingRagIdentityTest {
         assertEquals(RagErrorCode.AUTHENTICATION_FAILED, assertThrows(RagException.class, () -> identity.resolve(new RagCredentialContext("token"))).code());
         factory.addBean("auth", (RagPrincipalRpcService) (c, a) -> response(c, a, "ADMIN", false));
         assertEquals(RagErrorCode.FORBIDDEN, assertThrows(RagException.class, () -> identity.resolve(new RagCredentialContext("token"))).code());
-        factory.addBean("auth", (RagPrincipalRpcService) (c, a) -> response(c, a, "ADMIN", true));
+        factory.addBean("auth", (RagPrincipalRpcService) (c, a) -> response(c, a, "BROKER", true));
         assertEquals(RagErrorCode.FORBIDDEN, assertThrows(RagException.class, () -> identity.requireAdmin(new RagCredentialContext("token"))).code());
     }
 
@@ -107,6 +107,12 @@ class ListingRagIdentityTest {
         assertEquals("listing.read.all", adminScope.operationCode());
         assertFalse(adminScope.activeOnly());
         assertTrue(adminScope.authPrincipal().roles().isEmpty());
+    }
+
+    static AuthRagPrincipal reader(String role) {
+        boolean admin = "ADMIN".equals(role);
+        return versionedPrincipal(admin, List.of(role), admin
+                ? List.of("listing.read", "listing.read.all") : List.of("listing.read"));
     }
 
     private static AuthRagPrincipal versionedPrincipal(boolean admin, List<String> roles, List<String> permissions) {

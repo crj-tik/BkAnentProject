@@ -384,12 +384,14 @@ class ListingRecoveryTest extends ListingLedgerFixture {
                 "rag-current", UUID.randomUUID().toString(), "auth-response", response);
         RagPrincipalRpcService resolver = (credentials, request) -> {
             long now = Instant.now().getEpochSecond();
-            var facts = new AuthRagPrincipal(7L, role, true, true, now + 300);
+            var facts = new AuthRagPrincipal(7L, role, true, true, now + 300,
+                    AuthRagPrincipal.VERSIONED_AUTHORIZATION_VERSION, 17, 4, "ADMIN".equals(role), List.of(role),
+                    "ADMIN".equals(role) ? List.of("rag.space.manage") : List.of(), null);
             var attestation = RagRequestSigner.sign(new RagAuthEnvelope(1, "auth-response", "rag-service", "auth-service",
                     RagOperation.RESOLVE_PRINCIPAL_RESPONSE, request.requestId(), RagCanonicalHash.principalHash(facts),
                     RagActorMode.USER, "7", now, now + 60, RagCanonicalHash.credentialDigest(credentials), null),
                     RagSecurityProperties.bytes(response));
-            return new AuthRagPrincipal(7L, role, true, true, now + 300, attestation);
+            return facts.withAttestation(attestation);
         };
         return new RagSpaceAdminRpcServiceImpl(new RagAccessControl(registry, config, () -> resolver, Clock.systemUTC()), registry, index);
     }

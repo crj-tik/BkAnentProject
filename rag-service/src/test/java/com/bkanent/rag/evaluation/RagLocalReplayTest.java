@@ -160,7 +160,7 @@ class RagLocalReplayTest {
                 var rpc = new RagLocalReplay(fixture, Fault.NONE)
                         .authorized(req, auth, RagReplayAuthorization.Scenario.VALID);
                 assertEquals(trace, rpc.trace(), key);
-                assertEquals(versioned ? 0 : 2, auth.resolutions(), key);
+                assertEquals(0, auth.resolutions(), key);
             }
             assertEquals(mode, trace.requested());
             assertEquals(mode, trace.effective());
@@ -179,19 +179,15 @@ class RagLocalReplayTest {
     void rejectInvalidAccessEvenWhenDegradationAllowed(RagReplayAuthorization.Scenario scenario) {
         assertTrue(cases.contains("auth/" + scenario.name().toLowerCase(Locale.ROOT)));
         var req = request(RagSearchMode.HYBRID_RERANK, RagFailurePolicy.ALLOW_DEGRADED);
-        boolean withdraw = scenario == RagReplayAuthorization.Scenario.WITHDRAW;
-        // 只有旧版需要二次访问身份服务，随请求的版本证明在本地复验。
-        for (boolean versioned : List.of(true)) {
-            long before = fixture.ledgerReads();
-            var auth = new RagReplayAuthorization(versioned);
-            var replay = new RagLocalReplay(fixture, Fault.NONE);
-            RagException failure = assertThrows(RagException.class, () -> replay.authorized(req, auth, scenario));
-            assertEquals(scenario == RagReplayAuthorization.Scenario.EXPIRED
-                    ? RagErrorCode.AUTHENTICATION_EXPIRED : RagErrorCode.AUTHENTICATION_FAILED, failure.code());
-            assertEquals(withdraw ? 2 : 0, auth.resolutions());
-            if (withdraw) assertTrue(fixture.ledgerReads() > before);
-            else assertEquals(before, fixture.ledgerReads());
-        }
+        // Auth 返回当前已停用的签名主体，版本化检索须在读取账本前拒绝。
+        long before = fixture.ledgerReads();
+        var auth = new RagReplayAuthorization(true);
+        var replay = new RagLocalReplay(fixture, Fault.NONE);
+        RagException failure = assertThrows(RagException.class, () -> replay.authorized(req, auth, scenario));
+        assertEquals(scenario == RagReplayAuthorization.Scenario.EXPIRED
+                ? RagErrorCode.AUTHENTICATION_EXPIRED : RagErrorCode.AUTHENTICATION_FAILED, failure.code());
+        assertEquals(0, auth.resolutions());
+        assertEquals(before, fixture.ledgerReads());
     }
 
     @ParameterizedTest
@@ -213,7 +209,7 @@ class RagLocalReplayTest {
             assertEquals(empty, trace.ranking().isEmpty());
             assertTrue(trace.ranking().size() <= limit);
             assertTrue(trace.failures().isEmpty());
-            assertEquals(versioned ? 0 : 2, auth.resolutions());
+            assertEquals(0, auth.resolutions());
             if (empty) assertEquals(0, trace.ledgerReads());
         }
     }

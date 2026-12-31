@@ -131,7 +131,7 @@ class RagBaselineFlowTest {
                 } finally {
                     observed.close();
                 }
-                String mode = versioned ? "versioned" : "legacy";
+                String mode = "versioned";
                 assertEquals(12, JSON.readTree(output.resolve(mode + "-modes.json").toFile()).size());
                 for (int i = 1; i <= 2; i++) {
                     Path dir = output.resolve(mode + "-" + i);
@@ -151,7 +151,7 @@ class RagBaselineFlowTest {
                     assertFalse(Files.exists(dir.resolve("DOMAIN.json")));
                 }
             }
-            assertEquals(480, ids.size());
+            assertEquals(240, ids.size());
             assertEquals(0, Files.size(output.resolve("calls")));
         }
     }

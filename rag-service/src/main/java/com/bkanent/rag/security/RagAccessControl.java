@@ -14,7 +14,7 @@ import java.util.*;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
-/** Trusted key AND active authoritative role AND owner-signed scope; no user/service name shortcuts. */
+/** 同时验证受信调用方、版本化权限和领域签名范围。 */
 public final class RagAccessControl {
     private final RagSpaceRegistry registry;
     private final RagSecurityProperties properties;
@@ -71,7 +71,6 @@ public final class RagAccessControl {
         if (listingSearch) {
             if (scope.businessWideRead()) {
                 require(scope.ownerId() == null && scope.allowedResourceIds().isEmpty());
-                boolean businessWidePermission = "listing.read.all".equals(scope.operationCode());
                 require(businessWidePermission ? Boolean.FALSE.equals(scope.activeOnly()) : Boolean.TRUE.equals(scope.activeOnly()));
             } else {
                 require(!scope.allowedResourceIds().isEmpty() && Boolean.TRUE.equals(scope.activeOnly()));
@@ -177,7 +176,7 @@ public final class RagAccessControl {
         require(envelope.actorMode() == RagActorMode.SERVICE && Objects.equals(space.ownerDomain(), caller.ownerDomain()));
     }
 
-    /** Management requires a user, explicit caller/space grant and an authoritative active admin role. */
+    /** 管理操作要求用户身份、调用方空间准入和当前管理权限。 */
     public void admin(Object request, String spaceId, String requestId, RagOperation operation,
             RagAuthEnvelope envelope, RagCredentialContext credentials) {
         require(operation == RagOperation.INSPECT || operation == RagOperation.PROVISION || operation == RagOperation.REPLAY);

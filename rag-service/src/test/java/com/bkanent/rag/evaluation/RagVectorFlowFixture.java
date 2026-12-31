@@ -45,7 +45,7 @@ final class RagVectorFlowFixture {
     RagVectorFlowFixture(RagReplayFixture fixture, Listing[] homes, RagSearchRequest query,
                          List<String> inputs, List<Integer> limits) throws IOException {
         assertEquals(inputs.size(), limits.size());
-        calls = inputs.size() * 2;
+        calls = inputs.size();
         var space = fixture.require(SPACE);
         var schema = space.vectorSchema();
         var builder = RestClient.builder();
@@ -54,7 +54,7 @@ final class RagVectorFlowFixture {
         embedding[embedding.length - 1] = -0.5f;
         // 两种授权依序运行。每次返回不同的首维，检测分支之间误用同一向量。
         for (int i = 0; i < calls; i++) {
-            String input = inputs.get(i % inputs.size());
+            String input = inputs.get(i);
             embedding[0] = (i + 1) / 16f;
             var response = Map.of("object", "list", "model", schema.modelVersion(), "data",
                     List.of(Map.of("index", 0, "object", "embedding", "embedding", embedding)));
@@ -93,7 +93,7 @@ final class RagVectorFlowFixture {
             int index = callsMade.getAndIncrement();
             SearchParam param = call.getArgument(0);
             assertEquals(schema.collection(), param.getCollectionName());
-            assertEquals(limits.get(index % limits.size()), param.getTopK());
+            assertEquals(limits.get(index), param.getTopK());
             assertTrue(param.getExpr().contains("active"));
             for (var filter : query.filters()) assertTrue(param.getExpr().contains(filter.field()));
             assertEquals(1, param.getVectors().size());

@@ -62,8 +62,13 @@ class MemoryRagTestSupport {
         List<String> permissions = "ADMIN".equals(role)
                 ? List.of("memory.search", "memory.constraint.read", "memory.constraint.manage")
                 : "BROKER".equals(role) ? List.of("memory.search") : List.of();
-        return new AuthRagPrincipal(42L, role, true, true, Instant.now().getEpochSecond() + 3600,
+        long now = Instant.now().getEpochSecond();
+        var principal = new AuthRagPrincipal(42L, role, true, true, now + 3600,
                 AuthRagPrincipal.VERSIONED_AUTHORIZATION_VERSION, 1, 1, "ADMIN".equals(role), List.of(role), permissions, null);
+        var proof = new RagAuthEnvelope(1, "auth-response", "memory-service", "auth-service",
+                RagOperation.RESOLVE_PRINCIPAL_RESPONSE, "memory-test", RagCanonicalHash.principalHash(principal),
+                RagActorMode.USER, "42", now, now + 60, "a".repeat(64), null);
+        return principal.withAttestation(RagRequestSigner.sign(proof, AUTH_SECRET.getBytes(StandardCharsets.UTF_8)));
     }
     static UserPreferenceRecord preference(String key, String confidence, LocalDateTime observed) { return new UserPreferenceRecord("42", key, "value " + key, "deployment", new BigDecimal(confidence), "private evidence", "private session", observed, 1); }
     void upsert(UserPreferenceRecord record) { tx.executeWithoutResult(status -> preferences.upsert(record)); }

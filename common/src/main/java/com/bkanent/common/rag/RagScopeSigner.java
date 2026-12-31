@@ -38,11 +38,9 @@ public final class RagScopeSigner {
         RagSignatureSupport.equal(requestHash, scope.requestHash());
         RagSignatureSupport.equal(policyVersion, scope.policyVersion());
         RagSignatureSupport.time(scope.issuedAtEpochSecond(), scope.expiresAtEpochSecond(), now);
-        if (scope.versionedAuthorization()) {
-            RagSignatureSupport.authorize(scope.activeOnly() != null);
-            RagSignatureSupport.authorize(!scope.businessWideRead() || scope.ownerId() == null
-                    && scope.allowedResourceIds().isEmpty());
-        }
+        RagSignatureSupport.authorize(scope.activeOnly() != null);
+        RagSignatureSupport.authorize(!scope.businessWideRead() || scope.ownerId() == null
+                && scope.allowedResourceIds().isEmpty());
         if (scope.ownerId() != null) RagSignatureSupport.authorize(Objects.equals(actorId, scope.ownerId()));
         RagSignatureSupport.authorize(!scope.businessWideRead()
                 || operation == RagOperation.SEARCH && "listing.knowledge".equals(spaceId)

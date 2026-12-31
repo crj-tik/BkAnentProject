@@ -31,7 +31,7 @@ class ListingBusinessAuthorizationTest {
             assertEquals("ON_SALE".equals(status), ListingRagIdentity.canRead(principal("BROKER"), row(status, 0)));
             assertFalse(ListingRagIdentity.canRead(principal("ADMIN"), row(status, 1)));
         }
-        assertThrows(RagException.class, () -> ListingRagIdentity.activeOnly(principal("MANAGER")));
+        assertTrue(ListingRagIdentity.activeOnly(principal("MANAGER")));
         assertThrows(RagException.class, () -> ListingRagIdentity.activeOnly(new AuthRagPrincipal(7L,"ADMIN",false,true,Long.MAX_VALUE)));
         assertThrows(RagException.class, () -> ListingRagIdentity.activeOnly(new AuthRagPrincipal(7L,"ADMIN",true,false,Long.MAX_VALUE)));
         assertThrows(RagException.class, () -> ListingRagIdentity.activeOnly(new AuthRagPrincipal(7L,"ADMIN",true,true,1)));

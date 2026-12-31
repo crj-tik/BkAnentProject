@@ -1,0 +1,40 @@
+# 仅叠加在 r01 的候选快照上。写入端与只读端分别使用已有的 Redis TLS 身份。
+services:
+  auth-service:
+    env_file: [./.secrets/service-identities/public-keys.env]
+    environment:
+      AUTH_AUTHORIZATION_ENABLED: 'true'
+      AUTH_AUTHORIZATION_REDIS_ENABLED: 'true'
+      AUTHZ_REDIS_WRITER_CONFIGURED: 'true'
+      AUTHZ_REDIS_WRITER_PASSWORD: ${AUTHZ_REDIS_WRITER_PASSWORD:?}
+      AUTHZ_REDIS_HOST: redis
+      AUTHZ_REDIS_PORT: '6380'
+      AUTHZ_REDIS_TLS: 'true'
+  gateway:
+    env_file: [./.secrets/service-identities/public-keys.env]
+    environment:
+      GATEWAY_AUTHORIZATION_ENABLED: 'true'
+      SERVICE_IDENTITY_PRIVATE_KEY_FILE: /run/secrets/service-identity.pem
+    volumes:
+      - {type: bind, source: ./.secrets/service-identities/gateway/private-key.pem, target: /run/secrets/service-identity.pem, read_only: true, bind: {create_host_path: false}}
+  agent-service:
+    env_file: [./.secrets/service-identities/public-keys.env]
+    environment:
+      AGENT_AUTHORIZATION_ENABLED: 'true'
+      SERVICE_IDENTITY_PRIVATE_KEY_FILE: /run/secrets/service-identity.pem
+      AUTHZ_REDIS_READER_CONFIGURED: 'true'
+      AUTHZ_REDIS_READER_PASSWORD: ${AUTHZ_REDIS_READER_PASSWORD:?}
+      AUTHZ_REDIS_HOST: redis
+      AUTHZ_REDIS_PORT: '6380'
+      AUTHZ_REDIS_TLS: 'true'
+    volumes:
+      - {type: bind, source: ./.secrets/service-identities/agent-service/private-key.pem, target: /run/secrets/service-identity.pem, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: ./.secrets/rag-auth-r01/tls/truststore.jks, target: /run/secrets/redis-truststore.jks, read_only: true, bind: {create_host_path: false}}
+  listing-master-service:
+    env_file: [./.secrets/service-identities/public-keys.env]
+    environment:
+      LISTING_AUTHORIZATION_ENABLED: 'true'
+  memory-service:
+    env_file: [./.secrets/service-identities/public-keys.env]
+  rag-service:
+    env_file: [./.secrets/service-identities/public-keys.env]

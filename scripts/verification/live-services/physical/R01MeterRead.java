@@ -73,18 +73,18 @@ public final class R01MeterRead {
         var q = new RagSearchRequest(1, id.toString(), "listing.knowledge", "两室一厅", List.of(),
                 new RagRecallOptions(false, RagRecallMode.KEYWORD, 100, null), null,
                 false, null, 100, RagFailurePolicy.STRICT).normalized();
-        if (principal.versionedAuthorization() || q.requestedMode() != RagSearchMode.KEYWORD) return "FAIL POLICY";
+        if (!principal.versionedAuthorization() || q.requestedMode() != RagSearchMode.KEYWORD) return "FAIL POLICY";
         var scope = grants.scope(principal, q);
         var auth = identity.sign("rag-service", RagOperation.SEARCH, q.requestId(), RagCanonicalHash.requestHash(q),
-                RagActorMode.USER, principal.userId().toString(), credentials);
-        var response = rag.getObject().search(q, auth, credentials, scope);
+                RagActorMode.USER, principal.userId().toString(), null);
+        var response = rag.getObject().search(q, auth, null, scope);
         if (!q.requestId().equals(response.requestId()) || !q.spaceId().equals(response.spaceId())
                 || response.effectiveMode() != RagSearchMode.KEYWORD || response.degraded()
                 || !response.failedStages().isEmpty() || response.candidates().isEmpty()
                 || response.candidates().stream().anyMatch(v -> v.vectorScore() != null || v.rawRerankScore() != null))
             return "FAIL RESPONSE";
         var current = identity.requireReader(credentials);
-        if (!principal.userId().equals(current.userId()) || current.versionedAuthorization()) return "FAIL IDENTITY";
+        if (!principal.userId().equals(current.userId()) || !current.versionedAuthorization()) return "FAIL IDENTITY";
         var search = new RagListingSearchRequest(1, q.requestId(), q.query(), null, null, null,
                 null, null, null, 100, null, 100);
         // 调用同一版原回查方法；保持原入口的双路契约，计量时单列关键词诊断。

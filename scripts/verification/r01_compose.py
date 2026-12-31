@@ -262,6 +262,12 @@ def compose(values, args, *, snapshot=None):
         env["R01_LIVE_IMAGE"] = "bk-rag-live:" + snapshot["revision"]
         env["R01_REVIEW"] = str(snapshot["review"])
         cmd[-len(args)-2:-len(args)-2] = ["-f", "docker-compose.r01-snapshot.yml"]
+        if snapshot.get("authorization") == "versioned":
+            # 移除旧环境生成器的默认覆盖，让最后一个显式配置文件启用当前授权。
+            for app, flag in (("agent-service", "AGENT_AUTHORIZATION_ENABLED"),
+                              ("listing-master-service", "LISTING_AUTHORIZATION_ENABLED")):
+                overlay["services"][app]["environment"][flag] = "true"
+            cmd[-len(args)-2:-len(args)-2] = ["-f", "docker-compose.r01-versioned.yml"]
         if "meter" in snapshot:
             env["R01_METER"] = snapshot["meter"]
             cmd[-len(args)-2:-len(args)-2] = ["-f", "docker-compose.r01-meter.yml"]

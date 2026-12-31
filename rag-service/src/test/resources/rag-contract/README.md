@@ -7,7 +7,7 @@
 | `agent.listing`、`agent.memory` | 分别解码 `RagListingSearchRequest`、`MemoryRagSearchRequest`；验 `agent-service` 的 USER/SEARCH 信封，受众为对应领域而非 RAG。离线调用的是 common 领域接口替身，不是 Agent JVM。 |
 | `listing.request`、`listing.*Counts`、`listing.*Overflow` | 以 `agent.listing` 和 `dev-filter-0` 核对首次 `RagSearchRequest`。硬过滤含字段、顺序、类型、上下界和万元单位；两路各不超过 500，最终不超过 200 且不超过两路之和。开发题过滤集合与域相同，不擅自重排域签名入参。 |
 | `listing.readback`、`listing.filteredReadback` | `returnIds` 指向 dev 合成投影；`current` 是**独立的领域当前行**（`revision` 和真实 `ListingDTO`）。按原候选顺序核对最终 `RagListingSearchResponse.matches`、安全候选和上下文；旧修订、非在售、硬过滤不匹配及缺失行不保留。回查重建内容，不复制 RETURN 或从标注补证据。|
-| `auth.legacy`、`auth.versioned`、`auth.tampered`、`auth.expired`、`auth.withdrawn` | 同一开发题经真实 RAG RPC 校验。旧协议带临时凭据并两次解析；版本证明不转发 bearer、零回调。篡改、过期、调用中撤回按 `expected.error` 拒绝，失败不返回候选。模拟的是 Auth 的发证/解析方，不是生产 Auth。 |
+| `auth.versioned`、`auth.tampered`、`auth.expired`、`auth.withdrawn` | 同一开发题经真实 RAG RPC 校验。版本证明不转发 bearer、零回调。篡改、过期、已撤回按 `expected.error` 拒绝，失败不返回候选。模拟的是 Auth 的发证/解析方，不是生产 Auth。 |
 | `memory.partial`、`memory.withdrawn`、`memory.wrongRequest`、`memory.outsidePool`、`memory.unavailable` | `/privateMemory` 给出原请求模板、主体、域、助手和两条同主合成来源。`input.readable` 为许可时的可读来源（非标准排名）；`fault` 只修改回执或注入不可用。核对含版本/哈希的有序引用、签名、请求号、实际重排输入和返回来源。部分许可只放行 `a`，全撤回不重排；错绑请求号、池外 ID 和不可用在两种失败策略下都拒绝。`memory.constraint` 仅作零许可回调对照。 |
 
 ## 开发与 LIVE 共用什么
