@@ -94,6 +94,12 @@ public final class MeterAgent implements ClassFileTransformer {
                     "()Ljava/net/InetSocketAddress;", true);
         }
         @Override protected void onMethodEnter() {
+            if (key.equals("RAG_RPC")) {
+                loadArg(0);
+                emit("request", "(Ljava/lang/Object;)V");
+                mark(start);
+                return;
+            }
             if (key.equals("HTTP_ATTEMPT")) emit("requireGuard", "()V");
             push(key);
             if (key.equals("QUEUED") || key.equals("WORK")) {
@@ -135,6 +141,11 @@ public final class MeterAgent implements ClassFileTransformer {
             emit("exit", "(Ljava/lang/String;Z)V");
         }
         @Override protected void onMethodExit(int opcode) {
+            if (opcode == ARETURN && (key.equals("ES_SEARCH") || key.equals("MV_SEARCH"))) {
+                dup();
+                push(key);
+                emit("received", "(Ljava/util/List;Ljava/lang/String;)V");
+            }
             if (opcode != ATHROW) finish(false);
         }
         @Override public void visitMaxs(int maxStack, int maxLocals) {

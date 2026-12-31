@@ -35,12 +35,12 @@ public final class R01MeterMain {
                         String action = new String(Channels.newInputStream(socket).readNBytes(32), UTF_8);
                         if ("OPEN".equals(action)) {
                             window();
-                            check(Instant.parse("2026-12-30T14:24:00Z").getEpochSecond()
+                            check(Instant.parse("2026-12-31T03:34:00Z").getEpochSecond()
                                     == Long.parseLong(System.getenv("T05_DEADLINE")));
                             Files.createFile(LOG.resolve("opened"));
                             perform("PROBE");
                             synchronized (R01Live.class) {
-                                // 预扣六次，另有六次已关联探针。续测进程最多 48 次，含四次固定探针。
+                                // 预扣原总额度与本轮限额的差额，48 次包含探针、自动刷新和重试。
                                 used += 1300 - 48;
                                 phase = "SEARCH";
                                 log("SEARCH_LIMIT 44");

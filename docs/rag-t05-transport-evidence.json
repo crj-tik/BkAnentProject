@@ -1,0 +1,599 @@
+{
+  "budgetFrozen": false,
+  "cap": 48,
+  "closed": true,
+  "coldMilvusDelta": null,
+  "deployment": {
+    "compose": "ed056d3c2f51f5391b08da73c71bc7dd969418f81b0dd4ac8730ece6cbaa9587",
+    "evidence": "be2bbed3cebdf13b2c41ad7c73707bc4e5ef59bc575e088b006a7f54be677a56",
+    "image": "sha256:1fa927ae12b5558ddcf68213659e2b88c35695cc8192278e2b0247cbd5cba3e1",
+    "jars": {
+      "asm-commons.jar": "72eee9fbafb9de8d9463f20dd584a48ceeb7e5152ad4c987bfbe17dd4811c9ae",
+      "asm.jar": "b62e84b5980729751b0458c534cf1366f727542bb8d158621335682a460f0353",
+      "jna.jar": "66d4f819a062a51a1d5627bffc23fac55d1677f0e0a1feba144aabdd670a64bb",
+      "libjnidispatch.so": "5f5b5f7a43bf5d669b9339876efd999756c887dc85406deb2d8a8ef935045b0f",
+      "meter.jar": "122664f78201a5cf5085ad5268d114663c63f6b3137e751c3ec8b9e629dd607b",
+      "reader.jar": "0ef8cd0bce7de07e2c66c923a3007e92f517c2d5d4e261d5591e17fd9b2aab67"
+    },
+    "launcher": "09e05ea180d9d40687abcbca5aeef5e49cbe4627b22ccbb3bee388b90414c9df",
+    "logs": {
+      "run01-arm-093947.log": "3cee7ba269ab780db6af40deeed83f29b1011279c57ab70e259721628cda875b",
+      "run01-build-093739.log": "85202e8cbe2090d3971b5741f5b2927c19f2b1418b207fc66382580544ab1b03",
+      "run01-deploy-093749.log": "ec2a8f8ac12dd3bfbcd15dc7ae20a02ca19354aa71ce0b9b7a59543c64599890",
+      "run01-restore-094053.log": "afd42528056f108d01fe674a0b94539a02f9b26b31fdb98f1628f1a6604fe302",
+      "run01-restored-094221.log": "026207a08e7017c7195990866a42e5c15934246dfd73d364c0b4a82d08d11478",
+      "run01-scenario-093958.log": "bc3a77edd387fc11fbc3898967e1368e8f15114c136941dc4eb38409543aea38",
+      "run01-verify-093917.log": "f2aa75cc534725b057cee529137d63472ca781719ab702a2b1df07dbf3c2e21d"
+    },
+    "manifests": {
+      "../cold/agent-boot.json": "5262f41692d606233b7fd87b7af3907dfe4348f2b3f714cbde1b5c8522322ad3",
+      "../opened.json": "0a6addabbaf746e97ee7757ac0bd56040e083d1489bee1ee4bad82d92c2781ee",
+      "completed.json": "8f39c1ff38fd190271eebd5c31cabae8a13802929213fd637f7ed1521b5dcc32",
+      "qwen/calls.log": "b99d9a91129d05e547a67bfce2f24bd271cea1d2ba3032928a6fb1b3c9eff1ca",
+      "restored.json": "f4951503f9e07721d5d3eed7780d06e27b06678e54f5dc73d009926608824b44",
+      "restored/calls.log": "6ed3db13cad68792a1b5d4bc8436089ba9c12e4287b789cf79b8787335cdb716"
+    },
+    "revision": "6af7f08b23c5fd3b765caad74e4c5c31e288d214",
+    "seal": "30d68720052c783d91b7db6b15ca2521cbde9874c8185adf1a7c897578aa0d0d",
+    "services": {
+      "agent-service": "7614f4f501dd642fafb00db71495f942b2b4137aa504c101abc26af2257bfadc",
+      "auth-service": "db9f0bc811833c8d56b7dfa99906186abb694b3cc8942029413f0e918fc82258",
+      "gateway": "9656d10fb4938570458a00a8a8f48009bf8d6d841e9778985cf187e68b4c3d37",
+      "listing-master-service": "f88dd9cfd57654c006e2d7e6b9c68721f5ff67e84a5536d0ead0036758fe186c",
+      "memory-service": "9c759d314209948880ab679757dd5821c1149150ae8c2d517501fc0292eaf45f",
+      "rag-service": "3c3ada85eb5d009398ca4f5780d9590bdee25066a54307cf11e8712e60d219ee"
+    },
+    "source": {
+      "MeterAgent.java": "4a6bdd22afe7090b6093629d89a9b7c444647dd3d415db4077067c6e2eed5b81",
+      "Probe.java": "8baad86a6c82e30a173518f2f80d17cf1cc6b46546f49406caafceac989b89c4",
+      "ProbeTest.java": "3a063a6d65bf470d7e796e32c7b14448c3d953e417c8e85dd8fe50d4f8e18ecb",
+      "R01MeterMain.java": "be271265a7521a50ad968c99d0bb4ada2d57dd6d88ed858b86b7d935fca34fd2",
+      "R01MeterRead.java": "e1d0d317fb001cdbce498a2180952f2a95d62c14f80ef318e346c3019d806e7b",
+      "TcpMeter.java": "1a3b2af0acdebf3dd974daf4a3f985221f04656774cca02bceb6e591afdb49d0",
+      "TcpMeterTest.java": "f7172b73a3d37b380f5b4789e6780472aac44f7686d0b4567505d764fd7db149"
+    }
+  },
+  "detailSha256": "14a1787b750756cdd0664069d8a15118cee372d99481dbee41c39b848124bf63",
+  "faults": {
+    "ALWAYS": {
+      "appRetries": 1,
+      "attempts": 2,
+      "cancel": false,
+      "completionAfterDeadlineNs": 0,
+      "es": {
+        "retrans": 0,
+        "retransSegments": 0,
+        "rx": 197456,
+        "tx": 1170
+      },
+      "esSearches": 2,
+      "failed": 2,
+      "rpcNs": 43527460,
+      "sdkRetries": 0,
+      "status": "DEPENDENCY_UNAVAILABLE"
+    },
+    "FIRST": {
+      "appRetries": 1,
+      "attempts": 2,
+      "cancel": false,
+      "completionAfterDeadlineNs": 0,
+      "es": {
+        "retrans": 0,
+        "retransSegments": 0,
+        "rx": 197458,
+        "tx": 1170
+      },
+      "esSearches": 2,
+      "failed": 1,
+      "rpcNs": 113897152,
+      "sdkRetries": 0,
+      "status": "OK"
+    },
+    "TIMEOUT": {
+      "appRetries": 0,
+      "attempts": 1,
+      "cancel": true,
+      "completionAfterDeadlineNs": 593666,
+      "es": {
+        "retrans": 0,
+        "retransSegments": 0,
+        "rx": 98728,
+        "tx": 585
+      },
+      "esSearches": 1,
+      "failed": 1,
+      "rpcNs": 5008690709,
+      "sdkRetries": 0,
+      "status": "TIMEOUT"
+    }
+  },
+  "formalRounds": 0,
+  "hybrid": {
+    "counts": {
+      "esHits": 1084,
+      "ledgerRx": 2788862,
+      "ledgerSql": 2168,
+      "ledgerTx": 1078098,
+      "milvusHits": 1084,
+      "modelCalls": 32,
+      "modelReceived": 286162,
+      "modelSent": 285746,
+      "queryTlsRx": 149258,
+      "queryTlsTx": 10764,
+      "rankCandidates": 964,
+      "rankTlsRx": 21799,
+      "rankTlsTx": 291442,
+      "returned": 64
+    },
+    "gatewayNs": {
+      "100": 1950178800,
+      "50": 1037608600,
+      "95": 1950178800,
+      "99": 1950178800
+    },
+    "peak": {
+      "agentPeak": 2,
+      "modelPeak": 1,
+      "rpcPeak": 2
+    },
+    "queueNs": {
+      "100": 33517109,
+      "50": 74495,
+      "95": 8132149,
+      "99": 33517109
+    },
+    "queuedPeak": 2,
+    "ragNs": {
+      "100": 1331038736,
+      "50": 876633217,
+      "95": 1331038736,
+      "99": 1331038736
+    },
+    "requests": 17,
+    "sdk": {
+      "dubbo": {
+        "attempts": 204,
+        "logical": 204,
+        "outside": 0,
+        "retries": 0
+      },
+      "es": {
+        "methodEntries": 34,
+        "nested": 17,
+        "outer": 17
+      },
+      "grpc": {
+        "calls": 19,
+        "retriesWithPriorAttempts": 0,
+        "streams": 19
+      },
+      "http": {
+        "attempts": 32,
+        "logical": 32,
+        "outside": 0,
+        "retries": 0
+      },
+      "milvus": {
+        "attempts": 19,
+        "logical": 19,
+        "outside": 0,
+        "retries": 0
+      },
+      "spring": {
+        "attempts": 0,
+        "logical": 0,
+        "outside": 0,
+        "retries": 0
+      }
+    },
+    "sockets": {
+      "dubbo": {
+        "retrans": 0,
+        "retransSegments": 0,
+        "rx": 307507,
+        "tx": 172605
+      },
+      "es": {
+        "retrans": 0,
+        "retransSegments": 0,
+        "rx": 1190115,
+        "tx": 11322
+      },
+      "milvus": {
+        "retrans": 0,
+        "retransSegments": 0,
+        "rx": 1004388,
+        "tx": 181259
+      },
+      "model": {
+        "retrans": 0,
+        "retransSegments": 0,
+        "rx": 171057,
+        "tx": 302206
+      },
+      "otherSql": {
+        "retrans": 0,
+        "retransSegments": 0,
+        "rx": 2431,
+        "tx": 633
+      },
+      "redis": {
+        "retrans": 0,
+        "retransSegments": 0,
+        "rx": 3978,
+        "tx": 18819
+      },
+      "sql": {
+        "retrans": 0,
+        "retransSegments": 0,
+        "rx": 3040659,
+        "tx": 1155325
+      }
+    },
+    "sqlByService": {
+      "agent-service": 0,
+      "auth-service": 340,
+      "gateway": 0,
+      "listing-master-service": 30,
+      "memory-service": 0,
+      "rag-service": 2168
+    },
+    "totals": {
+      "appRetries": 0,
+      "rpcBytes": 480112,
+      "rpcCount": 204,
+      "sdkRetries": 0,
+      "sqlCount": 2538
+    },
+    "windows": 15,
+    "workerPeak": 2
+  },
+  "missing": [
+    "CANDIDATE_REVIEW",
+    "R04_READY",
+    "BOTH_AUTHORIZATIONS",
+    "PRIVATE_MATRIX",
+    "FOUR_STAGES",
+    "SHARED_STREAM_BYTES",
+    "BIDIRECTIONAL_RETRANSMISSIONS",
+    "COLD_COUNTER",
+    "COVERAGE_AND_CAPACITY"
+  ],
+  "paired": {
+    "counts": {
+      "esHits": 271,
+      "ledgerRx": 697199,
+      "ledgerSql": 542,
+      "ledgerTx": 269503,
+      "milvusHits": 271,
+      "modelCalls": 8,
+      "modelReceived": 68122,
+      "modelSent": 71468,
+      "queryTlsRx": 35156,
+      "queryTlsTx": 2546,
+      "rankCandidates": 241,
+      "rankTlsRx": 5612,
+      "rankTlsTx": 73036,
+      "returned": 16
+    },
+    "gatewayNs": {
+      "100": 1495142700,
+      "50": 1077781600,
+      "95": 1495142700,
+      "99": 1495142700
+    },
+    "peak": {
+      "agentPeak": 2,
+      "modelPeak": 1,
+      "rpcPeak": 2
+    },
+    "queueNs": {
+      "100": 33517109,
+      "50": 75352,
+      "95": 33517109,
+      "99": 33517109
+    },
+    "queuedPeak": 2,
+    "ragNs": {
+      "100": 1331038736,
+      "50": 909749128,
+      "95": 1331038736,
+      "99": 1331038736
+    },
+    "requests": 4,
+    "sdk": {
+      "dubbo": {
+        "attempts": 48,
+        "logical": 48,
+        "outside": 0,
+        "retries": 0
+      },
+      "es": {
+        "methodEntries": 8,
+        "nested": 4,
+        "outer": 4
+      },
+      "grpc": {
+        "calls": 4,
+        "retriesWithPriorAttempts": 0,
+        "streams": 4
+      },
+      "http": {
+        "attempts": 8,
+        "logical": 8,
+        "outside": 0,
+        "retries": 0
+      },
+      "milvus": {
+        "attempts": 4,
+        "logical": 4,
+        "outside": 0,
+        "retries": 0
+      },
+      "spring": {
+        "attempts": 0,
+        "logical": 0,
+        "outside": 0,
+        "retries": 0
+      }
+    },
+    "sockets": {
+      "dubbo": {
+        "retrans": 0,
+        "retransSegments": 0,
+        "rx": 75807,
+        "tx": 40582
+      },
+      "es": {
+        "retrans": 0,
+        "retransSegments": 0,
+        "rx": 297429,
+        "tx": 2706
+      },
+      "milvus": {
+        "retrans": 0,
+        "retransSegments": 0,
+        "rx": 250861,
+        "tx": 42580
+      },
+      "model": {
+        "retrans": 0,
+        "retransSegments": 0,
+        "rx": 40768,
+        "tx": 75582
+      },
+      "otherSql": {
+        "retrans": 0,
+        "retransSegments": 0,
+        "rx": 33,
+        "tx": 43
+      },
+      "redis": {
+        "retrans": 0,
+        "retransSegments": 0,
+        "rx": 936,
+        "tx": 4428
+      },
+      "sql": {
+        "retrans": 0,
+        "retransSegments": 0,
+        "rx": 758260,
+        "tx": 288059
+      }
+    },
+    "sqlByService": {
+      "agent-service": 0,
+      "auth-service": 80,
+      "gateway": 0,
+      "listing-master-service": 8,
+      "memory-service": 0,
+      "rag-service": 542
+    },
+    "totals": {
+      "appRetries": 0,
+      "rpcBytes": 116389,
+      "rpcCount": 48,
+      "sdkRetries": 0,
+      "sqlCount": 630
+    },
+    "windows": 2,
+    "workerPeak": 2
+  },
+  "pairedWindows": {
+    "pair1": {
+      "measuredBytes": {
+        "dubbo": 51002,
+        "es": 101576,
+        "milvus": 105764,
+        "model": 46034,
+        "otherSql": 76,
+        "redis": 2682,
+        "sql": 363649
+      },
+      "overlapNs": 728590881,
+      "rpc": 24,
+      "sql": 226
+    },
+    "pair2": {
+      "measuredBytes": {
+        "dubbo": 65387,
+        "es": 198559,
+        "milvus": 187677,
+        "model": 70316,
+        "otherSql": 0,
+        "redis": 2682,
+        "sql": 682670
+      },
+      "overlapNs": 909749128,
+      "rpc": 24,
+      "sql": 404
+    }
+  },
+  "r04": "PARTIAL",
+  "release": false,
+  "review": "REVIEW_REQUIRED",
+  "sends": 38,
+  "serial": {
+    "counts": {
+      "esHits": 633,
+      "ledgerRx": 1628597,
+      "ledgerSql": 1266,
+      "ledgerTx": 629589,
+      "milvusHits": 633,
+      "modelCalls": 20,
+      "modelReceived": 182036,
+      "modelSent": 167134,
+      "queryTlsRx": 96636,
+      "queryTlsTx": 6994,
+      "rankCandidates": 563,
+      "rankTlsRx": 12899,
+      "rankTlsTx": 170390,
+      "returned": 38
+    },
+    "gatewayNs": {
+      "100": 1125513000,
+      "50": 934404700,
+      "95": 1125513000,
+      "99": 1125513000
+    },
+    "peak": {
+      "agentPeak": 1,
+      "modelPeak": 1,
+      "rpcPeak": 1
+    },
+    "queueNs": {
+      "100": 237170,
+      "50": 74458,
+      "95": 130060,
+      "99": 237170
+    },
+    "queuedPeak": 2,
+    "ragNs": {
+      "100": 960633768,
+      "50": 779810742,
+      "95": 960633768,
+      "99": 960633768
+    },
+    "requests": 11,
+    "sdk": {
+      "dubbo": {
+        "attempts": 132,
+        "logical": 132,
+        "outside": 0,
+        "retries": 0
+      },
+      "es": {
+        "methodEntries": 22,
+        "nested": 11,
+        "outer": 11
+      },
+      "grpc": {
+        "calls": 11,
+        "retriesWithPriorAttempts": 0,
+        "streams": 11
+      },
+      "http": {
+        "attempts": 20,
+        "logical": 20,
+        "outside": 0,
+        "retries": 0
+      },
+      "milvus": {
+        "attempts": 11,
+        "logical": 11,
+        "outside": 0,
+        "retries": 0
+      },
+      "spring": {
+        "attempts": 0,
+        "logical": 0,
+        "outside": 0,
+        "retries": 0
+      }
+    },
+    "sockets": {
+      "dubbo": {
+        "retrans": 0,
+        "retransSegments": 0,
+        "rx": 187568,
+        "tx": 112001
+      },
+      "es": {
+        "retrans": 0,
+        "retransSegments": 0,
+        "rx": 695121,
+        "tx": 7404
+      },
+      "milvus": {
+        "retrans": 0,
+        "retransSegments": 0,
+        "rx": 586341,
+        "tx": 117077
+      },
+      "model": {
+        "retrans": 0,
+        "retransSegments": 0,
+        "rx": 109535,
+        "tx": 177384
+      },
+      "otherSql": {
+        "retrans": 0,
+        "retransSegments": 0,
+        "rx": 2365,
+        "tx": 547
+      },
+      "redis": {
+        "retrans": 0,
+        "retransSegments": 0,
+        "rx": 2574,
+        "tx": 12177
+      },
+      "sql": {
+        "retrans": 0,
+        "retransSegments": 0,
+        "rx": 1788155,
+        "tx": 678856
+      }
+    },
+    "sqlByService": {
+      "agent-service": 0,
+      "auth-service": 220,
+      "gateway": 0,
+      "listing-master-service": 18,
+      "memory-service": 0,
+      "rag-service": 1266
+    },
+    "totals": {
+      "appRetries": 0,
+      "rpcBytes": 299569,
+      "rpcCount": 132,
+      "sdkRetries": 0,
+      "sqlCount": 1504
+    },
+    "windows": 11,
+    "workerPeak": 2
+  },
+  "singleWindowMaxima": {
+    "appRetries": 0,
+    "esHits": 90,
+    "gatewayNs": 1950178800,
+    "ledgerSql": 180,
+    "milvusHits": 90,
+    "modelCalls": 2,
+    "observedSocketBytes": 604089,
+    "rankCandidates": 80,
+    "rpcBytes": 32918,
+    "rpcCount": 12,
+    "sdkRetries": 0,
+    "sqlCount": 202
+  },
+  "status": "BLOCKED",
+  "tableSha256": "2402dcf069c0170f4593a50873d1a7ea6a34f9e792d50cf9c884431de049fc43",
+  "warmup": {
+    "transientJfrBytes": 1934,
+    "unboundDb": [
+      "listing-master-service"
+    ],
+    "unclustered": 1
+  }
+}

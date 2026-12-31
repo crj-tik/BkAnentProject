@@ -45,8 +45,14 @@ public final class R01MeterRead {
                         try {
                             byte[] packet = Channels.newInputStream(client).readNBytes(16500);
                             String value = new String(packet, StandardCharsets.US_ASCII);
-                            if (!value.matches("[A-Za-z0-9._~+/=-]{16,16384}")) throw new IllegalArgumentException();
-                            result = run(new RagCredentialContext(value));
+                            String[] parts = value.split("\\n", -1);
+                            if (parts.length > 2 || !parts[0].matches("[A-Za-z0-9._~+/=-]{16,16384}"))
+                                throw new IllegalArgumentException();
+                            UUID id = parts.length == 1 ? UUID.randomUUID() : UUID.fromString(parts[1]);
+                            if (parts.length == 2 && !java.nio.file.Files.isRegularFile(
+                                    java.nio.file.Path.of("/run/r01-meter", id + ".case")))
+                                throw new IllegalArgumentException();
+                            result = run(new RagCredentialContext(parts[0]), id);
                         } catch (Exception e) {
                             result = "FAIL " + e.getClass().getSimpleName()
                                     + (e instanceof RagException r ? " " + r.code() : "");
@@ -62,9 +68,9 @@ public final class R01MeterRead {
         worker.start();
     }
 
-    private String run(RagCredentialContext credentials) throws Exception {
+    private String run(RagCredentialContext credentials, UUID id) throws Exception {
         var principal = identity.requireReader(credentials);
-        var q = new RagSearchRequest(1, UUID.randomUUID().toString(), "listing.knowledge", "两室一厅", List.of(),
+        var q = new RagSearchRequest(1, id.toString(), "listing.knowledge", "两室一厅", List.of(),
                 new RagRecallOptions(false, RagRecallMode.KEYWORD, 100, null), null,
                 false, null, 100, RagFailurePolicy.STRICT).normalized();
         if (principal.versionedAuthorization() || q.requestedMode() != RagSearchMode.KEYWORD) return "FAIL POLICY";

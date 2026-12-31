@@ -30,7 +30,7 @@ def digest(path):
     return h(path.read_bytes())
 
 
-def compile_agent(folder):
+def compile_agent(folder, workspace=WORK):
     jars = []
     for key, sha in ASM.items():
         data = (Path.home() / ".m2/repository/org/ow2/asm" / key / "9.5" / (key + "-9.5.jar")).read_bytes()
@@ -38,12 +38,19 @@ def compile_agent(folder):
         target = folder / (key + ".jar")
         target.write_bytes(data)
         jars.append(str(target))
-    with tempfile.TemporaryDirectory(dir=WORK) as tmp:
+    jna = Path.home() / ".m2/repository/net/java/dev/jna/jna/5.13.0/jna-5.13.0.jar"
+    require(digest(jna) == "66d4f819a062a51a1d5627bffc23fac55d1677f0e0a1feba144aabdd670a64bb", "JNA")
+    (folder/"jna.jar").write_bytes(jna.read_bytes())
+    with zipfile.ZipFile(jna) as archive:
+        (folder/"libjnidispatch.so").write_bytes(archive.read("com/sun/jna/linux-x86-64/libjnidispatch.so"))
+    jars.append(str(jna))
+    workspace.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=workspace) as tmp:
         subprocess.run(["javac", "--release", "17", "-proc:none", "-encoding", "UTF-8", "-cp", os.pathsep.join(jars),
-                        "-d", tmp, str(SRC/"Probe.java"), str(SRC/"MeterAgent.java")], check=True)
+                        "-d", tmp, str(SRC/"Probe.java"), str(SRC/"MeterAgent.java"), str(SRC/"TcpMeter.java")], check=True)
         with zipfile.ZipFile(folder / "meter.jar", "x") as package:
             package.writestr(zipfile.ZipInfo("META-INF/MANIFEST.MF"), b"Manifest-Version: 1.0\r\n"
-                b"Premain-Class: r01.meter.MeterAgent\r\nClass-Path: asm.jar asm-commons.jar\r\n\r\n")
+                b"Premain-Class: r01.meter.MeterAgent\r\nClass-Path: asm.jar asm-commons.jar jna.jar\r\n\r\n")
             for path in sorted(Path(tmp).rglob("*.class")):
                 package.writestr(zipfile.ZipInfo(path.relative_to(tmp).as_posix()), path.read_bytes())
 
@@ -92,7 +99,7 @@ def build(root):
                 compose=digest(ROOT/"docker-compose.r01-meter.yml")))
 
 
-def prepare(root):
+def prepare(root, *, transport_deadline=None):
     fixed = json.loads((root/"inputs.json").read_bytes())
     require(fixed["jars"] == files(root/"bin") and fixed["assets"] == files(root/"assets")
             and fixed["compose"] == digest(ROOT/"docker-compose.r01-meter.yml"), "INPUT_CHANGED")
@@ -101,12 +108,15 @@ def prepare(root):
     cfg["meter"] = root.as_posix()
     for app in APPS:
         flag = "-javaagent:/run/r01-probe/meter.jar=" + app
+        if transport_deadline is not None:
+            require(fixed["deadline"] == transport_deadline, "WINDOW")
+            flag += " -Dr01.transport=true -Djna.boot.library.path=/run/r01-probe -Djna.nosys=true -Djna.nounpack=true"
         if app == "gateway":
             values[app]["JDK_JAVA_OPTIONS"] = flag
         else:
             values[app]["JAVA_OPTS"] = old["services"][app]["environment"]["JAVA_OPTS"] + " " + flag
     values[LISTING]["T05_READER"] = fixed["jars"]["reader.jar"]
-    values[RAG].update(T05_DEADLINE=str(DEADLINE), R01_METER_SCOPE=root.name,
+    values[RAG].update(T05_DEADLINE=str(transport_deadline or DEADLINE), R01_METER_SCOPE=root.name,
                        T05_EXTENSION=fixed["assets"]["live.jar"], T05_PRIOR=fixed["assets"]["prior.json"])
     config = json.loads(C["compose"](values, ["config", "--format", "json"], snapshot=cfg))
     for app in APPS:
@@ -142,8 +152,8 @@ def deploy(root):
     C["compose"](values, ["up","-d","--no-deps","--no-build","--pull","never",*APPS], snapshot=cfg)
 
 
-def verify(root):
-    prepared = prepare(root)
+def verify(root, *, transport_deadline=None):
+    prepared = prepare(root, transport_deadline=transport_deadline)
     report = N["verify"]("review3", metered=prepared)
     before = json.loads((root/"before.json").read_bytes())["services"]
     now = inventory()
@@ -151,7 +161,7 @@ def verify(root):
     expected = files(root/"bin")
     for app in APPS:
         row = report["apps"][app]
-        result = docker("exec", row["id"], "sh", "-ec", "cd /run/r01-probe && sha256sum *.jar")
+        result = docker("exec", row["id"], "sh", "-ec", "cd /run/r01-probe && sha256sum *.jar *.so")
         require({v.split()[1]:v.split()[0] for v in result.decode().splitlines()} == expected, "METER_FILE")
         flags = docker("exec", row["id"], "cat", "/proc/1/cmdline").split(b"\0")
         if app != "gateway":
@@ -171,7 +181,7 @@ def fence(root, suffix, seconds=25):
     raise ValueError("UNACKNOWLEDGED_" + suffix)
 
 
-def measured(root, label, action):
+def measured(root, label, action, *, fault=None):
     directory = root/"events"
     ident = str(uuid.uuid4())
     def signal(value, state):
@@ -180,10 +190,14 @@ def measured(root, label, action):
         sequence = len(list(directory.glob("signal-*")))
         temp.rename(directory / ("signal-" + str(sequence)))
         fence(root, ident + "." + state)
+    if fault is not None:
+        require(fault in ("FIRST","ALWAYS","TIMEOUT"), "CASE")
+        with (directory/(ident+".case")).open("x", encoding="ascii") as marker:
+            marker.write(fault)
     signal(ident, "on")
     start = time.time_ns()
     try:
-        value = action()
+        value = action() if fault is None else action(ident)
     finally:
         end = time.time_ns()
         signal("-", "off")

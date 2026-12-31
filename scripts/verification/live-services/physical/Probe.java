@@ -16,6 +16,9 @@ public final class Probe {
     static final Queue<String> errors = new ConcurrentLinkedQueue<>();
     static final ThreadLocal<Deque<Span>> local = ThreadLocal.withInitial(ArrayDeque::new);
     static volatile Window current;
+    private static final boolean TRANSPORT = Boolean.getBoolean("r01.transport");
+    private static final AtomicInteger dispatches = new AtomicInteger();
+    private static final Map<Long,String> faults = new ConcurrentHashMap<>();
     private static volatile boolean modelProcess;
     static final String OFF = "-";
     static final int MAX = 80000;
@@ -24,6 +27,7 @@ public final class Probe {
         final String id;
         final Queue<String> rows = new ConcurrentLinkedQueue<>();
         final AtomicInteger count = new AtomicInteger();
+        final AtomicInteger faultCount = new AtomicInteger();
         final long from = epoch(Instant.now());
         long to;
         Window(String id) { this.id = id; }
@@ -69,10 +73,70 @@ public final class Probe {
             bad("MISSING_GUARD");
             throw new IllegalStateException("MISSING_GUARD");
         }
-        if (intercepted) tick("GUARDED_HTTP");
+        if (intercepted) {
+            if (TRANSPORT && (current == null || dispatches.incrementAndGet() > 48)) {
+                bad("CAP");
+                throw new IllegalStateException("CAP");
+            }
+            tick("GUARDED_HTTP");
+        }
     }
     public static void stage(String op, Enum<?> stage, long deadline) {
-        if (current != null) enter(op + "_" + stage.name(), deadline);
+        if (current == null) return;
+        if (TRANSPORT && op.equals("QUEUED") && stage.name().equals("KEYWORD")) {
+            local.get().stream().filter(s -> s.op.equals("RAG_RPC") && s.value > 0).findFirst()
+                    .ifPresent(s -> faults.put(deadline, switch ((int)s.value) {
+                        case 1 -> "FIRST";
+                        case 2 -> "ALWAYS";
+                        case 3 -> "TIMEOUT";
+                        default -> throw new IllegalStateException("FAULT");
+                    }));
+        }
+        enter(op + "_" + stage.name(), deadline);
+    }
+
+    public static void request(Object request) {
+        Window w = current;
+        if (!TRANSPORT || w == null || request == null) { enter("RAG_RPC", 0); return; }
+        long code = 0;
+        try {
+            UUID id = UUID.fromString((String)request.getClass().getMethod("requestId").invoke(request));
+            w.write("RAG_ID", Thread.currentThread().getId(), System.nanoTime(), 0, id.getMostSignificantBits(),
+                    id.getLeastSignificantBits(), 0);
+            // 受管窗口 ID 必须与本轮 Listing 专用签名请求完全一致，其他流量不能进入故障分支。
+            if (id.toString().equals(w.id)) {
+                Path marker = Path.of("/run/r01-meter", w.id + ".case");
+                if (Files.exists(marker)) code = switch (Files.readString(marker)) {
+                    case "FIRST" -> 1;
+                    case "ALWAYS" -> 2;
+                    case "TIMEOUT" -> 3;
+                    default -> throw new IOException("CASE");
+                };
+            }
+        } catch (Exception failure) { bad("CORRELATION"); }
+        enter("RAG_RPC", code);
+    }
+
+    /** 模拟收到真实搜索结果后丢失应答，不停 ES，不改查询和重试策略。 */
+    public static void received(List<?> hits, String op) throws IOException {
+        Window w = current;
+        if (!TRANSPORT || w == null) return;
+        w.write(op + "_RESULT", Thread.currentThread().getId(), System.nanoTime(), 0, hits.size(), 0, 0);
+        if (!op.equals("ES_SEARCH")) return;
+        Span worker = local.get().stream().filter(s -> s.op.equals("WORK_KEYWORD")).findFirst().orElse(null);
+        if (worker == null) return;
+        String mode = faults.get(worker.value);
+        if (mode == null || mode.equals("FIRST") && w.faultCount.getAndIncrement() != 0) return;
+        tick("FAULT_" + mode);
+        if (mode.equals("TIMEOUT")) {
+            try {
+                TimeUnit.NANOSECONDS.sleep(Math.max(1, worker.value - System.nanoTime()) + 500_000_000L);
+            } catch (InterruptedException interrupted) {
+                tick("CANCELLED");
+                Thread.currentThread().interrupt();
+            }
+        }
+        throw new IOException("R01_SYNTHETIC_REPLY_LOSS");
     }
 
     // 在调用所在端口对内，按请求号配对编码、请求解码、响应解码。过滤心跳及单向事件。
@@ -137,12 +201,17 @@ public final class Probe {
                         Window old = current;
                         current = null;
                         old.to = epoch(Instant.now());
+                        if (TRANSPORT) {
+                            TcpMeter.capture(root.resolve(role + "." + old.id + ".after"));
+                            faults.clear();
+                        }
                         done.add(old);
                         Files.writeString(root.resolve(role + "." + old.id + ".count"), String.valueOf(old.count.get()),
                                 StandardOpenOption.CREATE_NEW);
                         Files.createFile(root.resolve(role + "." + old.id + ".off"));
                     } else if (!id.equals(OFF) && current == null) {
                         if (!UUID.fromString(id).toString().equals(id) || done.size() >= 60) throw new IOException("SCOPE");
+                        if (TRANSPORT) TcpMeter.capture(root.resolve(role + "." + id + ".before"));
                         current = new Window(id);
                         Files.createFile(root.resolve(role + "." + id + ".on"));
                     } else throw new IOException("ORDER");
