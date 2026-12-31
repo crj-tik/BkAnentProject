@@ -194,19 +194,39 @@ public class AuthAuthorizationRpcServiceImpl implements AuthAuthorizationRpcServ
     @Override
     public StudioListingApplication.SubmissionGrant bindStudioListingSubmission(StudioListingApplication.Command command,
             StudioListingApplication.Delegation parent, ExecutionBinding child, CallerProof proof) {
+        return listingSubmission(command,parent,child,null,null,null,null,proof);
+    }
+    @Override
+    public boolean admitStudioListingApproval(StudioListingApplication.Command command,StudioListingApplication.Delegation parent,ExecutionBinding child,RequestBinding request,String credentialDigest,StudioScopedAction.ApprovalAnchor approval,CallerProof proof){
+        require(approval!=null,AuthzErrorCode.INVALID_ARGUMENT);listingSubmission(command,parent,child,request,credentialDigest,approval,null,proof);return true;
+    }
+    @Override
+    public StudioListingApplication.SubmissionGrant bindStudioListingApprovedSubmission(StudioListingApplication.Command command,StudioListingApplication.Delegation parent,ExecutionBinding child,RequestBinding request,String credentialDigest,StudioScopedAction.ApprovalResume resume,CallerProof proof){
+        require(resume!=null,AuthzErrorCode.INVALID_ARGUMENT);return listingSubmission(command,parent,child,request,credentialDigest,null,resume,proof);
+    }
+    private StudioListingApplication.SubmissionGrant listingSubmission(StudioListingApplication.Command command,StudioListingApplication.Delegation parent,
+            ExecutionBinding child,RequestBinding request,String credentialDigest,StudioScopedAction.ApprovalAnchor admitted,StudioScopedAction.ApprovalResume resume,CallerProof proof){
         require(properties.isStudioListingSubmissionEnabled(), AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
         require(command != null && parent != null && child != null && proof != null, AuthzErrorCode.AUTHENTICATION_REQUIRED);
         try {
-            String callerHash = StudioListingApplication.submissionBindingHash(command, parent, child);
+            var rpc=admitted!=null?StudioScopedAction.ADMIT_RPC:resume!=null?StudioScopedAction.RESUME_RPC:StudioListingApplication.BIND_RPC;
+            String callerHash=admitted==null&&resume==null?StudioListingApplication.submissionBindingHash(command,parent,child):
+                StudioListingApplication.approvalBindingHash(command,parent,child,request,credentialDigest,admitted,resume);
             var gateway = parent.ingress();
             var original = parent.execution();
-            var caller = verifyProof(proof, StudioListingApplication.AGENT, AUTH_AUDIENCE, StudioListingApplication.BIND_RPC,
+            var caller = verifyProof(proof, StudioListingApplication.AGENT, AUTH_AUDIENCE, rpc,
                     child.requestId(), callerHash, child.nonce(), clock.instant());
             require(caller.getAudiences().contains(StudioListingApplication.AGENT)
                     && caller.getPermissionCodes().contains(StudioListingApplication.OPERATION)
                     && !authorityKeys.containsValue(ServiceIdentityCrypto.decodePublicKey(caller.getPublicKey())),
                     AuthzErrorCode.PERMISSION_DENIED);
-            // 仅首次普通运行绑定可作父；专用操作、其他主体/作用域和待送审房源版本均不能替换。
+            // 原显式安全回调只在已有原批次登记时有效，不能代替原办理指令。
+            if(admitted!=null||resume!=null)require(request!=null&&"gateway".equals(request.callerService())&&StudioListingApplication.AGENT.equals(request.audience())
+                    &&"POST".equals(request.method())&&request.query().isEmpty()&&request.runId()==null&&request.sessionId()==null
+                    &&gateway.context().requestHash().equals(AuthzCanonicalHash.resolveRequestHashFromDigest(credentialDigest,request))
+                    &&(resume==null?request.targetPath().matches("/agent/studio/v3/conversations/[A-Za-z0-9._:-]{1,128}/messages"):
+                    "/agent/supervisor/approvals/callback".equals(request.targetPath())&&resume.approvalExecutionHash().equals(original.executionHash())),AuthzErrorCode.PERMISSION_DENIED);
+            // 专用操作、其他主体/作用域和待送审房源版本均不能替换。
             require(parent.issuerProof() == null && StudioListingApplication.AGENT.equals(original.callerService())
                     && original.callerService().equals(child.callerService()) && original.actorId().equals(child.actorId())
                     && original.runId().equals(child.runId()) && original.sessionId().equals(child.sessionId())
@@ -233,9 +253,19 @@ public class AuthAuthorizationRpcServiceImpl implements AuthAuthorizationRpcServ
                         && ctx.companyId() != null && ctx.orgStoreId() != null
                         && repository.hasUniqueCurrentStore(actor, ctx.companyId(), ctx.orgStoreId(), checkedAt),
                         AuthzErrorCode.PERMISSION_DENIED);
+                if(admitted!=null||resume!=null)require(java.util.stream.Stream.of("customer.read","customer.read.all").anyMatch(x->original.operations().contains(x)&&facts.hasPermission(x,checkedAt)),AuthzErrorCode.PERMISSION_DENIED);
                 long until = Math.min(parent.deadline(), Math.min(child.expiresAtEpochSecond(), proof.expiresAtEpochSecond()));
+                if(request!=null)until=Math.min(until,request.expiresAtEpochSecond());
                 if (deadline(facts) != null) until = Math.min(until, deadline(facts));
                 require(checkedAt.getEpochSecond() < until, AuthzErrorCode.EXPIRED);
+                if(admitted!=null){
+                    require(repository.recordStudioApproval(actor,original.ingressRequestHash(),AuthzCanonicalHash.executionBindingTupleHash(gateway,original),
+                        command.workId(),command.runId(),original.sessionId(),command.intentHash(original.sessionId()),admitted,request),AuthzErrorCode.CONTEXT_CONFLICT);
+                    var done=clock.instant();verifyProof(proof,StudioListingApplication.AGENT,AUTH_AUDIENCE,rpc,child.requestId(),callerHash,child.nonce(),done);
+                    consume(proof,done);return null;
+                }
+                if(resume!=null)repository.studioApprovalOriginal(actor,command.workId(),command.runId(),original.sessionId(),command.intentHash(original.sessionId()),resume.original());
+                else require(!repository.hasStudioScopedApproval(actor,command.workId(),command.runId()),AuthzErrorCode.PERMISSION_DENIED);
                 require(repository.recordStudioListingSubmission(actor, original.runId(), command.workId(),
                         original.ingressRequestHash(), AuthzCanonicalHash.executionBindingTupleHash(gateway, original),
                         command.digest()), AuthzErrorCode.CONTEXT_CONFLICT);
@@ -244,7 +274,7 @@ public class AuthAuthorizationRpcServiceImpl implements AuthAuthorizationRpcServ
                         child.sessionId(), child.policyDigest(), AuthzCanonicalHash.executionBindingRequestHash(gateway, child),
                         child.nonce(), checkedAt, until, ctx.runHardDeadlineEpochSecond());
                 var completed = clock.instant();
-                verifyProof(proof, StudioListingApplication.AGENT, AUTH_AUDIENCE, StudioListingApplication.BIND_RPC,
+                verifyProof(proof, StudioListingApplication.AGENT, AUTH_AUDIENCE, rpc,
                         child.requestId(), callerHash, child.nonce(), completed);
                 consume(proof, completed);
                 var grant = StudioListingApplication.issue(command, gateway, child, bound, completed, until,

@@ -24,6 +24,8 @@ public final class StudioListingApplication {
             require(id(requestId) && id(workId) && id(runId) && listingId > 0 && expectedVersion >= 0
                     && authHash != null && authHash.matches("[0-9a-f]{64}"));
         }
+        /** 固定原目标摘要不包含回调时必须重新取得的当前授权摘要。 */
+        public String intentHash(String session){require(id(session));return hash("studio.listing-application.intent.v1",requestId,workId,runId,session,Long.toString(listingId),Long.toString(expectedVersion));}
         public String digest() {
             return hash("studio.listing-application.submit.v1", AGENT, LISTING, OPERATION, requestId, workId, runId,
                     Long.toString(listingId), Long.toString(expectedVersion), authHash);
@@ -41,6 +43,14 @@ public final class StudioListingApplication {
                 AuthzCanonicalHash.executionBindingRequestHash(parent.ingress(), parent.execution()),
                 AuthzCanonicalHash.signedResponseHash(parent.bound()),
                 AuthzCanonicalHash.executionBindingRequestHash(parent.ingress(), child));
+    }
+
+    /** 同一安全确认机制，仍使用独立房源命令的全部原字段与签发协议。 */
+    public static String approvalBindingHash(Command command,Delegation parent,ExecutionBinding child,RequestBinding entry,String credential,
+            StudioScopedAction.ApprovalAnchor admitted,StudioScopedAction.ApprovalResume resume){
+        require((admitted==null)!=(resume==null)&&entry!=null);
+        return hash("studio.listing-application.approval-bind.v1",submissionBindingHash(command,parent,child),
+                AuthzCanonicalHash.resolveRequestHashFromDigest(credential,entry),admitted==null?"-":admitted.digest(),resume==null?"-":resume.digest());
     }
 
     /** 与通用 bind 分域签名，证明独立专账已受理。普通 Auth 运行票无法替代。 */

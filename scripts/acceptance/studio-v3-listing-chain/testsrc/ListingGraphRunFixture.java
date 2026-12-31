@@ -143,9 +143,15 @@ final class ListingGraphRunFixture implements AutoCloseable {
         @Bean AgentExecutionBindingCoordinator executionBinding(){return NativeListingMain.runs.coordinator;}
         @Bean(destroyMethod="") SupervisorToolLoopRunner toolLoopRunner(){return NativeListingMain.graph.runner;}
         @Bean AgentRagCredentialLeaseStore graphCredentials(){return NativeListingMain.lease;}
-        @Bean @Conditional(FrozenScopeMode.class) StudioController originalStudioController(StudioIdentity identity){
+        @Bean StudioController originalStudioController(StudioIdentity identity){
             var g=NativeListingMain.graph;
-            return new StudioController(identity,g.f.workspaces,mock(StudioArtifactsService.class),null,null);
+            // 浏览器通过真实原 Work、消息、工件和待办读取；无工件时返回原空页。
+            var artifacts=new StudioArtifactsService(g.f.db,g.f.json,g.queries,g.f.workspaces,null);
+            var registry=mock(AgentRegistry.class);
+            var card=new com.bkanent.common.agent.AgentCard("listing-agent","listing","实际原房源模块","1.0.0",List.of(),List.of("listing"),true,true,"http://listing-master-service/a2a",List.of("text"),List.of("text"));
+            when(registry.listDescriptors()).thenReturn(List.of(new com.bkanent.agent.registry.RegisteredAgentDescriptor("listing-agent","http://listing-master-service","/.well-known/agent.json","/a2a",
+                com.bkanent.agent.registry.AgentRuntimeType.ALIBABA_A2A,com.bkanent.agent.registry.AgentDescriptorSource.STATIC_CONFIG,card,Map.of())));
+            return new StudioController(identity,g.f.workspaces,artifacts,new StudioCapabilityService(registry),null);
         }
         @Bean @RequestScope AgentController actualAgentController(HttpServletRequest request){
             var g=NativeListingMain.graph;

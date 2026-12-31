@@ -100,7 +100,7 @@ public final class NativeListingMain {
         var servlet=Tomcat.addServlet(ctx,"mvc",new DispatcherServlet(web));servlet.setLoadOnStartup(1);ctx.addServletMappingDecoded("/","mvc");Path ready=dir.resolve("ready.json");
         try{tomcat.start();gateway.start("http://127.0.0.1:"+conn.getLocalPort());
             Path staging=Files.createTempFile(dir,"ready-new-",".json",PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
-            Files.writeString(staging,f.mapper.writeValueAsString(Map.ofEntries(Map.entry("origin",gateway.origin()),Map.entry("customerSelectionMode","synthetic"),Map.entry("revokedToken",gateway.revoked),Map.entry("token",gateway.token),Map.entry("reviewerToken",gateway.reviewer),
+            Files.writeString(staging,f.mapper.writeValueAsString(Map.ofEntries(Map.entry("origin",gateway.origin()),Map.entry("graphMode",Boolean.getBoolean("bkListingGraph.governance")?"governance":Boolean.getBoolean("bkListingGraph.enabled")?"direct":"basic"),Map.entry("customerSelectionMode","synthetic"),Map.entry("revokedToken",gateway.revoked),Map.entry("token",gateway.token),Map.entry("reviewerToken",gateway.reviewer),
                 Map.entry("brokerUserId",123),Map.entry("brokerId",41),Map.entry("reviewerUserId",456),Map.entry("ownerProfileId",901),Map.entry("companyId",100),Map.entry("storeId",900),
                 Map.entry("deniedListingId",seed.path("id").asLong()),Map.entry("deniedListingVersion",seed.path("version").asLong()),Map.entry("listingId",seed.path("id").asLong()),Map.entry("version",seed.path("version").asLong()))));
             Files.move(staging,ready,StandardCopyOption.ATOMIC_MOVE);long until=System.nanoTime()+Duration.ofMinutes(12).toNanos();

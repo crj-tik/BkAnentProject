@@ -32,7 +32,7 @@
 
     scripts/acceptance/studio-v3-listing-chain/graph-smoke.sh
 
-当候选产品自身已明确采用确切目的直联时，可用 `BK_V3_LISTING_GRAPH_MODE=direct` 跑同一真实图直到 ExecuteTool、实际受理、原独立审核及 ON_SALE；未采用直联的候选应失败而非更改测试产品逻辑。显式治理审批测试用 `BK_V3_LISTING_GRAPH_MODE=governance` 安装原治理配置中的 a2a:listing-agent，仅等门禁并走真实拒绝，不解除治理。三个模式都由真实原状态/域行数与停机证据双重判定。仅模型、记忆、测试调度、隔离票据以及外部能力/Redis 不在本轮环境内；签名、绑定、图状态机、原审批、Listing/Customer 提供者及原表是真实代码。独立 H2/同 JVM 不代替目标 MySQL、网关、Redis 或 Dubbo 网络部署。
+当候选产品自身已明确采用确切目的直联时，可用 `BK_V3_LISTING_GRAPH_MODE=direct` 跑同一真实图直到 ExecuteTool、实际受理、原独立审核及 ON_SALE；未采用直联的候选应失败而非更改测试产品逻辑。显式治理审批测试用 `BK_V3_LISTING_GRAPH_MODE=governance` 安装原治理配置中的 a2a:listing-agent，仅等门禁并走真实拒绝，不解除治理。显式治理同意的正例使用 `BK_V3_LISTING_GRAPH_MODE=governance-approve`：保持原真实批准门，错主体及错版拒绝，实际原 callback 同键重放不产生重复申请，仍由原独立审核员核实上架。各模式都由真实原状态/域行数与停机证据双重判定。仅模型、记忆、测试调度、隔离票据以及外部能力/Redis 不在本轮环境内；签名、绑定、图状态机、原审批、Listing/Customer 提供者及原表是真实代码。独立 H2/同 JVM 不代替目标 MySQL、网关、Redis 或 Dubbo 网络部署。
 
 ### V3 冻范围与原 V1 普通工作对照（不执行任何通用域能力）
 

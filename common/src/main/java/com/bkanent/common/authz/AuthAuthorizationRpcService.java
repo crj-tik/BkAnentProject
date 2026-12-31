@@ -26,6 +26,13 @@ public interface AuthAuthorizationRpcService {
         throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
     }
 
+    default boolean admitStudioListingApproval(StudioListingApplication.Command command,StudioListingApplication.Delegation parent,ExecutionBinding child,RequestBinding request,String credentialDigest,StudioScopedAction.ApprovalAnchor approval,CallerProof proof){
+        throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+    }
+    default StudioListingApplication.SubmissionGrant bindStudioListingApprovedSubmission(StudioListingApplication.Command command,StudioListingApplication.Delegation parent,ExecutionBinding child,RequestBinding request,String credentialDigest,StudioScopedAction.ApprovalResume resume,CallerProof proof){
+        throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
+    }
+
     /** 仅已受理 V3 原工作精确受限业务命令；服务 ACL、现授权和原执行均须核实。 */
     default StudioScopedAction.Grant bindStudioScopedAction(StudioScopedAction.Command command, StudioScopedAction.Delegation parent, ExecutionBinding child, RequestBinding original, String credentialDigest, CallerProof proof) {
         throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);

@@ -22,7 +22,7 @@ final class TestGateway implements AutoCloseable {
     final HttpServer proxy=HttpServer.create(new InetSocketAddress("127.0.0.1",0),0);
     private final HttpClient client=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(4)).build();
     private final java.util.concurrent.ExecutorService pool=Executors.newFixedThreadPool(3);
-    static final List<String> BROKER=List.of("agent.chat.use","agent.workflow.read","customer.read","listing.create","listing.read","listing.status.update.own");
+    static final List<String> BROKER=List.of("agent.chat.use","agent.workflow.read","agent.workflow.artifact.read","customer.read","listing.create","listing.read","listing.status.update.own");
     static final List<String> REVIEWER=List.of("agent.workflow.read","listing.application.review");
     TestGateway()throws Exception{
         auth=new com.bkanent.auth.authorization.StudioListingAuthFixture(key,"local-test-auth",gatewayPair,"local-test-gateway",agentPair,"local-agent-bind",123L,41L,900L,1900L,100L,Set.copyOf(BROKER));

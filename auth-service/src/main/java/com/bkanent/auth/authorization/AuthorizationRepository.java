@@ -608,30 +608,39 @@ public final class AuthorizationRepository {
     /** 原审批只有真实原入口的原执行能冻结；同批准批次重试不得变更目标或请求。 */
     public boolean recordStudioScopedApproval(long actor,String ingress,String parentTuple,com.bkanent.common.authz.StudioScopedAction.Command c,
             com.bkanent.common.authz.StudioScopedAction.ApprovalAnchor approval,RequestBinding request){
+        return recordStudioApproval(actor,ingress,parentTuple,c.workId(),c.runId(),c.sessionId(),c.intentHash(),approval,request);
+    }
+    public boolean recordStudioApproval(long actor,String ingress,String parentTuple,String work,String run,String session,String intent,
+            com.bkanent.common.authz.StudioScopedAction.ApprovalAnchor approval,RequestBinding request){
+        requireExecutionId(work);requireExecutionId(run);requireExecutionId(session);requireExecutionDigest(intent);
         var parents=jdbc.queryForList("""
             SELECT tuple_hash FROM auth_authorization_execution_binding WHERE ingress_request_hash=? AND actor_id=? AND caller='agent-service' AND run_id=? AND session_id=?
-            """,String.class,ingress,actor,c.runId(),c.sessionId());
+            """,String.class,ingress,actor,run,session);
         if(!parents.equals(List.of(parentTuple)))return false;
         var rows=jdbc.queryForList("""
             SELECT work_id,run_id,session_id,ingress_hash,intent_hash,approval_hash,body_hash,original_at FROM auth_studio_scoped_approval
-            WHERE actor_id=? AND (work_id=? OR run_id=?)""",actor,c.workId(),c.runId());
+            WHERE actor_id=? AND (work_id=? OR run_id=?)""",actor,work,run);
         if(!rows.isEmpty()){
             if(rows.size()!=1)return false;var r=rows.get(0);
-            return c.workId().equals(r.get("work_id"))&&c.runId().equals(r.get("run_id"))&&c.sessionId().equals(r.get("session_id"))
-                &&ingress.equals(r.get("ingress_hash"))&&c.intentHash().equals(r.get("intent_hash"))&&approval.digest().equals(r.get("approval_hash"))
+            return work.equals(r.get("work_id"))&&run.equals(r.get("run_id"))&&session.equals(r.get("session_id"))
+                &&ingress.equals(r.get("ingress_hash"))&&intent.equals(r.get("intent_hash"))&&approval.digest().equals(r.get("approval_hash"))
                 &&request.bodyHash().equals(r.get("body_hash"))&&((Number)r.get("original_at")).longValue()==request.issuedAtEpochSecond();
         }
         return jdbc.update("""
             INSERT INTO auth_studio_scoped_approval(actor_id,run_id,work_id,session_id,ingress_hash,intent_hash,approval_hash,body_hash,original_at)
-            VALUES(?,?,?,?,?,?,?,?,?)""",actor,c.runId(),c.workId(),c.sessionId(),ingress,c.intentHash(),approval.digest(),request.bodyHash(),request.issuedAtEpochSecond())==1;
+            VALUES(?,?,?,?,?,?,?,?,?)""",actor,run,work,session,ingress,intent,approval.digest(),request.bodyHash(),request.issuedAtEpochSecond())==1;
     }
     public record StudioScopedOriginal(String bodyHash,long at){}
     /** 原待批账及确切已批准批次必须同时匹配；不存在即拒绝，不以当前回调替代原命令。 */
     public StudioScopedOriginal studioScopedApprovalOriginal(long actor,com.bkanent.common.authz.StudioScopedAction.Command c,
             com.bkanent.common.authz.StudioScopedAction.ApprovalAnchor approval){
+        return studioApprovalOriginal(actor,c.workId(),c.runId(),c.sessionId(),c.intentHash(),approval);
+    }
+    public StudioScopedOriginal studioApprovalOriginal(long actor,String work,String run,String session,String intent,
+            com.bkanent.common.authz.StudioScopedAction.ApprovalAnchor approval){
         var rows=jdbc.queryForList("""
             SELECT body_hash,original_at FROM auth_studio_scoped_approval WHERE actor_id=? AND work_id=? AND run_id=? AND session_id=? AND intent_hash=? AND approval_hash=?
-            """,actor,c.workId(),c.runId(),c.sessionId(),c.intentHash(),approval.digest());
+            """,actor,work,run,session,intent,approval.digest());
         if(rows.size()!=1)throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);var row=rows.get(0);
         return new StudioScopedOriginal((String)row.get("body_hash"),((Number)row.get("original_at")).longValue());
     }

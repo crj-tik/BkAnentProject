@@ -42,20 +42,25 @@ public class StudioListingSubmissionTransport {
         s.requirePermission(s.context().allowedOperations().contains("customer.read.all")?"customer.read.all":"customer.read");
         }catch(AuthzException bad){throw map(bad);}
     }
-    public Fact send(StudioListingSubmissionExecution.Anchor a){
-        try{return sendVerified(a);}catch(AuthzException bad){throw map(bad);}
+    public Fact send(StudioListingSubmissionExecution.Anchor a){return send(a,null);}
+    public Fact send(StudioListingSubmissionExecution.Anchor a,StudioScopedAction.ApprovalAnchor approved){
+        try{return sendVerified(a,null,approved);}catch(AuthzException bad){throw map(bad);}
     }
-    private Fact sendVerified(StudioListingSubmissionExecution.Anchor a){
+    void admitApproval(StudioListingSubmissionExecution.Anchor a,StudioScopedAction.ApprovalAnchor approval){
+        try{sendVerified(a,Objects.requireNonNull(approval),null);}catch(AuthzException bad){throw map(bad);}
+    }
+    private Fact sendVerified(StudioListingSubmissionExecution.Anchor a,StudioScopedAction.ApprovalAnchor admitted,StudioScopedAction.ApprovalAnchor approved){
         requirePermission(a.owner());var e=scoped(a.owner());e.requireRunAssociation();var s=e.session();
         if(!a.run().equals(s.context().runId())||!a.session().equals(s.context().sessionId())||e.executionBinding()==null||e.initialBoundResponse()==null)throw denied();
-        // 必须是原会话消息受理后绑定的原业务执行；审批或查询即使指向同一运行也不能替代该指令。
-        String path="/agent/studio/v3/conversations/"+a.conversation()+"/messages";
+        // 仅原消息，或已校验同一原批准批次的真实回调；查询不产生执行授权。
+        String path=approved==null?"/agent/studio/v3/conversations/"+a.conversation()+"/messages":"/agent/supervisor/approvals/callback";
+        var resume=approved==null?null:e.scopedApproval();if(approved!=null&&(resume==null||!approved.equals(resume.original())))throw denied();
         if(e.binding()==null||!"POST".equals(e.binding().method())||!path.equals(e.binding().targetPath()))throw denied();
         try{
             store.assertOwner(a.run(),a.owner());var original=store.originalRequest(a.run());
             if(original==null||!a.owner().equals(original.userId())||!a.session().equals(original.sessionId())||original.context()==null
                 ||!a.work().equals(original.context().get("workId"))||!StudioListingSubmissionExecution.affirmative(original.userMessage())
-                ||!store.executionHash(original).equals(e.executionBinding().executionHash()))throw denied();
+                ||!(resume==null?store.executionHash(original):resume.approvalExecutionHash()).equals(e.executionBinding().executionHash()))throw denied();
         }catch(StudioException refused){throw refused;}catch(RuntimeException unverified){throw denied();}
         var parent=new Delegation(e.response(),e.executionBinding(),e.initialBoundResponse());
         var c=new Command(a.key(),a.work(),a.run(),a.listing(),a.version(),AuthzCanonicalHash.signedResponseHash(e.response()));
@@ -67,10 +72,20 @@ public class StudioListingSubmissionTransport {
             var nonce=new byte[32];random.nextBytes(nonce);
             var child=new ExecutionBinding(AGENT,a.owner(),a.run(),a.session(),List.of(OPERATION),e.response().context().requestHash(),c.digest(),
                     e.response().context().policyDigest(),UUID.randomUUID().toString(),Base64.getUrlEncoder().withoutPadding().encodeToString(nonce),now,deadline,AuthzContract.ALGORITHM);
-            var caller=AuthzSignature.sign(new CallerProof(AGENT,"auth-service",AuthzRpcOperation.BIND_STUDIO_LISTING_SUBMISSION,
-                   child.requestId(),StudioListingApplication.submissionBindingHash(c,parent,child),child.nonce(),now,deadline,AuthzContract.ALGORITHM,authority.getKeyId(),null),authority.signingKey());
+            var rpcOperation=admitted!=null?StudioScopedAction.ADMIT_RPC:resume!=null?StudioScopedAction.RESUME_RPC:StudioListingApplication.BIND_RPC;
+            String credential=admitted==null&&resume==null?null:e.requireVerifiedCredentialDigest();
+            String bindingHash=admitted==null&&resume==null?StudioListingApplication.submissionBindingHash(c,parent,child):
+                    StudioListingApplication.approvalBindingHash(c,parent,child,e.binding(),credential,admitted,resume);
+            var caller=AuthzSignature.sign(new CallerProof(AGENT,"auth-service",rpcOperation,
+                   child.requestId(),bindingHash,child.nonce(),now,deadline,AuthzContract.ALGORITHM,authority.getKeyId(),null),authority.signingKey());
             var issuer=auth.getIfAvailable();if(issuer==null)throw unavailable();
-            var grant=issuer.bindStudioListingSubmission(c,parent,child,caller);if(grant==null)throw unavailable();
+            if(admitted!=null){
+                if(!issuer.admitStudioListingApproval(c,parent,child,e.binding(),credential,admitted,caller))throw denied();
+                return null; // 仅冻结原安全批次，不发送房源申请。
+            }
+            var grant=resume==null?issuer.bindStudioListingSubmission(c,parent,child,caller):
+                issuer.bindStudioListingApprovedSubmission(c,parent,child,e.binding(),credential,resume,caller);
+            if(grant==null)throw unavailable();
             var delegation=new Delegation(e.response(),child,grant.bound(),grant.issuerProof());delegation.verify(c,authority.authorityKeys(),Instant.now());
             long until=Math.min(deadline,delegation.deadline());var proof=envelope(a.owner(),RagOperation.SUBMIT,c.requestId(),c.digest(),until);
             var rpc=listing.getIfAvailable();if(rpc==null)throw unavailable();e.requireActor(a.owner());

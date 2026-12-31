@@ -77,7 +77,9 @@ public final class StudioListingSubmissionExecution implements StudioConversatio
                 if(c==null||!a.owner.equals(c.getContext().get("userId"))||!a.run.equals(c.getContext().get("runId"))||!a.session.equals(c.getContext().get("sessionId"))
                     ||input==null||!input.matches("\\s*\\{\\s*\\}\\s*"))throw StudioException.invalid("仅允许原工作对指定房源执行一次无参申请");
                 var now=find(a.owner,a.work,a.run,a.session);if(now==null||!now.key.equals(a.key))throw StudioException.missing();
-                Fact result=now.application==null?transport.send(now):transport.read(now);
+                Object proof=c.getContext().get("studioOriginalApproval");
+                if(proof!=null&&!(proof instanceof StudioScopedAction.ApprovalAnchor))throw StudioException.invalid("原批准批次不符");
+                Fact result=now.application==null?(proof==null?transport.send(now):transport.send(now,(StudioScopedAction.ApprovalAnchor)proof)):transport.read(now);
                 if(result.listingId()!=a.listing||result.submittedListingVersion()!=a.version)throw StudioException.unavailable("原申请回执的房源或版本不符");
                 if(now.application==null){
                     int count=db.update("UPDATE studio_v3_listing_submission SET application_id=?,submitted_version=? WHERE owner_id=? AND work_id=? AND run_id=? AND command_key=? AND application_id IS NULL",
@@ -91,6 +93,14 @@ public final class StudioListingSubmissionExecution implements StudioConversatio
         return new SupervisorCapability(CAPABILITY,"studio-scoped","listing-master-service","1",cb);
     }
     public boolean admitted(ToolLoopState state){return actual(state)!=null;}
+    public void admitApproval(ToolLoopState state,com.bkanent.common.agent.ApprovalRequest approval){
+        var a=actual(state);if(a==null)return;
+        if(state.pendingCalls.size()!=1||!"submitSelectedListingApplication".equals(state.pendingCalls.get(0).name())
+                ||!state.pendingCalls.get(0).arguments().matches("\\s*\\{\\s*}\\s*"))throw StudioException.invalid("原批准命令不符");
+        transport.admitApproval(a,new StudioScopedAction.ApprovalAnchor(approval.approvalId(),approval.subjectId(),approval.subjectVersion()));
+    }
+    public void verifyScopeBeforeDispatch(ToolLoopState state){var a=actual(state);if(a!=null)transport.requirePermission(a.owner());}
+
     public String actualCompletion(ToolLoopState state){
         var a=actual(state);if(a==null||a.application==null||a.submitted==null)return null;
         // 报完成前按当前权限向原申请再核一次；本地记录或模型文本不能代替受理事实。

@@ -68,6 +68,39 @@ class StudioListingSubmissionBindingTest {
         return new Delegation(p.ingress(),b,grant.bound(),grant.issuerProof());
     }
     private int rows(String table){return f.jdbc.queryForObject("SELECT COUNT(*) FROM "+table,Integer.class);}
+    private record Entry(Delegation parent,RequestBinding request,String digest){}
+    private Entry entry(String run,String path){
+        long n=Instant.now().getEpochSecond();String token=f.token();
+        var request=new RequestBinding("gateway",AGENT,"POST",path,path,List.of(),id(),null,null,"b".repeat(64),"c".repeat(64),nonce(),n,n+30);
+        var signed=AuthzSignature.sign(new CallerProof("gateway","auth-service",AuthzRpcOperation.RESOLVE_REQUEST_AUTHORIZATION,request.requestId(),
+                AuthzCanonicalHash.resolveRequestHash(token,request),request.nonce(),n,n+30,AuthzContract.ALGORITHM,"k-gateway",null),gateway.getPrivate());
+        var i=f.provider.resolveRequestAuthorization(token,request,signed);var b=execution(i,i.context().allowedOperations(),"d".repeat(64),run);
+        return new Entry(new Delegation(i,b,f.provider.bindExecution(i,b,proof(b,AuthzRpcOperation.BIND_EXECUTION,AuthzCanonicalHash.executionBindingRequestHash(i,b)))),request,AuthzCanonicalHash.credentialDigest(token));
+    }
+    private void admit(Entry e,Command c,StudioScopedAction.ApprovalAnchor a){
+        var b=child(e.parent,c);assertTrue(f.provider.admitStudioListingApproval(c,e.parent,b,e.request,e.digest,a,proof(b,StudioScopedAction.ADMIT_RPC,approvalBindingHash(c,e.parent,b,e.request,e.digest,a,null))));
+    }
+    private Delegation resume(Entry e,Command c,StudioScopedAction.ApprovalResume r){
+        var b=child(e.parent,c);var g=f.provider.bindStudioListingApprovedSubmission(c,e.parent,b,e.request,e.digest,r,proof(b,StudioScopedAction.RESUME_RPC,approvalBindingHash(c,e.parent,b,e.request,e.digest,null,r)));
+        return new Delegation(e.parent.ingress(),b,g.bound(),g.issuerProof());
+    }
+    @Test void listingExactApprovalAdmissionDoesNotSubmitAndFreshCallbackOnlySameOriginal()throws Exception{
+        var e=entry("listing-risk","/agent/studio/v3/conversations/test/messages");var c=command(e.parent,"original-command","original-work",1234,8);
+        var anchor=new StudioScopedAction.ApprovalAnchor("approval","e".repeat(64),1);
+        assertEquals(anchor,wire(anchor,StudioScopedAction.ApprovalAnchor.class));
+        admit(e,c,anchor);assertEquals(0,rows("auth_studio_listing_submission"));
+        assertThrows(AuthzException.class,()->bind(c,e.parent,child(e.parent,c)));
+        var cb=entry(c.runId(),"/agent/supervisor/approvals/callback");
+        var cc=command(cb.parent,c.requestId(),c.workId(),c.listingId(),c.expectedVersion());
+        var decision=new StudioScopedAction.ApprovalResume(anchor,"f".repeat(64),cb.parent.execution().executionHash());
+        assertEquals(decision,wire(decision,StudioScopedAction.ApprovalResume.class));
+        assertThrows(AuthzException.class,()->bind(cc,cb.parent,child(cb.parent,cc)));
+        assertThrows(AuthzException.class,()->resume(cb,command(cb.parent,c.requestId(),c.workId(),c.listingId()+1,c.expectedVersion()),decision));
+        assertThrows(AuthzException.class,()->resume(cb,command(cb.parent,c.requestId(),c.workId(),c.listingId(),c.expectedVersion()+1),decision));
+        assertThrows(AuthzException.class,()->resume(cb,cc,new StudioScopedAction.ApprovalResume(new StudioScopedAction.ApprovalAnchor("other","e".repeat(64),1),decision.decisionHash(),decision.approvalExecutionHash())));
+        assertEquals(0,rows("auth_studio_listing_submission"));resume(cb,cc,decision).verify(cc,keys,Instant.now());assertEquals(1,rows("auth_studio_listing_submission"));
+        f.revokeSubmissionPermission();assertThrows(AuthzException.class,()->resume(cb,cc,decision));assertEquals(1,rows("auth_studio_listing_submission"));
+    }
     @Test void boundedTypedProofRoundTripsAndFreshRetryKeepsOneFact(){
         var p=parent("run-1");var c=command(p,"r","work-1",1234,8);var b=child(p,c);
         var d=bind(c,p,b); d.verify(c,keys,Instant.now());

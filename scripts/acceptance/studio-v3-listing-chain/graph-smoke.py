@@ -56,7 +56,7 @@ if mode=='direct':
     assert checked(route+'/messages',cmd)['runId']==run
     print('PASS real graph execution, original independent review and same-run replay',run,app,review['reviewId'])
 else:
-    assert mode in ('gate','governance')
+    assert mode in ('gate','governance','governance-approve')
     w=await_value(lambda:checked(state),lambda x:x and x['workflowStatus']=='WAITING_USER_APPROVAL')
     pending=w['pendingApproval'];calls=pending['payload']['calls']
     assert w['taskId']==run and pending['taskId']==run and pending['sessionId']==w['sessionId']
@@ -76,8 +76,23 @@ else:
     assert checked(state)['workflowStatus']=='WAITING_USER_APPROVAL'
     assert checked(queue,None,'reviewerToken')['items']==[]
     print('PASS cross-user and stale-version attempts did not advance original approval',flush=True)
-    assert checked(callback,rejected)['status']=='CANCELED'
-    assert checked(state)['workflowStatus']=='CANCELED'
-    assert checked(callback,rejected)['status']=='CANCELED'
-    assert checked(detail)['status']=='PENDING_REVIEW' and checked(queue,None,'reviewerToken')['items']==[]
-    print('PASS real original approval refusal and idempotent replay, no write',flush=True)
+    if mode=='governance-approve':
+        approved={**rejected,'status':'APPROVED','feedback':'隔离用例同意原批次'}
+        assert checked(callback,approved)['status']=='COMPLETED'
+        assert checked(callback,approved)['status']=='COMPLETED'
+        ev=checked(route+'/events')['items']
+        item=next(x for x in ev if x['workId']==work['workId'] and any(o.get('receiptRef',{}).get('type')=='LISTING_APPLICATION' for o in x['objectOutcomes']))
+        app=next(o['receiptRef']['id'] for o in item['objectOutcomes'] if o.get('receiptRef',{}).get('type')=='LISTING_APPLICATION')
+        ap=detail+'/listing-applications/'+app
+        assert checked(ap)['status']=='PENDING'
+        assert [x['applicationId'] for x in checked(queue,None,'reviewerToken')['items']]==[app]
+        review=checked(ap+'/review',dict(requestId='graph-independent-review',decision='APPROVE',expectedSubmittedVersion=version),'reviewerToken')
+        assert checked(ap)['status']=='APPROVED' and checked(detail)['status']=='ON_SALE'
+        assert checked(ap+'/review')['reviewId']==review['reviewId']
+        print('PASS original explicit approval, repeated callback one submission, independent reviewer approved',flush=True)
+    else:
+        assert checked(callback,rejected)['status']=='CANCELED'
+        assert checked(state)['workflowStatus']=='CANCELED'
+        assert checked(callback,rejected)['status']=='CANCELED'
+        assert checked(detail)['status']=='PENDING_REVIEW' and checked(queue,None,'reviewerToken')['items']==[]
+        print('PASS real original approval refusal and idempotent replay, no write',flush=True)
