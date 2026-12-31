@@ -49,7 +49,17 @@ public class ListingSigningPrecheckService {
         return checkOwner(listingId,in,access.original(),access.originalBroker(),true);
     }
 
+    CheckedIdentity studio(StudioSigningAction.Verified g){g.live();return checkOwner(g.t.listingId(),g.input(),null,null,false,g);}
+    void studioRead(com.bkanent.common.listing.StudioSigningPreparation.Read q,com.bkanent.common.authz.AuthzResponse auth,long expires){
+        var t=q.target();long user=AuthzRequestScope.actorId(),broker=AuthzRequestScope.requireBrokerIdentity();var first=current(t.listingId(),user,broker);
+        if(first.version()!=t.listingVersion())throw conflict();
+        identities.studioPair(t,first.seller(),null,null,q,auth,expires);
+        if(!first.equals(current(t.listingId(),user,broker)))throw conflict();
+    }
     private CheckedIdentity checkOwner(long listingId,Input in,Long lineage,Long lineageBroker,boolean registration){
+        return checkOwner(listingId,in,lineage,lineageBroker,registration,null);
+    }
+    private CheckedIdentity checkOwner(long listingId,Input in,Long lineage,Long lineageBroker,boolean registration,StudioSigningAction.Verified g){
         AuthzRequestScope.requireOperation(ListingSigningIdentityRequest.OPERATION);
         AuthzRequestScope.requireOperation(ListingSigningIdentityRequest.CUSTOMER_OPERATION);
         if (listingId <= 0 || in == null || in.buyerProfileId() == null || in.buyerProfileId() <= 0
@@ -67,7 +77,7 @@ public class ListingSigningPrecheckService {
         if (in.buyerProfileId() == first.seller()) throw denied();
         var project=registration?com.bkanent.listing.model.ListingPhysicalAddress.project(listings.getById(listingId)):null;
         if(registration&&project==null)throw ListingDelistConflict.PHYSICAL_IDENTITY_REQUIRED.failure();
-        var receipt=registration?identities.verify(in.requestId(),listingId,first.version(),in.buyerProfileId(),first.seller(),project)
+        var receipt=g!=null?identities.studioPair(g.t,first.seller(),g.c,g.d,null,null,g.until):registration?identities.verify(in.requestId(),listingId,first.version(),in.buyerProfileId(),first.seller(),project)
                 :identities.verify(in.requestId(), listingId, first.version(), in.buyerProfileId(), first.seller());
         if(registration&&!project.equals(com.bkanent.listing.model.ListingPhysicalAddress.project(listings.getById(listingId))))throw conflict();
         if (!first.equals(current(listingId, original, originalBroker))) throw conflict();

@@ -37,7 +37,8 @@ public class ListingTemporaryAppointmentService {
     @org.springframework.beans.factory.annotation.Autowired(required=false)
     void bindHrScopeAdmission(ListingHrScopeAdmission actual){hrIntake=actual;}
 
-    public Receipt schedule(long listing, Input in) {
+    public Receipt schedule(long listing, Input in) {return schedule(listing,in,null);}
+    Receipt schedule(long listing,Input in,StudioBookingProvider.Verified grant){
         authorize();
         long actor = AuthzRequestScope.actorId();
         long broker = AuthzRequestScope.requireBrokerIdentity();
@@ -51,15 +52,15 @@ public class ListingTemporaryAppointmentService {
         var hash = HexFormat.of().parseHex(AuthzCanonicalHash.bodyHash(("temporary-appointment:v1\n" + listing
                 + "\n" + in.expectedListingVersion() + "\n" + in.temporaryBuyerRef() + "\n" + planned)
                 .getBytes(StandardCharsets.UTF_8)));
-        var proof = customers.verify(in.requestId(), listing, in.expectedListingVersion(), in.temporaryBuyerRef(), planned);
+        var proof = grant==null?customers.verify(in.requestId(), listing, in.expectedListingVersion(), in.temporaryBuyerRef(), planned):grant.temporary();
         return transaction.execute(ignored -> {
-            var scope=hrIntake==null?null:hrIntake.original(actor);
+            var scope=hrIntake==null?null:(grant==null?hrIntake.original(actor):hrIntake.studioBooking(actor,grant));
             if(scope!=null)hrIntake.locks(actor);
             Listing locked = loadAuthorizedSource(listing);
             long now = System.currentTimeMillis();
             if (now / 1000 >= proof.expiresAtEpochSecond()) throw new AuthzException(AuthzErrorCode.EXPIRED);
             Entry prior = find(actor, in.requestId(), false);
-            if (prior != null) return replay(prior, hash, broker);
+            if (prior != null){if(grant!=null)grant.receipt(prior.receipt().appointmentId(),true);return replay(prior,hash,broker);}
             if (planned <= now) throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
             if (!"ON_SALE".equals(locked.status()) || !in.expectedListingVersion().equals(locked.version()) || ListingAppointmentAdmission.blocked(jdbc,listing,locked.version())) {
                 throw conflict();
@@ -77,8 +78,9 @@ public class ListingTemporaryAppointmentService {
             if (System.currentTimeMillis() / 1000 >= proof.expiresAtEpochSecond()) {
                 throw new AuthzException(AuthzErrorCode.EXPIRED);
             }
+            if(grant!=null)grant.receipt(accepted.receipt().appointmentId(),!appointment.equals(accepted.receipt().appointmentId()));
             if(hrTemporaryOrigin!=null&&appointment.equals(accepted.receipt().appointmentId()))
-                hrTemporaryOrigin.append(listing,locked.version(),UUID.fromString(appointment),in,proof);
+                hrTemporaryOrigin.append(listing,locked.version(),UUID.fromString(appointment),in,proof,grant);
             if(scope!=null&&appointment.equals(accepted.receipt().appointmentId()))
                 hrIntake.record(scope,ListingHrScopeAdmission.Kind.TEMPORARY,appointment);
             return replay(accepted, hash, broker);

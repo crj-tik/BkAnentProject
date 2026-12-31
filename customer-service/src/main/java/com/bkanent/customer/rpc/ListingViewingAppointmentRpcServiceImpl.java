@@ -36,10 +36,19 @@ public class ListingViewingAppointmentRpcServiceImpl implements ListingViewingAp
         String hash = RagCanonicalHash.requestHash(request);
         var caller = identity.verifyListingCommandCaller(request.requestId(), hash, request.authorizationEvidenceHash(),
                 ListingViewingAppointmentRequest.OPERATION, ListingViewingAppointmentRequest.CUSTOMER_OPERATION, envelope, authorization);
+        long buyer=requireFormal(caller,request.listingId(),request.inquiryId(),false);
+        if (Instant.now().getEpochSecond() >= envelope.expiresAtEpochSecond()) {
+            throw new RagException(RagErrorCode.AUTHENTICATION_EXPIRED);
+        }
+        return new ListingViewingAppointmentSource(ListingViewingAppointmentRequest.VERSION, request.requestId(), hash,
+                envelope.expiresAtEpochSecond(), buyer);
+    }
+
+    long requireFormal(CustomerRpcIdentity.VerifiedProfileCaller caller,long listing,long inquiry,boolean open){
         if (caller.brokerId() == null || caller.brokerId() <= 0) throw new RagException(RagErrorCode.FORBIDDEN);
         List<Long> buyers;
         try {
-            // Broad customer read cannot replace direct responsibility for both the current buyer and inquiry.
+            // 全客户读不替代本人经办；V3 仅可选择原列表中仍开放的问询。
             buyers = jdbc.queryForList("""
                     SELECT p.id FROM customer_profile p JOIN customer_listing_inquiry i ON i.customer_id=p.id
                     WHERE i.id=? AND i.listing_id=? AND i.deleted=0 AND i.validation_state='CONFIRMED'
@@ -47,21 +56,17 @@ public class ListingViewingAppointmentRpcServiceImpl implements ListingViewingAp
                       AND (i.owner_user_id=? OR (i.owner_user_id IS NULL AND i.broker_id=?))
                       AND p.profile_type='CUSTOMER' AND p.deleted=0
                       AND (p.owner_user_id=? OR (p.owner_user_id IS NULL AND p.broker_id=?))
-                    """, Long.class, request.inquiryId(), request.listingId(), caller.actorUserId(), caller.brokerId(),
+                    """+(open?" AND i.status IN ('OPEN','FOLLOWING') AND i.owner_user_id=p.owner_user_id AND i.broker_id=p.broker_id":""), Long.class, inquiry, listing, caller.actorUserId(), caller.brokerId(),
                     caller.actorUserId(), caller.brokerId());
         } catch (RuntimeException unavailable) {
             throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
         }
         if (buyers.size() != 1 || buyers.get(0) <= 0) throw new RagException(RagErrorCode.FORBIDDEN);
         if (caseFence!=null) {
-            try { caseFence.profile(buyers.get(0),caller.actorUserId(),caller.brokerId()); caseFence.inquiry(request.inquiryId(),caller.actorUserId(),caller.brokerId()); }
+            try { caseFence.profile(buyers.get(0),caller.actorUserId(),caller.brokerId()); caseFence.inquiry(inquiry,caller.actorUserId(),caller.brokerId()); }
             catch (com.bkanent.common.authz.AuthzException pending) { throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE); }
         }
-        if (Instant.now().getEpochSecond() >= envelope.expiresAtEpochSecond()) {
-            throw new RagException(RagErrorCode.AUTHENTICATION_EXPIRED);
-        }
-        return new ListingViewingAppointmentSource(ListingViewingAppointmentRequest.VERSION, request.requestId(), hash,
-                envelope.expiresAtEpochSecond(), buyers.get(0));
+        return buyers.get(0);
     }
 
     @Override

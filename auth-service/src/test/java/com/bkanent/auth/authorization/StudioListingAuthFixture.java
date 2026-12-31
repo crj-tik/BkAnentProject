@@ -37,7 +37,7 @@ public final class StudioListingAuthFixture {
         base.setup();
         jdbc = base.jdbc;
         for (var filename : new String[]{"20261025_authorization_account_events.sql",
-                "20261026_authorization_execution_binding.sql","20261230_auth_studio_listing_submission.sql"}) {
+                "20261026_authorization_execution_binding.sql","20261230_auth_studio_listing_submission.sql","20261230_auth_studio_scoped_action.sql"}) {
             var ddl = Files.readString(AuthorizationRepositoryTest.migrationPath().resolveSibling(filename));
             var table = Pattern.compile("CREATE TABLE IF NOT EXISTS [\\s\\S]+?;", Pattern.CASE_INSENSITIVE).matcher(ddl);
             while (table.find()) jdbc.execute(table.group().replaceAll("CHARACTER SET (ascii|utf8mb4) COLLATE (ascii|utf8mb4)_bin", "")
@@ -64,13 +64,46 @@ public final class StudioListingAuthFixture {
         properties.setStudioListingSubmissionEnabled(true);
         properties.setTrustedCallers(Map.of(gatewayKeyId,caller("gateway",gateway,Set.of("RESOLVE_REQUEST_AUTHORIZATION"),Set.of()),
                 agentKeyId,caller(StudioListingApplication.AGENT,agent,Set.of(AuthzRpcOperation.BIND_EXECUTION.name(),
-                        StudioListingApplication.BIND_RPC.name()),permissions)));
+                        StudioListingApplication.BIND_RPC.name(),com.bkanent.common.authz.StudioScopedAction.BIND_RPC.name()),permissions)));
         provider = new AuthAuthorizationRpcServiceImpl(tokens,repository,properties);
         var account = new UserAccountEntity(); account.setId(actor); account.setUsername("test-studio-broker");
         account.setRoleCode("UNKNOWN"); account.setTenantCode("test");
         accessToken=tokens.issueAccessToken(account);
     }
 
+    public void enableScopedActionWithDaySource(long actor,long company,long org,long business) throws Exception{
+        properties.setStudioScopedActionEnabled(true);
+        var ddl=Files.readString(AuthorizationRepositoryTest.migrationPath().resolveSibling("20261215_auth_work_store_membership_event.sql"));
+        jdbc.execute(ddl.replace(" CHARACTER SET ascii COLLATE ascii_bin","").replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",""));
+        // 合成任职带原审计事件，同时验证真实映射、实际店、北京日源记录；不是瞬时店推断。
+        long member=jdbc.queryForObject("SELECT id FROM auth_org_membership WHERE user_id=? AND org_id=?",Long.class,actor,org);
+        var at=java.sql.Timestamp.from(java.time.Instant.now().minusSeconds(5));
+        String event=java.util.UUID.randomUUID().toString();
+        jdbc.update("UPDATE auth_org_membership SET valid_from=? WHERE id=?",at,member);
+        jdbc.update("""
+            INSERT INTO auth_authorization_audit(audit_id,actor_id,actor_revision,action,target_type,target_id,event_id)
+              VALUES(?,3,1,'ORG_MEMBER_ADDED','USER',?,?)""",java.util.UUID.randomUUID().toString(),actor,event);
+        jdbc.update("""
+            INSERT INTO auth_work_store_membership_event(membership_id,event_slot,action_code,user_id,company_id,store_org_id,store_business_id,store_org_revision,valid_from,event_at,operator_user_id,auth_event_id)
+              VALUES(?,'OPEN','ADD_EFFECTIVE',?,?,?,?,1,?,?,3,?)""",member,actor,company,org,business,at,at,event);
+    }
+    public void addScopedDepartment(long actor,long company,long department){
+        jdbc.update("INSERT INTO auth_org_unit(id,org_code,org_name,org_type,parent_id) VALUES(?,'SCOPED_DEPT','合成原部门','DEPARTMENT',?)",department,company);
+        jdbc.update("UPDATE auth_org_membership SET is_primary=0,status='ENDED' WHERE user_id=?",actor);
+        jdbc.update("DELETE FROM auth_user_business_identity WHERE user_id=? AND identity_type='BROKER'",actor);
+        jdbc.update("INSERT INTO auth_org_membership(user_id,org_id,is_primary) VALUES(?,?,1)",actor,department);
+    }
+    public com.bkanent.common.rpc.AuthPermissionRpcService identity(){
+        return new com.bkanent.common.rpc.AuthPermissionRpcService(){
+            public boolean validateToken(String token){return resolvePrincipal(token)!=null;}
+            public com.bkanent.common.rpc.AuthenticatedPrincipal resolvePrincipal(String token){
+                var actor=tokens.parse(token);if(actor==null||!"access".equals(actor.tokenType()))return null;
+                var current=repository.snapshot(actor.userId(),java.time.Instant.now()).orElse(null);
+                return current==null||!"ACTIVE".equals(current.status())?null:new com.bkanent.common.rpc.AuthenticatedPrincipal(actor.userId());
+            }
+            public boolean hasPermission(Long id,String permission){var s=repository.snapshot(id,java.time.Instant.now()).orElse(null);return s!=null&&"ACTIVE".equals(s.status())&&s.permissions().contains(permission);}
+        };
+    }
     private static AuthAuthorizationProperties.TrustedCaller caller(String service, KeyPair key, Set<String> ops,
             Set<String> permissions) {
         var c = new AuthAuthorizationProperties.TrustedCaller(); c.setService(service);

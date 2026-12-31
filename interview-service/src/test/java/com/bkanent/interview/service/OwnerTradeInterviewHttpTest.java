@@ -40,7 +40,7 @@ public class OwnerTradeInterviewHttpTest {
     UUID signing=UUID.randomUUID(), completion=UUID.randomUUID(), attestation=UUID.randomUUID();
     final byte[] listingKey="synthetic-provider-interview-listing-01234567".getBytes(StandardCharsets.UTF_8),
             customerKey="synthetic-provider-interview-customer-01234567".getBytes(StandardCharsets.UTF_8);
-    final String keyId="owner-trade-test-auth", token="synthetic-http-test-session";
+    String keyId="owner-trade-test-auth"; final String token="synthetic-http-test-session";
     final List<String> ops=List.of("interview.initiate","interview.read","listing.transfer.evidence.write.own","customer.read");
     final ObjectMapper json=new ObjectMapper();
     KeyPair keys;
@@ -62,7 +62,7 @@ public class OwnerTradeInterviewHttpTest {
     CustomerProfileVerifyRpcService customer;
     InterviewOwnerTradeSourceClient source;
     @BeforeEach void setup() throws Exception {
-        keys=KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        if(keys==null)keys=KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var ds=new DriverManagerDataSource("jdbc:h2:mem:owner-trade-"+UUID.randomUUID()+";MODE=MySQL;DB_CLOSE_DELAY=-1","sa","");
         jdbc=new JdbcTemplate(ds);
         Path root=Path.of(System.getProperty("maven.multiModuleProjectDirectory"));
@@ -196,7 +196,7 @@ public class OwnerTradeInterviewHttpTest {
         var request=new HashMap<>(exact());request.put("requestId",key);request.put("expectedSourceRef",expected);
         request.put("objective","合成原交易问题");request.put("referenceMinutes",30);return request;
     }
-    private JsonNode ok(String method,String path,Map<String,?> body,String actor,List<String> privileges) throws Exception {
+    JsonNode ok(String method,String path,Map<String,?> body,String actor,List<String> privileges) throws Exception {
         var result=mvc.perform(signed(method,path,body,actor,privileges)).andExpect(status().isOk());
         if(path.contains("/owner-trade")||path.endsWith("/credentials"))
             result.andExpect(header().string("Cache-Control",org.hamcrest.Matchers.containsString("no-store")));

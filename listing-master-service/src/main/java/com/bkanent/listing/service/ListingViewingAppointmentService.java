@@ -40,7 +40,8 @@ public class ListingViewingAppointmentService {
     @org.springframework.beans.factory.annotation.Autowired(required=false)
     void bindHrScopeAdmission(ListingHrScopeAdmission actual){hrIntake=actual;}
 
-    public Receipt schedule(long listingId, Input in) {
+    public Receipt schedule(long listingId, Input in) {return schedule(listingId,in,null);}
+    Receipt schedule(long listingId,Input in,StudioBookingProvider.Verified grant){
         long actor = authorize();
         if (listingId <= 0 || in == null || in.inquiryId() == null || in.inquiryId() <= 0
                 || in.expectedListingVersion() == null || in.expectedListingVersion() < 0
@@ -54,12 +55,12 @@ public class ListingViewingAppointmentService {
         byte[] hash = HexFormat.of().parseHex(AuthzCanonicalHash.bodyHash(("listing-viewing-appointment:v1\n" + listingId
                 + "\n" + in.expectedListingVersion() + "\n" + in.inquiryId() + "\n" + plannedMs).getBytes(StandardCharsets.UTF_8)));
         // Signed remote verification happens outside the listing lock. Lookup/issuance cannot create an appointment.
-        var proof = customers.verify(in.requestId(),listingId,in.expectedListingVersion(),in.inquiryId(),plannedMs);
+        var proof = grant==null?customers.verify(in.requestId(),listingId,in.expectedListingVersion(),in.inquiryId(),plannedMs):grant.formal();
         var origin=dayStore;
         final ListingViewingAppointmentDayStoreReceipt.Target target;
         final ListingViewingAppointmentDayStoreProvenance.Prepared prepared;
         // 保留既有 Customer 校验。已有键不访新 Auth 日票；锁内仍复核原回执，旧单不回填。
-        if (origin!=null && !Boolean.TRUE.equals(jdbc.queryForObject("""
+        if (grant==null && origin!=null && !Boolean.TRUE.equals(jdbc.queryForObject("""
                 SELECT EXISTS (SELECT 1 FROM listing_viewing_appointment WHERE actor_user_id=? AND request_id=?)
                 """,Boolean.class,actor,in.requestId()))) {
             String customerEvidence=AuthzCanonicalHash.bodyHash((proof.requestId()+"\n"+proof.requestHash()+"\n"
@@ -72,15 +73,16 @@ public class ListingViewingAppointmentService {
             prepared=null;
         }
         return Objects.requireNonNull(transaction.execute(tx -> {
-            var scope=hrIntake==null?null:hrIntake.original(actor);
+            var scope=hrIntake==null?null:(grant==null?hrIntake.original(actor):hrIntake.studioBooking(actor,grant));
             if(scope!=null)hrIntake.locks(actor);
             var rows = jdbc.query("""
-                    SELECT version,status,deleted FROM listing_info WHERE id=? FOR UPDATE
-                    """, (r, n) -> new ListingRow(r.getObject(1, Long.class), r.getString(2), r.getInt(3)), listingId);
+                    SELECT version,status,deleted,owner_user_id,broker_id FROM listing_info WHERE id=? FOR UPDATE
+                    """, (r, n) -> new ListingRow(r.getObject(1, Long.class), r.getString(2), r.getInt(3), r.getObject(4,Long.class),r.getObject(5,Long.class)), listingId);
             if (rows.size() != 1 || rows.get(0).deleted() != 0 || authorize() != actor
                     || AuthzRequestScope.requireBrokerIdentity() != broker) {
                 throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
             }
+            if(grant!=null){grant.live();AuthzRequestScope.requireUserOrLegacyBrokerOwnership(rows.get(0).owner(),rows.get(0).broker(),"listing.read","listing.read.all");}
             long now = System.currentTimeMillis();
             if (now / 1000 >= proof.expiresAtEpochSecond()) throw new AuthzException(AuthzErrorCode.EXPIRED);
 
@@ -94,13 +96,14 @@ public class ListingViewingAppointmentService {
                 var previous = prior.get(0);
                 if (previous.buyer() != proof.buyerId() || previous.broker() != broker
                         || !MessageDigest.isEqual(previous.hash(), hash)) throw conflict();
+                if(grant!=null)grant.receipt(previous.receipt().appointmentId(),true);
                 return previous.receipt();
             }
             if (plannedMs <= now) throw new AuthzException(AuthzErrorCode.INVALID_ARGUMENT);
             var listing = rows.get(0);
             if (!"ON_SALE".equals(listing.status()) || !Objects.equals(listing.version(), in.expectedListingVersion())
                     || ListingAppointmentAdmission.blocked(jdbc, listingId, listing.version())) throw conflict();
-            if (origin!=null && prepared==null) throw conflict();
+            if (grant==null && origin!=null && prepared==null) throw conflict();
             if(scope!=null)hrIntake.allowCreation(scope);
             var id = UUID.randomUUID().toString();
             try {
@@ -113,6 +116,7 @@ public class ListingViewingAppointmentService {
             } catch (DuplicateKeyException race) {
                 throw conflict();
             }
+            if(grant!=null){grant.recordDay(jdbc,id);grant.receipt(id,false);}
             if (prepared!=null) origin.recordInAppointment(prepared,target,id,actor,broker);
             if(scope!=null)hrIntake.record(scope,ListingHrScopeAdmission.Kind.FORMAL,id);
             return new Receipt(id,listingId,in.inquiryId(),in.plannedAt(),Instant.ofEpochMilli(now),"SCHEDULED");
@@ -168,5 +172,5 @@ public class ListingViewingAppointmentService {
     public record Input(Long inquiryId, Long expectedListingVersion, Instant plannedAt, String requestId) { }
     public record Receipt(String appointmentId, long listingId, long inquiryId, Instant plannedAt, Instant createdAt, String originalStatus) { }
     private record Entry(Receipt receipt, long buyer, long broker, byte[] hash) { }
-    private record ListingRow(Long version, String status, int deleted) { }
+    private record ListingRow(Long version, String status, int deleted,Long owner,Long broker) { }
 }

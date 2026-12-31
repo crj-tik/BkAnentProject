@@ -173,7 +173,17 @@ public class CustomerProfileVerifyRpcServiceImpl implements CustomerProfileVerif
     @Override
     public com.bkanent.common.interview.OwnerTradeInterview.OwnerReply verifyOwnerTradeInterview(
         com.bkanent.common.interview.OwnerTradeInterview.OwnerRequest request,RagAuthEnvelope authentication,AuthzResponse authorization){
-        boolean verified=identity.ownerTradeInterview(request,authentication,authorization,()->{
+        return currentOwnerTrade(request,authentication,authorization,null);
+    }
+    @Override
+    public com.bkanent.common.interview.OwnerTradeInterview.OwnerReply verifyStudioOwnerTradeSource(
+        com.bkanent.common.interview.OwnerTradeInterview.OwnerRequest request,RagAuthEnvelope authentication,AuthzResponse authorization,com.bkanent.common.interview.StudioOwnerTrade.Access access){
+        if(access==null)throw new RagException(RagErrorCode.FORBIDDEN);
+        return currentOwnerTrade(request,authentication,authorization,access);
+    }
+    private com.bkanent.common.interview.OwnerTradeInterview.OwnerReply currentOwnerTrade(
+        com.bkanent.common.interview.OwnerTradeInterview.OwnerRequest request,RagAuthEnvelope authentication,AuthzResponse authorization,com.bkanent.common.interview.StudioOwnerTrade.Access access){
+        boolean verified=identity.ownerTradeInterview(request,authentication,authorization,access,()->{
             if(formalOwners==null)throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
             try{
                 // 先核原具体业主档及当下本人归属。手机号、同名及另一客户角色都不能替代。

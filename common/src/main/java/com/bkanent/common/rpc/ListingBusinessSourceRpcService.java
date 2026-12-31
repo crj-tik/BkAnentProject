@@ -52,6 +52,12 @@ public interface ListingBusinessSourceRpcService {
             com.bkanent.common.rag.RagAuthEnvelope authentication,com.bkanent.common.authz.AuthzResponse authorization) {
         throw new com.bkanent.common.rag.RagException(com.bkanent.common.rag.RagErrorCode.DEPENDENCY_UNAVAILABLE);
     }
+    /** V3 仅重新核验本次明确指定的原成交；未升级提供方默认拒绝。 */
+    default com.bkanent.common.interview.OwnerTradeInterview.TradeReply studioOwnerTradeSource(
+            com.bkanent.common.interview.OwnerTradeInterview.TradeRequest request,
+            com.bkanent.common.rag.RagAuthEnvelope authentication,com.bkanent.common.authz.AuthzResponse authorization,com.bkanent.common.interview.StudioOwnerTrade.Access access) {
+        throw new com.bkanent.common.rag.RagException(com.bkanent.common.rag.RagErrorCode.DEPENDENCY_UNAVAILABLE);
+    }
 
     /** 仅真实 Customer 原买方匹配、独立 Listing 读取权限下的在售源，未升级旧制品明确不可用。 */
     default com.bkanent.common.listing.ListingBuyerMatchRead.Reply buyerMatchRead(

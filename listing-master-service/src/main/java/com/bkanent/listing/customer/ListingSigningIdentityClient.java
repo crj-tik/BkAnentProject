@@ -27,6 +27,10 @@ import org.apache.dubbo.config.annotation.DubboReference;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
+import com.bkanent.common.listing.StudioSigningPreparation;
+import com.bkanent.common.listing.StudioSigningPreparation.*;
+import com.bkanent.common.authz.StudioScopedAction;
+import com.bkanent.common.rpc.StudioSigningIdentityRpc;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.UUID;
@@ -46,6 +50,19 @@ public class ListingSigningIdentityClient {
         this.key = secret.getBytes(StandardCharsets.UTF_8);
     }
 
+    @DubboReference(check=false,retries=0,parameters={"serialization=fastjson2ctor"})
+    private StudioSigningIdentityRpc studioParties;
+    public ListingSigningIdentityReceipt studioPair(Target t,long seller,StudioScopedAction.Command c,StudioScopedAction.Delegation d,Read read,AuthzResponse auth,long deadline){
+        if(studioParties==null||key.length<32||keyId.isBlank())throw unavailable();
+        long at=Instant.now().getEpochSecond(),until=Math.min(deadline,at+12);String actor=Long.toString(AuthzRequestScope.actorId());
+        var p=new Parties(UUID.randomUUID().toString(),t,seller,c!=null?c.digest():read.digest());
+        var env=StudioSigningPreparation.sign(keyId,key,"customer-service",CALLER,RagOperation.READ,p.requestId(),p.digest(),actor,until);
+        var reply=c!=null?studioParties.check(p,c,d,env):studioParties.read(p,read,auth,env);
+        if(reply==null||reply.receipt()==null||reply.receipt().expiresAtEpochSecond()!=until||
+                reply.proof()==null||!keyId.equals(reply.proof().keyId()))throw unavailable();
+        StudioSigningPreparation.verify(reply.proof(),key,CALLER,"customer-service",RagOperation.READ,p.requestId(),p.result(reply.receipt()),actor,at,until);
+        return reply.receipt();
+    }
     public ListingSigningIdentityReceipt verify(String commandId, long listingId, long listingVersion, long buyer, long seller) {
         return verify(commandId,listingId,listingVersion,buyer,seller,null);
     }

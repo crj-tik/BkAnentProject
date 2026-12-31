@@ -8,6 +8,9 @@ import java.util.*;
 public class StudioCapabilityService {
     private final AgentRegistry registry;
     public StudioCapabilityService(AgentRegistry registry) { this.registry = registry; }
+    private boolean independentTextEnabled;
+    @org.springframework.beans.factory.annotation.Value("#{${agent.studio.v3.enabled:false} and ${agent.studio.v3.independent-text-enabled:false}}")
+    void setStudioIndependentTextEnabled(boolean enabled){this.independentTextEnabled=enabled;}
     public List<Map<String, Object>> list(boolean administrator) {
         return list(administrator, null, List.of());
     }
@@ -71,7 +74,15 @@ public class StudioCapabilityService {
             customers.put("directOperations", List.copyOf(operations));
         }
         result.add(customers);
-        result.add(capability("marketing", "营销内容", "基于真实房源创作、编辑和保存内容。", "内容与推广", "/tools/marketing", domains.contains("marketing"), "房源、平台与内容要求"));
+        var marketing=capability("marketing", "营销内容", "基于真实房源创作、编辑和保存内容。", "内容与推广", "/tools/marketing", domains.contains("marketing"), "房源、平台与内容要求");
+        if(independentTextEnabled && domains.contains("marketing") && signedCompany!=null && signedCompany>0){
+            // 只提示专业入口；本人原稿、决定、部门目标和授权仍由原域逐单核对。
+            var ops=new ArrayList<String>();
+            if(signedPermissions.contains("marketing.draft.write.own"))ops.add("INDEPENDENT_TEXT_SAVE_SUBMIT");
+            if(signedDepartment!=null && signedDepartment>0 && signedPermissions.contains("marketing.campaign.publish"))ops.add("INDEPENDENT_TEXT_DEPARTMENT_APPLY");
+            marketing.put("directOperations",List.copyOf(ops));
+        }
+        result.add(marketing);
         result.add(capability("media", "媒体与素材", "提交生成要求，跟踪真实任务和输出。", "内容与推广", "/tools/media", domains.contains("media"), "素材、生成类型与要求"));
         boolean platformOperationsDiscovered = domains.contains("platform-operations");
         var business=capability("business", "经营分析", "查看经营周期、门店指标和实际明细。", "经营与知识", "/platform-operations/analytics", platformOperationsDiscovered, "周期、组织与指标口径");

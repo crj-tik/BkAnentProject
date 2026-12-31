@@ -42,6 +42,17 @@ public final class ListingHrScopeAdmission {
         }catch(AuthzException e){if(e.code()!=AuthzErrorCode.PERMISSION_DENIED)throw e;}
         return new Open(actor,null,null);
     }
+    Open studioSigning(StudioSigningAction.Verified g){
+        g.live();var ctx=AuthzRequestScope.requireCurrent().context();var day=g.d.issuerProof().dayStore();
+        if(!Long.valueOf(company).equals(ctx.companyId())||day==null||ctx.orgStoreId()==null||ctx.orgStoreId()!=day.current().organization()||ctx.departmentId()!=null)throw denied();
+        return new Open(AuthzRequestScope.actorId(),ctx.orgStoreId(),g.originDigest());
+    }
+    Open studioBooking(long actor,StudioBookingProvider.Verified grant){
+        grant.live();var ctx=AuthzRequestScope.requireCurrent().context();
+        if(actor!=AuthzRequestScope.actorId()||!Long.valueOf(company).equals(ctx.companyId())||ctx.orgStoreId()==null||ctx.departmentId()!=null
+                ||!HrRolePolicyEvidence.permitsVerified(grant.d.ingress())||AuthzRequestScope.requireBrokerIdentity()<1)throw denied();
+        return new Open(actor,ctx.orgStoreId(),digest("studio-viewing-booking-hr.v1:"+grant.c.digest()+":"+grant.d.issuerProof().signature()));
+    }
     Open buyer(long actor,SigningBrokerPair.Receipt proof){
         proof.requireLive(java.time.Instant.now());
         if(actor<=0||proof.companyId()!=company||proof.inviteBuyerStore()==null||proof.inviteBuyerStore()<1

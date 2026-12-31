@@ -117,12 +117,24 @@ public class ListingBusinessSourceRpcServiceImpl implements ListingBusinessSourc
     @Override
     public com.bkanent.common.interview.OwnerTradeInterview.TradeReply ownerTradeInterview(
             com.bkanent.common.interview.OwnerTradeInterview.TradeRequest request,RagAuthEnvelope authentication,AuthzResponse authorization){
+        return readOwnerTrade(request,authentication,authorization,null);
+    }
+    @Override
+    public com.bkanent.common.interview.OwnerTradeInterview.TradeReply studioOwnerTradeSource(
+            com.bkanent.common.interview.OwnerTradeInterview.TradeRequest request,RagAuthEnvelope authentication,AuthzResponse authorization,com.bkanent.common.interview.StudioOwnerTrade.Access access){
+        if(access==null)throw new RagException(RagErrorCode.FORBIDDEN);
+        return readOwnerTrade(request,authentication,authorization,access);
+    }
+    private com.bkanent.common.interview.OwnerTradeInterview.TradeReply readOwnerTrade(
+            com.bkanent.common.interview.OwnerTradeInterview.TradeRequest request,RagAuthEnvelope authentication,AuthzResponse authorization,com.bkanent.common.interview.StudioOwnerTrade.Access access){
         if(!authorizationProperties.isEnabled())throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
         if(ownerTradeInterview==null)throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
-        try(var verified=identity.openOwnerTradeInterview(request,authentication,authorization,authorizationProperties.decodedAuthorityPublicKeys())){
+        try(var verified=identity.openStudioOwnerTrade(request,authentication,authorization,authorizationProperties.decodedAuthorityPublicKeys(),access)){
             var facts=ownerTradeInterview.read(request);
+            if(access!=null)access.target().check(facts);
             return new com.bkanent.common.interview.OwnerTradeInterview.TradeReply(facts,identity.signOwnerTradeInterview(authentication,facts));
         }catch(com.bkanent.common.authz.AuthzException e){
+            if(access!=null&&e.code()==com.bkanent.common.authz.AuthzErrorCode.CONTEXT_CONFLICT)throw new RagException(RagErrorCode.SOURCE_VERSION_CONFLICT);
             throw new RagException(e.code()==com.bkanent.common.authz.AuthzErrorCode.PERMISSION_DENIED?RagErrorCode.FORBIDDEN:RagErrorCode.AUTHENTICATION_FAILED);
         }
     }

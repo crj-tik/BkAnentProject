@@ -31,20 +31,23 @@ public class ListingTemporaryAppointmentRpcServiceImpl implements ListingTempora
         var caller = identity.verifyListingCommandCaller(request.requestId(), hash, request.authorizationEvidenceHash(),
                 ListingTemporaryAppointmentRequest.LISTING_OPERATION, ListingTemporaryAppointmentRequest.CUSTOMER_OPERATION,
                 envelope, authorization);
+        requireTemporary(caller,request.temporaryBuyerRef());
+        if (Instant.now().getEpochSecond() >= envelope.expiresAtEpochSecond()) {
+            throw new RagException(RagErrorCode.AUTHENTICATION_EXPIRED);
+        }
+        return new Proof(ListingTemporaryAppointmentRequest.VERSION, request.requestId(), hash, envelope.expiresAtEpochSecond());
+    }
+    void requireTemporary(CustomerRpcIdentity.VerifiedProfileCaller caller,String subject){
         if (caller.brokerId() == null || caller.brokerId() <= 0) throw new RagException(RagErrorCode.FORBIDDEN);
         try {
             if (jdbc.queryForList("""
                     SELECT buyer_ref FROM customer_temporary_buyer_owner
                     WHERE buyer_ref=? AND owner_user_id=? AND broker_id=? AND verified_ms>0
-                    """, String.class, request.temporaryBuyerRef(), caller.actorUserId(), caller.brokerId()).size() != 1) {
+                    """, String.class, subject, caller.actorUserId(), caller.brokerId()).size() != 1) {
                 throw new RagException(RagErrorCode.FORBIDDEN);
             }
         } catch (DataAccessException unavailable) {
             throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
         }
-        if (Instant.now().getEpochSecond() >= envelope.expiresAtEpochSecond()) {
-            throw new RagException(RagErrorCode.AUTHENTICATION_EXPIRED);
-        }
-        return new Proof(ListingTemporaryAppointmentRequest.VERSION, request.requestId(), hash, envelope.expiresAtEpochSecond());
     }
 }

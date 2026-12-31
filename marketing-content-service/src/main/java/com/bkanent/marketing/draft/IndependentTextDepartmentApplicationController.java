@@ -50,6 +50,11 @@ public class IndependentTextDepartmentApplicationController {
                 +"/decisions/"+decision+"/department-applications/"+command;
         var actor=actor(path,body);
         requireConfirmation(body);
+        return acceptVerified(work,revision,sha256,review,decision,command,actor);
+    }
+    // 只登记原部门申请，不批准原文，不调用最终入队接口。
+    ResponseEntity<ApiResponse<Receipt>> acceptVerified(String work,String revision,String sha256,String review,String decision,String command,Actor actor) {
+        AuthzRequestScope.requireOperation(OPERATION);
         var input=new Evidence(work,Long.parseLong(revision),sha256,review,decision);
         // 锁顺序与送审/审核一致，先本人稿再原审批，防止读取到与原稿不一致的事实。
         var drafts=jdbc.query("""
@@ -114,7 +119,8 @@ public class IndependentTextDepartmentApplicationController {
         }
     }
 
-    static Actor actor(String path, byte[] body) {
+    static Actor actor(String path, byte[] body) {return actor("PUT",path,body);}
+    static Actor actor(String method,String path, byte[] body) {
         AuthzRequestScope.requireOperation(OPERATION);
         var response=AuthzRequestScope.requireCurrent();
         var ctx=response.context();
@@ -125,7 +131,7 @@ public class IndependentTextDepartmentApplicationController {
         if (company==null || company<=0 || department==null || department<=0 || user<=0 || ctx.credentialEpoch()<=0
                 || !Objects.equals(company,ctx.companyId()) || !Objects.equals(department,ctx.departmentId())
                 || !"gateway".equals(binding.callerService()) || !"marketing-content-service".equals(binding.audience())
-                || !"PUT".equals(binding.method()) || !path.equals(binding.originalPath()) || !path.equals(binding.targetPath())
+                || !method.equals(binding.method()) || !path.equals(binding.originalPath()) || !path.equals(binding.targetPath())
                 || !binding.query().isEmpty() || body==null || body.length>64
                 || !AuthzCanonicalHash.bodyHash(body).equals(binding.bodyHash())) throw denied();
         return new Actor(company,department,user,ctx.credentialEpoch(),binding.bodyHash(),AuthzCanonicalHash.signedResponseHash(response));

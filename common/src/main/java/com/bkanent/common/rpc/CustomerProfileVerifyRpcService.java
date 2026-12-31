@@ -25,6 +25,11 @@ public interface CustomerProfileVerifyRpcService {
             com.bkanent.common.interview.OwnerTradeInterview.OwnerRequest request,RagAuthEnvelope authentication,AuthzResponse authorization){
         throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
     }
+    /** V3 仅重新核验本次明确指定的原成交；未升级提供方默认拒绝。 */
+    default com.bkanent.common.interview.OwnerTradeInterview.OwnerReply verifyStudioOwnerTradeSource(
+            com.bkanent.common.interview.OwnerTradeInterview.OwnerRequest request,RagAuthEnvelope authentication,AuthzResponse authorization,com.bkanent.common.interview.StudioOwnerTrade.Access access){
+        throw new RagException(RagErrorCode.DEPENDENCY_UNAVAILABLE);
+    }
 
     CustomerProfileVerifyResponse verifyOwnerProfileContext(
             RagContextAuthorizedCustomerProfileVerifyRequest request, RagAuthEnvelope authentication);

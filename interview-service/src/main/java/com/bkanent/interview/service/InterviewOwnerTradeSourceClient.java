@@ -32,8 +32,12 @@ public class InterviewOwnerTradeSourceClient {
         this.customerSecret=customerSecret.getBytes(StandardCharsets.UTF_8);
     }
 
-    public AuthzResponse requireCaller(OwnerTradeInterview.Purpose purpose) {
-        var auth=InterviewAuthorizationScope.requireGatewayResponse();
+    record StudioCall(com.bkanent.common.interview.StudioOwnerTrade.Access access,AuthzResponse auth,java.util.Map<String,java.security.PublicKey> keys){
+        AuthzResponse current(){access.verify(auth,keys,Instant.now());return auth;}
+    }
+    public AuthzResponse requireCaller(OwnerTradeInterview.Purpose purpose){return requireCaller(purpose,null);}
+    AuthzResponse requireCaller(OwnerTradeInterview.Purpose purpose,StudioCall scoped) {
+        var auth=scoped==null?InterviewAuthorizationScope.requireGatewayResponse():scoped.current();
         var context=auth.context();
         if (!enabled || listingSecret.length<32 || customerSecret.length<32 || listing==null || customer==null)
             throw new AuthzException(AuthzErrorCode.AUTHORIZATION_UNAVAILABLE);
@@ -42,29 +46,32 @@ public class InterviewOwnerTradeSourceClient {
                 throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
         }
         if(context.companyId()==null||context.companyId()<=0||context.businessIdentities().getOrDefault("BROKER",0L)<=0
-                ||context.sessionId()!=null||context.runId()!=null)
+                ||scoped==null&&(context.sessionId()!=null||context.runId()!=null))
             throw new AuthzException(AuthzErrorCode.PERMISSION_DENIED);
         return auth;
     }
 
     public OwnerTradeInterview.Facts qualify(long listingId,UUID signingId,UUID completionId,
                                              OwnerTradeInterview.Purpose purpose) {
-        AuthzResponse auth=requireCaller(purpose);
+        return qualify(listingId,signingId,completionId,purpose,null);
+    }
+    OwnerTradeInterview.Facts qualify(long listingId,UUID signingId,UUID completionId,OwnerTradeInterview.Purpose purpose,StudioCall scoped){
+        AuthzResponse auth=scoped==null?requireCaller(purpose):requireCaller(purpose,scoped);
         try {
-            var first=readListing(auth,listingId,signingId,completionId,purpose);
+            var first=readListing(auth,listingId,signingId,completionId,purpose,scoped);
             var request=new OwnerTradeInterview.OwnerRequest(UUID.randomUUID().toString(),first.sellerProfileId(),
                     first.attestationId(),first.identityRevision(),first.companyId(),first.sourceRef(),purpose,
                     AuthzCanonicalHash.signedResponseHash(auth));
-            var wire=sign(auth,OwnerTradeInterview.CUSTOMER,request.requestId(),request.hash(),customerSecret);
-            var reply=customer.verifyOwnerTradeInterview(request,wire,auth);
+            var wire=sign(auth,OwnerTradeInterview.CUSTOMER,request.requestId(),scoped==null?request.hash():scoped.access().hash("customer",request.hash()),customerSecret,scoped);
+            var reply=scoped==null?customer.verifyOwnerTradeInterview(request,wire,auth):customer.verifyStudioOwnerTradeSource(request,wire,auth,scoped.access());
             if(reply==null)throw unavailable();
             verify(wire,reply.proof(),OwnerTradeInterview.CUSTOMER,
-                    OwnerTradeInterview.ownerProofHash(request.hash(),reply.verified()),customerSecret);
+                    OwnerTradeInterview.ownerProofHash(wire.requestHash(),reply.verified()),customerSecret);
             if(!reply.verified())throw denied();
             // 跨域校验后再查成交真源，发生作废、权限变化或者版本漂移时绝不创建旧结果的场次。
-            var finalFacts=readListing(auth,listingId,signingId,completionId,purpose);
+            var finalFacts=readListing(auth,listingId,signingId,completionId,purpose,scoped);
             if(!finalFacts.equals(first))throw new AuthzException(AuthzErrorCode.CONTEXT_CONFLICT);
-            requireCaller(purpose);
+            if(scoped==null)requireCaller(purpose);else requireCaller(purpose,scoped);
             return finalFacts;
         } catch(AuthzException exact){throw exact;}
         catch(RagException failure){
@@ -79,22 +86,24 @@ public class InterviewOwnerTradeSourceClient {
     }
 
     private OwnerTradeInterview.Facts readListing(AuthzResponse auth,long listingId,UUID signingId,UUID completionId,
-                                                   OwnerTradeInterview.Purpose purpose){
+                                                   OwnerTradeInterview.Purpose purpose,StudioCall scoped){
         var req=new OwnerTradeInterview.TradeRequest(UUID.randomUUID().toString(),listingId,signingId,completionId,
                 purpose,AuthzCanonicalHash.signedResponseHash(auth));
-        var wire=sign(auth,OwnerTradeInterview.LISTING,req.requestId(),req.hash(),listingSecret);
-        var reply=listing.ownerTradeInterview(req,wire,auth);
+        var wire=sign(auth,OwnerTradeInterview.LISTING,req.requestId(),scoped==null?req.hash():scoped.access().hash("listing",req.hash()),listingSecret,scoped);
+        var reply=scoped==null?listing.ownerTradeInterview(req,wire,auth):listing.studioOwnerTradeSource(req,wire,auth,scoped.access());
         if(reply==null)throw unavailable();
         var facts=reply.facts();
-        verify(wire,reply.proof(),OwnerTradeInterview.LISTING,facts.proofHash(req.hash()),listingSecret);
+        verify(wire,reply.proof(),OwnerTradeInterview.LISTING,facts.proofHash(wire.requestHash()),listingSecret);
         if(facts.listingId()!=listingId||!facts.signingId().equals(signingId)||!facts.completionId().equals(completionId)
                 ||facts.companyId()!=auth.context().companyId())throw denied();
+        if(scoped!=null)scoped.access().target().check(facts);
         return facts;
     }
 
-    private RagAuthEnvelope sign(AuthzResponse auth,String service,String requestId,String hash,byte[] secret){
+    private RagAuthEnvelope sign(AuthzResponse auth,String service,String requestId,String hash,byte[] secret,StudioCall scoped){
         long now=Instant.now().getEpochSecond();
         long expiry=Math.min(now+25,AuthzDeadlines.effectiveDeadline(auth.context(),auth.snapshot(),auth.freshness()));
+        if(scoped!=null&&scoped.access().write())expiry=Math.min(expiry,scoped.access().delegation().deadline());
         if(expiry<=now)throw new AuthzException(AuthzErrorCode.EXPIRED);
         return RagRequestSigner.sign(new RagAuthEnvelope(1,KEY,service,OwnerTradeInterview.CALLER,RagOperation.READ,
                 requestId,hash,RagActorMode.USER,auth.context().actorId(),now,expiry,null,null),secret);

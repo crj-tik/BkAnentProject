@@ -288,20 +288,32 @@ public class ListingRagIdentity {
     public com.bkanent.common.authz.AuthzRequestScope.Scope openOwnerTradeInterview(
             com.bkanent.common.interview.OwnerTradeInterview.TradeRequest request,RagAuthEnvelope envelope,
             com.bkanent.common.authz.AuthzResponse authorization,java.util.Map<String,java.security.PublicKey> keys){
+        return openStudioOwnerTrade(request,envelope,authorization,keys,null);
+    }
+    public com.bkanent.common.authz.AuthzRequestScope.Scope openStudioOwnerTrade(
+            com.bkanent.common.interview.OwnerTradeInterview.TradeRequest request,RagAuthEnvelope envelope,
+            com.bkanent.common.authz.AuthzResponse authorization,java.util.Map<String,java.security.PublicKey> keys,com.bkanent.common.interview.StudioOwnerTrade.Access access){
         final String caller="interview-service";
         if(request==null||envelope==null||authorization==null||!caller.equals(envelope.callerService())
                 ||envelope.actorMode()!=RagActorMode.USER||!"interview-owner-trade-current".equals(envelope.keyId()))
             throw new RagException(RagErrorCode.AUTHENTICATION_FAILED);
-        RagRequestSigner.verify(envelope,request.hash(),SERVICE,RagOperation.READ,request.requestId(),null,
+        RagRequestSigner.verify(envelope,access==null?request.hash():access.hash("listing",request.hash()),SERVICE,RagOperation.READ,request.requestId(),null,
                 new RagSigningKey("interview-owner-trade-current",caller,null,Set.of(RagOperation.READ),
                         bytes(properties.getOwnerTradeInterviewSecret())),Instant.now());
         var ctx=authorization.context();
         try{
-            if(!caller.equals(ctx.audience())||!ctx.actorId().equals(envelope.actorId())||ctx.runId()!=null||ctx.sessionId()!=null
+            String audience=access==null?caller:"agent-service";
+            if(access!=null){
+                access.verify(authorization,keys,Instant.now());var t=access.target();
+                if(request.purpose()!=com.bkanent.common.interview.OwnerTradeInterview.Purpose.OPEN||t.listingId()!=request.listingId()
+                        ||!t.signingId().equals(request.signingId())||!t.completionId().equals(request.completionId())
+                        ||access.write()&&envelope.expiresAtEpochSecond()>access.delegation().deadline())throw new RagException(RagErrorCode.FORBIDDEN);
+            }
+            if(!audience.equals(ctx.audience())||!ctx.actorId().equals(envelope.actorId())||access==null&&(ctx.runId()!=null||ctx.sessionId()!=null)
               ||!request.authorizationEvidenceHash().equals(com.bkanent.common.authz.AuthzCanonicalHash.signedResponseHash(authorization))
               ||envelope.expiresAtEpochSecond()>com.bkanent.common.authz.AuthzDeadlines.effectiveDeadline(ctx,authorization.snapshot(),authorization.freshness())
               ||envelope.issuedAtEpochSecond()<ctx.issuedAtEpochSecond())throw new com.bkanent.common.authz.AuthzException(com.bkanent.common.authz.AuthzErrorCode.CONTEXT_CONFLICT);
-            var scope=com.bkanent.common.authz.AuthzRequestScope.verifyAndOpenForwarded(authorization,caller,keys,Instant.now());
+            var scope=com.bkanent.common.authz.AuthzRequestScope.verifyAndOpenForwarded(authorization,audience,keys,Instant.now());
             try{
                 com.bkanent.common.authz.AuthzRequestScope.requireOperation(request.purpose().operation());
                 com.bkanent.common.authz.AuthzRequestScope.requireOperation(com.bkanent.common.interview.OwnerTradeInterview.MATERIAL);

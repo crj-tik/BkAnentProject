@@ -77,23 +77,28 @@ public class ListingSigningRegistrationService {
     void bindHrScopeAdmission(ListingHrScopeAdmission actual){hrIntake=actual;}
 
     public DraftReceipt draft(long listing, ListingSigningPrecheckService.Input in) {
+        return draft(listing,in,null);
+    }
+    DraftReceipt studio(StudioSigningAction.Verified g){return draft(g.t.listingId(),g.input(),g);}
+    private DraftReceipt draft(long listing, ListingSigningPrecheckService.Input in,StudioSigningAction.Verified g) {
         var actor = actor();
         if (listing <= 0 || in == null || in.buyerProfileId() == null || in.buyerProfileId() <= 0
                 || in.expectedVersion() == null || in.expectedVersion() < 0 || !requestId(in.requestId())) throw invalid();
         identities.current(listing, actor.user(), actor.broker());
         var previous = draftByRequest(actor.user(), in.requestId());
-        if (previous != null) return replayDraft(previous, listing, in);
-        var proof = identities.check(listing, in);
+        if (previous != null && g==null) return replayDraft(previous, listing, in);
+        var proof = g==null?identities.check(listing, in):identities.studio(g);
         // 旧经纪号代理仍走原草稿规则，但不能冒充平台本人的可信原门店。
         var source = draftDayStore;
-        var origin = source != null && trustedDraftOwner(listing, in.expectedVersion(), actor)
+        var origin = g==null && source != null && trustedDraftOwner(listing, in.expectedVersion(), actor)
                 ? source.prepare(new ListingSigningDraftDayStoreReceipt.Target(listing, in.expectedVersion())) : null;
         return Objects.requireNonNull(transaction.execute(status -> {
-            var scope=hrIntake==null?null:hrIntake.original(actor.user());
+            var scope=hrIntake==null?null:g==null?hrIntake.original(actor.user()):hrIntake.studioSigning(g);
             if(scope!=null)hrIntake.locks(actor.user());
             var current = lockListing(listing, actor);
             var repeated = draftByRequest(actor.user(), in.requestId());
-            if (repeated != null) return replayDraft(repeated, listing, in);
+            if(g!=null){g.owner(jdbc);if(repeated==null&&g.hasReceipt(jdbc))throw conflict();}
+            if (repeated != null){if(g!=null)g.checkReceipt(jdbc,repeated.id());return replayDraft(repeated, listing, in);}
             ensureProof(current, proof, in.buyerProfileId());
             if(scope!=null)hrIntake.allowCreation(scope);
             var row = new Draft(UUID.randomUUID().toString(), listing, current.version(), in.buyerProfileId(), current.seller(),
@@ -111,6 +116,8 @@ public class ListingSigningRegistrationService {
                 if (!trustedDraftOwner(listing, row.version(), actor)) throw denied();
                 source.recordInDraft(origin, row.id(), listing, row.version(), actor.user(), actor.broker(), in.requestId());
             }
+            // 原草稿与当日门店及本次回执同事务；失败不能留下半笔业务。
+            if(g!=null){g.recordOrigin(jdbc,row.id());g.record(jdbc,row.id());g.live();}
             if(scope!=null)hrIntake.record(scope,ListingHrScopeAdmission.Kind.DRAFT,row.id());
             return draftReceipt(row);
         }));

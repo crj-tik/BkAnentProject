@@ -49,6 +49,12 @@ public class IndependentTextReviewController {
         var key = uuid(commandId);
         var actor = signed(WRITE,"PUT",original.path()+"/submissions/"+key,body);
         if (!object(body).isEmpty()) throw invalid();
+        return submitVerified(original,key,actor);
+    }
+
+    // 送审复用原稿锁与原命令账；委托没有写审核决定的路径。
+    ResponseEntity<ApiResponse<Submission>> submitVerified(Ref original,String key,Actor actor) {
+        AuthzRequestScope.requireOperation(WRITE);
         var work = work(original,actor,true);
         UUID generated = UUID.randomUUID();
         jdbc.update("""
@@ -147,7 +153,7 @@ public class IndependentTextReviewController {
                 packet.id()).stream().findFirst().orElse(null);
     }
 
-    private static Actor signed(String operation,String method,String path,byte[] body) {
+    static Actor signed(String operation,String method,String path,byte[] body) {
         var auth=AuthzRequestScope.requireCurrent();
         AuthzRequestScope.requireOperation(operation);
         var binding=AuthzRequestScope.requireOriginalIngress().binding();
@@ -161,7 +167,7 @@ public class IndependentTextReviewController {
         return new Actor(company,actor,AuthzCanonicalHash.signedResponseHash(auth));
     }
 
-    private static Ref reference(String work,String revision,String digest) {
+    static Ref reference(String work,String revision,String digest) {
         if (!revision.matches("[1-9][0-9]{0,17}") || !digest.matches("[a-f0-9]{64}")) throw invalid();
         return new Ref(uuid(work),Long.parseLong(revision),digest);
     }

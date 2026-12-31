@@ -15,18 +15,22 @@ final class ListingHrTemporaryAppointmentOrigin {
     private final JdbcTemplate jdbc;
     private final long company;
     ListingHrTemporaryAppointmentOrigin(JdbcTemplate jdbc,long company){this.jdbc=jdbc;this.company=company;}
-    void append(long listing,long version,UUID appointment,ListingTemporaryAppointmentService.Input request,Proof proof){
+    void append(long listing,long version,UUID appointment,ListingTemporaryAppointmentService.Input request,Proof proof){append(listing,version,appointment,request,proof,null);}
+    void append(long listing,long version,UUID appointment,ListingTemporaryAppointmentService.Input request,Proof proof,StudioBookingProvider.Verified grant){
         if(!TransactionSynchronizationManager.isActualTransactionActive()
                 ||!TransactionSynchronizationManager.hasResource(Objects.requireNonNull(jdbc.getDataSource())))throw denied();
         var sealed=AuthzRequestScope.requireCurrent();var c=sealed.context();
         var store=c.orgStoreId();long actor=AuthzRequestScope.actorId(),broker=AuthzRequestScope.requireBrokerIdentity();
         if(!Long.valueOf(company).equals(c.companyId())||store==null||store<1||c.departmentId()!=null||!com.bkanent.common.authz.HrRolePolicyEvidence.permitsVerified(sealed))return;
-        final RequestBinding b;
+        String ingressDigest;
+        if(grant!=null){grant.live();ingressDigest=grant.d.issuerProof().ingressBodyHash();}
+        else{final RequestBinding b;
         try{b=AuthzRequestScope.requireOriginalIngress().binding();}
         catch(AuthzException failed){if(failed.code()==AuthzErrorCode.PERMISSION_DENIED)return;throw failed;}
         var path="/listings/"+listing+"/temporary-viewing-appointments";
         if(!"gateway".equals(b.callerService())||!"listing-master-service".equals(b.audience())||!"POST".equals(b.method())
                 ||!path.equals(b.originalPath())||!path.equals(b.targetPath())||!b.query().isEmpty())return;
+            ingressDigest=b.bodyHash();}
         var original=jdbc.queryForList("""
                 SELECT p.receipt_digest FROM listing_registration_store_origin p JOIN listing_info l ON l.id=p.listing_id
                   AND l.owner_user_id=p.actor_user_id AND l.broker_id=p.broker_id
@@ -43,7 +47,7 @@ final class ListingHrTemporaryAppointmentOrigin {
                      actor_user_id,broker_id,customer_request,customer_digest,authorization_digest,ingress_digest,listing_origin)
               VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
               """,appointment.toString(),listing,version,company,store,actor,broker,proof.requestId(),proof.requestHash(),
-                auth,b.bodyHash(),original.get(0))!=1)throw denied();
+                auth,ingressDigest,original.get(0))!=1)throw denied();
     }
     ListingHrAppointmentResponsibility.SourceFact source(Target t,long listing,UUID appointment,Clock clock){
         if(t.source().company()!=company)throw denied();

@@ -49,7 +49,8 @@ public class OwnerTradeInterviewService {
         return new Eligibility(Long.toString(f.listingId()),f.signingId(),f.completionId(),Long.toString(f.sellerProfileId()),
                 f.outcome().name(),f.sourceRef(),true);
     }
-    public Map<String,Object> open(OpenInput input){
+    public Map<String,Object> open(OpenInput input){return open(input,null);}
+    Map<String,Object> open(OpenInput input,InterviewOwnerTradeSourceClient.StudioCall scoped){
         if(input==null)throw invalid();
         validate(new TradeInput(input.listingId(),input.signingId(),input.completionId()));
         if(input.requestId()==null||!input.requestId().matches("[A-Za-z0-9._:-]{1,96}")
@@ -63,14 +64,14 @@ public class OwnerTradeInterviewService {
         if(objective==null||objective.isBlank()||objective.codePointCount(0,objective.length())>500)throw invalid();
         int minutes=input.referenceMinutes()==null?30:input.referenceMinutes();
         if(minutes<5||minutes>120)throw invalid();
-        String hash=hash(input,originalObjective,minutes);
+        String hash=scoped==null?hash(input,originalObjective,minutes):scopedOpenHash(scoped.access().target(),input.requestId());
         authorization.requireOperation(InterviewAuthorizationService.INITIATE);
-        var auth=source.requireCaller(OwnerTradeInterview.Purpose.OPEN);
+        var auth=scoped==null?source.requireCaller(OwnerTradeInterview.Purpose.OPEN):scoped.current();
         long actor=InterviewAuthorizationScope.requireActorId(), broker=auth.context().businessIdentities().get("BROKER");
         var before=bindings.find(actor,input.requestId());
         if(before!=null && !before.requestHash().equals(hash))throw conflict();
 
-        var f=source.qualify(input.listingId(),input.signingId(),input.completionId(),OwnerTradeInterview.Purpose.OPEN);
+        var f=scoped==null?source.qualify(input.listingId(),input.signingId(),input.completionId(),OwnerTradeInterview.Purpose.OPEN):source.qualify(input.listingId(),input.signingId(),input.completionId(),OwnerTradeInterview.Purpose.OPEN,scoped);
         if(before!=null)return replay(before,hash,auth,f);
         if(!f.sourceRef().equals(input.expectedSourceRef()))throw conflict();
 
@@ -79,12 +80,13 @@ public class OwnerTradeInterviewService {
             return tx.execute(status->{
                 var current=bindings.find(actor,input.requestId());
                 if(current!=null)return replay(current,hash,auth,f);
-                source.requireCaller(OwnerTradeInterview.Purpose.OPEN);
+                if(scoped==null)source.requireCaller(OwnerTradeInterview.Purpose.OPEN);else scoped.current();
                 Map<String,Object> receipt=prep.openOwnerTradeCase(f.outcome(),selectedObjective,minutes);
                 long sessionId=((Number)receipt.get("sessionId")).longValue(), caseId=((Number)receipt.get("caseId")).longValue();
                 var b=new OwnerTradeInterviewBindingStore.Binding(sessionId,caseId,actor,broker,input.requestId(),hash,
                         f,System.currentTimeMillis(),auth.context().permissionRevision(),auth.context().credentialEpoch());
                 bindings.insert(b);
+                if(scoped!=null)scoped.current();
                 var body=new LinkedHashMap<>(receipt);
                 body.put("ownerTradeBinding",view(f,f));
                 return body;
@@ -140,6 +142,11 @@ public class OwnerTradeInterviewService {
         // 只投影真实外部参与入口开关，邀请与作答状态以专属场次事实为准。
         return new BindingView(Long.toString(old.listingId()),old.signingId(),old.completionId(),Long.toString(old.sellerProfileId()),
                 old.outcome().name(),old.sourceRef(),guestAuthorization.isOwnerGuestEnabled()?"INVITATION_REQUIRED":"UNAVAILABLE",now==null?"UNKNOWN":now.outcome().name(),now==null?null:now.sourceRef());
+    }
+    /** 跨入口可以回读原场次；普通原单不得被某个模型 Work 凭键认领。 */
+    static String scopedOpenHash(com.bkanent.common.interview.StudioOwnerTrade.Target t,String key){
+        var i=new OpenInput(key,t.listingId(),t.signingId(),t.completionId(),t.sourceRef(),null,null);
+        return com.bkanent.common.interview.StudioInterview.hash("studio.owner-trade.original-command.v1",key,hash(i,"正式卖方原交易经验访谈",30));
     }
     private static String hash(OpenInput in,String objective,int minutes){
         var value=in.listingId()+":"+in.signingId()+":"+in.completionId()+":"+in.expectedSourceRef()+":"+minutes+":"
